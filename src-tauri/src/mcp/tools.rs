@@ -40,7 +40,7 @@ impl ServerHandler for McpTools {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("mash", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Build a Mash formation and run a saved project through Mash's battle automation.",
+                "Build a DaVinci Workshop formation and run a saved project through DaVinci Workshop's battle automation.",
             )
     }
 
@@ -65,13 +65,13 @@ impl ServerHandler for McpTools {
             )
         })
         .await
-        .map_err(|_| ErrorData::internal_error("Mash tool execution failed", None))?;
+        .map_err(|_| ErrorData::internal_error("DaVinci Workshop tool execution failed", None))?;
         match result {
             Some(Ok(value)) => Ok(CallToolResult::structured(value).into()),
             Some(Err(message)) => {
                 Ok(CallToolResult::error(vec![ContentBlock::text(message)]).into())
             }
-            None => Err(ErrorData::invalid_params("Unknown Mash tool", None)),
+            None => Err(ErrorData::invalid_params("Unknown DaVinci Workshop tool", None)),
         }
     }
 }
@@ -388,21 +388,21 @@ macro_rules! register_tools {
 
 register_tools! {
     search_catalog(CatalogQuery, true, false) =>
-        "Search the installed Mash servant, craft essence or Mystic Code catalogs by name or ID. Localized catalog entries do not establish ownership or release availability.",
+        "Search the installed DaVinci Workshop servant, craft essence or Mystic Code catalogs by name or ID. Localized catalog entries do not establish ownership or release availability.",
     get_servant_skills(ServantSkillQuery, true, false) =>
         "Read skill slot targeting requirements and selection options for a specific servant variant returned by search_catalog.",
     list_projects(NoArguments, true, false) =>
-        "List the saved Mash formations and distinguish ordinary and advanced configurations.",
+        "List the saved DaVinci Workshop formations and distinguish ordinary and advanced configurations.",
     get_project(ProjectQuery, true, false) =>
         "Read a saved formation and its wave/turn commands without modifying it.",
     validate_formation(formation::FormationDraft, true, false) =>
         "Preview and validate a new ordinary formation and its ordered turns without saving. Slots and skills are one-based. Skill selection indices are zero-based.",
     create_formation(formation::FormationDraft, false, false) =>
-        "Validate and save a new ordinary Mash formation and its commands. Returns its new project ID.",
+        "Validate and save a new ordinary DaVinci Workshop formation and its commands. Returns its new project ID.",
     start_battle_run(ProjectQuery, false, true) =>
-        "Run a saved ordinary or Grand battle project using Mash's current ADB settings. Requires the local run permission to be enabled when called. Uses the current in-game quest and follows the saved repeat, AP recovery (including Saint Quartz if configured), and stop settings. Returns a run ID before ADB setup completes.",
+        "Run a saved ordinary or Grand battle project using DaVinci Workshop's current ADB settings. Requires the local run permission to be enabled when called. Uses the current in-game quest and follows the saved repeat, AP recovery (including Saint Quartz if configured), and stop settings. Returns a run ID before ADB setup completes.",
     get_battle_run(RunQuery, true, false) =>
-        "Read the status, result, progress or pending lineup verification for the latest MCP-started battle, even after starting a desktop battle. The result is retained for the Mash app session.",
+        "Read the status, result, progress or pending lineup verification for the latest MCP-started battle, even after starting a desktop battle. The result is retained for the DaVinci Workshop app session.",
     stop_battle_run(RunQuery, false, true) =>
         "Request cancellation of the current MCP-started battle by run ID. Poll get_battle_run for the final status.",
 }

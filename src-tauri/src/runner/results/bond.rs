@@ -132,7 +132,7 @@ impl Runner {
                         .and_then(|r| r.servant_name_matched.as_deref())
                         .unwrap_or("从者");
                     let next = if level < 15 && self.server == Server::Cn {
-                        "可从 Mash 主页打开「梦火」，核对可开放的从者与所需道具"
+                        "可从达·芬奇工房主页打开「梦火」，核对可开放的从者与所需道具"
                     } else if level < 15 {
                         "请在游戏内核对羁绊上限，再决定是否使用梦火或换人"
                     } else {

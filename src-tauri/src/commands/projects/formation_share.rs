@@ -49,7 +49,7 @@ fn decode_entry(text: &str) -> Result<ConfigExportEntry, String> {
         .filter_map(|member| member.role.as_ref())
         .any(|role| !roles.iter().any(|known| &known.role == role))
     {
-        return Err("不支持的冠位职阶，请升级 Mash 或检查配置".into());
+        return Err("不支持的冠位职阶，请升级达·芬奇工房或检查配置".into());
     }
     entry.project = normalize_project(entry.project);
 
@@ -98,7 +98,7 @@ fn validate_options(value: &Value) -> Result<(), String> {
         ] {
             if let Some(option) = object.get(key).and_then(Value::as_str) {
                 if !choices.contains(&option) {
-                    return Err(format!("不支持的配置选项 {key}：{option}，请升级 Mash"));
+                    return Err(format!("不支持的配置选项 {key}：{option}，请升级达·芬奇工房"));
                 }
             }
         }
@@ -111,7 +111,7 @@ fn validate_options(value: &Value) -> Result<(), String> {
                     "SelectAddInfo" | "selectTreasureDeviceInfo" | "commandTypeSelfTreasureDevice"
                 )
             ) {
-                return Err("不支持的技能追加选择类型，请升级 Mash".into());
+                return Err("不支持的技能追加选择类型，请升级达·芬奇工房".into());
             }
         }
         for (key, max) in [
@@ -157,7 +157,7 @@ fn validate_options(value: &Value) -> Result<(), String> {
                 member.parse::<u8>().is_ok_and(|n| (1..=6).contains(&n))
                     && ["np", "buster", "arts", "quick", "all"].contains(&kind)
             }) {
-                return Err("不支持的出牌类型，请升级 Mash".into());
+                return Err("不支持的出牌类型，请升级达·芬奇工房".into());
             }
         }
         for value in object.values() {

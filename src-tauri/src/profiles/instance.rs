@@ -46,7 +46,7 @@ pub(crate) fn claim_application(
 
 fn queue_request(requests: &Path, profile: Option<Uuid>) -> Result<PathBuf, String> {
     let path = requests.join(format!("{}.json", Uuid::new_v4()));
-    write_json_atomic(&path, &OpenRequest { profile }, "Mash 窗口请求")?;
+    write_json_atomic(&path, &OpenRequest { profile }, "达·芬奇工房窗口请求")?;
     Ok(path)
 }
 
@@ -64,7 +64,7 @@ fn await_handoff(
     pending: &Path,
     deadline: Instant,
 ) -> Result<Option<ApplicationInstance>, String> {
-    let request_error = |error| format!("检查 Mash 窗口请求失败：{error}");
+    let request_error = |error| format!("检查达·芬奇工房窗口请求失败：{error}");
     loop {
         if !pending.try_exists().map_err(request_error)? {
             return Ok(None);
@@ -82,7 +82,7 @@ fn await_handoff(
             if !remove_request(pending).map_err(request_error)? {
                 return Ok(None);
             }
-            return Err("未能确认 Mash 窗口已打开，请检查现有窗口后重试".into());
+            return Err("未能确认达·芬奇工房窗口已打开，请检查现有窗口后重试".into());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -112,7 +112,7 @@ fn handle_open_requests(
             Err(error) => return Err(error),
         };
         let result = serde_json::from_slice::<OpenRequest>(&bytes)
-            .map_err(|error| format!("Mash 窗口请求格式无效：{error}"))
+            .map_err(|error| format!("达·芬奇工房窗口请求格式无效：{error}"))
             .and_then(|request| open(request.profile));
         match result {
             Err(error) if error == WINDOW_CLOSING => continue,
@@ -146,7 +146,7 @@ pub(crate) fn watch_application(
                     |profile| open_requested(&app, profile),
                     |error| report_open_error(&app, error, |_| {}),
                 ) {
-                    eprintln!("[profile] 读取 Mash 窗口请求队列失败：{error}");
+                    eprintln!("[profile] 读取达·芬奇工房窗口请求队列失败：{error}");
                 }
             })
             .await;

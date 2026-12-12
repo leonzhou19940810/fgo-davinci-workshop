@@ -65,7 +65,7 @@ impl DeviceOperation {
             Self::ConfigurePacketCapture => "Reqable 正在配置，请稍后重试".into(),
             Self::StartPacketCapture => "抓包正在启动，请稍后重试".into(),
             Self::StopPacketCapture => "抓包正在停止，请稍后重试".into(),
-            Self::UpdateApplication => "Mash 正在下载或安装更新，请稍后重试".into(),
+            Self::UpdateApplication => "达·芬奇工房正在下载或安装更新，请稍后重试".into(),
         }
     }
 }

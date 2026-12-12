@@ -119,7 +119,7 @@ export async function invokeSettingsMock<T>(cmd: string, args: InvokeArgs): Prom
       return null as T;
     }
     case "open_profile":
-      throw new Error("请在 Mash 桌面版打开账号窗口");
+      throw new Error("请在达·芬奇工房桌面版打开账号窗口");
     case "get_server":
       return devState.server as T;
     case "set_server":

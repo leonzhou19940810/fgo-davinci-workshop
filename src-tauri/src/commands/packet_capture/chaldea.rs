@@ -403,7 +403,7 @@ fn synchronize(
     state.edit(generation, |s| {
         s.phase = Phase::Waiting;
         s.message =
-            "正在等待登录数据。请在游戏内正常重新登录；Mash 不会重启游戏或修改登录状态。".into();
+            "正在等待登录数据。请在游戏内正常重新登录；达·芬奇工房不会重启游戏或修改登录状态。".into();
     });
     watch(
         app.clone(),

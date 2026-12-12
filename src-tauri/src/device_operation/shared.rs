@@ -32,7 +32,7 @@ impl SharedDevices {
         match lock.try_lock() {
             Ok(()) => Ok(lock),
             Err(TryLockError::WouldBlock) => {
-                Err("Mash 正在使用 ADB 设备，请先停止相关任务再重置连接".into())
+                Err("达·芬奇工房正在使用 ADB 设备，请先停止相关任务再重置连接".into())
             }
             Err(TryLockError::Error(error)) => Err(format!("锁定 ADB 操作失败：{error}")),
         }

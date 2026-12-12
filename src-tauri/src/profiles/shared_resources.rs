@@ -25,9 +25,9 @@ impl Resource {
 
     fn busy(self) -> &'static str {
         match self {
-            Self::Assets => "Mash 正在安装或更新素材，请稍后重试",
-            Self::Runtime => "Mash 正在安装或更新 CV 运行时，请稍后重试",
-            Self::Application => "Mash 正在安装应用更新，请稍后重试",
+            Self::Assets => "达·芬奇工房正在安装或更新素材，请稍后重试",
+            Self::Runtime => "达·芬奇工房正在安装或更新 CV 运行时，请稍后重试",
+            Self::Application => "达·芬奇工房正在安装应用更新，请稍后重试",
         }
     }
 

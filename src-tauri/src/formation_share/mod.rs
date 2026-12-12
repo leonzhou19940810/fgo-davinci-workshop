@@ -76,10 +76,10 @@ pub(crate) fn decode(text: &str) -> Result<Value, String> {
         .decode(text)
         .map_err(|_| "分享码不是完整有效的标准 Base64 文本".to_string())?;
     if packet.len() < HEADER_LEN || &packet[..4] != b"MASH" {
-        return Err("不是 Mash 编队分享码".into());
+        return Err("不是有效的达·芬奇工房 / Mash 编队分享码".into());
     }
     if packet[4] != CONTAINER_VERSION || packet[5] != GZIP {
-        return Err("不支持的分享码格式或压缩算法，请升级 Mash".into());
+        return Err("不支持的分享码格式或压缩算法，请升级达·芬奇工房".into());
     }
     let expected = u32::from_be_bytes(packet[6..10].try_into().unwrap()) as usize;
     if expected > MAX_JSON_BYTES {
@@ -100,14 +100,14 @@ pub(crate) fn decode(text: &str) -> Result<Value, String> {
     let envelope: Envelope =
         serde_json::from_value(strict.0).map_err(|error| format!("分享码协议结构错误：{error}"))?;
     if envelope.v != SCHEMA_VERSION {
-        return Err(format!("不支持的编队配置版本 {}，请升级 Mash", envelope.v));
+        return Err(format!("不支持的编队配置版本 {}，请升级达·芬奇工房", envelope.v));
     }
     if envelope
         .f
         .iter()
         .any(|feature| !SUPPORTED_FEATURES.contains(feature))
     {
-        return Err("编队使用当前版本不支持的功能，请升级 Mash".into());
+        return Err("编队使用当前版本不支持的功能，请升级达·芬奇工房".into());
     }
     let entry = wire::unpack(envelope.c)?;
     if wire::required_features(&entry)

@@ -52,7 +52,7 @@ impl BattleRunPermission {
     fn start<T>(&self, start: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let allowed = self.0.lock().map_err(|error| error.to_string())?;
         if !*allowed {
-            return Err("请在 Mash 的 MCP 设置中打开「允许运行项目」".into());
+            return Err("请在达·芬奇工房的 MCP 设置中打开「允许运行项目」".into());
         }
         // Hold the permission until the runner accepts the start. Revocation then
         // takes effect before any further start, including already queued requests.
@@ -199,7 +199,7 @@ mod tests {
     fn existing_tool_handlers_use_the_current_battle_permission() {
         let permission = Arc::new(BattleRunPermission(Mutex::new(false)));
         let handler_permission = Arc::clone(&permission);
-        let denied = "请在 Mash 的 MCP 设置中打开「允许运行项目」";
+        let denied = "请在达·芬奇工房的 MCP 设置中打开「允许运行项目」";
         let start = || Ok("started");
         assert_eq!(handler_permission.start(start), Err(denied.into()));
         permission.set_allowed(true).unwrap();

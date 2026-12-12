@@ -131,7 +131,7 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
       return { active: false, phase: "idle", message: "", warnings: [], compatibility: null, snapshot: null } satisfies ChaldeaWorkspace as T;
     case "sync_chaldea":
     case "cancel_chaldea_sync":
-      throw new Error("请在 Mash 桌面端连接模拟器后同步迦勒底");
+      throw new Error("请在达·芬奇工房桌面端连接模拟器后同步迦勒底");
     case "run_startup_migration":
       return { migrated: false, from: null, to: "/dev/mash-app-data" } as T;
     case "get_servants":

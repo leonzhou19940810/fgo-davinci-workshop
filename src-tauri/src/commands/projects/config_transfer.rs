@@ -576,7 +576,7 @@ pub(crate) async fn pick_config_import_file(
 ) -> Result<Option<String>, String> {
     let picked = app
         .file_dialog()
-        .add_filter("Mash 配置", &["zip", "json"])
+        .add_filter("达·芬奇工房 / Mash 配置", &["zip", "json"])
         .set_title("选择配置文件")
         .blocking_pick_file();
     let Some(path) = picked else {

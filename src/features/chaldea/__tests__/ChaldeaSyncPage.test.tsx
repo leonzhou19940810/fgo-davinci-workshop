@@ -40,7 +40,7 @@ it("opens and closes instructions without starting sync or discovering devices",
   expect(instructions).not.toBeVisible();
   await user.click(screen.getByText("使用说明"));
   expect(instructions).toBeVisible();
-  expect(instructions).toHaveTextContent("先等 Mash 显示「等待登录」");
+  expect(instructions).toHaveTextContent("先等达·芬奇工房显示「等待登录」");
   expect(instructions).toHaveTextContent("Android 版");
   expect(screen.getByRole("button", { name: "同步迦勒底" })).toBeEnabled();
   await user.click(screen.getByText("使用说明"));

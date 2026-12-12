@@ -430,7 +430,7 @@ describe("SettingsPage", () => {
 
     const modeSelect = await screen.findByRole("combobox", { name: "宝具识别" });
     expect(modeSelect).toHaveTextContent("指令卡识别");
-    expect(screen.getByText("控制 Mash 使用的宝具状态识别方式"))
+    expect(screen.getByText("控制达·芬奇工房使用的宝具状态识别方式"))
       .toBeInTheDocument();
 
     await user.click(modeSelect);

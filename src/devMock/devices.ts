@@ -15,7 +15,7 @@ function deviceResolutionStatus(): DeviceResolutionStatus {
 export async function invokeDevicesMock<T>(cmd: string, args: InvokeArgs): Promise<T> {
   switch (cmd) {
     case "get_window_chrome":
-      return { customTitlebar: true, maximized: false, title: "Mash", version: "预览" } as T;
+      return { customTitlebar: true, maximized: false, title: "达·芬奇工房", version: "预览" } as T;
     case "window_chrome_action":
       return undefined as T;
     case "check_adb":
@@ -31,7 +31,7 @@ export async function invokeDevicesMock<T>(cmd: string, args: InvokeArgs): Promi
     case "setup_packet_capture":
     case "stop_packet_capture":
     case "start_packet_capture":
-      throw new Error("请在 Mash 桌面端连接设备后执行此操作");
+      throw new Error("请在达·芬奇工房桌面端连接设备后执行此操作");
     case "get_packet_capture_workspace":
       return { capture: { phase: "idle", serial: null, message: "", warnings: [], retryAfterMs: 1000 }, history: { records: [], defaultRecordId: null } } satisfies PacketCaptureWorkspace as T;
     case "select_packet_capture_record":

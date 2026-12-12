@@ -191,7 +191,7 @@ impl ProfileWindows {
         let root = crate::paths::app_data_dir(app);
         let lease = claim(&root, profile.id)?.ok_or_else(|| {
             format!(
-                "账号配置「{}」正由另一个 Mash 进程使用，请关闭对应窗口后重试",
+                "账号配置「{}」正由另一个达·芬奇工房进程使用，请关闭对应窗口后重试",
                 profile.name
             )
         })?;
@@ -398,7 +398,7 @@ pub(crate) fn report_open_error(
     eprintln!("[profile] {error}");
     app.dialog()
         .message(error)
-        .title("打开 Mash 窗口失败")
+        .title("打开达·芬奇工房窗口失败")
         .show(on_close);
 }
 

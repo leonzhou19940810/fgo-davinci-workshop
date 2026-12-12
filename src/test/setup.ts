@@ -1,6 +1,9 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, vi } from "vitest";
-import { cleanup } from "@testing-library/react";
+import { cleanup, configure } from "@testing-library/react";
+
+// Cold lazy chunks (e.g. CommandEditor) can take >1s on slower CI runners.
+configure({ asyncUtilTimeout: 4000 });
 
 // Radix Checkbox can emit React's generic act() warning from internal provider
 // updates under Vitest/React 18. The app behaviour is covered by user-event

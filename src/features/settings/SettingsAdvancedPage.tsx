@@ -264,7 +264,7 @@ export function SettingsAdvancedPage({ active }: { active: boolean }) {
           <Text size="2" color="gray">次</Text>
           <DiamondSwitch checked={timeoutEnabled} onCheckedChange={toggleTimeoutLimit} disabled={saving} aria-label="画面识别超时" />
         </SettingsRow>
-        <SettingsRow label="宝具识别" description="控制 Mash 使用的宝具状态识别方式"
+        <SettingsRow label="宝具识别" description="控制达·芬奇工房使用的宝具状态识别方式"
           help={mode === "gaugeBeforeAttack" && <Text size="1" color="orange">当前模式宝具条可能被从者台词遮挡，请在设置中关闭台词</Text>}>
           <Select.Root value={mode} onValueChange={(value) => void saveMode(value as NoblePhantasmDetectionMode)} disabled={saving}>
             <Select.Trigger aria-label="宝具识别" className="recognition-mode-select" />
