@@ -43,18 +43,69 @@ fn app_ui_settings_round_trip_battle_start_panel() {
 }
 
 #[test]
-fn app_color_theme_preserves_legacy_preferences_and_defaults_to_violet() {
+fn app_color_theme_preserves_legacy_preferences_and_defaults_to_blue() {
     let settings: AppUiSettings = serde_json::from_str(
         r#"{"activeProjectId":"existing-project","theme":"dark","battleStartPanel":"runStatus"}"#,
     )
     .unwrap();
-    assert_eq!(settings.color_theme, crate::paths::AppColorTheme::Violet);
+    assert_eq!(settings.color_theme, crate::paths::AppColorTheme::Blue);
+    assert!(settings.show_workshop_companion);
     assert_eq!(
         settings.active_project_id.as_deref(),
         Some("existing-project")
     );
     assert_eq!(settings.theme.as_deref(), Some("dark"));
     assert_eq!(settings.battle_start_panel, BattleStartPanel::RunStatus);
+}
+
+#[test]
+fn project_settings_home_onboarding_is_visible_for_new_and_legacy_profiles() {
+    assert!(!AppUiSettings::default().home_onboarding_dismissed);
+    let legacy: AppUiSettings =
+        serde_json::from_str(r#"{"theme":"dark","showWorkshopCompanion":false}"#).unwrap();
+    assert!(!legacy.home_onboarding_dismissed);
+    assert!(!legacy.show_workshop_companion);
+    assert_eq!(legacy.theme.as_deref(), Some("dark"));
+}
+
+#[test]
+fn project_settings_home_onboarding_dismissal_round_trips_per_profile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = tmp.path().join("first.json");
+    let second = tmp.path().join("second.json");
+    write_app_ui_settings_to_path(&second, &AppUiSettings::default()).unwrap();
+    for dismissed in [true, false] {
+        let mut settings = read_app_ui_settings_from_path(&first).unwrap();
+        settings.home_onboarding_dismissed = dismissed;
+        write_app_ui_settings_to_path(&first, &settings).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&first).unwrap()).unwrap();
+        assert_eq!(json["homeOnboardingDismissed"], dismissed);
+        let saved = read_app_ui_settings_from_path(&first).unwrap();
+        assert_eq!(saved.home_onboarding_dismissed, dismissed);
+        let other = read_app_ui_settings_from_path(&second).unwrap();
+        assert!(!other.home_onboarding_dismissed);
+    }
+}
+
+#[test]
+fn workshop_companion_defaults_on_and_preserves_explicit_preferences() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("app_ui_settings.json");
+    let mut settings = read_app_ui_settings_from_path(&path).unwrap();
+    assert!(settings.show_workshop_companion);
+    assert_eq!(settings.color_theme, crate::paths::AppColorTheme::Blue);
+    settings.color_theme = crate::paths::AppColorTheme::Violet;
+    for visible in [false, true] {
+        settings.show_workshop_companion = visible;
+        write_app_ui_settings_to_path(&path, &settings).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(json["showWorkshopCompanion"], visible);
+        let saved = read_app_ui_settings_from_path(&path).unwrap();
+        assert_eq!(saved.show_workshop_companion, visible);
+        assert_eq!(saved.color_theme, crate::paths::AppColorTheme::Violet);
+    }
 }
 
 #[test]

@@ -91,6 +91,7 @@ vi.mock("@tauri-apps/api/event", () => ({
   emit: vi.fn(async () => {}),
 }));
 
+const homeSettingsMock = vi.hoisted(() => ({ onboardingDismissed: false }));
 const servantPickerMock = vi.hoisted(() => ({
   layout: "list" as "list" | "grid",
   gridSize: "medium" as "small" | "medium" | "large",
@@ -139,9 +140,20 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "set_app_theme":
         return null;
       case "get_app_color_theme":
-        return "violet";
+        return "blue";
       case "set_app_color_theme":
-        return args?.value ?? "violet";
+        return args?.value ?? "blue";
+      case "get_automation_status":
+        return { status: "idle" };
+      case "get_home_onboarding_dismissed":
+        return homeSettingsMock.onboardingDismissed;
+      case "set_home_onboarding_dismissed":
+        homeSettingsMock.onboardingDismissed = args?.value === true;
+        return homeSettingsMock.onboardingDismissed;
+      case "get_show_workshop_companion":
+        return true;
+      case "set_show_workshop_companion":
+        return args?.value;
       case "get_mystic_code_gender":
         return "female";
       case "set_mystic_code_gender":
@@ -358,6 +370,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 // into the next can't mask a real regression.
 afterEach(() => {
   cleanup();
+  homeSettingsMock.onboardingDismissed = false;
   servantPickerMock.layout = "list";
   servantPickerMock.gridSize = "medium";
   vi.clearAllMocks();

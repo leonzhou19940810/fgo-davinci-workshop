@@ -22,6 +22,8 @@ import { buildProjectRunConfig } from "./features/battle/projectRunConfig";
 import { useChaldeaAccountSnapshot } from "./features/chaldea/useChaldeaAccountSnapshot";
 import { DeviceResolutionDialog } from "./features/device-resolution/DeviceResolutionDialog";
 import { HomePage } from "./features/home/HomePage";
+import { WorkshopTopNav } from "./features/navigation/WorkshopTopNav";
+import type { WorkshopCompanionSettings } from "./features/settings/SettingsBasicPage";
 import { ProjectBar } from "./features/projects/ProjectBar";
 import { ProjectSettingsDialog } from "./features/projects/ProjectSettingsDialog";
 import { PendingProjectWrites } from "./features/projects/pendingProjectWrites";
@@ -90,16 +92,19 @@ function App({
   colorThemeError,
   onColorThemeReload,
   onColorThemeChange,
+  showWorkshopCompanion = true,
+  onShowWorkshopCompanionChange,
   mysticCodeGender = "female",
   onMysticCodeGenderChange = () => { },
   startupReady = true
-}: AppProps) {
+}: AppProps & WorkshopCompanionSettings) {
   const projectWrites = useRef(new PendingProjectWrites());
   const beforeFormationShare = useCallback(async (projectId: string) => {
     await waitForThresholdWrites(projectThresholdScope(projectId));
     await projectWrites.current.wait(projectId);
   }, []);
   const [commandBusy, setCommandBusy] = useState(false);
+  const [taskBusy, setTaskBusy] = useState(false);
   const [navigationLocked, setNavigationLocked] = useState(false);
   const navigationLocksRef = useRef({ packetCapture: false, resources: false });
   const handlePacketCaptureNavigationLockChange = useCallback((locked: boolean) => {
@@ -114,10 +119,31 @@ function App({
     navigationLocksRef.current.packetCapture || navigationLocksRef.current.resources
   ), []);
   const [emberQuery, setEmberQuery] = useState<string>();
-  const [questGuideInitialChapterClear, setQuestGuideInitialChapterClear] = useState(false);
+  const [chapterClearRequest, setChapterClearRequest] = useState(0);
   const [emberContinuation, setEmberContinuation] = useState<EmberContinuationDraft>();
-  const [view, setView] = useState<View>("team");
+  const [view, setView] = useState<View>("home");
   const [server, setServer] = useState<Server | null>(null);
+  const handleServerChange = useCallback((next: Server) => {
+    setServer(next);
+    if (next !== "CN") {
+      setView(current => current === "questGuide" || current === "scheduler" ? "home" : current);
+    }
+  }, []);
+
+  const openChapterClear = () => {
+    setEmberQuery(undefined);
+    setEmberContinuation(undefined);
+    // Re-entering from the search tab must also select chapter clear.
+    setChapterClearRequest(request => request + 1);
+    setView("questGuide");
+  };
+
+  const openQuestSearch = (query?: string, draft?: EmberContinuationDraft) => {
+    setChapterClearRequest(0);
+    setEmberQuery(query);
+    setEmberContinuation(draft);
+    setView("questGuide");
+  };
   const [homeMasterFigureId, setHomeMasterFigureId] = useState(470);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const handleOpenPacketCapture = useCallback(() => {
@@ -150,6 +176,7 @@ function App({
   const [operationLogs, setOperationLogs] = useState<OperationLogEntry[]>([]);
   const [bottomPanel, setBottomPanel] = useState<BattleStartPanel | "updateLog">("none");
   const [battleRunStatus, setBattleRunStatus] = useState<BattleRunStatus | null>(null);
+  const topNavigationLocked = navigationLocked || taskBusy || commandBusy || isBattleRunActive(battleRunStatus);
   const [battleDailyStatistics, setBattleDailyStatistics] =
     useState<BattleDailyStatistics | null>(null);
   const [skillEditorLayout, setSkillEditorLayout] = useState<SkillEditorLayout>("guided");
@@ -445,6 +472,21 @@ function App({
         composition={setupReady && !settingsOpen && view === "home" ? "home" : "observatory"}
         density={!setupReady || settingsOpen || view === "command" ? "minimal" : "observatory"}
       />
+      {setupReady && !settingsOpen && (
+        <WorkshopTopNav
+          view={view}
+          server={server}
+          navigationLocked={topNavigationLocked}
+          settingsLocked={navigationLocked}
+          onNavigate={destination => {
+            if (topNavigationLocked || isNavigationLocked()) return;
+            if (view === "chaldea" && destination !== "chaldea") void refreshAccountSnapshot();
+            if (destination === "questGuide") openChapterClear();
+            else setView(destination);
+          }}
+          onOpenSettings={handleOpenSettings}
+        />
+      )}
       <Flex className="app-container">
         <Box className="main-content">
           {settingsOpen && (
@@ -463,6 +505,8 @@ function App({
                   onProjectsImported={handleProjectsImported}
                   onBattleStartPanelChange={setBattleStartPanel}
                   onSkillEditorLayoutChange={setSkillEditorLayout}
+                  showWorkshopCompanion={showWorkshopCompanion}
+                  onShowWorkshopCompanionChange={onShowWorkshopCompanionChange}
                   colorTheme={colorTheme}
                   colorThemeError={colorThemeError}
                   onColorThemeReload={onColorThemeReload}
@@ -503,6 +547,12 @@ function App({
               !settingsOpen && <SetupPage onReady={handleSetupReady} onExitBlockedChange={handleResourcesNavigationLockChange} onOpenChaldea={() => setView("chaldea")} />
             ) : view === "home" ? (
               <HomePage
+                server={server}
+                teamName={activeProject?.name}
+                battleRunStatus={battleRunStatus}
+                battleDailyStatistics={battleDailyStatistics}
+                showWorkshopCompanion={showWorkshopCompanion}
+                onOpenChapterClear={server === "CN" ? openChapterClear : undefined}
                 mysticCodes={mysticCodes}
                 figureId={homeMasterFigureId}
                 gender={mysticCodeGender}
@@ -518,9 +568,9 @@ function App({
                 onOpenRankUpQuest={handleOpenRankUpQuest}
                 onNavigateBond={server === "CN" ? () => invoke<void>("open_cn_bond_limit") : undefined}
                 onNavigateEnhancement={server === "CN" ? () => invoke<void>("open_cn_servant_enhancement") : undefined}
-                onContinueEmber={server === "CN" ? (draft, questClass) => { setQuestGuideInitialChapterClear(false); setEmberContinuation(draft); setEmberQuery(questClass); setView("questGuide"); } : undefined}
-                onOpenEmberQuests={server === "CN" ? questClass => { setQuestGuideInitialChapterClear(false); setEmberQuery(questClass); setView("questGuide"); } : undefined}
-                onOpenQuestGuide={server === "CN" ? () => { setQuestGuideInitialChapterClear(false); setEmberQuery(undefined); setView("questGuide"); } : undefined}
+                onContinueEmber={server === "CN" ? (draft, questClass) => openQuestSearch(questClass, draft) : undefined}
+                onOpenEmberQuests={server === "CN" ? questClass => openQuestSearch(questClass) : undefined}
+                onOpenQuestGuide={server === "CN" ? () => openQuestSearch() : undefined}
                 onOpenScheduler={server === "CN" ? () => setView("scheduler") : undefined}
                 onOpenInterlude={() => setView("interlude")}
                 onOpenChaldea={() => setView("chaldea")}
@@ -534,10 +584,9 @@ function App({
               />
             ) : view === "questGuide" && server === "CN" ? (
               <QuestGuide
-                key={questGuideInitialChapterClear ? "chapter-clear" : "search"}
+                chapterClearRequest={chapterClearRequest}
                 onBack={handleOpenHome}
                 emberQuery={emberQuery}
-                initialChapterClear={questGuideInitialChapterClear}
                 accountSnapshot={accountSnapshot}
                 onOpenChaldea={() => setView("chaldea")}
                 onEditTeam={handleBackToTeam}
@@ -604,6 +653,7 @@ function App({
               />
             ) : (view === "rankUpQuest" && featureToggles.rankUpQuest) || view === "interlude" ? (
               <RankUpQuestPage
+                onNavigationLockChange={setTaskBusy}
                 {...sharedProjectBarProps}
                 key={view}
                 interlude={view === "interlude"}
@@ -615,6 +665,7 @@ function App({
               />
             ) : view === "enhancement" && featureToggles.servantEnhancement ? (
               <EnhancementPage
+                onNavigationLockChange={setTaskBusy}
                 servants={servants}
                 onBack={handleBackToConfig}
                 onAutomationStart={handleAutomationStart}
@@ -623,6 +674,7 @@ function App({
             ) : view === "craftEssenceEnhancement" &&
               featureToggles.craftEssenceEnhancement ? (
               <CraftEssenceEnhancementPage
+                onNavigationLockChange={setTaskBusy}
                 onBack={handleOpenHome}
                 onAutomationStart={handleStandaloneAutomationStart}
                 onLogEntry={appendOperationLog}
@@ -630,12 +682,13 @@ function App({
             ) : view === "friendPointSummon" &&
               featureToggles.friendPointSummon ? (
               <FriendPointSummonPage
+                onNavigationLockChange={setTaskBusy}
                 onBack={handleOpenHome}
                 onAutomationStart={handleStandaloneAutomationStart}
                 onLogEntry={appendOperationLog}
               />
             ) : view === "lotteryDraw" ? (
-              <LotteryDrawPage onBack={handleOpenHome} />
+              <LotteryDrawPage onBack={handleOpenHome} onNavigationLockChange={setTaskBusy} />
             ) : view === "debug" && featureToggles.cvDebug ? (
               <DebugPage
                 onBack={handleBackToConfig}
@@ -659,7 +712,7 @@ function App({
                     { label: "出击", enter: handleGotoRunSettings, disabled: !activeProject || commandBusy },
                     ...(server === "CN" ? [
                       { label: "自动调度台", enter: () => setView("scheduler") },
-                      { label: "国服关卡资料", enter: () => { setQuestGuideInitialChapterClear(false); setEmberQuery(undefined); setView("questGuide"); } },
+                      { label: "国服关卡资料", enter: () => openQuestSearch() },
                     ] : []),
                     { label: "同步迦勒底", enter: () => setView("chaldea") },
                     { label: "奖池抽取", enter: () => setView("lotteryDraw") },
@@ -802,16 +855,13 @@ function App({
       <Box className="app-status-dock">
         {server === "CN" && setupReady && (
           <WorkflowDock
-            onOpenChapterClear={() => {
-              setQuestGuideInitialChapterClear(true);
-              setView("questGuide");
-            }}
+            onOpenChapterClear={openChapterClear}
             onOpenScheduler={() => setView("scheduler")}
             hideSchedulerCard={view === "scheduler"}
           />
         )}
         <StatusBar
-          onServerChange={setServer}
+          onServerChange={handleServerChange}
           navigationDisabled={navigationLocked}
           onOpenSettings={handleOpenSettings}
           onOpenDebug={featureToggles.cvDebug ? handleOpenDebug : undefined}

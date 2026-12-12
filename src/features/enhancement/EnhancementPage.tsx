@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Box, Button, Flex, Text } from "@radix-ui/themes";
 import { ChevronLeftIcon } from "@radix-ui/react-icons";
 import { invoke, listen } from "../../tauri";
@@ -21,6 +21,7 @@ interface LogEntry {
 interface EnhancementPageProps {
   servants: Servant[];
   onBack: () => void;
+  onNavigationLockChange?: (locked: boolean) => void;
   onAutomationStart?: () => void;
   onLogEntry?: (message: string) => void;
 }
@@ -35,6 +36,7 @@ function timestamp(): string {
 export function EnhancementPage({
   servants,
   onBack,
+  onNavigationLockChange,
   onAutomationStart,
   onLogEntry,
 }: EnhancementPageProps) {
@@ -46,6 +48,12 @@ export function EnhancementPage({
   const [currentScreen, setCurrentScreen] = useState("");
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const logEndRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    if (!running || !onNavigationLockChange) return;
+    onNavigationLockChange(true);
+    return () => onNavigationLockChange(false);
+  }, [running, onNavigationLockChange]);
 
   useEffect(() => {
     const unlisten = listen<EnhancementEvent>(

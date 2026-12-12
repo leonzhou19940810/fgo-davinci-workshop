@@ -9,6 +9,11 @@ import type { Project } from "../../types/project";
 import type { SelfCheckStatus } from "../../types/selfCheck";
 
 
+export async function openFormation(user = userEvent.setup()) {
+  const navigation = await screen.findByRole("navigation", { name: "工坊导航" });
+  await user.click(within(navigation).getByRole("button", { name: "编队出击" }));
+}
+
 export async function revealSettings(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole("button", { name: "管理账号配置" }));
   return within(screen.getByRole("dialog", { name: "账号配置" })).getByRole("button", { name: "设置" });
@@ -57,12 +62,15 @@ export function installAppMock(
     catalogError?: string;
     battleStartPanel?: "operationLog" | "runStatus" | "none";
     projectList?: Project[];
+    server?: "JP" | "CN";
     serverChangeError?: string;
     beginApplicationUpdate?: () => Promise<void>;
     shouldCheckUpdatesToday?: boolean;
   } = {},
 ) {
-  mockInvoke(async (cmd: string) => {
+  let showWorkshopCompanion = true;
+  let homeOnboardingDismissed = false;
+  mockInvoke(async (cmd: string, args) => {
     switch (cmd) {
       case "get_packet_capture_workspace":
         return { capture: { phase: "idle", serial: null, message: "", warnings: [], retryAfterMs: 1000 }, history: { records: [], defaultRecordId: null } };
@@ -94,6 +102,24 @@ export function installAppMock(
         return savedActiveProjectId;
       case "get_battle_start_panel":
         return options.battleStartPanel ?? "operationLog";
+      case "list_cn_free_chapters":
+        return { chapters: [], updated: 0 };
+      case "list_cn_main_interludes":
+        return { chapters: [], updated: 0 };
+      case "get_app_color_theme":
+        return "blue";
+      case "get_automation_status":
+        return { status: "idle" };
+      case "get_show_workshop_companion":
+        return showWorkshopCompanion;
+      case "set_show_workshop_companion":
+        showWorkshopCompanion = args?.value === true;
+        return showWorkshopCompanion;
+      case "get_home_onboarding_dismissed":
+        return homeOnboardingDismissed;
+      case "set_home_onboarding_dismissed":
+        homeOnboardingDismissed = args?.value === true;
+        return homeOnboardingDismissed;
       case "get_home_master_figure_id":
         return 470;
       case "check_adb":
@@ -106,7 +132,7 @@ export function installAppMock(
           effectiveSize: { width: 720, height: 1280 },
         };
       case "get_server":
-        return "JP";
+        return options.server ?? "JP";
       case "set_server":
         if (options.serverChangeError) throw new Error(options.serverChangeError);
         return null;

@@ -4,7 +4,12 @@ import { invokeProjectsMock } from "./devMock/projects";
 import { invokeResourcesMock } from "./devMock/resources";
 import { invokeSettingsMock } from "./devMock/settings";
 import type { InvokeArgs } from "./devMock/shared";
+import { devState } from "./devMock/state";
 import { invokeWorkflowsMock } from "./devMock/workflows";
+
+devState.appColorTheme = "blue";
+let showWorkshopCompanion = true;
+let homeOnboardingDismissed = false;
 
 async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promise<T> {
   switch (cmd) {
@@ -39,6 +44,26 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "preview_config_import":
     case "import_configurations":
       return invokeProjectsMock<T>(cmd, args);
+    case "get_battle_daily_statistics":
+      return null as T;
+    case "get_automation_status":
+    case "get_enhancement_automation_status":
+    case "get_craft_essence_enhancement_automation_status":
+    case "get_friend_point_summon_automation_status":
+    case "get_lottery_draw_status":
+      return { status: "idle" } as T;
+    case "get_show_workshop_companion":
+      return showWorkshopCompanion as T;
+    case "set_show_workshop_companion":
+      if (typeof args.value !== "boolean") throw new Error("无效的工坊伴侣设置");
+      showWorkshopCompanion = args.value;
+      return showWorkshopCompanion as T;
+    case "get_home_onboarding_dismissed":
+      return homeOnboardingDismissed as T;
+    case "set_home_onboarding_dismissed":
+      if (typeof args.value !== "boolean") throw new Error("无效的新手引导设置");
+      homeOnboardingDismissed = args.value;
+      return homeOnboardingDismissed as T;
     case "get_app_theme":
     case "set_app_theme":
     case "get_app_color_theme":

@@ -68,7 +68,7 @@ describe("SettingsBasicPage", () => {
   });
 
   it.each([
-    ["blue", "蓝色"], ["violet", "紫色"], ["gold", "香槟金"],
+    ["blue", "琉璃蓝"], ["violet", "星象紫"], ["gold", "香槟金"],
   ] as const)("offers the %s theme in settings", async (value, label) => {
     vi.mocked(invoke).mockImplementation(async (command) => {
       if (command === "get_recognition_settings") return SETTINGS;
@@ -83,7 +83,7 @@ describe("SettingsBasicPage", () => {
       expect(change).toHaveBeenCalledWith(value);
       expect(await screen.findByText("已保存")).toBeInTheDocument();
     } else {
-      expect(screen.getByRole("combobox", { name: "主题" })).toHaveTextContent("紫色");
+      expect(screen.getByRole("combobox", { name: "主题" })).toHaveTextContent("星象紫");
     }
   });
 
@@ -100,7 +100,26 @@ describe("SettingsBasicPage", () => {
     await act(async () => { fail(new Error("无法保存界面设置")); });
     expect(await screen.findByText("Error: 无法保存界面设置")).toBeInTheDocument();
     expect(select).not.toBeDisabled();
-    expect(select).toHaveTextContent("紫色");
+    expect(select).toHaveTextContent("星象紫");
+  });
+
+  it("keeps the companion enabled on save failure and allows a retry in Appearance", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd) => cmd === "get_recognition_settings" ? SETTINGS : null);
+    const change = vi.fn().mockRejectedValueOnce(new Error("无法保存插画设置")).mockResolvedValueOnce(undefined);
+    const user = userEvent.setup();
+    const { rerender } = renderWithTheme(<SettingsBasicPage active onShowWorkshopCompanionChange={change} />);
+    const toggle = within(screen.getByRole("region", { name: "外观" })).getByRole("switch", { name: "工坊伴侣插画" });
+    expect(toggle).toBeChecked();
+    await user.click(toggle);
+    expect(await screen.findByText("Error: 无法保存插画设置")).toBeVisible();
+    expect(toggle).toBeChecked();
+    await user.click(toggle);
+    expect(change).toHaveBeenLastCalledWith(false);
+    expect(await screen.findByText("已保存")).toBeVisible();
+    rerender(<SettingsBasicPage active showWorkshopCompanion={false} onShowWorkshopCompanionChange={change} />);
+    expect(toggle).not.toBeChecked();
+    await user.click(toggle);
+    expect(change).toHaveBeenLastCalledWith(true);
   });
 
   it("shows the Mystic Code gender setting", async () => {

@@ -369,7 +369,7 @@ export type QuestGuideProjectBarProps = Omit<ComponentProps<typeof ProjectBar>, 
 export function QuestGuide({
   onBack,
   emberQuery,
-  initialChapterClear = false,
+  chapterClearRequest = 0,
   farm,
   chapterClear,
   accountSnapshot = null,
@@ -379,7 +379,7 @@ export function QuestGuide({
 }: {
   onBack: () => void;
   emberQuery?: string;
-  initialChapterClear?: boolean;
+  chapterClearRequest?: number;
   farm?: EmberFarm;
   chapterClear?: ChapterClearStart;
   accountSnapshot?: ChaldeaAccountSnapshot | null;
@@ -388,8 +388,23 @@ export function QuestGuide({
   projectBar?: QuestGuideProjectBarProps;
 }) {
   const [activeTab, setActiveTab] = useState<"search" | "chapterClear">(
-    initialChapterClear ? "chapterClear" : "search",
+    chapterClearRequest > 0 ? "chapterClear" : "search",
   );
+  const [chapterClearOpened, setChapterClearOpened] = useState(chapterClearRequest > 0);
+
+  function selectTab(tab: string) {
+    if (tab === "chapterClear") {
+      setChapterClearOpened(true);
+      setActiveTab("chapterClear");
+    } else {
+      setActiveTab("search");
+    }
+  }
+
+  useEffect(() => {
+    if (chapterClearRequest > 0) selectTab("chapterClear");
+  }, [chapterClearRequest]);
+
   const [chapterClearLocked, setChapterClearLocked] = useState(false);
   const [query, setQuery] = useState(emberQuery ?? "");
   const [kind, setKind] = useState(emberQuery === undefined ? "all" : "ember");
@@ -439,12 +454,12 @@ export function QuestGuide({
   return (
     <main className="main-content-inner workspace-page quest-guide">
       <PageHeader title="国服关卡资料" english="QUEST GUIDE" onBack={onBack}>
-        {projectBar && <ProjectBar {...projectBar} headerStyle disabled={chapterClearLocked} />}
+        {projectBar && <ProjectBar {...projectBar} headerStyle disabled={activeTab === "chapterClear" && chapterClearLocked} />}
       </PageHeader>
       <section className="quest-guide-body">
         <Tabs.Root
           value={activeTab}
-          onValueChange={v => setActiveTab(v as "search" | "chapterClear")}
+          onValueChange={selectTab}
           className="quest-guide-tabs"
         >
           <Tabs.List aria-label="国服关卡模式">
@@ -547,7 +562,12 @@ export function QuestGuide({
               ))}
             </Box>
           </Tabs.Content>
-          <Tabs.Content value="chapterClear" className="quest-guide-tab-panel quest-guide-tab-panel--chapter-clear">
+          <Tabs.Content
+            value="chapterClear"
+            forceMount={chapterClearOpened || undefined}
+            hidden={activeTab !== "chapterClear"}
+            className="quest-guide-tab-panel quest-guide-tab-panel--chapter-clear"
+          >
             <ChapterClearPanel
               start={chapterClear}
               onEditTeam={onEditTeam}

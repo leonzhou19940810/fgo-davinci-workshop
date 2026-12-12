@@ -1,8 +1,11 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderWithTheme } from "../../../test/renderWithTheme";
 import type { MysticCode } from "../../../types/mysticCode";
+import { invoke } from "@tauri-apps/api/core";
+import { snapshot } from "../../chaldea/__tests__/fixtures";
+import { EMPTY_AP_RECOVERY_USAGE } from "../../../types/battleRunStatus";
 import { HomePage } from "../HomePage";
 
 const codes: MysticCode[] = [470, 20].map((id) => ({
@@ -41,13 +44,18 @@ function renderHome(overrides: Partial<React.ComponentProps<typeof HomePage>> = 
 }
 
 describe("HomePage", () => {
+  const original = vi.mocked(invoke).getMockImplementation()!;
+  afterEach(() => {
+    vi.mocked(invoke).mockImplementation(original);
+  });
+
   it("only opens the servant enhancement menu on request and can retry on failure", async () => {
     const navigate = vi.fn().mockRejectedValueOnce("未识别到下一步").mockResolvedValueOnce(undefined);
     const startCe = vi.fn();
     const user = userEvent.setup();
     renderHome({ onNavigateEnhancement: navigate, onOpenCraftEssenceEnhancement: startCe });
-    await user.click(screen.getByRole("button", { name: "养成与强化" }));
     const button = screen.getByRole("button", { name: "前往从者强化" });
+    expect(await screen.findByText("空闲中")).toBeVisible();
     expect(navigate).not.toHaveBeenCalled();
     await user.click(button);
     expect(await screen.findByText("未识别到下一步")).toBeVisible();
@@ -63,111 +71,200 @@ describe("HomePage", () => {
     const user = userEvent.setup();
     renderHome({ onNavigateEnhancement: enhance, onNavigateBond: bond });
     expect(bond).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "养成与强化" }));
     await user.click(screen.getByRole("button", { name: "梦火" }));
     expect(await screen.findByText("已到达牵绊等级上限开放的从者选择页")).toBeVisible();
     expect(enhance).not.toHaveBeenCalled();
     expect(bond).toHaveBeenCalledOnce();
   });
 
-  it("renders four unified top-level task cards with continuous numbering and routes CN growth cards", async () => {
-    const onOpenChaldea = vi.fn();
-    const onOpenQuestGuide = vi.fn();
+  it("shows real CN progress, device and team steps, resources and today's runs", async () => {
+    vi.mocked(invoke).mockImplementation(async command => {
+      if (command === "check_adb") return { connected: true, deviceName: "device" };
+      if (command === "get_cn_zero_ap_queue_preset") return { totalQuests: 173, claimedQuests: 16 };
+      if (command === "get_cn_active_workflows") return { chapterClear: { stage: "paused" } };
+      if (command === "get_account_resource_counts") return {
+        status: "available", server: "CN", counts: { gold: 0, saintQuartz: 47 },
+      };
+      return null;
+    });
+    const clear = vi.fn();
+    const team = vi.fn();
     const user = userEvent.setup();
     renderHome({
-      onNavigateEnhancement: vi.fn(),
-      onNavigateBond: vi.fn(),
-      onOpenEmberQuests: vi.fn(),
-      onOpenChaldea,
-      onOpenQuestGuide,
+      server: "CN", teamName: "周回一队", onOpenChapterClear: clear, onOpenTeam: team,
+      accountSnapshot: snapshot,
+      battleDailyStatistics: { dayStartMs: 0, calculatedAtMs: 0, durationMs: 0, apRecoveryUsage: EMPTY_AP_RECOVERY_USAGE, completedRuns: 5 },
     });
-    const nav = within(screen.getByRole("navigation", { name: "主页菜单" }));
-    const topCards = nav.getAllByRole("button");
-    expect(topCards.map((card) => card.getAttribute("aria-label"))).toEqual([
-      "战斗",
-      "养成与强化",
-      "迦勒底数据",
-      "工具",
-    ]);
-    expect(topCards.map((card) => card.querySelector(".home-action-number")?.textContent)).toEqual([
-      "01", "02", "03", "04",
-    ]);
-    await user.click(screen.getByRole("button", { name: "迦勒底数据" }));
-    expect(onOpenChaldea).toHaveBeenCalledOnce();
-
-    await user.click(screen.getByRole("button", { name: "养成与强化" }));
-    const growth = within(screen.getByRole("navigation", { name: "养成与强化菜单" }));
-    const growthCards = growth.getAllByRole("button").slice(1);
-    expect(growthCards.map((card) => card.getAttribute("aria-label"))).toEqual([
-      "礼装强化", "种火规划", "前往从者强化", "梦火",
-    ]);
-    await user.click(growth.getByRole("button", { name: "返回" }));
-    await user.click(screen.getByRole("button", { name: "战斗" }));
-    await user.click(screen.getByRole("button", { name: "国服关卡资料" }));
-    expect(onOpenQuestGuide).toHaveBeenCalledOnce();
+    expect(await screen.findByText("16 / 173")).toBeVisible();
+    expect(screen.getByText("第 2 部第 1 章 → 奏章Ⅳ · 173 关")).toBeVisible();
+    expect(screen.getByRole("progressbar", { name: "首通进度" })).toHaveValue(16);
+    expect(screen.getByText("0 AP 核对 · 禁圣晶石/令咒/苹果")).toBeVisible();
+    expect(screen.getByText("当前队伍 · 周回一队")).toBeVisible();
+    expect(screen.getAllByLabelText("已完成")).toHaveLength(2);
+    expect(screen.getByText("待确认")).toBeVisible();
+    const ledger = within(screen.getByRole("region", { name: "迦勒底概览" }));
+    expect(ledger.getAllByRole("definition").map(item => item.textContent)).toEqual(["47", "0", "123,456", "5"]);
+    expect(clear).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "一键清理 0 AP" }));
+    await user.click(screen.getByRole("button", { name: "切换编队" }));
+    expect(clear).toHaveBeenCalledOnce();
+    expect(team).toHaveBeenCalledOnce();
   });
 
-  it("routes each task card to its existing action", async () => {
-    const onOpenTeam = vi.fn();
-    const onOpenCraftEssenceEnhancement = vi.fn();
-    const onOpenRankUpQuest = vi.fn();
-    renderHome({ onOpenTeam, onOpenCraftEssenceEnhancement, onOpenRankUpQuest });
+  it("keeps a sleeping CN schedule active and shows its next step", async () => {
+    vi.mocked(invoke).mockImplementation(async command => command === "get_cn_active_workflows"
+      ? { scheduler: { phase: "sleeping" } }
+      : null);
+    renderHome({ server: "CN" });
+    expect(await screen.findByText("运行中")).toBeVisible();
+    expect(screen.getByText("排程正在休眠，下一轮会按计划继续。")).toBeVisible();
+  });
+
+  it("respects unknown resource balances after a partial account sync", async () => {
+    vi.mocked(invoke).mockImplementation(async command => command === "get_account_resource_counts"
+      ? { status: "available", server: "CN", counts: { gold: 3, saintQuartz: null } }
+      : null);
+    renderHome({
+      server: "CN",
+      accountSnapshot: { ...snapshot, master: { ...snapshot.master, stone: 99, freeStone: 17, paidStone: 3 } },
+    });
+    const ledger = within(screen.getByRole("region", { name: "迦勒底概览" }));
+    await ledger.findByText("3");
+    expect(ledger.getAllByRole("definition").map(item => item.textContent)).toEqual(["--", "3", "123,456", "--"]);
+    expect(ledger.queryByText("99")).not.toBeInTheDocument();
+  });
+
+  it("leaves unknown values blank and keeps CN actions usable when IPC fails", async () => {
+    vi.mocked(invoke).mockRejectedValue(new Error("离线"));
+    const clear = vi.fn();
+    renderHome({ server: "CN", onOpenChapterClear: clear, onOpenChaldea: vi.fn(), showWorkshopCompanion: false });
+    expect(screen.queryByRole("region", { name: "工坊伴侣" })).not.toBeInTheDocument();
+    expect(screen.getAllByText("--")).toHaveLength(4);
+    expect(screen.getByText("-- / --")).toBeVisible();
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "同步迦勒底账本 →" })).toBeEnabled();
+    await userEvent.setup().click(screen.getByRole("button", { name: "一键清理 0 AP" }));
+    expect(clear).toHaveBeenCalledOnce();
+  });
+
+  it("ignores other servers' balances and does not fetch CN progress on JP", async () => {
+    vi.mocked(invoke).mockImplementation(async cmd => {
+      if (cmd === "get_account_resource_counts") return {
+        status: "serverMismatch", server: "CN", counts: { gold: 4, saintQuartz: 3 },
+      };
+      if (cmd === "get_automation_status") return { status: "running" };
+      return null;
+    });
+    renderHome({ server: "JP", accountSnapshot: snapshot });
+    expect(await screen.findByText("运行中")).toBeVisible();
+    expect(within(screen.getByRole("region", { name: "迦勒底概览" })).getAllByText("--")).toHaveLength(4);
+    expect(screen.queryByText(/0 AP/)).not.toBeInTheDocument();
+    expect(invoke).not.toHaveBeenCalledWith("get_cn_zero_ap_queue_preset");
+    expect(invoke).not.toHaveBeenCalledWith("get_cn_active_workflows");
+  });
+
+  it.each(["completed", "stopped"])("discards stale confirmation flags for a %s chapter queue", async stage => {
+    vi.mocked(invoke).mockImplementation(async cmd => {
+      if (cmd === "get_cn_active_workflows") return {
+        chapterClear: { stage, awaitingManualConfirmation: true, needsUserConfirmation: true },
+      };
+      return null;
+    });
+    renderHome({ server: "CN" });
+    const companion = within(screen.getByRole("region", { name: "工坊伴侣" }));
+    expect(await companion.findByText("空闲中")).toBeVisible();
+    expect(companion.queryByText("待确认")).not.toBeInTheDocument();
+  });
+
+  it("keeps the guide available for retry when the profile write fails", async () => {
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "强化" }));
-    expect(onOpenCraftEssenceEnhancement).toHaveBeenCalledOnce();
-    await user.click(screen.getByRole("button", { name: "战斗" }));
-    await user.click(screen.getByRole("button", { name: "编队/开始" }));
-    expect(onOpenTeam).toHaveBeenCalledOnce();
-    await user.click(screen.getByRole("button", { name: "强化任务" }));
-    expect(onOpenRankUpQuest).toHaveBeenCalledOnce();
-  });
-
-  it("keeps disabled feature entries hidden in both menus", async () => {
-    renderHome({ showSummon: false, showEnhancement: false, showRankUpQuest: false });
-    expect(screen.queryByRole("button", { name: "强化" })).not.toBeInTheDocument();
-    const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "工具" }));
-    expect(screen.queryByRole("button", { name: "友情点召唤" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "奖池抽取" })).toBeEnabled();
-    await user.click(screen.getByRole("button", { name: "返回" }));
-    await user.click(screen.getByRole("button", { name: "战斗" }));
-    expect(screen.getByRole("button", { name: "编队/开始" })).toBeEnabled();
-    expect(screen.queryByRole("button", { name: "强化任务" })).not.toBeInTheDocument();
-  });
-
-  it("shows the tools description and routes its three entries in order", async () => {
-    const onOpenSummon = vi.fn();
-    const onOpenPacketCapture = vi.fn();
-    const onOpenLotteryDraw = vi.fn();
-    renderHome({ onOpenSummon, onOpenPacketCapture, onOpenLotteryDraw });
-    const user = userEvent.setup();
-    const tools = screen.getByRole("button", { name: "工具" });
-    expect(tools).toHaveTextContent("友情点召唤、数据抓取与无限池");
-    await user.click(tools);
-    const menu = within(screen.getByRole("navigation", { name: "工具菜单" }));
-    const entries = menu.getAllByRole("button").slice(1);
-    expect(entries.map((entry) => entry.getAttribute("aria-label"))).toEqual([
-      "友情点召唤", "数据抓取", "奖池抽取",
-    ]);
-    await user.click(entries[0]);
-    await user.click(entries[1]);
-    await user.click(entries[2]);
-    expect(onOpenSummon).toHaveBeenCalledOnce();
-    expect(onOpenPacketCapture).toHaveBeenCalledOnce();
-    expect(onOpenLotteryDraw).toHaveBeenCalledOnce();
-    await user.click(menu.getByRole("button", { name: "返回" }));
-    expect(screen.getByRole("navigation", { name: "主页菜单" })).toBeInTheDocument();
-  });
-
-  it("returns from the battle menu with an icon-only heading button", async () => {
     renderHome();
+    const collapse = screen.getByRole("button", { name: "收起新手引导" });
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "set_home_onboarding_dismissed") throw new Error("写入失败");
+      return original(cmd, args);
+    });
+    await user.click(collapse);
+    expect(await screen.findByText("保存新手引导设置失败，请重试。")).toBeVisible();
+    expect(collapse).toBeEnabled();
+    vi.mocked(invoke).mockImplementation(original);
+    await user.click(collapse);
+    expect(screen.getByRole("button", { name: "展开新手引导" })).toBeEnabled();
+    expect(screen.queryByText("保存新手引导设置失败，请重试。")).not.toBeInTheDocument();
+  });
+
+  it("remembers the collapsed guide and lets the user reopen it", async () => {
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "战斗" }));
-    expect(screen.getByRole("heading", { name: "战斗" })).toBeInTheDocument();
-    const back = screen.getByRole("button", { name: "返回" });
-    expect(back).not.toHaveTextContent("返回");
-    await user.click(back);
-    expect(screen.getByRole("heading", { name: "选择任务" })).toBeInTheDocument();
+    renderHome();
+    expect(screen.queryByLabelText("已完成")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "收起新手引导" }));
+    expect(invoke).toHaveBeenCalledWith("set_home_onboarding_dismissed", { value: true });
+    cleanup();
+    renderHome();
+    const expand = await screen.findByRole("button", { name: "展开新手引导" });
+    expect(invoke).toHaveBeenCalledWith("get_home_onboarding_dismissed");
+    expect(screen.queryByText("连接模拟器")).not.toBeInTheDocument();
+    await user.click(expand);
+    expect(invoke).toHaveBeenCalledWith("set_home_onboarding_dismissed", { value: false });
+    expect(screen.getByText("连接模拟器")).toBeVisible();
+  });
+
+  it("routes the three CN quick launches, account sync and the full workshop tool row", async () => {
+    const onOpenChaldea = vi.fn();
+    const onOpenQuestGuide = vi.fn();
+    const onOpenScheduler = vi.fn();
+    const onOpenTeam = vi.fn();
+    const user = userEvent.setup();
+    renderHome({
+      server: "CN", teamName: "周回", onOpenTeam, onOpenScheduler,
+      onNavigateEnhancement: vi.fn(), onOpenInterlude: vi.fn(), onNavigateBond: vi.fn(),
+      onOpenEmberQuests: vi.fn(), onOpenChaldea, onOpenQuestGuide,
+    });
+    const quick = within(screen.getByRole("navigation", { name: "快捷启动" })).getAllByRole("button");
+    expect(quick.map(button => button.getAttribute("aria-label"))).toEqual(["编队出击", "自动排程", "国服关卡资料与种火"]);
+    expect(quick[0]).toHaveTextContent("周回");
+    for (const button of quick) await user.click(button);
+    expect(onOpenTeam).toHaveBeenCalledOnce();
+    expect(onOpenScheduler).toHaveBeenCalledOnce();
+    expect(onOpenQuestGuide).toHaveBeenCalledOnce();
+    await user.click(screen.getByRole("button", { name: "同步迦勒底账本 →" }));
+    expect(onOpenChaldea).toHaveBeenCalledOnce();
+    const tools = within(screen.getByRole("region", { name: "更多工坊工具" }));
+    expect(tools.getAllByRole("button").map(button => button.textContent)).toEqual([
+      "种火规划", "礼装强化", "友情点召唤", "奖池抽取", "强化任务", "幕间物语", "前往从者强化", "梦火", "数据抓取",
+    ]);
+    await user.click(tools.getByRole("button", { name: "种火规划" }));
+    expect(await screen.findByRole("dialog", { name: "种火规划" })).toBeVisible();
+  });
+
+  it("routes non-CN launches and each standalone tool directly", async () => {
+    const actions = {
+      onOpenTeam: vi.fn(), onOpenCraftEssenceEnhancement: vi.fn(), onOpenRankUpQuest: vi.fn(),
+      onOpenSummon: vi.fn(), onOpenPacketCapture: vi.fn(), onOpenLotteryDraw: vi.fn(), onOpenChaldea: vi.fn(),
+    };
+    renderHome(actions);
+    const user = userEvent.setup();
+    for (const name of ["编队出击", "礼装强化", "强化任务", "友情点召唤", "数据抓取", "奖池抽取", "迦勒底同步"]) {
+      await user.click(screen.getByRole("button", { name }));
+    }
+    for (const handler of Object.values(actions)) expect(handler).toHaveBeenCalledOnce();
+  });
+
+  it.each(["JP", "CN"] as const)("keeps disabled features hidden on %s", server => {
+    renderHome({ server, showSummon: false, showEnhancement: false, showRankUpQuest: false });
+    for (const name of ["礼装强化", "友情点召唤", "强化任务"]) {
+      expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+    }
+    expect(screen.getByRole("button", { name: "奖池抽取" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "编队出击" })).toBeEnabled();
+  });
+
+  it("provides a keyboard-accessible portrait picker even without the companion", async () => {
+    renderHome({ showWorkshopCompanion: false });
+    const button = screen.getByRole("button", { name: "更换御主立绘" });
+    button.focus();
+    await userEvent.setup().keyboard("{Enter}");
+    expect(screen.getByRole("dialog", { name: "更换御主立绘" })).toBeVisible();
   });
 
   it("opens the resource figure picker on right click and saves a separate selection", async () => {
@@ -218,7 +315,7 @@ describe("HomePage", () => {
   it("uses the current display gender and keeps navigation available without assets", () => {
     renderHome({ mysticCodes: [], gender: "male" });
     expect(screen.getByText("未找到御主立绘，请更新资源包")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "战斗" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "编队出击" })).toBeEnabled();
   });
 
   it("shows the matching male figure when the display gender is male", () => {

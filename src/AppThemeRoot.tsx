@@ -39,11 +39,32 @@ export function AppThemeRoot({ isDebugCanvas }: AppThemeRootProps) {
   const [colorTheme, setColorTheme] = React.useState<AppColorTheme>();
   const [colorThemeError, setColorThemeError] = React.useState<string>();
   const colorThemeRequest = React.useRef(0);
+  const [showWorkshopCompanion, setShowWorkshopCompanion] = React.useState(true);
+  const companionRequest = React.useRef(0);
   const [startupReady, setStartupReady] = React.useState(isDebugCanvas);
   const [mysticCodeGender, setMysticCodeGender] = React.useState<MysticCodeGender>(
     DEFAULT_MYSTIC_CODE_GENDER,
   );
   const theme = themePreference === "system" ? systemTheme : themePreference;
+
+  React.useEffect(() => {
+    const request = ++companionRequest.current;
+    void invoke<boolean>("get_show_workshop_companion")
+      .then((saved) => {
+        if (request === companionRequest.current && typeof saved === "boolean") {
+          setShowWorkshopCompanion(saved);
+        }
+      })
+      .catch((error: unknown) => console.error("读取工坊伴侣设置失败", error));
+    return () => { companionRequest.current += 1; };
+  }, []);
+
+  const handleCompanionChange = React.useCallback(async (value: boolean) => {
+    const saved = await invoke<boolean>("set_show_workshop_companion", { value });
+    if (typeof saved !== "boolean") throw new Error("工坊伴侣设置保存失败");
+    companionRequest.current += 1;
+    setShowWorkshopCompanion(saved);
+  }, []);
 
   const handleColorThemeChange = React.useCallback(async (value: AppColorTheme) => {
     const saved = await invoke<AppColorTheme>("set_app_color_theme", { value });
@@ -156,6 +177,8 @@ export function AppThemeRoot({ isDebugCanvas }: AppThemeRootProps) {
               theme={theme}
               themePreference={themePreference}
               onThemeChange={handleThemePreferenceChange}
+              showWorkshopCompanion={showWorkshopCompanion}
+              onShowWorkshopCompanionChange={handleCompanionChange}
               colorTheme={colorTheme}
               colorThemeError={colorThemeError}
               onColorThemeReload={reloadColorTheme}

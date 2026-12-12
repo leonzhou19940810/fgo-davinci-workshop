@@ -12,6 +12,8 @@ const appProps: Array<{
   onColorThemeChange: (value: AppColorTheme) => Promise<void>;
   colorThemeError?: string;
   onColorThemeReload: () => Promise<void>;
+  showWorkshopCompanion: boolean;
+  onShowWorkshopCompanionChange: (value: boolean) => Promise<void>;
 }> = [];
 
 vi.mock("../App", () => ({
@@ -23,6 +25,8 @@ vi.mock("../App", () => ({
     onColorThemeChange: (value: AppColorTheme) => Promise<void>;
     colorThemeError?: string;
     onColorThemeReload: () => Promise<void>;
+    showWorkshopCompanion: boolean;
+    onShowWorkshopCompanionChange: (value: boolean) => Promise<void>;
   }) => {
     appProps.push(props);
     return <div>主界面已加载：{props.theme}/{props.themePreference}</div>;
@@ -62,6 +66,25 @@ describe("AppThemeRoot", () => {
 
     expect(screen.getByText("调试窗口已加载")).toBeInTheDocument();
     expect(invoke).not.toHaveBeenCalledWith("run_startup_migration");
+  });
+
+  it("restores the companion preference and changes it only after Rust saves it", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "get_app_color_theme") return "blue";
+      if (cmd === "get_show_workshop_companion") return false;
+      if (cmd === "set_show_workshop_companion") return (args as { value: boolean }).value;
+      return null;
+    });
+    render(<AppThemeRoot isDebugCanvas={false} />);
+    const latest = () => appProps[appProps.length - 1];
+    await waitFor(() => expect(latest().showWorkshopCompanion).toBe(false));
+    expect(latest().themePreference).toBe("system");
+    await act(() => latest().onShowWorkshopCompanionChange(true));
+    expect(invoke).toHaveBeenCalledWith("set_show_workshop_companion", { value: true });
+    expect(latest().showWorkshopCompanion).toBe(true);
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("写入失败"));
+    await expect(latest().onShowWorkshopCompanionChange(false)).rejects.toThrow("写入失败");
+    expect(latest().showWorkshopCompanion).toBe(true);
   });
 
   it("restores the saved app theme after startup", async () => {

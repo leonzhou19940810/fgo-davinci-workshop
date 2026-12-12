@@ -28,7 +28,14 @@ import { isAppColorTheme, type AppColorTheme } from "../../types/theme";
 import type { WindowChrome } from "../../types/windowChrome";
 import { normalizeRecognitionSettings } from "./recognitionSettingsModel";
 
+export interface WorkshopCompanionSettings {
+  showWorkshopCompanion?: boolean;
+  onShowWorkshopCompanionChange?: (value: boolean) => Promise<void>;
+}
+
 export function SettingsBasicPage({
+  showWorkshopCompanion = true,
+  onShowWorkshopCompanionChange,
   active,
   onBattleStartPanelChange,
   onSkillEditorLayoutChange,
@@ -46,7 +53,7 @@ export function SettingsBasicPage({
   updateCheckNotice,
   onCheckForUpdates,
   onInstallUpdate,
-}: {
+}: WorkshopCompanionSettings & {
   active: boolean;
   onSkillEditorLayoutChange?: (value: SkillEditorLayout) => void;
   onBattleStartPanelChange?: (value: BattleStartPanel) => void;
@@ -79,6 +86,7 @@ export function SettingsBasicPage({
   const [error, setError] = useState<string | null>(null);
   const [savedMessage, setSavedMessage] = useState<string | null>(null);
   const [savingGender, setSavingGender] = useState(false);
+  const [savingCompanion, setSavingCompanion] = useState(false);
   const [savingColorTheme, setSavingColorTheme] = useState(false);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
 
@@ -88,6 +96,21 @@ export function SettingsBasicPage({
       setFeedbackError(`打开反馈页面失败：${String(err)}`);
     });
   }, []);
+
+  const saveCompanion = async (value: boolean) => {
+    if (!onShowWorkshopCompanionChange) return;
+    setSavingCompanion(true);
+    setError(null);
+    setSavedMessage(null);
+    try {
+      await onShowWorkshopCompanionChange(value);
+      setSavedMessage("已保存");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSavingCompanion(false);
+    }
+  };
 
   const saveColorTheme = async (value: string) => {
     if (!isAppColorTheme(value) || !onColorThemeChange) return;
@@ -358,14 +381,22 @@ export function SettingsBasicPage({
               <Select.Trigger aria-label="主题" className="recognition-mode-select"
                 placeholder={colorThemeError ? "读取失败" : "正在读取…"} />
               <Select.Content position="popper" className="settings-select-menu">
-                <Select.Item value="blue">蓝色</Select.Item>
-                <Select.Item value="violet">紫色</Select.Item>
+                <Select.Item value="blue">琉璃蓝</Select.Item>
+                <Select.Item value="violet">星象紫</Select.Item>
                 <Select.Item value="gold">香槟金</Select.Item>
               </Select.Content>
             </Select.Root>
             {colorThemeError && onColorThemeReload && (
               <Button size="1" variant="ghost" onClick={() => void onColorThemeReload()}>重试</Button>
             )}
+          </SettingsRow>
+          <SettingsRow label="工坊伴侣插画" description="在工坊总览中显示达·芬奇与运行提示">
+            <DiamondSwitch
+              aria-label="工坊伴侣插画"
+              checked={showWorkshopCompanion}
+              disabled={savingCompanion || !onShowWorkshopCompanionChange}
+              onCheckedChange={(value) => void saveCompanion(value)}
+            />
           </SettingsRow>
           <SettingsRow label="技能设置" description="可切换经典模式或简易模式（Chaldea 模式）">
             <Select.Root value={skillEditorLayout} onValueChange={value => void saveSkillEditorLayout(value as SkillEditorLayout)} disabled={saving}>

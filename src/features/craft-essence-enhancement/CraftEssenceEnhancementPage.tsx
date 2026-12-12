@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 import { Box, Flex } from "@radix-ui/themes";
 import { OptionCardRadioGroup } from "../../components/common/OptionCardRadioGroup";
 import { PageHeader } from "../../components/common/PageHeader";
@@ -17,6 +17,7 @@ interface CraftEssenceEnhancementEvent {
 
 interface CraftEssenceEnhancementPageProps {
   onBack: () => void;
+  onNavigationLockChange?: (locked: boolean) => void;
   onAutomationStart?: () => void;
   onLogEntry?: (message: string) => void;
 }
@@ -42,6 +43,7 @@ const SCREEN_LABELS: Record<string, string> = {
 
 export function CraftEssenceEnhancementPage({
   onBack,
+  onNavigationLockChange,
   onAutomationStart,
   onLogEntry,
 }: CraftEssenceEnhancementPageProps) {
@@ -49,6 +51,12 @@ export function CraftEssenceEnhancementPage({
   const [mode, setMode] = useState<CraftEssenceEnhancementMode>("qpEfficient");
   const [currentScreen, setCurrentScreen] = useState("");
   const [error, setError] = useState<string | null>(null);
+
+  useLayoutEffect(() => {
+    if (!running || !onNavigationLockChange) return;
+    onNavigationLockChange(true);
+    return () => onNavigationLockChange(false);
+  }, [running, onNavigationLockChange]);
 
   useEffect(() => {
     const unlisten = listen<CraftEssenceEnhancementEvent>(

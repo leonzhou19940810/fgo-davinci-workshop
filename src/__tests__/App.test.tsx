@@ -1,5 +1,5 @@
 
-import { act,screen,waitFor,within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 
 import userEvent from "@testing-library/user-event";
 
@@ -11,6 +11,7 @@ import { listen } from "@tauri-apps/api/event";
 import { beforeEach,describe,expect,it,vi } from "vitest";
 
 import App from "../App";
+import { AppThemeRoot } from "../AppThemeRoot";
 
 import { renderWithTheme } from "../test/renderWithTheme";
 
@@ -24,7 +25,7 @@ import type { Update } from "@tauri-apps/plugin-updater";
 import type { LotteryDrawStatus } from "../types/lotteryDraw";
 import { checkApplicationUpdate } from "../features/settings/applicationUpdate";
 
-import { captureManualUpdateCheck, installAppMock } from "./helpers/AppFixtures";
+import { captureManualUpdateCheck, installAppMock, openFormation } from "./helpers/AppFixtures";
 
 import { revealSettings } from "./helpers/AppFixtures";
 
@@ -52,6 +53,7 @@ describe("App active project restore", () => {
       <App theme="light" themePreference="light" onThemeChange={vi.fn()} />
     );
     await screen.findByText("资源管理");
+    expect(screen.queryByRole("navigation", { name: "工坊导航" })).not.toBeInTheDocument();
     expect(vi.mocked(invoke).mock.calls.some(([command]) =>
       command === "get_servants" || command === "get_craft_essences")).toBe(false);
   });
@@ -102,13 +104,94 @@ describe("App active project restore", () => {
 
 
 
-  it("opens the existing packet capture page from the home tools menu", async () => {
+  it("opens CN chapter clear directly from both entry points and keeps quest lookup separate", async () => {
+    installAppMock("project-1", { server: "CN" });
+    const user = userEvent.setup();
+    renderWithTheme(<App theme="light" themePreference="system" onThemeChange={vi.fn()} />);
+    const nav = within(await screen.findByRole("navigation", { name: "工坊导航" }));
+    expect(nav.getAllByRole("button").map(button => button.textContent)).toEqual([
+      "工坊总览", "0 AP 清理", "编队出击", "自动排程", "迦勒底同步",
+    ]);
+    await user.click(await screen.findByRole("button", { name: "一键清理 0 AP" }));
+    expect(await screen.findByRole("tab", { name: "章节首通清理", selected: true })).toBeVisible();
+    await user.click(screen.getByRole("tab", { name: "关卡查询" }));
+    await user.click(nav.getByRole("button", { name: "0 AP 清理" }));
+    expect(await screen.findByRole("tab", { name: "章节首通清理", selected: true })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "达·芬奇工房" }));
+    await user.click(screen.getByRole("button", { name: "国服关卡资料与种火" }));
+    expect(await screen.findByRole("tab", { name: "关卡查询", selected: true })).toBeVisible();
+    expect(invoke).not.toHaveBeenCalledWith("start_cn_chapter_clear_queue_workflow", expect.anything());
+    await user.click(nav.getByRole("button", { name: "0 AP 清理" }));
+    expect(await screen.findByRole("tab", { name: "章节首通清理", selected: true })).toBeVisible();
+  });
+
+  it("retains custom chapters and ledger choice across repeated 0 AP requests and quest lookup", async () => {
+    installAppMock("project-1", { server: "CN" });
+    const original = vi.mocked(invoke).getMockImplementation()!;
+    const chapters = ["第1章", "第2章", "第3章"].map((name, i) => ({
+      name, id: i + 1, group: "part2", questCount: 8, claimedCount: 0,
+    }));
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "get_cn_zero_ap_queue_preset") return {
+        chapterIds: [1, 2, 3], chapters, totalQuests: 24, claimedQuests: 0,
+      };
+      return original(cmd, args);
+    });
+    const user = userEvent.setup();
+    renderWithTheme(<App theme="light" themePreference="system" onThemeChange={vi.fn()} />);
+    await screen.findByText("第一套");
+    const clear = screen.getByRole("button", { name: "0 AP 清理" });
+    await user.click(clear);
+    await user.click(await screen.findByRole("button", { name: "自定义多章勾选" }));
+    const checkbox = (name: RegExp) => screen.getByRole("checkbox", { name });
+    await user.click(checkbox(/第1章/));
+    await user.click(checkbox(/第3章/));
+    await user.click(checkbox(/忽略已领台账/));
+    const expectSelection = () => {
+      expect(checkbox(/第1章/)).toBeChecked();
+      expect(checkbox(/第2章/)).not.toBeChecked();
+      expect(checkbox(/第3章/)).toBeChecked();
+      expect(checkbox(/忽略已领台账/)).toBeChecked();
+      expect(screen.getByText(/已选 2 章 · 16 关/)).toBeVisible();
+    };
+    await user.click(clear);
+    await user.click(clear);
+    expectSelection();
+    await user.click(screen.getByRole("tab", { name: "关卡查询" }));
+    expect(screen.queryByRole("checkbox", { name: /忽略已领台账/ })).not.toBeInTheDocument();
+    await user.click(clear);
+    expect(screen.getByRole("tab", { name: "章节首通清理", selected: true })).toBeVisible();
+    expectSelection();
+  });
+
+  it("opens basic settings from the top bar and restores the overview on close", async () => {
+    installAppMock("project-1");
+    const user = userEvent.setup();
+    const app = render(<AppThemeRoot isDebugCanvas={false} />);
+    expect(await screen.findByRole("region", { name: "工坊伴侣" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "打开设置" }));
+    expect(await screen.findByRole("region", { name: "应用更新与反馈" })).toBeVisible();
+    const toggle = screen.getByRole("switch", { name: "工坊伴侣插画" });
+    expect(toggle).toBeChecked();
+    expect(screen.queryByRole("navigation", { name: "工坊导航" })).not.toBeInTheDocument();
+    await user.click(toggle);
+    await waitFor(() => expect(toggle).not.toBeChecked());
+    expect(invoke).toHaveBeenCalledWith("set_show_workshop_companion", { value: false });
+    await user.click(screen.getByRole("button", { name: "关闭设置" }));
+    expect(screen.getByRole("main", { name: "工坊总览" })).toBeVisible();
+    expect(screen.queryByRole("region", { name: "工坊伴侣" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "更换御主立绘" })).toBeEnabled();
+    app.unmount();
+    render(<AppThemeRoot isDebugCanvas={false} />);
+    expect(await screen.findByRole("main", { name: "工坊总览" })).toBeVisible();
+    expect(screen.queryByRole("region", { name: "工坊伴侣" })).not.toBeInTheDocument();
+  });
+
+  it("opens the existing packet capture page from the home tools", async () => {
     installAppMock("project-1");
     const user = userEvent.setup();
     renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
     await screen.findByText("第一套");
-    await user.click(screen.getByRole("button", { name: "主页" }));
-    await user.click(screen.getByRole("button", { name: "工具" }));
     await user.click(screen.getByRole("button", { name: "数据抓取" }));
     expect(await screen.findByRole("main", { name: "抓包" })).toBeVisible();
     expect(invoke).not.toHaveBeenCalledWith("start_packet_capture");
@@ -116,11 +199,13 @@ describe("App active project restore", () => {
 
   it("starts and stops lottery draw from tools and restores its Rust status on return", async () => {
     let status: LotteryDrawStatus = { status: "idle" };
-    let emitStatus: (() => void) | undefined;
+    const listeners = new Set<() => void>();
+    const emitStatus = () => listeners.forEach(notify => notify());
     vi.mocked(listen).mockImplementation(async (event, handler) => {
       if (event === "lottery-draw-status") {
-        emitStatus = () => handler({ event, id: 0, payload: status } as Parameters<typeof handler>[0]);
-        return () => { emitStatus = undefined; };
+        const notify = () => handler({ event, id: 0, payload: status } as Parameters<typeof handler>[0]);
+        listeners.add(notify);
+        return () => { listeners.delete(notify); };
       }
       return () => {};
     });
@@ -130,7 +215,7 @@ describe("App active project restore", () => {
       if (command === "get_lottery_draw_status") return status;
       if (command === "start_lottery_draw" || command === "stop_lottery_draw") {
         status = { status: command === "start_lottery_draw" ? "starting" : "stopping" };
-        emitStatus?.();
+        emitStatus();
         return;
       }
       return appInvoke(command, args);
@@ -138,9 +223,7 @@ describe("App active project restore", () => {
     const user = userEvent.setup();
     renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
     await screen.findByText("第一套");
-    await user.click(screen.getByRole("button", { name: "主页" }));
     const openLottery = async () => {
-      await user.click(screen.getByRole("button", { name: "工具" }));
       await user.click(screen.getByRole("button", { name: "奖池抽取" }));
     };
     await openLottery();
@@ -148,29 +231,33 @@ describe("App active project restore", () => {
     expect(invoke).not.toHaveBeenCalledWith("start_lottery_draw");
     await user.click(screen.getByRole("button", { name: "开始抽取" }));
     expect(screen.getByRole("status")).toHaveTextContent("正在连接设备");
+    expect(screen.getByRole("button", { name: "工坊总览" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "停止" })).toBeEnabled();
 
     await act(async () => {
       status = { status: "running" };
-      emitStatus?.();
+      emitStatus();
     });
     expect(screen.getByRole("status")).toHaveTextContent("正在抽取");
     await user.click(screen.getByRole("button", { name: "返回" }));
+    expect(screen.getByRole("button", { name: "工坊总览" })).toBeEnabled();
     await openLottery();
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("正在抽取"));
     await user.click(screen.getByRole("button", { name: "停止" }));
     expect(invoke).toHaveBeenCalledWith("stop_lottery_draw");
     expect(screen.getByRole("button", { name: "正在停止…" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "工坊总览" })).toBeDisabled();
 
     await act(async () => {
       status = { status: "stopped" };
-      emitStatus?.();
+      emitStatus();
     });
     expect(screen.getByRole("status")).toHaveTextContent("已停止");
+    expect(screen.getByRole("button", { name: "工坊总览" })).toBeEnabled();
     await user.click(screen.getByRole("button", { name: "开始抽取" }));
     await act(async () => {
       status = { status: "error", message: "设备已断开，请重新连接后开始" };
-      emitStatus?.();
+      emitStatus();
     });
     expect(screen.getByRole("alert")).toHaveTextContent("设备已断开，请重新连接后开始");
     expect(screen.getByRole("button", { name: "开始抽取" })).toBeEnabled();
@@ -203,6 +290,10 @@ describe("App active project restore", () => {
     await screen.findByText("第一套");
     await act(async () => menu.get("packet-capture-requested")?.());
     expect(await screen.findByText("等待游戏响应")).toBeInTheDocument();
+    const nav = within(screen.getByRole("navigation", { name: "工坊导航" }));
+    for (const button of nav.getAllByRole("button")) expect(button).toBeDisabled();
+    expect(screen.getByRole("button", { name: "达·芬奇工房" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "打开设置" })).toBeDisabled();
     for (const name of ["返回", "CV 调试"]) {
       expect(screen.getByRole("button", { name })).toBeDisabled();
       await user.click(screen.getByRole("button", { name }));
@@ -215,6 +306,8 @@ describe("App active project restore", () => {
     await user.click(screen.getByRole("button", { name: "停止" }));
     expect(await screen.findByText(message)).toBeInTheDocument();
     await waitFor(() => {
+      for (const button of nav.getAllByRole("button")) expect(button).toBeEnabled();
+      expect(screen.getByRole("button", { name: "打开设置" })).toBeEnabled();
       for (const name of ["返回", "CV 调试"]) expect(screen.getByRole("button", { name })).toBeEnabled();
     });
     expect(await revealSettings(user)).toBeEnabled();
@@ -269,6 +362,7 @@ describe("App active project restore", () => {
       return () => {};
     });
     renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await openFormation();
     expect(await screen.findByText("加载从者数据失败")).toBeInTheDocument();
     expect(screen.getByText(new RegExp("servants.json"))).toBeInTheDocument();
 
@@ -313,6 +407,7 @@ describe("App active project restore", () => {
     expect(invoke).toHaveBeenCalledWith("get_servants");
     expect(invoke).toHaveBeenCalledWith("get_craft_essences");
     await user.click(await screen.findByRole("button", { name: "关闭设置" }));
+    await openFormation();
     expect(await screen.findByRole("button", { name: "指令设置" })).toBeInTheDocument();
   });
 
@@ -365,7 +460,7 @@ describe("App active project restore", () => {
     expect(await screen.findByRole("main", { name: "抓包" })).toBeVisible();
     await waitFor(() => expect(screen.getByRole("button", { name: "返回" })).toBeEnabled());
     await user.click(screen.getByRole("button", { name: "返回" }));
-    expect(screen.getByRole("navigation", { name: "主页菜单" })).toBeVisible();
+    expect(screen.getByRole("main", { name: "工坊总览" })).toBeVisible();
   });
 
 
@@ -469,6 +564,7 @@ describe("App active project restore", () => {
       <App theme="light" themePreference="light" onThemeChange={vi.fn()} />
     );
 
+    await openFormation();
     expect(await screen.findByText("第一套")).toBeInTheDocument();
     await act(async () => {
       resourceHandler?.();
@@ -609,6 +705,7 @@ describe("App active project restore", () => {
       <App theme="light" themePreference="light" onThemeChange={vi.fn()} />
     );
 
+    await openFormation();
     expect(await screen.findByText("失效规则")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "指令设置" }));
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { Button, Flex } from "@radix-ui/themes";
 import { FooterNote } from "../../components/common/FooterNote";
 import { PageHeader } from "../../components/common/PageHeader";
@@ -16,7 +16,10 @@ const STATUS_LABELS: Record<LotteryDrawStatus["status"], string> = {
   error: "抽取失败",
 };
 
-export function LotteryDrawPage({ onBack }: { onBack: () => void }) {
+export function LotteryDrawPage({ onBack, onNavigationLockChange }: {
+  onBack: () => void;
+  onNavigationLockChange?: (locked: boolean) => void;
+}) {
   const [state, setState] = useState<LotteryDrawStatus | null>(null);
   const [pending, setPending] = useState(false);
   const [commandError, setCommandError] = useState("");
@@ -53,6 +56,12 @@ export function LotteryDrawPage({ onBack }: { onBack: () => void }) {
   const status = state?.status;
   const stopping = status === "stopping";
   const running = status === "starting" || status === "running" || stopping;
+  const busy = pending || running;
+  useLayoutEffect(() => {
+    if (!busy || !onNavigationLockChange) return;
+    onNavigationLockChange(true);
+    return () => onNavigationLockChange(false);
+  }, [busy, onNavigationLockChange]);
   const error = statusError || commandError || (state?.status === "error" ? state.message : "");
 
   async function handleAction() {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 import { Box, Flex, Text } from "@radix-ui/themes";
 import { PageHeader } from "../../components/common/PageHeader";
 import { SectionHeading } from "../../components/common/SectionHeading";
@@ -18,6 +18,7 @@ interface FriendPointSummonEvent {
 
 interface FriendPointSummonPageProps {
   onBack: () => void;
+  onNavigationLockChange?: (locked: boolean) => void;
   onAutomationStart?: () => void;
   onLogEntry?: (message: string) => void;
 }
@@ -31,6 +32,7 @@ const SCREEN_LABELS: Record<string, string> = {
 
 export function FriendPointSummonPage({
   onBack,
+  onNavigationLockChange,
   onAutomationStart,
   onLogEntry,
 }: FriendPointSummonPageProps) {
@@ -38,6 +40,12 @@ export function FriendPointSummonPage({
   const [currentScreen, setCurrentScreen] = useState("");
   const [completedBatches, setCompletedBatches] = useState(0);
   const [summonedCount, setSummonedCount] = useState(0);
+
+  useLayoutEffect(() => {
+    if (!running || !onNavigationLockChange) return;
+    onNavigationLockChange(true);
+    return () => onNavigationLockChange(false);
+  }, [running, onNavigationLockChange]);
 
   useEffect(() => {
     const unlisten = listen<FriendPointSummonEvent>(

@@ -8,7 +8,7 @@
 use crate::sync_util::MutexExt;
 use crate::commands::debug;
 use crate::device_operation::DeviceOperationCoordinator;
-use crate::paths::StartupMigrationStatus;
+use crate::paths::{AppUiSettings, StartupMigrationStatus};
 use crate::runner::bond_level_up_screenshot_dir;
 use crate::storage::write_json_atomic;
 use crate::Server;
@@ -81,6 +81,44 @@ pub(crate) fn set_use_bluestack(
     _value: bool,
 ) -> Result<(), String> {
     Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn get_show_workshop_companion(
+    state: crate::ProfileState<Mutex<AppUiSettings>>,
+) -> Result<bool, String> {
+    Ok(state.lock_or_recover().show_workshop_companion)
+}
+
+#[tauri::command]
+pub(crate) fn set_show_workshop_companion(
+    app: crate::ProfileApp,
+    state: crate::ProfileState<Mutex<AppUiSettings>>,
+    value: bool,
+) -> Result<bool, String> {
+    let saved = crate::commands::projects::update_app_ui_settings(&app, state.inner(), |settings| {
+        settings.show_workshop_companion = value;
+    })?;
+    Ok(saved.show_workshop_companion)
+}
+
+#[tauri::command]
+pub(crate) fn get_home_onboarding_dismissed(
+    state: crate::ProfileState<Mutex<AppUiSettings>>,
+) -> Result<bool, String> {
+    Ok(state.lock_or_recover().home_onboarding_dismissed)
+}
+
+#[tauri::command]
+pub(crate) fn set_home_onboarding_dismissed(
+    app: crate::ProfileApp,
+    state: crate::ProfileState<Mutex<AppUiSettings>>,
+    value: bool,
+) -> Result<bool, String> {
+    let saved = crate::commands::projects::update_app_ui_settings(&app, state.inner(), |settings| {
+        settings.home_onboarding_dismissed = value;
+    })?;
+    Ok(saved.home_onboarding_dismissed)
 }
 
 #[tauri::command]

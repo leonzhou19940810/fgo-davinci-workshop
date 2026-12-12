@@ -22,7 +22,7 @@ import type { Project } from "../types/project";
 
 import { checkApplicationUpdate } from "../features/settings/applicationUpdate";
 
-import { installAppMock } from "./helpers/AppFixtures";
+import { installAppMock, openFormation } from "./helpers/AppFixtures";
 
 import { revealSettings } from "./helpers/AppFixtures";
 
@@ -73,6 +73,7 @@ describe("App active project restore", () => {
     });
     const user = userEvent.setup();
     renderWithTheme(<App theme={theme} themePreference={theme} onThemeChange={vi.fn()} />);
+    await openFormation();
     await screen.findByText("第一套");
     await act(async () => {
       openResources?.({ event: "resource-manager-requested", id: 1, payload: null });
@@ -140,6 +141,7 @@ describe("App active project restore", () => {
     });
     const user = userEvent.setup();
     renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await openFormation();
     const next = await screen.findByRole("button", { name: "指令设置" });
     expect(next).toBeDisabled();
     expect(invoke).not.toHaveBeenCalledWith("list_projects");
@@ -162,6 +164,7 @@ describe("App active project restore", () => {
     installAppMock("project-1", { battleStartPanel: "none" });
     const user = userEvent.setup();
     renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await openFormation();
     await screen.findByText("第一套");
     await user.click(screen.getByRole("button", { name: "指令设置" }));
     await user.click(await screen.findByRole("button", { name: "运行设置" }));
@@ -189,8 +192,6 @@ describe("App active project restore", () => {
     const user = userEvent.setup();
     renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
     await screen.findByText("第一套");
-    await user.click(screen.getByRole("button", { name: "主页" }));
-    await user.click(screen.getByRole("button", { name: "战斗" }));
     await user.click(screen.getByRole("button", { name: "强化任务" }));
     expect(await screen.findByRole("button", { name: "截取游戏画面" })).toBeEnabled();
 
@@ -215,8 +216,6 @@ describe("App active project restore", () => {
     const user = userEvent.setup();
     renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
     await screen.findByText("第一套");
-    await user.click(screen.getByRole("button", { name: "主页" }));
-    await user.click(screen.getByRole("button", { name: "战斗" }));
     await user.click(screen.getByRole("button", { name: "强化任务" }));
     await user.click(await screen.findByRole("radio", { name: "按顺序完成所有强化任务" }));
     await user.click(screen.getByRole("button", { name: "日服" }));

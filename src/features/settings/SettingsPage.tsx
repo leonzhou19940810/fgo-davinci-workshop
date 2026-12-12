@@ -9,7 +9,7 @@ import type { BattleStartPanel, MysticCodeGender, SkillEditorLayout } from "../.
 import type { Project } from "../../types/project";
 import type { AppColorTheme } from "../../types/theme";
 import { SettingsDataManagementPage } from "./SettingsDataManagementPage";
-import { SettingsBasicPage } from "./SettingsBasicPage";
+import { SettingsBasicPage, type WorkshopCompanionSettings } from "./SettingsBasicPage";
 import { SettingsAdvancedPage } from "./SettingsAdvancedPage";
 import { SettingsRecognitionPage } from "./SettingsRecognitionPage";
 import { SettingsResourcesPage } from "./SettingsResourcesPage";
@@ -29,7 +29,7 @@ export type SettingsSection =
   | "mcp"
   | "debug";
 
-interface SettingsPageProps {
+interface SettingsPageProps extends WorkshopCompanionSettings {
   open: boolean;
   section: SettingsSection;
   onOpenChange: (open: boolean) => void;
@@ -61,6 +61,8 @@ type SettingsRenderProps = Pick<
   | "onBattleStartPanelChange"
   | "mysticCodeGender"
   | "onMysticCodeGenderChange"
+  | "showWorkshopCompanion"
+  | "onShowWorkshopCompanionChange"
   | "colorTheme"
   | "onColorThemeChange"
   | "colorThemeError"
@@ -90,6 +92,8 @@ const navItems: Array<{
     render: (active, props) => (
       <SettingsBasicPage
         active={active}
+        showWorkshopCompanion={props.showWorkshopCompanion}
+        onShowWorkshopCompanionChange={props.onShowWorkshopCompanionChange}
         colorTheme={props.colorTheme}
         colorThemeError={props.colorThemeError}
         onColorThemeReload={props.onColorThemeReload}
@@ -179,6 +183,8 @@ export function SettingsPage({
   mysticCodeGender,
   onMysticCodeGenderChange,
   colorTheme,
+  showWorkshopCompanion,
+  onShowWorkshopCompanionChange,
   colorThemeError,
   onColorThemeReload,
   onColorThemeChange,
@@ -270,6 +276,7 @@ export function SettingsPage({
             {activeItem.render(open, {
               onProjectsImported, onBattleStartPanelChange, onSkillEditorLayoutChange, mysticCodeGender,
               colorTheme, onColorThemeChange,
+              showWorkshopCompanion, onShowWorkshopCompanionChange,
               colorThemeError, onColorThemeReload,
               onMysticCodeGenderChange, onResourcesExitBlockedChange: handleResourcesExitBlockedChange,
               availableUpdate, updateChecking, updateInstalling, updateProgressText, updateInstallError,

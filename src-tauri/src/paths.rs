@@ -282,7 +282,11 @@ pub(crate) fn battle_statistics_path(app: &crate::ProfileApp) -> PathBuf {
     profile_data_dir(app).join("battle_statistics.sqlite3")
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AppUiSettings {
     #[serde(default)]
@@ -291,6 +295,10 @@ pub(crate) struct AppUiSettings {
     pub(crate) theme: Option<String>,
     #[serde(default)]
     pub(crate) color_theme: AppColorTheme,
+    #[serde(default = "default_true")]
+    pub(crate) show_workshop_companion: bool,
+    #[serde(default)]
+    pub(crate) home_onboarding_dismissed: bool,
     #[serde(default)]
     pub(crate) battle_start_panel: BattleStartPanel,
     #[serde(default)]
@@ -308,11 +316,29 @@ pub(crate) struct AppUiSettings {
     pub(crate) home_master_figure_id: Option<u32>,
 }
 
+impl Default for AppUiSettings {
+    fn default() -> Self {
+        Self {
+            active_project_id: None,
+            theme: None,
+            color_theme: AppColorTheme::default(),
+            show_workshop_companion: default_true(),
+            home_onboarding_dismissed: false,
+            battle_start_panel: BattleStartPanel::default(),
+            skill_editor_layout: SkillEditorLayout::default(),
+            servant_picker: ServantPickerSettings::default(),
+            servant_portrait_selections: Default::default(),
+            mystic_code_gender: MysticCodeGender::default(),
+            home_master_figure_id: None,
+        }
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum AppColorTheme {
-    Blue,
     #[default]
+    Blue,
     Violet,
     Gold,
 }

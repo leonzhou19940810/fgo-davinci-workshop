@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { Box, Button, Flex, Text } from "@radix-ui/themes";
 import { ImageIcon, ReloadIcon } from "@radix-ui/react-icons";
 import { OptionCardRadioGroup } from "../../components/common/OptionCardRadioGroup";
@@ -28,6 +28,7 @@ interface RankUpQuestPageProps extends Omit<ComponentProps<typeof ProjectBar>, "
   server: Server | null;
   interlude?: boolean;
   onBack: () => void;
+  onNavigationLockChange?: (locked: boolean) => void;
   onAutomationStart?: () => void;
   onAutomationStartFailed?: () => void;
   onLogEntry?: (message: string) => void;
@@ -53,6 +54,7 @@ function RankUpQuestServerPage({
   projects,
   activeProjectId,
   onBack,
+  onNavigationLockChange,
   onAutomationStart,
   onAutomationStartFailed,
   onLogEntry,
@@ -70,6 +72,12 @@ function RankUpQuestServerPage({
   const title = interlude ? "幕间物语" : "强化任务";
   const selectableLabel = interlude ? "选择幕间物语" : "选择可强化任务";
   const canUseServer = server != null;
+
+  useLayoutEffect(() => {
+    if (!running || !onNavigationLockChange) return;
+    onNavigationLockChange(true);
+    return () => onNavigationLockChange(false);
+  }, [running, onNavigationLockChange]);
 
   useEffect(() => () => { captureRequest.current += 1; }, []);
 

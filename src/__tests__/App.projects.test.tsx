@@ -22,7 +22,7 @@ import type { Project } from "../types/project";
 
 import { checkApplicationUpdate } from "../features/settings/applicationUpdate";
 
-import { installAppMock } from "./helpers/AppFixtures";
+import { installAppMock, openFormation } from "./helpers/AppFixtures";
 
 import { revealSettings } from "./helpers/AppFixtures";
 
@@ -52,6 +52,8 @@ describe("App active project restore", () => {
     );
 
     expect(await screen.findByText("第二套")).toBeInTheDocument();
+    await openFormation();
+    expect(screen.getByRole("button", { name: "第二套" })).toBeVisible();
   });
 
 
@@ -59,6 +61,7 @@ describe("App active project restore", () => {
     installAppMock(null, { projectList: [] });
     const user = userEvent.setup();
     renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await openFormation();
     const next = await screen.findByRole("button", { name: "指令设置" });
     expect(next).toBeDisabled();
     await user.click(next);
@@ -76,6 +79,8 @@ describe("App active project restore", () => {
     );
 
     expect(await screen.findByText("第一套")).toBeInTheDocument();
+    await openFormation();
+    expect(screen.getByRole("button", { name: "第一套" })).toBeVisible();
   });
 
 
@@ -107,6 +112,7 @@ describe("App active project restore", () => {
     installAppMock("project-1");
     const user = userEvent.setup();
     renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await openFormation();
     await screen.findByText("第一套");
 
     const mock = vi.mocked(invoke).getMockImplementation()!;
@@ -148,8 +154,7 @@ describe("App active project restore", () => {
       screen.getByRole("button", { name: "关闭操作日志" })
     ).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "主页" }));
-    await user.click(screen.getByRole("button", { name: "强化" }));
+    await user.click(screen.getByRole("button", { name: "礼装强化" }));
     await user.click(
       await screen.findByRole("button", { name: "开始制作丸子" })
     );
@@ -165,8 +170,6 @@ describe("App active project restore", () => {
     const user = userEvent.setup();
     renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
     await screen.findByText("第一套");
-    await user.click(screen.getByRole("button", { name: "主页" }));
-    await user.click(screen.getByRole("button", { name: "战斗" }));
     await user.click(screen.getByRole("button", { name: "强化任务" }));
     await user.click(await screen.findByRole("button", { name: "第一套" }));
     await user.type(screen.getByRole("textbox", { name: "搜索队伍" }), "第二");
@@ -187,6 +190,7 @@ describe("App active project restore", () => {
     }] });
     const user = userEvent.setup();
     renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await openFormation();
     await screen.findByText("转盘测试");
     expect(screen.getByRole("switch", { name: "自动使用茶壶", checked: true })).toHaveTextContent("开");
     await user.click(screen.getByRole("button", { name: "编队，切换页面" }));
@@ -206,6 +210,7 @@ describe("App active project restore", () => {
       <App theme="light" themePreference="light" onThemeChange={vi.fn()} />
     );
 
+    await openFormation();
     expect(await screen.findByText("第一套")).toBeInTheDocument();
 
     const settingsItem = await revealSettings(user);
