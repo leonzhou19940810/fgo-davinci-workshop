@@ -1,3 +1,4 @@
+use crate::sync_util::MutexExt;
 use crate::adb;
 use crate::commands::debug::{ensure_debug_sidecar, DebugSidecar};
 use crate::commands::settings::AdbDeviceSettings;
@@ -37,15 +38,15 @@ pub(crate) fn capture_interlude_page(
 ) -> Result<InterludeCapture, String> {
     let _work = app.state::<ProfileWork>().reserve_io()?;
     coordinator.require_idle()?;
-    let server = *server_state.lock().unwrap();
+    let server = *server_state.lock_or_recover();
 
-    let serial = adb_settings.lock().unwrap().selected_adb_serial.clone();
+    let serial = adb_settings.lock_or_recover().selected_adb_serial.clone();
     let mut device = adb::Adb::new(&app, serial);
     device.connect_for_game()?;
     ensure_debug_sidecar(&app, &debug_sidecar, server)?;
     let temporary = device.screenshot_to_file()?;
     let capture = (|| -> Result<InterludeCapture, String> {
-        let mut guard = debug_sidecar.0.lock().unwrap();
+        let mut guard = debug_sidecar.0.lock_or_recover();
         let sidecar = guard.as_mut().ok_or("CV sidecar 未初始化")?;
         let screen = sidecar.detect(Some(&temporary))?;
         if !matches!(screen, Screen::InterludeList | Screen::InterludeMap) {
@@ -74,7 +75,7 @@ pub(crate) fn capture_interlude_page(
     })();
     let _ = fs::remove_file(temporary);
     let capture = capture?;
-    if let Some(previous) = capture_state.0.lock().unwrap().replace(capture.clone()) {
+    if let Some(previous) = capture_state.0.lock_or_recover().replace(capture.clone()) {
         let _ = fs::remove_file(previous.image_path);
     }
     Ok(capture)
@@ -86,7 +87,7 @@ pub(crate) fn apply_interlude_workflow(
     state: &InterludeCaptureState,
     server: Server,
 ) -> Result<(), String> {
-    let capture = state.0.lock().unwrap();
+    let capture = state.0.lock_or_recover();
     let workflow = match request.mode {
         RankUpQuestMode::All => InterludeWorkflowConfig::All,
         RankUpQuestMode::Single => {

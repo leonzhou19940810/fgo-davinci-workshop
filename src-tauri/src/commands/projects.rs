@@ -1,11 +1,15 @@
 //! Project CRUD and configuration import/export.
 //! This module owns the persisted project JSON shape and scene-file round trips.
 
+use crate::sync_util::MutexExt;
 use super::*;
 use crate::profiles::shared_resources::{ProfileWork, ProfileWorkLease};
 use crate::runner::grand_class_definitions;
 use crate::storage::{read_json_or_default, write_json_atomic};
 use std::sync::{Arc, MutexGuard};
+
+mod battle_maintenance;
+pub(crate) use battle_maintenance::*;
 
 /// All project/catalog/command mutations and transfer snapshots share one lock.
 /// Root-based helpers deliberately do not acquire it, so a transaction can
@@ -13,6 +17,7 @@ use std::sync::{Arc, MutexGuard};
 pub(crate) struct ProjectStoreLock {
     mutex: Mutex<()>,
     work: Arc<ProfileWork>,
+    autofill: Mutex<HashMap<String, autofill::Pending>>,
 }
 
 struct ProjectStoreGuard<'a> {
@@ -24,6 +29,7 @@ impl ProjectStoreLock {
     pub(crate) fn new(work: Arc<ProfileWork>) -> Self {
         Self {
             mutex: Mutex::new(()),
+            autofill: Mutex::new(HashMap::new()),
             work,
         }
     }
@@ -134,6 +140,13 @@ pub(crate) fn new_project(name: String, advanced_mode: bool, grand_class: GrandC
         advanced_mode,
         support_servant_id: None,
         support_servant_variant_key: None,
+        support_class_filter: None,
+        owned_grand: None,
+        use_teapot: false,
+        use_storm_pod: false,
+        activity_quest: None,
+        storm_pod_restock: None,
+        bond_rotation: None,
         support_grand_mode: advanced_mode,
         support_grand_craft_essence_ids: default_support_grand_craft_essence_ids(),
         support_grand_craft_essence_id_lists: default_support_grand_craft_essence_id_lists(),
@@ -229,10 +242,12 @@ pub(crate) fn update_project(app: crate::ProfileApp, project: Project) -> Result
     let Some(index) = projects.iter().position(|item| item.id == project.id) else {
         return Err(format!("project not found: {}", project.id));
     };
-    projects[index] = normalize_project(project);
+    projects[index] = update_preserving_slot_equipment(&projects[index], project);
     let project = &mut projects[index];
-    if project.support_grand_craft_essence_ids[1].is_some() {
-        let server = *app.state::<Mutex<Server>>().lock().unwrap();
+    if project.support_servant_id.is_some()
+        && project.support_grand_craft_essence_ids[1].is_some()
+    {
+        let server = *app.state::<Mutex<Server>>().lock_or_recover();
         let picker = crate::commands::catalog::craft_essence_picker_data(
             &app,
             server,
@@ -245,8 +260,39 @@ pub(crate) fn update_project(app: crate::ProfileApp, project: Project) -> Result
     Ok(projects[index].clone())
 }
 
+fn update_preserving_slot_equipment(previous: &Project, project: Project) -> Project {
+    let mut next = normalize_project(project);
+    for slot in &mut next.slots {
+        let previous_slot = previous.slots.iter().find(|old| old.id == slot.id);
+        slot.owned_craft_essence_mlb = previous_slot
+            .filter(|old| {
+                slot.kind == "servant"
+                    && slot.craft_essence_id.is_some()
+                    && old.craft_essence_id == slot.craft_essence_id
+            })
+            .and_then(|old| old.owned_craft_essence_mlb);
+        // The per-slot command owns these fields. Whole-project writes can carry
+        // an older snapshot, for example when changing the order of the team.
+        if let Some(old) = previous_slot.filter(|old| {
+            slot.kind == "servant" && old.kind == "servant"
+                && old.servant_id == slot.servant_id && slot.servant_id.is_some()
+        }) {
+            slot.owned_grand_mode = old.owned_grand_mode;
+            slot.owned_grand_bond_craft_essence_id = old.owned_grand_bond_craft_essence_id;
+            slot.owned_grand_craft_essence_id = old.owned_grand_craft_essence_id;
+            slot.owned_grand_craft_essence_mlb = old.owned_grand_craft_essence_mlb;
+        } else {
+            slot.clear_owned_grand();
+        }
+    }
+    next
+}
+
 fn normalize_grand_bond_selection(project: &mut Project, allowed_id: Option<u32>) {
-    if project.support_grand_craft_essence_ids[1].is_some()
+    // An unpinned support can still be selected by an existing bond CE. Only
+    // validate ownership when the user has explicitly selected a servant.
+    if project.support_servant_id.is_some()
+        && project.support_grand_craft_essence_ids[1].is_some()
         && project.support_grand_craft_essence_ids[1] != allowed_id
     {
         project.support_grand_craft_essence_ids[1] = None;
@@ -263,6 +309,7 @@ mod grand_bond_tests {
     fn preserves_matching_ce_and_clears_both_legacy_and_list_fields_on_mismatch() {
         let mut project: Project = serde_json::from_value(serde_json::json!({
             "id":"grand-bond-test", "name":"冠位", "slots":[],
+            "supportServantId":2,
             "supportGrandCraftEssenceIds":[10,191,30],
             "supportGrandCraftEssenceIdLists":[[10],[191],[30]],
             "supportGrandBondCeMode":"bondNp"
@@ -284,6 +331,34 @@ mod grand_bond_tests {
             project.support_grand_bond_ce_mode,
             SupportGrandBondCeMode::Any
         );
+    }
+
+    #[test]
+    fn unpinned_support_retains_existing_bond_ce_when_saved_again() {
+        let mut project: Project = serde_json::from_value(serde_json::json!({
+            "id":"ce-only-test", "name":"冠位礼装", "slots":[],
+            "supportGrandMode":true,
+            "supportGrandCraftEssenceIds":[10,191,30],
+            "supportGrandCraftEssenceIdLists":[[10],[191],[30]],
+            "supportGrandBondCeMode":"bondNp"
+        }))
+        .unwrap();
+        normalize_grand_bond_selection(&mut project, None);
+        assert_eq!(
+            project.support_grand_craft_essence_ids,
+            [Some(10), Some(191), Some(30)]
+        );
+        assert_eq!(project.support_grand_craft_essence_id_lists[1], vec![191]);
+        assert_eq!(
+            project.support_grand_bond_ce_mode,
+            SupportGrandBondCeMode::BondNp
+        );
+
+        // Pinning a new servant still invalidates the previous servant's CE.
+        project.support_servant_id = Some(3);
+        normalize_grand_bond_selection(&mut project, Some(192));
+        assert!(project.support_grand_craft_essence_ids[1].is_none());
+        assert!(project.support_grand_craft_essence_id_lists[1].is_empty());
     }
 }
 
@@ -341,6 +416,7 @@ pub(crate) fn load_advanced_battle_scenes(
     load_advanced_battle_scenes_from_root(&profile_data_dir(&app), &project_id)
 }
 
+pub(crate) mod autofill;
 mod catalog;
 pub(crate) use catalog::*;
 
@@ -366,7 +442,9 @@ pub(crate) use config_transfer::*;
 
 mod formation_share;
 mod import_commit;
+mod owned_grand;
 mod snapshots;
+pub(crate) use owned_grand::*;
 pub(crate) use snapshots::{read_config_snapshot, save_new_config};
 pub(crate) use formation_share::*;
 
@@ -378,6 +456,43 @@ pub(crate) use formation_share::*;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DeleteSlotServantResult {
     pub(crate) project: Project,
+}
+
+/// Remove only the servant restriction. Equipment conditions belong to the
+/// support slot and continue to select candidates in the CE-only runner path.
+#[tauri::command]
+pub(crate) fn clear_support_servant(
+    app: crate::ProfileApp,
+    project_id: String,
+) -> Result<Project, String> {
+    let _guard = app.state::<ProjectStoreLock>().inner().lock()?;
+    let mut projects = read_projects(&app)?;
+    let project = projects
+        .iter_mut()
+        .find(|project| project.id == project_id)
+        .ok_or_else(|| format!("project not found: {project_id}"))?;
+    clear_project_support_servant(project);
+    let saved_project = normalize_project(project.clone());
+    *project = saved_project.clone();
+    write_projects(&app, &projects)?;
+    Ok(saved_project)
+}
+
+pub(crate) fn clear_project_support_servant(project: &mut Project) {
+    project.support_servant_id = None;
+    project.support_servant_variant_key = None;
+    // CE-only selection does not inspect servant levels or skills. Clear these
+    // inactive restrictions so the saved settings describe the actual search.
+    project.support_servant_level_min = None;
+    project.support_noble_phantasm_level_min = None;
+    project.support_star_map_score_min = None;
+    project.support_grand_star_map_score_min = None;
+    project.support_skill_level_mins = default_support_skill_level_mins();
+    project.support_append_skill_level_mins = default_support_append_skill_level_mins();
+    for slot in project.slots.iter_mut().filter(|slot| slot.kind == "support") {
+        slot.servant_id = None;
+        slot.servant_variant_key = None;
+    }
 }
 
 #[tauri::command]
@@ -415,6 +530,7 @@ pub(crate) fn clear_project_slot_servant(
     let is_support = slot.kind == "support";
     slot.servant_id = None;
     slot.servant_variant_key = None;
+    slot.clear_owned_grand();
     slot.craft_essence_id = None;
     slot.craft_essence_ids.clear();
     slot.craft_essence_multi_select = false;

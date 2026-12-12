@@ -1,0 +1,224 @@
+
+.command-phase-title {
+  flex: 0 0 129px;
+}
+
+.command-phase-header p {
+  margin: 0;
+  font-size: 10px;
+  line-height: 15px;
+  color: var(--gray-11);
+}
+
+.command-rail-label .section-rail-icon {
+  height: 21px;
+}
+
+.command-step-list button:disabled {
+  cursor: default;
+  opacity: .5;
+}
+
+.command-row-controls button:first-child {
+  grid-column: 2;
+  grid-row: 1 / 3;
+}
+
+.command-workspace .battle-action-row.committed:has(.command-row-source) > .battle-action-delete,
+.command-workspace .battle-action-row.committed:has(.command-row-source) > .advanced-inline-delete {
+  grid-column: 4;
+  grid-row: 1;
+}
+
+@media (max-width: 680px) {
+
+  .command-phase-header p {
+    display: none;
+  }
+
+  .command-phase-title {
+    flex: 1;
+  }
+}
+
+.command-workspace::before {
+  content: "";
+  position: absolute;
+  left: 180px;
+  top: 0;
+  width: 1.5px;
+  height: min(270px, 100%);
+  background: var(--blue-6);
+}
+
+.command-mode-options .command-diamond {
+  position: absolute;
+  right: 2px;
+  bottom: -3px;
+  width: 4px;
+  height: 4px;
+  border: 0;
+  visibility: hidden;
+}
+
+.command-mode-options [aria-pressed="true"] .command-diamond {
+  visibility: visible;
+}
+
+.command-workspace .command-attack-row:not(.is-editing) {
+  display: grid;
+  grid-template-columns: 64px 188px minmax(0, 1fr) 24px;
+  padding-inline: 9px;
+}
+
+.command-attack-row > .battle-action-delete,
+.command-attack-row > .battle-action-clear,
+.command-attack-row > .battle-action-delete-placeholder {
+  grid-column: 4;
+  grid-row: 1;
+}
+
+.command-attack-row > .battle-attack-slot-label {
+  grid-column: 1;
+  grid-row: 1;
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.command-attack-source {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.command-attack-source .battle-action-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.command-attack-source-placeholder {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--gray-10);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.command-inline-draft .command-attack-options {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.command-inline-draft > .command-rule-sources {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.command-inline-draft .command-rule-colors {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.command-rule-draft .battle-draft-cancel {
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+@container command-body (max-width: 600px) {
+  .command-rule-draft .command-skill-options {
+    grid-column: 1 / -1;
+  }
+}
+
+.command-attack-options .command-skill-option {
+  padding-inline: 5px;
+  gap: 6px;
+}
+
+.command-attack-row > .battle-attack-edit {
+  grid-column: 3;
+  grid-row: 1;
+}
+
+.command-workspace .battle-attack-edit .rt-Text {
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.command-workspace .battle-attack-phase > .battle-action-list > .battle-add-row {
+  padding: 21px 24px 0;
+}
+
+.command-workspace .battle-attack-phase .add-row-trigger {
+  width: auto;
+  font-size: 11px;
+  min-height: 33px;
+}
+
+.command-workspace .battle-attack-phase .add-row-trigger-icon {
+  width: 16px;
+  height: 16px;
+  flex-basis: 16px;
+  border: 0;
+  background: none;
+}
+
+@media (max-width: 900px) {
+
+  .command-workspace::before {
+    left: 164.5px;
+  }
+}
+
+@media (max-width: 680px) {
+
+  .command-workspace::before {
+    left: 132.5px;
+  }
+}
+
+@container command-body (max-width: 600px) {
+
+  .command-workspace .command-attack-row:not(.is-editing) {
+    grid-template-columns: 64px minmax(90px, 188px) minmax(0, 1fr) 24px;
+  }
+
+  .command-inline-draft .command-attack-options {
+    grid-column: 1 / -1;
+  }
+}
+
+.command-workspace .add-row-trigger .rt-Text {
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.command-phase-header strong::after {
+  content: "";
+  position: absolute;
+  right: -7px;
+  top: 0;
+  width: 1px;
+  height: 27px;
+  background: var(--blue-6);
+}
+
+.command-phase-header[data-step="enemy"] h2,
+.command-phase-header[data-step="attack"] h2 {
+  font-weight: 700;
+}

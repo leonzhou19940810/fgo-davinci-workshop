@@ -1,0 +1,114 @@
+.scheduler-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  gap: 14px;
+  padding: 12px var(--workspace-inline-inset) 16px;
+  overflow-y: auto;
+}
+
+.scheduler-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 960px) {
+  .scheduler-metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.scheduler-metric-card {
+  padding: 12px 14px;
+  border-radius: var(--radius-3);
+  border: 1px solid var(--gray-a5);
+  background: var(--color-panel-solid);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.scheduler-metric-card--shield {
+  border-color: var(--green-a6);
+  background: var(--green-a2);
+}
+
+.scheduler-control-bar {
+  padding: 12px 14px;
+  border-radius: var(--radius-3);
+  border: 1px solid var(--gray-a5);
+  background: var(--color-panel-solid);
+}
+
+.scheduler-control-bar--alert {
+  border-color: var(--amber-a7);
+  background: var(--amber-a2);
+}
+
+.scheduler-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.scheduler-task-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--gray-a5);
+  border-radius: var(--radius-3);
+  background: var(--color-panel-solid);
+  overflow: hidden;
+}
+
+.scheduler-task-row {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--gray-a4);
+}
+
+.scheduler-task-row:last-child {
+  border-bottom: none;
+}
+
+.scheduler-task-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.scheduler-task-actions {
+  flex-shrink: 0;
+}
+
+.scheduler-log-box {
+  max-height: 180px;
+  overflow-y: auto;
+  border: 1px solid var(--gray-a5);
+  border-radius: var(--radius-3);
+  background: var(--color-panel-solid);
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.scheduler-log-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.scheduler-log-time {
+  color: var(--gray-10);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.scheduler-field-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}

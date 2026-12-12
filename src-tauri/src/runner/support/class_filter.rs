@@ -30,6 +30,11 @@ pub(crate) const SUPPORT_TAB_ASSASSIN: Point = Point::new(0.3883, SUPPORT_CLASS_
 pub(crate) const SUPPORT_TAB_BERSERKER: Point = Point::new(0.4410, SUPPORT_CLASS_TAB_Y);
 pub(crate) const SUPPORT_TAB_EXTRA: Point = Point::new(0.4938, SUPPORT_CLASS_TAB_Y);
 
+/// Chaldea Teatime (迦勒底午茶时光, +15% friend bond). Most players place it on
+/// Caster supports, so ordinary unrestricted Teatime searches default to Caster
+/// unless the user explicitly overrides the class tab.
+pub(crate) const CHALDEA_TEATIME_CE_ID: u32 = 910;
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ExtraClassFilter {
     pub(crate) label: &'static str,
@@ -109,14 +114,15 @@ pub(crate) fn should_retry_support_extra_filter_dialog(wait: SupportExtraFilterD
 /// Settle time after tapping a class tab. The list animates a quick fade
 /// when filtering; ~600ms is enough for the new rows to render before we
 /// kick off the OCR pass.
-pub(crate) const SUPPORT_CLASS_TAB_SETTLE: Duration = Duration::from_millis(600);
+pub(crate) const SUPPORT_CLASS_TAB_SETTLE: Duration = Duration::from_millis(350);
 
-/// Map an Atlas Academy `className` (already lowercased by
-/// `load_servant_metadata`) to the support-select class-filter tab.
+/// Map a support class key (Atlas Academy `className` or user-selected class
+/// filter) to the support-select class-filter tab.
 /// Returns `None` for unknown / boss-only class variants so the
 /// caller can skip the tap and log it instead of guessing wrong.
 pub(crate) fn class_tab_for(class_name: &str) -> Option<Point> {
-    match class_name {
+    match class_name.trim().to_ascii_lowercase().as_str() {
+        "all" => Some(SUPPORT_TAB_ALL),
         "saber" => Some(SUPPORT_TAB_SABER),
         "archer" => Some(SUPPORT_TAB_ARCHER),
         "lancer" => Some(SUPPORT_TAB_LANCER),
@@ -128,10 +134,63 @@ pub(crate) fn class_tab_for(class_name: &str) -> Option<Point> {
         // shielder, ruler, avenger, alterego, mooncancer, foreigner,
         // pretender, plus the three playable Beast classes. Atlas mixes camelCase and lowercase forms so
         // `load_servant_metadata` lowercases before we land here.
-        "shielder" | "ruler" | "avenger" | "mooncancer" | "alterego" | "foreigner"
+        "extra" | "shielder" | "ruler" | "avenger" | "mooncancer" | "alterego" | "foreigner"
         | "pretender" | "beast" | "beasteresh" | "unbeastolgamarie" => Some(SUPPORT_TAB_EXTRA),
         _ => None,
     }
+}
+
+pub(crate) fn support_class_tab_label(class_name: &str) -> &str {
+    match class_name.trim().to_ascii_lowercase().as_str() {
+        "all" => "全职阶",
+        "saber" => "剑阶",
+        "archer" => "弓阶",
+        "lancer" => "枪阶",
+        "rider" => "骑阶",
+        "caster" => "术阶",
+        "assassin" => "杀阶",
+        "berserker" => "狂阶",
+        "extra" => "EXTRA",
+        _ => class_name,
+    }
+}
+
+/// Resolve the class tab to tap when no support servant is pinned ("从者不限").
+/// - Grand mode keeps the game's Grand class list untouched (`None`).
+/// - An explicit project `support_class_filter` wins (`"keep"`/`"none"` stays on
+///   the current tab; any valid class key taps that tab).
+/// - When unset (`None`) on an ordinary team searching for Chaldea Teatime
+///   (迦勒底午茶时光, CE 910), defaults to Caster (`"caster"`), where players
+///   overwhelmingly equip Teatime.
+pub(crate) fn unrestricted_support_class_filter(
+    config: &RunConfig,
+) -> Option<(String, SupportClassFilterMode)> {
+    if config.support_grand_mode {
+        return None;
+    }
+    if let Some(raw) = config.support_class_filter.as_deref() {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if normalized.is_empty() || matches!(normalized.as_str(), "keep" | "none" | "auto") {
+            if matches!(normalized.as_str(), "keep" | "none") {
+                return None;
+            }
+        } else if class_tab_for(&normalized).is_some() {
+            let mode = if normalized == "all" {
+                SupportClassFilterMode::AllClasses
+            } else if config.support_class_filter_mode == SupportClassFilterMode::Both {
+                SupportClassFilterMode::Both
+            } else {
+                SupportClassFilterMode::CorrespondingClass
+            };
+            return Some((normalized, mode));
+        } else {
+            return None;
+        }
+    }
+    if ordinary_support_ce_ids(config).contains(&CHALDEA_TEATIME_CE_ID) {
+        return Some(("caster".to_string(), config.support_class_filter_mode));
+    }
+    None
 }
 
 /// CN exposes a second-level EXTRA class dialog on long press. Other

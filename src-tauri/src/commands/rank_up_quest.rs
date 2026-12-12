@@ -1,3 +1,4 @@
+use crate::sync_util::MutexExt;
 use crate::adb;
 use crate::commands::debug::{ensure_debug_sidecar, DebugSidecar};
 use crate::commands::settings::AdbDeviceSettings;
@@ -42,15 +43,15 @@ pub(crate) fn capture_rank_up_quest_page(
 ) -> Result<RankUpQuestCaptureResult, String> {
     let _work = app.state::<ProfileWork>().reserve_io()?;
     coordinator.require_idle()?;
-    let server = *server_state.lock().unwrap();
+    let server = *server_state.lock_or_recover();
 
-    let selected_serial = adb_settings.lock().unwrap().selected_adb_serial.clone();
+    let selected_serial = adb_settings.lock_or_recover().selected_adb_serial.clone();
     let mut adb_dev = adb::Adb::new(&app, selected_serial);
     adb_dev.connect_for_game()?;
     let temporary = adb_dev.screenshot_to_file()?;
 
     ensure_debug_sidecar(&app, &debug_sidecar, server)?;
-    let mut sidecar_guard = debug_sidecar.0.lock().unwrap();
+    let mut sidecar_guard = debug_sidecar.0.lock_or_recover();
     let sidecar = sidecar_guard
         .as_mut()
         .ok_or_else(|| "CV sidecar 未初始化".to_string())?;
@@ -79,7 +80,7 @@ pub(crate) fn capture_rank_up_quest_page(
     fs::copy(&temporary, &image_path).map_err(|error| format!("保存强化任务截图失败: {error}"))?;
     let _ = fs::remove_file(&temporary);
 
-    let mut state = capture_state.0.lock().unwrap();
+    let mut state = capture_state.0.lock_or_recover();
     if let Some(previous) = state.replace(RankUpQuestCaptureSession {
         server,
         id: capture_id.clone(),
@@ -110,7 +111,7 @@ pub(crate) fn resolve_rank_up_quest_workflow(
             let candidate_id = request
                 .candidate_id
                 .ok_or_else(|| "请先选择一个可强化任务".to_string())?;
-            let state = capture_state.0.lock().unwrap();
+            let state = capture_state.0.lock_or_recover();
             let session = state
                 .as_ref()
                 .filter(|session| session.id == capture_id && session.server == server)

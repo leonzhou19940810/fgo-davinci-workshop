@@ -31,6 +31,7 @@ pub(crate) struct BattleState {
     /// briefly covers the strip) so we don't double-trigger skill
     /// execution when the strip reappears.
     pub(crate) last_screen_scene: Option<u32>,
+    initial_hud_wait_started_at: Option<Instant>,
     /// `current_scene_index` value we last executed skills for. We
     /// re-run the configured skills exactly once per index value, so
     /// transient failed reads (`scene_m == None`) never cause duplicate
@@ -62,6 +63,18 @@ pub(crate) struct BattleState {
     pub(crate) advanced_auto_order_changes: HashMap<usize, Action>,
     /// Number of configured Grand Battle skill turns already executed per scene.
     pub(crate) advanced_turn_indices: HashMap<usize, usize>,
+    /// Consecutive `Screen::Battle` polls where `attack_button` was absent.
+    /// Drives periodic CN defeat/continue (`续关`) OCR guards because FGO keeps
+    /// the top-right `战斗场次 m/n` HUD bright behind the black defeat overlay.
+    pub(crate) battle_not_actionable_polls: u32,
+    /// Last `(scene_index, turn_index)` where story support-only auto-skills ran.
+    pub(crate) story_auto_skill_turn_key: Option<(usize, usize)>,
+    /// Last `(scene_index, turn_index)` where story overtime target rotation ran.
+    pub(crate) story_overtime_target_turn_key: Option<(usize, usize)>,
+    /// Bounded counters for pre-battle / mid-battle `InterludeStory` cutscenes
+    /// handled inside Runner (prevents infinite retries on branching choices).
+    pub(crate) story_in_run_steps: u32,
+    pub(crate) story_in_run_skip_stalls: u32,
 }
 
 impl BattleState {
@@ -72,6 +85,7 @@ impl BattleState {
             current_scene_index: 0,
             current_turn_index: 0,
             last_screen_scene: None,
+            initial_hud_wait_started_at: None,
             executed_scene_index: None,
             executed_turn_key: None,
             scene_config_used: false,
@@ -84,6 +98,11 @@ impl BattleState {
             advanced_startup_control_indices: HashMap::new(),
             advanced_auto_order_changes: HashMap::new(),
             advanced_turn_indices: HashMap::new(),
+            battle_not_actionable_polls: 0,
+            story_auto_skill_turn_key: None,
+            story_overtime_target_turn_key: None,
+            story_in_run_steps: 0,
+            story_in_run_skip_stalls: 0,
         }
     }
 
@@ -176,6 +195,21 @@ impl BattleState {
             BattleFlowState::AwaitingPostAttackHud { started_at } => Some(started_at),
             _ => None,
         }
+    }
+
+    pub(crate) fn initial_hud_read_gate(
+        &mut self,
+        requires_scene: bool,
+        screen_scene: Option<(u32, u32)>,
+        now: Instant,
+    ) -> HudReadGate {
+        if !requires_scene || self.last_screen_scene.is_some() || screen_scene.is_some() {
+            self.initial_hud_wait_started_at = None;
+            return HudReadGate::Ready;
+        }
+
+        let started_at = *self.initial_hud_wait_started_at.get_or_insert(now);
+        hud_read_wait_gate(started_at, now, BATTLE_HUD_READ_TIMEOUT)
     }
 }
 
@@ -490,7 +524,7 @@ pub(crate) fn tick_scene_state(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum PostAttackHudReadGate {
+pub(crate) enum HudReadGate {
     Ready,
     Waiting { started_at: Instant },
     TimedOut,
@@ -525,15 +559,18 @@ pub(crate) fn post_attack_hud_read_gate(
     wait_started: Option<Instant>,
     now: Instant,
     timeout: Duration,
-) -> PostAttackHudReadGate {
+) -> HudReadGate {
     if advanced_mode || !attack_returned_after_submit || screen_scene.is_some() {
-        return PostAttackHudReadGate::Ready;
+        return HudReadGate::Ready;
     }
 
-    let started_at = wait_started.unwrap_or(now);
+    hud_read_wait_gate(wait_started.unwrap_or(now), now, timeout)
+}
+
+fn hud_read_wait_gate(started_at: Instant, now: Instant, timeout: Duration) -> HudReadGate {
     if now.duration_since(started_at) >= timeout {
-        PostAttackHudReadGate::TimedOut
+        HudReadGate::TimedOut
     } else {
-        PostAttackHudReadGate::Waiting { started_at }
+        HudReadGate::Waiting { started_at }
     }
 }

@@ -1,11 +1,15 @@
 //! Server-local indexes built from catalog summaries, with targeted detail
 //! enrichment. Expired events and their bonuses never remain in the cache.
 
+use crate::sync_util::MutexExt;
+mod bond_targets;
+pub(crate) use bond_targets::*;
 mod details;
 mod display;
+pub(crate) use display::trait_label;
 use display::{reward_details, BonusDetail, ItemIcons};
 
-use super::craft_essences::{craft_essence_category, craft_essences_data, CraftEssenceInfo};
+use super::craft_essences::{craft_essence_category, craft_essences_for_server, CraftEssenceInfo};
 use super::summaries::{
     catalog_summaries, Bonus, CatalogSummaries, EventSchedule, RegionBonuses, RewardBonusValue,
 };
@@ -165,7 +169,7 @@ impl PickerIndex {
         summaries: &CatalogSummaries,
     ) -> Result<Self, String> {
         let mut index = Self {
-            catalog: craft_essences_data()?
+            catalog: craft_essences_for_server(server)?
                 .iter()
                 .cloned()
                 .map(|ce| (ce.id, ce))
@@ -179,32 +183,34 @@ impl PickerIndex {
                     let schedule = match server {
                         Server::Jp => event.jp.as_ref(),
                         Server::Cn => event.cn.as_ref(),
+                        Server::Tw => event.tw.as_ref(),
                     }?;
                     (schedule.ended_at > now).then(|| (event.id, schedule.clone()))
                 })
                 .collect(),
             bonuses: HashMap::new(),
         };
-        let item_icons = ItemIcons::from_summary(source.icons.as_deref(), &summaries.items);
+        let item_icons = ItemIcons::from_summary(source.icons.as_deref(), &summaries.items, server);
         for ce in &summaries.ces {
-            if !(1..=5).contains(&ce.rarity) {
+            if !(1..=5).contains(&ce.rarity) || !ce.available_in_catalog(server) {
                 continue;
             }
+            let collection_no = ce.collection_no_for(server);
             index
                 .catalog
-                .entry(ce.collection_no)
+                .entry(collection_no)
                 .or_insert_with(|| CraftEssenceInfo {
-                    id: ce.collection_no,
+                    id: collection_no,
                     rarity: ce.rarity,
                     category: craft_essence_category(&ce.flag, &ce.flags),
-                    name: ce.name.clone(),
+                    name: ce.display_name(server).to_string(),
                     name_aliases: Vec::new(),
                     name_link: None,
                 });
             if ce.flag == "svtEquipCampaign"
                 || ce.flags.iter().any(|flag| flag == "svtEquipCampaign")
             {
-                index.campaign_equip_ids.insert(ce.collection_no);
+                index.campaign_equip_ids.insert(collection_no);
             }
             // Region availability and all numeric/owner data come from the
             // catalog summary. Never activate JP bonuses for a missing CN row.
@@ -214,7 +220,7 @@ impl PickerIndex {
             let mut region = region.clone();
             region.enrich_details(
                 source.ces.as_deref(),
-                ce.collection_no,
+                collection_no,
                 server,
                 &index.events,
             );
@@ -272,7 +278,7 @@ impl PickerIndex {
                 || !bonuses.permanent.is_empty()
                 || !bonuses.events.is_empty()
             {
-                index.bonuses.insert(ce.collection_no, bonuses);
+                index.bonuses.insert(collection_no, bonuses);
             }
         }
         Ok(index)
@@ -467,7 +473,7 @@ pub(crate) async fn get_craft_essence_picker_data(
     grand_bond_only: bool,
     servant_id: Option<u32>,
 ) -> Result<CraftEssencePickerData, String> {
-    let server = *server_state.lock().unwrap();
+    let server = *server_state.lock_or_recover();
     tauri::async_runtime::spawn_blocking(move || {
         craft_essence_picker_data(&app, server, grand_bond_only, servant_id)
     })

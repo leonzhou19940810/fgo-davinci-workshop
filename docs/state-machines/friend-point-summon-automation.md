@@ -2,6 +2,8 @@
 
 仅支持国服，由 [friend_point_summon_runner.rs](../../src-tauri/src/friend_point_summon_runner.rs) 独立执行，启动命令位于 [automation/friend_point.rs](../../src-tauri/src/commands/automation/friend_point.rs)。生命周期、设备互斥和模板错误处理见[公共约定](README.md)。
 
+实现按 `home`（首页身份）、`workflow`（召唤流程）、`device`（设备操作）拆分，原入口继续持有状态与运行生命周期；下述状态及确认顺序不变。
+
 ## 状态转换
 
 ```mermaid

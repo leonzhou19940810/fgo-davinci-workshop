@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AlertDialog, Button, Flex, IconButton } from "@radix-ui/themes";
-import { ChevronLeftIcon, ChevronRightIcon, PlusIcon, TrashIcon } from "@radix-ui/react-icons";
+import { ChevronLeftIcon, ChevronRightIcon, CopyIcon, PlusIcon, TrashIcon } from "@radix-ui/react-icons";
 import { SectionRailIcon } from "../../components/common/SectionRailIcon";
 import { TurnHelpTooltip } from "../../components/common/TurnHelpTooltip";
 
@@ -13,7 +13,17 @@ const STEPS = [
   { id: "attack", label: "攻击阶段", english: "ATTACK", description: "配置本回合的指令卡与出卡策略。" },
 ] as const;
 
+export interface CommandTimelineScene {
+  id: string;
+  turns: { id: string; summary: string[] }[];
+}
+
 interface CommandWorkspaceProps {
+  quickMode?: boolean;
+  onQuickModeChange?: (quick: boolean) => void;
+  timeline?: CommandTimelineScene[];
+  onSelectTurn?: (wave: number, turn: number) => void;
+  onCopyTurn?: () => void;
   wave: number; waveCount: number; turn: number; turns: { id: string }[];
   fixedPreparation?: boolean;
   step: CommandStep; advanced?: boolean; busy?: boolean;
@@ -22,22 +32,45 @@ interface CommandWorkspaceProps {
   configuredWave?: boolean; configuredTurn?: boolean; error?: string | null; children: ReactNode;
 }
 
-export function CommandWorkspace({ fixedPreparation = false, wave, waveCount, turn, turns, step, advanced = false, busy = false, onStep, onWave, onTurn, onAddWave, onDeleteWave, onAddTurn, onDeleteTurn, configuredWave = false, configuredTurn = false, error, children }: CommandWorkspaceProps) {
+export function CommandWorkspace({ quickMode = false, onQuickModeChange, timeline = [], onSelectTurn, onCopyTurn, fixedPreparation = false, wave, waveCount, turn, turns, step, advanced = false, busy = false, onStep, onWave, onTurn, onAddWave, onDeleteWave, onAddTurn, onDeleteTurn, configuredWave = false, configuredTurn = false, error, children }: CommandWorkspaceProps) {
   const [deleting, setDeleting] = useState<"wave" | "turn" | null>(null);
   const scroll = useRef<HTMLDivElement>(null);
+  const timelineScroll = useRef<HTMLDivElement>(null);
   const visibleSteps = STEPS.filter(item =>
     item.id === "basic" || item.id === "control" ? advanced && turn === 0 : true)
     .map((item, index) => ({ ...item, number: String(index + 1).padStart(2, "0") }));
   const phase = visibleSteps.find(item => item.id === step)!;
   const turnLabel = `TURN ${String(turn + 1).padStart(2, "0")}`;
   const phaseLocation = advanced ? turnLabel : `WAVE ${String(wave + 1).padStart(2, "0")} / ${turnLabel}`;
-  useEffect(() => { if (scroll.current) scroll.current.scrollTop = 0; }, [wave, turn, step]);
+  useEffect(() => { if (scroll.current) scroll.current.scrollTop = 0; }, [wave, turn, step, quickMode]);
+  useEffect(() => {
+    if (quickMode) timelineScroll.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [wave, turn, quickMode]);
   const remove = (kind: "wave" | "turn") => {
     if (kind === "wave" ? configuredWave : configuredTurn) setDeleting(kind);
     else (kind === "wave" ? onDeleteWave : onDeleteTurn)?.();
   };
-  return <div className={`command-workspace${advanced ? " is-grand" : ""}${fixedPreparation ? " has-simple-preparation" : ""}`}>
-    <aside className="command-sidebar" aria-label="指令导航">
+  return <div className={`command-workspace${advanced ? " is-grand" : ""}${quickMode ? " is-quick" : fixedPreparation ? " has-simple-preparation" : ""}`}>
+    {quickMode ? <aside className="command-timeline" aria-label="战斗时间线">
+      <div className="command-timeline-heading"><span>战斗时间线</span>{!advanced && onAddWave && <Button size="1" variant="ghost" disabled={busy} onClick={onAddWave}><PlusIcon />添加一面</Button>}</div>
+      <div className="command-timeline-scroll" ref={timelineScroll}>
+        {timeline.map((scene, sceneIndex) => <section className="command-timeline-wave" key={scene.id} aria-label={advanced ? "冠位战回合" : `第 ${sceneIndex + 1} 面`}>
+          <div className="command-timeline-wave-title"><span>{advanced ? "冠位战" : `第 ${sceneIndex + 1} 面`}</span><small>{advanced ? "TURN" : `WAVE ${String(sceneIndex + 1).padStart(2, "0")}`}</small></div>
+          {scene.turns.map((item, turnIndex) => <button type="button" key={item.id} className="command-timeline-turn" aria-label={`${advanced ? "冠位战" : `第 ${sceneIndex + 1} 面`} · ${turnIndex + 1}T`} aria-pressed={wave === sceneIndex && turn === turnIndex} disabled={busy} onClick={() => onSelectTurn?.(sceneIndex, turnIndex)}>
+            <span className="command-timeline-turn-label"><b>{turnIndex + 1}T</b><small>{advanced ? "战斗回合" : "本面回合"}</small></span>
+            {item.summary.length ? <ol>{item.summary.map((line, index) => <li key={index} title={line}>{line}</li>)}</ol> : <span className="command-timeline-empty">待配置</span>}
+          </button>)}
+        </section>)}
+      </div>
+      <div className="command-timeline-actions">
+        <Button size="1" variant="soft" disabled={busy} onClick={onAddTurn}><PlusIcon />本面加一回合</Button>
+        {onCopyTurn && <Button size="1" variant="ghost" disabled={busy} onClick={onCopyTurn} title="完整复制到当前面末尾"><CopyIcon />复制当前回合</Button>}
+        <div><IconButton size="1" variant="ghost" color="gray" aria-label="删除当前回合" disabled={busy || turns.length <= 1} onClick={() => remove("turn")}><TrashIcon /></IconButton><small>删除当前回合</small>
+          {!advanced && onDeleteWave && <IconButton size="1" variant="ghost" color="gray" aria-label="删除当前面" disabled={busy || waveCount <= 1} onClick={() => remove("wave")}><TrashIcon /></IconButton>}
+          {!advanced && onDeleteWave && <small>整面</small>}
+        </div>
+      </div>
+    </aside> : <aside className="command-sidebar" aria-label="指令导航">
       {!advanced && <>
         <div className="command-rail-label"><SectionRailIcon /><span>WAVE</span>{onDeleteWave && <IconButton variant="ghost" color="gray" aria-label="删除当前 Battle" disabled={busy || waveCount <= 1} onClick={() => remove("wave")}><TrashIcon /></IconButton>}</div>
         <div className="command-scene-controls" role="group" aria-label={`第 ${wave + 1}/${waveCount} 面`}><strong>{String(wave + 1).padStart(2, "0")}</strong><span>/ {String(waveCount).padStart(2, "0")}</span>
@@ -55,8 +88,10 @@ export function CommandWorkspace({ fixedPreparation = false, wave, waveCount, tu
       </div>
       <div className="command-rail-label"><SectionRailIcon /><span>STEPS</span></div>
       <nav className="command-step-list">{visibleSteps.map(item => <button type="button" key={item.id} aria-pressed={step === item.id} disabled={busy} onClick={() => onStep(item.id)}><span className="command-step-node"><span>{item.number}</span></span><span className="command-step-copy"><b>{item.label}</b><small>{item.english}</small></span></button>)}</nav>
-    </aside>
-    <section className="command-content"><div className="command-phase-header" data-step={step}><small>{phaseLocation}</small><div><strong>{phase.number}</strong><span className="command-phase-title"><h2>{phase.label}</h2><small>{phase.english}</small></span><p>{phase.description}</p></div></div>
+    </aside>}
+    <section className="command-content">
+      {onQuickModeChange && <div className="command-view-toolbar"><span>{quickMode ? `${advanced ? "冠位战" : `第 ${wave + 1} 面`} · ${turn + 1}T` : "详细编辑"}</span><div role="group" aria-label="指令编辑方式"><Button size="1" variant={quickMode ? "soft" : "ghost"} aria-pressed={quickMode} disabled={busy} onClick={() => onQuickModeChange(true)}>快捷编排</Button><Button size="1" variant={quickMode ? "ghost" : "soft"} aria-pressed={!quickMode} disabled={busy} onClick={() => onQuickModeChange(false)}>详细编辑</Button></div></div>}
+      {!quickMode && <div className="command-phase-header" data-step={step}><small>{phaseLocation}</small><div><strong>{phase.number}</strong><span className="command-phase-title"><h2>{phase.label}</h2><small>{phase.english}</small></span><p>{phase.description}</p></div></div>}
       {error && <div role="alert" className="command-error">{error}</div>}
       <div className="command-scroll-region" ref={scroll}><fieldset className="command-edit-surface" disabled={busy}>{children}</fieldset></div>
     </section>

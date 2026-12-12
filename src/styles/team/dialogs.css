@@ -501,3 +501,19 @@
   object-fit: contain;
   flex-shrink: 0;
 }
+
+.servant-options-grid .servant-option[data-bond-match] .servant-face-frame { outline: 2px solid var(--accent-8); outline-offset: -2px; }
+
+.bond-recommendation-controls {
+  border-bottom: 1px solid var(--gray-5);
+  padding-block: 4px 8px;
+}
+.bond-recommendation-controls label, .bond-match-label {
+  white-space: nowrap;
+}
+.bond-match-label {
+  padding-inline: 5px;
+  border-radius: 3px;
+  background: var(--accent-a3);
+  color: var(--accent-11);
+}

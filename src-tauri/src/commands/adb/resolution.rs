@@ -1,4 +1,5 @@
 //! Standalone primary-display resolution maintenance; no game/CV session needed.
+use crate::sync_util::MutexExt;
 use crate::adb::{self, DisplaySize, PixelSize};
 use crate::commands::debug::DebugSidecar;
 use crate::commands::settings::AdbDeviceSettings;
@@ -85,7 +86,7 @@ pub(crate) async fn get_device_resolution(
     app: crate::ProfileApp,
     state: crate::ProfileState<Mutex<AdbDeviceSettings>>,
 ) -> Result<DeviceResolutionStatus, String> {
-    let serial = selected_serial(state.lock().unwrap().selected_adb_serial.as_deref(), None)?;
+    let serial = selected_serial(state.lock_or_recover().selected_adb_serial.as_deref(), None)?;
     let work = app.state::<ProfileWork>().reserve_io()?;
     tauri::async_runtime::spawn_blocking(move || {
         let _work = work;
@@ -105,7 +106,7 @@ pub(crate) async fn reset_device_resolution(
     serial: String,
 ) -> Result<DeviceResolutionResetResult, String> {
     let serial = selected_serial(
-        state.lock().unwrap().selected_adb_serial.as_deref(),
+        state.lock_or_recover().selected_adb_serial.as_deref(),
         Some(&serial),
     )?;
     let lease = coordinator.reserve(DeviceOperation::ResetResolution)?;
@@ -115,7 +116,7 @@ pub(crate) async fn reset_device_resolution(
         let _lease = lease;
         let device = adb::Adb::from_ready_serial(&app, adb::resolve_adb_path(&app), serial);
         // Keep debug commands from starting/reusing a stream until readback completes.
-        let mut debug = debug.lock().unwrap();
+        let mut debug = debug.lock_or_recover();
         let before = DeviceResolutionStatus::read(&device)?;
         if before.override_size.is_none() {
             return Ok(DeviceResolutionResetResult {

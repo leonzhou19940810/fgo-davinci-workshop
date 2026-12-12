@@ -1,11 +1,12 @@
 //! Independent Reqable preparation; no catalogs or CV runtime.
+use crate::sync_util::MutexExt;
 use crate::commands::settings::AdbDeviceSettings;
 use crate::device_operation::{DeviceOperation, DeviceOperationCoordinator};
 use crate::operation_log;
 use crate::packet_capture::{
     self, CaptureAppList, CaptureClientContext, CaptureConfiguration, CaptureHistoryState,
     CaptureRecord, CaptureStarted, CaptureTargetStore, CertificateInstallation, HistoryStore,
-    ResponseStatus, ResponseStore,
+    ResponseStatus, ResponseStore, StopIntent,
 };
 use crate::profiles::shared_resources::ProfileWork;
 use crate::runner::LogLevel;
@@ -14,6 +15,8 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 
 mod operation;
 use operation::CaptureOperation;
+mod chaldea;
+pub(crate) use chaldea::*;
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,8 +36,8 @@ pub(crate) async fn get_packet_capture_apps(
 ) -> Result<CaptureAppList, String> {
     let lease = coordinator.reserve(DeviceOperation::ConfigurePacketCapture)?;
     responses.ensure_client_selection_allowed()?;
-    let server = *server.lock().unwrap();
-    let selected = settings.lock().unwrap().selected_adb_serial.clone();
+    let server = *server.lock_or_recover();
+    let selected = settings.lock_or_recover().selected_adb_serial.clone();
     let targets = targets.inner().clone();
     let adb_path = crate::adb::resolve_adb_path(&app);
     tauri::async_runtime::spawn_blocking(move || {
@@ -63,10 +66,10 @@ pub(crate) async fn select_packet_capture_app(
 ) -> Result<CaptureAppList, String> {
     let lease = coordinator.reserve(DeviceOperation::ConfigurePacketCapture)?;
     responses.ensure_client_selection_allowed()?;
-    if server != *server_state.lock().unwrap() {
+    if server != *server_state.lock_or_recover() {
         return Err("服务器已切换，请刷新客户端列表后重试".into());
     }
-    let selected = settings.lock().unwrap().selected_adb_serial.clone();
+    let selected = settings.lock_or_recover().selected_adb_serial.clone();
     let targets = targets.inner().clone();
     let adb_path = crate::adb::resolve_adb_path(&app);
     tauri::async_runtime::spawn_blocking(move || {
@@ -145,6 +148,23 @@ pub(crate) async fn get_packet_capture_workspace(
     })
     .await
     .map_err(|error| format!("读取抓包页面失败：{error}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn list_team_autofill_sources(
+    server: crate::ProfileState<Mutex<crate::Server>>,
+    history: crate::ProfileState<Arc<HistoryStore>>,
+    work: crate::ProfileState<ProfileWork>,
+) -> Result<Vec<packet_capture::AutofillSource>, String> {
+    let lease = work.reserve_io()?;
+    let server = *server.lock_or_recover();
+    let history = history.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
+        history.autofill_sources(server)
+    })
+    .await
+    .map_err(|error| format!("读取编队补全来源失败：{error}"))?
 }
 
 #[tauri::command]
@@ -234,6 +254,10 @@ pub(crate) async fn export_packet_capture_response(
 
 #[tauri::command]
 pub(crate) async fn stop_packet_capture(app: crate::ProfileApp) -> Result<(), String> {
+    stop_capture(app, StopIntent::Manual).await
+}
+
+pub(crate) async fn stop_capture(app: crate::ProfileApp, intent: StopIntent) -> Result<(), String> {
     let coordinator = app.state::<DeviceOperationCoordinator>().inner().clone();
     let responses = app.state::<ResponseStore>().inner().clone();
     let adb_path = crate::adb::resolve_adb_path(&app);
@@ -243,6 +267,7 @@ pub(crate) async fn stop_packet_capture(app: crate::ProfileApp) -> Result<(), St
             &adb_path,
             &coordinator,
             &responses,
+            intent,
             &mut |level, message| {
                 operation_log::emit(&log_app, level, message);
             },
@@ -337,7 +362,7 @@ pub(crate) async fn start_packet_capture(
         }
         let session = operation.lease.begin_capture_session()?;
         let generation = result.begin_response_watch(&operation.responses, Some(session));
-        watch_profile_response(log_app.clone(), generation);
+        watch_profile_response(log_app.clone(), generation, target.package.clone());
         operation_log::emit_debug(
             &log_app,
             operation_log::DebugSource::App,
@@ -372,7 +397,7 @@ pub(crate) async fn configure_packet_capture(
     .map_err(|error| format!("Reqable 配置任务失败：{error}"))?
 }
 
-fn watch_profile_response(app: crate::ProfileApp, generation: u64) {
+fn watch_profile_response(app: crate::ProfileApp, generation: u64, package: String) {
     let responses = app.state::<ResponseStore>().inner().clone();
     let history = app.state::<Arc<HistoryStore>>().inner().clone();
     let adb_path = crate::adb::resolve_adb_path(&app);
@@ -382,12 +407,13 @@ fn watch_profile_response(app: crate::ProfileApp, generation: u64) {
             let history = history.clone();
             let adb_path = adb_path.clone();
             let app = app.clone();
+            let package = package.clone();
             let poll = tauri::async_runtime::spawn_blocking(move || {
                 let _watch_poll = watch_poll;
                 let capture = responses.poll(generation, &adb_path, &mut |message| {
                     operation_log::emit_debug(&app, operation_log::DebugSource::App, message);
                 });
-                if let Err(error) = history.sync(&capture) {
+                if let Err(error) = history.sync_for_client(&capture, &package) {
                     operation_log::emit(&app, LogLevel::Warn, error);
                 }
                 responses.watch_delay(generation)

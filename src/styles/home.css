@@ -116,13 +116,15 @@
   align-items: stretch;
   justify-content: flex-start;
   width: 100%;
-  gap: 16px;
-  padding: 40px 0 24px;
+  min-height: 0;
+  overflow-y: auto;
+  gap: 12px;
+  padding: 32px 0 20px;
   box-sizing: border-box;
 }
 
 .home-menu-heading {
-  margin-bottom: 12px;
+  margin-bottom: 8px;
   color: var(--home-ink);
 }
 
@@ -149,6 +151,7 @@
   position: relative;
   display: flex;
   align-items: center;
+  gap: 8px;
 }
 
 .home-action {
@@ -162,8 +165,8 @@
   align-items: center;
   gap: 16px;
   width: 100%;
-  min-height: 106px;
-  padding: 14px 20px;
+  min-height: 92px;
+  padding: 12px 20px;
   border: 1px solid var(--home-card-border);
   border-radius: 3px;
   background: var(--home-card);
@@ -178,6 +181,12 @@
 .home-action:hover {
   transform: translateX(-3px);
   box-shadow: 0 16px 38px -18px var(--home-card-shadow);
+}
+
+.home-action:disabled {
+  opacity: 0.6;
+  cursor: wait;
+  transform: none;
 }
 
 .home-action:focus-visible {
@@ -269,13 +278,10 @@
 }
 
 .home-menu-back {
-  position: absolute;
-  right: calc(100% + 10px);
-  top: 50%;
+  flex-shrink: 0;
   width: 32px;
   height: 32px;
   margin: 0;
-  transform: translateY(-50%);
 }
 
 .home-menu-back svg {
@@ -383,12 +389,6 @@
   .home-action {
     min-height: 88px;
     padding-block: 9px;
-  }
-
-  .home-menu-back {
-    position: static;
-    transform: none;
-    margin-right: 10px;
   }
 }
 

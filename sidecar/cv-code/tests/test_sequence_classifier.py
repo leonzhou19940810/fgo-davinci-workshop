@@ -4,6 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
+from mash_cv import battle_digits
 from mash_cv import cv as mash_cv
 from mash_cv.digit_regions import (
     BATTLE_SEQUENCE_REGIONS,
@@ -96,14 +97,14 @@ def test_sequence_mode_rejects_missing_model_without_changing_state(monkeypatch)
 def test_sequence_battle_scene_shadow_stops_on_disagreement(monkeypatch):
     monkeypatch.setattr(mash_cv, "_sequence_recognition_mode", "shadow")
     monkeypatch.setattr(
-        mash_cv,
+        battle_digits,
         "_read_battle_scene_digit",
         lambda _image, _region, _debug: {
             "scene": 1, "total": 3, "diagnostics": {"anchorBox": [1, 2, 3, 4]}
         },
     )
     monkeypatch.setattr(
-        mash_cv, "_predict_sequence_in_region",
+        battle_digits, "_predict_sequence_in_region",
         lambda _image, _region: SequencePrediction("23", 0.97, True),
     )
     result = mash_cv._read_battle_scene(np.zeros((1080, 1920, 3), dtype=np.uint8), {})
@@ -115,14 +116,14 @@ def test_sequence_battle_scene_shadow_stops_on_disagreement(monkeypatch):
 def test_sequence_battle_scene_requires_anchor_before_using_model(monkeypatch):
     monkeypatch.setattr(mash_cv, "_sequence_recognition_mode", "enabled")
     monkeypatch.setattr(
-        mash_cv,
+        battle_digits,
         "_read_battle_scene_digit",
         lambda _image, _region, _debug: {
             "scene": None, "total": None, "diagnostics": {"anchorBox": None}
         },
     )
     monkeypatch.setattr(
-        mash_cv, "_predict_sequence_in_region",
+        battle_digits, "_predict_sequence_in_region",
         lambda _image, _region: (_ for _ in ()).throw(AssertionError("should not infer")),
     )
     result = mash_cv._read_battle_scene(np.zeros((1080, 1920, 3), dtype=np.uint8), {})
@@ -135,7 +136,7 @@ def test_sequence_np_shadow_stops_on_full_number_disagreement(monkeypatch, np_te
     monkeypatch.setattr(mash_cv, "_sequence_recognition_mode", "shadow")
     monkeypatch.setattr(mash_cv, "_digit_recognition_mode", "disabled")
     monkeypatch.setattr(
-        mash_cv, "_predict_sequence_in_region",
+        battle_digits, "_predict_sequence_in_region",
         lambda _image, _region: SequencePrediction("999", 0.99, True),
     )
     result = mash_cv._find_noble_phantasms(
@@ -155,7 +156,7 @@ def test_sequence_np_enabled_does_not_accept_blank_output(monkeypatch, np_templa
     assert image is not None
     monkeypatch.setattr(mash_cv, "_sequence_recognition_mode", "enabled")
     monkeypatch.setattr(
-        mash_cv, "_predict_sequence_in_region",
+        battle_digits, "_predict_sequence_in_region",
         lambda _image, _region: SequencePrediction("", 0.0, False),
     )
     result = mash_cv._find_noble_phantasms(
@@ -172,7 +173,7 @@ def test_sequence_np_enabled_rejects_out_of_range_value(monkeypatch, np_template
     assert image is not None
     monkeypatch.setattr(mash_cv, "_sequence_recognition_mode", "enabled")
     monkeypatch.setattr(
-        mash_cv,
+        battle_digits,
         "_predict_sequence_in_region",
         lambda _image, _region: SequencePrediction("999", 0.99, True),
     )
@@ -237,7 +238,7 @@ def test_pre_attack_np_falls_back_only_for_rejected_slot(
         SequencePrediction("200", 0.98, True),
     ]
     monkeypatch.setattr(
-        mash_cv, "_predict_sequence_in_region",
+        battle_digits, "_predict_sequence_in_region",
         lambda _img, region: predictions[gauge_regions.index(region)],
     )
 
@@ -257,7 +258,7 @@ def test_pre_attack_np_falls_back_when_sequence_model_is_unavailable(monkeypatch
     def missing_model():
         raise FileNotFoundError("missing sequence model")
 
-    monkeypatch.setattr(mash_cv, "get_sequence_classifier", missing_model)
+    monkeypatch.setattr(battle_digits, "get_sequence_classifier", missing_model)
     result = mash_cv._find_noble_phantasms(
         image, list(mash_cv.DEFAULT_NP_CARD_SLOTS), include_sequence_recognition=True,
     )
@@ -270,7 +271,7 @@ def test_sequence_np_does_not_run_on_attack_card_read(monkeypatch, np_templates)
     assert image is not None
     monkeypatch.setattr(mash_cv, "_sequence_recognition_mode", "shadow")
     monkeypatch.setattr(
-        mash_cv,
+        battle_digits,
         "_predict_sequence_in_region",
         lambda _image, _region: (_ for _ in ()).throw(AssertionError("should not infer")),
     )

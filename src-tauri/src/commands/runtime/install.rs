@@ -58,11 +58,8 @@ pub(crate) fn import_runtime_bundle_from_zip_path(
         version: version.to_string(),
         platform: platform.to_string(),
     };
-    fs::write(
-        version_path,
-        serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| format!("写入 runtime 版本记录失败: {e}"))?;
+    crate::storage::write_json_atomic(&version_path, &record, "runtime 版本记录")?;
+    prune_superseded_runtime_versions(runtime_root, version);
 
     let exe = runtime_executable_path(runtime_root, &artifact.runtime_version);
     Ok(RuntimeInstallResult {
@@ -72,4 +69,23 @@ pub(crate) fn import_runtime_bundle_from_zip_path(
         install_dir: target.to_string_lossy().into_owned(),
         executable_path: Some(exe.to_string_lossy().into_owned()),
     })
+}
+
+fn prune_superseded_runtime_versions(runtime_root: &Path, active_version: &str) {
+    let container = runtime_root.join("runtime");
+    let Ok(entries) = fs::read_dir(&container) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name != active_version {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
 }

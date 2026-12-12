@@ -9,12 +9,18 @@ mod input;
 mod operations;
 mod protocol;
 mod recognition_diagnostics;
+mod recovery;
 mod transport;
 mod types;
 
+pub(crate) use client::{arm_idle_hibernation, StreamFrameSaveOutcome, DEFAULT_SIDECAR_IDLE_TIMEOUT};
 pub use client::{SidecarClient, TemplateLoadSpec};
 pub use error::CvError;
 pub(crate) use input::{ScrcpyControl, ScrcpyTouchEvent};
+pub(crate) use operations::{GrandCeArtwork, GrandCeObservation, OwnedGrandCeFrame};
+#[cfg(test)]
+pub(crate) use recovery::SidecarRecoveryBudget;
+pub(crate) use recovery::SidecarRecoveryState;
 pub use types::*;
 
 pub const SIDECAR_STARTUP_REDOWNLOAD_MESSAGE: &str =

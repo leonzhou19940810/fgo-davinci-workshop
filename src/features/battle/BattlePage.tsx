@@ -1,7 +1,7 @@
-import { PageHeader } from "../../components/common/PageHeader";
-import { TaskActionButton } from "../../components/common/TaskActionButton";
-import { StopAfterRoundButton } from "../../components/common/StopAfterRoundButton";
-import { useCallback, useMemo, useRef, useState } from "react";
+import {
+  MinusIcon,
+  PlusIcon,
+} from "@radix-ui/react-icons";
 import {
   AlertDialog,
   Box,
@@ -11,83 +11,43 @@ import {
   Text,
   TextField,
 } from "@radix-ui/themes";
-import { invoke } from "../../tauri";
-import {
-  MinusIcon,
-  PlusIcon,
-} from "@radix-ui/react-icons";
-import { ProjectBar } from "../projects/ProjectBar";
-import { OptionCardRadioGroup } from "../../components/common/OptionCardRadioGroup";
-import { SectionHeading } from "../../components/common/SectionHeading";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HelpTooltip } from "../../components/common/HelpTooltip";
-import goldFruitImage from "../../../src-tauri/resources/images/item_fruit_golden.png";
-import silverFruitImage from "../../../src-tauri/resources/images/item_fruit_silver.png";
-import bronzeFruitImage from "../../../src-tauri/resources/images/item_fruit_bronzed_cobalt.png";
-import copperFruitImage from "../../../src-tauri/resources/images/item_fruit_bronze.png";
-import saintQuartzImage from "../../../src-tauri/resources/images/item_saint_quartz.png";
+import { OptionCardRadioGroup } from "../../components/common/OptionCardRadioGroup";
+import { PageHeader } from "../../components/common/PageHeader";
+import { SectionHeading } from "../../components/common/SectionHeading";
+import { StopAfterRoundButton } from "../../components/common/StopAfterRoundButton";
+import { TaskActionButton } from "../../components/common/TaskActionButton";
+import { invoke } from "../../tauri";
+import type { PendingBattleRoute } from "../../types/battleRoute";
+import { isBattleRunActive, type BattleRunStatus } from "../../types/battleRunStatus";
 import type {
   BattleApRecoveryItem,
-  BattleApRecoveryLimits,
   BattleRepeatMode,
   GrandClass,
   GrandClassDefinition,
   Project,
-  ProjectCatalog,
+  ProjectCatalog
 } from "../../types/project";
 import type { Servant } from "../../types/servant";
+import type { Server } from "../../types/server";
 import {
   grandClassDefinition,
   validateGrandServants as grandServantsAreValid,
 } from "../advanced/grandClassModel";
-import { isBattleRunActive, type BattleRunStatus } from "../../types/battleRunStatus";
+import { ProjectBar } from "../projects/ProjectBar";
+import { AccountResourceSnapshot } from "./AccountResourceSnapshot";
+import { ActivityQuestSettings, type ActivitySelectionState } from "./ActivityQuestSettings";
+import { BattleMaintenanceSettings } from "./BattleMaintenanceSettings";
+import { StormPodPopover } from "./StormPodPopover";
+import { AP_RECOVERY_OPTIONS, EMPTY_AP_RECOVERY_ITEMS, UNLIMITED_AP_RECOVERY_LIMITS } from "./battleRecoveryOptions";
+import type { BattleProjectDraft } from "./battleRunDraft";
+import { projectDraftFromProject } from "./battleRunDraft";
 import { buildProjectRunConfig } from "./projectRunConfig";
+import { resourceQuantity, useAccountResourceCounts } from "./useAccountResourceCounts";
 
-const AP_RECOVERY_OPTIONS: {
-  value: BattleApRecoveryItem;
-  label: string;
-  recoveryLabel: string;
-  imageSrc: string;
-}[] = [
-    {
-      value: "gold",
-      label: "黄金果实",
-      recoveryLabel: "+100% 行动力",
-      imageSrc: goldFruitImage,
-    },
-    {
-      value: "silver",
-      label: "白银果实",
-      recoveryLabel: "+50% 行动力",
-      imageSrc: silverFruitImage,
-    },
-    {
-      value: "bronze",
-      label: "青铜果实",
-      recoveryLabel: "+40 行动力",
-      imageSrc: bronzeFruitImage,
-    },
-    {
-      value: "copper",
-      label: "赤铜果实",
-      recoveryLabel: "+10 行动力",
-      imageSrc: copperFruitImage,
-    },
-    {
-      value: "rainbow",
-      label: "圣晶石",
-      recoveryLabel: "+100% 行动力",
-      imageSrc: saintQuartzImage,
-    },
-  ];
-const EMPTY_AP_RECOVERY_ITEMS: BattleApRecoveryItem[] = [];
-const UNLIMITED_AP_RECOVERY_LIMITS: BattleApRecoveryLimits = {
-  rainbow: null,
-  gold: null,
-  silver: null,
-  bronze: null,
-  copper: null,
-};
-const MAX_AP_RECOVERY_LIMIT = 4_294_967_295;
+export const MAX_AP_RECOVERY_LIMIT = 4_294_967_295;
+
 const AP_RECOVERY_HELP_TEXT =
   "选中恢复道具后默认为无限使用；点击无限图标可设置本次运行的使用数量。某种道具达到上限后会继续尝试其他已选道具，全部达到上限后停止。";
 
@@ -123,61 +83,7 @@ interface BattlePageProps {
   onAutomationStartFailed?: () => void;
   onLogEntry?: (message: string) => void;
   battleRunStatus?: BattleRunStatus | null;
-}
-
-interface BattleProjectDraft {
-  projectId: string;
-  repeatMode: BattleRepeatMode;
-  repeatCount: number | null;
-  apRecoveryItems: BattleApRecoveryItem[];
-  apRecoveryLimits: BattleApRecoveryLimits;
-}
-
-function projectRepeatMode(project: Project | null | undefined): BattleRepeatMode {
-  if (project?.repeatMode === "infinite" || project?.repeatMode === "count") {
-    return project.repeatMode;
-  }
-  if (project?.repeatMission) {
-    return "infinite";
-  }
-  return "single";
-}
-
-function projectRepeatCount(project: Project | null | undefined): number | null {
-  const count = project?.repeatCount;
-  return typeof count === "number" && Number.isInteger(count) && count > 0 ? count : null;
-}
-
-function orderedApRecoveryItems(project: Project | null | undefined): BattleApRecoveryItem[] {
-  const configured = project?.apRecoveryItems ?? [];
-  return AP_RECOVERY_OPTIONS.map((option) => option.value).filter((value) =>
-    configured.includes(value)
-  );
-}
-
-function projectApRecoveryLimits(project: Project | null | undefined): BattleApRecoveryLimits {
-  const configured = project?.apRecoveryLimits;
-  return AP_RECOVERY_OPTIONS.reduce<BattleApRecoveryLimits>(
-    (limits, option) => {
-      const value = configured?.[option.value];
-      limits[option.value] =
-        typeof value === "number" && Number.isInteger(value) && value > 0
-          ? Math.min(value, MAX_AP_RECOVERY_LIMIT)
-          : null;
-      return limits;
-    },
-    { ...UNLIMITED_AP_RECOVERY_LIMITS }
-  );
-}
-
-function projectDraftFromProject(project: Project): BattleProjectDraft {
-  return {
-    projectId: project.id,
-    repeatMode: projectRepeatMode(project),
-    repeatCount: projectRepeatCount(project),
-    apRecoveryItems: orderedApRecoveryItems(project),
-    apRecoveryLimits: projectApRecoveryLimits(project),
-  };
+  server?: Server;
 }
 
 export function BattlePage({
@@ -206,6 +112,7 @@ export function BattlePage({
   onAutomationStartFailed,
   onLogEntry,
   battleRunStatus = null,
+  server = "JP"
 }: BattlePageProps) {
   const running = isBattleRunActive(battleRunStatus);
   const [rainbowConfirmOpen, setRainbowConfirmOpen] = useState(false);
@@ -213,8 +120,44 @@ export function BattlePage({
   const activeRunStartedAt = battleRunStatus?.startedAtMs;
   const stopAfterCurrentRequested = running && stopAfterCurrentRun === activeRunStartedAt;
   const [draft, setDraft] = useState<BattleProjectDraft | null>(null);
-  const [startError, setStartError] = useState<string | null>(null);
+  const [startError, setStartError] = useState<{ message: string; editGrand?: boolean } | null>(null);
+  const [savingMaintenance, setSavingMaintenance] = useState(false);
+  const [savingStormPod, setSavingStormPod] = useState(false);
+  const resources = useAccountResourceCounts(`${server}:${activeProjectId ?? "none"}`);
+  const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
+  const [savingRunConfig, setSavingRunConfig] = useState(false);
+  const savingRunConfigRef = useRef(0);
+  const [activityState, setActivityState] = useState<ActivitySelectionState | null>(null);
+  const activityStateRef = useRef<ActivitySelectionState | null>(null);
+  const onActivityStateChange = useCallback((state: ActivitySelectionState) => {
+    activityStateRef.current = state;
+    setActivityState(state);
+  }, []);
+  useEffect(() => {
+    if (!running) startingRef.current = false;
+  }, [running]);
   const draftRef = useRef<BattleProjectDraft | null>(null);
+  const [routeSnapshot, setRouteSnapshot] = useState<{ projectId: string | null; route: PendingBattleRoute | null } | null>(null);
+  const [bindPendingRoute, setBindPendingRoute] = useState(true);
+  useEffect(() => {
+    let current = true;
+    if (server === "CN" && !running) {
+      void invoke<PendingBattleRoute | null>("get_pending_bond_route").then(route => {
+        if (current) {
+          setRouteSnapshot({ projectId: activeProjectId, route });
+          setBindPendingRoute(true);
+        }
+      }).catch(console.error);
+    }
+    return () => { current = false; };
+  }, [server, running, activeProjectId]);
+  const pendingRoute = server === "CN" && !running && routeSnapshot?.projectId === activeProjectId ? routeSnapshot.route : null;
+  const savedActivity = server === "CN" ? projects.find(project => project.id === activeProjectId)?.activityQuest : null;
+  const selectedRoute = !savedActivity && bindPendingRoute ? pendingRoute : null;
+  const activeActivityState = activityState?.projectId === activeProjectId ? activityState : null;
+  const activityBlocked = activeActivityState?.blocked || (savedActivity != null && !activeActivityState);
+  const controlsBusy = running || starting || Boolean(activeActivityState?.busy) || savingStormPod;
 
   const selectedProject = projects.find((project) => project.id === activeProjectId) ?? null;
   const projectDraft = useMemo(
@@ -233,7 +176,12 @@ export function BattlePage({
 
   const saveProject = useCallback(
     (nextProject: Project) => {
-      onUpdateProject(nextProject).catch(console.error);
+      savingRunConfigRef.current += 1;
+      setSavingRunConfig(true);
+      onUpdateProject(nextProject).catch(console.error).finally(() => {
+        savingRunConfigRef.current -= 1;
+        setSavingRunConfig(savingRunConfigRef.current > 0);
+      });
     },
     [onUpdateProject]
   );
@@ -242,7 +190,7 @@ export function BattlePage({
     if (selectedProject?.advancedMode !== true) return true;
     const definition = grandClassDefinition(grandClassDefinitions, selectedProject.grandClass);
     if (!definition || !grandServantsAreValid(selectedProject.grandServants ?? [], definition)) {
-      setStartError(definition?.validationMessage ?? "无法读取冠位职阶定义");
+      setStartError({ message: definition?.validationMessage ?? "无法读取冠位职阶定义", editGrand: Boolean(definition) });
       return false;
     }
     return true;
@@ -250,7 +198,7 @@ export function BattlePage({
 
   const updateSelectedProject = useCallback(
     (updater: (project: Project) => Project) => {
-      if (!selectedProject) return;
+      if (!selectedProject || (activityStateRef.current?.projectId === selectedProject.id && activityStateRef.current.busy)) return;
       const nextProject = updater(selectedProject);
       const nextDraft = projectDraftFromProject(nextProject);
       draftRef.current = nextDraft;
@@ -261,14 +209,19 @@ export function BattlePage({
   );
 
   const startAutomation = useCallback(() => {
-    if (!selectedProject) return;
+    const activity = activityStateRef.current;
+    if (!selectedProject || running || startingRef.current || savingMaintenance || savingStormPod
+      || (server === "CN" && (activity?.projectId === selectedProject.id ? activity.blocked : selectedProject.activityQuest != null))) return;
     if (!validateGrandServants()) return;
+    startingRef.current = true;
+    setStarting(true);
     const latestDraft =
       draftRef.current?.projectId === selectedProject.id
         ? draftRef.current
         : projectDraftFromProject(selectedProject);
     const maxMissionRuns =
       latestDraft.repeatMode === "count" ? latestDraft.repeatCount : null;
+    setRouteSnapshot(null);
     onAutomationStart?.(maxMissionRuns);
 
     const config = buildProjectRunConfig(selectedProject, {
@@ -278,7 +231,11 @@ export function BattlePage({
       apRecoveryLimits: latestDraft.apRecoveryLimits,
     });
 
-    invoke("start_automation", { config }).catch((err) => {
+    invoke("start_automation", { config, ...(selectedRoute ? { routeToken: selectedRoute.token } : {}) }).then(() => { setStarting(false); }).catch((err) => {
+      startingRef.current = false;
+      setStarting(false);
+      setRouteSnapshot(null);
+      setStartError({ message: String(err) });
       onLogEntry?.(`启动失败: ${String(err)}`);
       onAutomationStartFailed?.();
     });
@@ -287,18 +244,23 @@ export function BattlePage({
     onAutomationStartFailed,
     onLogEntry,
     selectedProject,
+    selectedRoute,
+    running,
+    savingMaintenance,
+    savingStormPod,
+    server,
     validateGrandServants,
   ]);
 
   const handleStart = useCallback(() => {
-    if (!selectedProject) return;
+    if (!selectedProject || controlsBusy || activityBlocked || savingMaintenance) return;
     if (!validateGrandServants()) return;
     if (apRecoveryItems.includes("rainbow")) {
       setRainbowConfirmOpen(true);
       return;
     }
     startAutomation();
-  }, [apRecoveryItems, selectedProject, startAutomation, validateGrandServants]);
+  }, [activityBlocked, apRecoveryItems, controlsBusy, savingMaintenance, selectedProject, startAutomation, validateGrandServants]);
 
   const handleStop = useCallback(() => {
     invoke("stop_automation")
@@ -422,14 +384,15 @@ export function BattlePage({
   return (
     <Flex direction="column" className="battle-page workspace-page">
       <Box className="battle-topbar">
-        <PageHeader title="运行设置" english="RUN SETTINGS" onBack={onBack} backDisabled={running}><ProjectBar headerStyle
+        <PageHeader title="运行设置" english="RUN SETTINGS" onBack={onBack} backDisabled={controlsBusy}><ProjectBar
+          headerStyle
           beforeShare={beforeShare}
           onFormationImported={onFormationImported}
           projects={projects}
           projectCatalog={projectCatalog}
           grandClassDefinitions={grandClassDefinitions}
           activeProjectId={activeProjectId}
-          disabled={running}
+          disabled={controlsBusy}
           onProjectSelect={onProjectSelect}
           onCreateProject={onCreateProject}
           onRenameProject={onRenameProject}
@@ -446,14 +409,30 @@ export function BattlePage({
         /></PageHeader>
       </Box>
 
+      {server === "CN" && selectedProject && <Flex justify="end" align="center" className="battle-resource-toolbar">
+        <StormPodPopover
+          project={selectedProject}
+          compact
+          disabled={running || starting || savingMaintenance || savingRunConfig || Boolean(activeActivityState?.busy)}
+          onUpdate={onUpdateProject}
+          onSavingChange={setSavingStormPod}
+        />
+      </Flex>}
       <Flex direction="column" className="battle-body battle-body-scroll">
-        <Box className="battle-panel">
+        {server === "CN" && selectedProject && <ActivityQuestSettings
+          key={`activity-${selectedProject.id}`}
+          project={selectedProject}
+          disabled={running || starting || savingMaintenance || savingRunConfig || savingStormPod}
+          onUpdate={onUpdateProject}
+          onStateChange={onActivityStateChange}
+        />}
+        <Box className="battle-panel battle-repeat-panel">
           <SectionHeading rail stacked english="REPEAT">重复任务</SectionHeading>
           <OptionCardRadioGroup
             indicator="diamond"
             value={repeatMode}
             className="battle-repeat-cards"
-            disabled={running || !selectedProject}
+            disabled={controlsBusy || !selectedProject}
             onValueChange={(value) => handleRepeatModeChange(value as BattleRepeatMode)}
             options={[
               {
@@ -477,7 +456,7 @@ export function BattlePage({
                   <div className="battle-repeat-counter" aria-label="重复次数">
                     <Button
                       color="indigo"
-                      disabled={running || !selectedProject || displayedRepeatCount <= 1}
+                      disabled={controlsBusy || !selectedProject || displayedRepeatCount <= 1}
                       aria-label="减少重复次数"
                       onClick={(event) => {
                         event.stopPropagation();
@@ -504,13 +483,13 @@ export function BattlePage({
                         inputMode="numeric"
                         aria-label="重复次数"
                         value={displayedRepeatCount}
-                        disabled={running || !selectedProject}
+                        disabled={controlsBusy || !selectedProject}
                         onClick={(event) => event.stopPropagation()}
                         onChange={(event) => handleRepeatCountInput(event.target.value)}
                       />
                     )}
                     <Button
-                      disabled={running || !selectedProject}
+                      disabled={controlsBusy || !selectedProject}
                       color="indigo"
                       aria-label="增加重复次数"
                       onClick={(event) => {
@@ -528,7 +507,10 @@ export function BattlePage({
         </Box>
 
         <Box className="battle-panel">
-          <SectionHeading rail stacked english="AP RECOVERY"
+          <SectionHeading
+            rail
+            stacked
+            english="AP RECOVERY"
             accessory={
               <HelpTooltip
                 ariaLabel="行动力恢复说明"
@@ -538,10 +520,11 @@ export function BattlePage({
           >
             行动力恢复
           </SectionHeading>
+          <AccountResourceSnapshot {...resources} />
           <CheckboxCards.Root
             value={apRecoveryItems}
             className="battle-recovery-cards"
-            disabled={running || !selectedProject}
+            disabled={controlsBusy || !selectedProject}
             onValueChange={(items) => setApRecoveryItems(items as BattleApRecoveryItem[])}
           >
             {AP_RECOVERY_OPTIONS.map((option) => {
@@ -549,9 +532,8 @@ export function BattlePage({
               const limit = apRecoveryLimits[option.value];
               return (
                 <div
-                  className={`battle-recovery-option ${checked ? "is-selected" : ""} ${
-                    checked && limit != null ? "is-limited" : ""
-                  }`}
+                  className={`battle-recovery-option ${checked ? "is-selected" : ""} ${checked && limit != null ? "is-limited" : ""
+                    }`}
                   key={option.value}
                 >
                   <CheckboxCards.Item
@@ -564,24 +546,33 @@ export function BattlePage({
                     <Text size="2" weight="bold" className="battle-recovery-amount">
                       {option.recoveryLabel}
                     </Text>
+                    <Text size="1" className="battle-recovery-balance" aria-label={`${option.label}余量`}>余量 {resourceQuantity(resources.snapshot?.status === "available" ? resources.snapshot.counts[option.balanceKey] : null)}</Text>
                   </CheckboxCards.Item>
                   {checked && (
                     <div className="battle-recovery-limit" aria-label={`${option.label}使用限制`}>
                       <div className="battle-recovery-limit-modes">
-                        <button type="button" className={`battle-recovery-infinity ${limit == null ? "is-active" : ""}`} disabled={running || !selectedProject}
+                        <button
+                          type="button"
+                          className={`battle-recovery-infinity ${limit == null ? "is-active" : ""}`}
+                          disabled={controlsBusy || !selectedProject}
                           aria-pressed={limit == null}
                           aria-label={limit == null ? `${option.label}无限使用` : `${option.label}当前限量使用，点击改为无限`}
-                          onClick={() => {if(limit != null) setApRecoveryLimit(option.value,null);}}>∞ 无限</button>
-                        <button type="button" className={`battle-recovery-infinity ${limit != null ? "is-active" : ""}`} disabled={running || !selectedProject}
+                          onClick={() => { if (limit != null) setApRecoveryLimit(option.value, null); }}
+                        >∞ 无限</button>
+                        <button
+                          type="button"
+                          className={`battle-recovery-infinity ${limit != null ? "is-active" : ""}`}
+                          disabled={controlsBusy || !selectedProject}
                           aria-pressed={limit != null}
                           aria-label={limit == null ? `${option.label}当前无限使用，点击设置数量` : `${option.label}数量使用`}
-                          onClick={() => {if(limit == null) setApRecoveryLimit(option.value,1);}}>数量</button>
+                          onClick={() => { if (limit == null) setApRecoveryLimit(option.value, 1); }}
+                        >数量</button>
                       </div>
                       {limit != null && (
                         <div className="battle-recovery-counter">
                           <Button
                             color="indigo"
-                            disabled={running || !selectedProject || limit <= 1}
+                            disabled={controlsBusy || !selectedProject || limit <= 1}
                             aria-label={`减少${option.label}使用数量`}
                             onClick={() => setApRecoveryLimit(option.value, limit - 1)}
                           >
@@ -598,7 +589,7 @@ export function BattlePage({
                             inputMode="numeric"
                             aria-label={`${option.label}使用数量`}
                             value={limit}
-                            disabled={running || !selectedProject}
+                            disabled={controlsBusy || !selectedProject}
                             onChange={(event) => {
                               const parsed = Number(event.target.value);
                               if (Number.isInteger(parsed) && parsed > 0) {
@@ -609,7 +600,7 @@ export function BattlePage({
                           <Button
                             color="indigo"
                             disabled={
-                              running ||
+                              controlsBusy ||
                               !selectedProject ||
                               limit >= MAX_AP_RECOVERY_LIMIT
                             }
@@ -627,17 +618,44 @@ export function BattlePage({
             })}
           </CheckboxCards.Root>
         </Box>
+        {server === "CN" && selectedProject && <BattleMaintenanceSettings
+          key={`maintenance-${selectedProject.id}`}
+          project={selectedProject}
+          disabled={controlsBusy || savingRunConfig}
+          onUpdate={onUpdateProject}
+          onSavingChange={setSavingMaintenance}
+        />}
       </Flex>
 
       <Flex justify="end" align="center" className="battle-footer" gap="3">
-        <Flex align="center" justify="end" className="battle-task-actions">
+        {!running && savedActivity && pendingRoute && (
+          <Text size="1" color="gray" style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
+            本次使用队伍选关；不关联此前的「{pendingRoute.title}」路线
+          </Text>
+        )}
+        {!running && !savedActivity && pendingRoute && (
+          <Flex direction="column" align="end" gap="1" style={{ minWidth: 0, flex: 1 }}>
+            <Text size="2" weight="medium" style={{ overflowWrap: "anywhere", textAlign: "right" }}>
+              {bindPendingRoute ? `${pendingRoute.awaitingEntry ? "待进入关卡" : "本次关卡"}：${pendingRoute.title}` : "本次任务不关联返关路线"}
+            </Text>
+            <Button size="1" variant="ghost" color="gray" disabled={controlsBusy} onClick={() => setBindPendingRoute(value => !value)}>
+              {bindPendingRoute ? "不关联此关卡" : `关联「${pendingRoute.title}」`}
+            </Button>
+          </Flex>
+        )}
+        <Flex align="center" justify="end" className={`battle-task-actions${!running && selectedRoute ? " battle-task-actions-route" : ""}`}>
           {running && (
             <>
               <StopAfterRoundButton selected={stopAfterCurrentRequested} onClick={handleStopAfterCurrent} />
               <span className="battle-task-action-divider" aria-hidden="true" />
             </>
           )}
-          <TaskActionButton running={running} disabled={!running && !selectedProject} onClick={running ? handleStop : handleStart} />
+          <TaskActionButton
+            running={running}
+            label={!running && selectedRoute ? `开始「${selectedRoute.title}」` : undefined}
+            disabled={!running && (!selectedProject || savingMaintenance || controlsBusy || Boolean(activityBlocked))}
+            onClick={running ? handleStop : handleStart}
+          />
         </Flex>
       </Flex>
 
@@ -675,9 +693,14 @@ export function BattlePage({
         <AlertDialog.Content maxWidth="420px">
           <AlertDialog.Title>无法开始战斗</AlertDialog.Title>
           <AlertDialog.Description size="2">
-            {startError}
+            {startError?.message}
           </AlertDialog.Description>
           <Flex justify="end" gap="3" mt="4">
+            {startError?.editGrand && <AlertDialog.Action>
+              <Button type="button" variant="soft" onClick={() => { setStartError(null); onBack(); }}>
+                检查冠位配置
+              </Button>
+            </AlertDialog.Action>}
             <AlertDialog.Action>
               <Button type="button" onClick={() => setStartError(null)}>
                 知道了

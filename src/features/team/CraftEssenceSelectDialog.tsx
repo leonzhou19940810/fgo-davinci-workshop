@@ -38,6 +38,7 @@ interface CraftEssenceSelectDialogProps {
   disabledIds?: number[];
   grandBondOnly?: boolean;
   servantId?: number | null;
+  ownedCeIds?: Set<number>;
 }
 
 const ROW_HEIGHT = 40;
@@ -122,10 +123,12 @@ function OpenCraftEssenceSelectDialog({
   disabledIds = [],
   grandBondOnly = false,
   servantId = null,
+  ownedCeIds,
 }: CraftEssenceSelectDialogProps) {
   const { craftEssences, recommendedIds, bonusDetails, emptyReason, loading, error } =
     useCraftEssencePickerData(fallbackCatalog, grandBondOnly, servantId);
   const [search, setSearch] = useState("");
+  const [onlyOwned, setOnlyOwned] = useState(false);
   const [categoryFilter, setCategoryFilter] =
     useState<CraftEssenceCategory | "recommended" | null>("recommended");
   const [rarityFilter, setRarityFilter] = useState<number | null>(null);
@@ -141,6 +144,7 @@ function OpenCraftEssenceSelectDialog({
     const categoryAndRarityFiltered = candidates.filter((ce) => {
       if (!grandBondOnly && categoryFilter !== null && categoryFilter !== "recommended" && ce.category !== categoryFilter) return false;
       if (!grandBondOnly && rarityFilter !== null && ce.rarity !== rarityFilter) return false;
+      if (onlyOwned && ownedCeIds?.size && !ownedCeIds.has(ce.id)) return false;
       return true;
     });
     if (!search.trim()) return categoryAndRarityFiltered;
@@ -148,7 +152,7 @@ function OpenCraftEssenceSelectDialog({
     return categoryAndRarityFiltered.filter((ce) =>
       craftEssenceSearchText(ce).includes(q)
     );
-  }, [craftEssences, recommendedIds, grandBondOnly, search, categoryFilter, rarityFilter]);
+  }, [craftEssences, recommendedIds, grandBondOnly, search, categoryFilter, rarityFilter, onlyOwned, ownedCeIds]);
   const disabledIdSet = useMemo(() => new Set(disabledIds), [disabledIds]);
 
   // Clamp at read-time rather than via a setState-in-effect (which the
@@ -184,6 +188,7 @@ function OpenCraftEssenceSelectDialog({
       onSelect(ce);
       onOpenChange(false);
       setSearch("");
+      setOnlyOwned(false);
       setCategoryFilter("recommended");
       setRarityFilter(null);
       setActiveIndex(0);
@@ -202,6 +207,7 @@ function OpenCraftEssenceSelectDialog({
       onOpenChange(nextOpen);
       if (!nextOpen) {
         setSearch("");
+        setOnlyOwned(false);
         setCategoryFilter("recommended");
         setRarityFilter(null);
         setActiveIndex(0);
@@ -333,17 +339,32 @@ function OpenCraftEssenceSelectDialog({
           </div>
         </Flex>}
 
-        {onMlbRequiredChange && (
+        {(onMlbRequiredChange || (ownedCeIds && ownedCeIds.size > 0)) && (
           <Flex gap="3" align="center" wrap="wrap" mt="3">
-            <label className="ce-select-option">
-              <Checkbox
-                checked={mlbRequired ?? true}
-                onCheckedChange={(checked) =>
-                  onMlbRequiredChange(checked === true)
-                }
-              />
-              <Text size="2">满破礼装</Text>
-            </label>
+            {ownedCeIds && ownedCeIds.size > 0 && (
+              <label className="ce-select-option">
+                <Checkbox
+                  checked={onlyOwned}
+                  onCheckedChange={(checked) => {
+                    setOnlyOwned(checked === true);
+                    setActiveIndex(0);
+                    resetScroll();
+                  }}
+                />
+                <Text size="2">仅显示已持有（{ownedCeIds.size}）</Text>
+              </label>
+            )}
+            {onMlbRequiredChange && (
+              <label className="ce-select-option">
+                <Checkbox
+                  checked={mlbRequired ?? true}
+                  onCheckedChange={(checked) =>
+                    onMlbRequiredChange(checked === true)
+                  }
+                />
+                <Text size="2">满破礼装</Text>
+              </label>
+            )}
             {onGrandBondCeModeChange && (
               <Flex gap="2" align="center">
                 <Text size="2" color="gray">

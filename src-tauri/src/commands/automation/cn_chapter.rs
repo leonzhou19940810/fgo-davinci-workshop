@@ -1,0 +1,172 @@
+//! Navigate chapter menus, then verify a quest listing without entering the quest.
+use crate::commands::quest_guide::QuestGuideCache;
+use std::sync::{atomic::AtomicBool, Arc};
+
+mod readings;
+mod routing;
+mod runtime;
+#[cfg(test)]
+mod tests;
+
+use runtime::{
+    chapter_quest, chapter_quest_typed, locate_story_chapter_quest, open_main_interlude_story_list,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NavError {
+    /// Terminal (and any fallback archive) was fully scanned without finding the target chapter.
+    ChapterNotFound(String),
+    /// Confirmed directly on CN Terminal that the target chapter banner displays
+    /// `-完成-` with an unobstructed badge zone and zero unread orange badge
+    /// (both CV pixel detection and OCR agree), so all Free Quests in this chapter
+    /// are already cleared.
+    ChapterAlreadyCleared(String),
+    /// Confirmed inside the chapter/spot listing that the quest is locked or absent.
+    SpotLocked(String),
+    /// Transient, OCR-ambiguous, or device error — callers must pause rather than skip.
+    Uncertain(String),
+}
+
+impl NavError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::ChapterNotFound(m)
+            | Self::ChapterAlreadyCleared(m)
+            | Self::SpotLocked(m)
+            | Self::Uncertain(m) => m,
+        }
+    }
+}
+
+impl From<String> for NavError {
+    fn from(message: String) -> Self {
+        Self::Uncertain(message)
+    }
+}
+
+impl From<&str> for NavError {
+    fn from(message: &str) -> Self {
+        Self::Uncertain(message.to_string())
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChapterQuestObservation {
+    pub quest_id: u32,
+    pub title: String,
+    pub spot: String,
+    pub ap: Option<u32>,
+    pub progress: Option<u32>,
+    pub total: Option<u32>,
+    pub reward_claimed: Option<bool>,
+    pub first_clear_crystal: Option<bool>,
+    pub evidence: String,
+}
+
+#[tauri::command]
+pub(crate) async fn probe_cn_chapter_quest(
+    app: crate::ProfileApp,
+    quest_id: u32,
+) -> Result<ChapterQuestObservation, String> {
+    let global = app.global().clone();
+    let cache = tauri::Manager::state::<QuestGuideCache>(&global);
+    chapter_quest(app, cache, quest_id, None, true, None).await
+}
+
+pub(crate) async fn probe_cn_chapter_quest_typed(
+    app: crate::ProfileApp,
+    quest_id: u32,
+    cancel: Option<Arc<AtomicBool>>,
+    skip_cleared_banner: bool,
+) -> Result<ChapterQuestObservation, NavError> {
+    let global = app.global().clone();
+    let cache = tauri::Manager::state::<QuestGuideCache>(&global);
+    chapter_quest_typed(app, cache, quest_id, None, true, cancel, skip_cleared_banner).await
+}
+
+pub(crate) async fn enter_cn_chapter_clear_quest(
+    app: crate::ProfileApp,
+    quest_id: u32,
+    cancel: Arc<AtomicBool>,
+) -> Result<ChapterQuestObservation, String> {
+    let global = app.global().clone();
+    let cache = tauri::Manager::state::<QuestGuideCache>(&global);
+    chapter_quest(app, cache, quest_id, Some(0), true, Some(cancel)).await
+}
+
+#[tauri::command]
+pub(crate) async fn locate_cn_chapter_quest(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    quest_id: u32,
+) -> Result<super::cn_daily::QuestLocationResult, String> {
+    let view = chapter_quest(app, cache, quest_id, None, false, None).await?;
+    Ok(super::cn_daily::QuestLocationResult {
+        quest_id: Some(view.quest_id),
+        message: format!("{} · {}", view.spot, view.evidence),
+        displayed_ap: view.ap,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn enter_cn_chapter_quest(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    quest_id: u32,
+    expected_ap: u32,
+) -> Result<String, String> {
+    let view = chapter_quest(app, cache, quest_id, Some(expected_ap), false, None).await?;
+    Ok(format!("已到达「{}」的助战列表", view.title))
+}
+
+pub(crate) async fn return_to_cn_chapter_quest(
+    app: crate::ProfileApp,
+    quest_id: u32,
+    expected_ap: u32,
+) -> Result<String, String> {
+    let global = app.global().clone();
+    let cache = tauri::Manager::state::<QuestGuideCache>(&global);
+    let view = chapter_quest(app, cache, quest_id, Some(expected_ap), false, None).await?;
+    Ok(format!("已到达「{}」的助战列表", view.title))
+}
+
+pub(crate) async fn return_to_cn_chapter_quest_controlled(
+    app: crate::ProfileApp,
+    quest_id: u32,
+    expected_ap: u32,
+    cancel: Arc<AtomicBool>,
+) -> Result<String, String> {
+    let global = app.global().clone();
+    let cache = tauri::Manager::state::<QuestGuideCache>(&global);
+    let view = chapter_quest(app, cache, quest_id, Some(expected_ap), false, Some(cancel)).await?;
+    Ok(format!("已到达「{}」的助战列表", view.title))
+}
+pub(crate) async fn locate_cn_chapter_quest_controlled(
+    app: crate::ProfileApp,
+    quest_id: u32,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<(), String> {
+    let global = app.global().clone();
+    let cache = tauri::Manager::state::<QuestGuideCache>(&global);
+    chapter_quest(app, cache, quest_id, None, false, cancel).await?;
+    Ok(())
+}
+
+pub(crate) async fn locate_cn_story_chapter_quest(
+    app: crate::ProfileApp,
+    quest_id: u32,
+    chapter_quest_titles: Vec<String>,
+    cancel: Arc<AtomicBool>,
+) -> Result<crate::screen::StoryQuestListView, String> {
+    let global = app.global().clone();
+    let cache = tauri::Manager::state::<QuestGuideCache>(&global);
+    locate_story_chapter_quest(app, cache, quest_id, chapter_quest_titles, Some(cancel)).await
+}
+
+pub(crate) async fn open_cn_main_interlude_story_list(
+    app: crate::ProfileApp,
+    cancel: Arc<AtomicBool>,
+) -> Result<Option<crate::screen::StoryQuestListView>, String> {
+    open_main_interlude_story_list(app, Some(cancel)).await
+}

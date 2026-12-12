@@ -7,6 +7,15 @@ use super::*;
 
 impl Runner {
     pub(crate) fn handle_support_select(&mut self) -> AutomationResult<()> {
+        if self.support_selected {
+            if support_selection_transition_pending(self.support_selected_at, Instant::now()) {
+                self.emit_debug("SupportSelect", "已选择助战，等待进入队伍确认页…");
+                return Ok(());
+            }
+            self.emit_warn("SupportSelect", "点击助战后页面未切换，重新尝试选择");
+            self.support_selected = false;
+            self.support_selected_at = None;
+        }
         // No servant pinned → preserve the legacy top-row pick unless a CE
         // is configured, in which case the CE alone identifies the row.
         let Some(servant_id) = self.config.support_servant_id else {
@@ -43,70 +52,9 @@ impl Runner {
 
         // Apply the current search stage before OCR. Both mode scans the
         // corresponding class first, then the leftmost ALL slot before refresh.
-        if !self.support_class_search.tab_done {
-            match self.support_class_search.filter_action(
-                self.server,
-                Some(&meta.class_name),
-                self.config.support_class_filter_mode,
-                self.config.enable_extra_class_filter,
-                self.support_extra_class_filter_configured,
-            ) {
-                Some(SupportClassFilterAction::Tap(tab)) => {
-                    #[cfg(dev)]
-                    let _span =
-                        tracing::info_span!(target: "mash::support", "support.class_filter")
-                            .entered();
-                    self.emit(
-                        "SupportSelect",
-                        &format!(
-                            "切换职阶筛选 -> {}",
-                            if tab.x == SUPPORT_TAB_ALL.x {
-                                "全职阶"
-                            } else {
-                                &meta.class_name
-                            },
-                        ),
-                    );
-                    if !self.tap_at("SupportSelect", tab) {
-                        return Ok(());
-                    }
-                    self.support_class_search.tab_done = true;
-                    support_phase!(
-                        "support.class_filter_wait",
-                        thread::sleep(SUPPORT_CLASS_TAB_SETTLE)
-                    );
-                    return Ok(());
-                }
-                Some(SupportClassFilterAction::CnExtra(extra)) => {
-                    #[cfg(dev)]
-                    let _span =
-                        tracing::info_span!(target: "mash::support", "support.class_filter_extra")
-                            .entered();
-                    self.emit(
-                        "SupportSelect",
-                        &format!("设置 EXTRA 具体职阶筛选 -> {}", extra.label),
-                    );
-                    if !self.configure_cn_extra_class_filter(extra)? {
-                        return Ok(());
-                    }
-                    self.support_extra_class_filter_configured = true;
-                    self.support_class_search.tab_done = true;
-                    support_phase!(
-                        "support.class_filter_wait",
-                        thread::sleep(SUPPORT_EXTRA_FILTER_RESULT_SETTLE)
-                    );
-                    return Ok(());
-                }
-                None => {
-                    // Unknown class → mark done so we don't loop, and let
-                    // the OCR pass run against whatever tab is active.
-                    eprintln!(
-                        "[runner] no class-tab mapping for className='{}', skipping filter",
-                        meta.class_name,
-                    );
-                    self.support_class_search.tab_done = true;
-                }
-            }
+        if self.apply_support_class_filter(&meta.class_name, self.config.support_class_filter_mode)?
+        {
+            return Ok(());
         }
 
         // OCR the current (class-filtered) screen and look for a row
@@ -212,7 +160,9 @@ impl Runner {
         let chosen = chosen_index.and_then(|index| result.supports.get(index));
 
         if let Some(row) = chosen {
-            self.release_support_ocr()?;
+            if !self.should_defer_support_ocr_release() {
+                self.release_support_ocr()?;
+            }
             self.emit("SupportSelect", &support_found_summary(&meta.name, row));
             self.emit_debug(
                 "SupportSelect",
@@ -225,10 +175,7 @@ impl Runner {
                 return Ok(());
             }
             self.support_selected = true;
-            self.support_scroll_count = 0;
-            self.support_refresh_count = 0;
-            self.support_class_search = SupportClassSearchProgress::default();
-            self.support_level_progress = SupportLevelPanelProgress::default();
+            self.support_selected_at = Some(Instant::now());
             thread::sleep(ACTION_DELAY);
             return Ok(());
         }
@@ -343,6 +290,9 @@ impl Runner {
                     ),
                 );
                 if !self.wait_for_support_refresh_available()? {
+                    if self.config.story_clear && !self.is_cancelled() {
+                        self.handle_story_support_refresh_timeout(&result.supports)?;
+                    }
                     return Ok(());
                 }
                 if !self.tap_at("SupportSelect", SUPPORT_REFRESH_BUTTON) {
@@ -368,6 +318,78 @@ impl Runner {
         )
     }
 
+    pub(super) fn apply_support_class_filter(
+        &mut self,
+        class_name: &str,
+        mode: crate::SupportClassFilterMode,
+    ) -> AutomationResult<bool> {
+        if self.support_class_search.tab_done {
+            return Ok(false);
+        }
+        match self.support_class_search.filter_action(
+            self.server,
+            Some(class_name),
+            mode,
+            self.config.enable_extra_class_filter,
+            self.support_extra_class_filter_configured,
+        ) {
+            Some(SupportClassFilterAction::Tap(tab)) => {
+                #[cfg(dev)]
+                let _span =
+                    tracing::info_span!(target: "mash::support", "support.class_filter").entered();
+                self.emit(
+                    "SupportSelect",
+                    &format!(
+                        "切换职阶筛选 -> {}",
+                        if tab.x == SUPPORT_TAB_ALL.x {
+                            "全职阶"
+                        } else {
+                            support_class_tab_label(class_name)
+                        },
+                    ),
+                );
+                if !self.tap_at("SupportSelect", tab) {
+                    return Ok(true);
+                }
+                self.support_class_search.tab_done = true;
+                support_phase!(
+                    "support.class_filter_wait",
+                    thread::sleep(SUPPORT_CLASS_TAB_SETTLE)
+                );
+                Ok(true)
+            }
+            Some(SupportClassFilterAction::CnExtra(extra)) => {
+                #[cfg(dev)]
+                let _span =
+                    tracing::info_span!(target: "mash::support", "support.class_filter_extra")
+                        .entered();
+                self.emit(
+                    "SupportSelect",
+                    &format!("设置 EXTRA 具体职阶筛选 -> {}", extra.label),
+                );
+                if !self.configure_cn_extra_class_filter(extra)? {
+                    return Ok(true);
+                }
+                self.support_extra_class_filter_configured = true;
+                self.support_class_search.tab_done = true;
+                support_phase!(
+                    "support.class_filter_wait",
+                    thread::sleep(SUPPORT_EXTRA_FILTER_RESULT_SETTLE)
+                );
+                Ok(true)
+            }
+            None => {
+                // Unknown class → mark done so we don't loop, and let
+                // the OCR pass run against whatever tab is active.
+                eprintln!(
+                    "[runner] no class-tab mapping for className='{class_name}', skipping filter",
+                );
+                self.support_class_search.tab_done = true;
+                Ok(false)
+            }
+        }
+    }
+
     /// Select a support by its equipped Craft Essence when no servant is
     /// pinned. The sidecar returns the visible row anchors without applying
     /// name matching, then the ordinary/grand CE verifier chooses a row.
@@ -388,6 +410,13 @@ impl Runner {
         if let Some(reason) = missing_template {
             self.fail_action("SupportSelect", "按礼装查找助战", reason);
             return Ok(());
+        }
+
+        let class_filter = unrestricted_support_class_filter(&self.config);
+        if let Some((ref class_name, filter_mode)) = class_filter {
+            if self.apply_support_class_filter(class_name, filter_mode)? {
+                return Ok(());
+            }
         }
 
         let support_full_list_ocr_fallback = self.config.support_full_list_ocr_fallback;
@@ -433,7 +462,9 @@ impl Runner {
                 continue;
             }
 
-            self.release_support_ocr()?;
+            if !self.should_defer_support_ocr_release() {
+                self.release_support_ocr()?;
+            }
             let label = if row.name_text.is_empty() {
                 format!("第 {} 行", index + 1)
             } else {
@@ -464,8 +495,7 @@ impl Runner {
                 return Ok(());
             }
             self.support_selected = true;
-            self.support_scroll_count = 0;
-            self.support_refresh_count = 0;
+            self.support_selected_at = Some(Instant::now());
             thread::sleep(ACTION_DELAY);
             return Ok(());
         }
@@ -510,6 +540,17 @@ impl Runner {
                     "support.scroll_redraw_wait",
                     thread::sleep(support_scroll_redraw_wait(self.touch.timing()))
                 );
+            } else if class_filter.as_ref().is_some_and(|(class_name, filter_mode)| {
+                class_name != "all"
+                    && self
+                        .support_class_search
+                        .advance_to_all_classes(*filter_mode)
+            }) {
+                self.emit(
+                    "SupportSelect",
+                    "对应职阶未找到匹配礼装，切换全职阶继续查找…",
+                );
+                self.support_scroll_count = 0;
             } else if self.support_refresh_count < SUPPORT_MAX_REFRESHES {
                 #[cfg(dev)]
                 let _span =
@@ -528,6 +569,9 @@ impl Runner {
                     ),
                 );
                 if !self.wait_for_support_refresh_available()? {
+                    if self.config.story_clear && !self.is_cancelled() {
+                        self.handle_story_support_refresh_timeout(&result.supports)?;
+                    }
                     return Ok(());
                 }
                 if !self.tap_at("SupportSelect", SUPPORT_REFRESH_BUTTON) {
@@ -535,6 +579,7 @@ impl Runner {
                 }
                 self.support_scroll_count = 0;
                 self.support_refresh_count += 1;
+                self.support_class_search = SupportClassSearchProgress::default();
                 if !self.confirm_support_refresh_dialog_if_needed()? {
                     return Ok(());
                 }

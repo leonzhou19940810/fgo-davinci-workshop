@@ -20,6 +20,7 @@ pytest = "*"
 # shims, so the build script no longer has to `pip install` setuptools/
 # pyinstaller out-of-band on top of poetry.
 pyinstaller = "^6.15"
+hypothesis = "^6.170.35"
 
 [tool.pytest.ini_options]
 testpaths = ["../cv-code/tests", "tests"]

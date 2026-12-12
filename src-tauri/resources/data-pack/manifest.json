@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "dataVersion": "2026.12.10",
+  "region": "CN",
+  "builtAt": 1796891136,
+  "updatedAt": 1779642278,
+  "questCount": 15333,
+  "mapCount": 299,
+  "intelQuestCount": 757,
+  "packFile": "cn-v1.json.gz",
+  "packSha256": "7be6a95b282821e88544551c12e14dfc4201952b7412ccdc54a1ec8f9de0b099",
+  "packBytes": 661097,
+  "sources": [
+    {
+      "name": "Atlas Academy CN & JP Exports (nice_war, nice_item, basic_svt, nice quest phases)",
+      "url": "https://api.atlasacademy.io/export/CN/nice_war.json",
+      "license": "Game metadata export (Atlas Academy)"
+    },
+    {
+      "name": "Chaldea domusAurea Drop Statistics",
+      "url": "https://raw.githubusercontent.com/chaldea-center/chaldea-data/main/wiki/domusAurea.json",
+      "license": "Community drop statistics (chaldea-center/chaldea-data)"
+    },
+    {
+      "name": "Curated CN Chapter Aliases",
+      "url": "scripts/data-pack/cn-aliases.json",
+      "license": "Factual shorthand identifiers only; no wiki prose or images"
+    }
+  ]
+}

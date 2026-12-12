@@ -23,12 +23,23 @@ export interface BattleRunStatus extends BattleRunProgressEvent {
   lastCompletedAtMs: number | null;
 }
 
+export interface BattleReliabilitySummary {
+  windowDays: number;
+  totalSessions: number;
+  finishedSessions: number;
+  errorSessions: number;
+  interruptedSessions: number;
+  totalCompletedRuns: number;
+  meanRunsBeforeError: number | null;
+}
+
 export interface BattleDailyStatistics {
   dayStartMs: number;
   calculatedAtMs: number;
   completedRuns: number;
   durationMs: number;
   apRecoveryUsage: BattleRunApRecoveryUsage;
+  reliability?: BattleReliabilitySummary;
 }
 
 export const EMPTY_AP_RECOVERY_USAGE: BattleRunApRecoveryUsage = {
@@ -93,6 +104,19 @@ export function localBattleDayBounds(nowMs = Date.now()): {
     now.getDate() + 1,
   ).getTime();
   return { dayStartMs, dayEndMs };
+}
+
+/** Local-calendar start midnight for a trailing N-day window (DST-safe). */
+export function localBattleReliabilityStartMs(
+  nowMs = Date.now(),
+  windowDays = 7,
+): number {
+  const now = new Date(nowMs);
+  return new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate() - Math.max(0, windowDays - 1),
+  ).getTime();
 }
 
 export function isBattleRunActive(status: BattleRunStatus | null): boolean {

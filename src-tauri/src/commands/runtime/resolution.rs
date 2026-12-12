@@ -2,54 +2,81 @@
 
 use super::*;
 
+fn app_bundle_resource_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let base = app.path().resource_dir().ok()?;
+    crate::adb::is_macos_app_bundle_resources(&base).then_some(base)
+}
+
+fn resolve_bundled_or_dev_dir(
+    resource_dir: Option<&Path>,
+    bundled_rel: &Path,
+    dev_path: PathBuf,
+) -> Option<PathBuf> {
+    if let Some(base) = resource_dir {
+        if crate::adb::is_macos_app_bundle_resources(base) {
+            let bundled = base.join(bundled_rel);
+            if bundled.is_dir() {
+                return Some(bundled);
+            }
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        if dev_path.is_dir() {
+            return Some(dev_path);
+        }
+    }
+    let _ = dev_path;
+    resource_dir.map(|base| base.join(bundled_rel))
+}
+
+fn resolve_bundled_or_dev_file(
+    resource_dir: Option<&Path>,
+    bundled_rel: &Path,
+    dev_path: PathBuf,
+) -> Option<PathBuf> {
+    if let Some(base) = resource_dir {
+        if crate::adb::is_macos_app_bundle_resources(base) {
+            let bundled = base.join(bundled_rel);
+            if bundled.is_file() {
+                return Some(bundled);
+            }
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        if dev_path.is_file() {
+            return Some(dev_path);
+        }
+    }
+    let _ = dev_path;
+    resource_dir.map(|base| base.join(bundled_rel))
+}
+
 /// Resolve the bundled templates directory for the given server. Each
 /// server (JP/CN) ships its own subtree under
 /// `resources/servers/{token}/templates/` so flipping the global server
 /// setting hands the sidecar a different template set without touching
 /// any JP fixture.
 pub(crate) fn resolve_templates_dir(app: &tauri::AppHandle, server: Server) -> Option<PathBuf> {
-    #[cfg(debug_assertions)]
-    {
-        let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("resources")
-            .join("servers")
-            .join(server.dir_token())
-            .join("templates");
-        if dev.is_dir() {
-            return Some(dev);
-        }
-    }
-
-    let base = app.path().resource_dir().ok()?;
-    Some(
-        base.join("resources")
-            .join("servers")
-            .join(server.dir_token())
-            .join("templates"),
-    )
+    let rel = PathBuf::from("resources")
+        .join("servers")
+        .join(server.dir_token())
+        .join("templates");
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(&rel);
+    let base = app.path().resource_dir().ok();
+    resolve_bundled_or_dev_dir(base.as_deref(), &rel, dev)
 }
 
 /// Resolve shared templates that are loaded before server-specific templates.
 pub(crate) fn resolve_shared_templates_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
-    #[cfg(debug_assertions)]
-    {
-        let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("resources")
-            .join("servers")
-            .join("shared")
-            .join("templates");
-        if dev.is_dir() {
-            return Some(dev);
-        }
-    }
-
-    let base = app.path().resource_dir().ok()?;
-    Some(
-        base.join("resources")
-            .join("servers")
-            .join("shared")
-            .join("templates"),
-    )
+    let rel = PathBuf::from("resources")
+        .join("servers")
+        .join("shared")
+        .join("templates");
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(&rel);
+    let base = app.path().resource_dir().ok();
+    resolve_bundled_or_dev_dir(base.as_deref(), &rel, dev)
 }
 
 pub(crate) fn resolve_template_dirs(
@@ -74,47 +101,23 @@ pub(crate) fn resolve_template_dirs(
 
 /// Resolve the bundled cv.json path for the given server.
 pub(crate) fn resolve_cv_config_path(app: &tauri::AppHandle, server: Server) -> Option<PathBuf> {
-    #[cfg(debug_assertions)]
-    {
-        let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("resources")
-            .join("servers")
-            .join(server.dir_token())
-            .join("cv.json");
-        if dev.is_file() {
-            return Some(dev);
-        }
-    }
-
-    let base = app.path().resource_dir().ok()?;
-    Some(
-        base.join("resources")
-            .join("servers")
-            .join(server.dir_token())
-            .join("cv.json"),
-    )
+    let rel = PathBuf::from("resources")
+        .join("servers")
+        .join(server.dir_token())
+        .join("cv.json");
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(&rel);
+    let base = app.path().resource_dir().ok();
+    resolve_bundled_or_dev_file(base.as_deref(), &rel, dev)
 }
 
 pub(crate) fn resolve_shared_cv_config_path(app: &tauri::AppHandle) -> Option<PathBuf> {
-    #[cfg(debug_assertions)]
-    {
-        let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("resources")
-            .join("servers")
-            .join("shared")
-            .join("cv.json");
-        if dev.is_file() {
-            return Some(dev);
-        }
-    }
-
-    let base = app.path().resource_dir().ok()?;
-    Some(
-        base.join("resources")
-            .join("servers")
-            .join("shared")
-            .join("cv.json"),
-    )
+    let rel = PathBuf::from("resources")
+        .join("servers")
+        .join("shared")
+        .join("cv.json");
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(&rel);
+    let base = app.path().resource_dir().ok();
+    resolve_bundled_or_dev_file(base.as_deref(), &rel, dev)
 }
 
 pub(crate) fn resolve_cv_config_paths(app: &tauri::AppHandle, server: Server) -> Vec<PathBuf> {
@@ -133,6 +136,17 @@ pub(crate) fn resolve_resource_image_path(
     app: &tauri::AppHandle,
     file_name: &str,
 ) -> Option<PathBuf> {
+    if let Some(base) = app_bundle_resource_dir(app) {
+        let bundled = base.join("resources").join("images").join(file_name);
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+        let legacy = base.join("images").join(file_name);
+        if legacy.is_file() {
+            return Some(legacy);
+        }
+    }
+
     #[cfg(debug_assertions)]
     {
         let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -306,6 +320,15 @@ pub(crate) fn resolve_sidecar_exe(app: &tauri::AppHandle) -> Option<PathBuf> {
 }
 
 pub(crate) fn resolve_sidecar_code_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let resources = app.path().resource_dir().ok();
+    if let Some(ref base) = resources {
+        if crate::adb::is_macos_app_bundle_resources(base) {
+            if let Some(bundled) = bundled_code_dir(base) {
+                return Some(bundled);
+            }
+        }
+    }
+
     #[cfg(debug_assertions)]
     {
         let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -318,7 +341,7 @@ pub(crate) fn resolve_sidecar_code_dir(app: &tauri::AppHandle) -> Option<PathBuf
         }
     }
 
-    let resources = app.path().resource_dir().ok()?;
+    let resources = resources?;
     bundled_code_dir(&resources)
 }
 
@@ -338,4 +361,62 @@ pub(crate) fn bundled_code_dir(resources: &Path) -> Option<PathBuf> {
         .join("mash_cv/__init__.py")
         .is_file()
         .then_some(directory)
+}
+
+#[cfg(test)]
+mod bundle_resource_priority_tests {
+    use super::*;
+
+    #[test]
+    fn macos_app_bundle_prefers_bundled_resources_over_dev_manifest_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let app_resources = temp.path().join("Mash.app/Contents/Resources");
+        let bundled_dir = app_resources.join("resources/servers/cn/templates");
+        let bundled_file = app_resources.join("resources/servers/cn/cv.json");
+        std::fs::create_dir_all(&bundled_dir).unwrap();
+        std::fs::write(&bundled_file, "{}").unwrap();
+
+        let dev_dir = temp.path().join("Documents/repo/resources/servers/cn/templates");
+        let dev_file = temp.path().join("Documents/repo/resources/servers/cn/cv.json");
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        std::fs::write(&dev_file, "{}").unwrap();
+
+        assert_eq!(
+            resolve_bundled_or_dev_dir(
+                Some(&app_resources),
+                Path::new("resources/servers/cn/templates"),
+                dev_dir.clone(),
+            ),
+            Some(bundled_dir),
+        );
+        assert_eq!(
+            resolve_bundled_or_dev_file(
+                Some(&app_resources),
+                Path::new("resources/servers/cn/cv.json"),
+                dev_file.clone(),
+            ),
+            Some(bundled_file),
+        );
+
+        let non_bundle = temp.path().join("target/debug");
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(
+                resolve_bundled_or_dev_dir(
+                    Some(&non_bundle),
+                    Path::new("resources/servers/cn/templates"),
+                    dev_dir.clone(),
+                ),
+                Some(dev_dir),
+            );
+            assert_eq!(
+                resolve_bundled_or_dev_file(
+                    Some(&non_bundle),
+                    Path::new("resources/servers/cn/cv.json"),
+                    dev_file.clone(),
+                ),
+                Some(dev_file),
+            );
+        }
+    }
 }

@@ -1,0 +1,54 @@
+name: Build and Publish CN Data Pack
+
+on:
+  schedule:
+    - cron: "0 22 * * *"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish rolling GitHub Release (data-pack-cn-latest)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-cn-pack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run data-pack unit tests
+        run: node --test scripts/__tests__/data-pack.test.mjs
+      - name: Build verified CN offline data pack
+        run: node scripts/data-pack/build-cn-pack.mjs --out dist-data-pack/cn
+      - name: Upload CN data pack artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fgo-data-pack-cn
+          path: dist-data-pack/cn/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish rolling zero-cost GitHub Release (Plan A)
+        if: github.event_name == 'schedule' || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="data-pack-cn-latest"
+          VERSION=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("dist-data-pack/cn/manifest.json","utf8")).dataVersion)')
+          QUESTS=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("dist-data-pack/cn/manifest.json","utf8")).questCount)')
+          SHA=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("dist-data-pack/cn/manifest.json","utf8")).packSha256)')
+          NOTES="CN Offline Data Pack v${VERSION} (${QUESTS} quests). SHA-256: \`${SHA}\`"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-data-pack/cn/cn-v1.json.gz dist-data-pack/cn/manifest.json --clobber
+            gh release edit "$TAG" --title "CN Data Pack (${VERSION})" --notes "$NOTES"
+          else
+            gh release create "$TAG" dist-data-pack/cn/cn-v1.json.gz dist-data-pack/cn/manifest.json \
+              --title "CN Data Pack (${VERSION})" --notes "$NOTES"
+          fi

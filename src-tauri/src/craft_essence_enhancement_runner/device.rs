@@ -1,5 +1,6 @@
 //! Device probes, input primitives, and runner event emission.
 
+use crate::sync_util::MutexExt;
 use super::*;
 
 impl CraftEssenceEnhancementRunner {
@@ -110,7 +111,7 @@ impl CraftEssenceEnhancementRunner {
     }
 
     pub(super) fn transition(&self, event: LifecycleEvent) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock_or_recover();
         *state = lifecycle_transition(state.clone(), event);
     }
 
@@ -123,7 +124,7 @@ impl CraftEssenceEnhancementRunner {
 
     pub(super) fn emit(&self, screen: &str, message: &str) {
         let (state, status) = {
-            let state = self.state.lock().unwrap();
+            let state = self.state.lock_or_recover();
             (format!("{:?}", *state), state.status())
         };
         let _ = self.app_handle.emit(

@@ -1,5 +1,5 @@
 // Browser-only emulation of the editor IPC. Production state is owned by Rust.
-import type { AdvancedBattleScene, BattleScene, BattleTurn } from "./types/command";
+import type { AdvancedBattleScene, AdvancedBattleTurn, BattleScene, BattleTurn } from "./types/command";
 import type { CommandDocument, CommandMutation } from "./features/battle/useCommandDocument";
 import { createDefaultAdvancedTurn, createDefaultScene, normalizeScene } from "./features/advanced/advancedCommandModel";
 
@@ -14,9 +14,19 @@ function normalize(scenes: DocumentScene[], advanced: boolean): DocumentScene[] 
     const scene=value as BattleScene;
     return {id:scene.id,turns:(scene.turns?.length ? scene.turns : [{...scene,id:`${scene.id}_turn_1`} as BattleTurn]).map(turn=>{
       const cards=[...(turn.attackPriority??[])];while(cards.length<3)cards.push({id:crypto.randomUUID(),card:null});
-      return {...turn,preparationActions:turn.preparationActions ?? [...(turn.servantActions??[]),...(turn.equipmentActions??[]),...(turn.commandSpellActions??[])],servantActions:[],equipmentActions:[],commandSpellActions:[],attackPriority:cards,attackMode:turn.attackMode??"normal"};
+      return {...turn,preparationActions:turn.preparationActions?.length ? turn.preparationActions : [...(turn.servantActions??[]),...(turn.equipmentActions??[]),...(turn.commandSpellActions??[])],servantActions:[],equipmentActions:[],commandSpellActions:[],attackPriority:cards,attackMode:turn.attackMode??"normal"};
     })};
   });
+}
+
+function renewDocumentIds(value: unknown): void {
+  if (Array.isArray(value)) {
+    value.forEach(renewDocumentIds);
+  } else if (value && typeof value === "object") {
+    const object = value as Record<string, unknown>;
+    if (typeof object.id === "string") object.id = crypto.randomUUID();
+    Object.values(object).forEach(renewDocumentIds);
+  }
 }
 
 export function commandEditorDevBridge(bridge: Bridge): Bridge {
@@ -47,6 +57,13 @@ export function commandEditorDevBridge(bridge: Bridge): Bridge {
         (scene as BattleScene).turns.push(normalScene().turns[0]);
       }
       turn = scene.turns!.length - 1;
+    }
+    else if (mutation.type === "copyTurn") {
+      const turns = scenes[wave].turns! as (BattleTurn | AdvancedBattleTurn)[];
+      const copied = structuredClone(turns[turn]);
+      renewDocumentIds(copied);
+      turns.push(copied);
+      turn = turns.length - 1;
     }
     else if(mutation.type==="deleteTurn"){const turns=scenes[wave].turns!;if(turns.length<=1)throw Error("至少保留一个回合");turns.splice(turn,1);turn=Math.min(turn,turns.length-1);}
     else if(mutation.type==="updateScene")scenes[wave]=mutation.scene;

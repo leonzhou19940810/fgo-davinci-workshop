@@ -14,14 +14,18 @@ use tauri::Manager;
 use zip::ZipArchive;
 
 pub(crate) mod adb;
+pub(crate) mod ap_notices;
 pub(crate) mod assets;
 pub(crate) mod automation;
 pub(crate) mod catalog;
 pub(crate) mod debug;
+pub(crate) mod download_util;
 pub(crate) mod emulator;
 pub(crate) mod interlude;
 pub(crate) mod packet_capture;
 pub(crate) mod projects;
+pub(crate) mod quest_guide;
+mod quest_map;
 pub(crate) mod rank_up_quest;
 pub(crate) mod runtime;
 pub(crate) mod settings;

@@ -97,7 +97,15 @@ export function BattleRunStatusPanel({
     dailyStatistics != null &&
     (dailyStatistics.completedRuns > 0 ||
       dailyStatistics.durationMs > 0 ||
-      consumedRecoveryItems(dailyStatistics.apRecoveryUsage).length > 0);
+      consumedRecoveryItems(dailyStatistics.apRecoveryUsage).length > 0 ||
+      (dailyStatistics.reliability?.totalSessions ?? 0) > 0);
+  const reliability = dailyStatistics?.reliability;
+  const reliabilityText =
+    reliability == null || reliability.totalSessions === 0
+      ? null
+      : reliability.errorSessions === 0
+        ? `累计 ${reliability.totalCompletedRuns} 场 · ${reliability.finishedSessions}/${reliability.totalSessions} 次完结 · 零报错`
+        : `累计 ${reliability.totalCompletedRuns} 场 · ${reliability.errorSessions} 次异常${reliability.meanRunsBeforeError != null ? `（均值 ${reliability.meanRunsBeforeError.toFixed(1)} 场/异常）` : ""}`;
   const dailyDurationText =
     dailyStatistics == null
       ? null
@@ -171,6 +179,12 @@ export function BattleRunStatusPanel({
                   <span className="operation-log-time">今日道具：</span>
                   <RecoveryUsage usage={dailyStatistics.apRecoveryUsage} />
                 </div>
+                {reliability != null && reliabilityText != null && (
+                  <div className="operation-log-entry">
+                    <span className="operation-log-time">近 {reliability.windowDays} 日已结束：</span>
+                    <span className="operation-log-msg">{reliabilityText}</span>
+                  </div>
+                )}
               </>
             )}
           </>

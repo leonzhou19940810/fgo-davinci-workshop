@@ -1,10 +1,12 @@
 import sys
+from pathlib import Path
 
 import pytest
 
 
 def unit():
-    sys.exit(pytest.main(["-v", "tests/test_cv.py"]))
+    paths = sorted(str(path) for path in Path("tests").glob("test_cv*.py"))
+    sys.exit(pytest.main(["-v", *paths]))
 
 
 def integration():

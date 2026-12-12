@@ -1,6 +1,8 @@
 # 从者强化
 
-仅支持日服。实现位于 [enhancement_runner.rs](../../src-tauri/src/enhancement_runner.rs) 及其同名目录，启动命令位于 [automation/enhancement.rs](../../src-tauri/src/commands/automation/enhancement.rs)。生命周期和错误处理见[公共约定](README.md)。
+目标从者、种火选择与强化执行目前仅支持日服。实现位于 [enhancement_runner.rs](../../src-tauri/src/enhancement_runner.rs) 及其同名目录，启动命令位于 [automation/enhancement.rs](../../src-tauri/src/commands/automation/enhancement.rs)。生命周期和错误处理见[公共约定](README.md)。
+
+同名目录中的 `recognition.rs` 承载读数规则，`runtime.rs` 保留执行循环，`runtime/device.rs` 和 `runtime/screens.rs` 分别负责设备适配及页面处理；只调整代码位置，不改变本节流程。
 
 ## 画面流程
 
@@ -49,7 +51,7 @@ stateDiagram-v2
 | 再临不可执行 | `enhancement_ascension_not_ready` |
 | 最大列表密度 | `button_scale_level_3` |
 
-国服不配置这些从者强化专用画面；国服礼装强化使用独立的 `CraftEssenceEnhancement` 配置。
+国服主页的「前往从者强化」从终端菜单或强化菜单起步。每次点击前匹配当前截图中的入口文字或图标，到达从者强化主页或从者选择页即结束。界面未切换时不给同一按钮重复发点击，超时后可回到终端重试。入口实现见 [cn_enhancement_entry.rs](../../src-tauri/src/commands/automation/cn_enhancement_entry.rs)。国服礼装强化使用独立的 `CraftEssenceEnhancement` 配置。
 
 ## 执行条件
 
@@ -65,3 +67,27 @@ stateDiagram-v2
 替换这些路径需要可唯一识别确认框、资料更新、再临结果、素材数量和 EXP 三态筛选的模板；不要用单个标签命中代替完整状态校验。现有兼容路径见 [Fallback 注册表](../fallbacks.md)。
 
 生命周期与流程测试位于 [enhancement_runner/tests.rs](../../src-tauri/src/enhancement_runner/tests.rs)，识别回归位于 [sidecar tests](../../sidecar/cv-code/tests/)。
+
+## 国服种火补刷后强化
+
+实现入口保持 `cn_ember_workflow.rs`，内部按职责分为 `cn_ember_workflow/engine.rs`（多批强化、补刷和预算）、`runtime.rs`（设备与战斗回调）、`bond.rs`（梦火续接）；原模型、命令、事件、工单路径和以下状态转换均不变。单批操作和目标身份仍分别归 `cn_ember_batch`、`cn_ember_target`。
+
+国服主页「种火规划」捕获已选择的强化对象，保留设备、卡面、等级与剩余经验。用户选择种火本、每轮补刷场数及可选的全流程累计素材／QP 预算后，`start_cn_ember_workflow` 进入 `preparing → farming`。普通战斗运行器达到指定场数并释放设备后，状态继续进入 `returning → preparingBatch`，重选原对象并生成游戏预览。取消、错误结束或少于要求场数会停止后续强化。
+
+预览在剩余累计预算内时继续 `applying → readingResult → preparingBatch`。每批最多 20 张；强化结果已确认后将累计张数、QP 和批数写入账号目录的 `ember-workflow.json`，关闭结果页并回读实际等级和距升级经验，更新包含等级、生命与攻击力的对象指纹。回读已达到目标或当前等级上限时进入 `completed`；大成功／极大成功提前达到目标也不再准备下一批。未达目标时继续下一批，预算不会随批次或补刷轮次重置。
+
+缺省预算或下一批超出剩余累计预算时进入 `awaitingApproval`，明确确认只授权当前这一批。只有库存读取明确返回没有四、五星种火，且本轮确实已投喂过、累计预算仍可继续时，按原关卡、每轮场数、自然 AP 设置重新补刷。每次进入种火本后核对关卡 ID，并将本次入口的一次性路线令牌显式交给战斗运行器，不能借用其他入口遗留的路线。回关后继续同一对象；补刷未掉落可用种火或预算已用尽时进入 `awaitingResources`，不给空库存无限补刷。识别失败、QP 不足、AP 不足和用户停止都会结束当前自动执行并提示核对。
+
+消费前先持久化 `applying`，结果已确认但等级未读回时保留 `readingResult`。提交或回读断线不会重放本批；应用重启将未完成阶段置为 `interrupted`。当前流程不执行再临或圣杯解放，达到当前上限即结束。
+
+`stop_cn_ember_workflow` 取消绑定的战斗及后续强化，最终确认前再次读取取消信号。手工批准后的整个多批循环在退出时释放已停止流程的工作占用，包括下一批准备中取消；只处理同一工作流 ID，不会清除替换后的任务。`cn-ember-workflow` 发出状态更新，主页之外的底部进度栏也可停止、确认和查看结果。模拟设备回归覆盖两场 AP 与掉落记账、返回同对象、按预算消费、待确认、重复确认、对象不匹配、取消及提交后断线重启。
+
+补刷遇到满绊时，精确匹配当前 battle run 的梦火票据后进入 `awaitingBond`，保留已完成总场数和原强化对象。梦火流程核对并处理后，仅续刷原计划的剩余场数；最后一场已经完成时直接返回强化。梦火票据同时记录种火工作流 ID，停止或替换任务后不能通过旧票据重启。组合模拟覆盖多批投喂后的第二轮补刷中满绊，再恢复剩余一场并继续原对象，断言场数不叠加、累计预算不重置且每批只提交一次。
+
+资源模拟验收可在模拟器关闭时从仓库根目录运行 `dev-local/verify-workflows.zsh`。该脚本依次执行种火／章节／梦火／活动返关 Rust 测试、已保存的 CV 图像回放及前端交互测试；日志和各组退出码留在工作区外层 `local-dev/runs/`。测试不会连接设备或消耗实际游戏资源。
+
+### 国服补刷后的目标恢复
+
+补刷前记录选中从者的卡面、等级、上限、剩余经验、生命、攻击力和所属设备，并从当前所选标记截取完整卡片模板。临时选中条使用透明遮罩。恢复时先保留已有素材栏，再从者列表顶端向下扫描全部候选。可辨别的多个相同卡片候选会提示核对；同一候选在重叠画面内逐渐上移只计一次。扫描用卡面图像和滚动条位置确认进展，重复等级文字不会触发提前停止。确认唯一候选后再返回该卡，核对主卡面与全部数值后交给种火选择流程。
+
+旧的目标记录缺生命或攻击力时需要重新记录当前对象，已有强化预览仍保留在游戏中。当前卡片布局沿用国服五列从者选择页。捕获与回选只改变界面选择，消费由独立的强化确认步骤处理。

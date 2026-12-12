@@ -1,4 +1,5 @@
 //! A small persistent index, independent response files and a bounded LRU cache.
+use crate::sync_util::MutexExt;
 use super::response::{LoginResponse, ResponseState};
 use crate::storage::{write_bytes_atomic, write_json_atomic};
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,9 @@ use std::{
 };
 
 mod cache;
+mod sources;
 use cache::RecordCache;
+pub(crate) use sources::AutofillSource;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -26,6 +29,11 @@ pub(crate) struct CaptureHistoryEntry {
 pub(crate) struct CaptureRecord {
     entry: CaptureHistoryEntry,
     response: LoginResponse,
+    /// Pinned Android client at capture time. Legacy records have no proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_package: Option<String>,
+    #[serde(skip)]
+    inventory: std::sync::OnceLock<Result<Arc<super::AccountInventory>, String>>,
 }
 
 impl CaptureRecord {
@@ -42,6 +50,7 @@ impl CaptureRecord {
             + 2 * std::mem::size_of::<usize>() // Arc counters
             + self.entry.id.capacity()
             + self.entry.serial.as_ref().map_or(0, String::capacity)
+            + self.source_package.as_ref().map_or(0, String::capacity)
             + self.response.allocated_bytes()
     }
 }
@@ -57,6 +66,8 @@ pub(crate) struct CaptureHistoryState {
 #[serde(rename_all = "camelCase")]
 struct HistoryIndex {
     version: u8,
+    #[serde(default)]
+    servers: std::collections::HashMap<String, crate::Server>,
     records: Vec<CaptureHistoryEntry>,
     // Commit removals before unlinking payloads. Interrupted cleanup can be retried
     // without rediscovering deleted records during a future startup.
@@ -67,6 +78,7 @@ impl Default for HistoryIndex {
     fn default() -> Self {
         Self {
             version: 1,
+            servers: Default::default(),
             records: Vec::new(),
             pending_deletions: Vec::new(),
         }
@@ -171,6 +183,7 @@ impl HistoryStore {
             if self.path(&record.entry.id)? != path {
                 return Err("抓包记录标识与文件不一致".into());
             }
+            sources::index_server(&mut index, &record);
             index.records.push(record.entry);
         }
         sort_entries(&mut index.records);
@@ -206,7 +219,7 @@ impl HistoryStore {
         read: impl FnOnce(&Path) -> Result<CaptureRecord, String>,
     ) -> Result<Arc<CaptureRecord>, String> {
         let entry = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock_or_recover();
             self.load(&mut inner)?;
             let entry = inner
                 .index
@@ -226,12 +239,56 @@ impl HistoryStore {
         if record.entry != entry {
             return Err("抓包记录与索引不一致".into());
         }
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_or_recover();
         if !inner.index.records.contains(&entry) {
             return Err("抓包记录已删除".into());
         }
+        if let Some(cached) = inner.cache.get(id) {
+            return Ok(cached);
+        }
         inner.cache.insert(record.clone());
         Ok(record)
+    }
+
+    /// Called from the preview command's blocking worker. The projection lives
+    /// with the bounded raw record and is discarded on eviction or deletion.
+    pub(crate) fn account_inventory(
+        &self,
+        id: &str,
+        server: crate::Server,
+    ) -> Result<Arc<super::AccountInventory>, String> {
+        let record = self.record(id)?;
+        if sources::login_server(&record.response.url) != Some(server) {
+            return Err("请选择当前服区的登录抓包".into());
+        }
+        let inventory = record
+            .inventory
+            .get_or_init(|| {
+                super::AccountInventory::parse(&record.response.body, server).map(Arc::new)
+            })
+            .clone()?;
+        if !self
+            .inner
+            .lock_or_recover()
+            .index
+            .records
+            .iter()
+            .any(|e| e.id == id)
+        {
+            return Err("抓包记录已删除".into());
+        }
+        Ok(inventory)
+    }
+
+    /// Keep a deletion from interleaving with the final project write.
+    pub(crate) fn with_autofill_record<T>(
+        &self, id: &str, write: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let inner = self.inner.lock().map_err(|e| e.to_string())?;
+        if !inner.index.records.iter().any(|e| e.id == id) {
+            return Err("抓包已删除，请切换记录并重新计算".into());
+        }
+        write()
     }
 
     fn view(&self, inner: &Inner) -> CaptureHistoryState {
@@ -242,7 +299,26 @@ impl HistoryStore {
     }
 
     pub(crate) fn sync(&self, capture: &ResponseState) -> Result<CaptureHistoryState, String> {
-        let mut inner = self.inner.lock().unwrap();
+        self.sync_source(capture, None)
+    }
+
+    pub(crate) fn sync_for_client(
+        &self,
+        capture: &ResponseState,
+        package: &str,
+    ) -> Result<CaptureHistoryState, String> {
+        if package.is_empty() {
+            return Err("抓包客户端来源为空".into());
+        }
+        self.sync_source(capture, Some(package))
+    }
+
+    fn sync_source(
+        &self,
+        capture: &ResponseState,
+        package: Option<&str>,
+    ) -> Result<CaptureHistoryState, String> {
+        let mut inner = self.inner.lock_or_recover();
         self.load(&mut inner)?;
         if let Some(response) = &capture.response {
             if !inner.seen.contains(&response.capture_id) {
@@ -253,24 +329,62 @@ impl HistoryStore {
                         serial: capture.serial.clone(),
                     },
                     response: response.clone(),
+                    source_package: package.map(str::to_owned),
+                    inventory: Default::default(),
                 });
                 // Payload first, index second: an interrupted save never exposes
                 // an index entry whose complete response has not been persisted.
                 write_json_atomic(&self.path(&record.entry.id)?, record.as_ref(), "抓包记录")?;
                 let mut index = inner.index.clone();
+                sources::index_server(&mut index, &record);
                 index.records.insert(0, record.entry.clone());
                 sort_entries(&mut index.records);
                 self.save_index(&index)?;
                 inner.index = index;
                 inner.seen.insert(record.entry.id.clone());
                 inner.cache.insert(record.clone());
+            } else if let Some(package) = package {
+                // The UI may poll and persist a newly captured response before
+                // its owning watcher records the client. Backfill that same
+                // immutable response only; never relabel or resurrect history.
+                if let Some(entry) = inner
+                    .index
+                    .records
+                    .iter()
+                    .find(|entry| entry.id == response.capture_id)
+                    .cloned()
+                {
+                    let existing = match inner.cache.get(&entry.id) {
+                        Some(record) => record,
+                        None => Arc::new(read_record(&self.path(&entry.id)?)?),
+                    };
+                    if existing.entry != entry
+                        || existing.entry.serial != capture.serial
+                        || existing.response.captured_at != response.captured_at
+                        || existing.response.body != response.body
+                    {
+                        return Err("抓包来源与已保存响应不一致".into());
+                    }
+                    match existing.source_package.as_deref() {
+                        Some(source) if source != package => {
+                            return Err("抓包记录已有不同客户端来源，未修改记录".into())
+                        }
+                        Some(_) => {}
+                        None => {
+                            let mut updated = existing.as_ref().clone();
+                            updated.source_package = Some(package.into());
+                            write_json_atomic(&self.path(&entry.id)?, &updated, "抓包客户端来源")?;
+                            inner.cache.insert(Arc::new(updated));
+                        }
+                    }
+                }
             }
         }
         Ok(self.view(&inner))
     }
 
     pub(crate) fn delete(&self, id: Option<&str>) -> Result<CaptureHistoryState, String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_or_recover();
         self.load(&mut inner)?;
         let ids: Vec<_> = inner
             .index
@@ -286,6 +400,7 @@ impl HistoryStore {
             let removed: HashSet<_> = ids.iter().collect();
             let mut index = inner.index.clone();
             index.records.retain(|entry| !removed.contains(&entry.id));
+            index.servers.retain(|id, _| !removed.contains(id));
             index.pending_deletions = ids.clone();
             self.save_index(&index)?;
             inner.index = index;
@@ -299,6 +414,37 @@ impl HistoryStore {
 
     pub(crate) fn body(&self, id: &str) -> Result<String, String> {
         Ok(self.record(id)?.response.body.clone())
+    }
+
+    /// Reuse only a login captured on this exact device/server/client. Missing
+    /// legacy metadata is not evidence that a response belongs to this client.
+    pub(crate) fn latest_account_capture(
+        &self,
+        server: crate::Server,
+        serial: &str,
+        package: &str,
+    ) -> Result<Option<super::response::AccountCapture>, String> {
+        let ids: Vec<String> = {
+            let mut inner = self.inner.lock_or_recover();
+            self.load(&mut inner)?;
+            inner
+                .index
+                .records
+                .iter()
+                .filter(|entry| entry.serial.as_deref() == Some(serial))
+                .map(|entry| entry.id.clone())
+                .collect()
+        };
+        for id in ids {
+            let record = self.record(&id)?;
+            if record.source_package.as_deref() != Some(package) {
+                continue;
+            }
+            if let Some(capture) = record.response.account_capture(server) {
+                return Ok(Some(capture));
+            }
+        }
+        Ok(None)
     }
 }
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, Dialog, DropdownMenu, Flex, Text } from "@radix-ui/themes";
 import { Cross1Icon, HamburgerMenuIcon, MinusIcon, SquareIcon, CopyIcon } from "@radix-ui/react-icons";
+import { forkAttribution } from "../../config/forkAttribution";
 import { emit, invoke, listen, listenWindowResize } from "../../tauri";
 import type { WindowChrome, WindowChromeAction } from "../../types/windowChrome";
 import appIcon from "../../../src-tauri/icons/32x32.png";
@@ -79,7 +80,7 @@ export function WindowTitlebar({ ready }: { ready: boolean }) {
             <DropdownMenu.Item disabled={!ready} onSelect={() => run(() => emit("resource-manager-requested"))}>资源管理…</DropdownMenu.Item>
             <DropdownMenu.Separator />
             <DropdownMenu.Item disabled={!ready} onSelect={() => run(() => emit("updater-check-requested"))}>检查更新…</DropdownMenu.Item>
-            <DropdownMenu.Item onSelect={() => setAboutOpen(true)}>关于 Mash</DropdownMenu.Item>
+            <DropdownMenu.Item onSelect={() => setAboutOpen(true)}>关于 {forkAttribution.forkDisplayName}</DropdownMenu.Item>
             <DropdownMenu.Separator />
             <DropdownMenu.Item onSelect={() => control("close")}>关闭窗口</DropdownMenu.Item>
           </DropdownMenu.Content>
@@ -93,9 +94,14 @@ export function WindowTitlebar({ ready }: { ready: boolean }) {
         </div>
       </header>
       <Dialog.Root open={aboutOpen} onOpenChange={setAboutOpen}>
-        <Dialog.Content maxWidth="360px">
-          <Dialog.Title>关于 Mash</Dialog.Title>
-          <Dialog.Description>版本 {chrome.version}</Dialog.Description>
+        <Dialog.Content maxWidth="380px">
+          <Dialog.Title>关于 {forkAttribution.forkDisplayName}</Dialog.Title>
+          <Dialog.Description>
+            版本 {chrome.version} · {forkAttribution.forkSubtitle}
+          </Dialog.Description>
+          <Text as="p" size="1" color="gray" mt="2" mb="0">
+            基于 {forkAttribution.upstreamName}（{forkAttribution.upstreamAuthor}，MIT 开源协议）二次开发。
+          </Text>
           <Flex justify="end" mt="4"><Dialog.Close><Button>关闭</Button></Dialog.Close></Flex>
         </Dialog.Content>
       </Dialog.Root>

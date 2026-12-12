@@ -1,4 +1,5 @@
 //! Narrow Tauri API: select stored records by id, never accept source paths.
+use crate::sync_util::MutexExt;
 use super::{archive, root};
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
@@ -22,7 +23,7 @@ pub(crate) async fn list_recognition_diagnostics(
     tauri::async_runtime::spawn_blocking(move || {
         let root = root(&app);
         let _lock = app.state::<super::DiagnosticStore>();
-        let _guard = _lock.0.lock().unwrap();
+        let _guard = _lock.0.lock_or_recover();
         if root.is_dir() {
             app.asset_protocol_scope()
                 .allow_directory(&root, true)
@@ -73,7 +74,7 @@ pub(crate) async fn export_recognition_diagnostic(
             .ok_or("诊断记录不存在或已清理")?;
         if let Some(description) = user_description {
             let store = app.state::<super::DiagnosticStore>();
-            let _guard = store.0.lock().unwrap();
+            let _guard = store.0.lock_or_recover();
             super::description::save(&dir, &description)?;
         }
         let target = app
@@ -93,7 +94,7 @@ pub(crate) async fn export_recognition_diagnostic(
             target.set_extension("zip");
         }
         let store = app.state::<super::DiagnosticStore>();
-        let _guard = store.0.lock().unwrap();
+        let _guard = store.0.lock_or_recover();
         archive::export(&dir, &target)?;
         Ok(Some(target.to_string_lossy().into_owned()))
     })
@@ -108,7 +109,7 @@ pub(crate) async fn delete_recognition_diagnostic(
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let store = app.state::<super::DiagnosticStore>();
-        let _guard = store.0.lock().unwrap();
+        let _guard = store.0.lock_or_recover();
         let result = super::maintenance::delete(&root(&app), &diagnostic_id);
         let _ = app.emit("recognition-diagnostics-changed", ());
         result
@@ -121,7 +122,7 @@ pub(crate) async fn delete_recognition_diagnostic(
 pub(crate) async fn clear_recognition_diagnostics(app: crate::ProfileApp) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let store = app.state::<super::DiagnosticStore>();
-        let _guard = store.0.lock().unwrap();
+        let _guard = store.0.lock_or_recover();
         let result = super::maintenance::clear(&root(&app));
         let _ = app.emit("recognition-diagnostics-changed", ());
         result

@@ -4,7 +4,25 @@ use super::*;
 use crate::runner::grand_strategy;
 
 pub(crate) fn normalize_project(mut project: Project) -> Project {
+    if let Some(legacy) = project.owned_grand.take() {
+        let already_migrated = project.slots.iter().any(|slot| slot.owned_grand_mode);
+        if !already_migrated {
+            if let Some(slot) = project.slots.iter_mut().find(|slot| {
+                slot.kind == "servant"
+                    && slot.id == legacy.slot_id
+                    && slot.servant_id == Some(legacy.servant_id)
+            }) {
+                slot.owned_grand_mode = true;
+                if slot.owned_grand_craft_essence_id.is_none() {
+                    slot.owned_grand_craft_essence_id = legacy.extra_ce_id;
+                }
+            }
+        }
+    }
     for slot in &mut project.slots {
+        if slot.kind != "servant" || slot.servant_id.is_none() {
+            slot.clear_owned_grand();
+        }
         let mut ids = Vec::new();
         for id in slot
             .craft_essence_ids
@@ -159,6 +177,11 @@ fn normalize_grand_card_rule_slots(project: &mut Project) {
 }
 
 fn normalize_grand_servants(project: &mut Project) {
+    // Resolve linked defaults again from formation instead of reusing a stale
+    // slot when the member was moved, replaced, or is no longer an owned Grand.
+    project
+        .grand_servants
+        .retain(|config| !config.formation_linked);
     let slots = project.slots.clone();
     let support_servant_id = project.support_servant_id;
     for config in &mut project.grand_servants {
@@ -198,5 +221,60 @@ fn normalize_grand_servants(project: &mut Project) {
             }
         }
     }
-    grand_strategy(project.grand_class).normalize_servants(&mut project.grand_servants);
+    let strategy = grand_strategy(project.grand_class);
+    strategy.normalize_servants(&mut project.grand_servants);
+
+    // Single/aoe roles need an explicit choice; regular parties do not use a
+    // Grand strategy. An explicitly configured main always takes precedence.
+    if !project.advanced_mode
+        || !strategy
+            .definition()
+            .roles
+            .iter()
+            .any(|role| role.role == "main")
+        || project
+            .grand_servants
+            .iter()
+            .any(|config| config.role.as_deref() == Some("main"))
+    {
+        return;
+    }
+    let mut owned_grand_slots = project
+        .slots
+        .iter()
+        .enumerate()
+        .filter(|(index, slot)| {
+            *index < 6 && slot.kind == "servant" && slot.owned_grand_mode && slot.servant_id.is_some()
+        });
+    let Some((index, slot)) = owned_grand_slots.next() else {
+        return;
+    };
+    if owned_grand_slots.next().is_some() {
+        return;
+    }
+    // Never take a slot away from an explicitly assigned deputy or create two
+    // roles for one slot. The existing validator still handles that setup.
+    if project
+        .grand_servants
+        .iter()
+        .any(|config| config.slot_index == index as u32)
+    {
+        return;
+    }
+    project.grand_servants.push(GrandServantConfig {
+        member_id: Some(slot.id.clone()),
+        slot_index: index as u32,
+        servant_id: slot.servant_id,
+        is_support: false,
+        np_card: "auto".into(),
+        priority: "damage".into(),
+        role: Some("main".into()),
+        formation_linked: true,
+        lancer_role: None,
+    });
+    strategy.normalize_servants(&mut project.grand_servants);
 }
+
+#[cfg(test)]
+#[path = "normalization_tests.rs"]
+mod tests;

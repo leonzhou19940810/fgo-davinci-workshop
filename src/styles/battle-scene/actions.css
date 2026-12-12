@@ -1,0 +1,218 @@
+
+.battle-action-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.battle-action-row,
+.battle-choice-row {
+  min-height: 54px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.battle-action-row.committed {
+  position: relative;
+}
+
+.battle-targeting-mode-hint {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.battle-add-row,
+.battle-action-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.battle-action-summary {
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+}
+
+.battle-action-name {
+  min-width: 0;
+}
+
+.battle-action-to {
+  color: var(--gray-10);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.battle-inline-face,
+.battle-inline-square {
+  position: relative;
+  border: 1px solid var(--gray-7);
+  border-radius: var(--radius-2);
+  background: var(--gray-1);
+  display: inline-grid;
+  place-items: center;
+  overflow: hidden;
+  color: var(--gray-10);
+  flex: 0 0 auto;
+}
+
+.battle-inline-face img,
+.battle-inline-square img,
+.battle-actor-icon img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.battle-actor-icon {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: inline-grid;
+  place-items: center;
+  overflow: hidden;
+  color: inherit;
+}
+
+.battle-inline-square {
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 14px;
+  text-align: center;
+}
+
+.battle-inline-square.battle-command-spell-icon {
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+
+.battle-inline-square.battle-mystic-code-icon {
+  border: 0;
+  background: transparent;
+}
+
+.mystic-code-icon .rt-AvatarImage {
+  object-fit: contain;
+}
+
+.battle-inline-skill-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  border: 1px solid var(--gray-7);
+  border-radius: var(--radius-1);
+  overflow: hidden;
+  flex: 0 0 auto;
+  margin-left: 4px;
+}
+
+.battle-action-delete {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--red-10);
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-1);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  flex: 0 0 auto;
+  transition: opacity 0.12s, background 0.12s;
+}
+
+.battle-action-clear {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--red-10);
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-1);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  flex: 0 0 auto;
+  transition: opacity 0.12s, background 0.12s;
+}
+
+.battle-action-row:hover .battle-action-clear,
+.battle-action-clear:focus-visible {
+  opacity: 1;
+}
+
+.battle-action-clear:hover {
+  background: var(--red-3);
+}
+
+.battle-action-delete-placeholder {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+}
+
+.battle-action-row:hover .battle-action-delete,
+.battle-action-delete:focus-visible {
+  opacity: 1;
+}
+
+.battle-action-delete:hover {
+  background: var(--red-3);
+}
+
+.battle-draft-cancel {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--red-10);
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-1);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: background 0.12s;
+}
+
+.battle-draft-cancel:hover {
+  background: var(--red-3);
+}
+
+.battle-draft-cancel.placeholder {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.battle-attack-slot-label {
+  color: var(--gray-10);
+  font-size: 12px;
+  font-weight: 700;
+  width: 64px;
+  flex: 0 0 auto;
+}
+
+.battle-attack-edit {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--gray-12);
+  font: inherit;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+  min-width: 0;
+}
+
+.battle-attack-edit:hover {
+  color: var(--blue-11);
+}

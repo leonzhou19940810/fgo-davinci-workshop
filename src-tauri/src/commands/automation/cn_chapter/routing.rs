@@ -1,0 +1,849 @@
+//! Pure chapter-menu, map-panning, and spot quest-list transitions, independent of device input.
+use super::readings::{
+    archive_entry, archive_for, archive_number, banner_match, canonical, chapter_matches,
+    evaluate_banner_clear_status, fallback_archive_for, is_lb7_map, is_main_interlude_archive,
+    lb7_layer_tab_point, lb7_preferred_layer, map_drag_scaled, map_geometry_trust,
+    map_spots_confirm_chapter, spot_label, spot_name_has_distinct_coords, spot_point,
+    spot_point_disambiguated, unique_label, world_header, BannerClearVerdict,
+    ARCHIVE_MAIN_INTERLUDE,
+};
+use super::NavError;
+use crate::commands::automation::cn_daily::quest_row;
+use crate::commands::quest_map::ChapterMap;
+use crate::screen::{OcrFragment, Point, TerminalBannerBadge};
+
+const MAX_TERMINAL_SCROLLS: usize = 24;
+
+/// True when an OCR fragment carries readable terminal/archive banner text rather
+/// than bare AP/countdown/UI chrome (so empty or AP-only reads never masquerade
+/// as confirmed list bounds for `NavError::ChapterNotFound`).
+fn is_readable_banner_fragment(text: &str) -> bool {
+    let c = canonical(text);
+    if c.is_empty() {
+        return false;
+    }
+    let stripped: String = c
+        .chars()
+        .filter(|ch| !ch.is_ascii_digit() && !matches!(ch, '/' | '.' | '+' | ':' | '-'))
+        .collect();
+    if stripped.is_empty()
+        || matches!(
+            stripped.as_str(),
+            "AP" | "LV"
+                | "LEVEL"
+                | "CLEAR"
+                | "NEW"
+                | "NEXT"
+                | "FREE"
+                | "EVENT"
+                | "菜单"
+                | "返回"
+                | "关闭"
+                | "管理室"
+                | "消费AP"
+                | "消耗AP"
+                | "剩余"
+                | "剩余天"
+                | "剩余小时"
+                | "剩余分钟"
+                | "活动"
+                | "关卡"
+        )
+    {
+        return false;
+    }
+    let cjk = stripped.chars().filter(|ch| (*ch as u32) >= 0x4E00).count();
+    let alpha = stripped.chars().filter(|ch| ch.is_alphabetic()).count();
+    cjk >= 2 || alpha >= 3
+}
+
+/// True when a quest-row OCR fragment carries a readable quest title rather than
+/// bare AP cost, recommended level, progress counters, or static card labels.
+fn is_readable_quest_title_fragment(text: &str) -> bool {
+    let c = canonical(text);
+    if c.is_empty()
+        || matches!(
+            c.as_str(),
+            "自由"
+                | "自由关卡"
+                | "主线"
+                | "主线关卡"
+                | "报酬"
+                | "首通"
+                | "剩余"
+                | "进行度"
+                | "战利品"
+                | "推荐等级"
+                | "建议等级"
+                | "活动"
+                | "关卡"
+        )
+    {
+        return false;
+    }
+    let stripped: String = c
+        .chars()
+        .filter(|ch| !ch.is_ascii_digit() && !matches!(ch, '/' | '.' | '+' | ':' | '-'))
+        .collect();
+    if stripped.is_empty()
+        || matches!(
+            stripped.as_str(),
+            "AP" | "LV"
+                | "LEVEL"
+                | "CLEAR"
+                | "NEW"
+                | "NEXT"
+                | "FREE"
+                | "消费AP"
+                | "消耗AP"
+                | "推荐等级"
+                | "建议等级"
+                | "推荐LV"
+                | "建议LV"
+                | "剩余"
+                | "进行度"
+        )
+    {
+        return false;
+    }
+    let cjk = stripped.chars().filter(|ch| (*ch as u32) >= 0x4E00).count();
+    let alpha = stripped.chars().filter(|ch| ch.is_alphabetic()).count();
+    cjk >= 1 || alpha >= 2
+}
+
+#[derive(Default)]
+pub(super) struct ChapterRoute {
+    previous_click: Option<String>,
+    unchanged: usize,
+    search_states: Vec<Vec<(String, i32)>>,
+    upward: bool,
+    scrolls: usize,
+    last_page: String,
+    missing_menu: usize,
+    unsettled_ui_frames: usize,
+    saw_known_page: bool,
+    back_steps: usize,
+    tried_archives: Vec<&'static str>,
+    seeking_fallback_archive: Option<&'static str>,
+    empty_banner_frames: usize,
+    saw_readable_down_end: bool,
+    saw_readable_up_end: bool,
+    skip_cleared_banner: bool,
+    recentered_banner: bool,
+}
+
+pub(super) enum RouteAction {
+    Arrived,
+    Tap(Point),
+    Scroll { upward: bool },
+    Wait,
+}
+
+pub(super) enum ListingAction {
+    Read,
+    Map,
+    Close(Point),
+    Wait,
+}
+
+#[derive(Default)]
+pub(super) struct ListingRoute {
+    pub(super) closing: bool,
+    pub(super) waits: usize,
+    pub(super) map_seen: bool,
+}
+
+impl ListingRoute {
+    pub(super) fn next(
+        &mut self,
+        header: &[OcrFragment],
+        buttons: &[OcrFragment],
+        locations: &[OcrFragment],
+        map_spots: &[OcrFragment],
+        map: &ChapterMap,
+        target_names: &[String],
+    ) -> Result<ListingAction, String> {
+        let map_button = unique_label(buttons, "返回").or_else(|| unique_label(buttons, "管理室"));
+        let same_chapter = chapter_matches(header, &map.war, &map.long_name)
+            || (map_button.is_some()
+                && unique_label(buttons, "关闭").is_none()
+                && map_spots_confirm_chapter(map_spots, &map.spots));
+        if self.closing {
+            self.map_seen |= map_button.is_some();
+            if same_chapter && map_button.is_some() {
+                return Ok(ListingAction::Map);
+            }
+            self.waits += 1;
+            if self.waits >= 12 {
+                return Err(if self.map_seen {
+                    "已回到地图，但未读清当前章节，请待画面稳定后重试"
+                } else {
+                    "旧地点列表未关闭，请手动回到章节地图后重试"
+                }
+                .into());
+            }
+            return Ok(ListingAction::Wait);
+        }
+        if !same_chapter {
+            return Err("未能读清当前章节，请待画面稳定后重新定位".into());
+        }
+        if let Some(close) = unique_label(buttons, "关闭") {
+            if !spot_name_has_distinct_coords(map, target_names)
+                && spot_point(locations, target_names).is_some()
+            {
+                return Ok(ListingAction::Read);
+            }
+            let known_names: Vec<_> = map
+                .spots
+                .iter()
+                .flat_map(|s| std::iter::once(s.name.clone()).chain(s.aliases.iter().cloned()))
+                .collect();
+            if spot_point(locations, &known_names).is_some() {
+                self.closing = true;
+                return Ok(ListingAction::Close(close));
+            }
+            return Err("未能核对当前地点列表，请手动回到章节地图后重试".into());
+        }
+        if map_button.is_some() {
+            return Ok(ListingAction::Map);
+        }
+        Err("未能核对章节地图或地点列表，请重新定位".into())
+    }
+}
+
+pub(super) struct MenuObservation {
+    pub(super) header: Vec<OcrFragment>,
+    pub(super) buttons: Vec<OcrFragment>,
+    pub(super) banners: Vec<OcrFragment>,
+    pub(super) menu: bool,
+    pub(super) terminal: bool,
+    pub(super) map_spots_confirmed: bool,
+    pub(super) terminal_badges: Option<Vec<TerminalBannerBadge>>,
+}
+
+impl ChapterRoute {
+    pub(super) fn with_skip_cleared_banner(skip_cleared_banner: bool) -> Self {
+        Self {
+            skip_cleared_banner,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn next(
+        &mut self,
+        view: &MenuObservation,
+        map: &ChapterMap,
+        headers: &[(String, String)],
+    ) -> Result<RouteAction, String> {
+        self.next_typed(view, map, headers)
+            .map_err(NavError::into_message)
+    }
+
+    pub(super) fn next_typed(
+        &mut self,
+        view: &MenuObservation,
+        map: &ChapterMap,
+        headers: &[(String, String)],
+    ) -> Result<RouteAction, NavError> {
+        let world = world_header(&view.header);
+        let archive = archive_number(&view.header).or_else(|| {
+            is_main_interlude_archive(&view.header, &view.buttons, &view.banners, view.terminal)
+                .then_some(ARCHIVE_MAIN_INTERLUDE)
+        });
+        let page = if view.terminal {
+            "terminal".into()
+        } else if view.map_spots_confirmed {
+            format!("chapter-map:{}", canonical(&map.long_name))
+        } else if world {
+            "ordeal-world".into()
+        } else if let Some(number) = archive {
+            format!("archive-{number}")
+        } else {
+            view.header
+                .iter()
+                .chain(view.buttons.iter())
+                .filter(|r| r.ocr_confidence >= 0.9)
+                .map(|r| canonical(&r.text))
+                .collect()
+        };
+        if self.previous_click.as_ref() == Some(&page) {
+            self.unchanged += 1;
+            if self.unchanged >= 8 {
+                return Err(NavError::Uncertain(
+                    "章节菜单未切换，请查看蓝叠后重新定位".into(),
+                ));
+            }
+            return Ok(RouteAction::Wait);
+        }
+        self.previous_click = None;
+        self.unchanged = 0;
+        if !view.menu {
+            self.missing_menu += 1;
+            if self.missing_menu >= 8 {
+                return Err(NavError::Uncertain(
+                    "未能读取章节菜单，请查看蓝叠后重新定位".into(),
+                ));
+            }
+            return Ok(RouteAction::Wait);
+        }
+        self.missing_menu = 0;
+        if !view.terminal
+            && (chapter_matches(&view.header, &map.war, &map.long_name)
+                || view.map_spots_confirmed)
+        {
+            self.unsettled_ui_frames = 0;
+            return Ok(RouteAction::Arrived);
+        }
+        // When returning to CN Terminal (or switching between maps), FGO renders
+        // the bottom-right `菜单` button ~0.3-0.6s BEFORE top-left `通知`/`返回`
+        // and top-right headers finish sliding in. Wait through that transient
+        // empty-HUD animation instead of aborting immediately on a single frame.
+        if !view.terminal
+            && !world
+            && archive.is_none()
+            && view.header.is_empty()
+            && view.buttons.is_empty()
+        {
+            self.unsettled_ui_frames += 1;
+            if self.unsettled_ui_frames < 8 {
+                return Ok(RouteAction::Wait);
+            }
+            return Err(NavError::Uncertain("请从国服终端或章节地图开始定位".into()));
+        }
+        if page != self.last_page {
+            self.search_states.clear();
+            self.upward = false;
+            self.scrolls = 0;
+            self.empty_banner_frames = 0;
+            self.saw_readable_down_end = false;
+            self.saw_readable_up_end = false;
+            self.recentered_banner = false;
+            self.last_page = page.clone();
+            if archive.is_some() && archive == self.seeking_fallback_archive {
+                self.seeking_fallback_archive = None;
+            }
+        }
+        let primary_archive = archive_for(&map.war, &map.long_name);
+        let fallback_archive = fallback_archive_for(&map.war, &map.long_name);
+
+        if view.terminal || world || archive.is_some() {
+            self.back_steps = 0;
+            self.unsettled_ui_frames = 0;
+            self.saw_known_page = true;
+            if let Some(hit) = banner_match(&view.banners, &map.war, &map.long_name) {
+                if self.skip_cleared_banner && view.terminal {
+                    match evaluate_banner_clear_status(
+                        &hit,
+                        &view.banners,
+                        view.terminal_badges.as_deref(),
+                    ) {
+                        BannerClearVerdict::ConfirmedCleared => {
+                            let label = if map.war.trim().is_empty() || map.war.trim() == "-" {
+                                map.long_name
+                                    .split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            } else {
+                                map.war.clone()
+                            };
+                            return Err(NavError::ChapterAlreadyCleared(format!(
+                                "终端核对「{label}」已「完成」且无未通角标，整章自由关已清完，自动跳过"
+                            )));
+                        }
+                        BannerClearVerdict::NeedsRecenter { upward } if !self.recentered_banner => {
+                            self.recentered_banner = true;
+                            return Ok(RouteAction::Scroll { upward });
+                        }
+                        BannerClearVerdict::HasUnread
+                        | BannerClearVerdict::NeedsRecenter { .. }
+                        | BannerClearVerdict::UncertainEnter => {}
+                    }
+                }
+                self.previous_click = Some(page);
+                return Ok(RouteAction::Tap(hit.tap));
+            }
+            if world {
+                if let Some(back) = unique_label(&view.buttons, "返回") {
+                    self.previous_click = Some(page);
+                    return Ok(RouteAction::Tap(back));
+                }
+            }
+            if view.terminal {
+                let wanted_archive = primary_archive.or(self.seeking_fallback_archive);
+                if let Some(arch) = wanted_archive {
+                    if !self.tried_archives.contains(&arch) {
+                        if let Some(point) = archive_entry(&view.banners, arch) {
+                            self.previous_click = Some(page);
+                            return Ok(RouteAction::Tap(point));
+                        }
+                    }
+                }
+            } else if let Some(current_arch) = archive {
+                let allowed = primary_archive == Some(current_arch)
+                    || (fallback_archive == Some(current_arch)
+                        && !self.tried_archives.contains(&current_arch));
+                if !allowed {
+                    if let Some(back) = unique_label(&view.buttons, "关闭")
+                        .or_else(|| unique_label(&view.buttons, "返回"))
+                    {
+                        self.previous_click = Some(page);
+                        return Ok(RouteAction::Tap(back));
+                    }
+                }
+            }
+            let readable_banners: Vec<&OcrFragment> = view
+                .banners
+                .iter()
+                .filter(|r| {
+                    r.ocr_confidence >= 0.90
+                        && !(r.region.y > 0.84 && r.region.x > 0.85 && canonical(&r.text) == "菜单")
+                })
+                .collect();
+            let has_readable_banner = readable_banners
+                .iter()
+                .any(|r| is_readable_banner_fragment(&r.text));
+            let state: Vec<(String, i32)> = readable_banners
+                .into_iter()
+                .map(|r| (canonical(&r.text), (r.region.y * 30.).round() as i32))
+                .collect();
+            if state.is_empty() || !has_readable_banner {
+                self.empty_banner_frames += 1;
+                if self.empty_banner_frames >= 4 {
+                    return Err(NavError::Uncertain(
+                        "终端或章节列表横幅未能读清，请确认画面稳定后重试".into(),
+                    ));
+                }
+                return Ok(RouteAction::Wait);
+            }
+            self.empty_banner_frames = 0;
+            let reached_end = self.search_states.contains(&state);
+            if !reached_end && self.scrolls >= MAX_TERMINAL_SCROLLS {
+                return Err(NavError::Uncertain(
+                    "终端列表滚动已达上限但未确认扫至尽头，请查看蓝叠后重试".into(),
+                ));
+            }
+            if reached_end {
+                if self.upward {
+                    self.saw_readable_up_end = true;
+                    if let Some(current_arch) = archive {
+                        if fallback_archive == Some(current_arch)
+                            && !self.tried_archives.contains(&current_arch)
+                        {
+                            self.tried_archives.push(current_arch);
+                            if let Some(back) = unique_label(&view.buttons, "关闭")
+                                .or_else(|| unique_label(&view.buttons, "返回"))
+                            {
+                                self.previous_click = Some(page);
+                                return Ok(RouteAction::Tap(back));
+                            }
+                        }
+                    }
+                    if view.terminal {
+                        if let Some(fallback) = fallback_archive {
+                            if self.seeking_fallback_archive.is_none()
+                                && !self.tried_archives.contains(&fallback)
+                            {
+                                self.seeking_fallback_archive = Some(fallback);
+                                self.upward = false;
+                                self.search_states.clear();
+                                self.scrolls = 0;
+                                self.saw_readable_down_end = false;
+                                self.saw_readable_up_end = false;
+                                if let Some(point) = archive_entry(&view.banners, fallback) {
+                                    self.previous_click = Some(page);
+                                    return Ok(RouteAction::Tap(point));
+                                }
+                                self.search_states.push(state);
+                                self.scrolls += 1;
+                                return Ok(RouteAction::Scroll { upward: false });
+                            }
+                        }
+                    }
+                    let label = if map.war.trim().is_empty() || map.war.trim() == "-" {
+                        map.long_name.split_whitespace().collect::<Vec<_>>().join(" ")
+                    } else {
+                        map.war.clone()
+                    };
+                    if self.saw_readable_down_end && self.saw_readable_up_end {
+                        return Err(NavError::ChapterNotFound(format!(
+                            "终端中未找到「{label}」，请核对章节开放进度"
+                        )));
+                    }
+                    return Err(NavError::Uncertain(format!(
+                        "未能完整核对终端列表中的「{label}」，请查看蓝叠后重试"
+                    )));
+                }
+                self.saw_readable_down_end = true;
+                self.upward = true;
+                self.search_states.clear();
+                self.scrolls = 0;
+            }
+            self.search_states.push(state);
+            self.scrolls += 1;
+            return Ok(RouteAction::Scroll {
+                upward: self.upward,
+            });
+        }
+        // Any non-terminal menu screen with the fixed top-left 关闭 / 返回 / 管理室
+        // control (chapter map, spot list, Chaldea Gate, Grand Duel list, etc.)
+        // safely steps one layer back toward Terminal without manual intervention.
+        let _ = headers;
+        if let Some(back) = unique_label(&view.buttons, "关闭")
+            .or_else(|| unique_label(&view.buttons, "返回"))
+            .or_else(|| unique_label(&view.buttons, "管理室"))
+        {
+            self.unsettled_ui_frames = 0;
+            self.saw_known_page = true;
+            if self.back_steps >= 10 {
+                return Err(NavError::Uncertain(
+                    "连续返回后仍未回到国服终端，请检查蓝叠画面后重试".into(),
+                ));
+            }
+            self.back_steps += 1;
+            self.previous_click = Some(page);
+            return Ok(RouteAction::Tap(back));
+        }
+        // Only tolerate transient non-empty unrecognized frames when we are
+        // mid-navigation (we already observed a valid menu/map page earlier in
+        // this route); starting cold on an unrelated screen (e.g. Battle) fails fast.
+        if self.saw_known_page && self.unsettled_ui_frames < 3 {
+            self.unsettled_ui_frames += 1;
+            return Ok(RouteAction::Wait);
+        }
+        Err(NavError::Uncertain("请从国服终端或章节地图开始定位".into()))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum PanAction {
+    Found(Point),
+    Drag(f64, f64),
+    TapLayer(Point),
+}
+
+const EXPLORE_DRAGS: &[(f64, f64)] = &[(0.18, -0.22), (-0.20, 0.0), (0.0, 0.24)];
+
+const SERPENTINE_SWEEP: &[(f64, f64)] = &[
+    (-0.20, 0.0),
+    (-0.20, 0.0),
+    (0.0, -0.26),
+    (0.20, 0.0),
+    (0.20, 0.0),
+    (0.20, 0.0),
+    (0.20, 0.0),
+    (0.0, -0.26),
+    (-0.20, 0.0),
+    (-0.20, 0.0),
+    (-0.20, 0.0),
+    (-0.20, 0.0),
+    (0.0, 0.26),
+    (0.0, 0.26),
+    (0.0, 0.26),
+    (0.20, 0.0),
+    (0.20, 0.0),
+    (0.0, 0.26),
+];
+
+/// Pure map-panning state machine covering:
+/// - Adaptive pixel-per-screen calibration from consecutive frames,
+/// - Dynamic drag budget scaled to map dimensions (e.g. OC4 2048×3440 -> 18 drags),
+/// - Duplicate-spot disambiguation via sibling anchors,
+/// - Automatic bounded recentering for bottom-left spots (`y > 0.72 && x < 0.40`),
+/// - Deterministic serpentine sweep when catalog coordinates are untrusted (e.g. LB7).
+pub(super) struct PanPlanner {
+    pub(super) geometry_trusted: bool,
+    pub(super) scale: (f64, f64),
+    lb7_mode: bool,
+    max_pans: usize,
+    visited: Vec<Vec<(String, i32, i32)>>,
+    last_drag: Option<(f64, f64)>,
+    last_anchor: Option<(String, Point, (f64, f64))>,
+    sweep_index: usize,
+    explore_index: usize,
+    lb7_layer_queue: Option<Vec<usize>>,
+    lb7_layer_cursor: usize,
+    recenter_attempts: usize,
+}
+
+impl PanPlanner {
+    pub(super) fn new(map: &ChapterMap) -> Self {
+        let lb7_mode = is_lb7_map(map);
+        let geometry_trusted = map_geometry_trust(map);
+        let max_dim = map.width.max(map.height) as usize;
+        let max_pans = if lb7_mode {
+            10
+        } else if !geometry_trusted {
+            SERPENTINE_SWEEP.len()
+        } else if max_dim == 0 {
+            14
+        } else {
+            (max_dim / 140).clamp(12, 26)
+        };
+        Self {
+            geometry_trusted,
+            scale: (960.0, 540.0),
+            lb7_mode,
+            max_pans,
+            visited: Vec::new(),
+            last_drag: None,
+            last_anchor: None,
+            sweep_index: 0,
+            explore_index: 0,
+            lb7_layer_queue: None,
+            lb7_layer_cursor: 0,
+            recenter_attempts: 0,
+        }
+    }
+
+    fn calibrate_from_last_anchor(&mut self, rows: &[OcrFragment]) {
+        let Some((anchor_lbl, prev_pt, prev_drag)) = self.last_anchor.take() else {
+            return;
+        };
+        let mut hits = rows
+            .iter()
+            .filter(|r| r.ocr_confidence >= 0.92 && spot_label(&r.text) == anchor_lbl);
+        let Some(curr) = hits.next() else {
+            return;
+        };
+        if hits.next().is_some() {
+            return;
+        }
+        let curr_pt = Point::new(
+            curr.region.x + curr.region.w * 0.5,
+            curr.region.y + curr.region.h * 0.5,
+        );
+        let obs_dx = curr_pt.x - prev_pt.x;
+        let obs_dy = curr_pt.y - prev_pt.y;
+        // Adjust scale gently if the actual screen movement matches the expected
+        // drag sign and is large enough to be above OCR box jitter.
+        if prev_drag.0.abs() >= 0.08 && obs_dx.abs() >= 0.04 && obs_dx.signum() == prev_drag.0.signum()
+        {
+            let ratio = (prev_drag.0 / obs_dx).clamp(0.6, 1.8);
+            self.scale.0 = (self.scale.0 * ratio).clamp(450.0, 2200.0);
+        }
+        if prev_drag.1.abs() >= 0.08 && obs_dy.abs() >= 0.04 && obs_dy.signum() == prev_drag.1.signum()
+        {
+            let ratio = (prev_drag.1 / obs_dy).clamp(0.6, 1.8);
+            self.scale.1 = (self.scale.1 * ratio).clamp(250.0, 1400.0);
+        }
+    }
+
+    pub(super) fn next(
+        &mut self,
+        rows: &[OcrFragment],
+        map: &ChapterMap,
+        spot: &str,
+        spot_names: &[String],
+        target: (f64, f64),
+        unreachable_spot_error: &str,
+    ) -> Result<PanAction, NavError> {
+        // On LB7, the 9 right-edge layer jump buttons (x >= 0.85) share exact names
+        // with 6 map spots (e.g. 奇琴伊察/伊斯塔乌基/索索亚乌基/梅兹蒂特兰/亚亚乌基/特拉特拉乌基).
+        // Strip the right-edge sidebar before spot matching so we NEVER tap a layer
+        // tab as if it were a map spot plaque.
+        let filtered_lb7: Vec<OcrFragment>;
+        let map_rows: &[OcrFragment] = if self.lb7_mode {
+            filtered_lb7 = rows
+                .iter()
+                .filter(|r| r.region.x < 0.85)
+                .cloned()
+                .collect();
+            &filtered_lb7
+        } else {
+            rows
+        };
+
+        self.calibrate_from_last_anchor(map_rows);
+
+        if let Some(point) =
+            spot_point_disambiguated(map_rows, spot_names, target, map, self.scale)
+        {
+            if point.y > 0.72 && point.x < 0.40 {
+                if self.recenter_attempts < 2 {
+                    self.recenter_attempts += 1;
+                    let drag = (0.20, -0.24);
+                    self.last_drag = Some(drag);
+                    return Ok(PanAction::Drag(drag.0, drag.1));
+                }
+                return Err(NavError::Uncertain("请将地点移到地图中央后重试".into()));
+            }
+            return Ok(PanAction::Found(point));
+        }
+
+        if self.lb7_mode {
+            let queue = self.lb7_layer_queue.get_or_insert_with(|| {
+                let mut order = Vec::with_capacity(9);
+                if let Some(pref) = lb7_preferred_layer(spot_names) {
+                    order.push(pref);
+                }
+                for layer in 1..=9 {
+                    if !order.contains(&layer) {
+                        order.push(layer);
+                    }
+                }
+                order
+            });
+            if let Some(&layer) = queue.get(self.lb7_layer_cursor) {
+                self.lb7_layer_cursor += 1;
+                return Ok(PanAction::TapLayer(lb7_layer_tab_point(rows, layer)));
+            }
+            return Err(NavError::Uncertain(unreachable_spot_error.into()));
+        }
+
+        let state: Vec<_> = map_rows
+            .iter()
+            .filter(|r| r.ocr_confidence >= 0.92)
+            .map(|r| {
+                (
+                    canonical(&r.text),
+                    (r.region.x * 30.).round() as i32,
+                    (r.region.y * 30.).round() as i32,
+                )
+            })
+            .collect();
+
+        if self.visited.len() >= self.max_pans {
+            return Err(NavError::Uncertain(unreachable_spot_error.into()));
+        }
+
+        if !self.geometry_trusted {
+            // Non-LB7 untrusted coordinates: deterministic 18-step serpentine sweep.
+            self.visited.push(state);
+            while self.sweep_index < SERPENTINE_SWEEP.len() {
+                let drag = SERPENTINE_SWEEP[self.sweep_index];
+                self.sweep_index += 1;
+                self.last_drag = Some(drag);
+                return Ok(PanAction::Drag(drag.0, drag.1));
+            }
+            return Err(NavError::Uncertain(unreachable_spot_error.into()));
+        }
+
+        if !state.is_empty() && self.visited.contains(&state) {
+            return Err(NavError::Uncertain(unreachable_spot_error.into()));
+        }
+        self.visited.push(state);
+
+        if let Some((drag, anchor_lbl, anchor_pt)) =
+            map_drag_scaled(map_rows, &map.spots, target, self.scale)
+        {
+            self.last_drag = Some(drag);
+            self.last_anchor = Some((anchor_lbl, anchor_pt, drag));
+            return Ok(PanAction::Drag(drag.0, drag.1));
+        }
+        if let Some((dx, dy)) = self.last_drag.take() {
+            let drag = (dx * 0.65, dy * 0.65);
+            return Ok(PanAction::Drag(drag.0, drag.1));
+        }
+        // Some chapter maps (e.g. LB5 奥林波斯 initial view) open with the only
+        // nearby spot half-obscured behind the bottom-left Master HUD; try up to
+        // 3 bounded exploratory drags to uncover a readable anchor before pausing.
+        if let Some(&drag) = EXPLORE_DRAGS.get(self.explore_index) {
+            self.explore_index += 1;
+            return Ok(PanAction::Drag(drag.0, drag.1));
+        }
+        Err(NavError::Uncertain(format!(
+            "未能读到可定位的地名，请将「{spot}」附近的地点移至画面中央"
+        )))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum ListingScrollAction {
+    Found(Point, Option<u32>),
+    Scroll { upward: bool },
+    Wait,
+    Locked(String),
+    Uncertain(String),
+}
+
+/// Pure spot quest-list scroll state machine:
+/// checks current visible rows for an exact title match, fails fast on
+/// `"没有相关任务"`, waits on empty OCR frames (escalating to `Uncertain`,
+/// never `Locked`), otherwise scrolls down until 2 repeated non-empty
+/// signatures then scrolls back up until 2 repeated non-empty signatures.
+/// Exhausting `MAX_SWIPES` without confirming both ends returns `Uncertain`.
+#[derive(Default)]
+pub(super) struct ListingScroll {
+    upward: bool,
+    swipes: usize,
+    last_sig: Option<Vec<(String, i32)>>,
+    repeat_count: usize,
+    empty_frames: usize,
+    confirmed_down_end: bool,
+}
+
+impl ListingScroll {
+    const MAX_SWIPES: usize = 24;
+    const MAX_EMPTY_FRAMES: usize = 4;
+
+    pub(super) fn next(
+        &mut self,
+        rows: &[OcrFragment],
+        empty_banner: &[OcrFragment],
+        spot: &str,
+        title: &str,
+    ) -> ListingScrollAction {
+        if let Some((point, ap)) = quest_row(rows, title) {
+            return ListingScrollAction::Found(point, ap);
+        }
+        if empty_banner
+            .iter()
+            .any(|r| r.ocr_confidence >= 0.90 && canonical(&r.text) == "没有相关任务")
+        {
+            return ListingScrollAction::Locked(format!("「{spot}」当前没有相关任务"));
+        }
+        let readable_rows: Vec<&OcrFragment> = rows
+            .iter()
+            .filter(|r| r.ocr_confidence >= 0.90)
+            .collect();
+        let has_readable_title = readable_rows
+            .iter()
+            .any(|r| is_readable_quest_title_fragment(&r.text));
+        let sig: Vec<(String, i32)> = readable_rows
+            .into_iter()
+            .map(|r| (canonical(&r.text), (r.region.y * 30.).round() as i32))
+            .collect();
+        if sig.is_empty() || !has_readable_title {
+            self.empty_frames += 1;
+            if self.empty_frames >= Self::MAX_EMPTY_FRAMES {
+                return ListingScrollAction::Uncertain(format!(
+                    "未能读清「{spot}」的关卡标题列表，请待画面稳定后重试"
+                ));
+            }
+            return ListingScrollAction::Wait;
+        }
+        self.empty_frames = 0;
+        if self.last_sig.as_ref() == Some(&sig) {
+            self.repeat_count += 1;
+            if self.repeat_count >= 2 {
+                if !self.upward {
+                    self.confirmed_down_end = true;
+                    self.upward = true;
+                    self.repeat_count = 0;
+                    self.last_sig = Some(sig);
+                } else if self.confirmed_down_end {
+                    return ListingScrollAction::Locked(format!(
+                        "已完整扫描「{spot}」列表，未显示「{title}」（可能尚未开放或前置未通关）"
+                    ));
+                } else {
+                    return ListingScrollAction::Uncertain(format!(
+                        "未能完整核对「{spot}」列表中的「{title}」，请核对蓝叠后重试"
+                    ));
+                }
+            }
+        } else {
+            self.repeat_count = 0;
+            self.last_sig = Some(sig);
+        }
+        if self.swipes >= Self::MAX_SWIPES {
+            return ListingScrollAction::Uncertain(format!(
+                "扫描「{spot}」列表已达上限，未能确认「{title}」是否开放，请核对蓝叠后重试"
+            ));
+        }
+        self.swipes += 1;
+        ListingScrollAction::Scroll {
+            upward: self.upward,
+        }
+    }
+}

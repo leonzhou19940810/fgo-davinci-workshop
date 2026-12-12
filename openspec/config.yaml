@@ -1,0 +1,5 @@
+schema: spec-driven
+
+context: |
+  Account for relevant differences between Windows x64 and macOS Apple Silicon, and between the CN and JP game servers.
+  Mash supports multiple account profiles. Profile-scoped data, settings, runtime state, and operations must remain isolated between profiles.

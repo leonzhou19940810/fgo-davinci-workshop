@@ -36,6 +36,12 @@ function mount(project = PROJECT) {
 }
 
 describe("SupportSettingsDialog", () => {
+  it("names unpinned support as any servant", () => {
+    mount();
+    expect(screen.getByText("从者不限")).toBeVisible();
+    expect(screen.queryByText("未选择支援从者")).not.toBeInTheDocument();
+  });
+
   it.each(["close", "escape"])("discards unapplied drafts on %s", async (method) => {
     const { user, onConfirm } = mount();
     await user.clear(screen.getByRole("spinbutton", { name: "从者等级" }));
@@ -75,12 +81,20 @@ describe("SupportSettingsDialog", () => {
   });
 
   it("clears filter drafts only when applied", async () => {
-    const { user, onConfirm } = mount({ ...PROJECT, supportGrandMode: true, supportGrandStarMapScoreMin: 16 });
+    const { user, onConfirm } = mount({ ...PROJECT, supportGrandMode: true, supportGrandStarMapScoreMin: 16, supportClassFilter: "caster" });
     await user.click(screen.getByRole("button", { name: "清空配置" }));
     expect(onConfirm).not.toHaveBeenCalled();
     expect(screen.getByRole("spinbutton", { name: "从者等级" })).toHaveValue(null);
     await user.click(screen.getByRole("button", { name: "应用并关闭" }));
-    expect(onConfirm).toHaveBeenCalledWith({ grandMode: true, servantLevel: null, starMapScore: null, grandStarMapScore: null, npLevel: null, skillLevels: [null, null, null], appendSkillLevels: [null, null, null, null, null] });
+    expect(onConfirm).toHaveBeenCalledWith({ grandMode: true, supportClassFilter: null, servantLevel: null, starMapScore: null, grandStarMapScore: null, npLevel: null, skillLevels: [null, null, null], appendSkillLevels: [null, null, null, null, null] });
+  });
+
+  it("shows and persists preferred support class filter for unpinned non-grand support", async () => {
+    const { user, onConfirm } = mount({ ...PROJECT, supportClassFilter: "caster" });
+    const trigger = screen.getByRole("combobox", { name: "筛选职阶" });
+    expect(trigger).toHaveTextContent("术阶 (Caster)");
+    await user.click(screen.getByRole("button", { name: "应用并关闭" }));
+    expect(onConfirm).toHaveBeenCalledWith(expect.objectContaining({ supportClassFilter: "caster" }));
   });
 
   it("opens the selected grand CE group from the combined summary", async () => {

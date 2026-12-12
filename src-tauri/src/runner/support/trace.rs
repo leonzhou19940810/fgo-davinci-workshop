@@ -121,6 +121,7 @@ impl Drop for SupportSearchTrace {
 
 #[cfg(all(dev, test))]
 mod tests {
+    use crate::sync_util::MutexExt;
     use opentelemetry::trace::{SpanId, Status};
     use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData};
 
@@ -164,7 +165,7 @@ mod tests {
             search.wait_for_poll(Duration::ZERO);
         });
 
-        let spans = completed.0.lock().unwrap();
+        let spans = completed.0.lock_or_recover();
         assert_eq!(spans.len(), 5);
         let root = &spans[4];
         assert_eq!(root.name, "support.search");
@@ -210,7 +211,7 @@ mod tests {
             }
         });
 
-        let spans = completed.0.lock().unwrap();
+        let spans = completed.0.lock_or_recover();
         assert_eq!(spans.len(), cases.len());
         for (index, (span, (_, expected))) in spans.iter().zip(cases).enumerate() {
             assert_outcome(span, expected);

@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+#[ignore = "requires MASH_API_SETUP_DEVICE and explicit permission to initialize Reqable API"]
+fn initialize_api_on_authorized_device_without_starting_capture() {
+    let serial = std::env::var("MASH_API_SETUP_DEVICE").expect("set MASH_API_SETUP_DEVICE");
+    let path = PathBuf::from(std::env::var("MASH_API_KEY_STORE").expect("set a private MASH_API_KEY_STORE"));
+    let adb = PathBuf::from(std::env::var("MASH_API_ADB").unwrap_or_else(|_| "adb".into()));
+    let jar = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/scrcpy/scrcpy-server.jar");
+    let store = ApiKeyStore::new(path.clone());
+    initialize_api_access(&adb, &serial, &OperationCancellation::default(), &store, &jar,
+        &mut |message| println!("{message}")).unwrap();
+    assert!(store.get(&serial).unwrap().is_some());
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    println!("Dedicated API key validated and saved privately; no capture-start request sent");
+}
+
+#[test]
 fn version_boundary_uses_numeric_comparison() {
     for version in ["3.3.5", "3.3.8"] {
         assert!(!needs_api_key(version));

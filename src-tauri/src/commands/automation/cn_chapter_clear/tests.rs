@@ -1,0 +1,2684 @@
+use super::ledger::{load_claimed_set_from, record_claimed_at};
+use super::workflow::{
+    account_battle, drive, eligible, new_free_queue_saved, new_saved, pause, prepare_auto_resume,
+    prepare_retry_skipped, refresh_counts, BattleOutcome, Port,
+};
+use super::{
+    interrupted, ChapterClearMode, ChapterClearQuestStatus, ChapterClearSkipReason,
+    ChapterClearStage, Saved,
+};
+use crate::commands::automation::cn_chapter::{ChapterQuestObservation, NavError};
+use crate::commands::quest_guide::ChapterClearPlan;
+use crate::commands::quest_guide::ChapterClearQuest;
+use crate::runner::RunConfig;
+use crate::storage::{read_json_or_default, write_json_atomic};
+use std::collections::{BTreeMap, HashSet};
+
+#[derive(Clone)]
+struct SimQuest {
+    total: u32,
+    progress: u32,
+    ap: u32,
+    unknown: bool,
+}
+struct Simulation {
+    saved: Saved,
+    disk: tempfile::TempDir,
+    actual: BTreeMap<u32, SimQuest>,
+    battle_calls: u32,
+    ap: u32,
+    quartz: u32,
+    teapots: u32,
+    storm_pods: u32,
+    apples: u32,
+    cancelled: bool,
+    cancel_at_entry: bool,
+    fail_battle: bool,
+    stop_after: bool,
+    no_progress: bool,
+    disconnect_after_win: bool,
+    entered_ap: Option<u32>,
+    configs: Vec<serde_json::Value>,
+}
+impl Simulation {
+    fn new(count: u32) -> Self {
+        let project =
+            crate::commands::projects::new_project("首通队伍".into(), false, Default::default());
+        let mut config = RunConfig::from_project(&project);
+        config.repeat_mission = true;
+        config.max_mission_runs = Some(99);
+        config.use_teapot = true;
+        config.use_storm_pod = true;
+        config.ap_recovery_items = vec![crate::runner::ApRecoveryItem::Rainbow];
+        let plan = ChapterClearPlan {
+            chapter_id: 404,
+            chapter_name: "奏章Ⅲ".into(),
+            quests: (0..count)
+                .map(|n| ChapterClearQuest {
+                    quest_id: 93040401 + n,
+                    name: format!("自由关卡{}", n + 1),
+                    spot: format!("地点{}", n + 1),
+                    phase_count: Some(if n % 2 == 0 { 2 } else { 3 }),
+                    reward_count: Some(1),
+                    recommend_lv: None,
+                    no_battle: false,
+                    no_continue: false,
+                    battle_intel: None,
+                })
+                .collect(),
+        };
+        let actual = plan
+            .quests
+            .iter()
+            .map(|q| {
+                (
+                    q.quest_id,
+                    SimQuest {
+                        total: q.phase_count.unwrap(),
+                        progress: 0,
+                        ap: 0,
+                        unknown: false,
+                    },
+                )
+            })
+            .collect();
+        let saved = new_saved(config, plan, Some("test-device".into()));
+        Self {
+            saved,
+            disk: tempfile::tempdir().unwrap(),
+            actual,
+            battle_calls: 0,
+            ap: 100,
+            quartz: 12,
+            teapots: 4,
+            storm_pods: 6,
+            apples: 3,
+            cancelled: false,
+            cancel_at_entry: false,
+            fail_battle: false,
+            stop_after: false,
+            no_progress: false,
+            disconnect_after_win: false,
+            entered_ap: None,
+            configs: Vec::new(),
+        }
+    }
+    fn observation(&self, id: u32) -> ChapterQuestObservation {
+        let q = &self.actual[&id];
+        ChapterQuestObservation {
+            quest_id: id,
+            title: format!("关卡{id}"),
+            spot: "模拟地点".into(),
+            ap: Some(q.ap),
+            progress: (!q.unknown).then_some(q.progress),
+            total: (!q.unknown).then_some(q.total),
+            reward_claimed: (!q.unknown).then_some(q.progress >= q.total),
+            first_clear_crystal: (!q.unknown).then_some(true),
+            evidence: "隔离模拟关卡画面".into(),
+        }
+    }
+    async fn execute(&mut self) {
+        if let Err(error) = drive(self).await {
+            if !self.cancelled {
+                let mut saved = self.saved.clone();
+                pause(&mut saved, error);
+                self.save(saved).unwrap();
+            }
+        }
+    }
+    fn reload(&mut self) {
+        let mut saved: Saved =
+            read_json_or_default::<Option<Saved>>(&self.disk.path().join("state.json"), "模拟状态")
+                .unwrap()
+                .unwrap();
+        interrupted(&mut saved);
+        self.saved = saved;
+    }
+    fn resume(&mut self) {
+        self.cancelled = false;
+        self.saved.workflow.stage = ChapterClearStage::Scanning;
+    }
+}
+impl Port for Simulation {
+    fn read(&self) -> Result<Saved, String> {
+        if self.cancelled {
+            Err("模拟停止".into())
+        } else {
+            Ok(self.saved.clone())
+        }
+    }
+    fn save(&mut self, mut saved: Saved) -> Result<(), String> {
+        if self.cancelled {
+            return Err("模拟停止".into());
+        }
+        refresh_counts(&mut saved.workflow);
+        write_json_atomic(
+            &self.disk.path().join("state.json"),
+            &Some(&saved),
+            "模拟状态",
+        )?;
+        self.saved = saved;
+        Ok(())
+    }
+    async fn probe(
+        &mut self,
+        id: u32,
+        _settle: bool,
+    ) -> Result<ChapterQuestObservation, NavError> {
+        Ok(self.observation(id))
+    }
+    async fn enter(&mut self, id: u32) -> Result<ChapterQuestObservation, String> {
+        if let Some(ap) = self.entered_ap {
+            self.actual.get_mut(&id).unwrap().ap = ap;
+        }
+        if self.cancel_at_entry {
+            self.cancelled = true;
+            self.saved.workflow.stage = ChapterClearStage::Stopped;
+            write_json_atomic(
+                &self.disk.path().join("state.json"),
+                &Some(&self.saved),
+                "模拟停止",
+            )?;
+            return Err("模拟停止".into());
+        }
+        let observation = self.observation(id);
+        eligible(&observation)?;
+        Ok(observation)
+    }
+    async fn battle(
+        &mut self,
+        config: RunConfig,
+        attempt: String,
+    ) -> Result<BattleOutcome, String> {
+        assert_eq!(config.max_mission_runs, Some(1));
+        assert!(!config.repeat_mission);
+        assert!(!config.use_teapot);
+        assert!(!config.use_storm_pod);
+        assert!(config.ap_recovery_items.is_empty());
+        assert!(config.chapter_clear);
+        self.configs.push(serde_json::to_value(&config).unwrap());
+        self.battle_calls += 1;
+        if !self.fail_battle && !self.no_progress {
+            let q = self
+                .actual
+                .get_mut(&self.saved.workflow.current_quest_id.unwrap())
+                .unwrap();
+            assert_eq!(q.ap, 0);
+            assert!(q.progress < q.total);
+            q.progress += 1;
+            if q.progress == q.total {
+                self.quartz += 1;
+            }
+        }
+        if self.disconnect_after_win {
+            self.disconnect_after_win = false;
+            return Err("模拟结算返回前断线".into());
+        }
+        Ok(BattleOutcome {
+            attempt_id: attempt,
+            finished: !self.fail_battle,
+            completed: if self.fail_battle { 0 } else { 1 },
+            cancelled: false,
+            stop_after: self.stop_after,
+            error_message: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn simulated_fifteen_quests_skip_claimed_and_verify_each_remaining_phase() {
+    let mut sim = Simulation::new(15);
+    for q in sim.actual.values_mut().take(3) {
+        q.progress = q.total;
+    }
+    let config_snapshot = serde_json::to_value(&sim.saved.config).unwrap();
+    sim.execute().await;
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+    assert_eq!(
+        (
+            sim.saved.workflow.completed_quests,
+            sim.saved.workflow.skipped_quests,
+            sim.saved.workflow.total_quests
+        ),
+        (12, 3, 15)
+    );
+    assert_eq!(sim.battle_calls, 30);
+    assert_eq!(
+        (sim.ap, sim.quartz, sim.teapots, sim.storm_pods, sim.apples),
+        (100, 24, 4, 6, 3)
+    );
+    assert!(sim.configs.windows(2).all(|pair| pair[0] == pair[1]));
+    assert_eq!(
+        serde_json::to_value(&sim.saved.config).unwrap(),
+        config_snapshot
+    );
+    assert_eq!(sim.saved.workflow.battle_runs, 30);
+    sim.reload();
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+    assert!(sim
+        .saved
+        .workflow
+        .quests
+        .iter()
+        .all(|q| q.observed_remaining == Some(0)));
+}
+#[tokio::test]
+async fn positive_ap_or_unknown_progress_does_not_start_a_battle() {
+    for unknown in [false, true] {
+        let mut sim = Simulation::new(1);
+        let q = sim.actual.values_mut().next().unwrap();
+        q.ap = if unknown { 0 } else { 21 };
+        q.unknown = unknown;
+        sim.execute().await;
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        assert_eq!(sim.battle_calls, 0);
+        assert_eq!(sim.ap, 100);
+    }
+}
+#[tokio::test]
+async fn fee_change_between_scan_and_entry_pauses_without_starting() {
+    let mut sim = Simulation::new(1);
+    sim.entered_ap = Some(21);
+    sim.execute().await;
+    assert_eq!(sim.battle_calls, 0);
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+}
+#[tokio::test]
+async fn failed_battle_resumes_by_reading_progress_before_any_retry() {
+    let mut sim = Simulation::new(1);
+    sim.fail_battle = true;
+    sim.execute().await;
+    assert_eq!(sim.battle_calls, 1);
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+    sim.fail_battle = false;
+    sim.resume();
+    sim.execute().await;
+    assert_eq!(sim.battle_calls, 1);
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+    sim.resume();
+    sim.execute().await;
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+    assert_eq!(sim.battle_calls, 3);
+    assert_eq!(sim.quartz, 13);
+}
+#[tokio::test]
+async fn disconnected_reward_and_restart_do_not_replay_the_finished_quest() {
+    let mut sim = Simulation::new(1);
+    sim.actual.values_mut().next().unwrap().progress = 1;
+    sim.disconnect_after_win = true;
+    sim.execute().await;
+    assert_eq!(sim.quartz, 13);
+    assert_eq!(sim.battle_calls, 1);
+    sim.reload();
+    assert_eq!(sim.battle_calls, 1);
+    sim.resume();
+    sim.execute().await;
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+    assert_eq!(sim.battle_calls, 1);
+    assert_eq!(sim.quartz, 13);
+}
+#[tokio::test]
+async fn no_progress_after_reported_success_pauses_instead_of_looping() {
+    let mut sim = Simulation::new(1);
+    sim.no_progress = true;
+    sim.execute().await;
+    assert_eq!(sim.battle_calls, 1);
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+    assert_eq!(sim.quartz, 12);
+}
+#[tokio::test]
+async fn cancellation_during_navigation_prevents_battle_and_survives_reload() {
+    let mut sim = Simulation::new(1);
+    sim.cancel_at_entry = true;
+    sim.execute().await;
+    assert_eq!(sim.battle_calls, 0);
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Stopped);
+    sim.reload();
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Stopped);
+    assert_eq!(sim.ap, 100);
+}
+#[tokio::test]
+async fn stop_after_current_counts_once_then_verifies_before_next_battle() {
+    let mut sim = Simulation::new(1);
+    sim.stop_after = true;
+    sim.execute().await;
+    assert_eq!(sim.saved.workflow.battle_runs, 1);
+    assert_eq!(sim.battle_calls, 1);
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+    sim.stop_after = false;
+    sim.resume();
+    sim.execute().await;
+    assert_eq!(sim.saved.workflow.battle_runs, 2);
+    assert_eq!(sim.battle_calls, 2);
+    assert_eq!(sim.quartz, 13);
+}
+#[test]
+fn duplicate_and_stale_completion_cannot_advance_the_queue() {
+    let mut sim = Simulation::new(1);
+    sim.saved.workflow.current_quest_id = Some(93040401);
+    sim.saved.attempt_id = Some("attempt-a".into());
+    let mut outcome = BattleOutcome {
+        attempt_id: "old-attempt".into(),
+        finished: true,
+        completed: 1,
+        cancelled: false,
+        stop_after: false,
+        error_message: None,
+    };
+    assert!(!account_battle(&mut sim.saved, &outcome));
+    outcome.attempt_id = "attempt-a".into();
+    assert!(account_battle(&mut sim.saved, &outcome));
+    assert!(!account_battle(&mut sim.saved, &outcome));
+    assert_eq!(sim.saved.workflow.battle_runs, 1);
+}
+#[test]
+fn interrupted_active_work_is_not_automatically_relaunched() {
+    let mut sim = Simulation::new(1);
+    sim.saved.workflow.stage = ChapterClearStage::Battling;
+    sim.saved.awaiting_verification = true;
+    assert!(interrupted(&mut sim.saved));
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Interrupted);
+    assert!(sim.saved.awaiting_verification);
+    assert_eq!(sim.battle_calls, 0);
+    assert!(!interrupted(&mut sim.saved));
+}
+
+#[cfg(test)]
+mod story_mode_tests {
+    use super::super::story_phase::{
+        drive_story_list, match_story_row, select_next_story_row, verify_story_progress_advanced,
+        PhaseSegmentOutcome, StoryListDecision, StoryPhaseAction, StoryPhaseObservation,
+        StoryPhaseRoute, StoryPort, StoryRowMatch, StoryStartupCheck,
+    };
+    use super::super::workflow::{new_story_list_saved, pause, refresh_counts, BattleOutcome};
+    use super::super::{ChapterClearMode, ChapterClearStage, Saved};
+    use crate::runner::RunConfig;
+    use crate::screen::{Point, Screen, StoryQuestListView, StoryQuestRow};
+
+    fn make_row(
+        title: &str,
+        ap: Option<u32>,
+        progress: u32,
+        total: u32,
+        is_free_quest: bool,
+        restricted: bool,
+    ) -> StoryQuestRow {
+        StoryQuestRow {
+            title: title.into(),
+            ap,
+            progress: Some(progress),
+            total: Some(total),
+            cleared: Some(progress >= total),
+            is_free_quest,
+            restricted,
+            pre_battle_formation: false,
+            support_only: false,
+            locked: false,
+            tap: Point::new(0.70, 0.25),
+            row_top: 180,
+            evidence: format!("AP {ap:?}；任务进度 {progress}/{total}"),
+        }
+    }
+
+    struct StorySim {
+        saved: Saved,
+        rows: Vec<StoryQuestRow>,
+        battles_per_phase: Vec<bool>,
+        battle_calls: u32,
+        taps: u32,
+        quartz: u32,
+        ap: u32,
+        apples: u32,
+        inject_defeat: bool,
+        inject_ap_recovery: bool,
+        fail_battle: bool,
+        relocated_batches: Vec<Vec<StoryQuestRow>>,
+        auto_locate_calls: usize,
+        in_progress_battle: bool,
+        inject_scan_error: Option<String>,
+        inject_locate_error: Option<String>,
+        after_phase_override: Option<Vec<StoryQuestRow>>,
+    }
+
+    impl StorySim {
+        fn new(rows: Vec<StoryQuestRow>, battles_per_phase: Vec<bool>) -> Self {
+            let project = crate::commands::projects::new_project(
+                "剧情队伍".into(),
+                false,
+                Default::default(),
+            );
+            let mut config = RunConfig::from_project(&project);
+            config.repeat_mission = true;
+            config.max_mission_runs = Some(99);
+            config.use_teapot = true;
+            config.use_storm_pod = true;
+            config.ap_recovery_items = vec![crate::runner::ApRecoveryItem::Rainbow];
+            let saved = new_story_list_saved(
+                config,
+                8354,
+                "圣诞节2018（冥界的圣诞快乐）".into(),
+                Some("test-device".into()),
+            );
+            Self {
+                saved,
+                rows,
+                battles_per_phase,
+                battle_calls: 0,
+                taps: 0,
+                quartz: 50,
+                ap: 140,
+                apples: 10,
+                inject_defeat: false,
+                inject_ap_recovery: false,
+                fail_battle: false,
+                relocated_batches: Vec::new(),
+                auto_locate_calls: 0,
+                in_progress_battle: false,
+                inject_scan_error: None,
+                inject_locate_error: None,
+                after_phase_override: None,
+            }
+        }
+
+        fn view(&self) -> StoryQuestListView {
+            StoryQuestListView {
+                rows: self.rows.clone(),
+                at_top: true,
+                at_bottom: true,
+            }
+        }
+    }
+
+    impl StoryPort for StorySim {
+        fn read(&self) -> Result<Saved, String> {
+            Ok(self.saved.clone())
+        }
+        fn save(&mut self, mut saved: Saved) -> Result<(), String> {
+            refresh_counts(&mut saved.workflow);
+            self.saved = saved;
+            Ok(())
+        }
+        async fn inspect_startup_screen(&mut self) -> Result<StoryStartupCheck, String> {
+            if self.in_progress_battle {
+                Ok(StoryStartupCheck::InProgressBattle)
+            } else {
+                Ok(StoryStartupCheck::Clear)
+            }
+        }
+        async fn scan_list(&mut self, _settle_rewards: bool) -> Result<StoryQuestListView, String> {
+            if let Some(err) = self.inject_scan_error.clone() {
+                return Err(err);
+            }
+            Ok(self.view())
+        }
+        async fn auto_locate_story_list(&mut self) -> Result<Option<StoryQuestListView>, String> {
+            self.auto_locate_calls += 1;
+            if let Some(err) = self.inject_locate_error.clone() {
+                return Err(err);
+            }
+            if !self.relocated_batches.is_empty() {
+                self.rows = self.relocated_batches.remove(0);
+                return Ok(Some(self.view()));
+            }
+            Ok(None)
+        }
+        async fn scroll_list_down(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn drive_phase_segment(
+            &mut self,
+            row_to_tap: Option<&StoryQuestRow>,
+            route: &mut StoryPhaseRoute,
+            _label: &str,
+        ) -> Result<PhaseSegmentOutcome, String> {
+            if let Some(target) = row_to_tap {
+                assert_eq!(target.ap, Some(0), "must never tap non-0 AP row");
+                assert!(!target.is_free_quest, "must never tap Free Quest row");
+                self.taps += 1;
+            }
+            if self.inject_defeat {
+                let obs = StoryPhaseObservation {
+                    screen: Screen::Unknown,
+                    defeat_prompt: true,
+                    start_confirm: None,
+                    story_skip: None,
+                    story_skip_yes: None,
+                    completion_tap: Some((Point::new(0.5, 0.9), "不应该点")),
+                    reward_continue_only: Some(Point::new(0.5, 0.9)),
+                    list_visible: false,
+                };
+                match route.next(&obs) {
+                    StoryPhaseAction::Pause(reason) => return Ok(PhaseSegmentOutcome::Paused(reason)),
+                    other => panic!("defeat prompt must always pause, got {other:?}"),
+                }
+            }
+            if self.inject_ap_recovery {
+                let obs = StoryPhaseObservation {
+                    screen: Screen::APRecovery,
+                    defeat_prompt: false,
+                    start_confirm: None,
+                    story_skip: None,
+                    story_skip_yes: None,
+                    completion_tap: None,
+                    reward_continue_only: None,
+                    list_visible: false,
+                };
+                match route.next(&obs) {
+                    StoryPhaseAction::Pause(reason) => return Ok(PhaseSegmentOutcome::Paused(reason)),
+                    other => panic!("APRecovery must always pause, got {other:?}"),
+                }
+            }
+
+            if row_to_tap.is_some() {
+                // Start-confirm -> Pre-battle story skip -> skip_yes
+                for obs in [
+                    StoryPhaseObservation {
+                        screen: Screen::Unknown,
+                        defeat_prompt: false,
+                        start_confirm: Some(Point::new(0.65, 0.78)),
+                        story_skip: None,
+                        story_skip_yes: None,
+                        completion_tap: None,
+                        reward_continue_only: None,
+                        list_visible: false,
+                    },
+                    StoryPhaseObservation {
+                        screen: Screen::InterludeStory,
+                        defeat_prompt: false,
+                        start_confirm: None,
+                        story_skip: Some(Point::new(0.93, 0.05)),
+                        story_skip_yes: None,
+                        completion_tap: None,
+                        reward_continue_only: None,
+                        list_visible: false,
+                    },
+                    StoryPhaseObservation {
+                        screen: Screen::InterludeStory,
+                        defeat_prompt: false,
+                        start_confirm: None,
+                        story_skip: None,
+                        story_skip_yes: Some(Point::new(0.65, 0.78)),
+                        completion_tap: None,
+                        reward_continue_only: None,
+                        list_visible: false,
+                    },
+                ] {
+                    assert!(matches!(route.next(&obs), StoryPhaseAction::Tap { .. }));
+                }
+                let has_battle = self.battles_per_phase.first().copied().unwrap_or(false);
+                if has_battle {
+                    self.battles_per_phase.remove(0);
+                    let support = StoryPhaseObservation {
+                        screen: Screen::SupportSelect,
+                        defeat_prompt: false,
+                        start_confirm: None,
+                        story_skip: None,
+                        story_skip_yes: None,
+                        completion_tap: None,
+                        reward_continue_only: None,
+                        list_visible: false,
+                    };
+                    assert_eq!(
+                        route.next(&support),
+                        StoryPhaseAction::HandOffBattle {
+                            direct_battle: false
+                        }
+                    );
+                    return Ok(PhaseSegmentOutcome::HandOffBattle {
+                        direct_battle: false,
+                    });
+                } else if !self.battles_per_phase.is_empty() {
+                    self.battles_per_phase.remove(0);
+                }
+            } else {
+                // Post-battle story skip
+                let post_story = StoryPhaseObservation {
+                    screen: Screen::InterludeStory,
+                    defeat_prompt: false,
+                    start_confirm: None,
+                    story_skip: Some(Point::new(0.93, 0.05)),
+                    story_skip_yes: None,
+                    completion_tap: None,
+                    reward_continue_only: None,
+                    list_visible: false,
+                };
+                assert!(matches!(route.next(&post_story), StoryPhaseAction::Tap { .. }));
+            }
+
+            // Advance the active non-free uncleared row by 1 phase and settle reward -> list.
+            if let Some(override_rows) = self.after_phase_override.take() {
+                self.rows = override_rows;
+            } else if let Some(row) = self
+                .rows
+                .iter_mut()
+                .find(|r| !r.is_free_quest && r.cleared == Some(false))
+            {
+                let next = row.progress.unwrap() + 1;
+                row.progress = Some(next);
+                if next >= row.total.unwrap() {
+                    row.cleared = Some(true);
+                    let reward = StoryPhaseObservation {
+                        screen: Screen::InterludeCompletion,
+                        defeat_prompt: false,
+                        start_confirm: None,
+                        story_skip: None,
+                        story_skip_yes: None,
+                        completion_tap: Some((Point::new(0.5, 0.9), "关闭通关报酬页")),
+                        reward_continue_only: None,
+                        list_visible: false,
+                    };
+                    assert!(matches!(route.next(&reward), StoryPhaseAction::Tap { .. }));
+                }
+            }
+
+            let list = StoryPhaseObservation {
+                screen: Screen::Unknown,
+                defeat_prompt: false,
+                start_confirm: None,
+                story_skip: None,
+                story_skip_yes: None,
+                completion_tap: None,
+                reward_continue_only: None,
+                list_visible: true,
+            };
+            assert_eq!(route.next(&list), StoryPhaseAction::Settled);
+            Ok(PhaseSegmentOutcome::Settled(self.view()))
+        }
+        async fn battle(
+            &mut self,
+            config: RunConfig,
+            attempt: String,
+        ) -> Result<BattleOutcome, String> {
+            assert_eq!(config.max_mission_runs, Some(1));
+            assert!(!config.repeat_mission);
+            assert!(!config.use_teapot);
+            assert!(!config.use_storm_pod);
+            assert!(config.ap_recovery_items.is_empty());
+            assert!(config.chapter_clear);
+            assert!(config.story_clear);
+            self.battle_calls += 1;
+            Ok(BattleOutcome {
+                attempt_id: attempt,
+                finished: !self.fail_battle,
+                completed: if self.fail_battle { 0 } else { 1 },
+                cancelled: false,
+                stop_after: false,
+                error_message: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn story_list_clears_pure_story_and_multi_phase_battle_quests_with_zero_spending() {
+        let mut sim = StorySim::new(
+            vec![
+                make_row("自由关跳过", Some(0), 0, 3, true, false),
+                make_row("第1节 雪降冥界", Some(0), 0, 1, false, false),
+                make_row("第2节 花映深渊", Some(0), 0, 2, false, false),
+            ],
+            // 第1节 phase 1: pure story (false); 第2节 phase 1: battle (true), phase 2: battle (true)
+            vec![false, true, true],
+        );
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+        assert_eq!(sim.saved.workflow.mode, ChapterClearMode::StoryList);
+        assert_eq!(sim.saved.workflow.completed_quests, 2);
+        assert_eq!(sim.battle_calls, 2);
+        assert_eq!(sim.taps, 3);
+        // Once the initial list finishes, checks auto_locate_story_list once for a next map spot.
+        assert_eq!(sim.auto_locate_calls, 1);
+        assert_eq!((sim.ap, sim.quartz, sim.apples), (140, 50, 10));
+    }
+
+    #[tokio::test]
+    async fn story_list_auto_locates_and_chains_across_multiple_spots_hands_free() {
+        let mut sim = StorySim::new(
+            // Start on an empty chapter map (like 幸福累计都市 迪拜) — 0 rows initially.
+            vec![],
+            vec![false, true],
+        );
+        sim.relocated_batches = vec![
+            vec![make_row("第1节 市中心剧情", Some(0), 0, 1, false, false)],
+            vec![make_row("第2节 下一地点剧情", Some(0), 0, 1, false, false)],
+        ];
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!(sim.auto_locate_calls, 3);
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+        assert_eq!(sim.saved.workflow.completed_quests, 2);
+        assert_eq!(sim.battle_calls, 1);
+        assert_eq!(sim.taps, 2);
+    }
+
+    #[tokio::test]
+    async fn story_list_pauses_on_non_zero_ap_and_runs_restricted_zero_ap_with_auto_party() {
+        let mut sim_ap = StorySim::new(
+            vec![make_row("非零AP关", Some(5), 0, 1, false, false)],
+            vec![false],
+        );
+        drive_story_list(&mut sim_ap).await.unwrap();
+        assert_eq!(sim_ap.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(sim_ap.saved.workflow.message.contains("5 AP"));
+        assert_eq!(sim_ap.taps, 0);
+
+        let mut sim_restricted_ap = StorySim::new(
+            vec![make_row("非零AP编成限制关", Some(5), 0, 1, false, true)],
+            vec![true],
+        );
+        drive_story_list(&mut sim_restricted_ap).await.unwrap();
+        assert_eq!(sim_restricted_ap.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(sim_restricted_ap.saved.workflow.message.contains("5 AP"));
+        assert_eq!(sim_restricted_ap.taps, 0);
+
+        let mut sim_restricted = StorySim::new(
+            vec![make_row("固定编成0AP关", Some(0), 0, 1, false, true)],
+            vec![true],
+        );
+        drive_story_list(&mut sim_restricted).await.unwrap();
+        assert_eq!(sim_restricted.saved.workflow.stage, ChapterClearStage::Completed);
+        assert_eq!(sim_restricted.battle_calls, 1);
+        assert_eq!(sim_restricted.taps, 1);
+    }
+
+    #[tokio::test]
+    async fn story_phase_immediately_pauses_on_defeat_or_ap_recovery_without_spending() {
+        let mut sim_defeat = StorySim::new(
+            vec![make_row("高难首领战", Some(0), 0, 1, false, false)],
+            vec![true],
+        );
+        sim_defeat.inject_defeat = true;
+        drive_story_list(&mut sim_defeat).await.unwrap();
+        assert_eq!(sim_defeat.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(sim_defeat.saved.workflow.message.contains("败北"));
+        assert_eq!((sim_defeat.quartz, sim_defeat.apples), (50, 10));
+
+        let mut sim_ap = StorySim::new(
+            vec![make_row("活动结束变非0", Some(0), 0, 1, false, false)],
+            vec![false],
+        );
+        sim_ap.inject_ap_recovery = true;
+        drive_story_list(&mut sim_ap).await.unwrap();
+        assert_eq!(sim_ap.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(sim_ap.saved.workflow.message.contains("AP 恢复"));
+        assert_eq!((sim_ap.quartz, sim_ap.apples), (50, 10));
+    }
+
+    #[test]
+    fn legacy_free_workflow_json_without_mode_deserializes_as_free_mode() {
+        let legacy = serde_json::json!({
+            "id": "old-1",
+            "chapterId": 404,
+            "chapterName": "奏章Ⅲ",
+            "projectId": "team-1",
+            "stage": "paused",
+            "quests": [],
+            "currentQuestId": null,
+            "completedQuests": 0,
+            "skippedQuests": 0,
+            "totalQuests": 0,
+            "battleRuns": 0,
+            "message": "旧工单"
+        });
+        let wf: super::super::ChapterClearWorkflow = serde_json::from_value(legacy).unwrap();
+        assert_eq!(wf.mode, ChapterClearMode::Free);
+        // Empty screen with no quest list pauses cleanly rather than claiming completed.
+        let empty = StoryQuestListView {
+            rows: vec![],
+            at_top: true,
+            at_bottom: true,
+        };
+        assert!(matches!(
+            select_next_story_row(&empty, None, &[]),
+            StoryListDecision::Pause(_)
+        ));
+        let mut dummy = StorySim::new(vec![], vec![]);
+        pause(&mut dummy.saved, "人工暂停".into());
+        assert_eq!(dummy.saved.workflow.stage, ChapterClearStage::Paused);
+    }
+
+    struct StoryChapterSim {
+        saved: Saved,
+        spot_rows: std::collections::BTreeMap<u32, Vec<StoryQuestRow>>,
+        active_spot_quest: Option<u32>,
+        phase_battles: std::collections::VecDeque<bool>,
+        empty_after_first_phase: bool,
+        located_ids: Vec<u32>,
+        battle_calls: u32,
+        battle_project_ids: Vec<String>,
+        override_configs: std::collections::BTreeMap<String, RunConfig>,
+        taps: u32,
+        ap: u32,
+        quartz: u32,
+        apples: u32,
+    }
+
+    impl StoryChapterSim {
+        fn sample_plan(mode: crate::commands::quest_guide::MainInterludeRouteMode) -> crate::commands::quest_guide::MainInterludePlan {
+            crate::commands::quest_guide::MainInterludePlan {
+                chapter_id: 9135,
+                chapter_name: "非灵长生存圈 通古斯卡·圣域".into(),
+                auto_route_mode: mode,
+                gimmick_note: "单图多地点".into(),
+                quartz_total: 3,
+                quests: vec![
+                    crate::commands::quest_guide::ChapterClearQuest {
+                        quest_id: 94071002,
+                        name: "第1节 Beyond the walls of the world".into(),
+                        spot: "Storm Border".into(),
+                        phase_count: Some(1),
+                        reward_count: Some(1),
+                        recommend_lv: Some(1),
+                        no_battle: true,
+                        no_continue: false,
+                        battle_intel: None,
+                    },
+                    crate::commands::quest_guide::ChapterClearQuest {
+                        quest_id: 94071003,
+                        name: "第2节 大碰撞".into(),
+                        spot: "Storm Border".into(),
+                        phase_count: Some(2),
+                        reward_count: Some(1),
+                        recommend_lv: Some(90),
+                        no_battle: false,
+                        no_continue: false,
+                        battle_intel: None,
+                    },
+                    crate::commands::quest_guide::ChapterClearQuest {
+                        quest_id: 94071004,
+                        name: "第3节 追求永恒者".into(),
+                        spot: "深邃的森林".into(),
+                        phase_count: Some(1),
+                        reward_count: Some(1),
+                        recommend_lv: Some(90),
+                        no_battle: false,
+                        no_continue: true,
+                        battle_intel: None,
+                    },
+                ],
+            }
+        }
+
+        fn new(
+            spot_rows: std::collections::BTreeMap<u32, Vec<StoryQuestRow>>,
+            phase_battles: Vec<bool>,
+            start_from: Option<u32>,
+        ) -> Self {
+            Self::new_with_overrides(
+                spot_rows,
+                phase_battles,
+                start_from,
+                std::collections::BTreeMap::new(),
+                &std::collections::BTreeMap::new(),
+            )
+        }
+
+        fn new_with_overrides(
+            spot_rows: std::collections::BTreeMap<u32, Vec<StoryQuestRow>>,
+            phase_battles: Vec<bool>,
+            start_from: Option<u32>,
+            overrides: std::collections::BTreeMap<u32, String>,
+            team_names: &std::collections::BTreeMap<String, String>,
+        ) -> Self {
+            let project = crate::commands::projects::new_project(
+                "主线物语自动队伍".into(),
+                false,
+                Default::default(),
+            );
+            let mut config = RunConfig::from_project(&project);
+            config.repeat_mission = true;
+            config.use_teapot = true;
+            config.use_storm_pod = true;
+            config.ap_recovery_items = vec![crate::runner::ApRecoveryItem::Gold];
+            let plan = Self::sample_plan(crate::commands::quest_guide::MainInterludeRouteMode::SingleMap);
+            let saved = super::super::workflow::new_story_chapter_saved(
+                config,
+                plan,
+                start_from,
+                Some("sim-device".into()),
+                overrides,
+                team_names,
+            )
+            .unwrap();
+            Self {
+                saved,
+                spot_rows,
+                active_spot_quest: None,
+                phase_battles: phase_battles.into(),
+                empty_after_first_phase: false,
+                located_ids: Vec::new(),
+                battle_calls: 0,
+                battle_project_ids: Vec::new(),
+                override_configs: std::collections::BTreeMap::new(),
+                taps: 0,
+                ap: 140,
+                quartz: 50,
+                apples: 10,
+            }
+        }
+
+        fn current_view(&self) -> StoryQuestListView {
+            let rows = self
+                .active_spot_quest
+                .and_then(|id| self.spot_rows.get(&id))
+                .cloned()
+                .unwrap_or_default();
+            StoryQuestListView {
+                rows,
+                at_top: true,
+                at_bottom: true,
+            }
+        }
+    }
+
+    impl super::super::story_phase::StoryChapterPort for StoryChapterSim {
+        fn read(&self) -> Result<Saved, String> {
+            Ok(self.saved.clone())
+        }
+        fn save(&mut self, mut saved: Saved) -> Result<(), String> {
+            refresh_counts(&mut saved.workflow);
+            self.saved = saved;
+            Ok(())
+        }
+        fn resolve_project_config(&self, project_id: &str) -> Result<RunConfig, String> {
+            self.override_configs
+                .get(project_id)
+                .cloned()
+                .ok_or_else(|| format!("missing mock project {project_id}"))
+        }
+        async fn locate_quest_list(
+            &mut self,
+            quest_id: u32,
+            _chapter_quest_titles: &[String],
+            _settle_rewards: bool,
+        ) -> Result<StoryQuestListView, String> {
+            self.located_ids.push(quest_id);
+            self.active_spot_quest = Some(quest_id);
+            Ok(self.current_view())
+        }
+        async fn scan_current_list(&mut self) -> Result<StoryQuestListView, String> {
+            Ok(self.current_view())
+        }
+        async fn scroll_list_down(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn drive_phase_segment(
+            &mut self,
+            row_to_tap: Option<&StoryQuestRow>,
+            route: &mut StoryPhaseRoute,
+            _label: &str,
+        ) -> Result<PhaseSegmentOutcome, String> {
+            if let Some(target) = row_to_tap {
+                self.taps += 1;
+                let has_battle = self.phase_battles.pop_front().unwrap_or(false);
+                if has_battle {
+                    let obs = StoryPhaseObservation {
+                        screen: Screen::SupportSelect,
+                        defeat_prompt: false,
+                        start_confirm: None,
+                        story_skip: None,
+                        story_skip_yes: None,
+                        completion_tap: None,
+                        reward_continue_only: None,
+                        list_visible: false,
+                    };
+                    assert_eq!(
+                        route.next(&obs),
+                        StoryPhaseAction::HandOffBattle {
+                            direct_battle: false
+                        }
+                    );
+                    return Ok(PhaseSegmentOutcome::HandOffBattle {
+                        direct_battle: false,
+                    });
+                }
+                let story_obs = StoryPhaseObservation {
+                    screen: Screen::InterludeStory,
+                    defeat_prompt: false,
+                    start_confirm: None,
+                    story_skip: Some(Point::new(0.9, 0.08)),
+                    story_skip_yes: None,
+                    completion_tap: None,
+                    reward_continue_only: None,
+                    list_visible: false,
+                };
+                assert!(matches!(route.next(&story_obs), StoryPhaseAction::Tap { .. }));
+                if let Some(spot_id) = self.active_spot_quest {
+                    if let Some(rows) = self.spot_rows.get_mut(&spot_id) {
+                        if let Some(r) = rows.iter_mut().find(|r| r.title == target.title) {
+                            let next = r.progress.unwrap_or(0) + 1;
+                            if next >= r.total.unwrap_or(1) {
+                                rows.retain(|x| x.title != target.title);
+                            } else {
+                                r.progress = Some(next);
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Post-battle progress update for currently running quest.
+                if let Some(spot_id) = self.active_spot_quest {
+                    if let Some(rows) = self.spot_rows.get_mut(&spot_id) {
+                        if let Some(r) = rows.iter_mut().find(|r| !r.is_free_quest) {
+                            let next = r.progress.unwrap_or(0) + 1;
+                            if next >= r.total.unwrap_or(1) {
+                                let done_title = r.title.clone();
+                                rows.retain(|x| x.title != done_title);
+                            } else {
+                                r.progress = Some(next);
+                            }
+                        }
+                    }
+                }
+            }
+            if self.empty_after_first_phase {
+                self.empty_after_first_phase = false;
+                return Ok(PhaseSegmentOutcome::Settled(StoryQuestListView {
+                    rows: vec![],
+                    at_top: true,
+                    at_bottom: true,
+                }));
+            }
+            Ok(PhaseSegmentOutcome::Settled(self.current_view()))
+        }
+        async fn battle(
+            &mut self,
+            config: RunConfig,
+            attempt: String,
+        ) -> Result<BattleOutcome, String> {
+            assert_eq!(config.max_mission_runs, Some(1));
+            assert!(!config.repeat_mission);
+            assert!(!config.use_teapot);
+            assert!(!config.use_storm_pod);
+            assert!(config.ap_recovery_items.is_empty());
+            assert!(config.chapter_clear);
+            assert!(config.story_clear);
+            self.battle_project_ids.push(config.project_id.clone());
+            self.battle_calls += 1;
+            Ok(BattleOutcome {
+                attempt_id: attempt,
+                finished: true,
+                completed: 1,
+                cancelled: false,
+                stop_after: false,
+                error_message: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn story_chapter_routes_across_spots_and_clears_all_quests_with_zero_spending() {
+        let mut spots = std::collections::BTreeMap::new();
+        spots.insert(
+            94071002,
+            vec![make_row("第1节 Beyond the walls of the world", Some(0), 0, 1, false, false)],
+        );
+        spots.insert(
+            94071003,
+            vec![make_row("第2节 大碰撞", Some(0), 0, 2, false, false)],
+        );
+        spots.insert(
+            94071004,
+            vec![make_row("第3节 追求永恒者", Some(0), 0, 1, false, false)],
+        );
+        // Q1 pure story, Q2 two battles, Q3 one battle.
+        let mut sim = StoryChapterSim::new(spots, vec![false, true, true, true], None);
+        super::super::story_phase::drive_story_chapter(&mut sim)
+            .await
+            .unwrap();
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+        assert_eq!(sim.saved.workflow.mode, ChapterClearMode::StoryChapter);
+        assert_eq!(sim.saved.workflow.completed_quests, 3);
+        assert_eq!(sim.saved.workflow.skipped_quests, 0);
+        assert_eq!(sim.battle_calls, 3);
+        assert_eq!(sim.located_ids, vec![94071002, 94071003, 94071004]);
+        assert_eq!((sim.ap, sim.quartz, sim.apples), (140, 50, 10));
+    }
+
+    #[tokio::test]
+    async fn story_chapter_auto_skips_vanished_quest_only_when_later_quest_is_visible() {
+        // Quest 1 vanished from Storm Border, but Quest 2 IS visibly shown -> pixel-proof auto-skip!
+        let mut spots = std::collections::BTreeMap::new();
+        let q2_row = make_row("第2节 大碰撞", Some(0), 0, 1, false, false);
+        spots.insert(94071002, vec![q2_row.clone()]);
+        spots.insert(94071003, vec![q2_row]);
+        spots.insert(
+            94071004,
+            vec![make_row("第3节 追求永恒者", Some(0), 0, 1, false, false)],
+        );
+        let mut sim = StoryChapterSim::new(spots, vec![false, false], None);
+        super::super::story_phase::drive_story_chapter(&mut sim)
+            .await
+            .unwrap();
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+        assert_eq!(sim.saved.workflow.skipped_quests, 1);
+        assert_eq!(sim.saved.workflow.completed_quests, 2);
+        assert!(sim.saved.workflow.quests[0].message.contains("自动跳过"));
+
+        // When Quest 1 is missing AND NO later quest is visible, must PAUSE instead of guessing.
+        let mut empty_spots = std::collections::BTreeMap::new();
+        empty_spots.insert(94071002, vec![]);
+        let mut sim_pause = StoryChapterSim::new(empty_spots, vec![], None);
+        super::super::story_phase::drive_story_chapter(&mut sim_pause)
+            .await
+            .unwrap();
+        assert_eq!(sim_pause.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(sim_pause.saved.workflow.message.contains("未找到"));
+        assert_eq!(sim_pause.saved.workflow.skipped_quests, 0);
+    }
+
+    #[tokio::test]
+    async fn story_chapter_supports_mid_chapter_start_and_reopens_spot_when_multi_phase_panel_closes() {
+        let mut spots = std::collections::BTreeMap::new();
+        spots.insert(
+            94071003,
+            vec![make_row("第2节 大碰撞", Some(0), 0, 2, false, false)],
+        );
+        spots.insert(
+            94071004,
+            vec![make_row("第3节 追求永恒者", Some(0), 0, 1, false, false)],
+        );
+        // Start from quest 2 (94071003) and simulate spot panel closing to empty map after phase 1 of 2!
+        let mut sim = StoryChapterSim::new(spots, vec![true, true, false], Some(94071003));
+        sim.empty_after_first_phase = true;
+        super::super::story_phase::drive_story_chapter(&mut sim)
+            .await
+            .unwrap();
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+        assert_eq!(sim.saved.workflow.skipped_quests, 1);
+        assert_eq!(sim.saved.workflow.completed_quests, 2);
+        // 94071003 located twice (initial + re-open after empty map return), then 94071004 once.
+        assert_eq!(sim.located_ids, vec![94071003, 94071003, 94071004]);
+        assert_eq!(sim.battle_calls, 2);
+    }
+
+    #[test]
+    fn story_chapter_rejects_list_only_chapters() {
+        let project =
+            crate::commands::projects::new_project("测试队".into(), false, Default::default());
+        let config = RunConfig::from_project(&project);
+        let plan = StoryChapterSim::sample_plan(
+            crate::commands::quest_guide::MainInterludeRouteMode::ListOnly,
+        );
+        let err = super::super::workflow::new_story_chapter_saved(
+            config,
+            plan,
+            None,
+            None,
+            std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("不支持全自动跨地点寻路"));
+    }
+
+    #[tokio::test]
+    async fn story_chapter_applies_special_quest_team_override_and_pause_option() {
+        // Quest 94071004 (`第3节 追求永恒者`, Lv.90, no_continue=true) is a special quest.
+        let mut spots = std::collections::BTreeMap::new();
+        spots.insert(
+            94071004,
+            vec![make_row("第3节 追求永恒者", Some(0), 0, 1, false, false)],
+        );
+
+        // Case 1: user picks `__pause__` -> pauses right BEFORE entering special quest (0 taps/battles),
+        // then once confirmed on resume, enters cleanly.
+        let mut pause_overrides = std::collections::BTreeMap::new();
+        pause_overrides.insert(94071004, super::super::SPECIAL_QUEST_PAUSE_TOKEN.into());
+        let mut sim_pause = StoryChapterSim::new_with_overrides(
+            spots.clone(),
+            vec![true],
+            Some(94071004),
+            pause_overrides,
+            &std::collections::BTreeMap::new(),
+        );
+        assert!(sim_pause.saved.workflow.quests[2].special_quest);
+        assert_eq!(
+            sim_pause.saved.workflow.quests[2].assigned_team_name.as_deref(),
+            Some("到本关暂停选队")
+        );
+        super::super::story_phase::drive_story_chapter(&mut sim_pause)
+            .await
+            .unwrap();
+        assert_eq!(sim_pause.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(sim_pause.saved.workflow.message.contains("特殊关卡"));
+        assert_eq!(sim_pause.taps, 0);
+        assert_eq!(sim_pause.battle_calls, 0);
+
+        // Simulate user confirming & switching to a dedicated Boss team on resume:
+        let boss_project = crate::commands::projects::new_project(
+            "单体克制Boss队".into(),
+            false,
+            Default::default(),
+        );
+        let boss_id = boss_project.id.clone();
+        let boss_cfg = RunConfig::from_project(&boss_project);
+        sim_pause.override_configs.insert(boss_id.clone(), boss_cfg);
+        sim_pause.saved.confirmed_special_quests.push(94071004);
+        sim_pause.saved.quest_team_overrides.insert(94071004, boss_id.clone());
+        sim_pause.saved.workflow.stage = ChapterClearStage::Scanning;
+        sim_pause.saved.workflow.quests[2].status = super::super::ChapterClearQuestStatus::Pending;
+        super::super::story_phase::drive_story_chapter(&mut sim_pause)
+            .await
+            .unwrap();
+        assert_eq!(sim_pause.saved.workflow.stage, ChapterClearStage::Completed);
+        assert_eq!(sim_pause.battle_calls, 1);
+        assert_eq!(sim_pause.battle_project_ids, vec![boss_id]);
+    }
+
+    #[tokio::test]
+    async fn story_list_pauses_before_special_boss_quest_when_enabled() {
+        let mut sim = StorySim::new(
+            vec![make_row("R-36M2-Voevoda 攻略战", Some(0), 0, 1, false, false)],
+            vec![true],
+        );
+        sim.saved.pause_on_special_quests = true;
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(sim.saved.workflow.message.contains("特殊关卡"));
+        assert!(sim.saved.workflow.quests[0].special_quest);
+        assert_eq!(sim.taps, 0);
+        assert_eq!(sim.battle_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn story_list_relocates_away_from_grand_duel_list_to_main_interlude() {
+        let mut sim = StorySim::new(
+            vec![make_row("冠位认定战[魔术师]", Some(5), 0, 1, false, false)],
+            vec![false],
+        );
+        sim.relocated_batches
+            .push(vec![make_row("第6节 来自杀戮的荒野", Some(0), 0, 1, false, false)]);
+        drive_story_list(&mut sim).await.unwrap();
+        // First auto-locate leaves the Grand Duel list; second checks for a next chapter after clearing 第6节.
+        assert_eq!(sim.auto_locate_calls, 2);
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+        assert_eq!(sim.saved.workflow.completed_quests, 1);
+        assert_eq!(sim.taps, 1);
+    }
+
+    #[tokio::test]
+    async fn story_list_pauses_cleanly_when_grand_duel_relocation_finds_nothing() {
+        let mut sim = StorySim::new(
+            vec![make_row("冠位认定战[魔术师]", Some(5), 0, 1, false, false)],
+            vec![false],
+        );
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!(sim.auto_locate_calls, 1);
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(sim.saved.workflow.message.contains("戴冠战/日常"));
+        assert_eq!(sim.taps, 0);
+        assert_eq!(sim.battle_calls, 0);
+    }
+
+    #[test]
+    fn support_only_story_config_clears_support_and_party_constraints() {
+        let mut project =
+            crate::commands::projects::new_project("所长通刷队".into(), false, Default::default());
+        project.support_class_filter = Some("caster".into());
+        project.mystic_code_id = Some(200);
+        project.prefer_higher_critical_chance = true;
+        let mut base = RunConfig::from_project(&project);
+        base.support_craft_essence_ids = vec![910];
+        base.support_servant_id = Some(100100);
+        base.use_teapot = true;
+        base.use_storm_pod = true;
+
+        let normal = super::super::workflow::single_story_battle_config(&base, false);
+        assert!(normal.story_clear);
+        assert!(!normal.story_support_only);
+        assert_eq!(normal.support_craft_essence_ids, vec![910]);
+        assert_eq!(normal.support_class_filter.as_deref(), Some("caster"));
+        assert!(!normal.use_teapot);
+        assert!(!normal.use_storm_pod);
+
+        let npc_only = super::super::workflow::single_story_battle_config(&base, true);
+        assert!(npc_only.story_clear);
+        assert!(npc_only.story_support_only);
+        assert!(npc_only.support_craft_essence_ids.is_empty());
+        assert!(npc_only.support_servant_id.is_none());
+        assert!(npc_only.support_class_filter.is_none());
+        assert!(npc_only.mystic_code_id.is_none());
+        assert!(npc_only.servant_selections.is_empty());
+        assert!(!npc_only.prefer_higher_critical_chance);
+        assert!(!npc_only.use_teapot);
+        assert!(!npc_only.use_storm_pod);
+    }
+
+    #[test]
+    fn story_phase_route_hands_off_direct_battle_and_guards_reentry() {
+        let mut route = StoryPhaseRoute::default();
+        let battle_obs = StoryPhaseObservation {
+            screen: Screen::Battle,
+            defeat_prompt: false,
+            start_confirm: None,
+            story_skip: None,
+            story_skip_yes: None,
+            completion_tap: None,
+            reward_continue_only: None,
+            list_visible: false,
+        };
+        assert_eq!(
+            route.next(&battle_obs),
+            StoryPhaseAction::HandOffBattle {
+                direct_battle: true
+            }
+        );
+        route.mark_battle_completed();
+        assert!(matches!(route.next(&battle_obs), StoryPhaseAction::Pause(_)));
+    }
+
+    #[test]
+    fn story_phase_route_picks_dialogue_choice_when_skip_stays_disabled() {
+        let mut route = StoryPhaseRoute::default();
+        let choice_obs = StoryPhaseObservation {
+            screen: Screen::InterludeStory,
+            defeat_prompt: false,
+            start_confirm: None,
+            story_skip: Some(Point::new(0.94, 0.05)),
+            story_skip_yes: None,
+            completion_tap: None,
+            reward_continue_only: None,
+            list_visible: false,
+        };
+        for _ in 0..3 {
+            assert_eq!(
+                route.next(&choice_obs),
+                StoryPhaseAction::Tap {
+                    point: Point::new(0.94, 0.05),
+                    message: "跳过剧情",
+                }
+            );
+        }
+        assert_eq!(
+            route.next(&choice_obs),
+            StoryPhaseAction::Tap {
+                point: Point::new(0.50, 0.30),
+                message: "检测到剧情分支选项，自动选择后继续跳过",
+            }
+        );
+        // After tapping the choice, resumes trying skip again.
+        assert_eq!(
+            route.next(&choice_obs),
+            StoryPhaseAction::Tap {
+                point: Point::new(0.94, 0.05),
+                message: "跳过剧情",
+            }
+        );
+    }
+
+    #[test]
+    fn find_matching_story_row_tolerates_trailing_bracket_ocr_jitter() {
+        let before = make_row(
+            "第11节 「 Old Dubai( II )/ Spicy Dish and...",
+            Some(0),
+            1,
+            3,
+            false,
+            false,
+        );
+        let live = vec![make_row(
+            "第11节 「 Old Dubai( II )/ Spicy Dish and... I",
+            Some(0),
+            2,
+            3,
+            false,
+            false,
+        )];
+        assert!(super::super::story_phase::find_matching_story_row(&live, &before).is_some());
+        let unrelated = vec![make_row(
+            "第12节 「 Old Dubai( III )/ Other",
+            Some(0),
+            0,
+            2,
+            false,
+            false,
+        )];
+        assert!(super::super::story_phase::find_matching_story_row(&unrelated, &before).is_none());
+    }
+
+    #[tokio::test]
+    async fn story_list_never_hijacks_in_progress_battle_even_after_team_confirm_stop() {
+        // Codex Blocking #3 exact scenario:
+        // 1) Workflow previously stopped/paused during SupportSelect/TeamConfirm handoff
+        //    leaving an outstanding attempt_id on disk.
+        // 2) User manually enters a completely unrelated Free Quest battle on the same device.
+        // 3) User clicks Resume -> MUST NEVER hijack or credit battle_runs; must pause with 0 taps.
+        let mut sim = StorySim::new(
+            vec![
+                make_row("第6节 战斗中断恢复", Some(0), 0, 1, false, false),
+                make_row("第7节 后续剧情", Some(0), 0, 1, false, false),
+            ],
+            vec![false],
+        );
+        sim.saved.attempt_id = Some("pre-battle-handoff-attempt".into());
+        sim.in_progress_battle = true;
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        assert_eq!(sim.saved.attempt_id, None);
+        assert_eq!(sim.battle_calls, 0);
+        assert_eq!(sim.saved.workflow.battle_runs, 0);
+        assert_eq!(sim.taps, 0);
+        assert_eq!((sim.ap, sim.quartz, sim.apples), (140, 50, 10));
+    }
+
+    #[test]
+    fn story_guard_handles_strategy_tip_consistently_on_first_entry_and_resume() {
+        // Codex Blocking #9 exact scenario: safe `攻略提示` modal whose body contains
+        // `"视为败北"` MUST NOT be misclassified as defeat on EITHER first-entry OR resume.
+        let mk = |text: &str, x: f64, y: f64| crate::screen::OcrFragment {
+            text: text.into(),
+            ocr_confidence: 0.96,
+            region: crate::screen::NormRect { x, y, w: 0.16, h: 0.05 },
+        };
+        let tip_body = vec![
+            mk("攻略提示", 0.44, 0.14),
+            mk("如果不在8回合内击败所有敌人就视为败北", 0.28, 0.45),
+        ];
+        let close_btn = vec![mk("关闭", 0.45, 0.80)];
+
+        // First-entry modal classifier:
+        assert!(matches!(
+            crate::runner::classify_cn_story_modal(&tip_body, &tip_body, &close_btn),
+            crate::runner::CnStoryModalVerdict::SafeStrategyTipClose(_)
+        ));
+        // Resume startup classifier:
+        assert_eq!(
+            super::super::runtime::evaluate_story_startup_screen(
+                Screen::Unknown,
+                &tip_body,
+                &close_btn,
+                false,
+            )
+            .unwrap(),
+            StoryStartupCheck::SafeStrategyTip
+        );
+
+        // Real defeat/continue dialog MUST error on resume too:
+        let defeat_body = vec![
+            mk("续关", 0.46, 0.16),
+            mk("是否继续战斗？", 0.35, 0.35),
+            mk("撤退", 0.25, 0.50),
+        ];
+        assert!(super::super::runtime::evaluate_story_startup_screen(
+            Screen::Unknown,
+            &defeat_body,
+            &close_btn,
+            false,
+        )
+        .is_err());
+
+        // Real AP recovery fruit dialog classified as Battle with attack_button=false MUST error:
+        let silver_apple_body = vec![
+            mk("白银果实214个持有", 0.30, 0.25),
+            mk("消耗1个，回复行动力50%", 0.30, 0.40),
+        ];
+        assert!(super::super::runtime::evaluate_story_startup_screen(
+            Screen::Battle,
+            &silver_apple_body,
+            &[],
+            false,
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn story_list_new_workflow_never_hijacks_unrelated_battle() {
+        // Fresh workflow has attempt_id == None: even if the device is currently inside
+        // some unrelated battle (e.g. Grand Duel or AP quest), StoryList MUST NOT hijack it.
+        let mut sim = StorySim::new(vec![], vec![]);
+        sim.in_progress_battle = true;
+        assert_eq!(sim.saved.attempt_id, None);
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!(sim.battle_calls, 0);
+        assert_eq!(sim.taps, 0);
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+    }
+
+    #[tokio::test]
+    async fn story_list_pauses_zero_taps_on_ap_recovery_error() {
+        let mut sim_scan = StorySim::new(
+            vec![make_row("第1节", Some(0), 0, 1, false, false)],
+            vec![false],
+        );
+        sim_scan.inject_scan_error =
+            Some("出现 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石".into());
+        let err = drive_story_list(&mut sim_scan).await.unwrap_err();
+        assert!(err.contains("AP 恢复"));
+        assert_eq!(sim_scan.taps, 0);
+        assert_eq!(sim_scan.battle_calls, 0);
+
+        let mut sim_locate = StorySim::new(vec![], vec![]);
+        sim_locate.inject_locate_error =
+            Some("出现 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石".into());
+        let err = drive_story_list(&mut sim_locate).await.unwrap_err();
+        assert!(err.contains("AP 恢复"));
+        assert_eq!(sim_locate.taps, 0);
+        assert_eq!(sim_locate.battle_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn story_titles_fuzzy_same_rejects_distinct_greek_or_cjk_suffixes_and_ambiguous_never_completes() {
+        // Real CN Imaginary Scramble quests 94075137 vs 94075163 MUST NEVER fuzzy-merge.
+        let q1 = make_row("【强敌】攻击敌舰(虚数属性：ε)", Some(0), 0, 1, false, false);
+        let q2 = make_row(
+            "【强敌】攻击敌舰(虚数属性：ε、γ、β)",
+            Some(0),
+            0,
+            1,
+            false,
+            false,
+        );
+        assert_eq!(match_story_row(&[q2.clone()], &q1), StoryRowMatch::Absent);
+        assert_eq!(match_story_row(&[q1.clone()], &q2), StoryRowMatch::Absent);
+
+        // Ambiguous multiple fuzzy candidates MUST return Ambiguous, NEVER Absent/Completed!
+        let base = make_row("第11节 「 Old Dubai( II )/ Spicy Dish and...", Some(0), 1, 3, false, false);
+        let mut cand_a = make_row("第11节 「 Old Dubai( II )/ Spicy Dish and... I", Some(0), 2, 3, false, false);
+        let mut cand_b = make_row("第11节 「 Old Dubai( II )/ Spicy Dish and... 1", Some(0), 2, 3, false, false);
+        cand_a.row_top = 180;
+        cand_b.row_top = 340;
+        assert_eq!(
+            match_story_row(&[cand_a.clone(), cand_b.clone()], &base),
+            StoryRowMatch::Ambiguous
+        );
+        let ambig_view = StoryQuestListView {
+            rows: vec![cand_a.clone(), cand_b.clone()],
+            at_top: true,
+            at_bottom: true,
+        };
+        assert!(verify_story_progress_advanced(&base, &ambig_view).is_err());
+
+        // End-to-end persistence check: ambiguous post-phase list MUST PAUSE and NEVER mark Completed.
+        let mut sim = StorySim::new(vec![base], vec![false]);
+        sim.after_phase_override = Some(vec![cand_a, cand_b]);
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(sim.saved.workflow.message.contains("匹配歧义"));
+        assert_eq!(sim.saved.workflow.completed_quests, 0);
+        assert_ne!(sim.saved.workflow.quests[0].observed_remaining, Some(0));
+    }
+
+    #[tokio::test]
+    async fn story_list_distinguishes_same_title_adjacent_ooku_quests_and_pauses_on_5ap() {
+        // Real CN Ooku adjacent same-title pair:
+        // 94071981 「冰冷的走廊」(0 AP lantern, 0/1) -> replaced by 94071982 「冰冷的走廊」(5 AP, 0/1).
+        let q1 = make_row("冰冷的走廊", Some(0), 0, 1, false, false);
+        let q2_5ap = make_row("冰冷的走廊", Some(5), 0, 1, false, false);
+        let mut sim = StorySim::new(vec![q1], vec![false]);
+        sim.after_phase_override = Some(vec![q2_5ap]);
+        drive_story_list(&mut sim).await.unwrap();
+        // q1 completed with 1 tap, then q2 (5 AP) immediately paused with ZERO additional taps.
+        assert_eq!(sim.taps, 1);
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(sim.saved.workflow.message.contains("5 AP"));
+        assert_eq!(sim.saved.workflow.completed_quests, 1);
+        assert_eq!(sim.saved.workflow.quests.len(), 1);
+        assert_eq!(sim.saved.workflow.quests[0].status, super::super::ChapterClearQuestStatus::Completed);
+        assert_eq!(sim.ap, 140);
+    }
+
+    #[test]
+    fn story_phase_route_advances_welfare_servant_summon_sequence() {
+        let mut route = StoryPhaseRoute::default();
+        let card_reveal = StoryPhaseObservation {
+            screen: Screen::Unknown,
+            defeat_prompt: false,
+            start_confirm: None,
+            story_skip: None,
+            story_skip_yes: None,
+            completion_tap: Some((Point::new(0.50, 0.50), "点击推进从者/奖励展示画面")),
+            reward_continue_only: None,
+            list_visible: false,
+        };
+        assert_eq!(
+            route.next(&card_reveal),
+            StoryPhaseAction::Tap {
+                point: Point::new(0.50, 0.50),
+                message: "点击推进从者/奖励展示画面",
+            }
+        );
+
+        // An empty Unknown frame MUST ONLY wait — NEVER blind-tap (0.50, 0.50).
+        let blank_unknown = StoryPhaseObservation {
+            screen: Screen::Unknown,
+            defeat_prompt: false,
+            start_confirm: None,
+            story_skip: None,
+            story_skip_yes: None,
+            completion_tap: None,
+            reward_continue_only: None,
+            list_visible: false,
+        };
+        assert!(matches!(
+            route.next(&blank_unknown),
+            StoryPhaseAction::Wait(_)
+        ));
+
+        // Summon dialogue advances ONLY when grounded by current-frame detection.
+        let dialogue = StoryPhaseObservation {
+            screen: Screen::Unknown,
+            defeat_prompt: false,
+            start_confirm: None,
+            story_skip: None,
+            story_skip_yes: None,
+            completion_tap: Some((Point::new(0.50, 0.50), "点击推进从者召唤语音")),
+            reward_continue_only: None,
+            list_visible: false,
+        };
+        assert_eq!(
+            route.next(&dialogue),
+            StoryPhaseAction::Tap {
+                point: Point::new(0.50, 0.50),
+                message: "点击推进从者召唤语音",
+            }
+        );
+
+        let detail_close = StoryPhaseObservation {
+            screen: Screen::Unknown,
+            defeat_prompt: false,
+            start_confirm: None,
+            story_skip: None,
+            story_skip_yes: None,
+            completion_tap: Some((Point::new(0.032, 0.055), "关闭新加入从者详情页")),
+            reward_continue_only: None,
+            list_visible: false,
+        };
+        assert_eq!(
+            route.next(&detail_close),
+            StoryPhaseAction::Tap {
+                point: Point::new(0.032, 0.055),
+                message: "关闭新加入从者详情页",
+            }
+        );
+
+        let settled = StoryPhaseObservation {
+            screen: Screen::Unknown,
+            defeat_prompt: false,
+            start_confirm: None,
+            story_skip: None,
+            story_skip_yes: None,
+            completion_tap: None,
+            reward_continue_only: None,
+            list_visible: true,
+        };
+        assert_eq!(route.next(&settled), StoryPhaseAction::Settled);
+    }
+
+    mod prop_tests {
+        use super::*;
+        use crate::commands::automation::cn_chapter_clear::story_phase::story_titles_fuzzy_same;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(48))]
+
+            /// P1/P2/P4 (a15094e3, 21772d4e, 7b423532, e387f3e4, b610b747):
+            /// Across arbitrary mixtures of 0-AP story quests, paid (5..40 AP) quests,
+            /// Free Quests, and Grand Duel/Daily rows, `drive_story_list`:
+            /// 1) NEVER taps any non-0 AP or Free Quest row (`StorySim` asserts on every tap);
+            /// 2) NEVER spends quartz or apples;
+            /// 3) Always relocates via `auto_locate_story_list` when only Grand/Daily activity rows exist;
+            /// 4) Always pauses safely on defeat/AP recovery without hanging.
+            #[test]
+            fn prop_p2_story_port_state_machine_never_enters_paid_quest_and_relocates_activities(
+                paid_ap in 1u32..=40u32,
+                has_free_quest in any::<bool>(),
+                has_paid_story in any::<bool>(),
+                only_grand_duel in any::<bool>(),
+                inject_defeat in any::<bool>(),
+                inject_ap in any::<bool>(),
+            ) {
+                let mut rows = Vec::new();
+                if only_grand_duel {
+                    rows.push(make_row("冠位认定战[魔术师]", Some(5), 0, 1, false, false));
+                    rows.push(make_row("冠位钻研战〔魔术师〕 Ⅶ", Some(40), 0, 1, false, false));
+                } else {
+                    if has_free_quest {
+                        rows.push(make_row("自由关卡·测试", Some(0), 0, 3, true, false));
+                    }
+                    if has_paid_story {
+                        rows.push(make_row("第2节 收费关", Some(paid_ap), 0, 1, false, false));
+                    } else {
+                        rows.push(make_row("第1节 免费剧情", Some(0), 0, 1, false, false));
+                    }
+                }
+                let mut sim = StorySim::new(rows, vec![false]);
+                sim.inject_defeat = inject_defeat;
+                sim.inject_ap_recovery = inject_ap;
+
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let _ = rt.block_on(drive_story_list(&mut sim));
+
+                prop_assert_eq!(sim.quartz, 50, "must never spend quartz");
+                prop_assert_eq!(sim.apples, 10, "must never spend apples");
+                if only_grand_duel {
+                    prop_assert!(
+                        sim.auto_locate_calls >= 1,
+                        "non-story Grand Duel list must trigger auto_locate_story_list"
+                    );
+                    prop_assert_eq!(sim.taps, 0);
+                } else if has_paid_story {
+                    prop_assert_eq!(sim.taps, 0, "paid story quest ({} AP) must never be tapped", paid_ap);
+                    prop_assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+                } else if inject_defeat || inject_ap {
+                    prop_assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+                }
+            }
+
+            /// P5 (d3725c8f, b610b747):
+            /// `story_titles_fuzzy_same` tolerates 1-2 trailing ASCII OCR jitter chars on
+            /// long story titles (>= 5 chars), is symmetric, and NEVER merges distinct
+            /// CJK/Greek suffixes or short section titles.
+            #[test]
+            fn prop_p5_story_title_matching_tolerates_trailing_ocr_jitter(
+                base in prop_oneof![
+                    Just("白色墙壁与冷漠的黑色比基尼"),
+                    Just("异闻眷属群攻略战"),
+                    Just("终幕赏玩降临"),
+                    Just("黄金树海纪行纳维米克特兰"),
+                ],
+                jitter in "[0-9a-zA-Z]{0,2}",
+                distinct_suffix in prop_oneof![Just("ε"), Just("β"), Just("甲"), Just("乙")],
+            ) {
+                let noisy = format!("{base}{jitter}");
+                prop_assert!(
+                    story_titles_fuzzy_same(base, &noisy) && story_titles_fuzzy_same(&noisy, base),
+                    "expected symmetric fuzzy match between '{}' and '{}'",
+                    base,
+                    noisy
+                );
+                let distinct = format!("{base}{distinct_suffix}");
+                prop_assert!(
+                    !story_titles_fuzzy_same(base, &distinct),
+                    "distinct CJK/Greek suffix '{}' must never fuzzy-match '{}'",
+                    distinct,
+                    base
+                );
+                prop_assert!(
+                    !story_titles_fuzzy_same("第1节", "第2节"),
+                    "distinct short section titles must never fuzzy-match"
+                );
+            }
+
+            /// P4 (7b423532):
+            /// 1) `evaluate_story_startup_screen` classifies live Battle/Attack screens
+            ///    as `InProgressBattle` only when zero danger prompts appear, and rejects
+            ///    any AP recovery/revive prompt immediately;
+            /// 2) `drive_story_list` NEVER hijacks an in-progress battle (with or without
+            ///    a prior `attempt_id`) — pausing safely with 0 taps and 0 spend;
+            /// 3) Multi-phase story quests with mixed battle/cutscene phases hand off
+            ///    exact battle counts and complete cleanly with zero spending.
+            #[test]
+            fn prop_p4_story_in_progress_startup_and_multi_battle_invariants(
+                has_attempt_id in any::<bool>(),
+                in_progress_screen in prop_oneof![Just(Screen::Battle), Just(Screen::Attack)],
+                attack_button_visible in any::<bool>(),
+                inject_danger_on_startup in any::<bool>(),
+                phase_battles in prop::collection::vec(any::<bool>(), 1..=3),
+            ) {
+                let startup_body = if inject_danger_on_startup {
+                    vec![crate::screen::OcrFragment {
+                        text: "行动力回复".into(),
+                        ocr_confidence: 0.96,
+                        region: crate::screen::NormRect { x: 0.30, y: 0.35, w: 0.30, h: 0.06 },
+                    }]
+                } else {
+                    vec![]
+                };
+                let startup = super::super::super::runtime::evaluate_story_startup_screen(
+                    in_progress_screen,
+                    &startup_body,
+                    &[],
+                    attack_button_visible,
+                );
+                if inject_danger_on_startup {
+                    prop_assert!(startup.is_err());
+                } else if in_progress_screen == Screen::Attack || attack_button_visible {
+                    prop_assert_eq!(startup.unwrap(), StoryStartupCheck::InProgressBattle);
+                } else {
+                    prop_assert_eq!(startup.unwrap(), StoryStartupCheck::Clear);
+                }
+
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+
+                // In-progress battle on startup MUST pause with zero taps/battles/spend.
+                let mut hijack_sim = StorySim::new(
+                    vec![make_row("第1节 恢复核对", Some(0), 0, 1, false, false)],
+                    vec![true],
+                );
+                if has_attempt_id {
+                    hijack_sim.saved.attempt_id = Some("stale-attempt".into());
+                }
+                hijack_sim.in_progress_battle = true;
+                rt.block_on(drive_story_list(&mut hijack_sim)).unwrap();
+                prop_assert_eq!(hijack_sim.saved.workflow.stage, ChapterClearStage::Paused);
+                prop_assert_eq!(hijack_sim.battle_calls, 0);
+                prop_assert_eq!(hijack_sim.taps, 0);
+                prop_assert_eq!((hijack_sim.ap, hijack_sim.quartz, hijack_sim.apples), (140, 50, 10));
+
+                // Multi-phase story quest with arbitrary battle/cutscene sequence completes cleanly.
+                let total_phases = phase_battles.len() as u32;
+                let expected_battles = phase_battles.iter().filter(|&&b| b).count() as u32;
+                let mut clear_sim = StorySim::new(
+                    vec![make_row("第2节 多阶段剧情战", Some(0), 0, total_phases, false, false)],
+                    phase_battles,
+                );
+                rt.block_on(drive_story_list(&mut clear_sim)).unwrap();
+                prop_assert_eq!(clear_sim.saved.workflow.stage, ChapterClearStage::Completed);
+                prop_assert_eq!(clear_sim.battle_calls, expected_battles);
+                prop_assert_eq!((clear_sim.ap, clear_sim.quartz, clear_sim.apples), (140, 50, 10));
+            }
+        }
+    }
+}
+
+mod free_queue_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[derive(Clone, Debug)]
+    enum QuestBehavior {
+        ZeroAp { phases: u32 },
+        AlreadyClaimed,
+        NonZeroAp(u32),
+        Locked,
+        ChapterMissing,
+        ChapterAlreadyCleared,
+        UncertainAp,
+    }
+
+    struct QueueSim {
+        saved: Saved,
+        behaviors: BTreeMap<u32, QuestBehavior>,
+        progress: BTreeMap<u32, u32>,
+        recorded_claimed: Vec<u32>,
+        probed_ids: Vec<u32>,
+        entered_ids: Vec<u32>,
+        battle_calls: u32,
+        ap: u32,
+        quartz: u32,
+        apples: u32,
+        teapots: u32,
+        storm_pods: u32,
+    }
+
+    impl QueueSim {
+        fn new(
+            plans: Vec<ChapterClearPlan>,
+            behaviors: BTreeMap<u32, QuestBehavior>,
+            claimed_ledger: &HashSet<u32>,
+            ignore_ledger: bool,
+        ) -> Self {
+            let project = crate::commands::projects::new_project(
+                "多章通刷队".into(),
+                false,
+                Default::default(),
+            );
+            let mut config = RunConfig::from_project(&project);
+            config.use_teapot = true;
+            config.use_storm_pod = true;
+            config.ap_recovery_items = vec![crate::runner::ApRecoveryItem::Rainbow];
+            let saved = new_free_queue_saved(
+                config,
+                plans,
+                Some("127.0.0.1:5555".into()),
+                claimed_ledger,
+                ignore_ledger,
+            )
+            .unwrap();
+            Self {
+                saved,
+                behaviors,
+                progress: BTreeMap::new(),
+                recorded_claimed: Vec::new(),
+                probed_ids: Vec::new(),
+                entered_ids: Vec::new(),
+                battle_calls: 0,
+                ap: 140,
+                quartz: 50,
+                apples: 10,
+                teapots: 5,
+                storm_pods: 9,
+            }
+        }
+
+        fn obs_for(&self, id: u32) -> Result<ChapterQuestObservation, NavError> {
+            let row = self
+                .saved
+                .workflow
+                .quests
+                .iter()
+                .find(|q| q.quest_id == id)
+                .unwrap();
+            match self
+                .behaviors
+                .get(&id)
+                .cloned()
+                .unwrap_or(QuestBehavior::ZeroAp { phases: 1 })
+            {
+                QuestBehavior::ChapterMissing => {
+                    Err(NavError::ChapterNotFound("终端未找到该章".into()))
+                }
+                QuestBehavior::ChapterAlreadyCleared => Err(NavError::ChapterAlreadyCleared(
+                    "终端核对本章已「完成」且无未通角标，整章自由关已清完，自动跳过".into(),
+                )),
+                QuestBehavior::Locked => Err(NavError::SpotLocked("前置未解锁".into())),
+                QuestBehavior::AlreadyClaimed => Ok(ChapterQuestObservation {
+                    quest_id: id,
+                    title: row.title.clone(),
+                    spot: row.spot.clone(),
+                    ap: Some(21),
+                    progress: Some(3),
+                    total: Some(3),
+                    reward_claimed: Some(true),
+                    first_clear_crystal: Some(false),
+                    evidence: "已领".into(),
+                }),
+                QuestBehavior::NonZeroAp(ap) => Ok(ChapterQuestObservation {
+                    quest_id: id,
+                    title: row.title.clone(),
+                    spot: row.spot.clone(),
+                    ap: Some(ap),
+                    progress: Some(0),
+                    total: Some(3),
+                    reward_claimed: Some(false),
+                    first_clear_crystal: Some(true),
+                    evidence: format!("AP {ap}"),
+                }),
+                QuestBehavior::UncertainAp => Ok(ChapterQuestObservation {
+                    quest_id: id,
+                    title: row.title.clone(),
+                    spot: row.spot.clone(),
+                    ap: None,
+                    progress: Some(0),
+                    total: Some(3),
+                    reward_claimed: Some(false),
+                    first_clear_crystal: Some(true),
+                    evidence: "AP 模糊".into(),
+                }),
+                QuestBehavior::ZeroAp { phases } => {
+                    let done = self.progress.get(&id).copied().unwrap_or(0);
+                    let claimed = done >= phases;
+                    Ok(ChapterQuestObservation {
+                        quest_id: id,
+                        title: row.title.clone(),
+                        spot: row.spot.clone(),
+                        ap: Some(if claimed { 21 } else { 0 }),
+                        progress: Some(done),
+                        total: Some(phases),
+                        reward_claimed: Some(claimed),
+                        first_clear_crystal: Some(!claimed),
+                        evidence: format!("0 AP {done}/{phases}"),
+                    })
+                }
+            }
+        }
+    }
+
+    impl Port for QueueSim {
+        fn read(&self) -> Result<Saved, String> {
+            Ok(self.saved.clone())
+        }
+        fn save(&mut self, saved: Saved) -> Result<(), String> {
+            self.saved = saved;
+            Ok(())
+        }
+        fn record_claimed(&mut self, quest_id: u32) {
+            self.recorded_claimed.push(quest_id);
+        }
+        async fn probe(
+            &mut self,
+            quest_id: u32,
+            _settle: bool,
+        ) -> Result<ChapterQuestObservation, NavError> {
+            self.probed_ids.push(quest_id);
+            self.obs_for(quest_id)
+        }
+        async fn enter(&mut self, quest_id: u32) -> Result<ChapterQuestObservation, String> {
+            let obs = self.obs_for(quest_id).map_err(NavError::into_message)?;
+            eligible(&obs)?;
+            self.entered_ids.push(quest_id);
+            Ok(obs)
+        }
+        async fn battle(
+            &mut self,
+            config: RunConfig,
+            attempt: String,
+        ) -> Result<BattleOutcome, String> {
+            assert!(!config.use_teapot);
+            assert!(!config.use_storm_pod);
+            assert!(config.ap_recovery_items.is_empty());
+            assert_eq!(config.max_mission_runs, Some(1));
+            assert!(config.chapter_clear);
+            assert!(!crate::runner::command_spell_allowed(&config));
+            self.battle_calls += 1;
+            let qid = self.saved.workflow.current_quest_id.unwrap();
+            *self.progress.entry(qid).or_default() += 1;
+            Ok(BattleOutcome {
+                attempt_id: attempt,
+                finished: true,
+                completed: 1,
+                cancelled: false,
+                stop_after: false,
+                error_message: None,
+            })
+        }
+    }
+
+    fn mk_plan(cid: u32, name: &str, items: &[(u32, &str, &str)]) -> ChapterClearPlan {
+        ChapterClearPlan {
+            chapter_id: cid,
+            chapter_name: name.into(),
+            quests: items
+                .iter()
+                .map(|&(id, title, spot)| ChapterClearQuest {
+                    quest_id: id,
+                    name: title.into(),
+                    spot: spot.into(),
+                    phase_count: Some(1),
+                    reward_count: Some(1),
+                    recommend_lv: None,
+                    no_battle: false,
+                    no_continue: false,
+                    battle_intel: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn free_queue_clears_across_chapters_uses_ledger_and_skips_locked_and_missing_chapters() {
+        let plans = vec![
+            mk_plan(
+                301,
+                "Lostbelt No.1 永久冻土帝国",
+                &[
+                    (30101, "冰原", "地点A"),
+                    (30102, "冻土", "地点B"),
+                    (30103, "锁关", "地点C"),
+                ],
+            ),
+            mk_plan(
+                307,
+                "第2部 第5.5章 平安京",
+                &[(30701, "朱雀门", "地点D"), (30702, "大江山", "地点E")],
+            ),
+            mk_plan(
+                405,
+                "奏章Ⅳ 人类裁决法庭",
+                &[(40501, "禁果之园", "暴食区"), (40502, "非零关", "怠惰区")],
+            ),
+        ];
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert(30102, QuestBehavior::ZeroAp { phases: 2 });
+        behaviors.insert(30103, QuestBehavior::Locked);
+        behaviors.insert(30701, QuestBehavior::ChapterMissing);
+        behaviors.insert(30702, QuestBehavior::ChapterMissing);
+        behaviors.insert(40501, QuestBehavior::AlreadyClaimed);
+        behaviors.insert(40502, QuestBehavior::NonZeroAp(21));
+
+        // 30101 is already in the claimed ledger -> pre-skipped without probing!
+        let mut ledger = HashSet::new();
+        ledger.insert(30101);
+
+        let mut sim = QueueSim::new(plans, behaviors, &ledger, false);
+        drive(&mut sim).await.unwrap();
+
+        let wf = &sim.saved.workflow;
+        assert_eq!(wf.mode, ChapterClearMode::FreeQueue);
+        assert_eq!(wf.stage, ChapterClearStage::Completed);
+        assert!(!sim.probed_ids.contains(&30101), "ledger-claimed quest must skip without probing");
+        // Chapter 307 failed ChapterNotFound on 30701 -> 30702 skipped automatically without probing!
+        assert!(!sim.probed_ids.contains(&30702), "whole chapter must skip on ChapterNotFound");
+        assert_eq!(sim.battle_calls, 2);
+        assert_eq!(wf.completed_quests, 1);
+        assert_eq!(wf.skipped_quests, 6);
+        assert_eq!(wf.total_quests, 7);
+        assert_eq!(wf.chapters.len(), 3);
+        assert_eq!(wf.chapters[0].completed_quests, 1);
+        assert_eq!(wf.chapters[0].skipped_claimed, 1);
+        assert_eq!(wf.chapters[0].skipped_locked, 1);
+        assert_eq!(wf.chapters[1].skipped_not_found, 2);
+        assert_eq!(wf.chapters[2].skipped_claimed, 1);
+        assert_eq!(wf.chapters[2].skipped_not_zero_ap, 1);
+        assert!(sim.recorded_claimed.contains(&30102));
+        assert!(sim.recorded_claimed.contains(&40501));
+        assert_eq!((sim.ap, sim.quartz, sim.apples, sim.teapots, sim.storm_pods), (140, 50, 10, 5, 9));
+    }
+
+    #[tokio::test]
+    async fn free_queue_trips_activity_end_pause_after_three_consecutive_not_zero_ap_and_pauses_on_uncertain() {
+        let plans = vec![mk_plan(
+            405,
+            "奏章Ⅳ 人类裁决法庭",
+            &[
+                (40501, "关1", "点A"),
+                (40502, "关2", "点B"),
+                (40503, "关3", "点C"),
+                (40504, "关4", "点D"),
+            ],
+        )];
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert(40501, QuestBehavior::NonZeroAp(21));
+        behaviors.insert(40502, QuestBehavior::NonZeroAp(22));
+        behaviors.insert(40503, QuestBehavior::NonZeroAp(21));
+        behaviors.insert(40504, QuestBehavior::ZeroAp { phases: 1 });
+
+        let mut sim = QueueSim::new(plans.clone(), behaviors, &HashSet::new(), false);
+        drive(&mut sim).await.unwrap();
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(sim.saved.workflow.paused_by_activity_end);
+        assert_eq!(sim.battle_calls, 0);
+        // 40504 was NOT blindly marked skipped after 3 consecutive non-0-AP hits.
+        assert_eq!(sim.saved.workflow.quests[3].status, ChapterClearQuestStatus::Pending);
+
+        // Uncertain AP (None) pauses immediately on quest 1 (never skipped!).
+        let mut uncertain_behaviors = BTreeMap::new();
+        uncertain_behaviors.insert(40501, QuestBehavior::UncertainAp);
+        let mut sim_uncertain = QueueSim::new(plans, uncertain_behaviors, &HashSet::new(), false);
+        drive(&mut sim_uncertain).await.unwrap();
+        assert_eq!(sim_uncertain.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(!sim_uncertain.saved.workflow.paused_by_activity_end);
+        assert_eq!(sim_uncertain.saved.workflow.quests[0].skip_reason, None);
+        assert_eq!(sim_uncertain.battle_calls, 0);
+    }
+
+    #[test]
+    fn first_clear_ledger_scopes_by_serial_and_deduplicates_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("first-clear-ledger.json");
+        record_claimed_at(&p, Some("127.0.0.1:5555"), 93030101).unwrap();
+        record_claimed_at(&p, Some("127.0.0.1:5555"), 93030101).unwrap();
+        record_claimed_at(&p, Some("127.0.0.1:5555"), 93040501).unwrap();
+        record_claimed_at(&p, Some("emulator-5556"), 93030201).unwrap();
+        // Blocking #5: serial=None or blank NEVER writes to any shared bucket and loads empty.
+        record_claimed_at(&p, None, 93030999).unwrap();
+        record_claimed_at(&p, Some("   "), 93030998).unwrap();
+        assert!(load_claimed_set_from(&p, None).is_empty());
+        assert!(load_claimed_set_from(&p, Some("")).is_empty());
+
+        let s1 = load_claimed_set_from(&p, Some("127.0.0.1:5555"));
+        let s2 = load_claimed_set_from(&p, Some("emulator-5556"));
+        assert_eq!(s1.len(), 2);
+        assert!(s1.contains(&93030101) && s1.contains(&93040501));
+        assert_eq!(s2.len(), 1);
+        assert!(s2.contains(&93030201));
+
+        // Blocking #6: Corrupt ledger JSON falls back to empty set on read, and
+        // refuses to overwrite the corrupt file on write (preserving original bytes).
+        let corrupt = dir.path().join("corrupt-ledger.json");
+        std::fs::write(&corrupt, b"{not valid json!!!").unwrap();
+        assert!(load_claimed_set_from(&corrupt, Some("127.0.0.1:5555")).is_empty());
+        assert!(record_claimed_at(&corrupt, Some("127.0.0.1:5555"), 93030101).is_err());
+        assert_eq!(std::fs::read(&corrupt).unwrap(), b"{not valid json!!!");
+    }
+
+    #[tokio::test]
+    async fn free_queue_resets_not_zero_ap_streak_on_locked_or_missing_and_pauses_when_final_three_non_zero_ap() {
+        // Blocking #9 part 1: [NotZeroAp(A), NotZeroAp(B), SpotLocked, NotZeroAp(C)] must NOT trip breaker.
+        let plans = vec![
+            mk_plan(
+                301,
+                "Lostbelt No.1",
+                &[
+                    (30101, "关1", "点A"),
+                    (30102, "关2", "点B"),
+                    (30103, "锁关", "点C"),
+                    (30104, "关4", "点D"),
+                ],
+            ),
+            mk_plan(302, "Lostbelt No.2", &[(30201, "欠章", "点E")]),
+            mk_plan(303, "Lostbelt No.3", &[(30301, "关5", "点F")]),
+        ];
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert(30101, QuestBehavior::NonZeroAp(21));
+        behaviors.insert(30102, QuestBehavior::NonZeroAp(21));
+        behaviors.insert(30103, QuestBehavior::Locked);
+        behaviors.insert(30104, QuestBehavior::NonZeroAp(21));
+        behaviors.insert(30201, QuestBehavior::ChapterMissing);
+        behaviors.insert(30301, QuestBehavior::NonZeroAp(21));
+        let mut sim = QueueSim::new(plans, behaviors, &HashSet::new(), false);
+        drive(&mut sim).await.unwrap();
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+        assert!(!sim.saved.workflow.paused_by_activity_end);
+
+        // Blocking #9 part 2: final 3 quests in the entire queue are consecutive NotZeroAp across >=2 spots
+        // -> MUST pause with paused_by_activity_end=true (not falsely report Completed!).
+        let tail_plans = vec![mk_plan(
+            405,
+            "奏章Ⅳ",
+            &[
+                (40501, "关1", "点A"),
+                (40502, "关2", "点B"),
+                (40503, "关3", "点C"),
+            ],
+        )];
+        let mut tail_behaviors = BTreeMap::new();
+        tail_behaviors.insert(40501, QuestBehavior::NonZeroAp(21));
+        tail_behaviors.insert(40502, QuestBehavior::NonZeroAp(22));
+        tail_behaviors.insert(40503, QuestBehavior::NonZeroAp(21));
+        let mut sim_tail = QueueSim::new(tail_plans, tail_behaviors, &HashSet::new(), false);
+        drive(&mut sim_tail).await.unwrap();
+        assert_eq!(sim_tail.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(sim_tail.saved.workflow.paused_by_activity_end);
+        assert_eq!(sim_tail.battle_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn retry_skipped_only_runs_skipped_subset_and_preserves_pending_verification_snapshot() {
+        // Blocking #10 + Sugg #2:
+        // q1 = Skipped(NotZeroAp), q2 = Paused with awaiting_verification=true + prior + attempt_id, q3 = Pending.
+        // Retrying skipped must ONLY probe/run q1, leave q3 untouched, and restore q2's verification state.
+        let plans = vec![mk_plan(
+            405,
+            "奏章Ⅳ",
+            &[
+                (40501, "跳过关", "点A"),
+                (40502, "待核验关", "点B"),
+                (40503, "后续待办", "点C"),
+            ],
+        )];
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert(40501, QuestBehavior::ZeroAp { phases: 1 });
+        behaviors.insert(40502, QuestBehavior::ZeroAp { phases: 1 });
+        behaviors.insert(40503, QuestBehavior::ZeroAp { phases: 1 });
+        let mut sim = QueueSim::new(plans, behaviors, &HashSet::new(), false);
+        sim.saved.workflow.quests[0].status = ChapterClearQuestStatus::Skipped;
+        sim.saved.workflow.quests[0].skip_reason = Some(ChapterClearSkipReason::NotZeroAp);
+        sim.saved.workflow.quests[1].status = ChapterClearQuestStatus::Running;
+        sim.saved.workflow.current_quest_id = Some(40502);
+        sim.saved.awaiting_verification = true;
+        sim.saved.attempt_id = Some("att-40502".into());
+        sim.saved.prior = Some(ChapterQuestObservation {
+            quest_id: 40502,
+            title: "待核验关".into(),
+            spot: "点B".into(),
+            ap: Some(0),
+            progress: Some(0),
+            total: Some(1),
+            reward_claimed: Some(false),
+            first_clear_crystal: Some(true),
+            evidence: "AP 0".into(),
+        });
+        pause(&mut sim.saved, "等待核验 40502".into());
+        // Sugg #2 check: pause() immediately refreshes chapter summary status to Paused (not stale Running).
+        assert_eq!(sim.saved.workflow.chapters[0].status, ChapterClearQuestStatus::Paused);
+
+        let reopened = prepare_retry_skipped(&mut sim.saved).unwrap();
+        assert_eq!(reopened, 1);
+        assert_eq!(sim.saved.retry_only_quest_ids, vec![40501]);
+        drive(&mut sim).await.unwrap();
+
+        assert!(sim.probed_ids.iter().all(|&id| id == 40501));
+        assert_eq!(sim.saved.workflow.quests[0].status, ChapterClearQuestStatus::Completed);
+        assert_eq!(sim.saved.workflow.quests[1].status, ChapterClearQuestStatus::Paused);
+        assert_eq!(sim.saved.workflow.quests[2].status, ChapterClearQuestStatus::Pending);
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        assert_eq!(sim.saved.workflow.current_quest_id, Some(40502));
+        assert!(sim.saved.awaiting_verification);
+        assert_eq!(sim.saved.attempt_id.as_deref(), Some("att-40502"));
+        assert_eq!(sim.saved.prior.as_ref().map(|p| p.quest_id), Some(40502));
+        assert!(sim.saved.retry_only_quest_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn nested_retry_skipped_preserves_inner_verification_and_stopped_retry_restores_stopped_stage() {
+        // Round 2 #3: A & B skipped, C paused awaiting_verification.
+        // 1st retry enters [A, B]; A skips again, B completes 1 battle & pauses awaiting_verification.
+        // 2nd retry MUST NOT clear B's verification or replace C's snapshot; B verifies first, then A runs, then C restores.
+        let plans = vec![mk_plan(
+            405,
+            "奏章Ⅳ",
+            &[
+                (40501, "关A", "点A"),
+                (40502, "关B", "点B"),
+                (40503, "关C", "点C"),
+            ],
+        )];
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert(40501, QuestBehavior::ZeroAp { phases: 1 });
+        behaviors.insert(40502, QuestBehavior::ZeroAp { phases: 2 });
+        behaviors.insert(40503, QuestBehavior::ZeroAp { phases: 2 });
+        let mut sim = QueueSim::new(plans.clone(), behaviors, &HashSet::new(), false);
+        sim.saved.workflow.quests[0].status = ChapterClearQuestStatus::Skipped;
+        sim.saved.workflow.quests[0].skip_reason = Some(ChapterClearSkipReason::NotZeroAp);
+        sim.saved.workflow.quests[1].status = ChapterClearQuestStatus::Skipped;
+        sim.saved.workflow.quests[1].skip_reason = Some(ChapterClearSkipReason::NotZeroAp);
+        sim.saved.workflow.quests[2].status = ChapterClearQuestStatus::Paused;
+        sim.saved.workflow.current_quest_id = Some(40503);
+        sim.saved.awaiting_verification = true;
+        sim.saved.attempt_id = Some("att-C".into());
+        sim.saved.prior = Some(ChapterQuestObservation {
+            quest_id: 40503,
+            title: "关C".into(),
+            spot: "点C".into(),
+            ap: Some(0),
+            progress: Some(0),
+            total: Some(2),
+            reward_claimed: Some(false),
+            first_clear_crystal: Some(true),
+            evidence: "AP 0".into(),
+        });
+        pause(&mut sim.saved, "等待核验 C".into());
+
+        // First retry click: stashes C, scopes to [A, B].
+        assert_eq!(prepare_retry_skipped(&mut sim.saved).unwrap(), 2);
+        // Simulate mid-retry state: A skipped again (NotZeroAp), B finished 1 battle and paused awaiting verification.
+        sim.saved.workflow.quests[0].status = ChapterClearQuestStatus::Skipped;
+        sim.saved.workflow.quests[0].skip_reason = Some(ChapterClearSkipReason::NotZeroAp);
+        sim.saved.workflow.quests[1].status = ChapterClearQuestStatus::Paused;
+        sim.saved.workflow.quests[1].completed_runs = 1;
+        sim.progress.insert(40502, 1);
+        sim.saved.workflow.current_quest_id = Some(40502);
+        sim.saved.awaiting_verification = true;
+        sim.saved.attempt_id = Some("att-B".into());
+        sim.saved.prior = Some(ChapterQuestObservation {
+            quest_id: 40502,
+            title: "关B".into(),
+            spot: "点B".into(),
+            ap: Some(0),
+            progress: Some(0),
+            total: Some(2),
+            reward_claimed: Some(false),
+            first_clear_crystal: Some(true),
+            evidence: "AP 0".into(),
+        });
+        pause(&mut sim.saved, "B 暂停待核验".into());
+
+        // Second retry click while already in retry: MUST keep B's verification intact AND keep C in snapshot!
+        assert_eq!(prepare_retry_skipped(&mut sim.saved).unwrap(), 1);
+        assert!(sim.saved.awaiting_verification);
+        assert_eq!(sim.saved.prior.as_ref().map(|p| p.quest_id), Some(40502));
+        assert_eq!(sim.saved.attempt_id.as_deref(), Some("att-B"));
+        assert!(sim.saved.retry_only_quest_ids.contains(&40501));
+        assert!(sim.saved.retry_only_quest_ids.contains(&40502));
+
+        drive(&mut sim).await.unwrap();
+        // B must be probed FIRST to verify its pending battle, then A runs, and C is NEVER touched while its snapshot restores!
+        assert_eq!(sim.probed_ids.first().copied(), Some(40502));
+        assert!(!sim.probed_ids.contains(&40503));
+        assert_eq!(sim.saved.workflow.quests[0].status, ChapterClearQuestStatus::Completed);
+        assert_eq!(sim.saved.workflow.quests[1].status, ChapterClearQuestStatus::Completed);
+        assert_eq!(sim.saved.workflow.quests[2].status, ChapterClearQuestStatus::Paused);
+        assert_eq!(sim.saved.workflow.current_quest_id, Some(40503));
+        assert!(sim.saved.awaiting_verification);
+        assert_eq!(sim.saved.attempt_id.as_deref(), Some("att-C"));
+        assert_eq!(sim.saved.prior.as_ref().map(|p| p.quest_id), Some(40503));
+
+        // Round 2 #6: Retrying skipped quest from a `Stopped` queue restores `Stopped` (not `Paused`)!
+        let mut stopped_behaviors = BTreeMap::new();
+        stopped_behaviors.insert(40501, QuestBehavior::ZeroAp { phases: 1 });
+        let mut stopped_sim = QueueSim::new(plans, stopped_behaviors, &HashSet::new(), false);
+        stopped_sim.saved.workflow.quests[0].status = ChapterClearQuestStatus::Skipped;
+        stopped_sim.saved.workflow.quests[0].skip_reason = Some(ChapterClearSkipReason::NotZeroAp);
+        stopped_sim.saved.workflow.stage = ChapterClearStage::Stopped;
+        stopped_sim.saved.workflow.message = "已停止章节清理".into();
+        assert_eq!(prepare_retry_skipped(&mut stopped_sim.saved).unwrap(), 1);
+        drive(&mut stopped_sim).await.unwrap();
+        assert_eq!(stopped_sim.saved.workflow.quests[0].status, ChapterClearQuestStatus::Completed);
+        assert_eq!(stopped_sim.saved.workflow.quests[1].status, ChapterClearQuestStatus::Pending);
+        assert_eq!(stopped_sim.saved.workflow.stage, ChapterClearStage::Stopped);
+
+        // Round 2 #5: Scheduler auto-resume under lock MUST refuse `Stopped` and pending manual confirmation!
+        let mut stopped_guard = stopped_sim.saved.clone();
+        assert!(prepare_auto_resume(&mut stopped_guard).is_err());
+        assert_eq!(stopped_guard.workflow.stage, ChapterClearStage::Stopped);
+
+        let mut special_guard = stopped_sim.saved.clone();
+        special_guard.workflow.stage = ChapterClearStage::Paused;
+        special_guard.pending_special_quest_id = Some(94071004);
+        assert!(prepare_auto_resume(&mut special_guard).is_err());
+        assert_eq!(special_guard.pending_special_quest_id, Some(94071004));
+        assert!(special_guard.confirmed_special_quests.is_empty());
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        /// P4 (Multi-chapter 0-AP FreeQueue safety & accounting invariants):
+        /// Under arbitrary mixes of 0-AP, already-claimed, ledger-claimed, non-0-AP,
+        /// locked, missing-chapter, and unreadable quests:
+        /// 1. Zero non-0-AP or ineligible quest is ever entered.
+        /// 2. Zero AP/SQ/apples/teapots/storm pods are spent.
+        /// 3. `completed + skipped` and per-chapter `chapters` summaries always
+        ///    reconcile identically with `quests` and `battle_runs == sum(completed_runs)`.
+        #[test]
+        fn prop_p4_free_queue_never_spends_and_preserves_counts_and_chapter_summaries(
+            kinds in prop::collection::vec(0u8..7u8, 2..10),
+            ignore_ledger in any::<bool>(),
+        ) {
+            let mut ch1_items = Vec::new();
+            let mut ch2_items = Vec::new();
+            let mut behaviors = BTreeMap::new();
+            let mut ledger = HashSet::new();
+            let split = kinds.len() / 2;
+
+            for (i, &code) in kinds.iter().enumerate() {
+                let is_ch1 = i < split;
+                let qid = if is_ch1 { 30100 + i as u32 } else { 40500 + i as u32 };
+                let title = format!("关{i}");
+                let spot = format!("点{i}");
+                if is_ch1 {
+                    ch1_items.push((qid, title, spot));
+                } else {
+                    ch2_items.push((qid, title, spot));
+                }
+                match code {
+                    0 => { behaviors.insert(qid, QuestBehavior::ZeroAp { phases: 1 }); }
+                    1 => { behaviors.insert(qid, QuestBehavior::AlreadyClaimed); }
+                    2 => {
+                        ledger.insert(qid);
+                        behaviors.insert(qid, QuestBehavior::ZeroAp { phases: 1 });
+                    }
+                    3 => { behaviors.insert(qid, QuestBehavior::NonZeroAp(21)); }
+                    4 => { behaviors.insert(qid, QuestBehavior::Locked); }
+                    5 => { behaviors.insert(qid, QuestBehavior::ChapterMissing); }
+                    _ => { behaviors.insert(qid, QuestBehavior::UncertainAp); }
+                }
+            }
+
+            let to_plan = |cid: u32, name: &str, list: Vec<(u32, String, String)>| ChapterClearPlan {
+                chapter_id: cid,
+                chapter_name: name.into(),
+                quests: list
+                    .into_iter()
+                    .map(|(id, title, spot)| ChapterClearQuest {
+                        quest_id: id,
+                        name: title,
+                        spot,
+                        phase_count: Some(1),
+                        reward_count: Some(1),
+                        recommend_lv: None,
+                        no_battle: false,
+                        no_continue: false,
+                        battle_intel: None,
+                    })
+                    .collect(),
+            };
+            let mut plans = Vec::new();
+            if !ch1_items.is_empty() {
+                plans.push(to_plan(301, "第2部 第1章", ch1_items));
+            }
+            if !ch2_items.is_empty() {
+                plans.push(to_plan(405, "奏章Ⅳ", ch2_items));
+            }
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut sim = QueueSim::new(plans, behaviors.clone(), &ledger, ignore_ledger);
+            rt.block_on(drive(&mut sim)).unwrap();
+
+            let wf = &sim.saved.workflow;
+            // Invariant 1 & 2: zero spending, and never entered any non-ZeroAp quest.
+            prop_assert_eq!((sim.ap, sim.quartz, sim.apples, sim.teapots, sim.storm_pods), (140, 50, 10, 5, 9));
+            for qid in &sim.entered_ids {
+                let is_zero_ap = matches!(behaviors.get(qid), Some(QuestBehavior::ZeroAp { .. }));
+                prop_assert!(is_zero_ap, "entered non-zero-AP quest {}", qid);
+            }
+            // Invariant 3: counts and chapter summaries strictly reconcile.
+            let actual_completed = wf.quests.iter().filter(|q| q.status == ChapterClearQuestStatus::Completed).count();
+            let actual_skipped = wf.quests.iter().filter(|q| q.status == ChapterClearQuestStatus::Skipped).count();
+            let actual_running = wf.quests.iter().filter(|q| q.status == ChapterClearQuestStatus::Running).count();
+            let sum_runs: u32 = wf.quests.iter().map(|q| q.completed_runs).sum();
+            prop_assert_eq!(wf.completed_quests, actual_completed);
+            prop_assert_eq!(wf.skipped_quests, actual_skipped);
+            prop_assert_eq!(wf.total_quests, wf.quests.len());
+            prop_assert_eq!(wf.battle_runs, sum_runs);
+            prop_assert_eq!(wf.battle_runs, sim.battle_calls);
+            prop_assert!(actual_running <= 1);
+            let sum_ch_total: usize = wf.chapters.iter().map(|c| c.total_quests).sum();
+            let sum_ch_completed: usize = wf.chapters.iter().map(|c| c.completed_quests).sum();
+            let sum_ch_skipped: usize = wf.chapters.iter().map(|c| c.skipped_quests).sum();
+            prop_assert_eq!(sum_ch_total, wf.total_quests);
+            prop_assert_eq!(sum_ch_completed, wf.completed_quests);
+            prop_assert_eq!(sum_ch_skipped, wf.skipped_quests);
+            if wf.stage == ChapterClearStage::Completed {
+                prop_assert!(wf.quests.iter().all(|q| q.status.done()));
+            }
+        }
+    }
+
+    #[test]
+    fn free_queue_fast_skips_terminal_cleared_chapters_and_advances_to_uncleared() {
+        let plans = vec![
+            mk_plan(
+                301,
+                "Lostbelt No.1 永久冻土帝国 阿纳斯塔西娅",
+                &[(30101, "中俄罗斯高地", "锚点"), (30102, "兽镇", "雅嘎·斯摩棱斯克")],
+            ),
+            mk_plan(
+                302,
+                "Lostbelt No.2 无间冰焰世纪 诸神黄昏",
+                &[(30201, "无尽雪原", "第67号集落")],
+            ),
+            mk_plan(
+                305,
+                "Lostbelt No.5 神代巨神海洋 亚特兰蒂斯",
+                &[(30501, "神殿遗迹", "赫卡忒神殿")],
+            ),
+        ];
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert(30101, QuestBehavior::ChapterAlreadyCleared);
+        behaviors.insert(30102, QuestBehavior::ChapterAlreadyCleared);
+        behaviors.insert(30201, QuestBehavior::ChapterAlreadyCleared);
+        behaviors.insert(30501, QuestBehavior::ZeroAp { phases: 1 });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut sim = QueueSim::new(plans, behaviors, &HashSet::new(), false);
+        rt.block_on(drive(&mut sim)).unwrap();
+
+        let wf = &sim.saved.workflow;
+        assert_eq!(wf.stage, ChapterClearStage::Completed);
+        assert_eq!(wf.completed_quests, 1);
+        assert_eq!(wf.skipped_quests, 3);
+        // Each cleared chapter was probed ONLY ONCE on Terminal (not per-quest!)
+        assert_eq!(sim.probed_ids, vec![30101, 30201, 30501, 30501]);
+        assert_eq!(sim.entered_ids, vec![30501]);
+        // Only the battle-verified quest writes to permanent ledger; Terminal-skipped
+        // chapters stay dynamically verifiable on future runs.
+        assert_eq!(sim.recorded_claimed, vec![30501]);
+        assert_eq!(wf.chapters[0].status, ChapterClearQuestStatus::Skipped);
+        assert_eq!(wf.chapters[0].skipped_claimed, 2);
+        assert_eq!(wf.chapters[1].status, ChapterClearQuestStatus::Skipped);
+        assert_eq!(wf.chapters[1].skipped_claimed, 1);
+        assert_eq!(wf.chapters[2].status, ChapterClearQuestStatus::Completed);
+        assert_eq!(wf.chapters[2].completed_quests, 1);
+    }
+
+    #[test]
+    fn single_chapter_free_mode_also_fast_skips_terminal_cleared_chapter() {
+        let project = crate::commands::projects::new_project("通刷队".into(), false, Default::default());
+        let config = RunConfig::from_project(&project);
+        let plan = mk_plan(
+            301,
+            "Lostbelt No.1 永久冻土帝国 阿纳斯塔西娅",
+            &[(30101, "中俄罗斯高地", "锚点"), (30102, "兽镇", "雅嘎·斯摩棱斯克")],
+        );
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert(30101, QuestBehavior::ChapterAlreadyCleared);
+        behaviors.insert(30102, QuestBehavior::ChapterAlreadyCleared);
+        let mut sim = QueueSim {
+            saved: new_saved(config, plan, Some("127.0.0.1:5555".into())),
+            behaviors,
+            progress: BTreeMap::new(),
+            recorded_claimed: Vec::new(),
+            probed_ids: Vec::new(),
+            entered_ids: Vec::new(),
+            battle_calls: 0,
+            ap: 140,
+            quartz: 50,
+            apples: 10,
+            teapots: 5,
+            storm_pods: 9,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(drive(&mut sim)).unwrap();
+
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+        assert_eq!(sim.saved.workflow.skipped_quests, 2);
+        assert_eq!(sim.probed_ids, vec![30101]);
+        assert!(sim.entered_ids.is_empty());
+        assert!(sim.recorded_claimed.is_empty());
+    }
+
+    #[test]
+    fn terminal_chapter_already_cleared_never_writes_permanent_ledger_even_after_partial_runs() {
+        let plans = vec![mk_plan(
+            301,
+            "Lostbelt No.1 永久冻土帝国 阿纳斯塔西娅",
+            &[(30101, "中俄罗斯高地", "锚点"), (30102, "兽镇", "雅嘎·斯摩棱斯克")],
+        )];
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert(30101, QuestBehavior::ChapterAlreadyCleared);
+        behaviors.insert(30102, QuestBehavior::ChapterAlreadyCleared);
+        let mut sim = QueueSim::new(plans, behaviors, &HashSet::new(), false);
+        // Simulate an interrupted 3-phase quest where 1 run already completed earlier,
+        // then resumed from Terminal and received ChapterAlreadyCleared.
+        sim.saved.workflow.quests[0].completed_runs = 1;
+        sim.saved.workflow.battle_runs = 1;
+        sim.saved.workflow.current_quest_id = Some(30101);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(drive(&mut sim)).unwrap();
+
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+        assert_eq!(sim.saved.workflow.quests[0].status, ChapterClearQuestStatus::Completed);
+        assert_eq!(sim.saved.workflow.quests[1].status, ChapterClearQuestStatus::Skipped);
+        // Hard ledger boundary: Terminal banner skip MUST NEVER write to permanent ledger.
+        assert!(
+            sim.recorded_claimed.is_empty(),
+            "Terminal-level skip must never pollute permanent claimed ledger: {:?}",
+            sim.recorded_claimed
+        );
+    }
+
+    #[test]
+    fn terminal_banner_badges_deserialization_rejects_missing_badges_field() {
+        let missing: Result<crate::screen::TerminalBannerBadges, _> =
+            serde_json::from_value(serde_json::json!({}));
+        assert!(
+            missing.is_err(),
+            "missing `badges` field must error instead of silently defaulting to empty"
+        );
+        let valid: crate::screen::TerminalBannerBadges =
+            serde_json::from_value(serde_json::json!({ "badges": [] })).unwrap();
+        assert!(valid.badges.is_empty());
+    }
+}

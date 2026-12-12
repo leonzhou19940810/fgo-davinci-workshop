@@ -1,0 +1,33 @@
+.workflow-dock {
+  position: relative;
+  z-index: 9;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--accent-a6);
+  background: color-mix(in srgb, var(--accent-a2) 45%, var(--color-panel-solid));
+  box-shadow: 0 -6px 18px var(--gray-a3);
+  font-variant-numeric: lining-nums tabular-nums;
+}
+
+.workflow-dock-card {
+  padding: 10px max(16px, calc((100% - 960px) / 2));
+}
+
+.workflow-dock-card + .workflow-dock-card {
+  border-top: 1px solid var(--gray-a4);
+}
+
+.workflow-dock-card--attention {
+  background: color-mix(in srgb, var(--amber-a3) 55%, var(--color-panel-solid));
+  box-shadow: inset 3px 0 0 var(--amber-9);
+}
+
+.workflow-dock-main {
+  flex: 1 1 360px;
+  min-width: 0;
+}
+
+.workflow-dock-actions {
+  flex-shrink: 0;
+}

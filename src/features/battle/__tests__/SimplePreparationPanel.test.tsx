@@ -28,6 +28,33 @@ async function openEnemyTarget() {
 }
 
 describe("SimplePreparationPanel", () => {
+  it("selects required targets inline in quick mode while retaining support identity", async () => {
+    const user = userEvent.setup(); const onAction = vi.fn();
+    renderWithTheme(<SimplePreparationPanel {...props} inlineTargets skillTargetStatus={() => "needsTarget"} onAction={onAction}>配置</SimplePreparationPanel>);
+    await user.click(servantSkill());
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const draft = screen.getByRole("group", { name: "选择技能目标" });
+    await user.click(within(draft).getByRole("button", { name: "从者3" }));
+    expect(onAction).toHaveBeenCalledWith(expect.objectContaining({ target: "servant_3", targetMemberId: "member-2", targetServantId: 1, targetIsSupport: true }));
+    expect(screen.queryByRole("group", { name: "选择技能目标" })).not.toBeInTheDocument();
+  });
+
+  it("handles order change and cancellation inline without opening dialogs", async () => {
+    const user = userEvent.setup(); const onAction = vi.fn();
+    renderWithTheme(<SimplePreparationPanel {...props} inlineTargets onAction={onAction}>配置</SimplePreparationPanel>);
+    await user.click(screen.getByRole("button", { name: "礼装技能3" }));
+    expect(screen.getByRole("group", { name: "选择换人从者" })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(onAction).not.toHaveBeenCalled();
+    expect(screen.queryByRole("group", { name: "选择换人从者" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "礼装技能3" }));
+    const draft = screen.getByRole("group", { name: "选择换人从者" });
+    await user.click(within(draft).getByRole("button", { name: "从者3" }));
+    await user.click(within(draft).getByRole("button", { name: "从者4" }));
+    expect(onAction).toHaveBeenCalledWith(expect.objectContaining({ orderChange: expect.objectContaining({ frontMemberId: "member-2", frontIsSupport: true, backMemberId: "member-3" }) }));
+  });
+
   it("marks used servant and equipment icons without disabling another click", async () => {
     const user = userEvent.setup(); const onAction = vi.fn();
     const usedSkills = new Set([servantSkillUsageKey(members[0], "skill_1"), equipmentSkillUsageKey("skill_1")]);

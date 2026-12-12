@@ -148,6 +148,7 @@ impl Runner {
         self.emit_run_progress();
         self.team_changed = false;
         self.support_selected = false;
+        self.support_selected_at = None;
         self.support_scroll_count = 0;
         self.support_refresh_count = 0;
         self.support_class_search = SupportClassSearchProgress::default();

@@ -1,4 +1,5 @@
 //! Snapshot and prepare a device target while retaining exclusive ownership.
+use crate::sync_util::MutexExt;
 use crate::commands::settings::AdbDeviceSettings;
 use crate::device_operation::{DeviceOperation, DeviceOperationLease, OperationCancellation};
 use crate::packet_capture::{CaptureClientContext, CaptureTargetStore, ResponseStore};
@@ -32,11 +33,10 @@ impl CaptureOperation {
             .state::<crate::device_operation::DeviceOperationCoordinator>()
             .reserve(operation)?;
         let cancellation = lease.cancellation();
-        let server = *app.state::<Mutex<Server>>().lock().unwrap();
+        let server = *app.state::<Mutex<Server>>().lock_or_recover();
         let selected = app
             .state::<Mutex<AdbDeviceSettings>>()
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .selected_adb_serial
             .clone();
         Ok(Self {

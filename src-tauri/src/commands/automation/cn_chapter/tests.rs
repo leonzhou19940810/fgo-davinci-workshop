@@ -1,0 +1,2322 @@
+use super::readings::{
+    archive_entry, archive_for, archive_number, banner_match, banner_point, chapter_matches,
+    chapter_suffix, evaluate_banner_clear_status, is_main_interlude_archive, map_geometry_trust,
+    map_spots_confirm_chapter, pick_uncompleted_main_interlude_banner, resolve_unique_anchor,
+    spot_point, spot_point_disambiguated, unique_label, validate_free_entry, world_header,
+    BannerClearVerdict, ARCHIVE_MAIN_INTERLUDE,
+};
+use super::routing::{
+    ChapterRoute, ListingAction, ListingRoute, ListingScroll, ListingScrollAction, MenuObservation,
+    PanAction, PanPlanner, RouteAction,
+};
+use super::runtime::{read_chapter_header, verify_map_after_pan};
+use super::{ChapterQuestObservation, NavError};
+use crate::commands::quest_map::{ChapterMap, MapQuest, MapSpot};
+use crate::screen::{NormRect, OcrFragment, TerminalBannerBadge};
+#[test]
+fn free_entry_requires_fresh_zero_ap_and_unclaimed_crystal() {
+    let mut view = ChapterQuestObservation {
+        quest_id: 93040412,
+        title: "幻想巡游".into(),
+        spot: "千年城游乐园".into(),
+        ap: Some(0),
+        progress: Some(1),
+        total: Some(3),
+        reward_claimed: Some(false),
+        first_clear_crystal: Some(true),
+        evidence: String::new(),
+    };
+    assert!(validate_free_entry(&view).is_ok());
+    view.ap = Some(22);
+    assert!(validate_free_entry(&view).is_err());
+    view.ap = None;
+    assert!(validate_free_entry(&view).is_err());
+    view.ap = Some(0);
+    view.reward_claimed = Some(true);
+    assert!(validate_free_entry(&view).is_err());
+    view.reward_claimed = None;
+    assert!(validate_free_entry(&view).is_err());
+    view.reward_claimed = Some(false);
+    view.first_clear_crystal = None;
+    assert!(validate_free_entry(&view).is_err());
+}
+#[test]
+fn catalog_spot_aliases_and_unknown_name_match_exactly_without_empty_fallback() {
+    let names = vec!["？？？".into(), "千年城游乐园".into()];
+    assert!(spot_point(&[fragment("千年城游乐园")], &names).is_some());
+    assert!(spot_point(&[fragment("???")], &names).is_some());
+    assert!(spot_point(&[fragment("！")], &names).is_none());
+    assert!(spot_point(&[fragment("千年城游乐园"), fragment("???")], &names).is_none());
+}
+#[test]
+fn recorded_oc3_terminal_uses_distinct_title_when_place_name_is_obscured() {
+    #[derive(serde::Deserialize)]
+    struct Replay {
+        fragments: Vec<OcrFragment>,
+    }
+    let frame: Replay = serde_json::from_str(include_str!(
+        "../fixtures/chapter-clear/oc3-terminal-ocr.json"
+    ))
+    .unwrap();
+    let full = "奏章Ⅲ 新灵长后继战 原型肇始";
+    assert_eq!(chapter_suffix("奏章Ⅲ", full), "原型肇始");
+    assert!(frame
+        .fragments
+        .iter()
+        .any(|f| f.text == "新灵长后继战" && f.ocr_confidence > 0.99));
+    let point = banner_point(&frame.fragments, "奏章Ⅲ", full).unwrap();
+    assert!(point.x > 0.5 && point.y < 0.3);
+    assert!(banner_point(
+        &frame.fragments,
+        "奏章Ⅳ",
+        "奏章Ⅳ 人类裁决法庭 三位一体·梅塔特洛尼俄斯"
+    )
+    .is_none());
+    assert!(banner_point(
+        &[fragment("Ordeal Call I"), fragment("Ordeal Call III")],
+        "奏章Ⅲ",
+        full
+    )
+    .is_none());
+    let mut duplicate = frame.fragments.clone();
+    let mut other = duplicate
+        .iter()
+        .find(|f| f.text == "新灵长后继战")
+        .unwrap()
+        .clone();
+    other.region.y = 0.6;
+    duplicate.push(other);
+    assert!(banner_point(&duplicate, "奏章Ⅲ", full).is_none());
+}
+#[test]
+fn recorded_old_location_closes_once_before_locating_the_next_quest() {
+    #[derive(serde::Deserialize)]
+    struct Replay {
+        header: Vec<OcrFragment>,
+        buttons: Vec<OcrFragment>,
+        locations: Vec<OcrFragment>,
+    }
+    let frame: Replay = serde_json::from_str(include_str!(
+        "../fixtures/chapter-clear/listing-route-ocr.json"
+    ))
+    .unwrap();
+    let mut map = target_map();
+    map.war = "奏章Ⅲ".into();
+    map.long_name = "奏章Ⅲ 新灵长后继战 原型肇始".into();
+    map.spots = vec![MapSpot {
+        id: 40442,
+        name: "？？？".into(),
+        aliases: vec!["千年城游乐园".into()],
+        x: 0.,
+        y: 0.,
+        quests: vec![],
+    }];
+    let current = vec!["？？？".into(), "千年城游乐园".into()];
+    let next = vec!["哈利法塔".into()];
+    let mut route = ListingRoute::default();
+    assert!(matches!(
+        route
+            .next(
+                &frame.header,
+                &frame.buttons,
+                &frame.locations,
+                &[],
+                &map,
+                &current
+            )
+            .unwrap(),
+        ListingAction::Read
+    ));
+    assert!(matches!(
+        route
+            .next(
+                &frame.header,
+                &frame.buttons,
+                &frame.locations,
+                &[],
+                &map,
+                &next
+            )
+            .unwrap(),
+        ListingAction::Close(_)
+    ));
+    assert!(matches!(
+        route
+            .next(
+                &frame.header,
+                &frame.buttons,
+                &frame.locations,
+                &[],
+                &map,
+                &next
+            )
+            .unwrap(),
+        ListingAction::Wait
+    ));
+    assert!(matches!(
+        route
+            .next(&frame.header, &[fragment("返回")], &[], &[], &map, &next)
+            .unwrap(),
+        ListingAction::Map
+    ));
+    let mut unknown = ListingRoute::default();
+    assert!(unknown
+        .next(
+            &frame.header,
+            &frame.buttons,
+            &[fragment("未识别地点")],
+            &[],
+            &map,
+            &next
+        )
+        .is_err());
+    assert!(unknown
+        .next(
+            &[fragment("另一章节")],
+            &frame.buttons,
+            &frame.locations,
+            &[],
+            &map,
+            &next
+        )
+        .is_err());
+}
+#[test]
+fn closing_an_old_listing_times_out_without_a_second_tap() {
+    let mut map = target_map();
+    map.spots = vec![MapSpot {
+        id: 1,
+        name: "旧地点".into(),
+        aliases: vec![],
+        x: 0.,
+        y: 0.,
+        quests: vec![],
+    }];
+    let header = vec![fragment("三位一体·梅塔特洛尼俄斯")];
+    let buttons = vec![fragment("关闭")];
+    let locations = vec![fragment("旧地点")];
+    let names = vec!["新地点".into()];
+    let mut route = ListingRoute::default();
+    assert!(matches!(
+        route
+            .next(&header, &buttons, &locations, &[], &map, &names)
+            .unwrap(),
+        ListingAction::Close(_)
+    ));
+    for _ in 0..11 {
+        assert!(matches!(
+            route
+                .next(&header, &buttons, &locations, &[], &map, &names)
+                .unwrap(),
+            ListingAction::Wait
+        ));
+    }
+    assert!(route
+        .next(&header, &buttons, &locations, &[], &map, &names)
+        .is_err());
+}
+#[test]
+fn recorded_bright_map_header_matches_official_place_and_retries_without_input() {
+    #[derive(serde::Deserialize)]
+    struct Replay {
+        header: Vec<OcrFragment>,
+        buttons: Vec<OcrFragment>,
+    }
+    let frame: Replay =
+        serde_json::from_str(include_str!("../fixtures/chapter-clear/map-pan-ocr.json")).unwrap();
+    let mut map = target_map();
+    map.war = "奏章Ⅲ".into();
+    map.long_name = "奏章Ⅲ 新灵长后继战 原型肇始".into();
+    assert!(chapter_matches(&frame.header, &map.war, &map.long_name));
+    assert!(!chapter_matches(
+        &frame.header,
+        "奏章Ⅳ",
+        "奏章Ⅳ 人类裁决法庭 三位一体·梅塔特洛尼俄斯"
+    ));
+    let mut attempts = 0;
+    let mut rereads = 0;
+    verify_map_after_pan(
+        &map,
+        || {
+            attempts += 1;
+            Ok((
+                if attempts == 1 {
+                    vec![]
+                } else {
+                    frame.header.clone()
+                },
+                frame.buttons.clone(),
+                None,
+            ))
+        },
+        || {
+            rereads += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!((attempts, rereads), (2, 1));
+    attempts = 0;
+    rereads = 0;
+    let error = verify_map_after_pan(
+        &map,
+        || {
+            attempts += 1;
+            Ok((vec![], frame.buttons.clone(), None))
+        },
+        || {
+            rereads += 1;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!((attempts, rereads), (3, 2));
+    assert!(error.contains("未能读清"));
+    assert!(!error.contains("已变化"));
+}
+#[test]
+fn recorded_closed_map_is_confirmed_by_independent_narrow_header_read() {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Replay {
+        header: Vec<OcrFragment>,
+        header_right: Vec<OcrFragment>,
+        buttons: Vec<OcrFragment>,
+    }
+    let frame: Replay = serde_json::from_str(include_str!(
+        "../fixtures/chapter-clear/closed-map-header-ocr.json"
+    ))
+    .unwrap();
+    let mut map = target_map();
+    map.war = "奏章Ⅲ".into();
+    map.long_name = "奏章Ⅲ 新灵长后继战 原型肇始".into();
+    assert!(!chapter_matches(&frame.header, &map.war, &map.long_name));
+    let mut reads = 0;
+    let header = read_chapter_header(&map, |area| {
+        reads += 1;
+        Ok(if area[0] == 0.47 {
+            frame.header.clone()
+        } else {
+            frame.header_right.clone()
+        })
+    })
+    .unwrap();
+    assert_eq!(reads, 2);
+    assert!(chapter_matches(&header, &map.war, &map.long_name));
+    let mut route = ListingRoute {
+        closing: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        route
+            .next(&header, &frame.buttons, &[], &[], &map, &[])
+            .unwrap(),
+        ListingAction::Map
+    ));
+    // Still unreadable after retries: the return button proves it did close.
+    let mut unknown = ListingRoute {
+        closing: true,
+        ..Default::default()
+    };
+    for _ in 0..11 {
+        assert!(matches!(
+            unknown
+                .next(&frame.header, &frame.buttons, &[], &[], &map, &[])
+                .unwrap(),
+            ListingAction::Wait
+        ));
+    }
+    assert!(unknown
+        .next(&frame.header, &frame.buttons, &[], &[], &map, &[])
+        .err()
+        .unwrap()
+        .contains("已回到地图"));
+    // Fragments from different OCR regions must never be joined into a title.
+    let fragments = read_chapter_header(&map, |area| {
+        Ok(vec![fragment(if area[0] == 0.47 {
+            "原型"
+        } else {
+            "肇始"
+        })])
+    })
+    .unwrap();
+    assert!(!chapter_matches(&fragments, &map.war, &map.long_name));
+}
+fn fragment(text: &str) -> OcrFragment {
+    OcrFragment {
+        text: text.into(),
+        ocr_confidence: 0.99,
+        region: NormRect {
+            x: 0.5,
+            y: 0.3,
+            w: 0.1,
+            h: 0.05,
+        },
+    }
+}
+fn target_map() -> ChapterMap {
+    ChapterMap {
+        war: "奏章Ⅳ".into(),
+        long_name: "奏章Ⅳ 人类裁决法庭 三位一体·梅塔特洛尼俄斯".into(),
+        image: None,
+        width: 1920,
+        height: 1080,
+        spots: vec![],
+    }
+}
+fn observation(header: &str, button: &str, banners: &[&str], terminal: bool) -> MenuObservation {
+    MenuObservation {
+        header: vec![fragment(header)],
+        buttons: vec![fragment(button)],
+        banners: banners.iter().map(|s| fragment(s)).collect(),
+        menu: true,
+        terminal,
+        map_spots_confirmed: false,
+        terminal_badges: None,
+    }
+}
+#[test]
+fn recorded_main_record_one_opens_third_singularity() {
+    #[derive(serde::Deserialize)]
+    struct Replay {
+        frame: String,
+        area: String,
+        fragments: Vec<OcrFragment>,
+    }
+    let frames: Vec<Replay> = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/chapter-navigation/old-ocr.json"
+    ))
+    .unwrap();
+    let rows = |frame: &str, area: &str| {
+        frames
+            .iter()
+            .find(|r| r.frame == frame && r.area == area)
+            .unwrap()
+            .fragments
+            .clone()
+    };
+    let mut map = target_map();
+    map.war = "第三特异点".into();
+    map.long_name = "第三特异点 封锁终局四海 俄刻阿诺斯".into();
+    let view = |frame: &str| MenuObservation {
+        header: rows(frame, "header"),
+        buttons: rows(frame, "back"),
+        banners: rows(frame, "banners"),
+        terminal: frame == "terminal-old",
+        menu: true,
+        map_spots_confirmed: false,
+        terminal_badges: None,
+    };
+    let mut route = ChapterRoute::default();
+    assert!(matches!(
+        route.next(&view("terminal-old"), &map, &[]).unwrap(),
+        RouteAction::Tap(_)
+    ));
+    assert!(matches!(
+        route.next(&view("old-world"), &map, &[]).unwrap(),
+        RouteAction::Scroll { upward: false }
+    ));
+    assert!(matches!(
+        route.next(&view("old-chapters"), &map, &[]).unwrap(),
+        RouteAction::Tap(_)
+    ));
+    assert!(matches!(
+        route.next(&view("old-map"), &map, &[]).unwrap(),
+        RouteAction::Arrived
+    ));
+    let first = archive_entry(&rows("terminal-old", "banners"), "1").unwrap();
+    let remnants = archive_entry(&rows("terminal-old", "banners"), "1.5").unwrap();
+    assert!(first.y > remnants.y);
+}
+
+#[test]
+fn navigates_from_another_chapter_through_terminal_and_world_map() {
+    let map = target_map();
+    let headers = vec![("奏章Ⅲ".into(), "奏章Ⅲ 新灵长后继战".into())];
+    let mut route = ChapterRoute::default();
+    let sequence = [
+        observation("新灵长后继战", "关闭", &[], false),
+        observation("新灵长后继战", "返回", &[], false),
+        observation("Ordeal Call", "返回", &["新灵长后继战"], false),
+        observation("终端", "通知", &["三位一体·梅塔特洛尼俄斯"], true),
+        observation("Ordeal Call", "返回", &["三位一体·梅塔特洛尼俄斯"], false),
+    ];
+    for frame in sequence {
+        assert!(matches!(
+            route.next(&frame, &map, &headers).unwrap(),
+            RouteAction::Tap(_)
+        ));
+        // During transitions the old frame must not trigger a second tap.
+        assert!(matches!(
+            route.next(&frame, &map, &headers).unwrap(),
+            RouteAction::Wait
+        ));
+    }
+    assert!(matches!(
+        route
+            .next(
+                &observation("三位一体·梅塔特洛尼俄斯", "返回", &[], false),
+                &map,
+                &headers
+            )
+            .unwrap(),
+        RouteAction::Arrived
+    ));
+}
+#[test]
+fn searches_both_terminal_directions_and_stops_for_unavailable_chapter() {
+    let map = target_map();
+    let frame = observation("终端", "通知", &["迦勒底之门"], true);
+    let mut route = ChapterRoute::default();
+    assert!(matches!(
+        route.next(&frame, &map, &[]).unwrap(),
+        RouteAction::Scroll { upward: false }
+    ));
+    assert!(matches!(
+        route.next(&frame, &map, &[]).unwrap(),
+        RouteAction::Scroll { upward: true }
+    ));
+    assert!(route.next(&frame, &map, &[]).is_err());
+    // A screen without the fixed top-left 关闭/返回/管理室 button must never be clicked blindly.
+    assert!(ChapterRoute::default()
+        .next(&observation("战斗", "菜单", &[], false), &map, &[])
+        .is_err());
+    // Any non-terminal menu screen with the fixed top-left 关闭/返回 button safely steps back.
+    assert!(matches!(
+        ChapterRoute::default()
+            .next(&observation("迦勒底之门", "关闭", &[], false), &map, &[])
+            .unwrap(),
+        RouteAction::Tap(_)
+    ));
+}
+#[test]
+fn chapter_transition_timeout_never_repeats_the_entry_tap() {
+    let map = target_map();
+    let frame = observation("终端", "通知", &["三位一体·梅塔特洛尼俄斯"], true);
+    let mut route = ChapterRoute::default();
+    assert!(matches!(
+        route.next(&frame, &map, &[]).unwrap(),
+        RouteAction::Tap(_)
+    ));
+    for _ in 0..7 {
+        assert!(matches!(
+            route.next(&frame, &map, &[]).unwrap(),
+            RouteAction::Wait
+        ));
+    }
+    assert!(route.next(&frame, &map, &[]).is_err());
+}
+
+#[test]
+fn recorded_terminal_and_ordeal_map_route_to_same_chapter() {
+    #[derive(serde::Deserialize)]
+    struct Replay {
+        frame: String,
+        area: String,
+        fragments: Vec<OcrFragment>,
+    }
+    let frames: Vec<Replay> = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/chapter-navigation/ocr.json"
+    ))
+    .unwrap();
+    let rows = |frame: &str, area: &str| {
+        &frames
+            .iter()
+            .find(|r| r.frame == frame && r.area == area)
+            .unwrap()
+            .fragments
+    };
+    let war = "奏章Ⅳ";
+    let full = "奏章Ⅳ 人类裁决法庭 三位一体·梅塔特洛尼俄斯";
+    for frame in ["terminal-before-map", "chapter-map"] {
+        let point = banner_point(rows(frame, "banners"), war, full).unwrap();
+        assert!(point.x > 0.5 && point.y < 0.845);
+        assert!(banner_point(
+            rows(frame, "banners"),
+            "奏章Ⅲ",
+            "奏章Ⅲ 新灵长后继战 Archetype Inception"
+        )
+        .is_none());
+    }
+    assert!(world_header(rows("chapter-map", "header")));
+    assert!(!world_header(rows("chapter-inside", "header")));
+    assert!(chapter_matches(rows("chapter-inside", "header"), war, full));
+    assert!(!chapter_matches(
+        rows("terminal-before-map", "header"),
+        war,
+        full
+    ));
+}
+
+#[test]
+fn banner_candidates_reject_partial_and_duplicate_chapters() {
+    let mut a = fragment("三位一体·梅塔特洛尼俄斯");
+    let mut b = a.clone();
+    b.region.y = 0.6;
+    let full = "奏章Ⅳ 人类裁决法庭 三位一体·梅塔特洛尼俄斯";
+    assert!(banner_point(&[a.clone(), b], "奏章Ⅳ", full).is_none());
+    a.region.y = 0.83;
+    assert!(banner_point(&[a], "奏章Ⅳ", full).is_none());
+    assert!(banner_point(&[fragment("Ordeal Call IV")], "奏章Ⅳ", full).is_none());
+}
+
+#[test]
+fn requires_chapter_identity_and_one_exact_location() {
+    let header = [fragment("人类裁决法庭"), fragment("梅塔特洛尼俄斯")];
+    assert!(chapter_matches(
+        &header,
+        "奏章Ⅳ",
+        "奏章Ⅳ 人类裁决法庭 三位一体·梅塔特洛尼俄斯"
+    ));
+    assert!(!chapter_matches(&header, "奏章Ⅲ", "奏章Ⅲ 新灵长后继战"));
+    assert!(unique_label(&[fragment("暴食区"), fragment("暴食圈的要塞")], "暴食区").is_some());
+    assert!(unique_label(&[fragment("暴食区"), fragment("暴食区")], "暴食区").is_none());
+}
+
+#[test]
+fn seraph_main_interlude_routes_to_main_interlude_archive_not_part_1_5() {
+    assert_eq!(
+        archive_for("亚种特异点", "深海电脑乐土 SE.RA.PH"),
+        Some(ARCHIVE_MAIN_INTERLUDE)
+    );
+    assert_eq!(
+        archive_for("圣诞节2018", "圣诞节2018"),
+        Some(ARCHIVE_MAIN_INTERLUDE)
+    );
+    assert_eq!(
+        archive_for("非灵长生存圈 通古斯卡·圣域", "非灵长生存圈 通古斯卡·圣域"),
+        Some(ARCHIVE_MAIN_INTERLUDE)
+    );
+    assert_eq!(
+        archive_for("幸福累计都市 迪拜", "幸福累计都市 迪拜"),
+        Some(ARCHIVE_MAIN_INTERLUDE)
+    );
+    assert_eq!(
+        archive_for("亚种特异点Ⅰ", "恶性隔绝魔境 新宿"),
+        Some("1.5")
+    );
+    assert_eq!(
+        archive_for("第一特异点", "邪龙百年战争 奥尔良"),
+        Some("1")
+    );
+}
+
+#[test]
+fn main_interlude_same_war_and_long_name_matches_split_headers_and_banners() {
+    let tunguska = "非灵长生存圈 通古斯卡·圣域";
+    assert_eq!(chapter_suffix(tunguska, tunguska), "通古斯卡圣域");
+    assert!(chapter_matches(&[fragment("通古斯卡·圣域")], tunguska, tunguska));
+    assert!(banner_point(&[fragment("非灵长生存圈")], tunguska, tunguska).is_some());
+    assert!(banner_point(&[fragment("通古斯卡·圣域")], tunguska, tunguska).is_some());
+
+    let dubai = "幸福累计都市 迪拜";
+    assert_eq!(chapter_suffix(dubai, dubai), "迪拜");
+    assert!(chapter_matches(&[fragment("幸福累计都市 迪拜")], dubai, dubai));
+    assert!(banner_point(&[fragment("幸福累计都市")], dubai, dubai).is_some());
+    assert!(banner_point(&[fragment("迪拜")], dubai, dubai).is_some());
+
+    // ASCII-only identical titles must never match a partial number suffix like "No5".
+    assert_eq!(chapter_suffix("Lostbelt No.5", "Lostbelt No.5"), "");
+    assert!(banner_point(&[fragment("No.5")], "Lostbelt No.5", "Lostbelt No.5").is_none());
+}
+
+#[test]
+fn event_reward_terminal_without_terminal_title_still_recognized_as_terminal() {
+    let notice = fragment("通知");
+    let back = fragment("返回");
+    assert!(super::runtime::is_cn_terminal(false, true, std::slice::from_ref(&notice)));
+    assert!(!super::runtime::is_cn_terminal(false, true, &[back]));
+    assert!(!super::runtime::is_cn_terminal(false, false, &[notice]));
+    assert!(super::runtime::is_cn_terminal(true, false, &[]));
+}
+
+#[test]
+fn map_spot_tap_targets_icon_above_plaque_and_stays_below_top_header() {
+    // OC3 Burj Khalifa (哈利法塔, y=0.525) sits directly above Fountain Plaza
+    // (喷泉广场, y=0.666); tapping 0.075 above the plaque lands on the tower
+    // icon (~0.450), clear of the lower spot's icon/badge hitbox (~0.52..0.64).
+    let burj = super::readings::spot_tap_point(crate::screen::Point::new(0.500, 0.525));
+    assert!((burj.x - 0.500).abs() < 1e-6);
+    assert!((burj.y - 0.450).abs() < 1e-6);
+
+    // Top-edge labels clamp cleanly below the 0.115 top bar / back button.
+    let top_edge = super::readings::spot_tap_point(crate::screen::Point::new(0.30, 0.14));
+    assert!((top_edge.y - 0.12).abs() < 1e-6);
+}
+
+fn oc3_sample_map() -> ChapterMap {
+    let spot = |id: u32, name: &str, aliases: &[&str]| MapSpot {
+        id,
+        name: name.into(),
+        aliases: aliases.iter().map(|s| (*s).into()).collect(),
+        x: 0.,
+        y: 0.,
+        quests: vec![],
+    };
+    ChapterMap {
+        war: "奏章Ⅲ".into(),
+        long_name: "奏章Ⅲ 新灵长后继战 原型肇始".into(),
+        image: None,
+        width: 1920,
+        height: 1080,
+        spots: vec![
+            spot(40442, "？？？", &["千年城游乐园"]),
+            spot(40443, "哈利法塔", &[]),
+            spot(40444, "商务区", &[]),
+            spot(40445, "喷泉广场", &[]),
+            spot(40446, "市中心", &[]),
+            spot(40447, "高扬购物中心", &[]),
+        ],
+    }
+}
+
+#[test]
+fn map_spots_confirm_chapter_requires_two_distinct_catalog_spots() {
+    let map = oc3_sample_map();
+    // Bright OC3 skyscraper capture (`oc3_pan.png`) shows 5 canonical spots at 0.9998+.
+    let bright_spots = vec![
+        fragment("哈利法塔"),
+        fragment("商务区"),
+        fragment("喷泉广场"),
+        fragment("市中心"),
+        fragment("高扬购物中心"),
+    ];
+    assert!(map_spots_confirm_chapter(&bright_spots, &map.spots));
+
+    // Single spot, duplicate identical spot, placeholder `???`, or low confidence must not confirm.
+    assert!(!map_spots_confirm_chapter(
+        &[fragment("哈利法塔")],
+        &map.spots
+    ));
+    assert!(!map_spots_confirm_chapter(
+        &[fragment("哈利法塔"), fragment("哈利法塔")],
+        &map.spots
+    ));
+    assert!(!map_spots_confirm_chapter(
+        &[fragment("？？？"), fragment("千年城游乐园")],
+        &map.spots
+    ));
+    let mut low_conf = fragment("商务区");
+    low_conf.ocr_confidence = 0.85;
+    assert!(!map_spots_confirm_chapter(
+        &[fragment("哈利法塔"), low_conf],
+        &map.spots
+    ));
+    assert!(!map_spots_confirm_chapter(
+        &[fragment("暴食区"), fragment("怠惰区")],
+        &map.spots
+    ));
+}
+
+#[test]
+fn bright_background_washed_header_still_confirms_map_in_listing_route_and_pan() {
+    let map = oc3_sample_map();
+    let mut washed_header = fragment("Ordeal Caflme");
+    washed_header.ocr_confidence = 0.77;
+    let map_spots = vec![
+        fragment("哈利法塔"),
+        fragment("商务区"),
+        fragment("市中心"),
+    ];
+
+    // ListingRoute closing an old spot listing returns to bright map without failing.
+    let mut closing = ListingRoute {
+        closing: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        closing
+            .next(
+                std::slice::from_ref(&washed_header),
+                &[fragment("返回")],
+                &[],
+                &map_spots,
+                &map,
+                &["商务区".into()],
+            )
+            .unwrap(),
+        ListingAction::Map
+    ));
+
+    // ListingRoute already on bright map also proceeds straight to map locating.
+    let mut already_open = ListingRoute::default();
+    assert!(matches!(
+        already_open
+            .next(
+                std::slice::from_ref(&washed_header),
+                &[fragment("返回")],
+                &[],
+                &map_spots,
+                &map,
+                &["商务区".into()],
+            )
+            .unwrap(),
+        ListingAction::Map
+    ));
+
+    // Spot listing (`关闭`) cannot bypass chapter header via map_spots.
+    let mut inside_listing = ListingRoute::default();
+    assert!(inside_listing
+        .next(
+            std::slice::from_ref(&washed_header),
+            &[fragment("关闭")],
+            &[fragment("商务区")],
+            &map_spots,
+            &map,
+            &["商务区".into()],
+        )
+        .is_err());
+
+    // verify_map_after_pan succeeds on first attempt via map spots and returns prefetched rows.
+    let mut rereads = 0;
+    let cached = verify_map_after_pan(
+        &map,
+        || {
+            Ok((
+                vec![washed_header.clone()],
+                vec![fragment("返回")],
+                Some(map_spots.clone()),
+            ))
+        },
+        || {
+            rereads += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(rereads, 0);
+    assert_eq!(cached.unwrap().len(), 3);
+}
+
+#[test]
+fn chapter_route_arrives_on_bright_map_even_with_partial_ordeal_call_header() {
+    let map = oc3_sample_map();
+    let mut route = ChapterRoute::default();
+    // First tap OC3 from Ordeal Call World Map (`previous_click = Some("ordeal-world")`).
+    let world_view = observation("Ordeal Call", "返回", &["新灵长后继战"], false);
+    assert!(matches!(
+        route.next(&world_view, &map, &[]).unwrap(),
+        RouteAction::Tap(_)
+    ));
+    // Landing on bright OC3 skyscrapers can leave only "Ordeal Call" readable;
+    // map_spots_confirmed must mark arrival instead of treating the page as unchanged
+    // Ordeal Call world map or tapping 返回 back out of OC3.
+    let arrived_view = MenuObservation {
+        header: vec![fragment("Ordeal Call")],
+        buttons: vec![fragment("返回")],
+        banners: vec![],
+        menu: true,
+        terminal: false,
+        map_spots_confirmed: true,
+        terminal_badges: None,
+    };
+    assert!(matches!(
+        route.next(&arrived_view, &map, &[]).unwrap(),
+        RouteAction::Arrived
+    ));
+}
+
+#[test]
+fn main_interlude_archive_entry_stays_clear_of_menu_and_routes_christmas_2018() {
+    // Mirrors terminal-old.png OCR: 主线物语 sits at bottom y=0.852..0.922 beside 菜单 (x>=0.855).
+    let mut interlude_banner = fragment("主线物语");
+    interlude_banner.region = NormRect {
+        x: 0.669,
+        y: 0.852,
+        w: 0.130,
+        h: 0.070,
+    };
+    let tap = archive_entry(std::slice::from_ref(&interlude_banner), ARCHIVE_MAIN_INTERLUDE)
+        .expect("主线物语 banner must be tappable");
+    assert!(tap.x >= 0.55 && tap.x <= 0.80);
+    assert!(tap.y > 0.85 && tap.y < 0.93);
+    assert_eq!(
+        archive_number(&[fragment("主线物语")]),
+        Some(ARCHIVE_MAIN_INTERLUDE)
+    );
+
+    // Christmas 2018 matches both catalog war name and CN title 冥界的圣诞快乐.
+    assert!(chapter_matches(
+        &[fragment("冥界的圣诞快乐")],
+        "圣诞节2018",
+        "圣诞节2018"
+    ));
+    assert!(banner_point(&[fragment("冥界的圣诞快乐")], "圣诞节2018", "圣诞节2018").is_some());
+
+    // From any arbitrary sub-page (e.g. OC3 Free Quest list with 关闭), ChapterRoute backs out
+    // to Terminal, taps 主线物语, taps 冥界的圣诞快乐, and arrives.
+    let mut map = target_map();
+    map.war = "圣诞节2018".into();
+    map.long_name = "圣诞节2018".into();
+    let mut route = ChapterRoute::default();
+    assert!(matches!(
+        route
+            .next(&observation("旧迪拜", "关闭", &[], false), &map, &[])
+            .unwrap(),
+        RouteAction::Tap(_)
+    ));
+    assert!(matches!(
+        route
+            .next(&observation("新灵长后继战", "返回", &[], false), &map, &[])
+            .unwrap(),
+        RouteAction::Tap(_)
+    ));
+    let terminal_with_interlude = MenuObservation {
+        header: vec![fragment("终端")],
+        buttons: vec![fragment("通知")],
+        banners: vec![interlude_banner],
+        menu: true,
+        terminal: true,
+        map_spots_confirmed: false,
+        terminal_badges: None,
+    };
+    assert!(matches!(
+        route.next(&terminal_with_interlude, &map, &[]).unwrap(),
+        RouteAction::Tap(_)
+    ));
+    assert!(matches!(
+        route
+            .next(
+                &observation("主线物语", "关闭", &["冥界的圣诞快乐"], false),
+                &map,
+                &[]
+            )
+            .unwrap(),
+        RouteAction::Tap(_)
+    ));
+    assert!(matches!(
+        route
+            .next(&observation("冥界的圣诞快乐", "关闭", &[], false), &map, &[])
+            .unwrap(),
+        RouteAction::Arrived
+    ));
+}
+
+#[test]
+fn uncompleted_main_interlude_banner_picker_skips_completed_rows() {
+    let at = |text: &str, x: f64, y: f64| OcrFragment {
+        text: text.into(),
+        ocr_confidence: 0.99,
+        region: NormRect {
+            x,
+            y,
+            w: 0.18,
+            h: 0.05,
+        },
+    };
+    let rows = vec![
+        at("冥界的圣诞快乐", 0.62, 0.22),
+        at("-完成-", 0.82, 0.29),
+        at("非灵长生存圈", 0.62, 0.48),
+        at("通古斯卡·圣域", 0.62, 0.54),
+    ];
+    let (label, pt) = pick_uncompleted_main_interlude_banner(&rows).unwrap();
+    assert!(label.contains("非灵长生存圈") || label.contains("通古斯卡"));
+    assert!(pt.y > 0.45 && pt.x <= 0.82);
+
+    // If all visible banners carry -完成-, return None so caller scrolls instead of re-entering.
+    let all_done = vec![
+        at("冥界的圣诞快乐", 0.62, 0.22),
+        at("-完成-", 0.82, 0.29),
+        at("通古斯卡·圣域", 0.62, 0.48),
+        at("-完成-", 0.82, 0.55),
+    ];
+    assert!(pick_uncompleted_main_interlude_banner(&all_done).is_none());
+}
+
+#[test]
+fn real_main_interlude_screen_with_empty_header_is_recognized_and_routes_dubai_and_tunguska() {
+    let at = |text: &str, x: f64, y: f64, h: f64| OcrFragment {
+        text: text.into(),
+        ocr_confidence: 0.999,
+        region: NormRect { x, y, w: 0.16, h },
+    };
+    // Exact OCR observations from CN live capture of 主线物语 (empty top-right header,
+    // top-left 关闭, and "主线物语" tags printed above every chapter banner).
+    let banners = vec![
+        at("主线物语", 0.53, 0.159, 0.047),
+        at("名流", 0.58, 0.221, 0.065),
+        at("夏日体验！", 0.58, 0.271, 0.064),
+        at("主线物语", 0.53, 0.405, 0.046),
+        at("Traum", 0.78, 0.485, 0.077),
+        at("死想显现界域", 0.53, 0.497, 0.056),
+        at("-完成-", 0.83, 0.584, 0.050),
+        at("主线物语", 0.53, 0.679, 0.047),
+        at("通古斯卡", 0.57, 0.745, 0.068),
+        at("菜单", 0.89, 0.876, 0.058),
+    ];
+    let close = vec![fragment("关闭")];
+
+    assert!(is_main_interlude_archive(&[], &close, &banners, false));
+    assert!(!is_main_interlude_archive(&[], &close, &banners, true));
+    assert!(!is_main_interlude_archive(&[], &[fragment("通知")], &banners, false));
+
+    // Uncompleted picker picks 夏日体验！ (Dubai) and skips -完成- Traum.
+    let (label, pt) = pick_uncompleted_main_interlude_banner(&banners).unwrap();
+    assert!(label.contains("夏日体验"));
+    assert!(pt.y > 0.25 && pt.y < 0.35);
+
+    // ChapterRoute targeting 幸福累计都市 迪拜 or 非灵长生存圈 通古斯卡·圣域 taps the
+    // banner directly instead of tapping 关闭 back out to Terminal.
+    for (war, full, expected_y_min, expected_y_max) in [
+        ("幸福累计都市 迪拜", "幸福累计都市 迪拜", 0.25, 0.35),
+        (
+            "非灵长生存圈 通古斯卡·圣域",
+            "非灵长生存圈 通古斯卡·圣域",
+            0.73,
+            0.82,
+        ),
+    ] {
+        let mut map = target_map();
+        map.war = war.into();
+        map.long_name = full.into();
+        let view = MenuObservation {
+            header: vec![],
+            buttons: close.clone(),
+            banners: banners.clone(),
+            menu: true,
+            terminal: false,
+            map_spots_confirmed: false,
+            terminal_badges: None,
+        };
+        let mut route = ChapterRoute::default();
+        match route.next(&view, &map, &[]).unwrap() {
+            RouteAction::Tap(point) => {
+                assert!(
+                    point.y >= expected_y_min && point.y <= expected_y_max,
+                    "expected tap inside banner for {war}, got y={:.3}",
+                    point.y
+                );
+            }
+            _ => panic!("expected ChapterRoute to tap {war} banner inside 主线物语"),
+        }
+    }
+}
+
+#[test]
+fn war_dash_chapters_never_match_empty_or_unrelated_headers_and_support_fallback_archive() {
+    for (war, full, good_header, good_banner) in [
+        ("-", "地狱界曼荼罗 平安京", "地狱界曼荼罗 平安京", "平安京"),
+        ("-", "死想显现界域 Traum", "死想显现界域 Traum", "Traum"),
+    ] {
+        assert!(!chapter_matches(&[], war, full));
+        assert!(!chapter_matches(&[fragment("-")], war, full));
+        assert!(!chapter_matches(&[fragment("终端")], war, full));
+        assert!(!chapter_matches(&[fragment("奏章Ⅳ 人类裁决法庭")], war, full));
+        assert!(!chapter_matches(&[fragment("Lostbelt No.6")], war, full));
+        assert!(chapter_matches(&[fragment(good_header)], war, full));
+
+        assert!(banner_point(&[fragment("-")], war, full).is_none());
+        assert!(banner_point(&[fragment("・")], war, full).is_none());
+        assert!(banner_point(&[fragment("终端")], war, full).is_none());
+        assert!(banner_point(&[fragment(good_banner)], war, full).is_some());
+    }
+
+    // Cleared Traum inside 主线物语: Terminal direct scan misses, then fallback enters 主线物语 and taps Traum.
+    let mut traum_map = target_map();
+    traum_map.war = "-".into();
+    traum_map.long_name = "死想显现界域 Traum".into();
+    let mut route = ChapterRoute::default();
+    let term_only_interlude = observation("终端", "通知", &["主线物语"], true);
+    // Downward scan hits duplicate state -> flips upward -> hits duplicate again -> switches to seeking_fallback_archive and taps 主线物语!
+    let mut entered_interlude = false;
+    for _ in 0..8 {
+        match route.next_typed(&term_only_interlude, &traum_map, &[]).unwrap() {
+            RouteAction::Tap(_) => {
+                entered_interlude = true;
+                break;
+            }
+            RouteAction::Scroll { .. } => {}
+            other => panic!("unexpected action while scanning Terminal for Traum: {:?}", matches!(other, RouteAction::Arrived)),
+        }
+    }
+    assert!(entered_interlude, "must fall back to tapping 主线物语 for Traum");
+
+    // Once inside 主线物语, finds and taps Traum directly.
+    let interlude_screen = MenuObservation {
+        header: vec![],
+        buttons: vec![fragment("关闭")],
+        banners: vec![
+            OcrFragment {
+                text: "主线物语".into(),
+                ocr_confidence: 0.99,
+                region: NormRect { x: 0.53, y: 0.40, w: 0.16, h: 0.04 },
+            },
+            OcrFragment {
+                text: "Traum".into(),
+                ocr_confidence: 0.99,
+                region: NormRect { x: 0.78, y: 0.48, w: 0.12, h: 0.06 },
+            },
+        ],
+        menu: true,
+        terminal: false,
+        map_spots_confirmed: false,
+        terminal_badges: None,
+    };
+    assert!(matches!(
+        route.next_typed(&interlude_screen, &traum_map, &[]).unwrap(),
+        RouteAction::Tap(_)
+    ));
+}
+
+#[test]
+fn lostbelt_5_atlantis_and_olympus_never_cross_match() {
+    let atl_full = "Lostbelt No.5\n神代巨神海洋 亚特兰蒂斯";
+    let oly_full = "Lostbelt No.5\n星间都市山脉 奥林波斯";
+    let bare = [fragment("Lostbelt No.5")];
+    assert!(!chapter_matches(&bare, "Lostbelt No.5", atl_full));
+    assert!(!chapter_matches(&bare, "Lostbelt No.5", oly_full));
+    assert!(banner_point(&bare, "Lostbelt No.5", atl_full).is_none());
+    assert!(banner_point(&bare, "Lostbelt No.5", oly_full).is_none());
+
+    let atl_header = [fragment("Lostbelt No.5"), fragment("神代巨神海洋 亚特兰蒂斯")];
+    let oly_header = [fragment("Lostbelt No.5"), fragment("星间都市山脉 奥林波斯")];
+    assert!(chapter_matches(&atl_header, "Lostbelt No.5", atl_full));
+    assert!(!chapter_matches(&atl_header, "Lostbelt No.5", oly_full));
+    assert!(chapter_matches(&oly_header, "Lostbelt No.5", oly_full));
+    assert!(!chapter_matches(&oly_header, "Lostbelt No.5", atl_full));
+
+    let both_banners = vec![
+        OcrFragment {
+            text: "Lostbelt No.5".into(),
+            ocr_confidence: 0.99,
+            region: NormRect { x: 0.62, y: 0.20, w: 0.20, h: 0.04 },
+        },
+        OcrFragment {
+            text: "神代巨神海洋 亚特兰蒂斯".into(),
+            ocr_confidence: 0.99,
+            region: NormRect { x: 0.60, y: 0.25, w: 0.26, h: 0.05 },
+        },
+        OcrFragment {
+            text: "Lostbelt No.5".into(),
+            ocr_confidence: 0.99,
+            region: NormRect { x: 0.62, y: 0.55, w: 0.20, h: 0.04 },
+        },
+        OcrFragment {
+            text: "星间都市山脉 奥林波斯".into(),
+            ocr_confidence: 0.99,
+            region: NormRect { x: 0.60, y: 0.60, w: 0.26, h: 0.05 },
+        },
+    ];
+    let p_atl = banner_point(&both_banners, "Lostbelt No.5", atl_full).unwrap();
+    let p_oly = banner_point(&both_banners, "Lostbelt No.5", oly_full).unwrap();
+    assert!(p_atl.y < 0.35 && p_oly.y > 0.55);
+}
+
+#[test]
+fn ordeal_call_roman_numerals_normalize_without_prefix_collision() {
+    let oc1 = ("奏章Ⅰ", "奏章Ⅰ 虚数罗针内界 平面之月");
+    let oc2 = ("奏章Ⅱ", "奏章Ⅱ 不可逆废弃孔 伊底");
+    let oc3 = ("奏章Ⅲ", "奏章Ⅲ 新灵长后继战 原型肇始");
+    let oc4 = ("奏章Ⅳ", "奏章Ⅳ 人类裁决法庭 三位一体·梅塔特洛尼俄斯");
+    assert!(chapter_matches(&[fragment("奏章I")], oc1.0, oc1.1));
+    assert!(!chapter_matches(&[fragment("奏章II")], oc1.0, oc1.1));
+    assert!(!chapter_matches(&[fragment("奏章III")], oc1.0, oc1.1));
+    assert!(!chapter_matches(&[fragment("奏章IV")], oc1.0, oc1.1));
+    assert!(!chapter_matches(&[fragment("奏章Ⅱ")], oc1.0, oc1.1));
+    assert!(chapter_matches(&[fragment("奏章IV")], oc4.0, oc4.1));
+    assert!(!chapter_matches(&[fragment("奏章IV")], oc2.0, oc2.1));
+    assert!(!chapter_matches(&[fragment("奏章IV")], oc3.0, oc3.1));
+}
+
+#[test]
+fn duplicate_spot_disambiguation_bottom_left_recentering_and_lb7_serpentine_sweep() {
+    let mk_spot = |id, name: &str, x, y, kind: &str| MapSpot {
+        id,
+        name: name.into(),
+        aliases: vec![],
+        x,
+        y,
+        quests: vec![MapQuest {
+            id: id * 100,
+            name: "q".into(),
+            kind: kind.into(),
+        }],
+    };
+    let map = ChapterMap {
+        war: "奏章Ⅰ".into(),
+        long_name: "奏章Ⅰ 虚数罗针内界 平面之月".into(),
+        image: None,
+        width: 2048,
+        height: 2048,
+        spots: vec![
+            mk_spot(40208, "外围部", 775.0, 869.0, "main"),
+            mk_spot(40250, "外围部", 1552.0, 979.0, "main"),
+            mk_spot(40273, "外围部", 723.0, 852.0, "free"),
+            mk_spot(40269, "生产部农地", 847.0, 947.0, "free"),
+            mk_spot(40267, "修理部本部", 1040.0, 1483.0, "free"),
+        ],
+    };
+    // Duplicate spot names at distinct catalog coordinates NEVER resolve as unique anchors.
+    assert_eq!(resolve_unique_anchor(&map.spots, "外围部"), None);
+    assert_eq!(
+        resolve_unique_anchor(&map.spots, "生产部农地"),
+        Some((847.0, 947.0))
+    );
+
+    // Two `外围部` visible on screen + unique anchor `生产部农地` -> disambiguates cleanly to the free-quest one.
+    let at = |text: &str, cx: f64, cy: f64| OcrFragment {
+        text: text.into(),
+        ocr_confidence: 0.99,
+        region: NormRect {
+            x: cx - 0.04,
+            y: cy - 0.02,
+            w: 0.08,
+            h: 0.04,
+        },
+    };
+    let anchor_screen = (0.50, 0.50);
+    let expected_free_x = anchor_screen.0 + (723.0 - 847.0) / 960.0;
+    let expected_free_y = anchor_screen.1 + (852.0 - 947.0) / 540.0;
+    let rows_with_anchor = vec![
+        at("生产部农地", anchor_screen.0, anchor_screen.1),
+        at("外围部", expected_free_x, expected_free_y),
+        at("外围部", 0.85, 0.55),
+    ];
+    // Use the REAL unmodified OC1 bundled coordinates (`40208` at 775,869 is only 54.7px / 0.063
+    // screen units from `40273` at 723,852, while `40250` is far away at 1552,979).
+    // Two `外围部` visible on screen + unique anchor `生产部农地` -> disambiguates cleanly to `40273`!
+    let picked = spot_point_disambiguated(
+        &rows_with_anchor,
+        &["外围部".into()],
+        (723.0, 852.0),
+        &map,
+        (960.0, 540.0),
+    )
+    .expect("must pick the disambiguated free-quest 外围部 using real unmodified OC1 coordinates");
+    assert!((picked.x - expected_free_x).abs() < 1e-6);
+
+    // Lone real `40273` plaque visible on screen with anchor `生产部农地` MUST also succeed at default scale!
+    let lone_target_rows = vec![
+        at("生产部农地", anchor_screen.0, anchor_screen.1),
+        at("外围部", expected_free_x, expected_free_y),
+    ];
+    assert!(
+        spot_point_disambiguated(
+            &lone_target_rows,
+            &["外围部".into()],
+            (723.0, 852.0),
+            &map,
+            (960.0, 540.0),
+        )
+        .is_some(),
+        "real OC1 40273 must pass lone-copy disambiguation despite close story overlay 40208"
+    );
+
+    // Without a unique sibling anchor, duplicate spots MUST return None (never guess).
+    let rows_no_anchor = vec![at("外围部", expected_free_x, expected_free_y), at("外围部", 0.85, 0.55)];
+    assert!(spot_point_disambiguated(
+        &rows_no_anchor,
+        &["外围部".into()],
+        (723.0, 852.0),
+        &map,
+        (960.0, 540.0),
+    )
+    .is_none());
+
+    // Blocking #4: OC4 `格拉纳托` (`40509` story vs `40525` free at distinct coordinates).
+    // When ONLY the wrong copy `40509` is visible on screen, must NOT tap it; instead pan toward `40525`!
+    let oc4_dup_map = ChapterMap {
+        war: "奏章Ⅳ".into(),
+        long_name: "奏章Ⅳ 人类裁决法庭 三位一体·梅塔特洛尼俄斯".into(),
+        image: None,
+        width: 2048,
+        height: 3440,
+        spots: vec![
+            mk_spot(40509, "格拉纳托", 600.0, 900.0, "main"),
+            mk_spot(40525, "格拉纳托", 1400.0, 1700.0, "free"),
+            mk_spot(40520, "暴食区", 750.0, 980.0, "free"),
+        ],
+    };
+    let anchor_pos = (0.50, 0.50);
+    let wrong_copy_x = anchor_pos.0 + (600.0 - 750.0) / 960.0;
+    let wrong_copy_y = anchor_pos.1 + (900.0 - 980.0) / 540.0;
+    let wrong_only_rows = vec![
+        at("暴食区", anchor_pos.0, anchor_pos.1),
+        at("格拉纳托", wrong_copy_x, wrong_copy_y),
+    ];
+    assert!(
+        spot_point_disambiguated(
+            &wrong_only_rows,
+            &["格拉纳托".into()],
+            (1400.0, 1700.0),
+            &oc4_dup_map,
+            (960.0, 540.0),
+        )
+        .is_none(),
+        "must reject lone wrong copy 40509 when targeting 40525"
+    );
+    let mut dup_planner = PanPlanner::new(&oc4_dup_map);
+    assert!(
+        matches!(
+            dup_planner
+                .next(&wrong_only_rows, &oc4_dup_map, "格拉纳托", &["格拉纳托".into()], (1400.0, 1700.0), "err")
+                .unwrap(),
+            PanAction::Drag(dx, dy) if dx < 0.0 && dy < 0.0
+        ),
+        "must pan toward 40525 instead of tapping lone wrong copy 40509"
+    );
+    // And if a duplicate-named spot listing (`格拉纳托`) is ALREADY open, ListingRoute MUST close it
+    // instead of reusing it blindly!
+    let mut dup_listing = ListingRoute::default();
+    let header_oc4 = vec![fragment("奏章Ⅳ")];
+    let close_btn = vec![fragment("关闭")];
+    let loc_granato = vec![fragment("格拉纳托")];
+    assert!(
+        matches!(
+            dup_listing
+                .next(&header_oc4, &close_btn, &loc_granato, &[], &oc4_dup_map, &["格拉纳托".into()])
+                .unwrap(),
+            ListingAction::Close(_)
+        ),
+        "must close already-open ambiguous spot listing to verify exact map coordinate"
+    );
+
+    // Bottom-left target triggers up to 2 automatic recenter drags before failing.
+    let mut planner = PanPlanner::new(&map);
+    let bl_rows = vec![at("生产部农地", 0.20, 0.80)];
+    assert!(matches!(
+        planner
+            .next(&bl_rows, &map, "生产部农地", &["生产部农地".into()], (847.0, 947.0), "err")
+            .unwrap(),
+        PanAction::Drag(dx, dy) if dx > 0.0 && dy < 0.0
+    ));
+    assert!(matches!(
+        planner
+            .next(&bl_rows, &map, "生产部农地", &["生产部农地".into()], (847.0, 947.0), "err")
+            .unwrap(),
+        PanAction::Drag(dx, dy) if dx > 0.0 && dy < 0.0
+    ));
+    assert!(matches!(
+        planner.next(&bl_rows, &map, "生产部农地", &["生产部农地".into()], (847.0, 947.0), "err"),
+        Err(NavError::Uncertain(_))
+    ));
+
+    // Live-verified LB7 (9-layer 3D vertical pit with right-edge layer jump tabs):
+    // 1. Right-edge layer tab fragment `奇琴伊察` at x=0.92 MUST be ignored (NEVER tapped as a map spot!).
+    // 2. Jumps directly via PanAction::TapLayer to Layer 3 (y ≈ 0.628) first, then finds `奇琴伊察` in map body.
+    // 3. Exhausting all 9 layers without finding target terminates cleanly as NavError::Uncertain.
+    let lb7_map = ChapterMap {
+        war: "Lostbelt No.7".into(),
+        long_name: "Lostbelt No.7\n黄金树海纪行 纳维·米克特兰".into(),
+        image: None,
+        width: 2048,
+        height: 1440,
+        spots: vec![
+            mk_spot(31102, "奇科莫斯托克", 215.0, -1099.0, "free"),
+            mk_spot(31109, "奇琴伊察", -5.0, -1149.0, "free"),
+        ],
+    };
+    assert!(!map_geometry_trust(&lb7_map));
+    let mut lb7_planner = PanPlanner::new(&lb7_map);
+    let lb7_sidebar_rows = vec![
+        at("卡拉克穆尔", 0.50, 0.72),
+        OcrFragment {
+            text: "奇琴伊察".into(),
+            ocr_confidence: 0.99,
+            region: NormRect { x: 0.90, y: 0.62, w: 0.08, h: 0.03 },
+        },
+    ];
+    let jump_act = lb7_planner
+        .next(
+            &lb7_sidebar_rows,
+            &lb7_map,
+            "奇琴伊察",
+            &["奇琴伊察".into()],
+            (-5.0, -1149.0),
+            "unreachable",
+        )
+        .unwrap();
+    match jump_act {
+        PanAction::TapLayer(pt) => {
+            assert!(pt.x >= 0.90, "expected right-edge LB7 layer tab tap, got {pt:?}");
+            assert!((pt.y - 0.628).abs() < 0.03, "expected Layer 3 tab y≈0.628, got {pt:?}");
+        }
+        other => panic!("LB7 must ignore right-edge tab as spot and TapLayer(3), got {other:?}"),
+    }
+    let found_lb7 = lb7_planner
+        .next(
+            &[at("奇琴伊察", 0.50, 0.53)],
+            &lb7_map,
+            "奇琴伊察",
+            &["奇琴伊察".into()],
+            (-5.0, -1149.0),
+            "unreachable",
+        )
+        .unwrap();
+    assert!(matches!(found_lb7, PanAction::Found(_)));
+
+    // Non-LB7 untrusted negative coordinates -> full 18-step deterministic serpentine sweep!
+    let untrusted_map = ChapterMap {
+        war: "Lostbelt No.X".into(),
+        long_name: "Lostbelt No.X\n测试不可信坐标图".into(),
+        image: None,
+        width: 2048,
+        height: 1440,
+        spots: vec![
+            mk_spot(99901, "起点", 215.0, -1099.0, "free"),
+            mk_spot(99902, "终点", -5.0, -1149.0, "free"),
+        ],
+    };
+    assert!(!map_geometry_trust(&untrusted_map));
+    let mut sweep_planner = PanPlanner::new(&untrusted_map);
+    for step_idx in 0..18 {
+        let act = sweep_planner
+            .next(
+                &[at("起点", 0.5, 0.5)],
+                &untrusted_map,
+                "终点",
+                &["终点".into()],
+                (-5.0, -1149.0),
+                "unreachable",
+            )
+            .unwrap_or_else(|e| panic!("serpentine sweep truncated prematurely at step {step_idx}: {e:?}"));
+        assert!(matches!(act, PanAction::Drag(_, _)));
+    }
+    let found_final = sweep_planner
+        .next(
+            &[at("终点", 0.5, 0.5)],
+            &untrusted_map,
+            "终点",
+            &["终点".into()],
+            (-5.0, -1149.0),
+            "unreachable",
+        )
+        .unwrap();
+    assert!(matches!(found_final, PanAction::Found(_)));
+
+    // Live-verified LB5 奥林波斯 initial view (no unique anchor readable yet):
+    // performs up to 3 bounded exploratory drags before failing with Uncertain.
+    let mut explore_planner = PanPlanner::new(&map);
+    for _ in 0..3 {
+        let act = explore_planner
+            .next(&[], &map, "修理部本部", &["修理部本部".into()], (1040.0, 1483.0), "err")
+            .unwrap();
+        assert!(matches!(act, PanAction::Drag(_, _)));
+    }
+    assert!(matches!(
+        explore_planner.next(&[], &map, "修理部本部", &["修理部本部".into()], (1040.0, 1483.0), "err"),
+        Err(NavError::Uncertain(_))
+    ));
+}
+
+#[test]
+fn listing_scroll_finds_deep_free_quest_and_detects_locked_spot() {
+    let row = |title: &str, y: f64, ap: &str| -> Vec<OcrFragment> {
+        vec![
+            OcrFragment {
+                text: title.into(),
+                ocr_confidence: 0.99,
+                region: NormRect { x: 0.62, y, w: 0.20, h: 0.04 },
+            },
+            OcrFragment {
+                text: ap.into(),
+                ocr_confidence: 0.99,
+                region: NormRect { x: 0.62, y: y + 0.05, w: 0.06, h: 0.03 },
+            },
+        ]
+    };
+    let mut scroller = ListingScroll::default();
+    let page1 = [row("宁静的放学后", 0.20, "AP 0"), row("调查七大不可思议", 0.45, "AP 0")].concat();
+    let page2 = [row("突然叫出", 0.20, "AP 0"), row("留校特训", 0.45, "AP 0")].concat();
+    assert_eq!(
+        scroller.next(&page1, &[], "学校", "留校特训"),
+        ListingScrollAction::Scroll { upward: false }
+    );
+    assert!(matches!(
+        scroller.next(&page2, &[], "学校", "留校特训"),
+        ListingScrollAction::Found(_, Some(0))
+    ));
+
+    // Fast-fail on 没有相关任务
+    let mut locked_scroller = ListingScroll::default();
+    assert!(matches!(
+        locked_scroller.next(&[], &[fragment("没有相关任务")], "学校", "留校特训"),
+        ListingScrollAction::Locked(_)
+    ));
+
+    // Absent quest exhausts downward + upward pass cleanly and returns Locked.
+    let mut absent_scroller = ListingScroll::default();
+    let mut saw_upward = false;
+    let mut locked = false;
+    for _ in 0..14 {
+        match absent_scroller.next(&page1, &[], "学校", "不存在的任务") {
+            ListingScrollAction::Scroll { upward } => {
+                if upward {
+                    saw_upward = true;
+                }
+            }
+            ListingScrollAction::Locked(_) => {
+                locked = true;
+                break;
+            }
+            ListingScrollAction::Wait | ListingScrollAction::Uncertain(_) => {
+                panic!("readable bounded list must terminate as Locked, not Wait/Uncertain")
+            }
+            ListingScrollAction::Found(_, _) => panic!("must not find absent quest"),
+        }
+    }
+    assert!(saw_upward && locked);
+
+    // Blocking #3: Empty OCR rows (without 没有相关任务) MUST return Wait then Uncertain, NEVER Locked!
+    let mut empty_scroller = ListingScroll::default();
+    for _ in 0..3 {
+        assert_eq!(
+            empty_scroller.next(&[], &[], "学校", "留校特训"),
+            ListingScrollAction::Wait
+        );
+    }
+    assert!(matches!(
+        empty_scroller.next(&[], &[], "学校", "留校特训"),
+        ListingScrollAction::Uncertain(_)
+    ));
+
+    // Blocking #3 / Round 2 #1: Non-empty AP-only / boilerplate frames (title OCR below threshold)
+    // MUST return Wait then Uncertain, NEVER Locked!
+    let mut ap_only_scroller = ListingScroll::default();
+    let ap_only_rows = vec![
+        OcrFragment {
+            text: "AP 0".into(),
+            ocr_confidence: 0.99,
+            region: NormRect { x: 0.62, y: 0.25, w: 0.06, h: 0.03 },
+        },
+        OcrFragment {
+            text: "推荐等级 80".into(),
+            ocr_confidence: 0.99,
+            region: NormRect { x: 0.62, y: 0.29, w: 0.12, h: 0.03 },
+        },
+    ];
+    for _ in 0..3 {
+        assert_eq!(
+            ap_only_scroller.next(&ap_only_rows, &[], "学校", "留校特训"),
+            ListingScrollAction::Wait
+        );
+    }
+    assert!(matches!(
+        ap_only_scroller.next(&ap_only_rows, &[], "学校", "留校特训"),
+        ListingScrollAction::Uncertain(_)
+    ));
+
+    // Blocking #3: Exhausting swipe budget without seeing repeated end-of-list MUST return Uncertain, NEVER Locked!
+    let mut endless_scroller = ListingScroll::default();
+    let mut outcome = None;
+    for i in 0..30 {
+        let changing = row(&format!("关卡{i}"), 0.20, "AP 0");
+        match endless_scroller.next(&changing, &[], "学校", "目标关卡") {
+            ListingScrollAction::Scroll { .. } => {}
+            other => {
+                outcome = Some(other);
+                break;
+            }
+        }
+    }
+    assert!(matches!(outcome, Some(ListingScrollAction::Uncertain(_))));
+}
+
+#[test]
+fn empty_terminal_banners_and_scroll_budget_exhaustion_return_uncertain_not_chapter_not_found() {
+    let lb1 = ChapterMap {
+        war: "Lostbelt No.1".into(),
+        long_name: "Lostbelt No.1\n永久冻土帝国 阿纳斯塔西娅".into(),
+        image: None,
+        width: 2048,
+        height: 1440,
+        spots: vec![],
+    };
+    // Empty OCR banners on terminal -> Wait then NavError::Uncertain (NEVER ChapterNotFound!).
+    let mut route = ChapterRoute::default();
+    let empty_term = MenuObservation {
+        header: vec![],
+        buttons: vec![],
+        banners: vec![],
+        menu: true,
+        terminal: true,
+        map_spots_confirmed: false,
+        terminal_badges: None,
+    };
+    for _ in 0..3 {
+        assert!(matches!(
+            route.next_typed(&empty_term, &lb1, &[]),
+            Ok(RouteAction::Wait)
+        ));
+    }
+    assert!(matches!(
+        route.next_typed(&empty_term, &lb1, &[]),
+        Err(NavError::Uncertain(_))
+    ));
+
+    // Round 2 #1: Non-empty chrome/AP-only fragments on terminal MUST also return Wait -> Uncertain, NEVER ChapterNotFound!
+    let mut chrome_route = ChapterRoute::default();
+    let chrome_term = MenuObservation {
+        header: vec![],
+        buttons: vec![],
+        banners: vec![fragment("AP 0"), fragment("剩余 3 天"), fragment("CLEAR")],
+        menu: true,
+        terminal: true,
+        map_spots_confirmed: false,
+        terminal_badges: None,
+    };
+    for _ in 0..3 {
+        assert!(matches!(
+            chrome_route.next_typed(&chrome_term, &lb1, &[]),
+            Ok(RouteAction::Wait)
+        ));
+    }
+    assert!(matches!(
+        chrome_route.next_typed(&chrome_term, &lb1, &[]),
+        Err(NavError::Uncertain(_))
+    ));
+
+    // Scroll budget exhausted with constantly changing banners -> NavError::Uncertain (NEVER ChapterNotFound!).
+    let mut route2 = ChapterRoute::default();
+    let mut err = None;
+    for i in 0..30 {
+        let view = MenuObservation {
+            header: vec![],
+            buttons: vec![],
+            banners: vec![fragment(&format!("其他横幅{i}"))],
+            menu: true,
+            terminal: true,
+            map_spots_confirmed: false,
+            terminal_badges: None,
+        };
+        match route2.next_typed(&view, &lb1, &[]) {
+            Ok(RouteAction::Scroll { .. }) => {}
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+            Ok(_) => panic!("unexpected action"),
+        }
+    }
+    assert!(matches!(err, Some(NavError::Uncertain(_))));
+}
+
+#[test]
+fn validate_free_entry_rejects_missing_or_completed_phase_progress_before_tap() {
+    let base = ChapterQuestObservation {
+        quest_id: 93040501,
+        title: "禁果之园".into(),
+        spot: "暴食区".into(),
+        ap: Some(0),
+        progress: Some(0),
+        total: Some(3),
+        reward_claimed: Some(false),
+        first_clear_crystal: Some(true),
+        evidence: "AP 0".into(),
+    };
+    assert!(validate_free_entry(&base).is_ok());
+
+    let mut missing_progress = base.clone();
+    missing_progress.progress = None;
+    assert!(validate_free_entry(&missing_progress).is_err());
+
+    let mut missing_total = base.clone();
+    missing_total.total = None;
+    assert!(validate_free_entry(&missing_total).is_err());
+
+    let mut zero_left = base.clone();
+    zero_left.progress = Some(3);
+    assert!(validate_free_entry(&zero_left).is_err());
+}
+
+#[test]
+fn part2_to_oc4_bundled_data_pack_integrity_and_mutual_exclusion() {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let pack_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("resources/data-pack/cn-v1.json.gz");
+    let raw = std::fs::read(&pack_path).expect("bundled cn-v1.json.gz must exist");
+    let mut gz = GzDecoder::new(raw.as_slice());
+    let mut json = String::new();
+    gz.read_to_string(&mut json).unwrap();
+    let data: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+    let maps: Vec<ChapterMap> = serde_json::from_value(data["maps"].clone()).unwrap();
+    let quests = data["quests"].as_array().unwrap();
+
+    let expected_counts: &[(u32, usize)] = &[
+        (301, 14),
+        (302, 11),
+        (303, 11),
+        (304, 10),
+        (305, 9),
+        (306, 11),
+        (307, 13),
+        (308, 16),
+        (310, 16),
+        (311, 16),
+        (402, 11),
+        (403, 12),
+        (404, 15),
+        (405, 13),
+    ];
+
+    let mut chapter_maps: Vec<(u32, &ChapterMap)> = Vec::new();
+    let mut total_free = 0usize;
+    for &(cid, expected) in expected_counts {
+        let ch_quests: Vec<&serde_json::Value> = quests
+            .iter()
+            .filter(|q| {
+                q["chapterId"].as_u64() == Some(cid as u64)
+                    && q["kind"].as_str() == Some("free")
+                    && q["rewardCount"].is_number()
+            })
+            .collect();
+        assert_eq!(
+            ch_quests.len(),
+            expected,
+            "chapter {cid} free-quest count changed — review 14-chapter routing"
+        );
+        total_free += ch_quests.len();
+        let first_qid = ch_quests[0]["id"].as_u64().unwrap() as u32;
+        let map = maps
+            .iter()
+            .find(|m| m.spots.iter().any(|s| s.quests.iter().any(|q| q.id == first_qid)))
+            .unwrap_or_else(|| panic!("chapter {cid} missing map for quest {first_qid}"));
+        if cid == 311 {
+            assert!(!map_geometry_trust(map), "LB7 negative/collapsed coords must be marked untrusted");
+        } else {
+            assert!(map_geometry_trust(map), "chapter {cid} 2D map geometry must be trusted");
+        }
+        chapter_maps.push((cid, map));
+    }
+    assert_eq!(total_free, 178);
+
+    // Full 14 × 14 mutual exclusion matrix: every chapter's real long_name matches
+    // itself and NEVER matches any of the other 13 chapters.
+    for (cid_a, map_a) in &chapter_maps {
+        let header_frags: Vec<OcrFragment> = map_a
+            .long_name
+            .split_whitespace()
+            .map(fragment)
+            .collect();
+        let banner_frags: Vec<OcrFragment> = map_a
+            .long_name
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, s)| OcrFragment {
+                text: s.into(),
+                ocr_confidence: 0.99,
+                region: NormRect {
+                    x: 0.60,
+                    y: 0.25 + (i as f64) * 0.04,
+                    w: 0.25,
+                    h: 0.04,
+                },
+            })
+            .collect();
+        for (cid_b, map_b) in &chapter_maps {
+            let matched = chapter_matches(&header_frags, &map_b.war, &map_b.long_name);
+            assert_eq!(
+                matched,
+                cid_a == cid_b,
+                "chapter_matches mismatch: header of {cid_a} ({}) vs target {cid_b} ({})",
+                map_a.long_name,
+                map_b.long_name
+            );
+            let banner_hit = banner_point(&banner_frags, &map_b.war, &map_b.long_name).is_some();
+            assert_eq!(
+                banner_hit,
+                cid_a == cid_b,
+                "banner_point mismatch: banner of {cid_a} ({}) vs target {cid_b} ({})",
+                map_a.long_name,
+                map_b.long_name
+            );
+        }
+    }
+
+    // Round 2 #2 guard on real unmodified bundled catalog coordinates:
+    // Every free-quest spot across all trusted-geometry chapters (including LB5
+    // `30607 破神同盟基地`, OC1 `40273 外围部` near `40208`, and OC4 `40525 格拉纳托`
+    // vs `40509`) MUST pass `spot_point_disambiguated` when paired with any unique
+    // sibling anchor at default scale `(960, 540)`.
+    let at = |text: &str, cx: f64, cy: f64| OcrFragment {
+        text: text.into(),
+        ocr_confidence: 0.99,
+        region: NormRect {
+            x: cx - 0.04,
+            y: cy - 0.02,
+            w: 0.08,
+            h: 0.04,
+        },
+    };
+    for (cid, map) in &chapter_maps {
+        if !map_geometry_trust(map) {
+            continue;
+        }
+        for s in &map.spots {
+            if !s.quests.iter().any(|q| q.kind == "free") {
+                continue;
+            }
+            let target_lbl = super::readings::spot_label(&s.name);
+            let Some(anchor) = map.spots.iter().find(|cand| {
+                let lbl = super::readings::spot_label(&cand.name);
+                lbl != target_lbl && resolve_unique_anchor(&map.spots, &lbl).is_some()
+            }) else {
+                continue;
+            };
+            let names: Vec<String> = std::iter::once(s.name.clone())
+                .chain(s.aliases.iter().cloned())
+                .collect();
+            let tx = 0.50 + (s.x - anchor.x) / 960.0;
+            let ty = 0.50 + (s.y - anchor.y) / 540.0;
+            let rows = vec![at(&anchor.name, 0.50, 0.50), at(&s.name, tx, ty)];
+            assert!(
+                spot_point_disambiguated(&rows, &names, (s.x, s.y), map, (960.0, 540.0)).is_some(),
+                "chapter {cid} real free spot {} ({}) at ({}, {}) failed disambiguation at default scale",
+                s.id,
+                s.name,
+                s.x,
+                s.y
+            );
+        }
+    }
+}
+
+mod prop_tests {
+    use super::*;
+    use crate::commands::automation::cn_chapter::readings::spot_tap_point;
+    use crate::screen::Point;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// P2/P5 (ad021101, 9da164ab, cad949a7):
+        /// `spot_tap_point` ALWAYS preserves x and shifts y upward above the label
+        /// plaque (clamped >= 0.12) so closely stacked spots never mistap the lower spot.
+        /// Bright-header chapter maps confirm via >=2 catalog spots and never confirm
+        /// with <=1 catalog spot.
+        #[test]
+        fn prop_p2_spot_tap_offset_and_bright_map_spot_confirmation_invariants(
+            x in 0.10f64..0.90f64,
+            y in 0.05f64..0.95f64,
+            visible_count in 0usize..=3usize,
+        ) {
+            let label_pt = Point::new(x, y);
+            let tap_pt = spot_tap_point(label_pt);
+            prop_assert!((tap_pt.x - x).abs() < 1e-12);
+            prop_assert!(tap_pt.y >= 0.12 - 1e-12);
+            if y > 0.195 {
+                prop_assert!(tap_pt.y < y, "tap must shift strictly above label plaque");
+            }
+
+            let map = oc3_sample_map();
+            let spot_names = ["哈利法塔", "喷泉广场", "商务区"];
+            let rows: Vec<OcrFragment> = spot_names
+                .iter()
+                .take(visible_count)
+                .map(|name| fragment(name))
+                .collect();
+            prop_assert_eq!(map_spots_confirm_chapter(&rows, &map.spots), visible_count >= 2);
+        }
+
+        /// P2 (14-chapter LB1..OC4 identity mutual exclusion):
+        /// Any of the 14 chapters rendered with arbitrary Roman variant (Unicode/ASCII)
+        /// and punctuation jitter MUST match itself and MUST NEVER match any of the
+        /// other 13 chapters (including war="-" and shared Lostbelt No.5).
+        #[test]
+        fn prop_p2_part2_to_oc4_chapter_identity_mutual_exclusion(
+            idx in 0usize..14usize,
+            use_ascii_roman in any::<bool>(),
+            sep in prop_oneof![Just(" "), Just("·"), Just("  "), Just("\n")],
+        ) {
+            let chapters: &[(&str, &str)] = &[
+                ("Lostbelt No.1", "Lostbelt No.1 永久冻土帝国 阿纳斯塔西娅"),
+                ("Lostbelt No.2", "Lostbelt No.2 无间冰焰世纪 诸神黄昏"),
+                ("Lostbelt No.3", "Lostbelt No.3 人智统合真国 SIN"),
+                ("Lostbelt No.4", "Lostbelt No.4 创世灭亡轮回 由伽·刹多罗"),
+                ("Lostbelt No.5", "Lostbelt No.5 神代巨神海洋 亚特兰蒂斯"),
+                ("Lostbelt No.5", "Lostbelt No.5 星间都市山脉 奥林波斯"),
+                ("-", "地狱界曼荼罗 平安京"),
+                ("Lostbelt No.6", "Lostbelt No.6 妖精圆桌领域 阿瓦隆·勒·菲"),
+                ("-", "死想显现界域 Traum"),
+                ("Lostbelt No.7", "Lostbelt No.7 黄金树海纪行 纳维·米克特兰"),
+                ("奏章Ⅰ", "奏章Ⅰ 虚数罗针内界 平面之月"),
+                ("奏章Ⅱ", "奏章Ⅱ 不可逆废弃孔 伊底"),
+                ("奏章Ⅲ", "奏章Ⅲ 新灵长后继战 原型肇始"),
+                ("奏章Ⅳ", "奏章Ⅳ 人类裁决法庭 三位一体·梅塔特洛尼俄斯"),
+            ];
+            let (_, src_full) = chapters[idx];
+            let rendered = if use_ascii_roman {
+                src_full
+                    .replace('Ⅰ', "I")
+                    .replace('Ⅱ', "II")
+                    .replace('Ⅲ', "III")
+                    .replace('Ⅳ', "IV")
+            } else {
+                src_full.to_string()
+            };
+            let frags: Vec<OcrFragment> = rendered
+                .replace(' ', sep)
+                .split('\n')
+                .map(fragment)
+                .collect();
+            for (other_idx, (war, full)) in chapters.iter().enumerate() {
+                prop_assert_eq!(
+                    chapter_matches(&frags, war, full),
+                    other_idx == idx,
+                    "idx={} rendered={:?} vs other={} ({}, {})",
+                    idx,
+                    rendered,
+                    other_idx,
+                    war,
+                    full
+                );
+            }
+        }
+
+        /// P2 (OC4 tall-map convergence & PanPlanner bounds):
+        /// Starting anywhere on OC4's 2048×3440 tall map, `PanPlanner` MUST converge
+        /// to any target spot within its dynamic drag budget with finite clamped drags.
+        #[test]
+        fn prop_p2_pan_planner_converges_on_oc4_tall_map(
+            start_y in 680.0f64..3050.0f64,
+            target_y in 680.0f64..3050.0f64,
+        ) {
+            let mk = |id, name: &str, x, y| MapSpot {
+                id,
+                name: name.into(),
+                aliases: vec![],
+                x,
+                y,
+                quests: vec![MapQuest {
+                    id: id * 10,
+                    name: "free".into(),
+                    kind: "free".into(),
+                }],
+            };
+            // Place evenly spaced anchor landmarks every 280px vertically across OC4's 3440px height.
+            let mut spots: Vec<MapSpot> = (0..10)
+                .map(|i| mk(40500 + i, &format!("地标{i}"), 1024.0, 500.0 + (i as f64) * 280.0))
+                .collect();
+            spots.push(mk(40590, "目标法庭", 1024.0, target_y));
+            let map = ChapterMap {
+                war: "奏章Ⅳ".into(),
+                long_name: "奏章Ⅳ 人类裁决法庭 三位一体·梅塔特洛尼俄斯".into(),
+                image: None,
+                width: 2048,
+                height: 3440,
+                spots,
+            };
+            let mut planner = PanPlanner::new(&map);
+            let mut cam_x = 1024.0f64;
+            let mut cam_y = start_y;
+            let mut found = false;
+            for _ in 0..24 {
+                let rows: Vec<OcrFragment> = map
+                    .spots
+                    .iter()
+                    .filter_map(|s| {
+                        let sx = 0.5 + (s.x - cam_x) / 960.0;
+                        let sy = 0.45 + (s.y - cam_y) / 540.0;
+                        (sx >= 0.08 && sx <= 0.92 && sy >= 0.16 && sy <= 0.80).then(|| OcrFragment {
+                            text: s.name.clone(),
+                            ocr_confidence: 0.99,
+                            region: NormRect { x: sx - 0.04, y: sy - 0.02, w: 0.08, h: 0.04 },
+                        })
+                    })
+                    .collect();
+                match planner
+                    .next(&rows, &map, "目标法庭", &["目标法庭".into()], (1024.0, target_y), "err")
+                    .unwrap()
+                {
+                    PanAction::Found(_) => {
+                        found = true;
+                        break;
+                    }
+                    PanAction::Drag(dx, dy) => {
+                        prop_assert!(dx.is_finite() && dy.is_finite());
+                        prop_assert!(dx.abs() <= 0.25 && dy.abs() <= 0.35);
+                        cam_x = (cam_x - dx * 960.0).clamp(200.0, 1848.0);
+                        cam_y = (cam_y - dy * 540.0).clamp(300.0, 3140.0);
+                    }
+                    PanAction::TapLayer(_) => {
+                        prop_assert!(false, "OC4 2D map must not emit LB7 TapLayer");
+                    }
+                }
+            }
+            prop_assert!(
+                found,
+                "OC4 PanPlanner failed to converge from y={} to y={}",
+                start_y,
+                target_y
+            );
+        }
+
+        /// P2 (Spot list bidirectional scroll):
+        /// On an n-item quest list with viewport k and arbitrary initial offset,
+        /// `ListingScroll` ALWAYS finds an existing exact title and ALWAYS terminates
+        /// with `Locked` when absent without false-matching any sibling title.
+        #[test]
+        fn prop_p2_listing_scroll_finds_or_terminates_cleanly(
+            total in 1usize..=10usize,
+            window in 2usize..=4usize,
+            start_offset in 0usize..=10usize,
+            target_idx in 0usize..=11usize,
+        ) {
+            let max_offset = total.saturating_sub(window);
+            let mut offset = start_offset.min(max_offset);
+            let target_title = if target_idx < total {
+                format!("自由关卡{target_idx}")
+            } else {
+                "未开放关卡".to_string()
+            };
+            let mut scroller = ListingScroll::default();
+            let mut outcome_found = false;
+            let mut outcome_locked = false;
+            for _ in 0..28 {
+                let mut rows = Vec::new();
+                for (slot, idx) in (offset..(offset + window).min(total)).enumerate() {
+                    let y = 0.18 + (slot as f64) * 0.18;
+                    rows.push(OcrFragment {
+                        text: format!("自由关卡{idx}"),
+                        ocr_confidence: 0.99,
+                        region: NormRect { x: 0.62, y, w: 0.20, h: 0.04 },
+                    });
+                    rows.push(OcrFragment {
+                        text: "AP 0".into(),
+                        ocr_confidence: 0.99,
+                        region: NormRect { x: 0.62, y: y + 0.05, w: 0.06, h: 0.03 },
+                    });
+                }
+                match scroller.next(&rows, &[], "学校", &target_title) {
+                    ListingScrollAction::Found(_, Some(0)) => {
+                        outcome_found = true;
+                        break;
+                    }
+                    ListingScrollAction::Found(_, _) => {
+                        prop_assert!(false, "expected AP 0 on matched row");
+                    }
+                    ListingScrollAction::Locked(_) => {
+                        outcome_locked = true;
+                        break;
+                    }
+                    ListingScrollAction::Wait | ListingScrollAction::Uncertain(_) => {
+                        prop_assert!(false, "readable finite list must not return Wait/Uncertain");
+                    }
+                    ListingScrollAction::Scroll { upward } => {
+                        if upward {
+                            offset = offset.saturating_sub(window.saturating_sub(1).max(1));
+                        } else {
+                            offset = (offset + window.saturating_sub(1).max(1)).min(max_offset);
+                        }
+                    }
+                }
+            }
+            if target_idx < total {
+                prop_assert!(
+                    outcome_found,
+                    "expected to find existing quest {}/{}",
+                    target_idx,
+                    total
+                );
+            } else {
+                prop_assert!(outcome_locked, "expected absent quest to terminate as Locked");
+            }
+        }
+
+        #[test]
+        fn prop_cleared_banner_never_skips_when_any_badge_or_missing_complete_or_clipped(
+            banner_top_y in 0.14f64..0.64f64,
+            has_cv_badge in any::<bool>(),
+            cv_suspect in any::<bool>(),
+            has_ocr_digit in any::<bool>(),
+            has_complete_below in any::<bool>(),
+            has_complete_above in any::<bool>(),
+            cv_available in any::<bool>(),
+        ) {
+            let at = |text: &str, x: f64, y: f64, w: f64, h: f64| OcrFragment {
+                text: text.into(),
+                ocr_confidence: 0.99,
+                region: NormRect { x, y, w, h },
+            };
+            let war = "Lostbelt No.1";
+            let full = "Lostbelt No.1\n永久冻土帝国 阿纳斯塔西娅";
+            let mut banners = vec![
+                at("Lostbelt No.1", 0.526, banner_top_y, 0.142, 0.040),
+                at("永久冻土帝国", 0.597, banner_top_y + 0.051, 0.151, 0.056),
+                at("阿纳斯塔西娅", 0.574, banner_top_y + 0.099, 0.196, 0.074),
+            ];
+            let hy = banner_top_y + 0.020;
+            if has_complete_above && hy > 0.10 {
+                banners.push(at("-完成-", 0.535, (hy - 0.09).max(0.01), 0.080, 0.048));
+            }
+            if has_complete_below {
+                banners.push(at("-完成-", 0.835, hy + 0.145, 0.080, 0.048));
+            }
+            let badge_y = hy + 0.028;
+            if has_ocr_digit {
+                banners.push(at("4", 0.928, badge_y - 0.022, 0.024, 0.044));
+            }
+            let cv_badges_vec = if has_cv_badge {
+                vec![TerminalBannerBadge {
+                    x: 0.942,
+                    y: badge_y,
+                    w: 0.031,
+                    h: 0.054,
+                    circularity: if cv_suspect { 0.0 } else { 0.88 },
+                    suspect: cv_suspect,
+                }]
+            } else {
+                vec![]
+            };
+            let cv_opt = cv_available.then_some(cv_badges_vec.as_slice());
+            let hit = banner_match(&banners, war, full).unwrap();
+            let verdict = evaluate_banner_clear_status(&hit, &banners, cv_opt);
+
+            // Hard safety invariant: NEVER return ConfirmedCleared if CV is missing,
+            // ANY badge (normal, suspect, or OCR digit) exists, or `-完成-` below is absent!
+            if !cv_available || has_cv_badge || has_ocr_digit || !has_complete_below {
+                prop_assert_ne!(verdict, BannerClearVerdict::ConfirmedCleared);
+            }
+            if cv_available && (has_cv_badge || has_ocr_digit) {
+                prop_assert_eq!(verdict, BannerClearVerdict::HasUnread);
+            }
+            if cv_available && !has_cv_badge && !has_ocr_digit && has_complete_below && hy + 0.028 - 0.055 >= 0.130 {
+                prop_assert_eq!(verdict, BannerClearVerdict::ConfirmedCleared);
+            }
+        }
+    }
+}
+
+#[test]
+fn transition_frame_with_menu_and_empty_hud_waits_instead_of_aborting() {
+    // Reproduces live BlueStacks back_t17.png: returning to Terminal shows 菜单
+    // 0.3-0.6s before 通知 / 活动报酬 / banners finish sliding in.
+    let lb1 = ChapterMap {
+        war: "Lostbelt No.1".into(),
+        long_name: "Lostbelt No.1\n永久冻土帝国 阿纳斯塔西娅".into(),
+        image: None,
+        width: 2048,
+        height: 1440,
+        spots: vec![],
+    };
+    let mut route = ChapterRoute::with_skip_cleared_banner(true);
+    let fade_in_frame = MenuObservation {
+        header: vec![],
+        buttons: vec![],
+        banners: vec![],
+        menu: true,
+        terminal: false,
+        map_spots_confirmed: false,
+        terminal_badges: None,
+    };
+    // Up to 7 consecutive empty-HUD frames wait cleanly without error.
+    for _ in 0..7 {
+        assert!(matches!(
+            route.next_typed(&fade_in_frame, &lb1, &[]),
+            Ok(RouteAction::Wait)
+        ));
+    }
+    // Once Terminal settles with event-active 活动报酬 + 通知, route recovers immediately!
+    let settled_terminal = MenuObservation {
+        header: vec![fragment("活动报酬"), fragment("Reward")],
+        buttons: vec![fragment("< 通知")],
+        banners: vec![fragment("Ordeal Call III")],
+        menu: true,
+        terminal: super::runtime::is_cn_terminal(false, true, &[fragment("< 通知")]),
+        map_spots_confirmed: false,
+        terminal_badges: None,
+    };
+    assert!(settled_terminal.terminal);
+    assert!(matches!(
+        route.next_typed(&settled_terminal, &lb1, &[]),
+        Ok(RouteAction::Scroll { upward: false })
+    ));
+
+    // Sustained empty HUD (>= 8 frames) still aborts safely rather than spinning forever.
+    let mut route_stuck = ChapterRoute::default();
+    for _ in 0..7 {
+        assert!(matches!(
+            route_stuck.next_typed(&fade_in_frame, &lb1, &[]),
+            Ok(RouteAction::Wait)
+        ));
+    }
+    assert!(matches!(
+        route_stuck.next_typed(&fade_in_frame, &lb1, &[]),
+        Err(NavError::Uncertain(msg)) if msg.contains("请从国服终端或章节地图开始定位")
+    ));
+}
+
+#[test]
+fn terminal_cleared_chapter_auto_skip_handles_live_lb1_lb4_lb5_and_recenter_safely() {
+    let at = |text: &str, x: f64, y: f64, w: f64, h: f64| OcrFragment {
+        text: text.into(),
+        ocr_confidence: 0.99,
+        region: NormRect { x, y, w, h },
+    };
+    let lb1 = ChapterMap {
+        war: "Lostbelt No.1".into(),
+        long_name: "Lostbelt No.1\n永久冻土帝国 阿纳斯塔西娅".into(),
+        image: None,
+        width: 2048,
+        height: 1440,
+        spots: vec![],
+    };
+    // 1. Live bs_bug_now.png layout: LB1 near bottom (y=0.704..0.878), `-完成-` hidden behind 菜单.
+    let bs_bug_now_banners = vec![
+        at("Lostbelt No.1", 0.527, 0.704, 0.141, 0.037),
+        at("永久冻土帝国", 0.597, 0.752, 0.150, 0.056),
+        at("阿纳斯塔西娅", 0.573, 0.798, 0.197, 0.080),
+        at("菜单", 0.896, 0.876, 0.054, 0.058),
+    ];
+    // Tap point must prefer the banner body (`永久冻土帝国` cy=0.780) over the outside header (`Lostbelt No.1` cy=0.722)!
+    let hit = banner_match(&bs_bug_now_banners, &lb1.war, &lb1.long_name).unwrap();
+    assert!(
+        (hit.tap.y - 0.780).abs() < 0.005,
+        "expected tap inside banner body, got y={:.3}",
+        hit.tap.y
+    );
+
+    // With skip_cleared_banner=false (normal farming), taps LB1 immediately instead of skipping!
+    let mut normal_route = ChapterRoute::default();
+    let obs_bug_now = MenuObservation {
+        header: vec![fragment("活动报酬")],
+        buttons: vec![fragment("通知")],
+        banners: bs_bug_now_banners.clone(),
+        menu: true,
+        terminal: true,
+        map_spots_confirmed: false,
+        terminal_badges: Some(vec![]),
+    };
+    assert!(matches!(
+        normal_route.next_typed(&obs_bug_now, &lb1, &[]),
+        Ok(RouteAction::Tap(_))
+    ));
+
+    // With skip_cleared_banner=true (0 AP queue): first scrolls once to lift LB1 clear of 菜单,
+    // then on term_0_now.png (`-完成-` visible, 0 orange badges) returns ChapterAlreadyCleared!
+    let mut clear_route = ChapterRoute::with_skip_cleared_banner(true);
+    assert!(matches!(
+        clear_route.next_typed(&obs_bug_now, &lb1, &[]),
+        Ok(RouteAction::Scroll { upward: false })
+    ));
+    let term_0_now_obs = MenuObservation {
+        header: vec![fragment("活动报酬")],
+        buttons: vec![fragment("通知")],
+        banners: vec![
+            at("-完成-", 0.536, 0.136, 0.080, 0.047), // LB2 above
+            at("Lostbelt No.1", 0.526, 0.210, 0.142, 0.040),
+            at("永久冻土帝国", 0.597, 0.261, 0.151, 0.056),
+            at("阿纳斯塔西娅", 0.574, 0.309, 0.196, 0.074),
+            at("-完成-", 0.839, 0.370, 0.076, 0.048), // LB1 own -完成-
+        ],
+        menu: true,
+        terminal: true,
+        map_spots_confirmed: false,
+        terminal_badges: Some(vec![]),
+    };
+    assert!(matches!(
+        clear_route.next_typed(&term_0_now_obs, &lb1, &[]),
+        Err(NavError::ChapterAlreadyCleared(_))
+    ));
+
+    // 2. If scrolling once didn't expose `-完成-` (e.g. already at list bottom), recentering
+    // does NOT loop — it falls back safely to tapping the banner!
+    let mut no_loop_route = ChapterRoute::with_skip_cleared_banner(true);
+    assert!(matches!(
+        no_loop_route.next_typed(&obs_bug_now, &lb1, &[]),
+        Ok(RouteAction::Scroll { upward: false })
+    ));
+    assert!(matches!(
+        no_loop_route.next_typed(&obs_bug_now, &lb1, &[]),
+        Ok(RouteAction::Tap(_))
+    ));
+
+    // 3. Live term_1_up1.png layout: LB4 top-clipped (only line 2 `由伽·刹多罗` at cy=0.197 + `-完成-` at 0.250).
+    // Its badge zone could be clipped off-screen above 0.130 -> MUST scroll upward to verify, NEVER false-skip!
+    let lb4 = ChapterMap {
+        war: "Lostbelt No.4".into(),
+        long_name: "Lostbelt No.4\n创世灭亡轮回 由伽·刹多罗".into(),
+        image: None,
+        width: 2048,
+        height: 1440,
+        spots: vec![],
+    };
+    let lb4_clipped_obs = MenuObservation {
+        header: vec![fragment("活动报酬")],
+        buttons: vec![fragment("通知")],
+        banners: vec![
+            at("由伽·刹多罗", 0.687, 0.158, 0.190, 0.077),
+            at("-完成-", 0.535, 0.227, 0.081, 0.047),
+        ],
+        menu: true,
+        terminal: true,
+        map_spots_confirmed: false,
+        terminal_badges: Some(vec![]),
+    };
+    let mut lb4_route = ChapterRoute::with_skip_cleared_banner(true);
+    assert!(matches!(
+        lb4_route.next_typed(&lb4_clipped_obs, &lb4, &[]),
+        Ok(RouteAction::Scroll { upward: true })
+    ));
+
+    // 4. Live term_2_up2.png layout: LB5 Atlantis with orange `(4)` badge at y=0.433 -> MUST enter immediately!
+    let lb5_atl = ChapterMap {
+        war: "Lostbelt No.5".into(),
+        long_name: "Lostbelt No.5\n神代巨神海洋 亚特兰蒂斯".into(),
+        image: None,
+        width: 2048,
+        height: 1440,
+        spots: vec![],
+    };
+    let lb5_atl_obs = MenuObservation {
+        header: vec![fragment("活动报酬")],
+        buttons: vec![fragment("通知")],
+        banners: vec![
+            at("Lostbelt No.5", 0.527, 0.386, 0.144, 0.039),
+            at("4", 0.932, 0.413, 0.017, 0.040),
+            at("神代巨神海洋", 0.602, 0.437, 0.151, 0.056),
+            at("亚特兰蒂斯", 0.597, 0.486, 0.159, 0.069),
+            at("-完成-", 0.831, 0.557, 0.087, 0.050),
+        ],
+        menu: true,
+        terminal: true,
+        map_spots_confirmed: false,
+        terminal_badges: Some(vec![TerminalBannerBadge {
+            x: 0.942,
+            y: 0.433,
+            w: 0.031,
+            h: 0.054,
+            circularity: 0.888,
+            suspect: false,
+        }]),
+    };
+    let mut atl_route = ChapterRoute::with_skip_cleared_banner(true);
+    assert!(matches!(
+        atl_route.next_typed(&lb5_atl_obs, &lb5_atl, &[]),
+        Ok(RouteAction::Tap(_))
+    ));
+
+    // 5. Adjacent `-完成-` ABOVE target banner (LB4's -完成- above LB3) MUST NOT satisfy LB3!
+    let lb3 = ChapterMap {
+        war: "Lostbelt No.3".into(),
+        long_name: "Lostbelt No.3\n人智统合真国 SIN".into(),
+        image: None,
+        width: 2048,
+        height: 1440,
+        spots: vec![],
+    };
+    let lb3_only_above_complete = MenuObservation {
+        header: vec![fragment("活动报酬")],
+        buttons: vec![fragment("通知")],
+        banners: vec![
+            at("-完成-", 0.535, 0.227, 0.081, 0.047), // LB4's -完成- above LB3!
+            at("Lostbelt No.3", 0.528, 0.294, 0.144, 0.040),
+            at("人智统合真国", 0.604, 0.344, 0.143, 0.058),
+            at("SIN", 0.627, 0.394, 0.096, 0.072),
+        ],
+        menu: true,
+        terminal: true,
+        map_spots_confirmed: false,
+        terminal_badges: Some(vec![]),
+    };
+    let mut lb3_route = ChapterRoute::with_skip_cleared_banner(true);
+    assert!(matches!(
+        lb3_route.next_typed(&lb3_only_above_complete, &lb3, &[]),
+        Ok(RouteAction::Tap(_))
+    ));
+}

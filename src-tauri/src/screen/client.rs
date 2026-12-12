@@ -1,25 +1,63 @@
 //! Sidecar process lifecycle, request transport, streaming, and cleanup.
 
+use crate::sync_util::MutexExt;
 use super::error::{template_response_error, CvError, CvResult};
 use super::input::ScrcpyControl;
 use super::protocol::{request, SidecarCommand};
+use super::recovery::{
+    is_fatal_transport_error, is_timeout_transport_error, CONSECUTIVE_TIMEOUT_UNHEALTHY_THRESHOLD,
+};
 use super::transport::SidecarTransport;
 use crate::commands::settings::{
     TouchControlMode, TouchControlSettings, TouchControlSettingsState,
 };
 use crate::operation_log::{self, DebugSource};
+use crate::server::{STREAM_BIT_RATE, STREAM_MAX_FPS, STREAM_MAX_SIZE};
 use base64::Engine;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri_plugin_shell::process::CommandEvent;
 use tauri_plugin_shell::ShellExt;
+
+/// Idle cached sidecars are automatically hibernated (process shut down)
+/// after 3 minutes of inactivity when no live stream is active, reclaiming
+/// ~150-250 MB RAM between sessions.
+pub(crate) const DEFAULT_SIDECAR_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Process-wide strictly monotonic token generator so two distinct
+/// `SidecarClient` instances or watcher generations can never collide.
+static NEXT_IDLE_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn monotonic_now_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Outcome of saving a live scrcpy stream frame directly to a lossless PNG file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StreamFrameSaveOutcome {
+    /// Frame written atomically; `size` is the exact encoded snapshot `(width, height)`.
+    Saved { size: (u32, u32) },
+    /// Live decoder is healthy, but no frame newer than `afterFrameId` arrived
+    /// (e.g. completely static screen). Caller should take a one-shot ADB frame
+    /// without tearing down the live stream.
+    StaticScreenNoNewerFrame,
+    /// Stream stopped or decoder died. Caller must fall back to ADB.
+    StreamDead(String),
+}
 
 pub struct SidecarClient {
     transport: Arc<Mutex<SidecarTransport>>,
     touch_settings: Arc<Mutex<TouchControlSettings>>,
+    server: crate::Server,
     stream: Option<StreamSession>,
     healthy: bool,
+    consecutive_timeouts: u32,
+    idle_token: Arc<AtomicU64>,
+    last_activity_ms: Arc<AtomicU64>,
+    hibernation_watcher_id: Arc<AtomicU64>,
     pub(super) detection_screens: Option<Vec<String>>,
     pub(super) diagnostic_supported: bool,
     pub(super) diagnostic_enabled: bool,
@@ -34,6 +72,33 @@ struct StreamSession {
     device: Option<(String, u32)>,
     control_mode: TouchControlMode,
     control: Option<ScrcpyControl>,
+    last_frame_id: Option<u64>,
+}
+
+fn log_stream_start_without_sidecar_diagnostics(
+    app: &crate::ProfileApp,
+    adb: &crate::adb::Adb,
+    request: &serde_json::Value,
+    error: &str,
+) {
+    let device = adb.serial().map(|_| adb.diagnostic_device_info());
+    let details = serde_json::json!({
+        "error": error,
+        "mashVersion": app.package_info().version.to_string(),
+        "serial": adb.serial(),
+        "emulator": adb.emulator_name(),
+        "android": device,
+        "displayId": adb.display_id(),
+        "control": request["control"],
+        "maxSize": request["maxSize"],
+        "bitRate": request["bitRate"],
+        "maxFps": request["maxFps"],
+    });
+    operation_log::emit_debug(
+        app,
+        DebugSource::App,
+        format!("[scrcpy-startup] sidecarUnavailable {details}"),
+    );
 }
 
 #[derive(Debug, Clone)]
@@ -138,7 +203,17 @@ impl SidecarClient {
                         eprintln!("{message}");
                         operation_log::emit_debug(&log_app, DebugSource::Sidecar, message);
                     }
-                    CommandEvent::Terminated(_) => break,
+                    CommandEvent::Terminated(status) => {
+                        operation_log::emit_debug(
+                            &log_app,
+                            DebugSource::Sidecar,
+                            format!(
+                                "[mash-cv] process exited: code={:?}, signal={:?}",
+                                status.code, status.signal
+                            ),
+                        );
+                        break;
+                    }
                     _ => {}
                 }
             }
@@ -151,8 +226,13 @@ impl SidecarClient {
                 next_id: 1,
             })),
             touch_settings: app.state::<TouchControlSettingsState>().0.clone(),
+            server,
             stream: None,
             healthy: true,
+            consecutive_timeouts: 0,
+            idle_token: Arc::new(AtomicU64::new(0)),
+            last_activity_ms: Arc::new(AtomicU64::new(monotonic_now_ms())),
+            hibernation_watcher_id: Arc::new(AtomicU64::new(0)),
             detection_screens: None,
             diagnostic_supported: false,
             diagnostic_enabled: false,
@@ -261,9 +341,46 @@ impl SidecarClient {
         self.healthy
     }
 
-    /// Cache only a healthy client, after releasing per-run resources. A
-    /// failed client is dropped here so no runner needs its own failure guard.
-    pub(crate) fn return_to_cache(mut self, cache: Option<&Mutex<Option<Self>>>) {
+    pub(crate) fn server(&self) -> crate::Server {
+        self.server
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_token(&self) -> u64 {
+        self.idle_token.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn touch_activity(&self) -> u64 {
+        let token = NEXT_IDLE_TOKEN.fetch_add(1, Ordering::Relaxed);
+        self.idle_token.store(token, Ordering::Release);
+        self.last_activity_ms
+            .store(monotonic_now_ms(), Ordering::Release);
+        token
+    }
+
+    pub(crate) fn idle_elapsed(&self) -> Duration {
+        let last = self.last_activity_ms.load(Ordering::Acquire);
+        Duration::from_millis(monotonic_now_ms().saturating_sub(last))
+    }
+
+    fn claim_hibernation_watcher(&self) -> u64 {
+        let watcher_id = NEXT_IDLE_TOKEN.fetch_add(1, Ordering::Relaxed);
+        self.hibernation_watcher_id
+            .store(watcher_id, Ordering::Release);
+        watcher_id
+    }
+
+    /// Cache a healthy client into an `Arc`-backed shared slot and arm a
+    /// self-rescheduling idle hibernation watcher (`DEFAULT_SIDECAR_IDLE_TIMEOUT`).
+    pub(crate) fn return_to_cache_arc(self, cache: Option<&Arc<Mutex<Option<Self>>>>) {
+        self.return_to_cache_arc_with_timeout(cache, DEFAULT_SIDECAR_IDLE_TIMEOUT);
+    }
+
+    pub(crate) fn return_to_cache_arc_with_timeout(
+        mut self,
+        cache: Option<&Arc<Mutex<Option<Self>>>>,
+        idle_timeout: Duration,
+    ) {
         if !self.is_healthy() {
             return;
         }
@@ -271,11 +388,21 @@ impl SidecarClient {
             eprintln!("[mash-cv] prepare sidecar for cache failed: {error}");
             return;
         }
-        if let Some(cache) = cache {
-            let mut cached = cache.lock().unwrap();
+        let Some(cache) = cache else {
+            return;
+        };
+        self.touch_activity();
+        let stored = {
+            let mut cached = cache.lock_or_recover();
             if cached.is_none() {
                 *cached = Some(self);
+                true
+            } else {
+                false
             }
+        };
+        if stored && !idle_timeout.is_zero() {
+            arm_idle_hibernation(cache, idle_timeout);
         }
     }
 
@@ -319,6 +446,18 @@ impl SidecarClient {
         self.send_recv_with_timeout(request, Duration::from_secs(10))
     }
 
+    fn record_transport_error(&mut self, error: &CvError) {
+        let message = error.to_string();
+        if is_fatal_transport_error(&message) {
+            self.healthy = false;
+        } else if is_timeout_transport_error(&message) {
+            self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+            if self.consecutive_timeouts >= CONSECUTIVE_TIMEOUT_UNHEALTHY_THRESHOLD {
+                self.healthy = false;
+            }
+        }
+    }
+
     /// Like `send_recv` but with a caller-specified timeout. Used by commands
     /// that can legitimately take longer than 10s (sidecar cold boot, scrcpy
     /// handshake).
@@ -331,11 +470,22 @@ impl SidecarClient {
         request: &serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value, CvError> {
-        let response = self
+        self.touch_activity();
+        let response = match self
             .transport
             .lock()
-            .map_err(|_| "sidecar transport lock poisoned")?
-            .send_recv(request, timeout)?;
+            .map_err(|_| CvError::from("sidecar transport lock poisoned"))
+            .and_then(|mut transport| transport.send_recv(request, timeout))
+        {
+            Ok(resp) => {
+                self.consecutive_timeouts = 0;
+                resp
+            }
+            Err(error) => {
+                self.record_transport_error(&error);
+                return Err(error);
+            }
+        };
         self.check_response(&response)?;
         Ok(response)
     }
@@ -359,11 +509,10 @@ impl SidecarClient {
     /// frame will measure, not the raw display size.
     pub fn start_stream(
         &mut self,
+        app: &crate::ProfileApp,
         adb: &crate::adb::Adb,
         jar_path: &Path,
-        max_size: u32,
-        bit_rate: u32,
-        max_fps: u32,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(u32, u32), CvError> {
         self.stream = None;
         let mode = self
@@ -376,11 +525,14 @@ impl SidecarClient {
             serde_json::json!({
                 "adbPath": adb.path().to_string_lossy(),
                 "jarPath": jar_path.to_string_lossy(),
-                "maxSize": max_size,
-                "bitRate": bit_rate,
-                "maxFps": max_fps,
+                "maxSize": STREAM_MAX_SIZE,
+                "bitRate": STREAM_BIT_RATE,
+                "maxFps": STREAM_MAX_FPS,
                 "displayId": adb.display_id(),
+                "emulatorName": adb.emulator_name(),
+                "mashVersion": app.package_info().version.to_string(),
                 "control": crate::touch::scrcpy_enabled(mode),
+                "confirmRetry": cancel.is_some(),
             }),
         )?;
         if let Some(s) = adb.serial() {
@@ -388,10 +540,32 @@ impl SidecarClient {
                 obj.insert("serial".into(), serde_json::Value::String(s.to_string()));
             }
         }
-        let resp = self.send_recv_with_timeout(&req, Duration::from_secs(45))?;
+        // The sidecar bounds each of its two attempts and runs short diagnostics
+        // after cleanup. Leave time for both before expiring the IPC request.
+        let resp = self
+            .transport
+            .lock()
+            .map_err(|_| "sidecar transport lock poisoned")?
+            .send_recv_with_retry_gate(&req, Duration::from_secs(110), cancel);
+        let resp = match resp {
+            Ok(resp) => resp,
+            Err(error) => {
+                self.healthy = false;
+                if !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    log_stream_start_without_sidecar_diagnostics(app, adb, &req, &error.to_string());
+                }
+                return Err(error);
+            }
+        };
+        self.check_response(&resp)?;
         if !resp["ok"].as_bool().unwrap_or(false) {
             let err = resp["error"].as_str().unwrap_or("unknown error");
-            return Err(format!("start_stream failed: {err}").into());
+            if resp["diagnosticsLogged"].as_bool() != Some(true)
+                && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                log_stream_start_without_sidecar_diagnostics(app, adb, &req, err);
+            }
+            return Err(err.to_owned().into());
         }
         if let Err(error) = validate_stream_display(&resp, adb.display_id()) {
             let _ = self.stop_stream();
@@ -414,9 +588,11 @@ impl SidecarClient {
                 .map(|serial| (serial.to_string(), adb.display_id())),
             control_mode: mode,
             control,
+            last_frame_id: None,
         });
         self.recognition_context["stream"] = serde_json::json!({"width": w, "height": h,
-            "maxSize": max_size, "bitRate": bit_rate, "maxFps": max_fps, "displayId": adb.display_id()});
+            "maxSize": STREAM_MAX_SIZE, "bitRate": STREAM_BIT_RATE,
+            "maxFps": STREAM_MAX_FPS, "displayId": adb.display_id()});
         Ok((w, h))
     }
 
@@ -481,6 +657,9 @@ impl SidecarClient {
     pub fn stop_stream(&mut self) -> Result<(), CvError> {
         let req = request(SidecarCommand::StopStream, serde_json::json!({}))?;
         let resp = self.send_recv(&req)?;
+        if resp["running"].as_bool() == Some(false) {
+            self.stream = None;
+        }
         if !resp["ok"].as_bool().unwrap_or(false) {
             let err = resp["error"].as_str().unwrap_or("unknown error");
             return Err(format!("stop_stream failed: {err}").into());
@@ -529,6 +708,75 @@ impl SidecarClient {
         Ok(base64::engine::general_purpose::STANDARD
             .decode(b64)
             .map_err(|e| format!("invalid base64 in jpegB64: {e}"))?)
+    }
+
+    /// Save the latest live decoded stream frame directly as a lossless PNG to
+    /// `output_path` without transferring megabytes of base64 over stdio.
+    ///
+    /// Enforces stream liveness (`requireLive: true`) and optionally requires a
+    /// frame strictly newer than the last captured `frameId` (`require_newer`),
+    /// always returning the exact encoded snapshot dimensions.
+    pub(crate) fn save_stream_frame_png_checked(
+        &mut self,
+        output_path: &Path,
+        wait_seconds: f64,
+        require_newer: bool,
+    ) -> Result<StreamFrameSaveOutcome, CvError> {
+        let mut payload = serde_json::json!({
+            "format": "png",
+            "waitSeconds": wait_seconds,
+            "requireLive": true,
+            "outputPath": output_path.to_string_lossy(),
+        });
+        if require_newer {
+            if let Some(prev_id) = self.stream.as_ref().and_then(|s| s.last_frame_id) {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("afterFrameId".into(), serde_json::json!(prev_id));
+                }
+            }
+        }
+        let req = request(SidecarCommand::GetFrame, payload)?;
+        let resp = self.send_recv(&req)?;
+        if !resp["ok"].as_bool().unwrap_or(false) {
+            let err = resp["error"].as_str().unwrap_or("unknown error").to_string();
+            let stream_alive = resp["streamAlive"].as_bool();
+            if require_newer && stream_alive == Some(true) {
+                return Ok(StreamFrameSaveOutcome::StaticScreenNoNewerFrame);
+            }
+            if stream_alive == Some(false) || err.contains("stream not started") {
+                self.stream = None;
+            }
+            return Ok(StreamFrameSaveOutcome::StreamDead(err));
+        }
+        if let (Some(stream), Some(frame_id)) =
+            (self.stream.as_mut(), resp["frameId"].as_u64())
+        {
+            stream.last_frame_id = Some(frame_id);
+        }
+        let width = resp["width"].as_u64().unwrap_or(0) as u32;
+        let height = resp["height"].as_u64().unwrap_or(0) as u32;
+        if resp["written"].as_bool() == Some(true) {
+            if width == 0 || height == 0 {
+                return Err("get_frame returned invalid dimensions".into());
+            }
+            return Ok(StreamFrameSaveOutcome::Saved {
+                size: (width, height),
+            });
+        }
+        let b64 = resp["pngB64"]
+            .as_str()
+            .ok_or_else(|| "get_frame missing pngB64".to_string())?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| format!("invalid base64 in pngB64: {e}"))?;
+        let size = png::Decoder::new(bytes.as_slice())
+            .read_info()
+            .map_err(|e| format!("failed to decode stream frame dimensions: {e}"))?
+            .info()
+            .size();
+        std::fs::write(output_path, &bytes)
+            .map_err(|e| format!("failed to write stream frame: {e}"))?;
+        Ok(StreamFrameSaveOutcome::Saved { size })
     }
 
     /// Return the latest decoded frame as a lossless PNG byte buffer.
@@ -606,6 +854,131 @@ impl SidecarClient {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleReapStep {
+    Evicted,
+    Reschedule(Duration),
+    Done,
+}
+
+/// Evaluate whether the cached sidecar owned by `watcher_id` has been idle for
+/// `idle_timeout` without an active stream. Always shuts down evicted clients
+/// outside the cache lock.
+fn step_idle_hibernation(
+    cache: &Mutex<Option<SidecarClient>>,
+    watcher_id: u64,
+    idle_timeout: Duration,
+) -> IdleReapStep {
+    let mut evicted = None;
+    let step = {
+        let mut guard = cache.lock_or_recover();
+        let Some(client) = guard.as_ref() else {
+            return IdleReapStep::Done;
+        };
+        if client.hibernation_watcher_id.load(Ordering::Acquire) != watcher_id {
+            return IdleReapStep::Done;
+        }
+        if client.stream_size().is_some() {
+            // Active stream: stop watching until disconnect re-arms hibernation.
+            return IdleReapStep::Done;
+        }
+        let elapsed = client.idle_elapsed();
+        if elapsed >= idle_timeout {
+            evicted = guard.take();
+            IdleReapStep::Evicted
+        } else {
+            IdleReapStep::Reschedule(idle_timeout.saturating_sub(elapsed))
+        }
+    };
+    if let Some(client) = evicted {
+        eprintln!("[mash-cv] hibernating idle cached sidecar after inactivity timeout");
+        drop(client);
+        crate::commands::catalog::evict_idle_catalogs();
+    }
+    step
+}
+
+/// Arm (or re-arm) a self-rescheduling idle hibernation watcher for whichever
+/// healthy, stream-less client currently resides in `cache`.
+///
+/// Covers:
+/// - Runner / CN workflows returning a client to cache;
+/// - In-place cached debug commands extending activity via `touch_activity()`;
+/// - `debug_stream_disconnect` / `stop_debug_stream` turning a live stream idle.
+pub(crate) fn arm_idle_hibernation(
+    cache: &Arc<Mutex<Option<SidecarClient>>>,
+    idle_timeout: Duration,
+) {
+    if idle_timeout.is_zero() {
+        return;
+    }
+    let watcher_id = {
+        let guard = cache.lock_or_recover();
+        let Some(client) = guard.as_ref() else {
+            return;
+        };
+        if !client.is_healthy() || client.stream_size().is_some() {
+            return;
+        }
+        client.touch_activity();
+        client.claim_hibernation_watcher()
+    };
+    let weak_cache = Arc::downgrade(cache);
+    let task = async move {
+        let mut wait = idle_timeout;
+        loop {
+            tokio::time::sleep(wait).await;
+            let Some(strong) = weak_cache.upgrade() else {
+                break;
+            };
+            let outcome = tokio::task::spawn_blocking(move || {
+                step_idle_hibernation(&strong, watcher_id, idle_timeout)
+            })
+            .await
+            .unwrap_or(IdleReapStep::Done);
+            match outcome {
+                IdleReapStep::Reschedule(remaining) => {
+                    wait = remaining.max(Duration::from_millis(50));
+                }
+                IdleReapStep::Evicted | IdleReapStep::Done => break,
+            }
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(task);
+    } else {
+        tauri::async_runtime::spawn(task);
+    }
+}
+
+/// Evict and shut down a cached idle sidecar ONLY when its monotonic
+/// `idle_token` still matches `expected_token` and no live stream is active.
+/// Always drops/shuts down the process outside the cache lock.
+#[cfg(test)]
+pub(crate) fn reap_cached_sidecar_if_idle(
+    cache: &Mutex<Option<SidecarClient>>,
+    expected_token: u64,
+) -> bool {
+    let evicted = {
+        let mut guard = cache.lock_or_recover();
+        let should_evict = guard
+            .as_ref()
+            .is_some_and(|client| client.idle_token() == expected_token && client.stream_size().is_none());
+        if should_evict {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    if let Some(client) = evicted {
+        eprintln!("[mash-cv] hibernating idle cached sidecar after inactivity timeout");
+        drop(client);
+        true
+    } else {
+        false
+    }
+}
+
 fn validate_stream_display(response: &serde_json::Value, display_id: u32) -> Result<(), String> {
     // Old CV code only captures display 0. Never let it silently pair a
     // desktop frame with touches bound to a secondary game display.
@@ -628,148 +1001,4 @@ impl Drop for SidecarClient {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::automation_error::{AutomationError, AutomationResult, AutomationResultExt};
-
-    fn client_without_process() -> SidecarClient {
-        let (_, line_rx) = mpsc::channel();
-        SidecarClient {
-            transport: Arc::new(Mutex::new(SidecarTransport {
-                child: None,
-                line_rx,
-                next_id: 1,
-            })),
-            touch_settings: TouchControlSettingsState::default().0,
-            stream: None,
-            healthy: true,
-            detection_screens: None,
-            diagnostic_supported: false,
-            diagnostic_enabled: false,
-            recognition_context: serde_json::json!({}),
-            recognition_device: serde_json::json!({}),
-        }
-    }
-
-    #[test]
-    fn secondary_display_requires_acknowledgement_from_cv_code() {
-        assert!(validate_stream_display(&serde_json::json!({"displayId": 2}), 2).is_ok());
-        assert!(validate_stream_display(&serde_json::json!({"displayId": 0}), 2).is_err());
-        assert!(validate_stream_display(&serde_json::json!({}), 2).is_err());
-        assert!(validate_stream_display(&serde_json::json!({}), 0).is_ok());
-    }
-
-    #[test]
-    fn unstarted_client_has_no_stream_size_or_reusable_session() {
-        let client = client_without_process();
-        assert_eq!(client.stream_size(), None);
-        assert!(client.matching_stream(Some("device"), 0).is_none());
-        assert!(!client.stream_matches_device(None, 0));
-    }
-
-    #[test]
-    fn cached_video_only_stream_is_only_reused_for_same_device_and_display() {
-        let mut client = client_without_process();
-        client.stream = Some(StreamSession {
-            size: (1920, 1080),
-            device: Some(("emulator-5554".into(), 2)),
-            control_mode: TouchControlMode::Scrcpy,
-            control: None,
-        });
-        assert_eq!(client.stream_size(), Some((1920, 1080)));
-        assert!(client
-            .matching_stream(Some("emulator-5554"), 2)
-            .unwrap()
-            .control
-            .is_none());
-        assert!(client.stream_matches_device(Some("emulator-5554"), 2));
-        assert!(!client.stream_matches_device(Some("emulator-5554"), 0));
-        assert!(!client.stream_matches_device(Some("emulator-5556"), 2));
-        assert!(!client.stream_matches_device(None, 2));
-        client.stream.as_mut().unwrap().device = None;
-        assert!(!client.stream_matches_device(Some("emulator-5554"), 2));
-        assert!(!client.stream_matches_device(None, 2));
-    }
-
-    #[test]
-    fn failed_stop_retains_the_whole_session_until_shutdown_can_retry() {
-        let mut client = client_without_process();
-        let response = serde_json::json!({
-            "width": 1920, "height": 1080,
-            "control": {"version": 1, "streamId": "session"}
-        });
-        client.stream = Some(StreamSession {
-            size: (1920, 1080),
-            device: Some(("device".into(), 2)),
-            control_mode: TouchControlMode::Scrcpy,
-            control: ScrcpyControl::from_stream_response(client.transport.clone(), &response),
-        });
-
-        // Without a child process, stop cannot be acknowledged by the sidecar.
-        assert!(client.stop_stream().is_err());
-
-        assert_eq!(client.stream_size(), Some((1920, 1080)));
-        assert!(client.stream_matches_device(Some("device"), 2));
-        assert!(client
-            .matching_stream(Some("device"), 2)
-            .unwrap()
-            .control
-            .is_some());
-    }
-
-    #[test]
-    fn changing_control_mode_requires_a_new_stream_even_for_the_same_device() {
-        let mut client = client_without_process();
-        client.stream = Some(StreamSession {
-            size: (1920, 1080),
-            device: Some(("device".into(), 0)),
-            control_mode: TouchControlMode::Scrcpy,
-            control: None,
-        });
-        assert!(client.stream_matches_device(Some("device"), 0));
-        client.touch_settings.lock().unwrap().mode = TouchControlMode::Adb;
-        assert!(!client.stream_matches_device(Some("device"), 0));
-        client.stream.as_mut().unwrap().control_mode = TouchControlMode::Adb;
-        assert!(client.stream_matches_device(Some("device"), 0));
-    }
-
-    #[test]
-    fn template_failure_exits_before_fallback_or_action_and_discards_client() {
-        let mut client = client_without_process();
-        let response = serde_json::json!({
-            "errorCode": "template_load_failed",
-            "templateKey": "battle/attack",
-            "templatePath": "/tmp/attack.png",
-            "error": "template load failed: battle/attack (/tmp/attack.png)"
-        });
-        let mut acted = false;
-        let result: AutomationResult<()> = (|| {
-            // A normal recognition error may reach the existing fallback;
-            // a template failure must escape it and the enclosing step.
-            let _ = client.check_response(&response).recoverable()?.ok();
-            acted = true;
-            Ok(())
-        })();
-        assert!(
-            matches!(result, Err(AutomationError::Cv(CvError::TemplateLoad { ref key, ref path, .. }))
-            if key.as_deref() == Some("battle/attack") && path.as_deref() == Some("/tmp/attack.png"))
-        );
-        assert!(!acted);
-        assert!(!client.is_healthy());
-        let cache = Mutex::new(None);
-        client.return_to_cache(Some(&cache));
-        assert!(cache.lock().unwrap().is_none());
-    }
-
-    #[test]
-    fn ordinary_recognition_response_keeps_client_healthy() {
-        let mut client = client_without_process();
-        for response in [
-            serde_json::json!({"found": false, "score": 0.1}),
-            serde_json::json!({"error": "frame unavailable"}),
-        ] {
-            assert!(client.check_response(&response).is_ok());
-            assert!(client.is_healthy());
-        }
-    }
-}
+mod tests;

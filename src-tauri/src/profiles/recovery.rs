@@ -26,7 +26,7 @@ pub(crate) fn show(app: &tauri::AppHandle, error: String) -> Result<(), String> 
         LABEL,
         WebviewUrl::App("index.html#startup-recovery".into()),
     )
-    .title("Mash · 账号恢复")
+    .title("达·芬奇工房 · 账号恢复")
     .inner_size(480.0, 420.0)
     .min_inner_size(360.0, 280.0)
     .build()

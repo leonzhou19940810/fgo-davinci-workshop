@@ -1,0 +1,142 @@
+
+.grand-card-strategy-section {
+  min-height: 0;
+  padding: 0;
+}
+
+.grand-strategy-summary {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--gray-12);
+  width: 100%;
+  min-height: 58px;
+  padding: 0 18px;
+  display: grid;
+  grid-template-columns: 24px max-content minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+
+.grand-strategy-chevron {
+  display: inline-grid;
+  place-items: center;
+  color: var(--gray-11);
+}
+
+.grand-strategy-title {
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.grand-strategy-body {
+  border-top: 1px solid var(--gray-6);
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.grand-rule-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.grand-rule-row {
+  min-height: 94px;
+  display: grid;
+  grid-template-columns: 22px auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--gray-6);
+  border-radius: var(--radius-3);
+  background: var(--gray-1);
+  cursor: grab;
+}
+
+.grand-rule-row.dragging {
+  opacity: 0.72;
+  cursor: grabbing;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.16);
+}
+
+.grand-rule-cards {
+  display: grid;
+  grid-template-columns: repeat(3, 70px);
+  gap: 10px;
+  align-items: center;
+}
+
+.grand-rule-row-spacer {
+  min-width: 0;
+}
+
+.grand-rule-card {
+  appearance: none;
+  width: 70px;
+  height: 78px;
+  border: 1px solid var(--gray-7);
+  border-radius: var(--radius-3);
+  background: var(--gray-3);
+  background-position: center;
+  background-size: 152% auto;
+  background-repeat: no-repeat;
+  color: var(--gray-12);
+  display: grid;
+  grid-template-rows: 1fr auto;
+  justify-items: center;
+  align-items: center;
+  gap: 4px;
+  padding: 6px;
+  cursor: pointer;
+}
+
+.grand-rule-card.invalid {
+  border-color: var(--red-8);
+  box-shadow: inset 0 0 0 1px var(--red-8);
+}
+
+.grand-rule-card-empty {
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--gray-8);
+  border-radius: var(--radius-2);
+  display: inline-grid;
+  place-items: center;
+  color: var(--gray-10);
+  font-size: 20px;
+  line-height: 1;
+}
+
+.grand-rule-card-grand {
+  width: 14px;
+  height: 14px;
+  border: 1px solid var(--amber-11);
+  border-radius: 0;
+  background: transparent;
+  transform: rotate(45deg);
+}
+
+.grand-rule-card-face {
+  align-self: center;
+}
+
+.grand-rule-card-meta {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  gap: 4px;
+  color: var(--gray-12);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.grand-rule-card-meta.warning {
+  justify-content: space-between;
+}

@@ -1,5 +1,6 @@
 //! Support-list OCR and craft-essence verification debug command.
 
+use crate::sync_util::MutexExt;
 use super::*;
 use crate::commands::catalog::ce_card_path;
 
@@ -131,7 +132,7 @@ pub fn debug_find_supports(
         &ce_enhancement_handle_state,
         &friend_point_summon_handle_state,
     )?;
-    let recognition_settings = *recognition_settings_state.lock().unwrap();
+    let recognition_settings = *recognition_settings_state.lock_or_recover();
     let support_ce_threshold = recognition_settings.support_ce_threshold;
     let support_ce_full_gate_threshold = recognition_settings.support_ce_full_gate_threshold;
     let support_mlb_icon_threshold = recognition_settings.support_mlb_icon_threshold;
@@ -185,7 +186,7 @@ pub fn debug_find_supports(
             .and_then(|id| resolve_ce_assets_dir(&app).map(|dir| ce_card_path(&dir, id)))
     });
 
-    let mut guard = debug_state.0.lock().unwrap();
+    let mut guard = debug_state.0.lock_or_recover();
     let client = guard
         .as_mut()
         .ok_or_else(|| "debug sidecar not initialized".to_string())?;

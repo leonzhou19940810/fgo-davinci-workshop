@@ -1,0 +1,541 @@
+"""CN story / Main Interlude quest list recognition tests across resolutions."""
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+from mash_cv.cn_free_quest import _template
+from mash_cv.cn_story_quest import read_cn_story_list
+
+FREE_DATA = Path(__file__).with_name("test_data") / "cn_free_quest"
+INTERLUDE_CN_DATA = Path(__file__).with_name("test_data") / "screenshots" / "interlude-cn"
+
+
+def _load(path: Path, size=(1920, 1080)):
+    img = cv2.imread(str(path))
+    assert img is not None, f"missing fixture: {path}"
+    return cv2.resize(img, size, interpolation=cv2.INTER_AREA)
+
+
+def _frag(text: str, x: float, y: float, w: float = 0.06, h: float = 0.032, conf: float = 0.99):
+    return {
+        "text": text,
+        "ocrConfidence": conf,
+        "region": {"x": x, "y": y, "w": w, "h": h},
+    }
+
+
+def _row_mock_recognizer(rows_by_top: dict[int, list[dict]], digit_reply: list[dict] | None = None):
+    def recognize(_img, region):
+        # Tight digit crop re-read for yellow zero ("APO").
+        if region["w"] < 0.10:
+            return {"fragments": digit_reply or []}
+        row_top = round(region["y"] * 1080)
+        closest = min(rows_by_top.keys(), key=lambda top: abs(top - row_top))
+        if abs(closest - row_top) <= 30:
+            return {"fragments": rows_by_top[closest]}
+        return {"fragments": []}
+
+    return recognize
+
+
+@pytest.mark.parametrize("size", [(1920, 1080), (1280, 720), (2560, 1440)])
+def test_free_quest_cards_are_flagged_and_never_treated_as_story(size):
+    img = _load(FREE_DATA / "oc3-pending.png", size)
+    rec = _row_mock_recognizer(
+        {
+            184: [
+                _frag("幻想巡游", 0.608, 0.192),
+                _frag("Free", 0.498, 0.197, 0.09, 0.09),
+                _frag("Quest", 0.505, 0.262, 0.09, 0.06),
+                _frag("APO", 0.613, 0.292, 0.037, 0.036, conf=0.974),
+                _frag("首次报酬", 0.863, 0.224),
+            ]
+        },
+        digit_reply=[_frag("0", 0.638, 0.292, 0.02, 0.036, conf=0.989)],
+    )
+    view = read_cn_story_list(img, rec)
+    assert len(view["rows"]) == 1
+    row = view["rows"][0]
+    assert row["title"] == "幻想巡游"
+    assert row["isFreeQuest"] is True
+    assert row["ap"] == 0
+    assert (row["progress"], row["total"]) == (0, 2)
+
+
+@pytest.mark.parametrize("size", [(1920, 1080), (1280, 720), (2560, 1440)])
+def test_restricted_story_list_reads_variable_phases_zero_ap_and_restriction(size):
+    img = _load(INTERLUDE_CN_DATA / "restricted-list.jpg", size)
+    rec = _row_mock_recognizer(
+        {
+            167: [
+                _frag("虽然只是如果", 0.608, 0.176),
+                _frag("APO", 0.613, 0.277, 0.037, 0.035, conf=0.982),
+            ],
+            448: [
+                _frag("午后迦勒底畅所欲言雏罂", 0.607, 0.436),
+                _frag("APO", 0.613, 0.536, 0.038, 0.036, conf=0.982),
+                _frag("编制需符合要求", 0.498, 0.558, 0.10, 0.031, conf=1.0),
+            ],
+            730: [
+                _frag("绳锯木断，水滴石穿", 0.607, 0.697),
+                _frag("APO", 0.613, 0.797, 0.038, 0.036, conf=0.981),
+            ],
+        },
+        digit_reply=[
+            _frag("0", 0.638, 0.277, 0.02, 0.035, conf=0.981),
+            _frag("0", 0.638, 0.536, 0.02, 0.036, conf=0.981),
+            _frag("0", 0.638, 0.797, 0.02, 0.036, conf=0.981),
+        ],
+    )
+    view = read_cn_story_list(img, rec)
+    assert len(view["rows"]) == 3
+    assert [(r["progress"], r["total"]) for r in view["rows"]] == [(0, 1), (0, 3), (0, 2)]
+    assert [r["restricted"] for r in view["rows"]] == [False, True, False]
+    assert [r["isFreeQuest"] for r in view["rows"]] == [False, False, False]
+    assert [r["ap"] for r in view["rows"]] == [0, 0, 0]
+    assert [r["cleared"] for r in view["rows"]] == [False, False, False]
+
+
+@pytest.mark.parametrize("size", [(1920, 1080), (1280, 720), (2560, 1440)])
+def test_mixed_map_separates_in_progress_story_row_from_completed_free_quest(size):
+    img = _load(INTERLUDE_CN_DATA / "returned.jpg", size)
+    rec = _row_mock_recognizer(
+        {
+            175: [
+                _frag("战斗的理由", 0.607, 0.182),
+                _frag("APO", 0.613, 0.283, 0.039, 0.036, conf=0.989),
+            ],
+            456: [
+                _frag("宅邸残迹", 0.607, 0.443),
+                _frag("自由关卡", 0.612, 0.488, 0.047, 0.024, conf=1.0),
+                _frag("AP3", 0.613, 0.544, 0.039, 0.036, conf=1.0),
+                _frag("已获取", 0.860, 0.518, 0.064, 0.049, conf=0.996),
+                _frag("-完成-", 0.509, 0.590, 0.082, 0.051, conf=0.934),
+            ],
+        },
+        digit_reply=[_frag("0", 0.638, 0.283, 0.02, 0.036, conf=0.978)],
+    )
+    view = read_cn_story_list(img, rec)
+    assert len(view["rows"]) == 2
+    story, free = view["rows"]
+    assert story["title"] == "战斗的理由"
+    assert story["isFreeQuest"] is False
+    assert story["ap"] == 0
+    assert (story["progress"], story["total"]) == (1, 2)
+    assert story["cleared"] is False
+
+    assert free["title"] == "宅邸残迹"
+    assert free["isFreeQuest"] is True
+    assert free["ap"] == 3
+    assert free["cleared"] is True
+
+
+@pytest.mark.parametrize("size", [(1920, 1080), (1280, 720), (2560, 1440)])
+def test_five_phase_and_six_phase_story_rows_and_main_quest_label(size):
+    img = _load(INTERLUDE_CN_DATA / "mixed-list.jpg", (1920, 1080))
+    # Paint a 6th arrow and fill the first 2 arrows blue on the 5-phase top row (y=347).
+    arrow = _template("arrow")
+    h, w = arrow.shape[:2]
+    gray = cv2.cvtColor(arrow, cv2.COLOR_BGR2GRAY)
+    mask = (gray > 65) & (gray < 170) & (np.ptp(arrow.astype(np.int16), axis=2) < 28)
+    sixth_x = round(1355 + 5 * 39.3)
+    img[347 : 347 + h, sixth_x : sixth_x + w] = arrow
+    for idx in (0, 1):
+        ax = round(1355 + idx * 39.3)
+        img[347 : 347 + h, ax : ax + w][mask] = (220, 175, 65)
+
+    resized = cv2.resize(img, size, interpolation=cv2.INTER_AREA)
+    rec = _row_mock_recognizer(
+        {
+            227: [
+                _frag("第3节 Beach Area", 0.607, 0.232),
+                _frag("Main", 0.505, 0.240),
+                _frag("Quest", 0.505, 0.295),
+                _frag("战斗前编队", 0.660, 0.295),
+                _frag("AP 0", 0.613, 0.335, 0.039, 0.036, conf=0.99),
+            ],
+            790: [
+                _frag("第4节 终幕", 0.607, 0.752),
+                _frag("AP 5", 0.613, 0.855, 0.039, 0.036, conf=0.99),
+            ],
+        }
+    )
+    view = read_cn_story_list(resized, rec)
+    assert len(view["rows"]) == 2
+    first, second = view["rows"]
+    assert first["isFreeQuest"] is False  # Bare "Quest" from "Main Quest" must NOT flag Free Quest.
+    assert first["preBattleFormation"] is True
+    assert first["ap"] == 0
+    assert (first["progress"], first["total"]) == (2, 6)
+    assert first["cleared"] is False
+
+    assert second["ap"] == 5
+    assert (second["progress"], second["total"]) == (0, 1)
+
+
+def test_ambiguous_apo_without_confirmed_zero_digit_never_guesses_zero():
+    img = _load(INTERLUDE_CN_DATA / "restricted-list.jpg")
+    rec = _row_mock_recognizer(
+        {
+            167: [
+                _frag("第1节", 0.608, 0.176),
+                _frag("APO", 0.613, 0.277, 0.037, 0.035, conf=0.982),
+            ],
+            448: [
+                _frag("第2节", 0.607, 0.436),
+                _frag("APO", 0.613, 0.536, 0.038, 0.036, conf=0.982),
+            ],
+            730: [
+                _frag("第3节", 0.607, 0.697),
+                _frag("风暴罐", 0.613, 0.797, 0.050, 0.036, conf=0.99),
+            ],
+        },
+        # Empty / low-confidence digit re-read must keep AP as None, never 0.
+        digit_reply=[_frag("0", 0.638, 0.277, 0.02, 0.035, conf=0.80)],
+    )
+    view = read_cn_story_list(img, rec)
+    assert [r["ap"] for r in view["rows"]] == [None, None, None]
+
+
+def test_conflicting_reward_and_clear_markers_remain_unknown():
+    img = _load(INTERLUDE_CN_DATA / "restricted-list.jpg")
+    rec = _row_mock_recognizer(
+        {
+            167: [
+                _frag("第1节", 0.608, 0.176),
+                _frag("AP 0", 0.613, 0.277, 0.037, 0.035, conf=0.99),
+                _frag("首次报酬", 0.860, 0.220, 0.06, 0.032, conf=0.99),
+                _frag("完成", 0.510, 0.340, 0.07, 0.032, conf=0.99),
+            ],
+            448: [],
+            730: [],
+        }
+    )
+    view = read_cn_story_list(img, rec)
+    assert view["rows"][0]["cleared"] is None
+
+
+def test_find_cn_map_next_marker_detects_gold_silhouette_across_resolutions():
+    from mash_cv.cn_story_quest import _cn_map_next_mask, find_cn_map_next_marker
+
+    tmpl = _cn_map_next_mask()
+    canvas = np.full((1080, 1920, 3), (120, 110, 95), dtype=np.uint8)
+    # Paint the exact gold-yellow silhouette (BGR for HSV H≈25, S≈230, V≈250) at (x=880, y=260).
+    h, w = tmpl.shape[:2]
+    y0, x0 = 260, 880
+    roi = canvas[y0 : y0 + h, x0 : x0 + w]
+    roi[tmpl > 0] = (30, 210, 250)
+
+    for size in [(1280, 720), (1920, 1080), (2560, 1440)]:
+        scaled = cv2.resize(canvas, size, interpolation=cv2.INTER_AREA)
+        result = find_cn_map_next_marker(scaled)
+        assert result["found"] is True, f"missed at {size}: {result}"
+        assert result["score"] >= 0.85
+        assert abs(result["tapX"] - (x0 + w / 2) / 1920) < 0.01
+        assert 0.43 <= result["tapY"] <= 0.48
+
+    blank = np.full((1080, 1920, 3), (120, 110, 95), dtype=np.uint8)
+    assert find_cn_map_next_marker(blank)["found"] is False
+
+
+@pytest.mark.parametrize("size", [(1920, 1080), (1280, 720), (2560, 1440)])
+def test_tinted_event_story_arrows_and_support_only_badge(size):
+    img = _load(INTERLUDE_CN_DATA / "mixed-list.jpg", (1920, 1080))
+    # Simulate a lavender Event Quest card (like OC3 / Dubai Main Interlude):
+    # first 2 arrows filled cyan-blue, remaining 3 arrows lavender-tinted gray.
+    arrow = _template("arrow")
+    h, w = arrow.shape[:2]
+    gray = cv2.cvtColor(arrow, cv2.COLOR_BGR2GRAY)
+    mask = (gray > 65) & (gray < 170) & (np.ptp(arrow.astype(np.int16), axis=2) < 28)
+    for idx in (0, 1):
+        ax = round(1355 + idx * 39.3)
+        img[347 : 347 + h, ax : ax + w][mask] = (248, 170, 82)
+    for idx in (2, 3, 4):
+        ax = round(1355 + idx * 39.3)
+        img[347 : 347 + h, ax : ax + w][mask] = (149, 114, 122)
+
+    resized = cv2.resize(img, size, interpolation=cv2.INTER_AREA)
+    rec = _row_mock_recognizer(
+        {
+            227: [
+                _frag("第1节「 Welcome To Dubai 」", 0.607, 0.232),
+                _frag("Event", 0.611, 0.273, 0.057, 0.020),
+                _frag("Quest", 0.677, 0.274, 0.062, 0.018),
+                _frag("战斗前编队", 0.651, 0.295),
+                _frag("仅限助战可出击", 0.505, 0.355, 0.085, 0.027, conf=1.0),
+                _frag("APO", 0.613, 0.335, 0.037, 0.036, conf=0.99),
+            ],
+            790: [],
+        },
+        digit_reply=[_frag("0", 0.638, 0.335, 0.02, 0.036, conf=0.99)],
+    )
+    view = read_cn_story_list(resized, rec)
+    row = view["rows"][0]
+    assert row["title"] == "第1节「 Welcome To Dubai 」"
+    assert row["ap"] == 0
+    assert (row["progress"], row["total"]) == (2, 5)
+    assert row["cleared"] is False
+    assert row["restricted"] is False
+    assert row["preBattleFormation"] is True
+    assert row["supportOnly"] is True
+    assert "仅限助战可出击" in row["evidence"]
+
+
+def test_yellow_apo_uses_direct_digit_recognizer_and_zero_ap_ribbon_when_detector_empty():
+    img = _load(INTERLUDE_CN_DATA / "mixed-list.jpg", (1920, 1080))
+    # Paint a bright yellow digit patch inside the APO digit crop (row_top=227, y=0.335).
+    y0, x0 = round(0.335 * 1080), round(0.640 * 1920)
+    img[y0 : y0 + 36, x0 : x0 + 26] = (40, 225, 250)
+
+    rec = _row_mock_recognizer(
+        {
+            227: [
+                _frag("第1节「 Welcome To Dubai 」", 0.607, 0.232),
+                _frag("APO", 0.613, 0.335, 0.037, 0.036, conf=0.98),
+            ],
+            790: [],
+        },
+        digit_reply=[],
+    )
+    # Without text_recognizer or zero-AP ribbon, APO remains None (never guessed).
+    assert read_cn_story_list(img, rec)["rows"][0]["ap"] is None
+
+    # With high-confidence direct digit recognition, yellow "0" resolves to 0.
+    view_direct = read_cn_story_list(
+        img, rec, text_recognizer=lambda crops: ([("0", 0.999)], 0.01)
+    )
+    assert view_direct["rows"][0]["ap"] == 0
+
+    # Non-zero direct digit recognition returns the exact non-zero AP (never 0).
+    view_nonzero = read_cn_story_list(
+        img, rec, text_recognizer=lambda crops: ([("20", 0.999)], 0.01)
+    )
+    assert view_nonzero["rows"][0]["ap"] == 20
+
+    # Explicit same-card `消耗AP0` ribbon corroborates `APO` when detector is empty.
+    rec_ribbon = _row_mock_recognizer(
+        {
+            227: [
+                _frag("第1节「 Welcome To Dubai 」", 0.607, 0.232),
+                _frag("APO", 0.613, 0.335, 0.037, 0.036, conf=0.98),
+                _frag("消耗AP0！举办期间11日", 0.733, 0.380, 0.18, 0.03, conf=0.96),
+            ],
+            790: [],
+        },
+        digit_reply=[],
+    )
+    assert read_cn_story_list(img, rec_ribbon)["rows"][0]["ap"] == 0
+
+
+def test_locked_story_row_and_orange_map_spot_badge_detection():
+    from mash_cv.cn_story_quest import find_cn_map_spot_badges
+
+    img = _load(INTERLUDE_CN_DATA / "mixed-list.jpg", (1920, 1080))
+    rec = _row_mock_recognizer(
+        {
+            227: [
+                _frag("主线关卡第3节", 0.607, 0.232),
+                _frag("幸福计数值达500以上后开放", 0.620, 0.285, 0.22, 0.032, conf=1.0),
+                _frag("AP 0", 0.613, 0.335, 0.037, 0.036, conf=0.99),
+            ],
+            790: [],
+        }
+    )
+    row = read_cn_story_list(img, rec)["rows"][0]
+    assert row["locked"] is True
+    assert "未开放" in row["evidence"]
+
+    # Draw a synthetic FGO orange circular spot badge (1) at (1200, 420) + white digit inside.
+    canvas = np.full((1080, 1920, 3), (110, 145, 195), dtype=np.uint8)
+    cv2.circle(canvas, (1200, 420), 30, (255, 255, 255), -1)
+    cv2.circle(canvas, (1200, 420), 27, (30, 105, 240), -1)
+    cv2.putText(canvas, "1", (1190, 434), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 3)
+    # Also draw a bottom-HUD badge inside y > 840 that must be ignored.
+    cv2.circle(canvas, (760, 930), 27, (30, 105, 240), -1)
+    cv2.putText(canvas, "8", (750, 944), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 3)
+
+    badges = find_cn_map_spot_badges(canvas)
+    assert len(badges) == 1
+    assert abs(badges[0]["badgeX"] - 1200 / 1920) < 0.01
+    assert abs(badges[0]["badgeY"] - 420 / 1080) < 0.01
+    assert badges[0]["tapX"] < badges[0]["badgeX"]
+    assert badges[0]["tapY"] > badges[0]["badgeY"]
+
+    # Orange badge next to vivid orange desert sand (e.g. OC3 郊外的沙漠) must stay isolated.
+    desert = np.full((1080, 1920, 3), (75, 140, 225), dtype=np.uint8)
+    cv2.ellipse(desert, (490, 315), (75, 42), 0, 0, 360, (35, 130, 235), -1)
+    cv2.circle(desert, (557, 278), 30, (255, 255, 255), -1)
+    cv2.circle(desert, (557, 278), 27, (25, 100, 245), -1)
+    cv2.putText(desert, "1", (547, 292), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 3)
+    # Dimmer ocean-side badge (e.g. V ~ 208 on 迪拜海滩) must also be detected cleanly.
+    cv2.circle(desert, (900, 420), 30, (255, 255, 255), -1)
+    cv2.circle(desert, (900, 420), 27, (40, 108, 208), -1)
+    cv2.putText(desert, "2", (890, 434), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 3)
+    desert_badges = find_cn_map_spot_badges(desert)
+    assert len(desert_badges) == 2
+    assert abs(desert_badges[0]["badgeX"] - 557 / 1920) < 0.01
+    assert abs(desert_badges[0]["badgeY"] - 278 / 1080) < 0.01
+    assert abs(desert_badges[1]["badgeX"] - 900 / 1920) < 0.01
+    assert abs(desert_badges[1]["badgeY"] - 420 / 1080) < 0.01
+
+
+def test_ooku_zero_ap_item_room_and_strict_ap_guards():
+    img = _load(INTERLUDE_CN_DATA / "mixed-list.jpg", (1920, 1080))
+
+    def ooku_recognizer(row_frags, *, header_frags=None, tight_cost_frags=None):
+        def rec(_image, region):
+            if region["x"] >= 0.85 and region["y"] <= 0.02:
+                return {"fragments": header_frags or []}
+            if region["x"] >= 0.58 and region["w"] <= 0.16:
+                return {"fragments": tight_cost_frags or []}
+            row_top = round(region["y"] * 1080)
+            if abs(row_top - 227) < 40:
+                return {"fragments": row_frags}
+            return {"fragments": []}
+
+        return rec
+
+    ooku_header = [_frag("奥", 0.893, 0.032, 0.07, 0.096, conf=0.89)]
+    ooku_tight_cost = [
+        _frag("消耗", 0.611, 0.295, 0.028, 0.025, conf=0.999),
+        _frag("失败时无消耗", 0.639, 0.295, 0.069, 0.028, conf=0.992),
+        _frag("1", 0.630, 0.330, 0.018, 0.037, conf=0.999),
+    ]
+
+    # Positive Ooku lantern corridor: top-right `奥` + tight cost `失败时无消耗` + `1`, zero AP/KP.
+    rec_ooku = ooku_recognizer(
+        [
+            _frag("冰冷的走廊", 0.608, 0.232),
+            _frag("消耗失败时无消耗", 0.611, 0.295, 0.12, 0.025, conf=0.98),
+            _frag("只能选择3骑出击", 0.493, 0.355, 0.11, 0.028, conf=1.0),
+        ],
+        header_frags=ooku_header,
+        tight_cost_frags=ooku_tight_cost,
+    )
+    row = read_cn_story_list(img, rec_ooku)["rows"][0]
+    assert row["ap"] == 0
+    assert row["restricted"] is True
+
+    # Codex blocking counterexample 1: low-confidence (0.87) AP40 alongside 0.98 失败时无消耗 MUST stay None.
+    rec_low_conf_ap40 = ooku_recognizer(
+        [
+            _frag("某消耗关卡", 0.608, 0.232),
+            _frag("消耗失败时无消耗", 0.611, 0.295, 0.12, 0.025, conf=0.98),
+            _frag("AP40", 0.613, 0.335, 0.05, 0.036, conf=0.87),
+        ],
+        header_frags=ooku_header,
+        tight_cost_frags=ooku_tight_cost,
+    )
+    assert read_cn_story_list(img, rec_low_conf_ap40)["rows"][0]["ap"] is None
+
+    # Codex blocking counterexample 2: low-confidence (0.87) KP alongside 0.98 失败时无消耗 MUST stay None.
+    rec_low_conf_kp = ooku_recognizer(
+        [
+            _frag("某KP关卡", 0.608, 0.232),
+            _frag("消耗失败时无消耗", 0.611, 0.295, 0.12, 0.025, conf=0.98),
+            _frag("KP", 0.613, 0.335, 0.05, 0.036, conf=0.87),
+        ],
+        header_frags=ooku_header,
+        tight_cost_frags=ooku_tight_cost,
+    )
+    assert read_cn_story_list(img, rec_low_conf_kp)["rows"][0]["ap"] is None
+
+    # Codex Round-2 counterexamples: spaced/split low-confidence `A P 40`, `K P`,
+    # split `["A", "P", "40"]`, split `["K", "P"]`, and `AP 1` inside tight cost MUST stay None.
+    for spaced_case in (
+        [_frag("A P 40", 0.613, 0.335, 0.07, 0.036, conf=0.87)],
+        [_frag("K P", 0.613, 0.335, 0.05, 0.036, conf=0.87)],
+        [
+            _frag("A", 0.610, 0.335, 0.018, 0.036, conf=0.87),
+            _frag("P", 0.630, 0.335, 0.018, 0.036, conf=0.87),
+            _frag("40", 0.652, 0.335, 0.025, 0.036, conf=0.87),
+        ],
+        [
+            _frag("K", 0.610, 0.335, 0.018, 0.036, conf=0.87),
+            _frag("P", 0.630, 0.335, 0.018, 0.036, conf=0.87),
+        ],
+    ):
+        rec_spaced = ooku_recognizer(
+            [
+                _frag("某消耗关卡", 0.608, 0.232),
+                _frag("消耗失败时无消耗", 0.611, 0.295, 0.12, 0.025, conf=0.98),
+                *spaced_case,
+            ],
+            header_frags=ooku_header,
+            tight_cost_frags=ooku_tight_cost,
+        )
+        assert read_cn_story_list(img, rec_spaced)["rows"][0]["ap"] is None
+
+    # Tight cost pill containing an AP 1 indicator (ASCII letters) MUST NOT pass as 0 AP.
+    rec_ap1_tight = ooku_recognizer(
+        [
+            _frag("AP1测试关", 0.608, 0.232),
+            _frag("消耗失败时无消耗", 0.611, 0.295, 0.12, 0.025, conf=0.98),
+        ],
+        header_frags=ooku_header,
+        tight_cost_frags=[
+            _frag("消耗失败时无消耗", 0.611, 0.295, 0.12, 0.025, conf=0.98),
+            _frag("A", 0.605, 0.332, 0.012, 0.030, conf=0.60),
+            _frag("1", 0.636, 0.332, 0.016, 0.036, conf=0.99),
+        ],
+    )
+    assert read_cn_story_list(img, rec_ap1_tight)["rows"][0]["ap"] is None
+
+    # Olympus header (`奥林匹斯`) MUST NOT trigger the Ooku exception.
+    rec_olympus = ooku_recognizer(
+        [
+            _frag("奥林匹斯关卡", 0.608, 0.232),
+            _frag("消耗失败时无消耗", 0.611, 0.295, 0.12, 0.025, conf=0.98),
+        ],
+        header_frags=[_frag("奥林匹斯", 0.88, 0.04, 0.09, 0.05, conf=0.99)],
+        tight_cost_frags=ooku_tight_cost,
+    )
+    assert read_cn_story_list(img, rec_olympus)["rows"][0]["ap"] is None
+
+    # Outside Ooku (missing `奥` header) MUST stay None even with `失败时无消耗` + `1`.
+    rec_non_ooku = ooku_recognizer(
+        [
+            _frag("其他活动道具关", 0.608, 0.232),
+            _frag("消耗失败时无消耗", 0.611, 0.295, 0.12, 0.025, conf=0.98),
+        ],
+        header_frags=[],
+        tight_cost_frags=ooku_tight_cost,
+    )
+    assert read_cn_story_list(img, rec_non_ooku)["rows"][0]["ap"] is None
+
+    # High-confidence AP40, Storm Pod, and Free Quest rows MUST NEVER be read as 0 AP.
+    rec_ap40 = ooku_recognizer(
+        [
+            _frag("某高难关", 0.608, 0.232),
+            _frag("消耗失败时无消耗", 0.611, 0.295, 0.12, 0.025, conf=0.98),
+            _frag("AP 40", 0.613, 0.335, 0.05, 0.036, conf=0.99),
+        ],
+        header_frags=ooku_header,
+        tight_cost_frags=ooku_tight_cost,
+    )
+    assert read_cn_story_list(img, rec_ap40)["rows"][0]["ap"] == 40
+
+    rec_pod = ooku_recognizer(
+        [
+            _frag("白纸化关卡", 0.608, 0.232),
+            _frag("消耗失败时无消耗", 0.611, 0.295, 0.12, 0.025, conf=0.98),
+            _frag("风暴罐", 0.613, 0.335, 0.05, 0.036, conf=0.99),
+        ],
+        header_frags=ooku_header,
+        tight_cost_frags=ooku_tight_cost,
+    )
+    assert read_cn_story_list(img, rec_pod)["rows"][0]["ap"] is None
+
+    rec_free = ooku_recognizer(
+        [
+            _frag("Free Quest", 0.550, 0.232),
+            _frag("消耗失败时无消耗", 0.611, 0.295, 0.12, 0.025, conf=0.98),
+        ],
+        header_frags=ooku_header,
+        tight_cost_frags=ooku_tight_cost,
+    )
+    free_row = read_cn_story_list(img, rec_free)["rows"][0]
+    assert free_row["isFreeQuest"] is True
+    assert free_row["ap"] is None

@@ -1,0 +1,380 @@
+//! Chapter maps, first-clear dependencies and catalog readiness.
+
+use super::*;
+
+pub(crate) const PART2_TO_OC4_CHAPTER_IDS: &[u32] = &[
+    301, 302, 303, 304, 305, 306, 307, 308, 310, 311, 402, 403, 404, 405,
+];
+
+pub(super) fn clean_chapter_label(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(super) fn chapter_display_name(
+    chapter_id: u32,
+    war: &str,
+    long_name: Option<&str>,
+) -> String {
+    let clean_war = clean_chapter_label(war);
+    let clean_long = long_name.map(clean_chapter_label).unwrap_or_default();
+    let base = if !clean_long.is_empty() && clean_long != "-" {
+        clean_long
+    } else if !clean_war.is_empty() && clean_war != "-" {
+        clean_war
+    } else {
+        return format!("章节 {chapter_id}");
+    };
+    match chapter_id {
+        307 if !base.contains("5.5") => format!("第2部 第5.5章 {base}"),
+        310 if !base.contains("6.5") => format!("第2部 第6.5章 {base}"),
+        401 if base.eq_ignore_ascii_case("Ordeal Call") => "白纸化地球（Ordeal Call）".into(),
+        _ => base,
+    }
+}
+
+impl Guide {
+    pub(super) fn map_for_quest(&self, id: u32) -> Option<&ChapterMap> {
+        self.maps
+            .as_ref()?
+            .iter()
+            .find(|m| m.spots.iter().any(|s| s.quests.iter().any(|q| q.id == id)))
+    }
+
+    pub(super) fn chapter_long_names(&self) -> HashMap<u32, String> {
+        let Some(maps) = self.maps.as_ref() else {
+            return HashMap::new();
+        };
+        let qid_to_chapter: HashMap<u32, u32> = self
+            .quests
+            .iter()
+            .filter(|q| q.chapter_id > 0)
+            .map(|q| (q.id, q.chapter_id))
+            .collect();
+        let mut names = HashMap::new();
+        for map in maps {
+            let clean = clean_chapter_label(&map.long_name);
+            if clean.is_empty() || clean == "-" {
+                continue;
+            }
+            if let Some(chapter_id) = map
+                .spots
+                .iter()
+                .flat_map(|s| s.quests.iter())
+                .find_map(|q| qid_to_chapter.get(&q.id).copied())
+            {
+                names.entry(chapter_id).or_insert(clean);
+            }
+        }
+        names
+    }
+}
+
+struct MainInterludeSpec {
+    chapter_id: u32,
+    display_name: &'static str,
+    include_event: bool,
+    only_quartz_milestones: bool,
+    auto_route_mode: MainInterludeRouteMode,
+    gimmick_note: &'static str,
+}
+
+const MAIN_INTERLUDE_SPECS: &[MainInterludeSpec] = &[
+    MainInterludeSpec {
+        chapter_id: 8354,
+        display_name: "圣诞节2018（冥界的圣诞快乐）",
+        include_event: true,
+        only_quartz_milestones: false,
+        auto_route_mode: MainInterludeRouteMode::GateList,
+        gimmick_note: "迦勒底之门单列表剧情关，支持全自动队列或当前列表 0 AP 推进",
+    },
+    MainInterludeSpec {
+        chapter_id: 9135,
+        display_name: "非灵长生存圈 通古斯卡·圣域",
+        include_event: false,
+        only_quartz_milestones: false,
+        auto_route_mode: MainInterludeRouteMode::SingleMap,
+        gimmick_note: "单图多地点主线剧情（已排除 40 AP 讨伐战），支持全自动跨地点寻路",
+    },
+    MainInterludeSpec {
+        chapter_id: 9189,
+        display_name: "幸福累计都市 迪拜",
+        include_event: true,
+        only_quartz_milestones: false,
+        auto_route_mode: MainInterludeRouteMode::SingleMap,
+        gimmick_note: "单图主线与观光剧情关，支持全自动跨地点寻路",
+    },
+    MainInterludeSpec {
+        chapter_id: 9088,
+        display_name: "深海电脑乐土 SE.RA.PH",
+        include_event: true,
+        only_quartz_milestones: false,
+        auto_route_mode: MainInterludeRouteMode::ListOnly,
+        gimmick_note: "多层地图与 KP 机关；请手动切层或点开地点列表后用当前列表推进",
+    },
+    MainInterludeSpec {
+        chapter_id: 9145,
+        display_name: "凹型虚数怪理 幻想海沟（虚数大海战）",
+        include_event: false,
+        only_quartz_milestones: false,
+        auto_route_mode: MainInterludeRouteMode::ListOnly,
+        gimmick_note: "仅列主线剧情节（已排除海域探索点），点开地点列表后推进",
+    },
+    MainInterludeSpec {
+        chapter_id: 9136,
+        display_name: "德川回天迷宫 大奥",
+        include_event: false,
+        only_quartz_milestones: true,
+        auto_route_mode: MainInterludeRouteMode::ListOnly,
+        gimmick_note: "迷宫格需手动选路，仅列圣晶石节点；打开房间列表后可自动推 0 AP 剧情",
+    },
+];
+
+fn sort_quests_by_dependencies(
+    mut quests: Vec<ChapterClearQuest>,
+    dependencies: &HashMap<u32, &[u32]>,
+) -> Result<Vec<ChapterClearQuest>, String> {
+    quests.sort_by_key(|q| q.quest_id);
+    quests.dedup_by_key(|q| q.quest_id);
+    let ids: std::collections::HashSet<_> = quests.iter().map(|q| q.quest_id).collect();
+    let mut sorted = Vec::with_capacity(quests.len());
+    while !quests.is_empty() {
+        let Some(index) = quests.iter().position(|q| {
+            dependencies
+                .get(&q.quest_id)
+                .into_iter()
+                .flat_map(|deps| deps.iter())
+                .all(|d| {
+                    !ids.contains(d)
+                        || sorted
+                            .iter()
+                            .any(|done: &ChapterClearQuest| done.quest_id == *d)
+                })
+        }) else {
+            return Err("关卡目录中的解锁依赖循环，请刷新目录".into());
+        };
+        sorted.push(quests.remove(index));
+    }
+    Ok(sorted)
+}
+
+impl Guide {
+    pub(super) fn clear_plan(&self, id: u32) -> Result<ChapterClearPlan, String> {
+        let now = chrono::Utc::now().timestamp();
+        let rows: Vec<_> = self
+            .quests
+            .iter()
+            .filter(|q| {
+                q.chapter_id == id
+                    && q.kind == "free"
+                    && q.reward_count.is_some()
+                    && !q.clear_dependencies.contains(&q.id)
+                    && q.opened_at <= now
+                    && (q.closed_at <= 0 || now < q.closed_at)
+            })
+            .collect();
+        let first = rows
+            .first()
+            .ok_or("此章节没有当前开放的自由关首通圣晶石任务，请刷新目录")?;
+        let quests: Vec<_> = rows
+            .iter()
+            .map(|q| ChapterClearQuest {
+                quest_id: q.id,
+                name: q.name.clone(),
+                spot: q.spot.clone(),
+                phase_count: q.phase_count,
+                reward_count: q.reward_count,
+                recommend_lv: q.recommend_lv,
+                no_battle: q.no_battle,
+                no_continue: q.no_continue,
+                battle_intel: q.battle_intel.clone(),
+            })
+            .collect();
+        let dependencies: HashMap<u32, &[u32]> = rows
+            .iter()
+            .map(|q| (q.id, q.clear_dependencies.as_slice()))
+            .collect();
+        let quests = sort_quests_by_dependencies(quests, &dependencies)?;
+        let long_name = self.map_for_quest(first.id).map(|m| m.long_name.as_str());
+        Ok(ChapterClearPlan {
+            chapter_id: id,
+            chapter_name: chapter_display_name(id, &first.war, long_name),
+            quests,
+        })
+    }
+
+    pub(super) fn main_interlude_plan(&self, id: u32) -> Result<MainInterludePlan, String> {
+        let spec = MAIN_INTERLUDE_SPECS
+            .iter()
+            .find(|s| s.chapter_id == id)
+            .ok_or("此章节不在主线物语白名单内")?;
+        let now = chrono::Utc::now().timestamp();
+        let rows: Vec<_> = self
+            .quests
+            .iter()
+            .filter(|q| {
+                q.chapter_id == id
+                    && q.opened_at <= now
+                    && (q.closed_at <= 0 || now < q.closed_at)
+                    && !q.clear_dependencies.contains(&q.id)
+                    && q.ap.is_some_and(|ap| ap < 999)
+                    && (q.kind == "main" || (spec.include_event && q.kind == "event"))
+                    && (!spec.only_quartz_milestones || q.reward_count.is_some())
+            })
+            .collect();
+        if rows.is_empty() {
+            return Err("目录中未找到此主线物语的开放剧情关卡，请刷新目录".into());
+        }
+        let quests: Vec<_> = rows
+            .iter()
+            .map(|q| ChapterClearQuest {
+                quest_id: q.id,
+                name: q.name.clone(),
+                spot: q.spot.clone(),
+                phase_count: q.phase_count,
+                reward_count: q.reward_count,
+                recommend_lv: q.recommend_lv,
+                no_battle: q.no_battle,
+                no_continue: q.no_continue,
+                battle_intel: q.battle_intel.clone(),
+            })
+            .collect();
+        let dependencies: HashMap<u32, &[u32]> = rows
+            .iter()
+            .map(|q| (q.id, q.clear_dependencies.as_slice()))
+            .collect();
+        let quests = sort_quests_by_dependencies(quests, &dependencies)?;
+        let quartz_total = quests.iter().filter_map(|q| q.reward_count).sum();
+        Ok(MainInterludePlan {
+            chapter_id: id,
+            chapter_name: spec.display_name.into(),
+            auto_route_mode: spec.auto_route_mode,
+            gimmick_note: spec.gimmick_note.into(),
+            quartz_total,
+            quests,
+        })
+    }
+
+    pub(super) fn main_interludes(&self) -> MainInterludeCatalog {
+        let chapters = MAIN_INTERLUDE_SPECS
+            .iter()
+            .filter_map(|spec| {
+                let plan = self.main_interlude_plan(spec.chapter_id).ok()?;
+                Some(MainInterludeSummary {
+                    id: plan.chapter_id,
+                    name: plan.chapter_name,
+                    quest_count: plan.quests.len(),
+                    quartz_total: plan.quartz_total,
+                    auto_route_mode: plan.auto_route_mode,
+                    gimmick_note: plan.gimmick_note,
+                })
+            })
+            .collect();
+        MainInterludeCatalog {
+            chapters,
+            updated: self.updated,
+            data_pack: None,
+        }
+    }
+
+    pub(super) fn free_chapters(&self) -> FreeChapters {
+        let ids: std::collections::BTreeSet<_> = self
+            .quests
+            .iter()
+            .filter(|q| q.chapter_id > 0)
+            .map(|q| q.chapter_id)
+            .collect();
+        FreeChapters {
+            chapters: ids
+                .into_iter()
+                .filter_map(|id| self.clear_plan(id).ok())
+                .map(|p| FreeChapter {
+                    id: p.chapter_id,
+                    name: p.chapter_name,
+                    quest_count: p.quests.len(),
+                })
+                .collect(),
+            updated: self.updated,
+            data_pack: None,
+        }
+    }
+
+    pub(super) fn clear_queue_plans(
+        &self,
+        chapter_ids: &[u32],
+    ) -> Result<Vec<ChapterClearPlan>, String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut plans = Vec::new();
+        for &id in chapter_ids {
+            if id == 0 || !seen.insert(id) {
+                continue;
+            }
+            if let Ok(plan) = self.clear_plan(id) {
+                if !plan.quests.is_empty() {
+                    plans.push(plan);
+                }
+            }
+        }
+        if plans.is_empty() {
+            return Err("所选章节均没有当前开放的自由关首通圣晶石任务，请刷新目录".into());
+        }
+        Ok(plans)
+    }
+
+    pub(super) fn zero_ap_queue_preset(
+        &self,
+        claimed_quest_ids: &std::collections::HashSet<u32>,
+    ) -> ZeroApQueuePreset {
+        let mut chapters = Vec::new();
+        let mut chapter_ids = Vec::new();
+        let mut total_quests = 0usize;
+        let mut claimed_quests = 0usize;
+        for &id in PART2_TO_OC4_CHAPTER_IDS {
+            let Ok(plan) = self.clear_plan(id) else {
+                continue;
+            };
+            if plan.quests.is_empty() {
+                continue;
+            }
+            let quest_count = plan.quests.len();
+            let claimed_count = plan
+                .quests
+                .iter()
+                .filter(|q| claimed_quest_ids.contains(&q.quest_id))
+                .count();
+            total_quests += quest_count;
+            claimed_quests += claimed_count;
+            chapter_ids.push(id);
+            chapters.push(ZeroApQueuePresetChapter {
+                id,
+                name: plan.chapter_name,
+                quest_count,
+                claimed_count,
+                group: if id >= 400 {
+                    "ordealCall".into()
+                } else {
+                    "part2".into()
+                },
+            });
+        }
+        ZeroApQueuePreset {
+            preset_id: "part2_to_oc4".into(),
+            label: format!(
+                "第2部 第1章 → 奏章Ⅳ（{} 章 · {} 关）",
+                chapters.len(),
+                total_quests
+            ),
+            chapter_ids,
+            total_quests,
+            claimed_quests,
+            chapters,
+        }
+    }
+}
+
+pub(super) async fn ensure_clear_catalog(
+    app: &crate::ProfileApp,
+    cache: &QuestGuideCache,
+    refresh: bool,
+) -> Result<Option<pack::DataPackStatus>, String> {
+    pack::ensure_loaded_guide(app, cache, refresh, 3).await
+}

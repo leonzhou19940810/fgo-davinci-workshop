@@ -11,8 +11,21 @@ pub(crate) fn is_unknown_element_error(err: &str, screen: &str, element: &str) -
 // ---------------------------------------------------------------------------
 
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(500);
-pub(crate) const ACTION_DELAY: Duration = Duration::from_millis(300);
-pub(crate) const SKILL_TAP_DELAY: Duration = Duration::from_millis(500);
+pub(crate) const ACTIVE_SCREEN_POLL_INTERVAL: Duration = Duration::from_millis(160);
+pub(crate) const ACTION_DELAY: Duration = Duration::from_millis(160);
+pub(crate) const SKILL_TAP_DELAY: Duration = Duration::from_millis(180);
+/// After tapping a matched support row, FGO plays a ~400–800ms exit transition
+/// into TeamConfirm. Suppress re-entering class-tab / OCR / scroll logic on
+/// lingering SupportSelect frames within this window; if the screen still
+/// hasn't changed after this timeout, allow a clean retry.
+pub(crate) const SUPPORT_SELECT_TRANSITION_TIMEOUT: Duration = Duration::from_millis(2500);
+
+pub(crate) fn support_selection_transition_pending(
+    selected_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    selected_at.is_some_and(|at| now.saturating_duration_since(at) < SUPPORT_SELECT_TRANSITION_TIMEOUT)
+}
 
 /// Hard cap on friend-list refreshes inside `handle_support_select`. After
 /// this many refreshes (each preceded by a full scroll cycle) without

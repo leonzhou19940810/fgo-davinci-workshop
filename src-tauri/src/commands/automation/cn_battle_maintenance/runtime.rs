@@ -1,0 +1,483 @@
+//! Device adapters and continuation lifecycle for the persisted maintenance task.
+use crate::sync_util::MutexExt;
+use super::super::{
+    cn_activity, cn_bond_workflow, cn_chapter, cn_daily, cn_enhancement_entry, cn_storm_pod_shop,
+};
+use super::purchase::{transact, ShopGame};
+use super::{
+    adb, emit_automation_status, locked, read, save, screen, selected_serial,
+    start_battle_with_completion, Arc, BattleCompletion, BattleRunHandle, BattleStart, BondRoute,
+    DeviceOperationCoordinator, MaintenancePhase, MaintenanceTask, Mutex, Ordering, Path,
+    PurchaseQuote, RunnerHandle, RunnerState, ShopQuote, SubmitFailure,
+};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+struct NativeShop<'a> {
+    app: &'a crate::ProfileApp,
+    cv: &'a mut screen::SidecarClient,
+    frame: &'a Path,
+    device: &'a adb::Adb,
+    cancel: &'a crate::device_operation::OperationCancellation,
+}
+impl ShopGame for NativeShop<'_> {
+    fn read(&mut self) -> Result<ShopQuote, String> {
+        cn_storm_pod_shop::read_quote_with(self.app, self.cv, self.frame, self.device, self.cancel)
+    }
+    fn prepare(&mut self, n: u32) -> Result<PurchaseQuote, String> {
+        cn_storm_pod_shop::prepare_purchase_with(
+            self.app,
+            self.cv,
+            self.frame,
+            self.device,
+            self.cancel,
+            n,
+        )
+    }
+    fn confirm(&mut self, q: &PurchaseQuote) -> Result<(), SubmitFailure> {
+        cn_storm_pod_shop::confirm_once_with(
+            self.app,
+            self.cv,
+            self.frame,
+            self.device,
+            self.cancel,
+            q,
+        )
+    }
+    fn verified(&mut self, q: &PurchaseQuote) -> Result<bool, String> {
+        cn_storm_pod_shop::verify_purchase_with(
+            self.app,
+            self.cv,
+            self.frame,
+            self.device,
+            self.cancel,
+            q,
+        )
+    }
+    fn exit(&mut self) -> Result<(), String> {
+        cn_storm_pod_shop::exit_to_terminal_with(self.cv, self.frame, self.device, self.cancel)
+    }
+    fn check(&self) -> Result<(), String> {
+        self.cancel.check()
+    }
+}
+
+pub(super) struct MaintenanceActivityGuard(pub(super) Arc<BattleRunHandle>);
+impl Drop for MaintenanceActivityGuard {
+    fn drop(&mut self) {
+        self.0.maintenance_active.store(false, Ordering::Release);
+    }
+}
+pub(super) fn claim_activity(
+    run: &Arc<BattleRunHandle>,
+) -> Result<MaintenanceActivityGuard, String> {
+    run.maintenance_active
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .map_err(|_| "当前补给或轮换尚在执行，请等待结束".to_string())?;
+    Ok(MaintenanceActivityGuard(run.clone()))
+}
+pub(super) fn resumable_phase(task: &MaintenanceTask, current_run_id: &str) -> bool {
+    matches!(
+        task.summary.phase,
+        MaintenancePhase::RestockPending
+            | MaintenancePhase::Submitted
+            | MaintenancePhase::Returning
+            | MaintenancePhase::Paused
+    ) || (task.summary.phase == MaintenancePhase::Running && task.run_id != current_run_id)
+}
+pub(super) fn retry_on_current_party(task: &MaintenanceTask) -> bool {
+    !task.restock_requested
+        && task.purchase.is_none()
+        && matches!(
+            task.summary.phase,
+            MaintenancePhase::Paused | MaintenancePhase::Running
+        )
+}
+pub(super) fn requires_shop(task: &MaintenanceTask) -> bool {
+    task.purchase.is_some() || (task.restock_requested && task.per_run_pods > 0)
+}
+
+pub(super) fn resume_status_message(task: &MaintenanceTask) -> &'static str {
+    if task.summary.phase == MaintenancePhase::Returning {
+        "正在返回终端并核对已绑定关卡"
+    } else if requires_shop(task) {
+        "正在核对风暴罐补给"
+    } else {
+        "正在返回已绑定关卡继续剩余场数"
+    }
+}
+
+pub(super) fn retry_available(app: &crate::ProfileApp, task: &MaintenanceTask) -> bool {
+    let run = app
+        .state::<Mutex<RunnerHandle>>()
+        .lock_or_recover()
+        .current
+        .clone();
+    let id = run.team_verification.lock_or_recover().run_id().to_owned();
+    !run.maintenance_active.load(Ordering::Acquire)
+        && resumable_phase(task, &id)
+        && app
+            .state::<DeviceOperationCoordinator>()
+            .require_idle()
+            .is_ok()
+}
+
+pub(super) fn current_run(app: &crate::ProfileApp, run: &Arc<BattleRunHandle>) -> bool {
+    Arc::ptr_eq(
+        &app.state::<Mutex<RunnerHandle>>().lock_or_recover().current,
+        run,
+    )
+}
+fn check_run(app: &crate::ProfileApp, run: &Arc<BattleRunHandle>) -> Result<(), String> {
+    if !current_run(app, run)
+        || run.cancel.load(Ordering::Relaxed)
+        || run.stop_after_current.load(Ordering::Relaxed)
+    {
+        Err("刷本任务已停止，未继续补购".into())
+    } else {
+        Ok(())
+    }
+}
+struct CancelWatcher {
+    done: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for CancelWatcher {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+fn watch(
+    app: crate::ProfileApp,
+    run: Arc<BattleRunHandle>,
+    cancel: crate::device_operation::OperationCancellation,
+) -> CancelWatcher {
+    let done = Arc::new(AtomicBool::new(false));
+    let flag = done.clone();
+    let thread = std::thread::spawn(move || {
+        while !flag.load(Ordering::Relaxed) {
+            if check_run(&app, &run).is_err() {
+                cancel.cancel();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    CancelWatcher {
+        done,
+        thread: Some(thread),
+    }
+}
+
+fn watch_route(
+    app: crate::ProfileApp,
+    run: Arc<BattleRunHandle>,
+) -> (Arc<AtomicBool>, CancelWatcher) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let signal = cancel.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let finished = done.clone();
+    let thread = std::thread::spawn(move || {
+        while !finished.load(Ordering::Acquire) {
+            if check_run(&app, &run).is_err() {
+                signal.store(true, Ordering::Release);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    });
+    (
+        cancel,
+        CancelWatcher {
+            done,
+            thread: Some(thread),
+        },
+    )
+}
+
+fn native_transaction(app: &crate::ProfileApp, run: &Arc<BattleRunHandle>) -> Result<(), String> {
+    check_run(app, run)?;
+    locked(app, |state| {
+        if state.serial != selected_serial(app)? {
+            return Err("设备与原刷本任务不一致".into());
+        }
+        if state.route.is_none() {
+            return Err(
+                "原任务没有绑定关卡，已暂停补购；请从国服关卡资料定位并绑定关卡后开始新任务".into(),
+            );
+        }
+        if state.summary.remaining_runs == Some(0) {
+            return Err("原定场数已完成".into());
+        }
+        if !requires_shop(state) {
+            state.summary.phase = MaintenancePhase::Returning;
+            return save(app, state);
+        }
+        let app_copy = app.clone();
+        let run = run.clone();
+        let mut task = state.clone();
+        let result = tauri::async_runtime::block_on(cn_enhancement_entry::with_cn_menu(
+            app.clone(),
+            move |cv, frame, device, cancel| {
+                let _watch = watch(app_copy.clone(), run, cancel.clone());
+                let mut game = NativeShop {
+                    app: &app_copy,
+                    cv,
+                    frame,
+                    device,
+                    cancel,
+                };
+                transact(&mut task, &mut game, &mut |s| save(&app_copy, s))?;
+                Ok(task)
+            },
+        ));
+        match result {
+            Ok(task) => {
+                *state = task;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    })
+}
+
+fn mark_failure(app: &crate::ProfileApp, run: &Arc<BattleRunHandle>, error: String) {
+    let _ = locked(app, |state| {
+        // Never clear a submitted receipt or selecting record after an error.
+        if state.purchase.is_none() && state.summary.phase != MaintenancePhase::Returning {
+            state.summary.phase = MaintenancePhase::Paused;
+        }
+        state.summary.message = error.clone();
+        save(app, state)
+    });
+    if current_run(app, run) {
+        *run.state.lock_or_recover() = RunnerState::Error {
+            message: error.clone(),
+        };
+        emit_automation_status(app, &run.state, "BattleMaintenance", &error);
+    }
+}
+
+pub(super) fn reuse_arrival(previous: &BondRoute, next: &BondRoute) -> bool {
+    previous.quest_id == next.quest_id
+        && !next.awaiting_entry
+        && !next.token.is_empty()
+        && previous.token != next.token
+}
+
+pub(super) fn should_reenter_route_on_paused_retry(
+    screen: screen::Screen,
+    terminal_menu_visible: bool,
+    has_route: bool,
+) -> bool {
+    has_route
+        && terminal_menu_visible
+        && matches!(
+            screen,
+            screen::Screen::Unknown
+                | screen::Screen::InterludeList
+                | screen::Screen::InterludeMap
+        )
+}
+
+pub(super) fn resume_paused_or_return(
+    app: crate::ProfileApp,
+    run: Arc<BattleRunHandle>,
+    config: crate::runner::RunConfig,
+) {
+    if let Err(error) = check_run(&app, &run) {
+        mark_failure(&app, &run, error);
+        return;
+    }
+    *run.state.lock_or_recover() = RunnerState::Starting;
+    emit_automation_status(&app, &run.state, "BattleMaintenance", "正在核对当前游戏画面");
+    let app_probe = app.clone();
+    let run_probe = run.clone();
+    let should_return = match tauri::async_runtime::block_on(cn_enhancement_entry::with_cn_menu(
+        app.clone(),
+        move |cv, frame, _device, cancel| {
+            let _watch = watch(app_probe, run_probe, cancel.clone());
+            cancel.check()?;
+            let detected = cv
+                .detect(Some(frame))
+                .unwrap_or(screen::Screen::Unknown);
+            let terminal_menu = cv
+                .find_element_by_name(Some(frame), "Enhancement", "terminalMenu")
+                .is_ok_and(|m| m.found);
+            Ok(should_reenter_route_on_paused_retry(
+                detected,
+                terminal_menu,
+                true,
+            ))
+        },
+    )) {
+        Ok(value) => value,
+        Err(error) => {
+            mark_failure(&app, &run, error);
+            return;
+        }
+    };
+    if let Err(error) = check_run(&app, &run) {
+        mark_failure(&app, &run, error);
+        return;
+    }
+    if should_return {
+        emit_automation_status(
+            &app,
+            &run.state,
+            "BattleMaintenance",
+            "检测到当前位于终端/菜单，自动返回已绑定关卡继续剩余场数",
+        );
+        resume_task(app, run, None);
+        return;
+    }
+    if let Err(error) = start_battle_with_completion(&app, BattleStart::Desktop(config), None, None)
+    {
+        mark_failure(&app, &run, error);
+    }
+}
+
+pub(super) fn resume_task(
+    app: crate::ProfileApp,
+    run: Arc<BattleRunHandle>,
+    completion: Option<BattleCompletion>,
+) {
+    if let Err(error) = check_run(&app, &run) {
+        mark_failure(&app, &run, error);
+        return;
+    }
+    *run.state.lock_or_recover() = RunnerState::Starting;
+    let result = (|| {
+        check_run(&app, &run)?;
+        let before = read(&app)?.ok_or("补给任务记录丢失")?;
+        emit_automation_status(
+            &app,
+            &run.state,
+            "BattleMaintenance",
+            resume_status_message(&before),
+        );
+        if before.serial != selected_serial(&app)? {
+            return Err("设备与原刷本任务不一致".into());
+        }
+        let prior_route = before.route.as_ref().ok_or("原任务没有关卡返回记录")?;
+        let arrived = cn_bond_workflow::get_pending_bond_route(app.clone())?
+            .is_some_and(|next| reuse_arrival(prior_route, &next));
+        // A fresh verified support-page token survives a crash between ingress
+        // and starting the next runner. Never leave and pay that ingress again.
+        if !arrived {
+            native_transaction(&app, &run)?;
+        }
+        check_run(&app, &run)?;
+        let state = read(&app)?.ok_or("补给任务记录丢失")?;
+        let route = state.route.as_ref().ok_or("原任务没有关卡返回记录")?;
+        let (route_cancel, _route_watch) = watch_route(app.clone(), run.clone());
+        if !arrived {
+            let returning_msg = "正在返回原关卡，核对入场页面";
+            let _ = locked(&app, |task| {
+                if task.summary.id == state.summary.id {
+                    task.summary.message = returning_msg.into();
+                    save(&app, task)?;
+                }
+                Ok(())
+            });
+            emit_automation_status(&app, &run.state, "BattleMaintenance", returning_msg);
+            if let Some(activity) = &route.activity {
+                tauri::async_runtime::block_on(cn_activity::return_to_activity_controlled(
+                    app.clone(),
+                    route.quest_id,
+                    route.ap,
+                    activity.storm_pods,
+                    route_cancel.clone(),
+                ))?;
+            } else if route.ember {
+                tauri::async_runtime::block_on(cn_daily::enter_cn_ember_quest_controlled(
+                    app.clone(),
+                    route.quest_id,
+                    route.ap,
+                    route_cancel.clone(),
+                ))?;
+            } else {
+                tauri::async_runtime::block_on(cn_chapter::return_to_cn_chapter_quest_controlled(
+                    app.clone(),
+                    route.quest_id,
+                    route.ap,
+                    route_cancel.clone(),
+                ))?;
+            }
+        }
+        check_run(&app, &run)?;
+        let returned = cn_bond_workflow::get_pending_bond_route(app.clone())?
+            .filter(|r| r.quest_id == route.quest_id && !r.awaiting_entry)
+            .ok_or("返回关卡绑定已变化")?;
+        let token = returned.token.clone();
+        locked(&app, |task| {
+            if task.summary.id != state.summary.id {
+                return Err("补给任务已变化".into());
+            }
+            task.route = Some(returned);
+            task.restock_requested = false;
+            task.summary.phase = MaintenancePhase::Paused;
+            task.summary.message = "已返回原关卡，准备继续剩余场数".into();
+            save(&app, task)
+        })?;
+        let mut config = state.config;
+        config.maintenance_id = Some(state.summary.id);
+        config.max_mission_runs = state.summary.remaining_runs;
+        start_battle_with_completion(&app, BattleStart::Desktop(config), completion, Some(token))
+            .map(|_| ())
+    })();
+    if let Err(error) = result {
+        mark_failure(&app, &run, error);
+    }
+}
+
+/// Called after the runner and its battle lease have dropped. The original
+/// completion callback follows the whole task, rather than each detour.
+pub(crate) fn complete_run(
+    app: crate::ProfileApp,
+    run: Arc<BattleRunHandle>,
+    maintenance_id: Option<String>,
+    completion: Option<BattleCompletion>,
+) {
+    let _activity = MaintenanceActivityGuard(run.clone());
+    if let Some(id) = maintenance_id {
+        let state = read(&app).ok().flatten().filter(|s| s.summary.id == id);
+        if let Some(state) = state {
+            if state.summary.phase == MaintenancePhase::RestockPending
+                && matches!(*run.state.lock_or_recover(), RunnerState::Finished)
+                && check_run(&app, &run).is_ok()
+            {
+                resume_task(app, run, completion);
+                return;
+            }
+            let _ = locked(&app, |state| {
+                if state.summary.id != id {
+                    return Ok(());
+                }
+                if state.summary.phase == MaintenancePhase::Running {
+                    state.summary.phase = if !state.summary.needs_verification
+                        && matches!(*run.state.lock_or_recover(), RunnerState::Finished)
+                    {
+                        MaintenancePhase::Finished
+                    } else {
+                        MaintenancePhase::Paused
+                    };
+                    state.summary.message = if state.summary.phase == MaintenancePhase::Finished {
+                        "刷本任务已结束"
+                    } else {
+                        "刷本已停止，可核对当前页面后处理"
+                    }
+                    .into();
+                    save(&app, state)?;
+                }
+                Ok(())
+            });
+        }
+    }
+    if let Some(done) = completion {
+        done(app, run);
+    }
+}

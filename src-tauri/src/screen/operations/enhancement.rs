@@ -3,6 +3,27 @@
 use super::*;
 
 impl SidecarClient {
+    /// CN Dream Lantern's five-column list has text across each portrait.
+    pub fn find_cn_bond_servants(
+        &mut self,
+        image_path: &Path,
+        faces: &[PathBuf],
+    ) -> Result<FindEnhancementServantGridResult, CvError> {
+        let mut req = request(
+            SidecarCommand::FindEnhancementServantGrid,
+            serde_json::json!({
+                "layout":"cn_bond", "faceTemplatePaths": faces, "faceThreshold":0.90,
+            }),
+        )?;
+        Self::add_image_path(&mut req, Some(image_path));
+        let response = self.send_recv(&req)?;
+        if let Some(error) = response.get("error").and_then(|v| v.as_str()) {
+            return Err(error.to_owned().into());
+        }
+        serde_json::from_value(response)
+            .map_err(|e| format!("invalid CN bond face response: {e}").into())
+    }
+
     pub fn find_enhancement_servant_grid(
         &mut self,
         image_path: Option<&Path>,

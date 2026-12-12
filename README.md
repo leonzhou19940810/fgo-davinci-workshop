@@ -1,56 +1,72 @@
-# Mash
+# 达·芬奇工房（DaVinci）
 
-基于 Tauri、Rust 和 React 的《Fate/Grand Order》自动化工具，通过 ADB 连接 Android 设备或模拟器，使用图像识别执行操作。
+> **开源致谢与协议声明**：本项目基于 **[Mash](https://github.com/ZaiZheTingDun/mash-app)**（原作者 **ZaiZheTingDun**）依据 **MIT License** 二次开发与再分发，完整保留原作者版权声明（详见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)）。由衷感谢原作者构建的 Tauri + Rust + Python CV 架构与持续开源贡献！
 
-[下载安装](https://docs.mash.xiaotongx.com/start/install/) · [使用文档](https://docs.mash.xiaotongx.com/) · [开发文档](docs/README.md) · [参与贡献](CONTRIBUTING.md)
+基于 Tauri、Rust 和 React 的《Fate/Grand Order》自动化增强工具，通过 ADB 连接 Android 设备或模拟器，纯图像识别与模拟点击执行操作。重点面向国服玩家强化 **0 AP 自由关卡多章连清、主线物语 0 AP 剧情清理、复杂地图自动切层寻路与 Alas 式定时排程**。
 
-## 功能
+[上游原仓库（Mash）](https://github.com/ZaiZheTingDun/mash-app) · [原版使用文档](https://docs.mash.xiaotongx.com/) · [开发文档](docs/README.md) · [MIT 许可证](LICENSE)
 
-- 自动战斗：按回合、战斗阶段和自定义条件释放技能、使用宝具、选择指令卡。
-- 队伍与助战：管理从者和礼装配置，按条件筛选助战。
-- 自动强化：从者强化、概念礼装强化与搓丸子。
-- 友情点召唤：自动执行友情点抽取。
+## 核心增强功能（达·芬奇工房分支）
+
+### 1. 0 AP 自由关卡 14 章 178 关一键首通连清
+- **覆盖范围**：内置「第 2 部第 1 章（永久冻土帝国）～奏章Ⅳ（人类裁决法庭）」全部 **14 章 178 个自由关卡**（含 5.5 平安京、6.5 死想显现界域特劳姆与奏章Ⅰ～Ⅳ），支持一键全选或自由勾选章节，按序跨章自动推进。
+- **复杂地图真机实测路由**：
+  - **LB7 黄金树海纪行**：自动识别并点击右侧 9 层切层快捷栏，精准切入目标层级再寻路。
+  - **5.5 平安京 / 6.5 特劳姆**：自动经由「主线物语」入口定位，解决大地图入口跳转差异。
+  - **LB5 奥林波斯等立体地图**：支持多方向探索拖拽与地点名称 OCR 匹配。
+- **进本前 0 AP 硬核对 + 双层零消耗防呆**：
+  - 每一关进本前强制校验当前画面实际为 `0 AP`；多章队列遇确认非 0 AP 自动跳过并继续，连续 3 关非 0 AP 自动暂停防误跳。
+  - 强制关闭苹果、茶壶与风暴罐，战败续关与 AP 恢复弹窗一律硬暂停，**双层禁止消耗圣晶石与令咒**。
+- **终端已清章节自动跳过 + 首通台账防重复**：首次扫描终端时自动核对章节横幅「完成」标记与右上角橙色未通角标（OpenCV + OCR 双校验），已全清的章节直接整章跳过不浪费进图时间；同时维护本地首通台账（`first-clear-ledger.json`），结合迦勒底账本同步状态跳过已领取关卡，断点重开不返工。
+
+### 2. 主线物语 0 AP 剧情自动推进
+- 支持当前游戏画面任意 0 AP 剧情列表通用推进及白名单章节跨地点寻路（含大奥 0 AP 御铃行灯房与特殊 0 AP 限制编队自动切换通用宝具打法），自动跳剧情、处理福利从者加入流程。
+
+### 3. 全自动排程与日常增强
+- **Alas 式自动排程器**：自动监测 AP / 风暴罐余量、休眠回体与 0 AP 清理任务无缝衔接。
+- **自动战斗与续刷**：保留 Mash 完整回合指令脚本、戴冠战/柱子战/活动周回续刷、助战精确筛选与换人逻辑。
+- **国服资料与种火规划**：集成国服关卡掉落资料、迦勒底账本同步、从者等级/种火库存识别与一键选卡强化。
 
 ## 安装与使用
 
-支持 Windows x64 和 macOS Apple Silicon。前往[安装指南](https://docs.mash.xiaotongx.com/start/install/)下载对应版本。
+支持 macOS Apple Silicon 与 Windows x64（本地源码构建方式见下）。
 
-1. 启动 Android 设备或模拟器，开启 ADB 连接并运行 FGO。
-2. 在 Mash 中连接设备，按提示安装 CV 运行时和资源。
-3. 配置队伍与自动化任务，开始运行。
+1. 启动 Android 设备或模拟器（如 BlueStacks），开启 ADB 连接并启动 FGO。
+2. 打开 **达·芬奇工房**，连接 ADB 设备，按提示安装 CV 运行时与素材资源。
+3. 编好通用周回队伍，进入 **国服关卡资料 → 0 AP 首通清理**，点击「一键勾选 第2部 第1章 → 奏章Ⅳ」即可开始多章 0 AP 连清。
 
 ## 本地开发
 
-需要 Node.js 22、Rust stable、`package.json` 指定的 pnpm，以及当前平台的 Tauri 构建依赖。环境配置与测试方式见[贡献指南](CONTRIBUTING.md)。
+需要 Node.js 22、Rust stable、`package.json` 指定的 pnpm，以及当前平台的 Tauri 构建依赖。环境配置与测试方式见 [贡献指南](CONTRIBUTING.md)。
 
 ```bash
-git clone https://github.com/ZaiZheTingDun/mash-app.git
-cd mash-app
 pnpm install --frozen-lockfile
 pnpm tauri dev
 ```
 
-仅预览前端可运行 `pnpm dev`；设备连接和自动化需要 Tauri 后端及已安装的 CV 运行时。
+仅预览前端可运行 `pnpm dev`；设备连接与自动化需要 Tauri 后端及已安装的 CV 运行时。
 
 ## 项目结构
 
 ```text
-src/                  React 界面
-src-tauri/            Rust 后端、自动化引擎与应用资源
+src/                  React 界面与 0 AP 章节清理/排程交互
+src-tauri/            Rust 后端、状态机自动化引擎、0 AP 防呆与台账
 sidecar/cv-code/      随 App 打包的 Python 图像识别与视频流处理
-sidecar/cv-runtime/   原生依赖、OCR 模型、启动器与独立 runtime 构建
-scripts/              构建与发布脚本
+sidecar/cv-runtime/   原生依赖、OCR 模型与独立 runtime 构建
+scripts/              构建、发布与不变量守卫脚本
 docs/                 开发与设计文档
 ```
 
-Rust 管理应用状态与自动化决策，React 负责展示和交互；Python 子进程通过 scrcpy / PyAV 获取画面，使用 OpenCV 和 OCR 完成识别。详见[模块结构](docs/module-structure.md)。
+Rust 管理应用状态与自动化决策，React 负责展示和交互；Python 子进程通过 scrcpy / PyAV 获取画面，使用 OpenCV 和 OCR 完成识别。详见 [模块结构](docs/module-structure.md)。
 
-## 贡献与反馈
+## 开源致谢与支持
 
-欢迎提交 [Issue](https://github.com/ZaiZheTingDun/mash-app/issues) 和 Pull Request。提交问题时请附上 Mash 版本、操作系统、区服和复现步骤；较大的改动请先开 Issue 讨论。开发流程见[贡献指南](CONTRIBUTING.md)，安全漏洞请按[安全政策](SECURITY.md)私下报告。
+- **上游项目**：[ZaiZheTingDun/mash-app](https://github.com/ZaiZheTingDun/mash-app)（MIT License）
+- **分支维护**：Leon（达·芬奇工房 / DaVinci）
+- 应用左下角「支持作者」弹窗内同时提供本分支维护者赞赏入口与原作者 **ZaiZheTingDun** 的开源致谢、上游仓库链接及可展开的原版赞赏码。
 
-## 许可证
+## 许可证与免责声明
 
-原创源代码及文档采用 [MIT License](LICENSE)。第三方软件、模型和游戏资源的授权见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。
+原创源代码及文档延续上游 [MIT License](LICENSE) 开源（完整保留 `Copyright (c) 2026 ZaiZheTingDun`）。第三方软件、模型和游戏资源的授权见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。
 
-Mash 是非官方项目，与 FGO 的开发商、发行商及相关权利方无关联。使用前请了解游戏服务条款及自动化带来的账号风险。
+达·芬奇工房与 Mash 均为非官方开源项目，与 FGO 的开发商、发行商及相关权利方无关联。使用前请了解游戏服务条款及自动化可能带来的账号风险。

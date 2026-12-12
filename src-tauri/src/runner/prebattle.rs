@@ -3,8 +3,10 @@
 //! This module owns TeamConfirm, TeamChange, and ServantSelect screen handling
 //! before the quest enters battle automation.
 
+use crate::sync_util::MutexExt;
 use super::team_verification::{TeamArtworkLoadGate, TeamArtworkLoadWait, TEAM_ARTWORK_LOAD_POLL};
 use super::*;
+use crate::screen::TeapotState;
 
 /// Normalized location of the Master outfit icon on the TeamConfirm page.
 /// The game keeps this control anchored to the lower-left corner across
@@ -23,6 +25,15 @@ pub(super) fn mystic_code_item_template_size(frame_w: u32, frame_h: u32) -> (u32
         ((84.0 * frame_w as f64 / 1920.0).round() as u32).max(1),
         ((84.0 * frame_h as f64 / 1080.0).round() as u32).max(1),
     )
+}
+
+fn teapot_change(state: TeapotState, enabled: bool) -> Result<Option<Point>, &'static str> {
+    match (state, enabled) {
+        (TeapotState::Off { point }, true) | (TeapotState::On { point }, false) => Ok(Some(point)),
+        (TeapotState::Unknown, _) => Err("无法识别茶壶开关，请检查队伍确认页"),
+        (TeapotState::Absent, true) => Err("已要求使用茶壶，当前队伍确认页没有可识别的茶壶"),
+        _ => Ok(None),
+    }
 }
 
 impl Runner {
@@ -66,14 +77,26 @@ impl Runner {
     }
 
     fn start_quest(&mut self) -> AutomationResult<()> {
+        if !self.maintenance_rotate_before_start()? || self.maintenance_restock_if_needed(false)? {
+            return Ok(());
+        }
         let mut artwork_wait = TeamArtworkLoadWait::default();
         let mut loading_message_emitted = false;
+        let mut teapot_tapped = false;
+        let mut teapot_rechecks = 0;
+        let mut manual_recovery = None;
         loop {
             if self.is_cancelled() {
                 return Ok(());
             }
-            // The page, its start button and every check are read
-            // from this exact frame, rather than separate live-frame requests.
+            if let Some(slot) = manual_recovery.take() {
+                self.wait_for_grand_ce_confirmation(Some(slot));
+                if self.is_cancelled() {
+                    return Ok(());
+                }
+            }
+            // Static checks use one frame. The owned-grand popup flow takes
+            // its own snapshots and returns a fresh confirmation frame.
             let snapshot = match self.capture_team_confirm_frame().recoverable()? {
                 Ok(snapshot) => snapshot,
                 Err(err) => {
@@ -94,31 +117,168 @@ impl Runner {
                     return Ok(());
                 }
             }
-            let result = self.check_team(&image_path);
-            match artwork_wait.observe(!result.issues.is_empty(), Instant::now()) {
-                TeamArtworkLoadGate::Ready => {}
-                TeamArtworkLoadGate::Waiting => {
-                    if !loading_message_emitted {
-                        self.emit("TeamConfirm", "等待编队立绘加载…");
-                        loading_message_emitted = true;
+            if self.config.story_clear && self.server == Server::Cn {
+                let prev_auto_steps = self.story_auto_formation_steps;
+                if self.try_dismiss_story_info_modal(Some(&image_path))? {
+                    if matches!(*self.state.lock_or_recover(), RunnerState::Error { .. }) {
+                        return Ok(());
                     }
                     drop(snapshot);
-                    thread::sleep(TEAM_ARTWORK_LOAD_POLL);
+                    if self.story_auto_formation_steps > prev_auto_steps {
+                        thread::sleep(Duration::from_millis(900));
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_millis(350));
                     continue;
                 }
-                TeamArtworkLoadGate::Blocked => {
-                    self.save_team_verification_failure(&image_path, &result.evidence);
-                    drop(snapshot);
-                    self.wait_for_team_verification(result.issues);
-                    artwork_wait = TeamArtworkLoadWait::default();
-                    loading_message_emitted = false;
-                    continue;
+            }
+            let mut result = self.check_team(&image_path);
+            if artwork_wait.observe(!result.issues.is_empty(), Instant::now())
+                == TeamArtworkLoadGate::Waiting
+            {
+                if !loading_message_emitted {
+                    self.emit("TeamConfirm", "等待编队立绘加载…");
+                    loading_message_emitted = true;
                 }
+                drop(snapshot);
+                thread::sleep(TEAM_ARTWORK_LOAD_POLL);
+                continue;
+            }
+            if self.config.story_clear
+                && !self.config.story_support_only
+                && !result.issues.is_empty()
+                && self.server == Server::Cn
+            {
+                let is_battle_start = self
+                    .sidecar()
+                    .find_element_by_name(
+                        Some(&image_path),
+                        CN_TEAM_CONFIRM_BATTLE_START_SCREEN,
+                        CN_TEAM_CONFIRM_BATTLE_START_ELEMENT,
+                    )
+                    .is_ok_and(|m| m.found);
+                let header_frags = if is_battle_start || self.story_auto_formation_steps > 0 {
+                    Vec::new()
+                } else {
+                    self.sidecar()
+                        .ocr_region(
+                            Some(&image_path),
+                            crate::screen::NormRect {
+                                x: 0.34,
+                                y: 0.01,
+                                w: 0.34,
+                                h: 0.11,
+                            },
+                        )
+                        .map(|r| r.fragments)
+                        .unwrap_or_default()
+                };
+                let backline_frags = if is_battle_start || self.story_auto_formation_steps > 0 {
+                    Vec::new()
+                } else {
+                    self.sidecar()
+                        .ocr_region(
+                            Some(&image_path),
+                            crate::screen::NormRect {
+                                x: 0.50,
+                                y: 0.42,
+                                w: 0.48,
+                                h: 0.24,
+                            },
+                        )
+                        .map(|r| r.fragments)
+                        .unwrap_or_default()
+                };
+                if has_cn_special_story_formation_evidence(
+                    is_battle_start,
+                    &header_frags,
+                    &backline_frags,
+                    self.story_auto_formation_steps,
+                ) {
+                    self.emit(
+                        "TeamConfirm",
+                        "检测到剧情特殊/限定编成（战斗开始/仅限先发/限定出击/自动编成），自动切换通用宝具优先打法",
+                    );
+                    self.enable_story_support_only_mode();
+                    result.issues.clear();
+                }
+            }
+            manual_recovery = if self.config.story_support_only {
+                None
+            } else {
+                self.check_owned_grand_ces(&mut result, snapshot.path())
+            };
+            let final_frame = snapshot.path().join("grand-ce.png");
+            let evidence_frame = if result.issues.is_empty() && final_frame.is_file() {
+                // This is the fresh confirmation frame accepted by the restore
+                // probe. Recheck the static formation before authorizing start.
+                result = self.check_team(&final_frame);
+                &final_frame
+            } else {
+                &image_path
+            };
+            if !result.issues.is_empty() && !self.is_cancelled() {
+                result.evidence["issues"] = serde_json::json!(&result.issues);
+                self.save_team_verification_failure(evidence_frame, &result.evidence);
+                drop(snapshot);
+                self.wait_for_team_verification(result.issues);
+                artwork_wait = TeamArtworkLoadWait::default();
+                loading_message_emitted = false;
+                continue;
             }
             if self.is_cancelled() {
                 return Ok(());
             }
 
+            if self.server == Server::Cn {
+                if !self.sync_cn_quest_items(false)? {
+                    return Ok(());
+                }
+            } else {
+                let state = self.sidecar().read_teapot(&image_path)?;
+                // A stale frame must never cause a second toggle. Confirm the new state
+                // on a fresh TeamConfirm snapshot before sending the quest-start tap.
+                let decision = if teapot_tapped && matches!(state, TeapotState::Absent) {
+                    Err("切换后未找到茶壶开关")
+                } else {
+                    teapot_change(state, self.config.use_teapot)
+                };
+                match decision {
+                    Err(_) | Ok(Some(_))
+                        if teapot_rechecks < 3 && (teapot_tapped || decision.is_err()) =>
+                    {
+                        teapot_rechecks += 1;
+                        thread::sleep(ACTION_DELAY);
+                        continue;
+                    }
+                    Ok(Some(_)) if teapot_tapped => {
+                        self.fail_action(
+                            "TeamConfirm",
+                            "复核茶壶",
+                            "游戏开关尚未切换，请检查后重试".into(),
+                        );
+                        return Ok(());
+                    }
+                    Ok(Some(point)) => {
+                        if self.is_cancelled() || !self.tap_at("TeamConfirm", point) {
+                            return Ok(());
+                        }
+                        teapot_tapped = true;
+                        teapot_rechecks = 0;
+                        self.emit("TeamConfirm", "切换茶壶，等待确认");
+                        thread::sleep(ACTION_DELAY);
+                        continue;
+                    }
+                    Err(reason) => {
+                        self.fail_action("TeamConfirm", "检查茶壶", reason.into());
+                        return Ok(());
+                    }
+                    Ok(None) => {}
+                }
+            }
+            if self.is_cancelled() {
+                return Ok(());
+            }
             self.emit("TeamConfirm", "队伍就绪，点击开始任务");
             if !self.tap_at("TeamConfirm", Point::new(0.90, 0.93)) {
                 return Ok(());
@@ -131,6 +291,16 @@ impl Runner {
             battle_step!(self, "battle.poll_wait", thread::sleep(ACTION_DELAY));
             return Ok(());
         }
+    }
+
+    pub(super) fn team_confirmation_visible(&mut self) -> bool {
+        let Ok(snapshot) = self.capture_team_confirm_frame() else {
+            return false;
+        };
+        let image_path = snapshot.path().join("team-confirm.png");
+        matches!(self.sidecar().detect(Some(&image_path)), Ok(Screen::TeamConfirm))
+            && !self.sidecar().recognize_owned_grand_ce(&image_path, None)
+                .is_ok_and(|frame| frame.popup_present)
     }
 
     fn capture_team_confirm_frame(&mut self) -> AutomationResult<tempfile::TempDir> {
@@ -149,6 +319,16 @@ impl Runner {
             }
             self.team_changed = true;
             thread::sleep(ACTION_DELAY);
+        } else if self.config.story_clear && self.story_auto_formation_steps > 0 {
+            self.emit(
+                "TeamChange",
+                "特殊编成自动编队完成，点击右下角「决定」确认出击编队",
+            );
+            if !self.tap_at("TeamChange", Point::new(0.91, 0.93)) {
+                return;
+            }
+            self.story_auto_formation_steps += 1;
+            thread::sleep(Duration::from_millis(900));
         } else {
             if !self.tap_at("TeamChange", Point::new(0.05, 0.05)) {
                 return;
@@ -217,6 +397,44 @@ impl Runner {
     }
 }
 
+const CN_TEAM_CONFIRM_BATTLE_START_SCREEN: &str = "TeamConfirmBattleStart";
+const CN_TEAM_CONFIRM_BATTLE_START_ELEMENT: &str = "battle_start";
+
+pub(crate) fn has_cn_special_story_formation_evidence(
+    is_battle_start_btn: bool,
+    header_fragments: &[crate::screen::OcrFragment],
+    backline_fragments: &[crate::screen::OcrFragment],
+    auto_formation_steps: u32,
+) -> bool {
+    if is_battle_start_btn || auto_formation_steps > 0 {
+        return true;
+    }
+    let header: String = header_fragments
+        .iter()
+        .filter(|f| f.ocr_confidence >= 0.85)
+        .map(|f| f.text.replace(' ', ""))
+        .collect();
+    if header.contains("仅限先发")
+        || header.contains("出击成员固定")
+        || header.contains("固定编成")
+        || header.contains("特殊编成")
+        || header.contains("只有助战")
+        || header.contains("仅限助战")
+    {
+        return true;
+    }
+    let backline: String = backline_fragments
+        .iter()
+        .filter(|f| f.ocr_confidence >= 0.85)
+        .map(|f| f.text.replace(' ', ""))
+        .collect();
+    backline.contains("限定")
+        || backline.contains("只有助战")
+        || backline.contains("仅限助战")
+        || backline.contains("无法出击")
+        || backline.contains("出击不可")
+}
+
 pub(crate) fn slot_x_position(index: u32) -> f64 {
     match index {
         0 => 0.12,
@@ -226,5 +444,94 @@ pub(crate) fn slot_x_position(index: u32) -> f64 {
         4 => 0.72,
         5 => 0.88,
         _ => 0.50,
+    }
+}
+
+#[cfg(test)]
+mod teapot_tests {
+    use super::*;
+
+    fn frag(text: &str) -> crate::screen::OcrFragment {
+        crate::screen::OcrFragment {
+            text: text.into(),
+            ocr_confidence: 0.96,
+            region: crate::screen::NormRect {
+                x: 0.4,
+                y: 0.05,
+                w: 0.2,
+                h: 0.05,
+            },
+        }
+    }
+
+    #[test]
+    fn special_story_formation_requires_positive_on_screen_evidence() {
+        // Normal unrestricted quest (wrong mystic code or party mismatch) MUST NOT bypass verification.
+        assert!(!has_cn_special_story_formation_evidence(
+            false,
+            &[frag("队伍编队 II")],
+            &[frag("支援成员")],
+            0,
+        ));
+        assert!(!has_cn_special_story_formation_evidence(false, &[], &[], 0));
+
+        // Real special-formation cases MUST authorize generic battle AI fallback.
+        assert!(has_cn_special_story_formation_evidence(true, &[], &[], 0));
+        assert!(has_cn_special_story_formation_evidence(false, &[], &[], 1));
+        assert!(has_cn_special_story_formation_evidence(
+            false,
+            &[frag("仅限先发")],
+            &[],
+            0,
+        ));
+        assert!(has_cn_special_story_formation_evidence(
+            false,
+            &[],
+            &[frag("限定3骑出击")],
+            0,
+        ));
+        assert!(has_cn_special_story_formation_evidence(
+            false,
+            &[],
+            &[frag("只有助战可以出击")],
+            0,
+        ));
+    }
+
+    #[test]
+    fn cn_team_confirm_battle_start_element_matches_cn_cv_json_contract() {
+        let cv: serde_json::Value =
+            serde_json::from_str(include_str!("../../resources/servers/cn/cv.json"))
+                .expect("cn/cv.json must parse");
+        let element = &cv["screens"][CN_TEAM_CONFIRM_BATTLE_START_SCREEN]["variants"]["main"]
+            ["elements"][CN_TEAM_CONFIRM_BATTLE_START_ELEMENT];
+        assert!(
+            element.is_object(),
+            "cn/cv.json must define screens.{CN_TEAM_CONFIRM_BATTLE_START_SCREEN}.variants.main.elements.{CN_TEAM_CONFIRM_BATTLE_START_ELEMENT}"
+        );
+    }
+
+    #[test]
+    fn only_an_identified_opposite_state_requests_a_toggle() {
+        let point = Point::new(0.69, 0.94);
+        for requested in [false, true] {
+            assert_eq!(
+                teapot_change(TeapotState::On { point }, requested)
+                    .unwrap()
+                    .is_some(),
+                !requested
+            );
+            assert_eq!(
+                teapot_change(TeapotState::Off { point }, requested)
+                    .unwrap()
+                    .is_some(),
+                requested
+            );
+            assert!(teapot_change(TeapotState::Unknown, requested).is_err());
+            assert_eq!(
+                teapot_change(TeapotState::Absent, requested).is_err(),
+                requested
+            );
+        }
     }
 }

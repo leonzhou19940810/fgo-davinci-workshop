@@ -16,6 +16,7 @@ pub(crate) enum CommandEditorMutation {
     AddWave,
     DeleteWave,
     AddTurn,
+    CopyTurn,
     DeleteTurn,
     UpdateTurn { turn: Value },
     UpdateScene { scene: Value },
@@ -35,6 +36,27 @@ fn default_turn(advanced: bool) -> Value {
 
 fn default_scene(advanced: bool) -> Value {
     json!({ "id": uuid::Uuid::new_v4().to_string(), "turns": [default_turn(advanced)] })
+}
+
+/// Only document-owned `id` fields are new identities. Member/servant/skill
+/// references deliberately remain unchanged when the user copies a turn.
+fn renew_document_ids(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            if object.get("id").is_some_and(Value::is_string) {
+                object.insert("id".into(), json!(uuid::Uuid::new_v4().to_string()));
+            }
+            for value in object.values_mut() {
+                renew_document_ids(value);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                renew_document_ids(value);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn normalize_documents(scenes: Vec<Value>, advanced: bool) -> Result<Vec<Value>, String> {
@@ -170,6 +192,13 @@ fn mutate_document(
             turns.push(added);
             next_turn = turns.len() - 1;
         }
+        CommandEditorMutation::CopyTurn => {
+            let turns = scenes[wave]["turns"].as_array_mut().ok_or("回合配置无效")?;
+            let mut copied = turns[turn].clone();
+            renew_document_ids(&mut copied);
+            turns.push(copied);
+            next_turn = turns.len() - 1;
+        }
         CommandEditorMutation::DeleteTurn => {
             let turns = scenes[wave]["turns"].as_array_mut().ok_or("回合配置无效")?;
             if turns.len() <= 1 {
@@ -242,6 +271,158 @@ pub(crate) fn mutate_command_editor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn without_document_ids(mut value: Value) -> Value {
+        match &mut value {
+            Value::Object(object) => {
+                object.remove("id");
+                for value in object.values_mut() {
+                    *value = without_document_ids(value.take());
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    *value = without_document_ids(value.take());
+                }
+            }
+            _ => {}
+        }
+        value
+    }
+
+    fn collect_document_ids(value: &Value) -> Vec<String> {
+        match value {
+            Value::Object(object) => object
+                .iter()
+                .flat_map(|(key, value)| {
+                    if key == "id" {
+                        value.as_str().map(str::to_owned).into_iter().collect()
+                    } else {
+                        collect_document_ids(value)
+                    }
+                })
+                .collect(),
+            Value::Array(values) => values.iter().flat_map(collect_document_ids).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn copying_a_turn_preserves_actions_targets_strategies_and_member_identity_after_reopen() {
+        for advanced in [false, true] {
+            let action = json!({
+                "type":"servant", "id":"skill-action", "servant":"servant_3",
+                "servantMemberId":"support", "servantId":1, "servantIsSupport":true,
+                "skill":"skill_2", "skillFormId":2550,
+                "skillSelection":{"type":"SelectAddInfo","index":1,"optionCount":2,"label":"选项二"},
+                "target":"servant_1", "targetMemberId":"owned", "targetServantId":1, "targetIsSupport":false
+            });
+            let strategy = json!({"customRules":[{
+                "id":"card-rule","name":"优先助战宝具",
+                "slots":[{"memberId":"support","servantId":1,"isSupport":true,"kind":"np","color":"arts"}]
+            }]});
+            let scene = if advanced {
+                json!({
+                    "id":"grand", "enemyTarget":"enemy_2", "grandAutoOrderChange":false,
+                    "mainOutput":{"memberId":"owned","servant":"servant_1","servantId":1,"outputType":"np"},
+                    "commandConditions":[{"slot":2,"servant":"servant_3","memberId":"support","servantId":1,"isSupport":true,"suit":"arts","minCritChance":80}],
+                    "controlActions":[{"type":"enemyTarget","id":"control","target":"enemy_3"}],
+                    "turns":[{"id":"turn","actions":[action],"grandCardStrategy":strategy}, {"id":"other-turn","actions":[]}],
+                    "rules":[{"id":"legacy-rule","npConditionGroups":[{"id":"np-condition","slots":[{"servant":"servant_3","memberId":"support","servantId":1,"isSupport":true,"ready":true}]}],"actions":[{"type":"attack","id":"rule-attack","card":"servant_3_np","memberId":"support","servantId":1,"isSupport":true}]}]
+                })
+            } else {
+                json!({"id":"normal", "turns":[{
+                    "id":"turn", "preparationActions":[action,{
+                        "type":"equipment","id":"swap","skill":"skill_3","target":null,
+                        "orderChange":{"front":"servant_1","frontMemberId":"owned","frontServantId":1,"back":"servant_4","backMemberId":"backline","backServantId":2}
+                    }], "enemyTarget":"enemy_2",
+                    "attackPriority":[{"id":"np-card","card":"servant_3_np","memberId":"support","servantId":1,"isSupport":true}],
+                    "attackMode":"advanced", "advancedCardStrategy":strategy,
+                    "criticalStrategy":{"memberPriority":[{"memberId":"owned","slotIndex":0,"servantId":1}],"chainPriority":["arts","mighty","buster","quick"]}
+                }]})
+            };
+            let before = normalize_documents(vec![scene], advanced).unwrap();
+            let source = before[0]["turns"][0].clone();
+            let count = before[0]["turns"].as_array().unwrap().len();
+            let copied = mutate_document(
+                before.clone(),
+                advanced,
+                CommandEditorMutation::CopyTurn,
+                0,
+                0,
+            )
+            .unwrap();
+            assert_eq!(copied.wave, 0);
+            assert_eq!(copied.turn, count);
+            assert_eq!(copied.scenes[0]["turns"][0], source);
+            assert_eq!(
+                without_document_ids(copied.scenes[0]["turns"][count].clone()),
+                without_document_ids(source),
+            );
+            let ids = collect_document_ids(&copied.scenes[0]);
+            assert_eq!(
+                ids.iter().collect::<std::collections::HashSet<_>>().len(),
+                ids.len()
+            );
+            if advanced {
+                assert_eq!(copied.scenes[0]["rules"], before[0]["rules"]);
+                assert_eq!(
+                    copied.scenes[0]["commandConditions"],
+                    before[0]["commandConditions"]
+                );
+                assert_eq!(
+                    copied.scenes[0]["controlActions"],
+                    before[0]["controlActions"]
+                );
+                assert!(copied.scenes[0]["turns"][1]
+                    .get("grandCardStrategy")
+                    .is_none());
+            }
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("commands.json");
+            write_json_atomic(&path, &copied.scenes, "测试指令").unwrap();
+            let reopened =
+                normalize_documents(read_json_or_default(&path, "测试指令").unwrap(), advanced)
+                    .unwrap();
+            assert_eq!(reopened, copied.scenes);
+        }
+    }
+
+    #[test]
+    fn copying_a_turn_stays_in_its_wave_and_has_no_turn_limit() {
+        let first = normalize_documents(vec![], false).unwrap();
+        let added = mutate_document(first, false, CommandEditorMutation::AddWave, 0, 0).unwrap();
+        let untouched = added.scenes[0].clone();
+        let mut scenes = added.scenes;
+        for expected_turn in 1..=8 {
+            let copied =
+                mutate_document(scenes, false, CommandEditorMutation::CopyTurn, 1, 0).unwrap();
+            assert_eq!(copied.wave, 1);
+            assert_eq!(copied.turn, expected_turn);
+            assert_eq!(copied.scenes[0], untouched);
+            scenes = copied.scenes;
+        }
+    }
+
+    #[test]
+    fn copying_legacy_grand_turn_preserves_inherited_strategy() {
+        let scenes = normalize_documents(vec![json!({
+            "id":"grand","startupActions":[{"type":"enemyTarget","id":"target","target":"enemy_1"}]
+        })], true).unwrap();
+        let copied = mutate_document(scenes, true, CommandEditorMutation::CopyTurn, 0, 0).unwrap();
+        assert!(copied.scenes[0]["turns"][1]
+            .get("grandCardStrategy")
+            .is_none());
+        assert_eq!(
+            copied.scenes[0]["turns"][1]["actions"][0]["target"],
+            "enemy_1"
+        );
+        assert!(copied.scenes[0]["startupActions"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
     #[test]
     fn defaults_and_legacy_turns_are_normalized() {
         let normal = normalize_documents(vec![], false).unwrap();

@@ -1,7 +1,8 @@
+use crate::sync_util::MutexExt;
 use super::shared_resources::ProfileWork;
 use crate::commands::{automation, debug, packet_capture, settings::AdbDeviceSettings};
 use crate::device_operation::DeviceOperationCoordinator;
-use crate::packet_capture::ResponseStore;
+use crate::packet_capture::{ResponseStore, StopIntent};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{Manager, RunEvent, WindowEvent};
@@ -72,8 +73,7 @@ fn request(app: crate::ProfileApp) {
     let coordinator = app.state::<DeviceOperationCoordinator>();
     if coordinator.begin_close() {
         app.state::<Mutex<AdbDeviceSettings>>()
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .set_selection_closing(true);
         app.state::<ProfileWork>().set_closing(true);
         let _ = crate::commands::assets::cancel_resource_downloads(app.command_state());
@@ -91,7 +91,9 @@ fn request(app: crate::ProfileApp) {
                         || (coordinator.is_drained()
                             && responses.interrupted_stop_target().is_some()))
                 {
-                    if let Err(error) = packet_capture::stop_packet_capture(app.clone()).await {
+                    if let Err(error) =
+                        packet_capture::stop_capture(app.clone(), StopIntent::Shutdown).await
+                    {
                         let message = format!("未能确认当前账号的抓包已停止。{error}");
                         let dialog = app.dialog().message(message).title("抓包停止失败").buttons(
                             MessageDialogButtons::OkCancelCustom(
@@ -107,8 +109,7 @@ fn request(app: crate::ProfileApp) {
                                 .unwrap_or(false);
                         if !close {
                             app.state::<Mutex<AdbDeviceSettings>>()
-                                .lock()
-                                .unwrap()
+                                .lock_or_recover()
                                 .set_selection_closing(false);
                             coordinator.abort_close();
                             app.state::<ProfileWork>().set_closing(false);
@@ -133,7 +134,7 @@ fn request(app: crate::ProfileApp) {
             }
             let debug = app.state::<debug::DebugSidecar>().0.clone();
             let _ = tauri::async_runtime::spawn_blocking(move || {
-                let sidecar = debug.lock().unwrap().take();
+                let sidecar = debug.lock_or_recover().take();
                 drop(sidecar);
             })
             .await;

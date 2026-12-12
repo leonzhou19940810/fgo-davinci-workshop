@@ -1,0 +1,331 @@
+//! Optional between-battle checks; ordinary tasks retain their existing path.
+use super::*;
+use crate::commands::automation::{
+    cn_battle_maintenance as maintenance, cn_bond_rotation as rotation, cn_storm_pod_shop as shop,
+};
+
+pub(super) fn defer_support_ocr_release(
+    server: Server,
+    stop_after_current: bool,
+    restock_enabled: bool,
+    team_confirm_pods: u32,
+) -> bool {
+    server == Server::Cn && !stop_after_current && restock_enabled && team_confirm_pods > 0
+}
+
+impl Runner {
+    /// Keep the support-search OCR worker warm across `SupportSelect -> TeamConfirm`
+    /// when `TeamConfirm` immediately needs OCR to read storm pod stock.
+    pub(crate) fn should_defer_support_ocr_release(&self) -> bool {
+        defer_support_ocr_release(
+            self.server,
+            self.should_stop_after_current(),
+            self.config
+                .storm_pod_restock
+                .as_ref()
+                .is_some_and(|s| s.enabled),
+            maintenance::checkpoint_pods(&self.config, self.bond_route.as_ref(), false),
+        )
+    }
+
+    pub(crate) fn require_maintenance_start_page(&mut self, required: bool) {
+        self.maintenance_require_start_page = required;
+    }
+    pub(super) fn maintenance_accept_resume_screen(&mut self, screen: Screen) -> bool {
+        if !self.maintenance_require_start_page || screen == Screen::Unknown {
+            return true;
+        }
+        if matches!(screen, Screen::SupportSelect | Screen::TeamConfirm) {
+            self.maintenance_require_start_page = false;
+            return true;
+        }
+        self.fail_action(
+            "BattleMaintenance",
+            "恢复原任务",
+            "当前不是助战或队伍确认页；请返回原关队伍确认后继续，避免重复计入已结算场次".into(),
+        );
+        false
+    }
+
+    pub(crate) fn maintenance_checkpoint(&mut self) -> AutomationResult<()> {
+        maintenance::checkpoint(
+            &self.app_handle,
+            &self.config,
+            self.completed_mission_runs,
+            &self.ap_recovery_usage,
+        )
+        .map_err(crate::automation_error::AutomationError::from)
+    }
+
+    pub(super) fn maintenance_handles_bond(&self, read: &BondLevelUpReadResult) -> bool {
+        let Some(id) = self.config.maintenance_id.as_deref() else {
+            return false;
+        };
+        let Some(settings) = self.config.bond_rotation.as_ref().filter(|s| s.enabled) else {
+            return false;
+        };
+        let Some(name) = read.servant_name_matched.as_deref() else {
+            return false;
+        };
+        let Some(level) = read.bond_level_after else {
+            return false;
+        };
+        maintenance::runtime_project(&self.app_handle, id)
+            .ok()
+            .is_some_and(|project| {
+                rotation::eligible_slot_for_observation(&project, settings, name, level)
+            })
+    }
+
+    pub(super) fn maintenance_rotate_before_start(&mut self) -> AutomationResult<bool> {
+        if self.maintenance_team_checked
+            || self.server != Server::Cn
+            || !self
+                .config
+                .bond_rotation
+                .as_ref()
+                .is_some_and(|s| s.enabled)
+        {
+            return Ok(true);
+        }
+        let Some(id) = self.config.maintenance_id.clone() else {
+            return Ok(true);
+        };
+        let app = self.app_handle.clone();
+        let cancel = self.cancel.clone();
+        let stop_after_current = self.stop_after_current.clone();
+        let result = (|| -> Result<(), String> {
+            let mut project = maintenance::runtime_project(&app, &id)?;
+            // One adapter call replaces at most one owned slot. Save its overlay
+            // before examining the next, so a restart cannot forget earlier changes.
+            for _ in 0..=5 {
+                let record = maintenance::rotation_record(&app, &id)?
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| format!("轮换回执无法读取：{e}"))?;
+                let check = || {
+                    if cancel.load(Ordering::Relaxed) || stop_after_current.load(Ordering::Relaxed)
+                    {
+                        Err("操作已停止".into())
+                    } else {
+                        Ok(())
+                    }
+                };
+                check()?;
+                let outcome = rotation::game::rotate_on_team_confirm(
+                    &app,
+                    &project,
+                    &self.config,
+                    self.sidecar.as_mut().ok_or("图像识别尚未就绪")?,
+                    &self.diagnostic_adb,
+                    &check,
+                    record.as_ref(),
+                    &mut |record| {
+                        maintenance::persist_rotation(
+                            &app,
+                            &id,
+                            serde_json::to_value(record).map_err(|e| e.to_string())?,
+                        )
+                    },
+                )?;
+                let count = outcome.replacements.len() as u32;
+                project = outcome.project;
+                maintenance::commit_rotation(&app, &id, project.clone(), count)?;
+                maintenance::apply_formation(&mut self.config, &project);
+                self.team_check_targets = build_team_check_targets(
+                    &project,
+                    self.assets_dir.as_deref(),
+                    self.ce_assets_dir.as_deref(),
+                    self.server,
+                )?;
+                if count == 0 {
+                    return Ok(());
+                }
+            }
+            Err("候补轮换尚未稳定，请核对队伍后重试".into())
+        })();
+        if let Err(error) = result {
+            self.fail_action("TeamConfirm", "核对羁绊候补轮换", error);
+            return Ok(false);
+        }
+        self.maintenance_team_checked = true;
+        Ok(true)
+    }
+
+    /// Repeat-support selection can bypass TeamConfirm. A full-bond observation
+    /// therefore leaves the result and re-enters the bound quest normally.
+    pub(super) fn maintenance_return_for_rotation(&mut self) -> AutomationResult<bool> {
+        if !self.maintenance_rotation_due || self.is_cancelled() || self.should_stop_after_current()
+        {
+            return Ok(false);
+        }
+        if let Err(error) = maintenance::request_rotation(
+            &self.app_handle,
+            &self.config,
+            self.completed_mission_runs,
+            &self.ap_recovery_usage,
+        ) {
+            self.fail_action("BattleMaintenance", "返回编队核对候补", error);
+            return Ok(true);
+        }
+        if !self.tap_until_screen_changes(
+            "BattleResultContinue",
+            Screen::BattleResultContinue,
+            BATTLE_RESULT_CONTINUE_STOP,
+            BATTLE_RESULT_TAP_INTERVAL,
+            BATTLE_RESULT_TAP_TIMEOUT,
+        )? {
+            if !self.is_cancelled() {
+                self.fail_action(
+                    "BattleMaintenance",
+                    "退出结算",
+                    "未能关闭结算，未开始候补轮换".into(),
+                );
+            }
+            return Ok(true);
+        }
+        self.emit(
+            "BattleMaintenance",
+            "已结算本场，返回同关编队确认后轮换满绊从者",
+        );
+        self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+        Ok(true)
+    }
+
+    /// Returns true when this runner segment has ended for a replenishment.
+    pub(super) fn maintenance_restock_if_needed(&mut self, repeat: bool) -> AutomationResult<bool> {
+        let restock_enabled = self
+            .config
+            .storm_pod_restock
+            .as_ref()
+            .is_some_and(|s| s.enabled);
+        if self.server != Server::Cn || !restock_enabled {
+            return Ok(false);
+        }
+        let cost = maintenance::checkpoint_pods(&self.config, self.bond_route.as_ref(), repeat);
+        if self.is_cancelled() || self.should_stop_after_current() || cost == 0 {
+            if !repeat {
+                self.release_support_ocr()?;
+            }
+            return Ok(false);
+        }
+        let started = Instant::now();
+        loop {
+            if self.is_cancelled() {
+                if !repeat {
+                    self.release_support_ocr()?;
+                }
+                return Ok(true);
+            }
+            let expected = if repeat {
+                Screen::BattleResultContinue
+            } else {
+                Screen::TeamConfirm
+            };
+            if self.sidecar().detect(None)? != expected {
+                if !repeat {
+                    self.release_support_ocr()?;
+                }
+                self.fail_action(
+                    "BattleMaintenance",
+                    "读取风暴罐数量",
+                    "游戏页面已变化，未进行补购".into(),
+                );
+                return Ok(true);
+            }
+            let owned = shop::read_storm_count(self.sidecar(), None, repeat)
+                .map_err(crate::automation_error::AutomationError::from)?;
+            match shop::stock_decision(owned, cost) {
+                shop::StockDecision::Ready => {
+                    if !repeat {
+                        self.release_support_ocr()?;
+                    }
+                    if let Some(owned) = owned {
+                        self.emit(
+                            "BattleMaintenance",
+                            &format!("风暴罐持有 {owned}/9，继续当前任务"),
+                        );
+                    }
+                    return Ok(false);
+                }
+                shop::StockDecision::Restock => {
+                    if !repeat {
+                        self.release_support_ocr()?;
+                    }
+                    break;
+                }
+                shop::StockDecision::Insufficient => {
+                    if !repeat {
+                        self.release_support_ocr()?;
+                    }
+                    self.fail_action(
+                        "BattleMaintenance",
+                        "核对风暴罐库存",
+                        format!("风暴罐尚有库存，但不足本场所需 {cost} 个；仅在库存为零时自动补购，请核对配置"),
+                    );
+                    return Ok(true);
+                }
+                shop::StockDecision::ReadAgain => {}
+            }
+            if started.elapsed() > Duration::from_secs(10) {
+                if !repeat {
+                    self.release_support_ocr()?;
+                }
+                self.fail_action(
+                    "BattleMaintenance",
+                    "读取风暴罐数量",
+                    "未能核对风暴罐持有数量，未将未知数量当作零购买".into(),
+                );
+                return Ok(true);
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        if let Err(error) = maintenance::request_restock(
+            &self.app_handle,
+            &self.config,
+            self.completed_mission_runs,
+            &self.ap_recovery_usage,
+        ) {
+            self.fail_action("BattleMaintenance", "保存补购任务", error);
+            return Ok(true);
+        }
+        if repeat
+            && !self.tap_until_screen_changes(
+                "BattleResultContinue",
+                Screen::BattleResultContinue,
+                BATTLE_RESULT_CONTINUE_STOP,
+                BATTLE_RESULT_TAP_INTERVAL,
+                BATTLE_RESULT_TAP_TIMEOUT,
+            )?
+        {
+            if !self.is_cancelled() {
+                self.fail_action(
+                    "BattleMaintenance",
+                    "退出结算后补给",
+                    "未能关闭结算页面，未前往商店".into(),
+                );
+            }
+            return Ok(true);
+        }
+        self.emit(
+            "BattleMaintenance",
+            "风暴罐已用尽（0/9），暂停当前连战并按本次预算补购",
+        );
+        self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn support_ocr_release_is_deferred_only_when_cn_team_confirm_checks_storm_pods() {
+        assert!(defer_support_ocr_release(Server::Cn, false, true, 1));
+        assert!(!defer_support_ocr_release(Server::Jp, false, true, 1));
+        assert!(!defer_support_ocr_release(Server::Cn, true, true, 1));
+        assert!(!defer_support_ocr_release(Server::Cn, false, false, 1));
+        assert!(!defer_support_ocr_release(Server::Cn, false, true, 0));
+    }
+}

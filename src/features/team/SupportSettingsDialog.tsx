@@ -6,6 +6,7 @@ import {
   DropdownMenu,
   Flex,
   IconButton,
+  Select,
   Text,
   TextField,
 } from "@radix-ui/themes";
@@ -35,6 +36,20 @@ type SupportLevelKind = "np" | "skill" | "append";
 type SupportLevelPickerState =
   | { kind: "np" }
   | { kind: "skill" | "append"; index: number };
+
+const SUPPORT_CLASS_FILTER_OPTIONS = [
+  { value: "auto", label: "默认（午茶自动术阶）" },
+  { value: "caster", label: "术阶 (Caster)" },
+  { value: "all", label: "全职阶 (ALL)" },
+  { value: "saber", label: "剑阶 (Saber)" },
+  { value: "archer", label: "弓阶 (Archer)" },
+  { value: "lancer", label: "枪阶 (Lancer)" },
+  { value: "rider", label: "骑阶 (Rider)" },
+  { value: "assassin", label: "杀阶 (Assassin)" },
+  { value: "berserker", label: "狂阶 (Berserker)" },
+  { value: "extra", label: "EXTRA" },
+  { value: "keep", label: "不切换（保持当前页签）" },
+] as const;
 
 function supportLevelLabel(level: number | null | undefined) {
   return level == null ? "任意" : String(level);
@@ -186,6 +201,7 @@ interface SupportSettingsDialogProps {
   onOpenChange: (open: boolean) => void;
   onConfirm: (next: {
     grandMode: boolean;
+    supportClassFilter: string | null;
     servantLevel: number | null;
     starMapScore: number | null;
     grandStarMapScore: number | null;
@@ -207,6 +223,9 @@ export function SupportSettingsDialog({
   onConfirm,
 }: SupportSettingsDialogProps) {
   const [grandMode, setGrandMode] = useState(project?.supportGrandMode ?? false);
+  const [supportClassFilter, setSupportClassFilter] = useState<string | null>(
+    () => project?.supportClassFilter ?? null,
+  );
   const skillIcons = useServantSkillIcons([servant]);
   const appendSkillIcons = useAppendSkillIcons();
   const [servantLevel, setServantLevel] = useState<number | null>(
@@ -264,6 +283,7 @@ export function SupportSettingsDialog({
   };
 
   const reset = () => {
+    setSupportClassFilter(null);
     setServantLevel(null);
     setStarMapScore(null);
     setGrandStarMapScore(null);
@@ -284,7 +304,7 @@ export function SupportSettingsDialog({
               <span className="support-settings-slot-number">{String(slotNumber).padStart(2, "0")}</span>
               <span className="support-settings-badge">支援</span>
             </div>
-            <div className="support-settings-servant-name" title={servant?.name_cn}>{servant?.name_cn ?? "未选择支援从者"}</div>
+            <div className="support-settings-servant-name" title={servant?.name_cn}>{servant?.name_cn ?? "从者不限"}</div>
             <Text as="div" className="support-settings-subtitle">支援从者配置</Text>
             {portraitSrc && <div className="support-settings-portrait"><img src={portraitSrc} alt="" /></div>}
             <Dialog.Close>
@@ -296,7 +316,7 @@ export function SupportSettingsDialog({
             <section className="support-settings-basic">
               <h3 className="support-settings-heading">基础配置</h3>
               <div className="support-settings-base-row">
-                <label className="support-settings-field">
+                <label className="support-settings-field" title="识别头像上方等级，需游戏助战排序为「等级顺序」或「登录顺序」">
                   <span>从者等级</span>
                   <TextField.Root size="1" type="number" min={1} max={120} value={servantLevel ?? ""} placeholder="任意" aria-label="从者等级" onChange={(event) => {
                     const value = event.currentTarget.valueAsNumber;
@@ -310,12 +330,36 @@ export function SupportSettingsDialog({
                   </Button>
                 </div>
               </div>
+              {servantLevel != null && (
+                <Text size="1" color="gray">
+                  从者等级识别需游戏内助战排序为「等级顺序」或「登录顺序」（攻击力/HP 排序会遮挡等级）
+                </Text>
+              )}
               <div className="support-settings-grand-row">
                 <span>冠位从者</span>
                 <span>开启后可设置冠位星图</span>
                 <DiamondSwitch size="1" checked={grandMode} onCheckedChange={setGrandMode} aria-label="冠位从者" />
                 <span>{grandMode ? "冠位" : "非冠位"}</span>
               </div>
+              {!servant && !grandMode && (
+                <div className="support-settings-class-row">
+                  <span>筛选职阶</span>
+                  <Select.Root
+                    size="1"
+                    value={supportClassFilter ?? "auto"}
+                    onValueChange={(value) => setSupportClassFilter(value === "auto" ? null : value)}
+                  >
+                    <Select.Trigger aria-label="筛选职阶" className="support-settings-class-select" />
+                    <Select.Content position="popper" className="settings-select-menu">
+                      {SUPPORT_CLASS_FILTER_OPTIONS.map((option) => (
+                        <Select.Item key={option.value} value={option.value}>
+                          {option.label}
+                        </Select.Item>
+                      ))}
+                    </Select.Content>
+                  </Select.Root>
+                </div>
+              )}
               <div className="support-settings-score-row">
                 <div>
                   <label className="support-settings-field">
@@ -376,7 +420,7 @@ export function SupportSettingsDialog({
           <footer className="support-settings-footer">
             <Button type="button" variant="ghost" color="red" onClick={reset}>清空配置</Button>
             <Button type="button" className="support-settings-apply" onClick={() => {
-              onConfirm({ grandMode, servantLevel, starMapScore, grandStarMapScore, npLevel, skillLevels, appendSkillLevels });
+              onConfirm({ grandMode, supportClassFilter, servantLevel, starMapScore, grandStarMapScore, npLevel, skillLevels, appendSkillLevels });
               onOpenChange(false);
             }}>应用并关闭</Button>
           </footer>

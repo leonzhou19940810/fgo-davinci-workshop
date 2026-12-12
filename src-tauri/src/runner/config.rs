@@ -155,9 +155,34 @@ pub struct BattleRunProgressEvent {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_quest: Option<crate::models::ActivityQuestTarget>,
+    /// Internal continuation identity. Never accepted from frontend IPC.
+    #[serde(skip)]
+    pub(crate) maintenance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storm_pod_restock: Option<crate::StormPodRestockSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bond_rotation: Option<crate::BondRotationSettings>,
+    #[serde(default)]
+    pub use_teapot: bool,
+    #[serde(default)]
+    pub use_storm_pod: bool,
     pub project_id: String,
     #[serde(skip)]
     pub rank_up_quest: Option<RankUpQuestWorkflowConfig>,
+    /// Internal one-battle chapter workflow; cannot be enabled by incoming IPC.
+    #[serde(skip)]
+    pub(crate) chapter_clear: bool,
+    /// Internal one-battle story/Main Interlude workflow; hands back cleanly on
+    /// post-battle story/completion/list return and guards against revive dialogs.
+    #[serde(skip)]
+    pub(crate) story_clear: bool,
+    /// Story quest locked to NPC/support-only sortie (`仅限助战可出击` or direct
+    /// cutscene-to-battle): pick the top support without CE/class filtering,
+    /// skip own-party TeamVerification, and fight with safe NP-first card auto.
+    #[serde(skip)]
+    pub(crate) story_support_only: bool,
     #[serde(skip)]
     pub interlude: Option<InterludeWorkflowConfig>,
     /// Mystic Code selected for this team. When present, TeamConfirm checks
@@ -355,12 +380,21 @@ impl RunConfig {
         let limits = project.ap_recovery_limits;
         let positive = |limit: Option<u32>| limit.filter(|value| *value > 0);
         Self {
+            activity_quest: project.activity_quest.clone(),
+            use_teapot: project.use_teapot,
+            use_storm_pod: project.use_storm_pod,
+            storm_pod_restock: project.storm_pod_restock.clone(),
+            bond_rotation: project.bond_rotation.clone(),
+            maintenance_id: None,
             project_id: project.id.clone(),
             rank_up_quest: None,
+            chapter_clear: false,
+            story_clear: false,
+            story_support_only: false,
             interlude: None,
             mystic_code_id: project.mystic_code_id,
             party_order: None,
-            support_class_filter: None,
+            support_class_filter: project.support_class_filter.clone(),
             support_class_filter_mode: Default::default(),
             support_servant_name: None,
             support_servant_id: project.support_servant_id,
@@ -702,6 +736,8 @@ pub(crate) struct BattleRunHandle {
     pub(crate) state: Arc<Mutex<RunnerState>>,
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) stop_after_current: Arc<AtomicBool>,
+    /// Covers the gap between the battle lease and its continuation worker.
+    pub(crate) maintenance_active: AtomicBool,
     pub(crate) progress: Arc<Mutex<BattleRunProgressEvent>>,
 }
 
@@ -712,6 +748,7 @@ impl BattleRunHandle {
             state: Arc::new(Mutex::new(state)),
             cancel: Arc::new(AtomicBool::new(false)),
             stop_after_current: Arc::new(AtomicBool::new(false)),
+            maintenance_active: AtomicBool::new(false),
             progress: Arc::new(Mutex::new(BattleRunProgressEvent {
                 max_runs,
                 ..Default::default()
@@ -744,4 +781,55 @@ impl RunnerHandle {
         }
         self.current = run;
     }
+}
+
+/// Generic story-battle card priority: fire any ready Noble Phantasm first,
+/// then fill remaining picks by Buster > Arts > Quick color order.
+pub(crate) fn story_generic_attack_priority(prefix: &str) -> Vec<crate::AttackCard> {
+    [
+        "servant_1_np",
+        "servant_2_np",
+        "servant_3_np",
+        "any_buster",
+        "any_arts",
+        "any_quick",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(idx, card)| crate::AttackCard {
+        id: format!("{prefix}_{idx}"),
+        card: Some(card.to_string()),
+        member_id: None,
+        servant_id: None,
+        is_support: false,
+    })
+    .collect()
+}
+
+/// Generic multi-wave NP-first battle scenes for forced-NPC / support-only story
+/// battles where the user's normal farming formation is overridden by FGO.
+pub(crate) fn story_support_only_scenes() -> Vec<crate::BattleScene> {
+    (1..=5)
+        .map(|wave| crate::BattleScene {
+            id: format!("story_support_only_wave_{wave}"),
+            turns: vec![crate::BattleTurn {
+                id: format!("story_support_only_wave_{wave}_turn_1"),
+                preparation_actions: Vec::new(),
+                servant_actions: Vec::new(),
+                equipment_actions: Vec::new(),
+                command_spell_actions: Vec::new(),
+                enemy_target: None,
+                attack_priority: story_generic_attack_priority(&format!("story_card_{wave}")),
+                attack_mode: crate::AttackMode::Normal,
+                critical_strategy: crate::CriticalAttackStrategy::default(),
+                advanced_card_strategy: crate::AdvancedCardStrategy::default(),
+            }],
+            preparation_actions: Vec::new(),
+            servant_actions: Vec::new(),
+            equipment_actions: Vec::new(),
+            command_spell_actions: Vec::new(),
+            enemy_target: None,
+            attack_priority: Vec::new(),
+        })
+        .collect()
 }

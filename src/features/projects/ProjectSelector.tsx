@@ -1,36 +1,19 @@
-import { useMemo, useState } from "react";
-import type { CSSProperties, FormEvent } from "react";
 import {
   DndContext,
   KeyboardSensor,
   PointerSensor,
   closestCenter,
   pointerWithin,
-  useDroppable,
   useSensor,
   useSensors,
   type CollisionDetection,
-  type DragEndEvent,
+  type DragEndEvent
 } from "@dnd-kit/core";
 import {
   SortableContext,
   sortableKeyboardCoordinates,
-  useSortable,
-  verticalListSortingStrategy,
+  verticalListSortingStrategy
 } from "@dnd-kit/sortable";
-import { CSS } from "@dnd-kit/utilities";
-import {
-  AlertDialog,
-  Box,
-  Button,
-  ContextMenu,
-  Dialog,
-  Flex,
-  IconButton,
-  Popover,
-  Text,
-  TextField,
-} from "@radix-ui/themes";
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -38,28 +21,34 @@ import {
   MagnifyingGlassIcon,
   Pencil1Icon,
   PlusIcon,
-  TrashIcon,
+  TrashIcon
 } from "@radix-ui/react-icons";
-import type { Project, ProjectCatalog, ProjectGroup } from "../../types/project";
+import {
+  AlertDialog,
+  Box,
+  Button,
+  Dialog,
+  Flex,
+  IconButton,
+  Popover,
+  Text,
+  TextField
+} from "@radix-ui/themes";
+import type { FormEvent } from "react";
+import { useMemo, useState } from "react";
+import type { Project, ProjectCatalog } from "../../types/project";
+import { ProjectGroupDropTarget, SortableProject, SortableProjectGroup } from "./ProjectCatalogRows";
 import {
   projectCatalogDropAction,
   projectDragId,
   projectGroupDragId,
 } from "./projectCatalogOrder";
-
-const UNGROUPED_KEY = "__ungrouped__";
+import { UNGROUPED_KEY, projectModeLabel, projectSections } from "./projectCatalogView";
 
 const projectCatalogCollisionDetection: CollisionDetection = (args) => {
   const pointerCollisions = pointerWithin(args);
   return pointerCollisions.length > 0 ? pointerCollisions : closestCenter(args);
 };
-
-interface ProjectSection {
-  key: string;
-  name: string;
-  groupId: string | null;
-  projects: Project[];
-}
 
 interface ProjectSelectorProps {
   projects: Project[];
@@ -79,163 +68,6 @@ interface ProjectSelectorProps {
   onReorderProjectsInGroup: (groupId: string | null, projectIds: string[]) => Promise<void>;
 }
 
-function projectSections(projects: Project[], catalog: ProjectCatalog): ProjectSection[] {
-  const byId = new Map(projects.map((project) => [project.id, project]));
-  const seen = new Set<string>();
-  const sectionForGroup = (group: ProjectGroup): ProjectSection => ({
-    key: group.id,
-    name: group.name,
-    groupId: group.id,
-    projects: group.projectIds.flatMap((id) => {
-      const project = byId.get(id);
-      if (!project || seen.has(id)) return [];
-      seen.add(id);
-      return [project];
-    }),
-  });
-  const grouped = catalog.groups.map(sectionForGroup);
-  const ungroupedProjects = catalog.ungroupedProjectIds.flatMap((id) => {
-    const project = byId.get(id);
-    if (!project || seen.has(id)) return [];
-    seen.add(id);
-    return [project];
-  });
-  for (const project of projects) {
-    if (!seen.has(project.id)) ungroupedProjects.push(project);
-  }
-  return [
-    {
-      key: UNGROUPED_KEY,
-      name: "未分组",
-      groupId: null,
-      projects: ungroupedProjects,
-    },
-    ...grouped,
-  ];
-}
-
-function projectModeLabel(project: Project) {
-  return project.advancedMode ? "戴冠战" : "普通";
-}
-
-function SortableProjectGroup({
-  group,
-  count,
-  active,
-  onSelect,
-}: {
-  group: ProjectGroup;
-  count: number;
-  active: boolean;
-  onSelect: () => void;
-}) {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging, isOver } =
-    useSortable({
-      id: projectGroupDragId(group.id),
-    });
-  const style = {
-    transform: CSS.Transform.toString(transform),
-    transition,
-  } as CSSProperties;
-  return (
-    <button
-      ref={setNodeRef}
-      type="button"
-      style={style}
-      className="project-manager-group project-manager-sortable-group"
-      data-active={active}
-      data-dragging={isDragging}
-      data-drop-target={isOver}
-      onClick={onSelect}
-      {...attributes}
-      {...listeners}
-    >
-      <Text size="2">{group.name}</Text>
-      <Text size="1" color="gray">{count}</Text>
-    </button>
-  );
-}
-
-function ProjectGroupDropTarget({
-  name,
-  count,
-  active,
-  onSelect,
-}: {
-  name: string;
-  count: number;
-  active: boolean;
-  onSelect: () => void;
-}) {
-  const { isOver, setNodeRef } = useDroppable({ id: projectGroupDragId(null) });
-  return (
-    <button
-      ref={setNodeRef}
-      type="button"
-      className="project-manager-group"
-      data-active={active}
-      data-drop-target={isOver}
-      onClick={onSelect}
-    >
-      <Text size="2">{name}</Text>
-      <Text size="1" color="gray">{count}</Text>
-    </button>
-  );
-}
-
-function SortableProject({
-  project,
-  onRequestRename,
-  onRequestDelete,
-}: {
-  project: Project;
-  onRequestRename: () => void;
-  onRequestDelete: () => void;
-}) {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
-    id: projectDragId(project.id),
-  });
-  const style = {
-    transform: CSS.Transform.toString(transform),
-    transition,
-  } as CSSProperties;
-  return (
-    <ContextMenu.Root>
-      <ContextMenu.Trigger>
-        <button
-          ref={setNodeRef}
-          type="button"
-          style={style}
-          className="project-manager-project"
-          data-dragging={isDragging}
-          {...attributes}
-          {...listeners}
-        >
-          <Box className="project-manager-project-copy">
-            <Text as="div" size="2" weight="medium">{project.name}</Text>
-            <Text as="div" size="1" color="gray">{projectModeLabel(project)}</Text>
-          </Box>
-        </button>
-      </ContextMenu.Trigger>
-      <ContextMenu.Content>
-        <ContextMenu.Item onSelect={onRequestRename}>
-          <Flex align="center" gap="2">
-            <Pencil1Icon width={12} height={12} />
-            <Text size="2">重命名队伍</Text>
-          </Flex>
-        </ContextMenu.Item>
-        <ContextMenu.Separator />
-        <ContextMenu.Item color="red" onSelect={onRequestDelete}>
-          <Flex align="center" gap="2">
-            <TrashIcon width={12} height={12} />
-            <Text size="2">删除队伍</Text>
-          </Flex>
-        </ContextMenu.Item>
-      </ContextMenu.Content>
-    </ContextMenu.Root>
-  );
-}
-
 export function ProjectSelector({
   projects,
   projectCatalog,
@@ -251,7 +83,7 @@ export function ProjectSelector({
   onDeleteProjectGroup,
   onMoveProjectToGroup,
   onReorderProjectGroups,
-  onReorderProjectsInGroup,
+  onReorderProjectsInGroup
 }: ProjectSelectorProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -282,10 +114,10 @@ export function ProjectSelector({
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const searchResults = normalizedQuery
     ? sections.flatMap((section) =>
-        section.projects
-          .filter((project) => project.name.toLocaleLowerCase().includes(normalizedQuery))
-          .map((project) => ({ project, sectionName: section.name })),
-      )
+      section.projects
+        .filter((project) => project.name.toLocaleLowerCase().includes(normalizedQuery))
+        .map((project) => ({ project, sectionName: section.name })),
+    )
     : [];
 
   const handleOpenChange = (nextOpen: boolean) => {
@@ -366,6 +198,44 @@ export function ProjectSelector({
     }
   };
 
+  const renderProjectRow = (project: Project, sectionName?: string) => {
+    const active = project.id === activeProjectId;
+    return (
+      <div key={project.id} className="project-selector-row" data-active={active}>
+        <button
+          type="button"
+          className="project-selector-project"
+          aria-current={active || undefined}
+          onClick={() => selectProject(project.id)}
+        >
+          <span className="project-selector-check">
+            {active && <CheckIcon width={14} height={14} />}
+          </span>
+          <Text size="1" color="gray" className="project-selector-mode">{projectModeLabel(project)}</Text>
+          <span className="project-selector-project-copy">
+            <Text size="2" className="project-selector-project-name" title={project.name}>{project.name}</Text>
+            {sectionName && <Text size="1" color="gray">位于：{sectionName}</Text>}
+          </span>
+        </button>
+        <IconButton
+          type="button"
+          size="1"
+          variant="ghost"
+          color="gray"
+          className="project-selector-delete"
+          aria-label={`删除队伍「${project.name}」`}
+          title="删除队伍"
+          onClick={() => {
+            handleOpenChange(false);
+            onRequestDelete(project.id);
+          }}
+        >
+          <TrashIcon />
+        </IconButton>
+      </div>
+    );
+  };
+
   const triggerLabel = activeProject?.name ?? "选择队伍";
 
   return (
@@ -406,26 +276,7 @@ export function ProjectSelector({
               </Flex>
             ) : normalizedQuery ? (
               searchResults.length > 0 ? (
-                searchResults.map(({ project, sectionName }) => (
-                  <button
-                    type="button"
-                    key={project.id}
-                    className="project-selector-project"
-                    data-active={project.id === activeProjectId}
-                    onClick={() => selectProject(project.id)}
-                  >
-                    <span className="project-selector-check">
-                      {project.id === activeProjectId && <CheckIcon width={14} height={14} />}
-                    </span>
-                    <span className="project-selector-project-copy">
-                      <Text size="2" weight="medium">{project.name}</Text>
-                      <Text size="1" color="gray">位于：{sectionName}</Text>
-                    </span>
-                    <Text size="1" color="gray" className="project-selector-mode">
-                      {projectModeLabel(project)}
-                    </Text>
-                  </button>
-                ))
+                searchResults.map(({ project, sectionName }) => renderProjectRow(project, sectionName))
               ) : (
                 <Flex align="center" justify="center" py="5">
                   <Text size="2" color="gray">没有匹配的队伍</Text>
@@ -459,27 +310,7 @@ export function ProjectSelector({
                             暂无队伍
                           </Text>
                         ) : (
-                          section.projects.map((project) => (
-                            <button
-                              type="button"
-                              key={project.id}
-                              className="project-selector-project"
-                              data-active={project.id === activeProjectId}
-                              onClick={() => selectProject(project.id)}
-                            >
-                              <span className="project-selector-check">
-                                {project.id === activeProjectId && (
-                                  <CheckIcon width={14} height={14} />
-                                )}
-                              </span>
-                              <Text size="2" className="project-selector-project-name">
-                                {project.name}
-                              </Text>
-                              <Text size="1" color="gray" className="project-selector-mode">
-                                {projectModeLabel(project)}
-                              </Text>
-                            </button>
-                          ))
+                          section.projects.map((project) => renderProjectRow(project))
                         )}
                       </Box>
                     )}
@@ -531,83 +362,83 @@ export function ProjectSelector({
             onDragEnd={handleCatalogDragEnd}
           >
             <Flex className="project-manager-body">
-            <Flex direction="column" className="project-manager-sidebar">
-              <Flex align="center" justify="between" className="project-manager-heading">
-                <Text size="2" weight="bold">分组</Text>
-                <IconButton
-                  type="button"
-                  size="1"
-                  variant="ghost"
-                  aria-label="新建分组"
-                  onClick={() => openGroupEditor("create")}
+              <Flex direction="column" className="project-manager-sidebar">
+                <Flex align="center" justify="between" className="project-manager-heading">
+                  <Text size="2" weight="bold">分组</Text>
+                  <IconButton
+                    type="button"
+                    size="1"
+                    variant="ghost"
+                    aria-label="新建分组"
+                    onClick={() => openGroupEditor("create")}
+                  >
+                    <PlusIcon />
+                  </IconButton>
+                </Flex>
+                <ProjectGroupDropTarget
+                  name="未分组"
+                  count={sections[0]?.projects.length ?? 0}
+                  active={managedSection?.key === UNGROUPED_KEY}
+                  onSelect={() => setManagedSectionKey(UNGROUPED_KEY)}
+                />
+                <SortableContext
+                  items={projectCatalog.groups.map((group) => projectGroupDragId(group.id))}
+                  strategy={verticalListSortingStrategy}
                 >
-                  <PlusIcon />
-                </IconButton>
+                  {projectCatalog.groups.map((group) => {
+                    const section = sections.find((item) => item.groupId === group.id);
+                    return (
+                      <SortableProjectGroup
+                        key={group.id}
+                        group={group}
+                        count={section?.projects.length ?? 0}
+                        active={managedSection?.groupId === group.id}
+                        onSelect={() => setManagedSectionKey(group.id)}
+                      />
+                    );
+                  })}
+                </SortableContext>
               </Flex>
-              <ProjectGroupDropTarget
-                name="未分组"
-                count={sections[0]?.projects.length ?? 0}
-                active={managedSection?.key === UNGROUPED_KEY}
-                onSelect={() => setManagedSectionKey(UNGROUPED_KEY)}
-              />
-              <SortableContext
-                items={projectCatalog.groups.map((group) => projectGroupDragId(group.id))}
-                strategy={verticalListSortingStrategy}
-              >
-                {projectCatalog.groups.map((group) => {
-                  const section = sections.find((item) => item.groupId === group.id);
-                  return (
-                    <SortableProjectGroup
-                      key={group.id}
-                      group={group}
-                      count={section?.projects.length ?? 0}
-                      active={managedSection?.groupId === group.id}
-                      onSelect={() => setManagedSectionKey(group.id)}
-                    />
-                  );
-                })}
-              </SortableContext>
-            </Flex>
 
-            <Flex direction="column" className="project-manager-content">
-              <Flex align="center" justify="between" className="project-manager-heading">
-                <Box>
-                  <Text as="div" size="3" weight="bold">{managedSection?.name ?? "未分组"}</Text>
-                  <Text as="div" size="1" color="gray">
-                    {managedSection?.projects.length ?? 0} 支队伍
-                  </Text>
-                </Box>
-                {managedSection?.groupId && (
-                  <Flex gap="1">
-                    <IconButton
-                      type="button"
-                      size="2"
-                      variant="soft"
-                      color="gray"
-                      aria-label="重命名分组"
-                      onClick={() => openGroupEditor("rename")}
-                    >
-                      <Pencil1Icon />
-                    </IconButton>
-                    <IconButton
-                      type="button"
-                      size="2"
-                      variant="soft"
-                      color="red"
-                      aria-label="删除分组"
-                      onClick={() => setDeleteGroupId(managedSection.groupId)}
-                    >
-                      <TrashIcon />
-                    </IconButton>
-                  </Flex>
-                )}
-              </Flex>
-              <Box className="project-manager-projects">
-                {(managedSection?.projects.length ?? 0) === 0 ? (
-                  <Flex align="center" justify="center" py="6">
-                    <Text size="2" color="gray">这个分组中暂无队伍</Text>
-                  </Flex>
-                ) : (
+              <Flex direction="column" className="project-manager-content">
+                <Flex align="center" justify="between" className="project-manager-heading">
+                  <Box>
+                    <Text as="div" size="3" weight="bold">{managedSection?.name ?? "未分组"}</Text>
+                    <Text as="div" size="1" color="gray">
+                      {managedSection?.projects.length ?? 0} 支队伍
+                    </Text>
+                  </Box>
+                  {managedSection?.groupId && (
+                    <Flex gap="1">
+                      <IconButton
+                        type="button"
+                        size="2"
+                        variant="soft"
+                        color="gray"
+                        aria-label="重命名分组"
+                        onClick={() => openGroupEditor("rename")}
+                      >
+                        <Pencil1Icon />
+                      </IconButton>
+                      <IconButton
+                        type="button"
+                        size="2"
+                        variant="soft"
+                        color="red"
+                        aria-label="删除分组"
+                        onClick={() => setDeleteGroupId(managedSection.groupId)}
+                      >
+                        <TrashIcon />
+                      </IconButton>
+                    </Flex>
+                  )}
+                </Flex>
+                <Box className="project-manager-projects">
+                  {(managedSection?.projects.length ?? 0) === 0 ? (
+                    <Flex align="center" justify="center" py="6">
+                      <Text size="2" color="gray">这个分组中暂无队伍</Text>
+                    </Flex>
+                  ) : (
                     <SortableContext
                       items={managedSection?.projects.map((project) => projectDragId(project.id)) ?? []}
                       strategy={verticalListSortingStrategy}
@@ -621,9 +452,9 @@ export function ProjectSelector({
                         />
                       ))}
                     </SortableContext>
-                )}
-              </Box>
-            </Flex>
+                  )}
+                </Box>
+              </Flex>
             </Flex>
           </DndContext>
           <Flex justify="end" mt="4">

@@ -58,6 +58,10 @@ impl Runner {
                 .unwrap_or(!self.config.grand_servants.is_empty());
         }
 
+        if self.is_story_clear_overtime_turn() {
+            return true;
+        }
+
         normal_turn_for_current_scene(
             &self.scenes,
             self.battle.current_scene_index,
@@ -287,6 +291,22 @@ impl Runner {
         else {
             return Ok(());
         };
+        if self.is_story_clear_overtime_turn() {
+            let fallback = story_generic_attack_priority("story_overtime");
+            self.emit(
+                "Attack",
+                "剧情长线兜底：全员可用宝具优先，随后按红>蓝>绿出卡",
+            );
+            self.pick_and_tap_attack_cards(
+                &cards,
+                &nps,
+                &party_ids,
+                &party_supports,
+                Some(&fallback),
+            )?;
+            return Ok(());
+        }
+
         Ok(
             match current_turn
                 .as_ref()
@@ -484,7 +504,9 @@ impl Runner {
             command_card_candidate_ids(party_ids)
         };
 
-        let mut await_card_presentation = true;
+        let np_detection_mode = self.config.noble_phantasm_detection_mode;
+        let mut await_card_presentation =
+            should_wait_for_command_card_presentation(np_detection_mode);
         let cards = if recognize_command_cards {
             self.emit_attack(
                 &format!("指令卡候选从者: {:?}", candidate_ids),
@@ -502,6 +524,7 @@ impl Runner {
             }
 
             let assets_dir = self.assets_dir.clone();
+            let mut full_party_missing_owner_attempts: u32 = 0;
             loop {
                 let used_full_party_candidates =
                     self.battle.command_card_owner_fallback_to_full_party;
@@ -553,12 +576,19 @@ impl Runner {
                     }
                     break cards;
                 }
-                if tolerate_missing_owners && used_full_party_candidates {
-                    self.emit_warn(
-                        "Attack",
-                        "警告：全队候选仍有指令卡成员未识别，将按未识别成员的原卡位处理",
-                    );
-                    break cards;
+                if used_full_party_candidates {
+                    full_party_missing_owner_attempts += 1;
+                    if allow_missing_card_owner_fallback(
+                        tolerate_missing_owners,
+                        self.config.story_clear,
+                        full_party_missing_owner_attempts,
+                    ) {
+                        self.emit_warn(
+                            "Attack",
+                            "警告：全队候选仍有指令卡成员未识别（可能已换上未配置的助战或后排从者），将按原卡位继续出卡",
+                        );
+                        break cards;
+                    }
                 }
                 if !self.battle.command_card_owner_fallback_to_full_party {
                     self.battle.command_card_owner_failure_count += 1;
@@ -649,7 +679,6 @@ impl Runner {
                 ),
             }
         }
-        let np_detection_mode = self.config.noble_phantasm_detection_mode;
         let recognize_noble_phantasms = self.current_attack_requires_np_recognition();
         let nps = if !recognize_noble_phantasms {
             self.battle.pre_attack_nps = None;

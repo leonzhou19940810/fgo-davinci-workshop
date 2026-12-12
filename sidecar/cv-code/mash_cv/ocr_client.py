@@ -20,6 +20,7 @@ from mash_cv.host.process import hidden_process_options
 OCR_WORKER_MAX_REQUESTS = 200
 OCR_WORKER_MAX_DETECT_REQUESTS = 25
 OCR_WORKER_MAX_LIFETIME_SECONDS = 30 * 60
+OCR_WORKER_IDLE_TIMEOUT_SECONDS = 60.0
 # Two attempts, including process startup and forced cleanup, must fit inside
 # the Rust client's 60-second recoverable OCR command timeout.
 OCR_WORKER_PING_TIMEOUT_SECONDS = 5.0
@@ -143,14 +144,58 @@ class _WorkerProcess:
 class OcrWorkerClient:
     """RapidOCR-compatible facade backed by a disposable child process."""
 
-    def __init__(self, server: str) -> None:
-        self.server = server if server in ("JP", "CN") else "JP"
+    def __init__(
+        self,
+        server: str,
+        *,
+        idle_timeout_seconds: float = OCR_WORKER_IDLE_TIMEOUT_SECONDS,
+    ) -> None:
+        self.server = server if server in ("JP", "CN", "TW") else "JP"
         self._worker: Optional[_WorkerProcess] = None
         self._next_id = 1
         self._generation = 0
         self._request_count = 0
         self._detect_request_count = 0
         self._started_at = 0.0
+        self._idle_timeout_seconds = max(0.0, float(idle_timeout_seconds))
+        self._idle_lock = threading.Lock()
+        self._idle_timer: Optional[threading.Timer] = None
+        self._idle_token = 0
+        self._busy = False
+
+    def _cancel_idle_timer_locked(self) -> None:
+        self._idle_token += 1
+        timer = self._idle_timer
+        self._idle_timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def _schedule_idle_reap_locked(self) -> None:
+        self._cancel_idle_timer_locked()
+        if self._idle_timeout_seconds <= 0.0 or self._worker is None:
+            return
+        token = self._idle_token
+        timer = threading.Timer(
+            self._idle_timeout_seconds,
+            self._reap_if_idle,
+            args=(token,),
+        )
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    def _reap_if_idle(self, token: int) -> None:
+        with self._idle_lock:
+            if (
+                self._busy
+                or self._worker is None
+                or self._idle_token != token
+            ):
+                return
+            self._idle_timer = None
+            worker = self._detach_worker_locked("idle-timeout")
+        if worker is not None:
+            worker.close()
 
     def _spawn(self) -> _WorkerProcess:
         self._generation += 1
@@ -196,40 +241,49 @@ class OcrWorkerClient:
     ) -> dict:
         prepared = _prepare_images(images)
         last_error: Optional[BaseException] = None
-        for attempt in range(2):
-            worker = self._ensure_worker()
-            request_id = self._next_id
-            self._next_id += 1
-            header = {
-                "id": request_id,
-                "action": action,
-                "server": self.server,
-                "images": prepared.descriptors,
-            }
-            try:
-                response = worker.request(
-                    header,
-                    prepared.payload_parts,
-                    OCR_WORKER_REQUEST_TIMEOUT_SECONDS,
-                )
-                if not response.get("ok"):
-                    raise RuntimeError(str(response.get("error", "OCR worker request failed")))
-                self._request_count += 1
-                if action == "detect":
-                    self._detect_request_count += 1
-                if recycle_after:
-                    self.close("large-detect")
-                elif self._request_count >= OCR_WORKER_MAX_REQUESTS:
-                    self.close("request-limit")
-                elif self._detect_request_count >= OCR_WORKER_MAX_DETECT_REQUESTS:
-                    self.close("detect-limit")
-                elif time.monotonic() - self._started_at >= OCR_WORKER_MAX_LIFETIME_SECONDS:
-                    self.close("lifetime-limit")
-                return response
-            except Exception as exc:  # noqa: BLE001 - retry once with a fresh worker
-                last_error = exc
-                self.close(f"request-failed-attempt-{attempt + 1}")
-        raise RuntimeError(f"OCR worker failed after retry: {last_error}") from last_error
+        with self._idle_lock:
+            self._busy = True
+            self._cancel_idle_timer_locked()
+        try:
+            for attempt in range(2):
+                worker = self._ensure_worker()
+                request_id = self._next_id
+                self._next_id += 1
+                header = {
+                    "id": request_id,
+                    "action": action,
+                    "server": self.server,
+                    "images": prepared.descriptors,
+                }
+                try:
+                    response = worker.request(
+                        header,
+                        prepared.payload_parts,
+                        OCR_WORKER_REQUEST_TIMEOUT_SECONDS,
+                    )
+                    if not response.get("ok"):
+                        raise RuntimeError(str(response.get("error", "OCR worker request failed")))
+                    self._request_count += 1
+                    if action == "detect":
+                        self._detect_request_count += 1
+                    if recycle_after:
+                        self.close("large-detect")
+                    elif self._request_count >= OCR_WORKER_MAX_REQUESTS:
+                        self.close("request-limit")
+                    elif self._detect_request_count >= OCR_WORKER_MAX_DETECT_REQUESTS:
+                        self.close("detect-limit")
+                    elif time.monotonic() - self._started_at >= OCR_WORKER_MAX_LIFETIME_SECONDS:
+                        self.close("lifetime-limit")
+                    return response
+                except Exception as exc:  # noqa: BLE001 - retry once with a fresh worker
+                    last_error = exc
+                    self.close(f"request-failed-attempt-{attempt + 1}")
+            raise RuntimeError(f"OCR worker failed after retry: {last_error}") from last_error
+        finally:
+            with self._idle_lock:
+                self._busy = False
+                if self._worker is not None:
+                    self._schedule_idle_reap_locked()
 
     def __call__(self, image: np.ndarray):
         return self.detect(image)
@@ -244,11 +298,12 @@ class OcrWorkerClient:
         result = [tuple(item) for item in response.get("result", [])]
         return result, float(response.get("elapsed", 0.0))
 
-    def close(self, reason: str = "requested") -> None:
+    def _detach_worker_locked(self, reason: str = "requested") -> Optional[_WorkerProcess]:
+        self._cancel_idle_timer_locked()
         worker = self._worker
         self._worker = None
         if worker is None:
-            return
+            return None
         lifetime = max(0.0, time.monotonic() - self._started_at)
         print(
             f"[mash-cv-ocr] recycling pid={worker.process.pid} generation={worker.generation} "
@@ -257,7 +312,13 @@ class OcrWorkerClient:
             file=sys.stderr,
             flush=True,
         )
-        worker.close()
         self._request_count = 0
         self._detect_request_count = 0
         self._started_at = 0.0
+        return worker
+
+    def close(self, reason: str = "requested") -> None:
+        with self._idle_lock:
+            worker = self._detach_worker_locked(reason)
+        if worker is not None:
+            worker.close()

@@ -119,6 +119,18 @@ pub(crate) fn should_retry_command_card_owner_detection(
                 .any(|card| !card.is_stunned && card.servant_id.is_none()))
 }
 
+/// Only Critical / prefer-crit or CN `story_clear` runs may proceed with
+/// unrecognized command-card owners after broadening to full-party candidates.
+/// Strict Normal 3T and Grand Duel runs MUST NEVER submit unowned cards.
+pub(crate) fn allow_missing_card_owner_fallback(
+    tolerate_missing_owners: bool,
+    story_clear: bool,
+    full_party_attempts: u32,
+) -> bool {
+    tolerate_missing_owners
+        || (story_clear && full_party_attempts >= COMMAND_CARD_FRONTLINE_OWNER_FAILURE_LIMIT)
+}
+
 pub(crate) fn command_card_candidate_ids(ids: &[Option<u32>]) -> Vec<u32> {
     let mut candidates = Vec::with_capacity(ids.len());
     for id in ids.iter().flatten() {
@@ -134,6 +146,10 @@ pub(crate) fn command_cards_visible(cards: &[CommandCardMatch]) -> bool {
         && cards
             .iter()
             .all(|card| card.suit.is_some() && card.icon_region.is_some())
+}
+
+pub(crate) fn should_wait_for_command_card_presentation(mode: NoblePhantasmDetectionMode) -> bool {
+    mode != NoblePhantasmDetectionMode::Card
 }
 
 /// Return only command cards that can currently act. Unable-to-act cards stay
@@ -475,6 +491,30 @@ pub(crate) fn pick_one_priority(
     used_np_slots: &mut HashSet<u32>,
     prefer_higher_critical_chance: bool,
 ) -> Option<Pick> {
+    if let Some(any_suit) = card_str.strip_prefix("any_").and_then(suit_code) {
+        let mut best: Option<&CommandCardMatch> = None;
+        for c in cards {
+            if c.is_stunned || used_card_slots.contains(&c.slot) {
+                continue;
+            }
+            if c.suit.as_deref() != Some(any_suit) {
+                continue;
+            }
+            if best.is_none_or(|b| c.slot < b.slot) {
+                best = Some(c);
+            }
+        }
+        let c = best?;
+        used_card_slots.insert(c.slot);
+        return Some(Pick::Card {
+            slot: c.slot,
+            point: Point::new(c.x, c.y),
+            servant_id: c.servant_id,
+            suit: c.suit.clone(),
+            from_priority: Some(card_str.to_string()),
+        });
+    }
+
     let (field_pos, kind) = parse_priority_card(card_str)?;
 
     if kind == "np" {
@@ -747,3 +787,22 @@ mod selection_runtime;
 pub(crate) use conditions::*;
 pub(crate) use critical::*;
 pub(crate) use noble_phantasm::*;
+
+#[cfg(test)]
+mod owner_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn missing_card_owner_fallback_never_relaxes_strict_normal_or_grand_runs() {
+        // Strict normal 3T farming & Grand Duel: tolerate=false, story_clear=false -> ALWAYS false.
+        for attempts in 0..=10 {
+            assert!(!allow_missing_card_owner_fallback(false, false, attempts));
+        }
+        // Story clear: allowed after 3 full-party misses (or immediately when tolerate=true).
+        assert!(!allow_missing_card_owner_fallback(false, true, 1));
+        assert!(!allow_missing_card_owner_fallback(false, true, 2));
+        assert!(allow_missing_card_owner_fallback(false, true, 3));
+        // Critical / prefer-crit mode: already tolerates missing owners.
+        assert!(allow_missing_card_owner_fallback(true, false, 1));
+    }
+}

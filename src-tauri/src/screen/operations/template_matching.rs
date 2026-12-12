@@ -39,6 +39,36 @@ impl SidecarClient {
         }
     }
 
+    /// Match a card while ignoring transparent UI overlays in the template.
+    pub fn find_masked_region(
+        &mut self,
+        image_path: &Path,
+        template_path: &Path,
+        region: NormRect,
+        template_size: (u32, u32),
+        threshold: f64,
+    ) -> Result<Option<Point>, CvError> {
+        let mut req = request(
+            SidecarCommand::FindRegion,
+            serde_json::json!({
+                "templatePath":template_path.to_string_lossy(),"region":region,
+                "templateSize":{"w":template_size.0,"h":template_size.1},
+                "scales":[1.0],"alphaMask":true,"threshold":threshold,
+            }),
+        )?;
+        Self::add_image_path(&mut req, Some(image_path));
+        let resp = self.send_recv(&req)?;
+        if let Some(error) = resp.get("error").and_then(|e| e.as_str()) {
+            return Err(error.to_owned().into());
+        }
+        if !resp["found"].as_bool().unwrap_or(false) {
+            return Ok(None);
+        }
+        let x = resp["x"].as_f64().ok_or("模板坐标缺失")?;
+        let y = resp["y"].as_f64().ok_or("模板坐标缺失")?;
+        Ok(Some(Point::new(x, y)))
+    }
+
     /// Resize an outfit template to one fixed pixel size and match it once.
     /// The sidecar returns the score even below `threshold` for diagnostics.
     pub fn find_region_with_template_size(

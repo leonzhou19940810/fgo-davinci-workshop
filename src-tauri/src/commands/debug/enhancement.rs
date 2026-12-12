@@ -1,3 +1,4 @@
+use crate::sync_util::MutexExt;
 use super::*;
 use crate::commands::catalog::pick_faces_desc_in;
 
@@ -70,7 +71,7 @@ pub fn debug_find_enhancement_servant(
     let threshold = threshold.unwrap_or(0.85);
     ensure_debug_sidecar(&app, &debug_state, current_server(&server_state))?;
 
-    let mut guard = debug_state.0.lock().unwrap();
+    let mut guard = debug_state.0.lock_or_recover();
     let client = guard
         .as_mut()
         .ok_or_else(|| "debug sidecar not initialized".to_string())?;

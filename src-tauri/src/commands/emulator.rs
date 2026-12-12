@@ -1,6 +1,7 @@
 //! User choice of a Windows emulator installation. Discovery and native
 //! inspection stay in `platform`; this module owns persistence and IPC.
 
+use crate::sync_util::MutexExt;
 use crate::commands::settings::AdbDeviceSettings;
 use crate::device_operation::DeviceOperationCoordinator;
 use crate::paths::profile_data_dir;
@@ -43,14 +44,13 @@ impl EmulatorSelectionState {
 pub(crate) fn clear_other_override(app: &crate::ProfileApp) {
     app.state::<EmulatorSelectionState>()
         .0
-        .lock()
-        .unwrap()
+        .lock_or_recover()
         .skip_other_once_for = None;
 }
 
 pub(crate) fn selected_mumu_installation(app: &crate::ProfileApp) -> Option<PathBuf> {
     let settings = app.state::<EmulatorSelectionState>();
-    let settings = settings.0.lock().unwrap();
+    let settings = settings.0.lock_or_recover();
     if settings.mode == EmulatorMode::Mumu {
         settings.selected_path.clone()
     } else {
@@ -134,7 +134,7 @@ pub(crate) fn supports_emulator_selection() -> bool {
 pub(crate) async fn get_emulator_options(
     state: crate::ProfileState<EmulatorSelectionState>,
 ) -> Result<EmulatorOptions, String> {
-    let snapshot = state.0.lock().unwrap().clone();
+    let snapshot = state.0.lock_or_recover().clone();
     let found = tauri::async_runtime::spawn_blocking(platform::discover_mumu_installations)
         .await
         .map_err(|error| format!("扫描 MuMu 安装目录失败: {error}"))?;
@@ -165,7 +165,7 @@ pub(crate) async fn add_mumu_installation(
     let path = picked.into_path().map_err(|error| error.to_string())?;
     platform::validate_mumu_installation(&path)?;
     coordinator.require_idle()?;
-    let mut guard = state.0.lock().unwrap();
+    let mut guard = state.0.lock_or_recover();
     let mut next = guard.clone();
     add_unique(&mut next.manual_paths, path.clone());
     next.mode = EmulatorMode::Mumu;
@@ -201,7 +201,7 @@ pub(crate) fn select_emulator(
         }
         _ => None,
     };
-    let mut guard = state.0.lock().unwrap();
+    let mut guard = state.0.lock_or_recover();
     let mut next = guard.clone();
     next.mode = mode;
     next.selected_path = path;
@@ -222,12 +222,11 @@ pub(crate) fn allow_other_emulator_once(
         return Err("仅 Windows 支持选择模拟器".into());
     }
     let serial = adb_settings
-        .lock()
-        .unwrap()
+        .lock_or_recover()
         .selected_adb_serial
         .clone()
         .ok_or("请先选择 ADB 设备")?;
-    let mut settings = state.0.lock().unwrap();
+    let mut settings = state.0.lock_or_recover();
     if settings.mode != EmulatorMode::Other {
         return Err("请先选择“其他模拟器”".into());
     }

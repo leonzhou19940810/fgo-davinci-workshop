@@ -223,6 +223,7 @@ esac
             device: Some("emulator-5554".into()),
             selected_serial: None,
             display_id: 0,
+            is_mumu: false,
             mumu_lookup: Default::default(),
             emulator_selection: Default::default(),
         };
@@ -272,6 +273,7 @@ esac
             device: Some("emulator-5554".into()),
             selected_serial: None,
             display_id: 2,
+            is_mumu: false,
             mumu_lookup: Default::default(),
             emulator_selection: Default::default(),
         };
@@ -286,14 +288,15 @@ esac
     #[test]
     fn every_event_in_settling_swipe_targets_same_display() {
         let script = build_settle_swipe_script_for_display((100, 200), (100, 500), 200, 300, 2);
-        let events: Vec<_> = script
-            .split("; ")
-            .filter(|part| !part.starts_with("sleep "))
+        let input_calls: Vec<_> = script
+            .match_indices("input ")
+            .map(|(idx, _)| &script[idx..])
             .collect();
-        assert!(events
+        assert!(!input_calls.is_empty());
+        assert!(input_calls
             .iter()
-            .all(|event| event.starts_with("input -d 2 motionevent ")));
-        assert!(events.first().unwrap().contains("DOWN 100 200"));
-        assert!(events.last().unwrap().contains("UP 100 500"));
+            .all(|call| call.starts_with("input -d 2 motionevent ")));
+        assert!(input_calls.first().unwrap().contains("DOWN 100 200"));
+        assert!(input_calls.last().unwrap().contains("UP 100 500"));
     }
 }

@@ -322,3 +322,101 @@ def test_v6_real_worker_recognizes_cn_jp_batches_and_detects_without_network(mon
     assert response["ok"], response
     assert response["result"]
     assert "ジャンヌ" in "".join(row[1] for row in response["result"])
+
+
+def test_ocr_worker_client_reaps_idle_worker_and_respawns_on_next_request(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from mash_cv import ocr_client
+
+    closed_generations = []
+    closed_event = threading.Event()
+
+    class FakeWorker:
+        def __init__(self, generation):
+            self.generation = generation
+            self.process = SimpleNamespace(pid=1000 + generation)
+
+        def request(self, header, payload_parts, timeout):
+            action = header["action"]
+            if action == "ping":
+                return {"id": header["id"], "ok": True}
+            return {"id": header["id"], "ok": True, "result": [["ok", 0.99]], "elapsed": 0.01}
+
+        def close(self):
+            closed_generations.append(self.generation)
+            closed_event.set()
+
+    monkeypatch.setattr(ocr_client, "_WorkerProcess", FakeWorker)
+    client = ocr_client.OcrWorkerClient("CN", idle_timeout_seconds=0.05)
+    img = np.zeros((8, 16, 3), dtype=np.uint8)
+    result, _ = client.text_recognizer([img])
+    assert result == [("ok", 0.99)]
+    assert client._worker is not None
+
+    # Wait deterministically for the idle timer callback to complete close().
+    assert closed_event.wait(timeout=1.0), "idle worker was not reaped in time"
+    assert client._worker is None
+    assert closed_generations == [1]
+
+    # Subsequent request cleanly spawns generation 2.
+    result2, _ = client.text_recognizer([img])
+    assert result2 == [("ok", 0.99)]
+    assert client._worker is not None and client._worker.generation == 2
+    client.close("test-end")
+
+
+def test_ocr_worker_stale_idle_callback_cannot_close_recently_used_worker(monkeypatch):
+    from types import SimpleNamespace
+    from mash_cv import ocr_client
+
+    closed_generations = []
+
+    class FakeWorker:
+        def __init__(self, generation):
+            self.generation = generation
+            self.process = SimpleNamespace(pid=2000 + generation)
+
+        def request(self, header, payload_parts, timeout):
+            if header["action"] == "ping":
+                return {"id": header["id"], "ok": True}
+            return {"id": header["id"], "ok": True, "result": [["ok", 0.99]], "elapsed": 0.01}
+
+        def close(self):
+            closed_generations.append(self.generation)
+
+    monkeypatch.setattr(ocr_client, "_WorkerProcess", FakeWorker)
+    client = ocr_client.OcrWorkerClient("CN", idle_timeout_seconds=60.0)
+    img = np.zeros((8, 16, 3), dtype=np.uint8)
+
+    client.text_recognizer([img])
+    stale_token = client._idle_token
+    # A second request reuses the SAME worker generation but advances _idle_token.
+    client.text_recognizer([img])
+    assert client._worker is not None and client._worker.generation == 1
+    assert client._idle_token != stale_token
+
+    # Simulate an already-started old timer callback acquiring the lock after request #2.
+    client._reap_if_idle(stale_token)
+    assert client._worker is not None, "stale idle timer must not reap a freshly used worker"
+    assert closed_generations == []
+    client.close("test-end")
+
+
+def test_bounded_lru_cache_evicts_oldest_and_refreshes_on_get():
+    from mash_cv.cache_utils import BoundedLruCache
+    from mash_cv.servant_faces import _face_cache
+    from mash_cv.support_ce import _ce_template_cache
+
+    assert isinstance(_face_cache, BoundedLruCache)
+    assert isinstance(_ce_template_cache, BoundedLruCache)
+    assert _face_cache.maxsize == 128
+    assert _ce_template_cache.maxsize == 128
+
+    cache: BoundedLruCache[str, int] = BoundedLruCache(maxsize=2)
+    cache["a"] = 1
+    cache["b"] = 2
+    assert cache.get("a") == 1  # refreshes "a", so "b" is now LRU
+    cache["c"] = 3
+    assert list(cache.keys()) == ["a", "c"]
+    assert "b" not in cache

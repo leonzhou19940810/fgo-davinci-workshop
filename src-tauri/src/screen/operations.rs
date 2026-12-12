@@ -18,7 +18,165 @@ pub(super) fn parse_detect_response(resp: &serde_json::Value) -> Result<(String,
     Ok((screen.to_string(), score))
 }
 
+fn parse_storm_stock_response(response: &serde_json::Value) -> Result<Option<u32>, CvError> {
+    if let Some(error) = response["error"].as_str() {
+        return Err(error.into());
+    }
+    match response.get("owned") {
+        Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .filter(|owned| *owned <= 9)
+            .map(|owned| Some(owned as u32))
+            .ok_or_else(|| "风暴罐库存结果无效".into()),
+        None => Err("风暴罐库存结果缺失".into()),
+    }
+}
+
 impl SidecarClient {
+    pub fn read_cn_free_quest(
+        &mut self,
+        image: &Path,
+        title_region: NormRect,
+    ) -> Result<FreeQuestProgress, CvError> {
+        let req = request(
+            SidecarCommand::ReadCnFreeQuest,
+            serde_json::json!({"imagePath":image,"titleRegion":title_region}),
+        )?;
+        let response = self.send_recv_with_timeout(&req, RECOVERABLE_OCR_COMMAND_TIMEOUT)?;
+        if let Some(error) = response["error"].as_str() {
+            return Err(error.into());
+        }
+        serde_json::from_value(response).map_err(|e| format!("自由关进度无效：{e}").into())
+    }
+
+    pub fn read_cn_story_list(&mut self, image: &Path) -> Result<StoryQuestListView, CvError> {
+        let req = request(
+            SidecarCommand::ReadCnStoryList,
+            serde_json::json!({"imagePath": image}),
+        )?;
+        let response = self.send_recv_with_timeout(&req, RECOVERABLE_OCR_COMMAND_TIMEOUT)?;
+        if let Some(error) = response["error"].as_str() {
+            return Err(error.into());
+        }
+        serde_json::from_value(response).map_err(|e| format!("剧情关卡列表无效：{e}").into())
+    }
+
+    pub fn find_cn_map_next_marker(
+        &mut self,
+        image: Option<&Path>,
+    ) -> Result<MapNextMarkerResult, CvError> {
+        let payload = match image {
+            Some(path) => serde_json::json!({"imagePath": path}),
+            None => serde_json::json!({}),
+        };
+        let req = request(SidecarCommand::FindCnMapNextMarker, payload)?;
+        let response = self.send_recv(&req)?;
+        if let Some(error) = response["error"].as_str() {
+            return Err(error.into());
+        }
+        serde_json::from_value(response).map_err(|e| format!("地图下一步标记无效：{e}").into())
+    }
+
+    pub fn read_cn_terminal_hud(&mut self, image: &Path) -> Result<TerminalHudReading, CvError> {
+        let req = request(
+            SidecarCommand::ReadCnTerminalHud,
+            serde_json::json!({"imagePath": image}),
+        )?;
+        let response = self.send_recv_with_timeout(&req, RECOVERABLE_OCR_COMMAND_TIMEOUT)?;
+        if let Some(error) = response["error"].as_str() {
+            return Err(error.into());
+        }
+        serde_json::from_value(response).map_err(|e| format!("终端体力读数无效：{e}").into())
+    }
+
+    pub fn find_cn_terminal_banner_badges(
+        &mut self,
+        image: &Path,
+    ) -> Result<TerminalBannerBadges, CvError> {
+        let req = request(
+            SidecarCommand::FindCnTerminalBannerBadges,
+            serde_json::json!({"imagePath": image}),
+        )?;
+        let response = self.send_recv(&req)?;
+        if let Some(error) = response["error"].as_str() {
+            return Err(error.into());
+        }
+        serde_json::from_value(response).map_err(|e| format!("终端横幅角标读数无效：{e}").into())
+    }
+
+    pub fn find_ember_materials(
+        &mut self,
+        image: &Path,
+        area: &str,
+    ) -> Result<EmberCardView, CvError> {
+        let req = request(
+            SidecarCommand::FindEmberMaterials,
+            serde_json::json!({"imagePath":image,"area":area}),
+        )?;
+        let response = self.send_recv(&req)?;
+        if let Some(error) = response["error"].as_str() {
+            return Err(error.into());
+        }
+        serde_json::from_value(response).map_err(|e| format!("种火列表无效：{e}").into())
+    }
+
+    pub fn read_ember_stock(&mut self, image: &Path) -> Result<EmberStock, CvError> {
+        let req = request(
+            SidecarCommand::ReadEmberStock,
+            serde_json::json!({"imagePath": image}),
+        )?;
+        let response = self.send_recv(&req)?;
+        if let Some(error) = response["error"].as_str() {
+            return Err(error.into());
+        }
+        serde_json::from_value(response).map_err(|err| format!("种火库存无效：{err}").into())
+    }
+
+    pub fn read_quest_items(
+        &mut self,
+        image: Option<&Path>,
+        repeat: bool,
+    ) -> Result<QuestItems, CvError> {
+        let mut payload = serde_json::json!({"repeat": repeat});
+        if let Some(path) = image {
+            payload["imagePath"] = serde_json::json!(path);
+        }
+        let req = request(SidecarCommand::ReadQuestItems, payload)?;
+        let response = self.send_recv(&req)?;
+        if let Some(error) = response["error"].as_str() {
+            return Err(error.into());
+        }
+        serde_json::from_value(response).map_err(|err| format!("出击道具状态无效：{err}").into())
+    }
+
+    /// Read the N/9 stock beside the verified pod control, without changing it.
+    /// Pass `None` to use the live scrcpy frame.
+    pub fn read_storm_stock(
+        &mut self,
+        image: Option<&Path>,
+        repeat: bool,
+    ) -> Result<Option<u32>, CvError> {
+        let mut req = request(
+            SidecarCommand::ReadStormStock,
+            serde_json::json!({"repeat": repeat}),
+        )?;
+        Self::add_image_path(&mut req, image);
+        parse_storm_stock_response(&self.send_recv(&req)?)
+    }
+
+    pub fn read_teapot(&mut self, image: &Path) -> Result<TeapotState, CvError> {
+        let req = request(
+            SidecarCommand::ReadTeapot,
+            serde_json::json!({"imagePath":image}),
+        )?;
+        let response = self.send_recv(&req)?;
+        if let Some(error) = response["error"].as_str() {
+            return Err(error.into());
+        }
+        serde_json::from_value(response).map_err(|err| format!("茶壶状态无效：{err}").into())
+    }
+
     /// Detect which screen is shown. Pass `None` to use the live scrcpy frame.
     pub fn detect(&mut self, image_path: Option<&Path>) -> Result<Screen, CvError> {
         let (screen, _) = self.detect_full(image_path)?;
@@ -443,6 +601,32 @@ impl SidecarClient {
             .map_err(|e| format!("invalid ocr_region response: {e}"))?)
     }
 
+    /// CN activity titles contain isolated Roman I glyphs omitted by OCR.
+    /// Pass `None` for `image_path` to read from the live scrcpy frame, and an
+    /// optional `target_title` to skip redundant high-tier rechecks on other rows.
+    pub fn ocr_activity(
+        &mut self,
+        image_path: Option<&Path>,
+        region: NormRect,
+        target_title: Option<&str>,
+    ) -> Result<OcrRegionResult, CvError> {
+        let mut payload = serde_json::json!({
+            "region": region,
+            "scale": 2.0,
+            "completeActivityTitles": true,
+        });
+        if let Some(title) = target_title {
+            payload["targetTitle"] = serde_json::json!(title);
+        }
+        let mut req = request(SidecarCommand::OcrRegion, payload)?;
+        Self::add_image_path(&mut req, image_path);
+        let response = self.send_recv_with_timeout(&req, RECOVERABLE_OCR_COMMAND_TIMEOUT)?;
+        if let Some(error) = response.get("error").and_then(|e| e.as_str()) {
+            return Err(error.to_owned().into());
+        }
+        serde_json::from_value(response).map_err(|e| format!("invalid activity OCR: {e}").into())
+    }
+
     /// Read the servant-enhancement level pair (``current/max``) using the
     /// sidecar's digit-template mapper.
     pub fn read_level_digits(
@@ -477,4 +661,58 @@ mod interlude;
 mod rank_up_quest;
 mod support;
 mod team_verification;
+pub(crate) use team_verification::{GrandCeArtwork, GrandCeObservation, OwnedGrandCeFrame};
 mod template_matching;
+
+#[cfg(test)]
+mod storm_stock_tests {
+    use super::*;
+    use crate::commands::automation::cn_storm_pod_shop::{stock_decision, StockDecision};
+
+    #[test]
+    fn verified_inventory_and_unknown_keep_distinct_wire_states() {
+        for owned in 0..=9 {
+            assert_eq!(
+                parse_storm_stock_response(&serde_json::json!({"owned": owned})),
+                Ok(Some(owned))
+            );
+        }
+        assert_eq!(
+            parse_storm_stock_response(&serde_json::json!({"owned": null})),
+            Ok(None)
+        );
+        for response in [
+            serde_json::json!({}),
+            serde_json::json!({"owned": -1}),
+            serde_json::json!({"owned": 10}),
+            serde_json::json!({"owned": "0"}),
+            serde_json::json!({"owned": 0.5}),
+            serde_json::json!({"owned": 0, "error": "stale sidecar"}),
+        ] {
+            assert!(parse_storm_stock_response(&response).is_err());
+        }
+        let request = request(
+            SidecarCommand::ReadStormStock,
+            serde_json::json!({"imagePath":"frame.png", "repeat":true}),
+        )
+        .unwrap();
+        assert_eq!(request["cmd"], "read_storm_stock");
+        assert_eq!(request["repeat"], true);
+    }
+
+    #[test]
+    fn captured_full_stock_responses_continue_without_restock() {
+        // Frozen runtime results for the same TeamConfirm screenshot at
+        // 1280, 1920 and 2560 pixels; the first response is set_server.
+        let responses: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("fixtures/storm-stock-team-confirm.json")).unwrap();
+        assert_eq!(responses.len(), 4);
+        for response in &responses[1..] {
+            let owned = parse_storm_stock_response(response).unwrap();
+            assert_eq!(owned, Some(9));
+            assert_eq!(stock_decision(owned, 1), StockDecision::Ready);
+        }
+        let unknown = parse_storm_stock_response(&serde_json::json!({"owned":null})).unwrap();
+        assert_eq!(stock_decision(unknown, 1), StockDecision::ReadAgain);
+    }
+}

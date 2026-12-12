@@ -30,6 +30,17 @@ pub struct ProjectSlot {
     /// the support-select screen, party slots store it for future use.
     #[serde(default)]
     pub craft_essence_id: Option<u32>,
+    /// Tier actually assigned to this owned CE by a local formation preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_craft_essence_mlb: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owned_grand_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_grand_bond_craft_essence_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_grand_craft_essence_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_grand_craft_essence_mlb: Option<bool>,
     /// Ordered allow-list used by ordinary support selection. Legacy
     /// projects only carry `craft_essence_id`; normalization migrates that
     /// value into this list. The UI and runner cap it at ten unique ids.
@@ -39,6 +50,15 @@ pub struct ProjectSlot {
     pub craft_essence_multi_select: bool,
     #[serde(default = "default_true")]
     pub craft_essence_mlb_required: bool,
+}
+
+impl ProjectSlot {
+    pub(crate) fn clear_owned_grand(&mut self) {
+        self.owned_grand_mode = false;
+        self.owned_grand_bond_craft_essence_id = None;
+        self.owned_grand_craft_essence_id = None;
+        self.owned_grand_craft_essence_mlb = None;
+    }
 }
 
 fn default_true() -> bool {
@@ -54,6 +74,11 @@ pub(crate) fn default_project_slots() -> Vec<ProjectSlot> {
         servant_id: None,
         servant_variant_key: None,
         craft_essence_id: None,
+        owned_craft_essence_mlb: None,
+        owned_grand_mode: false,
+        owned_grand_bond_craft_essence_id: None,
+        owned_grand_craft_essence_id: None,
+        owned_grand_craft_essence_mlb: None,
         craft_essence_ids: Vec::new(),
         craft_essence_multi_select: false,
         craft_essence_mlb_required: true,
@@ -247,6 +272,10 @@ pub struct GrandServantConfig {
     pub priority: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// Default main role derived from the owned Grand in formation. Explicit
+    /// role/card settings clear this flag so later formation changes preserve them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub formation_linked: bool,
     /// Legacy persisted field. Normalization migrates it into `role`, and
     /// serialization intentionally omits it from newly saved projects.
     #[serde(default, skip_serializing)]
@@ -320,7 +349,69 @@ pub struct ProjectRecognitionSettings {
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
+pub struct OwnedGrand {
+    pub slot_id: String,
+    pub servant_id: u32,
+    /// A bond slot can only represent this servant's own bond CE.
+    #[serde(default)]
+    pub equip_bond_ce: bool,
+    #[serde(default)]
+    pub extra_ce_id: Option<u32>,
+}
+
+/// Explicit per-task purchasing permission. Never inherited from shared teams.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StormPodRestockSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    pub max_purchases: u32,
+    pub max_mana_prisms: u32,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BondRotationSlot {
+    pub slot_id: String,
+    #[serde(default)]
+    pub candidates: Vec<u32>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BondRotationSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub slots: Vec<BondRotationSlot>,
+}
+
+/// Explicit per-run navigation target and the per-entry cost ceiling selected
+/// with it. A cheaper live quote is allowed; a higher quote requires re-selection.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityQuestTarget {
+    pub quest_id: u32,
+    pub ap: u32,
+    pub storm_pods: u32,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct Project {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_quest: Option<ActivityQuestTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storm_pod_restock: Option<StormPodRestockSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bond_rotation: Option<BondRotationSettings>,
+    /// Legacy one-way deserialization field migrated into `ProjectSlot.owned_grand_*`.
+    #[serde(default, skip_serializing)]
+    pub owned_grand: Option<OwnedGrand>,
+    #[serde(default)]
+    pub use_teapot: bool,
+    #[serde(default)]
+    pub use_storm_pod: bool,
     pub id: String,
     pub name: String,
     /// Advanced teams use rule-based battle configuration stored separately
@@ -329,14 +420,19 @@ pub struct Project {
     pub advanced_mode: bool,
     /// Pinned support-select servant id. The runner's `handle_support_select`
     /// reads this through `RunConfig::support_servant_id` to drive the OCR
-    /// detector. `None` means the user hasn't pinned anyone yet, in which
-    /// case the runner falls back to tapping the topmost visible support.
+    /// detector. `None` searches by configured craft essences without a
+    /// servant restriction, or picks the topmost row when no CE is configured.
     /// `#[serde(default)]` so legacy `projects.json` rows without the field
     /// continue to deserialize.
     #[serde(default)]
     pub support_servant_id: Option<u32>,
     #[serde(default)]
     pub support_servant_variant_key: Option<String>,
+    /// Preferred support class tab when no servant is pinned (e.g. "caster",
+    /// "all", or "keep" to stay on the current tab). `None` uses automatic
+    /// defaults (Caster for Chaldea Teatime CE, otherwise keep current tab).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support_class_filter: Option<String>,
     #[serde(default)]
     pub support_grand_mode: bool,
     #[serde(default = "default_support_grand_craft_essence_ids")]

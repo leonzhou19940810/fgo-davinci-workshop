@@ -4,6 +4,7 @@ import {
   displayedDailyBattleDurationMs,
   formatBattleRunDuration,
   localBattleDayBounds,
+  localBattleReliabilityStartMs,
   type BattleDailyStatistics,
   type BattleRunStatus,
 } from "../battleRunStatus";
@@ -52,6 +53,9 @@ describe("battle run status formatting", () => {
       dayStartMs: new Date(2026, 7, 5).getTime(),
       dayEndMs: new Date(2026, 7, 6).getTime(),
     });
+    expect(localBattleReliabilityStartMs(now, 7)).toBe(
+      new Date(2026, 6, 30).getTime(),
+    );
   });
 
   it("advances today's duration only while the current run is active", () => {

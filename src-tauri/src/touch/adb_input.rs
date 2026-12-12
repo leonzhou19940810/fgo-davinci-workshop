@@ -36,7 +36,7 @@ impl TouchBackend for AdbInputBackend {
         swipe_ms: u32,
         settle_ms: u32,
     ) -> Result<(), String> {
-        self.adb.swipe_with_settle(from, to, swipe_ms, settle_ms)
+        self.adb.swipe_settled(from, to, swipe_ms, settle_ms)
     }
 
     fn name(&self) -> &'static str {

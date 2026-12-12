@@ -91,6 +91,64 @@ pub(crate) fn start_capture(
     progress: &mut dyn FnMut(&str),
     debug: &mut dyn FnMut(&str),
 ) -> Result<CaptureStarted, String> {
+    start_capture_with_game_launch(
+        server,
+        package,
+        adb_path,
+        selected,
+        cancellation,
+        keys,
+        jar_path,
+        authorization,
+        progress,
+        debug,
+        true,
+    )
+}
+
+/// Account synchronization owns its relogin step. Capture must be confirmed
+/// active first, without independently opening or restarting the game here.
+pub(crate) fn start_capture_preserving_game(
+    server: Server,
+    package: &str,
+    adb_path: &Path,
+    selected: Option<&str>,
+    cancellation: &OperationCancellation,
+    keys: &ApiKeyStore,
+    jar_path: &Path,
+    authorization: &credentials::AuthorizationStore,
+    progress: &mut dyn FnMut(&str),
+    debug: &mut dyn FnMut(&str),
+) -> Result<CaptureStarted, String> {
+    start_capture_with_game_launch(
+        server,
+        package,
+        adb_path,
+        selected,
+        cancellation,
+        keys,
+        jar_path,
+        authorization,
+        progress,
+        debug,
+        false,
+    )
+}
+
+fn start_capture_with_game_launch(
+    server: Server,
+    package: &str,
+    adb_path: &Path,
+    selected: Option<&str>,
+    cancellation: &OperationCancellation,
+    keys: &ApiKeyStore,
+    jar_path: &Path,
+    authorization: &credentials::AuthorizationStore,
+    progress: &mut dyn FnMut(&str),
+    debug: &mut dyn FnMut(&str),
+    open_game: bool,
+) -> Result<CaptureStarted, String> {
+    target::login(server)?;
     let client = std::cell::RefCell::new(client::Client::new()?);
     let api_key = std::cell::RefCell::new(None);
     let progress = std::cell::RefCell::new(progress);
@@ -99,6 +157,7 @@ pub(crate) fn start_capture(
         server,
         package,
         selected,
+        open_game,
         &mut |args| run_adb(adb_path, args),
         &mut |serial, port, version| {
             debug.borrow_mut()("开始验证 Reqable 控制接口授权");
@@ -114,16 +173,28 @@ pub(crate) fn start_capture(
                 credentials::needs_api_key(version)
             };
             if requires_auth {
-                let key = credentials::authorize(
-                    keys,
-                    adb_path,
-                    jar_path,
-                    serial,
-                    port,
-                    cancellation,
-                    authorization,
-                    &mut |message| progress.borrow_mut()(message),
-                )?;
+                let key = if open_game {
+                    credentials::authorize(
+                        keys,
+                        adb_path,
+                        jar_path,
+                        serial,
+                        port,
+                        cancellation,
+                        authorization,
+                        &mut |message| progress.borrow_mut()(message),
+                    )?
+                } else {
+                    credentials::authorize_automatically(
+                        keys,
+                        adb_path,
+                        jar_path,
+                        serial,
+                        port,
+                        cancellation,
+                        &mut |message| progress.borrow_mut()(message),
+                    )?
+                };
                 *client.borrow_mut() = client::Client::with_api_key(Some(&key))?;
                 *api_key.borrow_mut() = Some(key);
             }
@@ -306,6 +377,7 @@ fn start_controlled_using(
     server: Server,
     package: &str,
     selected: Option<&str>,
+    open_game: bool,
     run: &mut AdbCommand<'_>,
     authorize: &mut dyn FnMut(&str, u16, &str) -> Result<(), String>,
     api: &mut Api<'_>,
@@ -449,17 +521,22 @@ fn start_controlled_using(
                         VpnScope::OnlyGame => {}
                     }
                     warnings.extend(baseline.warnings.iter().cloned());
-                    // Launch the pinned client's launcher only after capture is active.
-                    let game_launch_error = launch_game(
-                        package,
-                        &mut |command| forward(&["-s", &serial, "shell", command]),
-                        debug,
-                    )
-                    .err();
-                    debug(&format!(
-                        "自动启动游戏完成，成功={}",
-                        game_launch_error.is_none()
-                    ));
+                    // Legacy capture opens the pinned client after capture is active.
+                    // Account sync deliberately leaves game navigation to its own
+                    // guarded relogin step, retaining the same capture lifecycle.
+                    let game_launch_error = if open_game {
+                        let error = launch_game(
+                            package,
+                            &mut |command| forward(&["-s", &serial, "shell", command]),
+                            debug,
+                        )
+                        .err();
+                        debug(&format!("自动启动游戏完成，成功={}", error.is_none()));
+                        error
+                    } else {
+                        debug("抓包已就绪，保留当前游戏状态，由账号同步执行重新登录");
+                        None
+                    };
                     cancellation.check()?;
                     return Ok(CaptureStarted {
                         serial: serial.clone(),

@@ -1,0 +1,308 @@
+//! Per-Profile FGO-Alas task scheduler store and Tauri IPC commands.
+
+use crate::sync_util::MutexExt;
+use crate::commands::settings::AdbDeviceSettings;
+use crate::server::Server;
+use crate::storage::{read_json_or_default, write_json_atomic};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+mod engine;
+pub(crate) mod model;
+mod runtime;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use model::{
+    PolicyPatch, SchedulerDockSummary, SchedulerPhase, SchedulerState, TaskPatch, TaskStatus,
+    TerminalHudSnapshot,
+};
+
+#[derive(Default)]
+struct Control {
+    loaded: bool,
+    state: SchedulerState,
+    cancel: Arc<AtomicBool>,
+    working: bool,
+    generation: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct SchedulerStore(Mutex<Control>);
+
+fn state_path(app: &crate::ProfileApp) -> PathBuf {
+    crate::paths::profile_data_dir(app).join("scheduler.json")
+}
+
+fn ensure_loaded(app: &crate::ProfileApp, ctrl: &mut Control) -> Result<(), String> {
+    if !ctrl.loaded {
+        let mut loaded: SchedulerState =
+            read_json_or_default::<Option<SchedulerState>>(&state_path(app), "自动调度状态")?
+                .unwrap_or_default();
+        loaded.normalize();
+        if engine::mark_interrupted_on_load(&mut loaded) {
+            write_json_atomic(&state_path(app), &loaded, "自动调度状态")?;
+        }
+        ctrl.state = loaded;
+        ctrl.loaded = true;
+    }
+    Ok(())
+}
+
+pub(super) fn persist_and_emit(
+    app: &crate::ProfileApp,
+    state: &SchedulerState,
+) -> Result<(), String> {
+    write_json_atomic(&state_path(app), state, "自动调度状态")?;
+    let _ = app.emit("cn-scheduler-updated", state);
+    Ok(())
+}
+
+pub(crate) fn dock_summary(app: &crate::ProfileApp) -> Result<Option<SchedulerDockSummary>, String> {
+    let store = app.state::<SchedulerStore>();
+    let mut ctrl = store.0.lock_or_recover();
+    ensure_loaded(app, &mut ctrl)?;
+    Ok(ctrl.state.dock_summary())
+}
+
+pub(crate) fn stop_for_profile(app: &crate::ProfileApp) {
+    let store = app.state::<SchedulerStore>();
+    let mut ctrl = store.0.lock_or_recover();
+    if ensure_loaded(app, &mut ctrl).is_err() {
+        return;
+    }
+    ctrl.cancel.store(true, Ordering::Relaxed);
+    ctrl.generation += 1;
+    ctrl.working = false;
+    if ctrl.state.phase.active() {
+        ctrl.state.phase = SchedulerPhase::Stopped;
+        ctrl.state.active_task_id = None;
+        ctrl.state.next_wake_at = None;
+        ctrl.state.message = "已停止自动调度".into();
+        for t in &mut ctrl.state.tasks {
+            if t.status == TaskStatus::Running {
+                t.status = TaskStatus::Idle;
+            }
+            t.manual_run_requested = false;
+        }
+        let _ = persist_and_emit(app, &ctrl.state);
+    }
+}
+
+#[tauri::command]
+pub(crate) fn get_cn_scheduler_snapshot(app: crate::ProfileApp) -> Result<SchedulerState, String> {
+    let store = app.state::<SchedulerStore>();
+    let mut ctrl = store.0.lock_or_recover();
+    ensure_loaded(&app, &mut ctrl)?;
+    Ok(ctrl.state.clone())
+}
+
+#[tauri::command]
+pub(crate) fn start_cn_scheduler(app: crate::ProfileApp) -> Result<SchedulerState, String> {
+    if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
+        return Err("FGO 自动调度器目前仅支持国服".into());
+    }
+    let serial = app
+        .state::<Mutex<AdbDeviceSettings>>()
+        .lock_or_recover()
+        .selected_adb_serial
+        .clone();
+    let (snapshot, generation, cancel) = {
+        let store = app.state::<SchedulerStore>();
+        let mut ctrl = store.0.lock_or_recover();
+        ensure_loaded(&app, &mut ctrl)?;
+        if ctrl.working && ctrl.state.phase.active() {
+            return Ok(ctrl.state.clone());
+        }
+        ctrl.state.phase = SchedulerPhase::Running;
+        ctrl.state.consecutive_global_failures = 0;
+        ctrl.state.serial = serial;
+        ctrl.state.message = "调度器已启动，正在评估队列与终端体力".into();
+        ctrl.state.push_log(
+            chrono::Utc::now().timestamp(),
+            "info",
+            None,
+            "启动自动调度器（零误耗保护已启用：0 苹果 · 0 圣晶石 · 0 令咒）",
+        );
+        persist_and_emit(&app, &ctrl.state)?;
+        ctrl.cancel = Arc::new(AtomicBool::new(false));
+        ctrl.working = true;
+        ctrl.generation += 1;
+        (ctrl.state.clone(), ctrl.generation, ctrl.cancel.clone())
+    };
+    runtime::launch_loop(app, generation, cancel);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub(crate) fn stop_cn_scheduler(app: crate::ProfileApp) -> Result<SchedulerState, String> {
+    let store = app.state::<SchedulerStore>();
+    let mut ctrl = store.0.lock_or_recover();
+    ensure_loaded(&app, &mut ctrl)?;
+    ctrl.cancel.store(true, Ordering::Relaxed);
+    ctrl.generation += 1;
+    ctrl.working = false;
+    ctrl.state.phase = SchedulerPhase::Stopped;
+    ctrl.state.active_task_id = None;
+    ctrl.state.next_wake_at = None;
+    ctrl.state.message = "已手动停止自动调度".into();
+    for task in &mut ctrl.state.tasks {
+        if task.status == TaskStatus::Running {
+            task.status = TaskStatus::Idle;
+        }
+        task.manual_run_requested = false;
+    }
+    ctrl.state
+        .push_log(chrono::Utc::now().timestamp(), "info", None, "已停止自动调度");
+    persist_and_emit(&app, &ctrl.state)?;
+    Ok(ctrl.state.clone())
+}
+
+#[tauri::command]
+pub(crate) fn update_cn_scheduler_task(
+    app: crate::ProfileApp,
+    patch: TaskPatch,
+) -> Result<SchedulerState, String> {
+    let store = app.state::<SchedulerStore>();
+    let mut ctrl = store.0.lock_or_recover();
+    ensure_loaded(&app, &mut ctrl)?;
+    let task = ctrl
+        .state
+        .tasks
+        .iter_mut()
+        .find(|t| t.id == patch.task_id)
+        .ok_or("未找到对应的调度任务")?;
+    if let Some(enabled) = patch.enabled {
+        task.enabled = enabled;
+        if enabled && task.status == TaskStatus::DisabledByBreaker {
+            task.status = TaskStatus::Idle;
+            task.consecutive_failures = 0;
+        }
+    }
+    if let Some(priority) = patch.priority {
+        task.priority = priority.clamp(1, 999);
+    }
+    if patch.reset_breaker.unwrap_or(false) {
+        task.consecutive_failures = 0;
+        if task.status == TaskStatus::DisabledByBreaker {
+            task.status = TaskStatus::Idle;
+        }
+        task.next_run_at = None;
+    }
+    if let Some(config) = patch.config {
+        task.config = config;
+        task.next_run_at = None;
+    }
+    ctrl.state.normalize();
+    persist_and_emit(&app, &ctrl.state)?;
+    Ok(ctrl.state.clone())
+}
+
+#[tauri::command]
+pub(crate) fn update_cn_scheduler_policy(
+    app: crate::ProfileApp,
+    patch: PolicyPatch,
+) -> Result<SchedulerState, String> {
+    let store = app.state::<SchedulerStore>();
+    let mut ctrl = store.0.lock_or_recover();
+    ensure_loaded(&app, &mut ctrl)?;
+    if let Some(allow_teapot) = patch.allow_teapot {
+        ctrl.state.policy.allow_teapot = allow_teapot;
+    }
+    if let Some(limit) = patch.max_consecutive_task_failures {
+        ctrl.state.policy.max_consecutive_task_failures = limit;
+    }
+    if let Some(limit) = patch.max_consecutive_global_failures {
+        ctrl.state.policy.max_consecutive_global_failures = limit;
+    }
+    if let Some(url) = patch.webhook_url {
+        ctrl.state.policy.webhook_url = Some(url);
+    }
+    ctrl.state.policy.enforce_safety();
+    persist_and_emit(&app, &ctrl.state)?;
+    Ok(ctrl.state.clone())
+}
+
+#[tauri::command]
+pub(crate) fn run_cn_scheduler_task_now(
+    app: crate::ProfileApp,
+    task_id: String,
+) -> Result<SchedulerState, String> {
+    if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
+        return Err("FGO 自动调度器目前仅支持国服".into());
+    }
+    let (need_launch, generation, cancel, snapshot) = {
+        let store = app.state::<SchedulerStore>();
+        let mut ctrl = store.0.lock_or_recover();
+        ensure_loaded(&app, &mut ctrl)?;
+        let task = ctrl
+            .state
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == task_id)
+            .ok_or("未找到对应的调度任务")?;
+        if task.status == TaskStatus::DisabledByBreaker {
+            task.status = TaskStatus::Idle;
+            task.consecutive_failures = 0;
+        }
+        task.manual_run_requested = true;
+        task.next_run_at = None;
+        let title = task.title.clone();
+        ctrl.state.consecutive_global_failures = 0;
+        let mut launch_now = false;
+        if !ctrl.working || !ctrl.state.phase.active() {
+            ctrl.state.phase = SchedulerPhase::Running;
+            ctrl.cancel = Arc::new(AtomicBool::new(false));
+            ctrl.working = true;
+            ctrl.generation += 1;
+            launch_now = true;
+        }
+        ctrl.state.message = format!("已将「{title}」插队到队首立即执行");
+        ctrl.state.push_log(
+            chrono::Utc::now().timestamp(),
+            "info",
+            Some(&task_id),
+            format!("手动优先触发「{title}」"),
+        );
+        persist_and_emit(&app, &ctrl.state)?;
+        (
+            launch_now,
+            ctrl.generation,
+            ctrl.cancel.clone(),
+            ctrl.state.clone(),
+        )
+    };
+    if need_launch {
+        runtime::launch_loop(app, generation, cancel);
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub(crate) async fn probe_cn_terminal_hud(
+    app: crate::ProfileApp,
+) -> Result<TerminalHudSnapshot, String> {
+    let hud = runtime::read_live_terminal_hud(app.clone(), None).await?;
+    let store = app.state::<SchedulerStore>();
+    let mut ctrl = store.0.lock_or_recover();
+    ensure_loaded(&app, &mut ctrl)?;
+    ctrl.state.hud = Some(hud.clone());
+    if let Some(task) = ctrl
+        .state
+        .tasks
+        .iter_mut()
+        .find(|t| t.id == "terminal_hud_check")
+    {
+        task.last_run_at = Some(hud.captured_at);
+        task.last_message = hud.evidence.clone();
+    }
+    ctrl.state.push_log(
+        hud.captured_at,
+        "info",
+        Some("terminal_hud_check"),
+        format!("手动只读刷新：{}", hud.evidence),
+    );
+    persist_and_emit(&app, &ctrl.state)?;
+    Ok(hud)
+}

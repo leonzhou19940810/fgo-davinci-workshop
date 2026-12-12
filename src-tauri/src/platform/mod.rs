@@ -26,7 +26,9 @@ pub(crate) use mumu::{
     supports_emulator_selection, validate_mumu_installation, MuMuLookupState,
 };
 pub(crate) use process::{external_command, output_with_timeout};
-pub(crate) use updater::application_updater;
+pub(crate) use updater::{application_updater, updater_endpoints_enabled};
+#[cfg(test)]
+pub(crate) use updater::updater_endpoints_enabled_from_json;
 
 pub(crate) fn app_update_needs_closed_windows() -> bool {
     cfg!(windows)

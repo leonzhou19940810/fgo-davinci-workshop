@@ -1,0 +1,98 @@
+
+.command-row-controls {
+  display: grid;
+  align-items: center;
+  gap: 0 3px;
+  flex-shrink: 0;
+  grid-template-columns: 18px 30px;
+  grid-template-rows: 18px 18px;
+}
+
+.command-row-controls button {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: none;
+  color: var(--gray-10);
+  cursor: pointer;
+  padding: 0;
+  font-size: 10px;
+}
+
+.command-row-controls button:disabled {
+  opacity: .3;
+  cursor: default;
+}
+
+.command-row-controls svg {
+  width: 12px;
+  height: 12px;
+}
+
+.grand-replace-candidates {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0,1fr));
+  gap: 12px;
+}
+
+.grand-replace-candidates .command-actor-choice {
+  width: 100%;
+}
+
+.command-workspace .battle-choice-row:has(.battle-order-change-hint) {
+  display: grid;
+  grid-template-columns: repeat(3,minmax(0,1fr));
+  width: 100%;
+}
+
+.command-workspace .battle-order-change-hint {
+  grid-column: 1 / -1;
+}
+
+@media (max-width:680px) {
+
+  .grand-replace-candidates .command-actor-copy {
+    display: none;
+  }
+}
+
+.command-workspace .battle-section-heading::before,
+.battle-page .battle-section-heading::before {
+  content: none;
+}
+
+@container command-body (max-width:600px) {
+
+  .battle-action-summary .battle-action-name {
+    display: none;
+  }
+
+  .battle-action-summary .battle-action-name:has(.battle-inline-skill-icon) {
+    display: inline-flex;
+    font-size: 0;
+  }
+
+  .battle-inline-skill-icon {
+    font-size: 12px;
+  }
+}
+
+@media (max-width:680px) {
+
+  .command-scene-controls {
+    display: grid;
+    grid-template-columns: repeat(3,1fr);
+    margin-left: 12px;
+  }
+
+  .command-scene-controls > strong {
+    grid-column: 1;
+  }
+
+  .command-scene-controls > span {
+    grid-column: 2 / -1;
+    margin-right: 0;
+  }
+}

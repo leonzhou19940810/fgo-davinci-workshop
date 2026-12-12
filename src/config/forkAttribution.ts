@@ -1,0 +1,34 @@
+import forkAlipayQr from "../../src-tauri/resources/images/sponsorship/fork-alipay.png";
+import forkWechatQr from "../../src-tauri/resources/images/sponsorship/fork-wechat.png";
+
+export interface ForkAttributionConfig {
+  forkDisplayName: string;
+  forkSubtitle: string;
+  maintainerLabel: string;
+  maintainerNote: string;
+  /**
+   * Drop custom QR images into `src-tauri/resources/images/sponsorship/`
+   * (e.g. `fork-wechat.png` / `fork-alipay.png`), import them here, and assign them below.
+   */
+  maintainerWechatQr: string | null;
+  maintainerAlipayQr: string | null;
+  upstreamName: string;
+  upstreamAuthor: string;
+  upstreamRepoUrl: string;
+  licenseSummary: string;
+}
+
+export const forkAttribution: ForkAttributionConfig = {
+  forkDisplayName: "达·芬奇工房",
+  forkSubtitle: "DaVinci · 基于 Mash（MIT）二次开发",
+  maintainerLabel: "Leon",
+  maintainerNote:
+    "达·芬奇工房（DaVinci）基于开源项目 Mash（MIT 协议）二次开发，重点增强国服第 2 部第 1 章～奏章Ⅳ 14 章 178 关 0 AP 自由关卡首通连清、主线物语 0 AP 剧情清理、LB7 九层地图自动切层与 Alas 式排程控制体验。",
+  maintainerWechatQr: forkWechatQr,
+  maintainerAlipayQr: forkAlipayQr,
+  upstreamName: "Mash",
+  upstreamAuthor: "ZaiZheTingDun",
+  upstreamRepoUrl: "https://github.com/ZaiZheTingDun/mash-app",
+  licenseSummary:
+    "基于 MIT 许可证进行修改与再分发，完整保留原作者 ZaiZheTingDun 版权声明；应用底层同时包含 Apache-2.0、OFL 等第三方开源组件。",
+};

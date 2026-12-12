@@ -102,8 +102,10 @@ describe("WindowTitlebar", () => {
     renderWithTheme(<WindowTitlebar ready={false} />);
     await user.click(await screen.findByRole("button", { name: "应用菜单" }));
     expect(await screen.findByRole("menuitem", { name: "自检…" })).toHaveAttribute("aria-disabled", "true");
-    await user.click(screen.getByRole("menuitem", { name: "关于 Mash" }));
-    expect(await screen.findByRole("dialog", { name: "关于 Mash" })).toHaveTextContent("版本 0.15.0");
+    await user.click(screen.getByRole("menuitem", { name: "关于 达·芬奇工房" }));
+    const aboutDialog = await screen.findByRole("dialog", { name: "关于 达·芬奇工房" });
+    expect(aboutDialog).toHaveTextContent("版本 0.15.0");
+    expect(aboutDialog).toHaveTextContent("MIT");
   });
 
   it("omits custom controls for windows that retain native decorations", async () => {

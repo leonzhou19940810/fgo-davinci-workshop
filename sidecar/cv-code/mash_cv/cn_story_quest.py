@@ -1,0 +1,744 @@
+"""Read visible CN story / Main Interlude quest rows from the current quest list.
+
+Every row observation is grounded purely in live screen pixels and OCR:
+- Progress arrows (1..6) are read by matching arrow.png left-to-right and
+  classifying filled (blue) vs unfilled (gray) pixels.
+- Free Quests (infinity.png or Free/自由关卡 markers) are flagged so Story Mode
+  never taps a Free Quest row by mistake.
+- Formation-restricted badges (编制需符合要求) are flagged so linear story runs
+  pause cleanly for manual handling.
+- AP is parsed strictly (including yellow zero "APO" re-verification on a tight
+  digit crop); unreadable or ambiguous AP stays None and is never guessed as 0.
+"""
+from __future__ import annotations
+
+import re
+from functools import lru_cache
+from pathlib import Path
+from typing import Callable
+
+import cv2
+import numpy as np
+
+from .cn_free_quest import _template
+from .interlude import (
+    _FORMATION_RESTRICTION,
+    _FORMATION_MATCH_THRESHOLD,
+    _region,
+    _scroll_edges,
+)
+
+_REF_WIDTH = 1920
+_REF_HEIGHT = 1080
+_ARROW_SCAN_X0 = 1320
+_ARROW_SCAN_X1 = 1620
+_ARROW_SCAN_Y0 = 180
+_ARROW_SCAN_Y1 = 980
+_ARROW_DETECT_THRESHOLD = 0.76
+_ARROW_STRIDE_PX = 39.3
+_MAX_STORY_PHASES = 6
+_INFINITY_THRESHOLD = 0.80
+_ROW_MIN_TOP = 110
+_ROW_MAX_TOP = 815
+
+_TITLE_NOISE = {"推荐", "职阶", "倾向", "新", "上次执行", "自由", "关卡", "FREE", "QUEST", "EVENT", "MAIN"}
+_RESTRICTION_MARKERS = ("编制需符合要求", "编成制限", "出击限制", "编队制限", "只能选择")
+_SUPPORT_ONLY_MARKERS = ("仅限助战可出击", "仅限支援可出击", "仅限助战")
+_LOCKED_MARKERS = ("后开放", "后解锁", "未开放", "以上开放", "条件未达成", "需达成")
+_NON_AP_COST_MARKERS = ("风暴罐", "消耗道具", "KP")
+
+
+def _key(text: str) -> str:
+    return re.sub(r"[\s！!。.—\-·:：]", "", text).upper()
+
+
+def _arrow_state(image: np.ndarray, x: int, y: int) -> tuple[bool, bool | None]:
+    """Return (matched, filled) for one arrow slot around (x, y) in 1920x1080."""
+    template = _template("arrow")
+    h, w = template.shape[:2]
+    left, top = max(0, x - 7), max(0, y - 7)
+    roi = image[top : y + h + 7, left : x + w + 7]
+    if roi.shape[0] < h or roi.shape[1] < w:
+        return False, None
+    gray = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
+    score = cv2.matchTemplate(
+        cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), gray, cv2.TM_CCOEFF_NORMED
+    )
+    _, confidence, _, (dx, dy) = cv2.minMaxLoc(score)
+    if confidence < _ARROW_DETECT_THRESHOLD:
+        return False, None
+    sample = roi[dy : dy + h, dx : dx + w].astype(np.int16)
+    mask = (gray > 65) & (gray < 170) & (np.ptp(template.astype(np.int16), axis=2) < 28)
+    if mask.sum() < 40:
+        return True, None
+    colors = sample[mask]
+    is_blue = (colors[:, 0] - colors[:, 2] > 32) & (colors[:, 1] - colors[:, 2] > 20)
+    blue = float(np.mean(is_blue))
+    # Unfilled arrows are semi-transparent dark gray over the quest card; colored
+    # Event / Main Story cards (e.g. lavender Event Quest cards) impart a subtle
+    # tint (~30-45 RGB spread), so classify muted non-blue arrows as unfilled.
+    muted_unfilled = float(
+        np.mean((~is_blue) & (np.ptp(colors, axis=1) < 60) & (colors.mean(axis=1) < 200))
+    )
+    if blue > 0.72:
+        return True, True
+    if muted_unfilled > 0.72:
+        return True, False
+    return True, None
+
+
+def _has_infinity(image: np.ndarray, last_arrow_x: int, arrow_y: int) -> bool:
+    template = _template("infinity")
+    h, w = template.shape[:2]
+    left = max(0, last_arrow_x + 28)
+    right = min(_REF_WIDTH, last_arrow_x + 155)
+    top = max(0, arrow_y - 12)
+    bottom = min(_REF_HEIGHT, arrow_y + h + 14)
+    roi = image[top:bottom, left:right]
+    if roi.shape[0] < h or roi.shape[1] < w:
+        return False
+    score = cv2.matchTemplate(
+        cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY),
+        cv2.cvtColor(template, cv2.COLOR_BGR2GRAY),
+        cv2.TM_CCOEFF_NORMED,
+    ).max()
+    return float(score) >= _INFINITY_THRESHOLD
+
+
+def _discover_arrow_rows(image: np.ndarray) -> list[tuple[int, int]]:
+    """Return sorted (base_x, arrow_y) anchors for each visible quest card."""
+    arrow = _template("arrow")
+    arrow_gray = cv2.cvtColor(arrow, cv2.COLOR_BGR2GRAY)
+    roi = cv2.cvtColor(
+        image[_ARROW_SCAN_Y0:_ARROW_SCAN_Y1, _ARROW_SCAN_X0:_ARROW_SCAN_X1],
+        cv2.COLOR_BGR2GRAY,
+    )
+    if roi.shape[0] < arrow_gray.shape[0] or roi.shape[1] < arrow_gray.shape[1]:
+        return []
+    res = cv2.matchTemplate(roi, arrow_gray, cv2.TM_CCOEFF_NORMED)
+    ys, xs = np.where(res >= _ARROW_DETECT_THRESHOLD)
+    if len(xs) == 0:
+        return []
+    candidates = sorted(
+        zip(res[ys, xs], xs + _ARROW_SCAN_X0, ys + _ARROW_SCAN_Y0), reverse=True
+    )
+    kept: list[tuple[int, int]] = []
+    for _, x, y in candidates:
+        if all(abs(int(x) - kx) > 18 or abs(int(y) - ky) > 18 for kx, ky in kept):
+            kept.append((int(x), int(y)))
+    kept.sort(key=lambda pt: pt[1])
+
+    clusters: list[list[tuple[int, int]]] = []
+    for x, y in kept:
+        if clusters and abs(y - clusters[-1][0][1]) <= 18:
+            clusters[-1].append((x, y))
+        else:
+            clusters.append([(x, y)])
+
+    rows: list[tuple[int, int]] = []
+    for cluster in clusters:
+        arrow_y = round(sum(y for _, y in cluster) / len(cluster))
+        base_x = min(x for x, _ in cluster)
+        if not 1330 <= base_x <= 1410:
+            continue
+        row_top = arrow_y - 120
+        if not _ROW_MIN_TOP <= row_top <= _ROW_MAX_TOP:
+            continue
+        rows.append((base_x, arrow_y))
+    return rows
+
+
+def _read_progress_strip(
+    image: np.ndarray, base_x: int, arrow_y: int
+) -> tuple[int | None, int | None, bool]:
+    states: list[bool | None] = []
+    last_x = base_x
+    for idx in range(_MAX_STORY_PHASES):
+        x = round(base_x + idx * _ARROW_STRIDE_PX)
+        matched, filled = _arrow_state(image, x, arrow_y)
+        if not matched:
+            break
+        states.append(filled)
+        last_x = x
+    has_inf = _has_infinity(image, last_x, arrow_y)
+    if not states or None in states:
+        return None, None, has_inf
+    bool_states = [bool(s) for s in states]
+    if any(not bool_states[i] and bool_states[i + 1] for i in range(len(bool_states) - 1)):
+        return None, None, has_inf
+    return sum(bool_states), len(bool_states), has_inf
+
+
+def _recognize_yellow_ap_digit(
+    image: np.ndarray,
+    area: dict,
+    text_recognizer: Callable[[list[np.ndarray]], tuple] | None,
+) -> int | None:
+    if text_recognizer is None:
+        return None
+    h, w = image.shape[:2]
+    x1 = max(0, int(round(area["x"] * w)))
+    y1 = max(0, int(round(area["y"] * h)))
+    x2 = min(w, int(round((area["x"] + area["w"]) * w)))
+    y2 = min(h, int(round((area["y"] + area["h"]) * h)))
+    crop = image[y1:y2, x1:x2]
+    if crop.size == 0:
+        return None
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    ys, xs = np.where((hsv[:, :, 1] > 80) & (hsv[:, :, 2] > 140))
+    if len(xs) < 20:
+        return None
+    bw = int(xs.max() - xs.min() + 1)
+    bh = int(ys.max() - ys.min() + 1)
+    if not (10 <= bw <= 90 and 18 <= bh <= 65):
+        return None
+    pad = 6
+    dx0 = max(0, int(xs.min()) - pad)
+    dx1 = min(crop.shape[1], int(xs.max()) + pad + 1)
+    dy0 = max(0, int(ys.min()) - pad)
+    dy1 = min(crop.shape[0], int(ys.max()) + pad + 1)
+    digit_crop = crop[dy0:dy1, dx0:dx1]
+    if digit_crop.size == 0:
+        return None
+    try:
+        res = text_recognizer([digit_crop])
+    except Exception:
+        return None
+    items = res[0] if isinstance(res, tuple) and res else res
+    if not items or len(items) != 1:
+        return None
+    raw, conf = items[0]
+    text = str(raw).strip()
+    if text.isdigit() and float(conf) >= 0.95:
+        return int(text)
+    return None
+
+
+def _parse_ap(
+    image: np.ndarray,
+    fragments: list[dict],
+    raw_fragments: list[dict],
+    row_top: int,
+    recognize: Callable[[np.ndarray, dict], dict],
+    text_recognizer: Callable[[list[np.ndarray]], tuple] | None = None,
+    is_free_quest: bool = False,
+) -> int | None:
+    cost_line = [
+        f
+        for f in fragments
+        if f.get("ocrConfidence", 0) >= 0.88
+        and 0.59 <= f["region"]["x"] < 0.72
+        and row_top + 95
+        <= (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT
+        <= row_top + 185
+    ]
+    if any(any(m in f["text"] for m in _NON_AP_COST_MARKERS) for f in cost_line):
+        return None
+
+    values: list[int] = []
+    ambiguous_apo: list[dict] = []
+    for f in cost_line:
+        text = f["text"].replace(" ", "").upper()
+        if text == "APO" and f.get("ocrConfidence", 0) >= 0.94 and 0.60 <= f["region"]["x"] < 0.68:
+            ambiguous_apo.append(f)
+            continue
+        if text.startswith("AP") and text[2:].isdigit():
+            values.append(int(text[2:]))
+        elif text == "AP":
+            for number in cost_line:
+                if (
+                    abs(number["region"]["y"] - f["region"]["y"]) < 0.025
+                    and number["region"]["x"] >= f["region"]["x"] + f["region"]["w"] * 0.65
+                    and number["region"]["x"] <= f["region"]["x"] + f["region"]["w"] + 0.035
+                ):
+                    raw = number["text"].strip()
+                    if raw.isdigit():
+                        values.append(int(raw))
+
+    unique = sorted(set(values))
+    if len(unique) == 1:
+        return unique[0]
+    if len(unique) > 1:
+        return None
+
+    # Discounted yellow zero is frequently OCR'd as "APO". Re-read only the tight
+    # digit area; never blindly treat "APO" as 0 without an explicit numeric read.
+    if len(ambiguous_apo) == 1:
+        ap_frag = ambiguous_apo[0]
+        area = {
+            "x": 0.632,
+            "y": max(0.0, ap_frag["region"]["y"] - 0.01),
+            "w": 0.058,
+            "h": min(1.0, ap_frag["region"]["h"] + 0.02),
+        }
+        digits = recognize(image, area).get("fragments", [])
+        digit_vals: list[int] = []
+        for d in digits:
+            if d.get("ocrConfidence", 0) < 0.95:
+                continue
+            cx = d["region"]["x"] + d["region"]["w"] / 2
+            cy = d["region"]["y"] + d["region"]["h"] / 2
+            if not (
+                area["x"] <= cx <= area["x"] + area["w"]
+                and area["y"] <= cy <= area["y"] + area["h"]
+            ):
+                continue
+            raw = d["text"].strip()
+            if raw.isdigit():
+                digit_vals.append(int(raw))
+        unique_digits = sorted(set(digit_vals))
+        if len(unique_digits) == 1:
+            return unique_digits[0]
+        if not digits:
+            direct = _recognize_yellow_ap_digit(image, area, text_recognizer)
+            if direct is not None:
+                return direct
+            # Same-card discount banner (e.g. `消耗AP0！举办期间11日`) corroborates
+            # an already-observed high-confidence `APO` cost fragment.
+            for f in fragments:
+                if f.get("ocrConfidence", 0) < 0.92:
+                    continue
+                cy = (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT
+                if not (row_top + 150 <= cy <= row_top + 245 and f["region"]["x"] >= 0.65):
+                    continue
+                if re.search(r"消耗\s*AP\s*0(?![0-9])", f["text"].upper()):
+                    return 0
+
+    # Zero-AP Tokugawa Ooku lantern rooms (`御铃行灯 × 1`) omit `AP` completely
+    # and display `消耗失败时无消耗` + `1` inside the cost box. Reject if ANY raw
+    # OCR fragment (regardless of confidence, whitespace-stripped individually
+    # OR joined along the same cost row so split `A`/`P` or `K`/`P` cannot sneak
+    # through) mentions AP, KP, or any other spendable resource, and positively
+    # confirm both the tight cost box (`消耗` + `失败时无消耗` + unique `1` with
+    # zero ASCII letters) and the top-right `大奥` emblem (excluding Olympus).
+    _OOKU_FORBIDDEN = (
+        "AP",
+        "KP",
+        "风暴",
+        "圣晶石",
+        "令咒",
+        "果实",
+        "苹果",
+        "消耗道具",
+        "门票",
+        "券",
+        "FREE",
+        "自由",
+    )
+
+    def _has_forbidden_cost_text(frags: list[dict], require_cost_band: bool) -> bool:
+        band = []
+        for f in frags:
+            rect = f.get("region") or {}
+            compact = re.sub(r"\s+", "", str(f.get("text", ""))).upper()
+            if not compact:
+                continue
+            if any(m in compact for m in _OOKU_FORBIDDEN):
+                return True
+            if not require_cost_band:
+                band.append((rect.get("y", 0.0), rect.get("x", 0.0), compact))
+            else:
+                cy = (rect.get("y", 0.0) + rect.get("h", 0.0) / 2) * _REF_HEIGHT
+                if row_top + 60 <= cy <= row_top + 220 and rect.get("x", 0.0) >= 0.52:
+                    band.append((cy, rect.get("x", 0.0), compact))
+        # Join adjacent fragments on the same horizontal line (e.g. split `A` + `P`
+        # or `K` + `P`) AND across the full cost band so multi-box tokens cannot slip by.
+        band.sort(key=lambda item: (round(item[0] / 28.0), item[1]))
+        joined_all = "".join(text for _, _, text in band)
+        if any(m in joined_all for m in _OOKU_FORBIDDEN):
+            return True
+        return False
+
+    if (
+        not is_free_quest
+        and not values
+        and not ambiguous_apo
+        and not _has_forbidden_cost_text(raw_fragments, require_cost_band=True)
+        and any(
+            f.get("ocrConfidence", 0) >= 0.92
+            and 0.58 <= f["region"]["x"] <= 0.74
+            and row_top + 60 <= (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT <= row_top + 145
+            and "失败时无消耗" in re.sub(r"\s+", "", f["text"])
+            for f in fragments
+        )
+    ):
+        header_frags = recognize(
+            image,
+            {"x": 0.87, "y": 0.0, "w": 0.11, "h": 0.14},
+        ).get("fragments", [])
+        header_joined = "".join(
+            re.sub(r"\s+", "", str(f.get("text", ""))) for f in header_frags
+        )
+        in_ooku = (
+            "奥林" not in header_joined
+            and any(
+                f.get("ocrConfidence", 0) >= 0.85
+                and (
+                    re.sub(r"\s+", "", str(f.get("text", ""))) == "奥"
+                    or "大奥" in re.sub(r"\s+", "", str(f.get("text", "")))
+                )
+                for f in header_frags
+            )
+        )
+        if in_ooku:
+            tight_cost = recognize(
+                image,
+                {
+                    "x": 0.59,
+                    "y": max(0.0, (row_top + 75) / _REF_HEIGHT),
+                    "w": 0.14,
+                    "h": min(1.0, 105 / _REF_HEIGHT),
+                },
+            ).get("fragments", [])
+            # Check the cost-value band below `消耗 失败时无消耗` (`cy >= row_top + 115`,
+            # excluding the `Event` badge above it) for any ASCII letters (`A`/`P`/`K`)
+            # or non-`1` digits so `AP 1` / `KP 1` / `40` can never pass as Ooku lantern `1`.
+            cost_value_band = [
+                f
+                for f in tight_cost
+                if (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT >= row_top + 115
+            ]
+            cost_value_joined = re.sub(
+                r"\s+", "", "".join(str(f.get("text", "")) for f in cost_value_band)
+            ).upper()
+            has_ascii_letters = any("A" <= ch <= "Z" for ch in cost_value_joined)
+            if (
+                not has_ascii_letters
+                and not _has_forbidden_cost_text(tight_cost, require_cost_band=False)
+            ):
+                has_refund_label = any(
+                    f.get("ocrConfidence", 0) >= 0.92
+                    and "失败时无消耗" in re.sub(r"\s+", "", f["text"])
+                    for f in tight_cost
+                )
+                has_consume_word = any(
+                    f.get("ocrConfidence", 0) >= 0.90
+                    and "消耗" in re.sub(r"\s+", "", f["text"])
+                    for f in tight_cost
+                )
+                any_other_digits = [
+                    re.sub(r"\s+", "", str(f.get("text", "")))
+                    for f in cost_value_band
+                    if f.get("ocrConfidence", 0) >= 0.50
+                    and re.sub(r"\s+", "", str(f.get("text", ""))).isdigit()
+                    and re.sub(r"\s+", "", str(f.get("text", ""))) != "1"
+                ]
+                cost_digits = [
+                    re.sub(r"\s+", "", f["text"])
+                    for f in tight_cost
+                    if f.get("ocrConfidence", 0) >= 0.95
+                    and 0.615 <= f["region"]["x"] <= 0.675
+                    and row_top + 110
+                    <= (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT
+                    <= row_top + 178
+                    and re.sub(r"\s+", "", f["text"]).isdigit()
+                ]
+                if (
+                    has_refund_label
+                    and has_consume_word
+                    and not any_other_digits
+                    and cost_digits == ["1"]
+                ):
+                    return 0
+    return None
+
+
+def _extract_title(fragments: list[dict], row_top: int) -> str:
+    parts = []
+    for f in fragments:
+        rect = f["region"]
+        cy = (rect["y"] + rect["h"] / 2) * _REF_HEIGHT
+        if not (row_top + 8 <= cy <= row_top + 70 and 0.59 <= rect["x"] < 0.855):
+            continue
+        k = _key(f["text"])
+        if not k or k in _TITLE_NOISE or k.startswith("等级"):
+            continue
+        parts.append((rect["x"], f["text"].strip()))
+    parts.sort(key=lambda item: item[0])
+    return " ".join(text for _, text in parts).strip()
+
+
+def _detect_free_quest(fragments: list[dict], row_top: int, has_infinity: bool) -> bool:
+    if has_infinity:
+        return True
+    left_free = False
+    left_quest = False
+    for f in fragments:
+        rect = f["region"]
+        cy = (rect["y"] + rect["h"] / 2) * _REF_HEIGHT
+        if rect["x"] >= 0.78 or cy > row_top + 125:
+            continue
+        k = _key(f["text"])
+        if k in ("FREE", "FREEQUEST", "自由关卡"):
+            return True
+        if rect["x"] < 0.60 and k == "自由":
+            left_free = True
+        if rect["x"] < 0.60 and k == "关卡":
+            left_quest = True
+    return left_free and left_quest
+
+
+def read_cn_story_list(
+    image: np.ndarray,
+    recognize: Callable[[np.ndarray, dict], dict],
+    find_element: Callable[[np.ndarray, str, dict, float], dict] | None = None,
+    text_recognizer: Callable[[list[np.ndarray]], tuple] | None = None,
+) -> dict:
+    img = cv2.resize(image, (_REF_WIDTH, _REF_HEIGHT), interpolation=cv2.INTER_AREA)
+    anchors = _discover_arrow_rows(img)
+    rows: list[dict] = []
+
+    for base_x, arrow_y in anchors:
+        row_top = arrow_y - 120
+        progress, total, has_infinity = _read_progress_strip(img, base_x, arrow_y)
+        region = {
+            "x": 0.485,
+            "y": row_top / _REF_HEIGHT,
+            "w": 0.48,
+            "h": min(245, _REF_HEIGHT - row_top) / _REF_HEIGHT,
+        }
+        raw_fragments = recognize(img, region).get("fragments", [])
+        confident = [
+            f
+            for f in raw_fragments
+            if f.get("ocrConfidence", 0) >= 0.88
+            and row_top
+            <= (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT
+            <= row_top + 245
+        ]
+
+        title = _extract_title(confident, row_top)
+        is_free_quest = _detect_free_quest(confident, row_top, has_infinity)
+        ocr_restricted = any(
+            any(marker in _key(f["text"]) for marker in _RESTRICTION_MARKERS)
+            for f in confident
+        )
+        template_restricted = bool(
+            find_element is not None
+            and find_element(
+                img,
+                "interlude/formation-restricted",
+                _region(_FORMATION_RESTRICTION, row_top),
+                _FORMATION_MATCH_THRESHOLD,
+            ).get("found", False)
+        )
+        restricted = ocr_restricted or template_restricted
+        pre_battle_formation = any("战斗前编队" in _key(f["text"]) for f in confident)
+        support_only = any(
+            any(marker in _key(f["text"]) for marker in _SUPPORT_ONLY_MARKERS)
+            for f in confident
+        )
+        locked = any(
+            any(marker in _key(f["text"]) for marker in _LOCKED_MARKERS)
+            for f in confident
+        )
+
+        pending_reward = any(
+            _key(f["text"]) == "首次报酬" and f["region"]["x"] > 0.83 for f in confident
+        )
+        acquired = any(
+            _key(f["text"]) == "已获取" and f["region"]["x"] > 0.83 for f in confident
+        )
+        completed_ribbon = any(
+            _key(f["text"]) in ("CLEAR", "完成")
+            and 0.485 <= f["region"]["x"] < 0.61
+            and row_top + 170
+            <= (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT
+            <= row_top + 245
+            for f in confident
+        )
+        all_filled = progress is not None and total is not None and total > 0 and progress >= total
+
+        cleared: bool | None
+        if pending_reward and (acquired or completed_ribbon):
+            cleared = None
+        elif acquired or completed_ribbon or all_filled:
+            cleared = True
+        elif progress is not None and total is not None and progress < total:
+            cleared = False
+        else:
+            cleared = None
+
+        ap = _parse_ap(
+            img,
+            confident,
+            raw_fragments,
+            row_top,
+            recognize,
+            text_recognizer,
+            is_free_quest=is_free_quest,
+        )
+
+        evidence_parts: list[str] = []
+        if is_free_quest:
+            evidence_parts.append("自由关卡")
+        if restricted:
+            evidence_parts.append("编制需符合要求")
+        if pre_battle_formation:
+            evidence_parts.append("战斗前编队")
+        if support_only:
+            evidence_parts.append("仅限助战可出击")
+        if locked:
+            evidence_parts.append("未开放")
+        evidence_parts.append(f"AP {ap}" if ap is not None else "AP 未读清")
+        if progress is not None and total is not None:
+            evidence_parts.append(f"任务进度 {progress}/{total}")
+        else:
+            evidence_parts.append("任务进度未读清")
+        if cleared is True:
+            evidence_parts.append("已完成")
+        elif cleared is None and pending_reward and (acquired or completed_ribbon):
+            evidence_parts.append("首通状态读数冲突")
+
+        rows.append(
+            {
+                "title": title,
+                "ap": ap,
+                "progress": progress,
+                "total": total,
+                "cleared": cleared,
+                "isFreeQuest": is_free_quest,
+                "restricted": restricted,
+                "preBattleFormation": pre_battle_formation,
+                "supportOnly": support_only,
+                "locked": locked,
+                "tap": {
+                    "x": 0.70,
+                    "y": round((row_top + 95) / _REF_HEIGHT, 4),
+                },
+                "rowTop": row_top,
+                "evidence": "；".join(evidence_parts),
+            }
+        )
+
+    at_top, at_bottom = _scroll_edges(img)
+    return {
+        "rows": rows,
+        "atTop": at_top,
+        "atBottom": at_bottom,
+    }
+
+
+_NEXT_MARKER_ROI_X0 = int(0.05 * _REF_WIDTH)
+_NEXT_MARKER_ROI_X1 = int(0.95 * _REF_WIDTH)
+_NEXT_MARKER_ROI_Y0 = int(0.11 * _REF_HEIGHT)
+_NEXT_MARKER_ROI_Y1 = int(0.86 * _REF_HEIGHT)
+_NEXT_MARKER_THRESHOLD = 0.62
+
+
+@lru_cache(maxsize=1)
+def _cn_map_next_mask() -> np.ndarray:
+    path = Path(__file__).resolve().parent / "assets" / "cn_map_next_mask.png"
+    tmpl = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if tmpl is None:
+        raise FileNotFoundError(f"missing CN map next marker mask: {path}")
+    return tmpl
+
+
+def find_cn_map_spot_badges(image: np.ndarray) -> list[dict]:
+    """Locate circular orange quest-count badges (`(1)`, `(2)`, ...) on CN chapter maps.
+
+    Every unlocked map spot (main story, side story, or OC3 special sightseeing
+    quest) displays a vivid orange circle with a white digit on its top-right
+    shoulder. Restricting to the safe playfield (`x in 120..1780, y in 115..840`)
+    excludes bottom-left gift/mission badges and HUD icons cleanly.
+    """
+    resized = cv2.resize(image, (_REF_WIDTH, _REF_HEIGHT), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(resized, cv2.COLOR_BGR2HSV)
+    orange_mask = (
+        (hsv[:, :, 0] >= 6)
+        & (hsv[:, :, 0] <= 13)
+        & (hsv[:, :, 1] >= 180)
+        & (hsv[:, :, 2] >= 200)
+    ).astype(np.uint8) * 255
+    orange_mask[:100, :] = 0
+    orange_mask[860:, :] = 0
+    orange_mask[760:, :920] = 0
+    orange_mask[820:, 1580:] = 0
+    orange_mask[:, :110] = 0
+    orange_mask[:, 1845:] = 0
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    closed = cv2.morphologyEx(orange_mask, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    badges: list[dict] = []
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if not (1400 <= area <= 4500):
+            continue
+        x, y, w, h = cv2.boundingRect(cnt)
+        if not (42 <= w <= 78 and 42 <= h <= 78 and 0.80 <= w / h <= 1.25):
+            continue
+        perim = cv2.arcLength(cnt, True)
+        circ = 4.0 * np.pi * area / (perim * perim) if perim > 0 else 0.0
+        if circ < 0.78:
+            continue
+        inner = hsv[y + 8 : y + h - 8, x + 8 : x + w - 8]
+        if inner.size == 0:
+            continue
+        white_inner = float(((inner[:, :, 1] < 45) & (inner[:, :, 2] > 215)).mean())
+        if white_inner < 0.03:
+            continue
+        bx = (x + w / 2.0) / _REF_WIDTH
+        by = (y + h / 2.0) / _REF_HEIGHT
+        tap_x = min(0.90, max(0.08, bx - 0.041))
+        tap_y = min(0.80, max(0.14, by + 0.082))
+        fallback_tap_y = min(0.84, max(0.18, by + 0.140))
+        badges.append(
+            {
+                "badgeX": round(bx, 4),
+                "badgeY": round(by, 4),
+                "tapX": round(tap_x, 4),
+                "tapY": round(tap_y, 4),
+                "fallbackTapY": round(fallback_tap_y, 4),
+                "circularity": round(circ, 4),
+            }
+        )
+    badges.sort(key=lambda b: (b["badgeY"], b["badgeX"]))
+    return badges
+
+
+def find_cn_map_next_marker(image: np.ndarray) -> dict:
+    """Locate the floating gold '下一个' + chevron marker and orange spot badges on CN chapter maps.
+
+    Matching on the HSV gold-yellow silhouette strips away busy map scenery
+    (skyscrapers, oceans, caves) while staying invariant across 720p/1080p/1440p
+    and the marker's idle vertical bobbing animation.
+    """
+    spot_badges = find_cn_map_spot_badges(image)
+    resized = cv2.resize(image, (_REF_WIDTH, _REF_HEIGHT), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(resized, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (16, 140, 180), (35, 255, 255))
+    mask[int(0.73 * _REF_HEIGHT) :, : int(0.49 * _REF_WIDTH)] = 0
+    mask[int(0.78 * _REF_HEIGHT) :, int(0.80 * _REF_WIDTH) :] = 0
+    roi = mask[_NEXT_MARKER_ROI_Y0:_NEXT_MARKER_ROI_Y1, _NEXT_MARKER_ROI_X0:_NEXT_MARKER_ROI_X1]
+    tmpl = _cn_map_next_mask()
+    if roi.shape[0] < tmpl.shape[0] or roi.shape[1] < tmpl.shape[1]:
+        return {
+            "found": False,
+            "score": 0.0,
+            "markerX": 0.0,
+            "markerY": 0.0,
+            "tapX": 0.0,
+            "tapY": 0.0,
+            "fallbackTapY": 0.0,
+            "spotBadges": spot_badges,
+        }
+    res = cv2.matchTemplate(roi, tmpl, cv2.TM_CCOEFF_NORMED)
+    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+    score = float(max_val)
+    cx = (max_loc[0] + _NEXT_MARKER_ROI_X0 + tmpl.shape[1] / 2.0) / _REF_WIDTH
+    cy = (max_loc[1] + _NEXT_MARKER_ROI_Y0 + tmpl.shape[0] / 2.0) / _REF_HEIGHT
+    # The spot icon sits directly underneath the chevron (~0.165 screen height below
+    # the marker center), with its name plaque lower (~0.245..0.29 below).
+    tap_y = min(0.86, max(0.18, cy + 0.165))
+    fallback_tap_y = min(0.90, max(0.22, cy + 0.245))
+    return {
+        "found": score >= _NEXT_MARKER_THRESHOLD,
+        "score": round(score, 4),
+        "markerX": round(cx, 4),
+        "markerY": round(cy, 4),
+        "tapX": round(cx, 4),
+        "tapY": round(tap_y, 4),
+        "fallbackTapY": round(fallback_tap_y, 4),
+        "spotBadges": spot_badges,
+    }

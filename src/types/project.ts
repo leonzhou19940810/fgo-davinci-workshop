@@ -1,3 +1,4 @@
+import type { ActivityQuestTarget } from "./activityQuest";
 import type { ProjectRecognitionSettings } from "./recognition";
 
 /**
@@ -25,7 +26,16 @@ export interface ProjectSlot {
   craftEssenceIds?: number[];
   craftEssenceMultiSelect?: boolean;
   craftEssenceMlbRequired?: boolean;
+  ownedCraftEssenceMlb?: boolean;
+  ownedGrandMode?: boolean;
+  ownedGrandBondCraftEssenceId?: number | null;
+  ownedGrandCraftEssenceId?: number | null;
+  ownedGrandCraftEssenceMlb?: boolean | null;
 }
+
+export type OwnedGrandSlotChange =
+  | { type: "mode"; enabled: boolean }
+  | { type: "bondCraftEssence" | "grandCraftEssence"; craftEssenceId: number | null };
 
 export type BattleRepeatMode = "single" | "infinite" | "count";
 
@@ -109,6 +119,7 @@ export interface GrandCardStrategy {
 }
 
 export interface GrandServantConfig {
+  formationLinked?: boolean;
   memberId?: string | null;
   slotIndex: number;
   servantId?: number | null;
@@ -129,7 +140,28 @@ export type BattleApRecoveryItem =
 
 export type BattleApRecoveryLimits = Record<BattleApRecoveryItem, number | null>;
 
+export interface StormPodRestockSettings {
+  enabled: boolean;
+  maxPurchases: number;
+  maxManaPrisms: number;
+}
+
+export interface BondRotationSlot {
+  slotId: string;
+  candidates: number[];
+}
+
+export interface BondRotationSettings {
+  enabled: boolean;
+  slots: BondRotationSlot[];
+}
+
 export interface Project {
+  activityQuest?: ActivityQuestTarget | null;
+  stormPodRestock?: StormPodRestockSettings | null;
+  bondRotation?: BondRotationSettings | null;
+  useTeapot?: boolean;
+  useStormPod?: boolean;
   id: string;
   name: string;
   advancedMode?: boolean;
@@ -141,6 +173,12 @@ export interface Project {
    */
   supportServantId?: number | null;
   supportServantVariantKey?: string | null;
+  /**
+   * Preferred support class tab when no support servant is pinned ("从者不限").
+   * `null`/`undefined` uses automatic defaults (Caster for Chaldea Teatime CE,
+   * otherwise keep current tab); `"keep"` explicitly preserves the current tab.
+   */
+  supportClassFilter?: string | null;
   supportGrandMode?: boolean;
   supportGrandCraftEssenceIds?: SupportGrandCraftEssenceIds;
   supportGrandCraftEssenceIdLists?: SupportGrandCraftEssenceIdLists;

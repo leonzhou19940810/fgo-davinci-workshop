@@ -1,0 +1,1256 @@
+//! Pure decision engine and workflow loop for CN 0 AP story / Main Interlude clearing.
+//!
+//! Operates directly on the currently open quest list in BlueStacks:
+//! 1. Scans visible story rows (skipping Free Quests and cleared rows).
+//! 2. Re-verifies AP == 0 and no formation restriction before every single tap.
+//! 3. Drives each phase through start-confirm, story skip, optional single battle,
+//!    post-battle story skip, and completion notices back to the quest list.
+//! 4. Verifies live progress advancement after every phase; immediately pauses on
+//!    non-0 AP, formation restrictions, defeat/revive prompts, APRecovery, or unknown screens.
+
+use super::workflow::{pause, single_story_battle_config, BattleOutcome};
+use super::{
+    is_non_story_activity_title, is_special_story_quest, ChapterClearQuestProgress,
+    ChapterClearQuestStatus, ChapterClearStage, Saved, SPECIAL_QUEST_PAUSE_TOKEN,
+};
+use crate::runner::RunConfig;
+use crate::screen::{Point, Screen, StoryQuestListView, StoryQuestRow};
+
+pub(super) fn canonical_title(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+pub(super) fn display_title(row: &StoryQuestRow) -> String {
+    let trimmed = row.title.trim();
+    if trimmed.is_empty() {
+        format!("列表第 {} 像素行关卡", row.row_top)
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(super) fn story_quest_key(title: &str) -> u32 {
+    let canon = canonical_title(title);
+    let mut hash: u32 = 2_166_136_261;
+    for byte in canon.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+pub(super) fn scroll_signature(view: &StoryQuestListView) -> Vec<(String, i32)> {
+    view.rows
+        .iter()
+        .map(|r| (canonical_title(&r.title), r.row_top / 20))
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum StoryListDecision {
+    Enter(StoryQuestRow),
+    ScrollDown,
+    Done,
+    Pause(String),
+}
+
+pub(super) fn validate_story_row_eligible(row: &StoryQuestRow) -> Result<(), String> {
+    let label = display_title(row);
+    if row.is_free_quest {
+        return Err(format!("「{label}」是自由关卡，剧情模式已跳过"));
+    }
+    if row.locked {
+        return Err(format!("「{label}」尚未开放（前置条件未达成），已跳过"));
+    }
+    match row.ap {
+        Some(0) => {}
+        Some(ap) => {
+            return Err(format!(
+                "关卡「{label}」当前消耗 {ap} AP，已安全暂停；仅推进 0 AP 剧情关卡"
+            ));
+        }
+        None => {
+            return Err(format!(
+                "未能读清关卡「{label}」的当前 AP，已安全暂停；请核对画面后重试"
+            ));
+        }
+    }
+    if row.cleared != Some(false) {
+        return Err(format!(
+            "未能确认关卡「{label}」的未通关状态，请核对画面后重试"
+        ));
+    }
+    match (row.progress, row.total) {
+        (Some(progress), Some(total)) if total > 0 && progress < total => Ok(()),
+        _ => Err(format!(
+            "未能读清关卡「{label}」的剩余阶段数，请核对画面后重试"
+        )),
+    }
+}
+
+pub(super) fn is_non_story_activity_screen(view: &StoryQuestListView) -> bool {
+    !view.rows.is_empty()
+        && view
+            .rows
+            .iter()
+            .all(|r| is_non_story_activity_title(&r.title))
+}
+
+pub(super) fn select_next_story_row(
+    view: &StoryQuestListView,
+    active_title: Option<&str>,
+    visited_scrolls: &[Vec<(String, i32)>],
+) -> StoryListDecision {
+    let candidates: Vec<&StoryQuestRow> = view
+        .rows
+        .iter()
+        .filter(|r| !r.is_free_quest && !r.locked && r.cleared != Some(true))
+        .collect();
+
+    let picked = active_title
+        .filter(|title| !canonical_story_title(title).is_empty())
+        .and_then(|title| {
+            candidates
+                .iter()
+                .copied()
+                .find(|r| story_titles_fuzzy_same(&r.title, title))
+        })
+        .or_else(|| candidates.first().copied());
+
+    if let Some(row) = picked {
+        return match validate_story_row_eligible(row) {
+            Ok(()) => StoryListDecision::Enter(row.clone()),
+            Err(reason) => StoryListDecision::Pause(reason),
+        };
+    }
+
+    let sig = scroll_signature(view);
+    if view.rows.is_empty() && visited_scrolls.is_empty() {
+        return StoryListDecision::Pause(
+            "当前画面未识别到剧情关卡列表，请先在游戏内打开主线物语的章节或地点列表后继续".into(),
+        );
+    }
+    if view.at_bottom || visited_scrolls.len() >= 10 || visited_scrolls.contains(&sig) {
+        return StoryListDecision::Done;
+    }
+    StoryListDecision::ScrollDown
+}
+
+pub(super) fn story_titles_fuzzy_same(a: &str, b: &str) -> bool {
+    let ca = canonical_story_title(a);
+    let cb = canonical_story_title(b);
+    if ca.is_empty() || cb.is_empty() {
+        return false;
+    }
+    if ca == cb {
+        return true;
+    }
+    // Only tolerate 1–2 trailing ASCII alphanumeric OCR-jitter characters
+    // (such as closing bracket `」` misread as `I` or `J`). Never merge distinct
+    // titles differing by CJK or Greek suffixes (e.g. `虚数属性：ε` vs `ε、γ、β`).
+    let (short, long) = if ca.chars().count() <= cb.chars().count() {
+        (&ca, &cb)
+    } else {
+        (&cb, &ca)
+    };
+    if short.chars().count() < 5 {
+        return false;
+    }
+    let Some(suffix) = long.strip_prefix(short.as_str()) else {
+        return false;
+    };
+    let suffix_len = suffix.chars().count();
+    (1..=2).contains(&suffix_len) && suffix.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum StoryRowMatch<'a> {
+    Unique(&'a StoryQuestRow),
+    Absent,
+    Ambiguous,
+}
+
+pub(super) fn match_story_row<'a>(
+    rows: &'a [StoryQuestRow],
+    target: &StoryQuestRow,
+) -> StoryRowMatch<'a> {
+    let canon = canonical_story_title(&target.title);
+    if !canon.is_empty() {
+        let mut exact = rows
+            .iter()
+            .filter(|r| !r.is_free_quest && canonical_story_title(&r.title) == canon);
+        if let Some(first) = exact.next() {
+            return if exact.next().is_some() {
+                StoryRowMatch::Ambiguous
+            } else {
+                StoryRowMatch::Unique(first)
+            };
+        }
+        // Tolerate 1-2 char trailing ASCII OCR jitter (e.g. `」` read as `I` or `J`)
+        // ONLY when the fuzzy match is strictly unique across the entire list.
+        let mut fuzzy = rows
+            .iter()
+            .filter(|r| !r.is_free_quest && story_titles_fuzzy_same(&r.title, &target.title));
+        match (fuzzy.next(), fuzzy.next()) {
+            (Some(first), None) => StoryRowMatch::Unique(first),
+            (Some(_), Some(_)) => StoryRowMatch::Ambiguous,
+            (None, _) => StoryRowMatch::Absent,
+        }
+    } else {
+        let mut by_slot = rows
+            .iter()
+            .filter(|r| !r.is_free_quest && (r.row_top - target.row_top).abs() <= 24);
+        match (by_slot.next(), by_slot.next()) {
+            (Some(first), None) => StoryRowMatch::Unique(first),
+            (Some(_), Some(_)) => StoryRowMatch::Ambiguous,
+            (None, _) => StoryRowMatch::Absent,
+        }
+    }
+}
+
+pub(super) fn find_matching_story_row<'a>(
+    rows: &'a [StoryQuestRow],
+    target: &StoryQuestRow,
+) -> Option<&'a StoryQuestRow> {
+    match match_story_row(rows, target) {
+        StoryRowMatch::Unique(row) => Some(row),
+        StoryRowMatch::Absent | StoryRowMatch::Ambiguous => None,
+    }
+}
+
+pub(super) fn verify_story_progress_advanced(
+    before: &StoryQuestRow,
+    after: &StoryQuestListView,
+) -> Result<bool, String> {
+    let row = match match_story_row(&after.rows, before) {
+        StoryRowMatch::Unique(row) => row,
+        StoryRowMatch::Ambiguous => {
+            return Err(format!(
+                "当前列表存在多个同名或近似标题剧情关卡（与「{}」匹配歧义），无法唯一核对进度，已安全暂停",
+                display_title(before)
+            ));
+        }
+        StoryRowMatch::Absent => {
+            // Completed story quests typically vanish or are replaced by the next unlocked section.
+            return Ok(true);
+        }
+    };
+    if row.cleared == Some(true) {
+        return Ok(true);
+    }
+    if row.ap != before.ap {
+        // Adjacent same-title quests with different AP (e.g. Ooku 94071981 0 AP ->
+        // 94071982 5 AP, both titled「冰冷的走廊」): only treat the prior quest as
+        // completed if it was on its final phase; otherwise pause so we never guess.
+        if before
+            .progress
+            .zip(before.total)
+            .is_some_and(|(p, t)| p + 1 >= t)
+        {
+            return Ok(true);
+        }
+        return Err(format!(
+            "同标题关卡「{}」当前费用变化（{:?} -> {:?} AP），已安全暂停核对",
+            display_title(before),
+            before.ap,
+            row.ap
+        ));
+    }
+    if let (Some(prev), Some(curr)) = (before.progress, row.progress) {
+        if curr > prev {
+            return Ok(false);
+        }
+    }
+    Err(format!(
+        "尚未读到「{}」的剧情进度变化；请核对游戏画面后再点「重新核对并继续」",
+        display_title(before)
+    ))
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct StoryPhaseObservation {
+    pub screen: Screen,
+    pub defeat_prompt: bool,
+    pub start_confirm: Option<Point>,
+    pub story_skip: Option<Point>,
+    pub story_skip_yes: Option<Point>,
+    pub completion_tap: Option<(Point, &'static str)>,
+    pub reward_continue_only: Option<Point>,
+    pub list_visible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum StoryPhaseAction {
+    Tap { point: Point, message: &'static str },
+    HandOffBattle { direct_battle: bool },
+    Wait(&'static str),
+    Settled,
+    Pause(String),
+}
+
+#[derive(Default, Clone, Debug)]
+pub(super) struct StoryPhaseRoute {
+    start_confirmed: bool,
+    story_seen: bool,
+    battle_started: bool,
+    battle_completed: bool,
+    completion_seen: bool,
+    skip_confirm_sent: bool,
+    story_skip_taps_without_confirm: u32,
+    story_choice_taps: u32,
+    unknown_waits: u32,
+    list_settle_waits: u32,
+    total_steps: u32,
+}
+
+impl StoryPhaseRoute {
+    pub(super) fn activity_seen(&self) -> bool {
+        self.story_seen || self.battle_completed || self.completion_seen
+    }
+
+    pub(super) fn mark_battle_completed(&mut self) {
+        self.battle_completed = true;
+        self.unknown_waits = 0;
+        self.list_settle_waits = 0;
+        self.skip_confirm_sent = false;
+        self.story_skip_taps_without_confirm = 0;
+        self.story_choice_taps = 0;
+    }
+
+    pub(super) fn next(&mut self, obs: &StoryPhaseObservation) -> StoryPhaseAction {
+        self.total_steps += 1;
+        if self.total_steps > 160 {
+            return StoryPhaseAction::Pause(
+                "当前剧情阶段处理步数超出上限，已安全暂停，请查看游戏画面".into(),
+            );
+        }
+
+        // Highest-priority resource safety guards: NEVER tap on defeat/revive or APRecovery.
+        if obs.defeat_prompt {
+            return StoryPhaseAction::Pause(
+                "检测到战斗败北或续关提示，已安全暂停，绝不消耗圣晶石或令咒".into(),
+            );
+        }
+        if obs.screen == Screen::APRecovery {
+            return StoryPhaseAction::Pause(
+                "出现 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石".into(),
+            );
+        }
+
+        if let Some(point) = obs.start_confirm {
+            self.start_confirmed = true;
+            self.unknown_waits = 0;
+            self.list_settle_waits = 0;
+            return StoryPhaseAction::Tap {
+                point,
+                message: "确认开始 0 AP 剧情关卡",
+            };
+        }
+
+        if obs.screen == Screen::InterludeStory {
+            self.story_seen = true;
+            self.unknown_waits = 0;
+            self.list_settle_waits = 0;
+            if let Some(point) = obs.story_skip_yes {
+                self.story_skip_taps_without_confirm = 0;
+                self.story_choice_taps = 0;
+                if !self.skip_confirm_sent {
+                    self.skip_confirm_sent = true;
+                    return StoryPhaseAction::Tap {
+                        point,
+                        message: "确认跳过剧情",
+                    };
+                }
+                return StoryPhaseAction::Wait("等待跳过剧情生效");
+            }
+            self.skip_confirm_sent = false;
+            if let Some(point) = obs.story_skip {
+                if self.story_skip_taps_without_confirm >= 3 {
+                    self.story_skip_taps_without_confirm = 0;
+                    let y = if self.story_choice_taps % 2 == 0 {
+                        0.30
+                    } else {
+                        0.46
+                    };
+                    self.story_choice_taps += 1;
+                    return StoryPhaseAction::Tap {
+                        point: Point::new(0.50, y),
+                        message: "检测到剧情分支选项，自动选择后继续跳过",
+                    };
+                }
+                self.story_skip_taps_without_confirm += 1;
+                return StoryPhaseAction::Tap {
+                    point,
+                    message: "跳过剧情",
+                };
+            }
+            return StoryPhaseAction::Wait("等待剧情按钮就绪");
+        }
+        self.story_skip_taps_without_confirm = 0;
+
+        if matches!(
+            obs.screen,
+            Screen::SupportSelect | Screen::TeamConfirm | Screen::Battle | Screen::Attack
+        ) {
+            self.unknown_waits = 0;
+            self.list_settle_waits = 0;
+            if self.battle_completed {
+                return StoryPhaseAction::Pause(
+                    "本阶段战斗已完成但再次回到助战、编队或战斗页，已安全暂停".into(),
+                );
+            }
+            self.battle_started = true;
+            return StoryPhaseAction::HandOffBattle {
+                direct_battle: matches!(obs.screen, Screen::Battle | Screen::Attack),
+            };
+        }
+
+        if let Some((point, message)) = obs.completion_tap {
+            self.completion_seen = true;
+            self.unknown_waits = 0;
+            self.list_settle_waits = 0;
+            return StoryPhaseAction::Tap { point, message };
+        }
+
+        if obs.list_visible {
+            if self.activity_seen() {
+                return StoryPhaseAction::Settled;
+            }
+            self.list_settle_waits += 1;
+            if self.list_settle_waits >= 8 {
+                return StoryPhaseAction::Pause(
+                    "点选剧情关卡后未进入剧情或助战，请核对游戏画面与 AP 后重试".into(),
+                );
+            }
+            return StoryPhaseAction::Wait("等待剧情关卡打开");
+        }
+
+        if obs.screen == Screen::Unknown {
+            if let Some(point) = obs.reward_continue_only {
+                self.completion_seen = true;
+                self.unknown_waits = 0;
+                return StoryPhaseAction::Tap {
+                    point,
+                    message: "按通关提示继续",
+                };
+            }
+        }
+
+        self.unknown_waits += 1;
+        if self.unknown_waits >= 44 {
+            return StoryPhaseAction::Pause(
+                "遇到未识别画面或特殊过场演出，已安全暂停，请手动推进到关卡列表后点「重新核对并继续」"
+                    .into(),
+            );
+        }
+        StoryPhaseAction::Wait("等待剧情或过场画面切换")
+    }
+}
+
+pub(super) enum PhaseSegmentOutcome {
+    HandOffBattle { direct_battle: bool },
+    Settled(StoryQuestListView),
+    Paused(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StoryStartupCheck {
+    Clear,
+    SafeStrategyTip,
+    InProgressBattle,
+}
+
+pub(super) trait StoryPort {
+    fn read(&self) -> Result<Saved, String>;
+    fn save(&mut self, saved: Saved) -> Result<(), String>;
+    async fn scan_list(&mut self, settle_rewards: bool) -> Result<StoryQuestListView, String>;
+    /// Inspect the live screen on workflow start/resume using the unified modal
+    /// & battle safety classifier (immediately errors on AP recovery or real
+    /// defeat/continue; never silently hijacks an in-progress battle).
+    async fn inspect_startup_screen(&mut self) -> Result<StoryStartupCheck, String> {
+        Ok(StoryStartupCheck::Clear)
+    }
+    /// When the initial screen has no uncleared story quests (e.g. still on a
+    /// Free Quest spot or chapter map), step back via the fixed top-left
+    /// 关闭 / 返回 button to Terminal, open 主线物语, and enter an uncompleted
+    /// chapter automatically.
+    async fn auto_locate_story_list(&mut self) -> Result<Option<StoryQuestListView>, String> {
+        Ok(None)
+    }
+    async fn scroll_list_down(&mut self) -> Result<(), String>;
+    /// Hold one warm sidecar session for entering (when `row_to_tap` is Some)
+    /// and driving `route` through story/completion until battle handoff,
+    /// settled list return, or safe pause.
+    async fn drive_phase_segment(
+        &mut self,
+        row_to_tap: Option<&StoryQuestRow>,
+        route: &mut StoryPhaseRoute,
+        label: &str,
+    ) -> Result<PhaseSegmentOutcome, String>;
+    async fn battle(
+        &mut self,
+        config: RunConfig,
+        attempt: String,
+    ) -> Result<BattleOutcome, String>;
+}
+
+fn upsert_story_quest_progress(
+    saved: &mut Saved,
+    row: &StoryQuestRow,
+    status: ChapterClearQuestStatus,
+    message: String,
+) -> usize {
+    let base_key = story_quest_key(&row.title);
+    let title = display_title(row);
+    let remaining = row
+        .progress
+        .zip(row.total)
+        .and_then(|(p, t)| (p <= t).then_some(t - p));
+    // Never overwrite an already-Completed entry when a distinct same-title
+    // successor quest appears (e.g. Ooku 94071981 -> 94071982, both「冰冷的走廊」).
+    if let Some(idx) = saved.workflow.quests.iter().position(|q| {
+        q.status != ChapterClearQuestStatus::Completed
+            && (q.quest_id == base_key || story_titles_fuzzy_same(&q.title, &row.title))
+    }) {
+        saved.workflow.quests[idx].title = title;
+        saved.workflow.quests[idx].status = status;
+        saved.workflow.quests[idx].observed_remaining = remaining;
+        saved.workflow.quests[idx].message = message;
+        return idx;
+    }
+    let mut key = base_key;
+    while saved.workflow.quests.iter().any(|q| q.quest_id == key) {
+        key = key.wrapping_add(1).max(1);
+    }
+    let special_quest = is_special_story_quest(&title, false, false, None);
+    saved.workflow.quests.push(ChapterClearQuestProgress {
+        quest_id: key,
+        chapter_id: saved.workflow.chapter_id,
+        chapter_name: saved.workflow.chapter_name.clone(),
+        title,
+        spot: "当前剧情列表".into(),
+        status,
+        completed_runs: 0,
+        observed_remaining: remaining,
+        message,
+        skip_reason: None,
+        special_quest,
+        assigned_team_name: None,
+    });
+    saved.workflow.quests.len() - 1
+}
+
+pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), String> {
+    const MAX_CONSECUTIVE_SAME_QUEST_PHASES: u32 = 16;
+
+    let mut active_title: Option<String> = None;
+    let mut consecutive_same_title: (Option<String>, u32) = (None, 0);
+    let mut visited_scrolls: Vec<Vec<(String, i32)>> = Vec::new();
+    let mut first_scan = true;
+    let mut relocations_since_progress: usize = 0;
+    let mut prefetched_view: Option<StoryQuestListView> = None;
+
+    // Inspect the startup/resume screen through the unified safety classifier.
+    // Generic Battle/Attack screens carry no quest-ID proof, so StoryList MUST
+    // NEVER silently hijack an in-progress battle (nor credit it to battle_runs).
+    match port.inspect_startup_screen().await? {
+        StoryStartupCheck::InProgressBattle => {
+            let mut saved = port.read()?;
+            saved.attempt_id = None;
+            pause(
+                &mut saved,
+                "检测到游戏当前正处于战斗画面，为避免误接管其他关卡战斗或误记剧情进度，主线物语模式不会自动接管战中画面；请先结束当前战斗并回到关卡列表后再点「重新核对并继续」"
+                    .into(),
+            );
+            return port.save(saved);
+        }
+        StoryStartupCheck::SafeStrategyTip => {
+            let mut saved = port.read()?;
+            saved.attempt_id = None;
+            pause(
+                &mut saved,
+                "当前停留在战前「攻略提示」弹窗（安全提示，未触发战败）；请确认页面或返回关卡列表后再点「重新核对并继续」"
+                    .into(),
+            );
+            return port.save(saved);
+        }
+        StoryStartupCheck::Clear => {
+            let mut saved = port.read()?;
+            if saved.attempt_id.take().is_some() {
+                port.save(saved)?;
+            }
+        }
+    }
+
+    loop {
+        let mut saved = port.read()?;
+        saved.workflow.stage = ChapterClearStage::Scanning;
+        saved.workflow.message = "正在扫描当前画面的 0 AP 剧情关卡".into();
+        port.save(saved)?;
+
+        let view = match prefetched_view.take() {
+            Some(v) => v,
+            None => port.scan_list(first_scan).await?,
+        };
+        first_scan = false;
+        saved = port.read()?;
+
+        if is_non_story_activity_screen(&view) {
+            if relocations_since_progress == 0 {
+                relocations_since_progress += 1;
+                visited_scrolls.clear();
+                active_title = None;
+                saved.workflow.stage = ChapterClearStage::Scanning;
+                saved.workflow.message =
+                    "当前位于戴冠战/日常等非主线物语页面，正在自动返回终端并进入「主线物语」…"
+                        .into();
+                port.save(saved)?;
+                if let Some(relocated) = port.auto_locate_story_list().await? {
+                    prefetched_view = Some(relocated);
+                    continue;
+                }
+                saved = port.read()?;
+            }
+            pause(
+                &mut saved,
+                "当前位于戴冠战/日常等非主线物语页面，自动返回主线物语未找到未通关章节，请核对游戏画面后重试"
+                    .into(),
+            );
+            return port.save(saved);
+        }
+
+        match select_next_story_row(&view, active_title.as_deref(), &visited_scrolls) {
+            StoryListDecision::Done => {
+                if relocations_since_progress == 0 {
+                    relocations_since_progress += 1;
+                    visited_scrolls.clear();
+                    active_title = None;
+                    saved.workflow.stage = ChapterClearStage::Scanning;
+                    saved.workflow.message =
+                        "当前列表已无待推剧情关，正在自动寻找地图「下一个」指引或下一章主线物语…"
+                            .into();
+                    port.save(saved)?;
+                    if let Some(relocated) = port.auto_locate_story_list().await? {
+                        prefetched_view = Some(relocated);
+                        continue;
+                    }
+                    saved = port.read()?;
+                }
+                saved.workflow.stage = ChapterClearStage::Completed;
+                saved.workflow.current_quest_id = None;
+                saved.workflow.message = if saved.workflow.quests.is_empty() {
+                    "当前没有可推进的未通关主线物语 0 AP 剧情关卡".into()
+                } else {
+                    "主线物语可推进的 0 AP 剧情关卡已全部完成".into()
+                };
+                return port.save(saved);
+            }
+            StoryListDecision::ScrollDown => {
+                visited_scrolls.push(scroll_signature(&view));
+                saved.workflow.message = "当前页未找到待推进剧情关，向下滚动列表".into();
+                port.save(saved)?;
+                port.scroll_list_down().await?;
+                continue;
+            }
+            StoryListDecision::Pause(reason) => {
+                if view.rows.is_empty() && relocations_since_progress == 0 {
+                    relocations_since_progress += 1;
+                    visited_scrolls.clear();
+                    active_title = None;
+                    saved.workflow.stage = ChapterClearStage::Scanning;
+                    saved.workflow.message =
+                        "当前处于地图或非列表页，正在自动点「下一个」指引或进入「主线物语」…"
+                            .into();
+                    port.save(saved)?;
+                    if let Some(relocated) = port.auto_locate_story_list().await? {
+                        prefetched_view = Some(relocated);
+                        continue;
+                    }
+                    saved = port.read()?;
+                    if !saved.workflow.quests.is_empty() {
+                        saved.workflow.stage = ChapterClearStage::Completed;
+                        saved.workflow.current_quest_id = None;
+                        saved.workflow.message = "主线物语可推进的 0 AP 剧情关卡已全部完成".into();
+                        return port.save(saved);
+                    }
+                }
+                pause(&mut saved, reason);
+                return port.save(saved);
+            }
+            StoryListDecision::Enter(row) => {
+                visited_scrolls.clear();
+                let label = display_title(&row);
+                let canon_label = canonical_story_title(&row.title);
+                let special_quest = is_special_story_quest(&label, false, false, None);
+                if saved.pause_on_special_quests
+                    && special_quest
+                    && !saved.confirmed_special_titles.contains(&canon_label)
+                {
+                    let idx = upsert_story_quest_progress(
+                        &mut saved,
+                        &row,
+                        ChapterClearQuestStatus::Paused,
+                        "特殊关卡：等待确认或切换队伍".into(),
+                    );
+                    saved.workflow.current_quest_id = Some(saved.workflow.quests[idx].quest_id);
+                    saved.pending_special_title = Some(canon_label);
+                    pause(
+                        &mut saved,
+                        format!(
+                            "检测到特殊关卡「{label}」，已按设置暂停；请确认或切换专用队伍后点「重新核对并继续」"
+                        ),
+                    );
+                    return port.save(saved);
+                }
+                if consecutive_same_title.0.as_deref() == Some(canon_label.as_str()) {
+                    consecutive_same_title.1 = consecutive_same_title.1.saturating_add(1);
+                } else {
+                    consecutive_same_title = (Some(canon_label), 1);
+                }
+                if consecutive_same_title.1 > MAX_CONSECUTIVE_SAME_QUEST_PHASES {
+                    pause(
+                        &mut saved,
+                        format!(
+                            "同一关卡「{label}」连续进入超过 {MAX_CONSECUTIVE_SAME_QUEST_PHASES} 次仍未完结，为防死循环已安全暂停"
+                        ),
+                    );
+                    return port.save(saved);
+                }
+                active_title = Some(row.title.clone());
+                let idx = upsert_story_quest_progress(
+                    &mut saved,
+                    &row,
+                    ChapterClearQuestStatus::Running,
+                    format!("核对 0 AP 后进入（{}）", row.evidence),
+                );
+                saved.workflow.current_quest_id = Some(saved.workflow.quests[idx].quest_id);
+                saved.workflow.stage = ChapterClearStage::Entering;
+                saved.workflow.message = format!("进入「{label}」的 0 AP 剧情阶段");
+                port.save(saved)?;
+
+                let mut route = StoryPhaseRoute::default();
+                let mut phase_battles: u32 = 0;
+                let mut pending_tap = Some(&row);
+
+                let after = loop {
+                    match port
+                        .drive_phase_segment(pending_tap.take(), &mut route, &label)
+                        .await?
+                    {
+                        PhaseSegmentOutcome::Settled(after_view) => break after_view,
+                        PhaseSegmentOutcome::Paused(reason) => {
+                            let mut saved = port.read()?;
+                            pause(&mut saved, reason);
+                            return port.save(saved);
+                        }
+                        PhaseSegmentOutcome::HandOffBattle { direct_battle } => {
+                            let mut saved = port.read()?;
+                            let attempt = uuid::Uuid::new_v4().to_string();
+                            saved.attempt_id = Some(attempt.clone());
+                            saved.workflow.stage = ChapterClearStage::Battling;
+                            let support_only = row.support_only || row.restricted || direct_battle;
+                            saved.workflow.message = if support_only {
+                                format!(
+                                    "「{label}」进入仅限助战/特殊编成剧情战斗，自动编队并按宝具优先打完后继续跳过战后剧情"
+                                )
+                            } else {
+                                format!(
+                                    "「{label}」进入战斗，按已配置队伍打完本场后继续跳过战后剧情"
+                                )
+                            };
+                            saved.workflow.quests[idx].message = "本阶段战斗中".into();
+                            let config = single_story_battle_config(&saved.config, support_only);
+                            port.save(saved)?;
+
+                            let outcome = match port.battle(config, attempt).await {
+                                Ok(o) => o,
+                                Err(err) => {
+                                    if let Ok(mut saved) = port.read() {
+                                        saved.attempt_id = None;
+                                        let _ = port.save(saved);
+                                    }
+                                    return Err(err);
+                                }
+                            };
+                            let mut saved = port.read()?;
+                            saved.attempt_id = None;
+                            if !outcome.finished || outcome.completed != 1 || outcome.cancelled {
+                                let detail = outcome
+                                    .error_message
+                                    .as_deref()
+                                    .filter(|m| !m.trim().is_empty())
+                                    .map(|m| format!("本场剧情战斗已暂停（{m}）；请核对游戏画面后再决定是否继续"))
+                                    .unwrap_or_else(|| {
+                                        "本场剧情战斗未正常完成或已停止；请核对游戏画面后再决定是否继续"
+                                            .into()
+                                    });
+                                pause(&mut saved, detail);
+                                return port.save(saved);
+                            }
+                            phase_battles += 1;
+                            saved.workflow.battle_runs += 1;
+                            saved.workflow.quests[idx].completed_runs += 1;
+                            route.mark_battle_completed();
+                            if outcome.stop_after {
+                                pause(
+                                    &mut saved,
+                                    "已完成本场战斗并按要求暂停；继续时会先核对剧情列表进度".into(),
+                                );
+                                return port.save(saved);
+                            }
+                            saved.workflow.stage = ChapterClearStage::Verifying;
+                            saved.workflow.message =
+                                format!("「{label}」战斗完成，处理战后剧情与奖励");
+                            port.save(saved)?;
+                        }
+                    }
+                };
+
+                let mut saved = port.read()?;
+                saved.workflow.stage = ChapterClearStage::Verifying;
+                saved.workflow.message = format!("正在核对「{label}」的阶段进度");
+                port.save(saved)?;
+
+                saved = port.read()?;
+                match verify_story_progress_advanced(&row, &after) {
+                    Ok(quest_completed) => {
+                        relocations_since_progress = 0;
+                        if quest_completed {
+                            saved.workflow.quests[idx].status = ChapterClearQuestStatus::Completed;
+                            saved.workflow.quests[idx].observed_remaining = Some(0);
+                            saved.workflow.quests[idx].message = if phase_battles > 0 {
+                                "本节剧情与战斗已完成".into()
+                            } else {
+                                "本节纯剧情已完成".into()
+                            };
+                            saved.workflow.current_quest_id = None;
+                            active_title = None;
+                        } else {
+                            let updated_rem = find_matching_story_row(&after.rows, &row).and_then(
+                                |r| {
+                                    r.progress
+                                        .zip(r.total)
+                                        .and_then(|(p, t)| (p <= t).then_some(t - p))
+                                },
+                            );
+                            saved.workflow.quests[idx].observed_remaining = updated_rem;
+                            saved.workflow.quests[idx].message = "本阶段已推进，继续下一阶段".into();
+                        }
+                        port.save(saved)?;
+                    }
+                    Err(reason) => {
+                        pause(&mut saved, reason);
+                        return port.save(saved);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn canonical_story_title(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            'Ⅰ' => out.push('i'),
+            'Ⅱ' => out.push_str("ii"),
+            'Ⅲ' => out.push_str("iii"),
+            'Ⅳ' => out.push_str("iv"),
+            'Ⅴ' => out.push('v'),
+            'Ⅵ' => out.push_str("vi"),
+            'Ⅶ' => out.push_str("vii"),
+            'Ⅷ' => out.push_str("viii"),
+            'Ⅸ' => out.push_str("ix"),
+            'Ⅹ' => out.push('x'),
+            c if c.is_alphanumeric() => {
+                for lower in c.to_lowercase() {
+                    out.push(lower);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub(super) fn find_story_row_for_catalog_title<'a>(
+    rows: &'a [StoryQuestRow],
+    target_title: &str,
+    other_titles: &[String],
+) -> Option<&'a StoryQuestRow> {
+    let target = canonical_story_title(target_title);
+    if target.is_empty() {
+        return None;
+    }
+    let non_free: Vec<&StoryQuestRow> = rows.iter().filter(|r| !r.is_free_quest).collect();
+    if let Some(exact) = non_free
+        .iter()
+        .copied()
+        .find(|r| canonical_story_title(&r.title) == target)
+    {
+        return Some(exact);
+    }
+    if target.chars().count() < 5 {
+        return None;
+    }
+    let others: Vec<String> = other_titles
+        .iter()
+        .map(|t| canonical_story_title(t))
+        .filter(|t| !t.is_empty() && *t != target)
+        .collect();
+    let mut fuzzy = non_free.into_iter().filter(|r| {
+        let obs = canonical_story_title(&r.title);
+        if obs.chars().count() < 4 {
+            return false;
+        }
+        let matches_target = target.contains(&obs) || obs.contains(&target);
+        if !matches_target {
+            return false;
+        }
+        !others.iter().any(|other| {
+            obs == *other
+                || (other.chars().count() >= 5 && (other.contains(&obs) || obs.contains(other)))
+        })
+    });
+    let first = fuzzy.next()?;
+    if fuzzy.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
+fn view_shows_later_quest(
+    rows: &[StoryQuestRow],
+    later_titles: &[String],
+    non_later_titles: &[String],
+) -> bool {
+    later_titles
+        .iter()
+        .any(|later| find_story_row_for_catalog_title(rows, later, non_later_titles).is_some())
+}
+
+pub(super) trait StoryChapterPort {
+    fn read(&self) -> Result<Saved, String>;
+    fn save(&mut self, saved: Saved) -> Result<(), String>;
+    fn resolve_project_config(&self, _project_id: &str) -> Result<RunConfig, String> {
+        Err("未配置特殊关卡自选队伍解析器".into())
+    }
+    async fn locate_quest_list(
+        &mut self,
+        quest_id: u32,
+        chapter_quest_titles: &[String],
+        settle_rewards: bool,
+    ) -> Result<StoryQuestListView, String>;
+    async fn scan_current_list(&mut self) -> Result<StoryQuestListView, String>;
+    async fn scroll_list_down(&mut self) -> Result<(), String>;
+    async fn drive_phase_segment(
+        &mut self,
+        row_to_tap: Option<&StoryQuestRow>,
+        route: &mut StoryPhaseRoute,
+        label: &str,
+    ) -> Result<PhaseSegmentOutcome, String>;
+    async fn battle(
+        &mut self,
+        config: RunConfig,
+        attempt: String,
+    ) -> Result<BattleOutcome, String>;
+}
+
+pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Result<(), String> {
+    let mut settle_first = true;
+
+    loop {
+        let mut saved = port.read()?;
+        let Some(idx) = saved.workflow.quests.iter().position(|q| !q.status.done()) else {
+            saved.workflow.stage = ChapterClearStage::Completed;
+            saved.workflow.current_quest_id = None;
+            saved.workflow.message = "本章主线物语队列已完成（已通关或跳过的节次已略过）".into();
+            return port.save(saved);
+        };
+
+        let quest_id = saved.workflow.quests[idx].quest_id;
+        let target_title = saved.workflow.quests[idx].title.clone();
+        let target_spot = saved.workflow.quests[idx].spot.clone();
+        let all_titles: Vec<String> = saved.workflow.quests.iter().map(|q| q.title.clone()).collect();
+        let other_titles: Vec<String> = saved
+            .workflow
+            .quests
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != idx)
+            .map(|(_, q)| q.title.clone())
+            .collect();
+        let later_titles: Vec<String> = saved
+            .workflow
+            .quests
+            .iter()
+            .skip(idx + 1)
+            .map(|q| q.title.clone())
+            .collect();
+        let non_later_titles: Vec<String> = saved
+            .workflow
+            .quests
+            .iter()
+            .take(idx + 1)
+            .map(|q| q.title.clone())
+            .collect();
+
+        saved.workflow.current_quest_id = Some(quest_id);
+        saved.workflow.quests[idx].status = ChapterClearQuestStatus::Running;
+        saved.workflow.stage = ChapterClearStage::Scanning;
+        let spot_hint = if target_spot.trim().is_empty() || target_spot.trim() == "0" {
+            "当前列表"
+        } else {
+            target_spot.trim()
+        };
+        saved.workflow.message = format!("正在寻路至「{spot_hint}」核对「{target_title}」");
+        saved.workflow.quests[idx].message = format!("核对「{spot_hint}」的剧情列表");
+        port.save(saved)?;
+
+        let mut view = port
+            .locate_quest_list(quest_id, &all_titles, settle_first)
+            .await?;
+        settle_first = false;
+
+        let mut visited_scrolls: Vec<Vec<(String, i32)>> = Vec::new();
+        let mut saw_later_quest = false;
+        let found_row: Option<StoryQuestRow> = loop {
+            if let Some(row) = find_story_row_for_catalog_title(&view.rows, &target_title, &other_titles) {
+                break Some(row.clone());
+            }
+            if view_shows_later_quest(&view.rows, &later_titles, &non_later_titles) {
+                saw_later_quest = true;
+            }
+            let sig = scroll_signature(&view);
+            if view.at_bottom || visited_scrolls.len() >= 10 || visited_scrolls.contains(&sig) {
+                break None;
+            }
+            visited_scrolls.push(sig);
+            let mut saved = port.read()?;
+            saved.workflow.message = format!("在「{spot_hint}」向下滚动查找「{target_title}」");
+            port.save(saved)?;
+            port.scroll_list_down().await?;
+            view = port.scan_current_list().await?;
+        };
+
+        let Some(mut active_row) = found_row else {
+            let mut saved = port.read()?;
+            if saw_later_quest {
+                saved.workflow.quests[idx].status = ChapterClearQuestStatus::Skipped;
+                saved.workflow.quests[idx].observed_remaining = Some(0);
+                saved.workflow.quests[idx].message = "已检测到后续剧情节开放，自动跳过本节".into();
+                saved.workflow.message = format!("「{target_title}」后续剧情已开放，自动跳过");
+                port.save(saved)?;
+                continue;
+            }
+            pause(
+                &mut saved,
+                format!(
+                    "在「{spot_hint}」未找到「{target_title}」；若本节已通关，请在清单中选择当前实际进度节次重新启动，否则请核对前置解锁进度"
+                ),
+            );
+            return port.save(saved);
+        };
+
+        if active_row.cleared == Some(true) {
+            let mut saved = port.read()?;
+            saved.workflow.quests[idx].status = ChapterClearQuestStatus::Skipped;
+            saved.workflow.quests[idx].observed_remaining = Some(0);
+            saved.workflow.quests[idx].message = "已确认本节通关，自动跳过".into();
+            port.save(saved)?;
+            continue;
+        }
+
+        let mut quest_battles: u32 = 0;
+        {
+            let mut saved = port.read()?;
+            if saved
+                .quest_team_overrides
+                .get(&quest_id)
+                .is_some_and(|v| v == SPECIAL_QUEST_PAUSE_TOKEN)
+                && !saved.confirmed_special_quests.contains(&quest_id)
+            {
+                saved.pending_special_quest_id = Some(quest_id);
+                pause(
+                    &mut saved,
+                    format!(
+                        "即将进入特殊关卡「{target_title}」，已按设置暂停；请确认或切换专用队伍后点「重新核对并继续」"
+                    ),
+                );
+                return port.save(saved);
+            }
+        }
+        loop {
+            if let Err(reason) = validate_story_row_eligible(&active_row) {
+                let mut saved = port.read()?;
+                pause(&mut saved, reason);
+                return port.save(saved);
+            }
+
+            let mut saved = port.read()?;
+            let remaining = active_row
+                .progress
+                .zip(active_row.total)
+                .and_then(|(p, t)| (p <= t).then_some(t - p));
+            saved.workflow.stage = ChapterClearStage::Entering;
+            saved.workflow.quests[idx].observed_remaining = remaining;
+            saved.workflow.quests[idx].message = format!("核对 0 AP 后进入（{}）", active_row.evidence);
+            saved.workflow.message = format!("进入「{target_title}」的 0 AP 剧情阶段");
+            port.save(saved)?;
+
+            let mut route = StoryPhaseRoute::default();
+            let mut pending_tap = Some(&active_row);
+
+            let mut after = loop {
+                match port
+                    .drive_phase_segment(pending_tap.take(), &mut route, &target_title)
+                    .await?
+                {
+                    PhaseSegmentOutcome::Settled(after_view) => break after_view,
+                    PhaseSegmentOutcome::Paused(reason) => {
+                        let mut saved = port.read()?;
+                        pause(&mut saved, reason);
+                        return port.save(saved);
+                    }
+                    PhaseSegmentOutcome::HandOffBattle { direct_battle } => {
+                        let mut saved = port.read()?;
+                        let attempt = uuid::Uuid::new_v4().to_string();
+                        saved.attempt_id = Some(attempt.clone());
+                        saved.workflow.stage = ChapterClearStage::Battling;
+                        let support_only =
+                            active_row.support_only || active_row.restricted || direct_battle;
+                        let override_pid = saved
+                            .quest_team_overrides
+                            .get(&quest_id)
+                            .filter(|pid| pid.as_str() != SPECIAL_QUEST_PAUSE_TOKEN)
+                            .cloned();
+                        let base_config = match override_pid.as_deref() {
+                            Some(pid) => port.resolve_project_config(pid)?,
+                            None => saved.config.clone(),
+                        };
+                        let assigned_label = saved.workflow.quests[idx].assigned_team_name.clone();
+                        saved.workflow.message = if support_only {
+                            format!(
+                                "「{target_title}」进入仅限助战/特殊编成剧情战斗，自动编队并按宝具优先打完后继续跳过战后剧情"
+                            )
+                        } else if let Some(ref team_name) = assigned_label {
+                            format!(
+                                "特殊关卡「{target_title}」使用自选队伍「{team_name}」出击，打完本场后继续跳过战后剧情"
+                            )
+                        } else {
+                            format!(
+                                "「{target_title}」进入战斗，按已配置队伍打完本场后继续跳过战后剧情"
+                            )
+                        };
+                        saved.workflow.quests[idx].message = "本阶段战斗中".into();
+                        let config = single_story_battle_config(&base_config, support_only);
+                        port.save(saved)?;
+
+                        let outcome = match port.battle(config, attempt).await {
+                            Ok(o) => o,
+                            Err(err) => {
+                                if let Ok(mut saved) = port.read() {
+                                    saved.attempt_id = None;
+                                    let _ = port.save(saved);
+                                }
+                                return Err(err);
+                            }
+                        };
+                        let mut saved = port.read()?;
+                        saved.attempt_id = None;
+                        if !outcome.finished || outcome.completed != 1 || outcome.cancelled {
+                            let detail = outcome
+                                .error_message
+                                .as_deref()
+                                .filter(|m| !m.trim().is_empty())
+                                .map(|m| format!("本场剧情战斗已暂停（{m}）；请核对游戏画面后再决定是否继续"))
+                                .unwrap_or_else(|| {
+                                    "本场剧情战斗未正常完成或已停止；请核对游戏画面后再决定是否继续"
+                                        .into()
+                                });
+                            pause(&mut saved, detail);
+                            return port.save(saved);
+                        }
+                        quest_battles += 1;
+                        saved.workflow.battle_runs += 1;
+                        saved.workflow.quests[idx].completed_runs += 1;
+                        route.mark_battle_completed();
+                        if outcome.stop_after {
+                            pause(
+                                &mut saved,
+                                "已完成本场战斗并按要求暂停；继续时会先核对章节进度".into(),
+                            );
+                            return port.save(saved);
+                        }
+                        saved.workflow.stage = ChapterClearStage::Verifying;
+                        saved.workflow.message =
+                            format!("「{target_title}」战斗完成，处理战后剧情与奖励");
+                        port.save(saved)?;
+                    }
+                }
+            };
+
+            let mut saved = port.read()?;
+            saved.workflow.stage = ChapterClearStage::Verifying;
+            saved.workflow.message = format!("正在核对「{target_title}」的阶段进度");
+            port.save(saved)?;
+
+            // If a multi-phase quest returned to the chapter map (empty list) before its final phase,
+            // re-open the spot once to read the ground-truth remaining arrows instead of assuming completion.
+            if after.rows.is_empty()
+                && active_row
+                    .progress
+                    .zip(active_row.total)
+                    .is_some_and(|(p, t)| p + 1 < t)
+            {
+                after = port.locate_quest_list(quest_id, &all_titles, false).await?;
+            }
+
+            let mut saved = port.read()?;
+            match verify_story_progress_advanced(&active_row, &after) {
+                Ok(quest_completed) => {
+                    if quest_completed {
+                        saved.workflow.quests[idx].status = ChapterClearQuestStatus::Completed;
+                        saved.workflow.quests[idx].observed_remaining = Some(0);
+                        saved.workflow.quests[idx].message = if quest_battles > 0 {
+                            "本节剧情与战斗已完成".into()
+                        } else {
+                            "本节纯剧情已完成".into()
+                        };
+                        saved.workflow.current_quest_id = None;
+                        port.save(saved)?;
+                        break;
+                    }
+                    let next_row = find_matching_story_row(&after.rows, &active_row)
+                        .or_else(|| {
+                            find_story_row_for_catalog_title(&after.rows, &target_title, &other_titles)
+                        })
+                        .cloned();
+                    let Some(next_row) = next_row else {
+                        saved.workflow.quests[idx].status = ChapterClearQuestStatus::Completed;
+                        saved.workflow.quests[idx].observed_remaining = Some(0);
+                        saved.workflow.quests[idx].message = "本节已完成".into();
+                        port.save(saved)?;
+                        break;
+                    };
+                    let updated_rem = next_row
+                        .progress
+                        .zip(next_row.total)
+                        .and_then(|(p, t)| (p <= t).then_some(t - p));
+                    saved.workflow.quests[idx].observed_remaining = updated_rem;
+                    saved.workflow.quests[idx].message = "本阶段已推进，继续下一阶段".into();
+                    port.save(saved)?;
+                    active_row = next_row;
+                }
+                Err(reason) => {
+                    pause(&mut saved, reason);
+                    return port.save(saved);
+                }
+            }
+        }
+    }
+}

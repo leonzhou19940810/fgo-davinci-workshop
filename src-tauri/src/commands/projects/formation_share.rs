@@ -57,6 +57,11 @@ fn decode_entry(text: &str) -> Result<ConfigExportEntry, String> {
     entry.project.recognition_settings = None;
     // Running preferences never come from a shared strategy, including after
     // future changes to Project's persistence defaults.
+    entry.project.use_teapot = false;
+    entry.project.use_storm_pod = false;
+    entry.project.activity_quest = None;
+    entry.project.storm_pod_restock = None;
+    entry.project.bond_rotation = None;
     entry.project.repeat_mission = false;
     entry.project.repeat_mode = Some(ProjectRepeatMode::Single);
     entry.project.repeat_count = None;
@@ -179,6 +184,12 @@ fn code_from_entry(entry: &ConfigExportEntry) -> Result<String, String> {
     let mut value = serde_json::to_value(entry).map_err(|error| error.to_string())?;
     let project = value["project"].clone();
     super::member_references::canonicalize_member_metadata(&mut value, &project, false)?;
+    for slot in value["project"]["slots"].as_array_mut().into_iter().flatten() {
+        if let Some(fields) = slot.as_object_mut() {
+            fields.remove("ownedCraftEssenceMlb");
+            fields.remove("ownedGrandCraftEssenceMlb");
+        }
+    }
     let code = transport::encode(&value)?;
     // Export must not produce a code this version cannot read. Also check
     // referenced metadata before the user sends it to another installation.

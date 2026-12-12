@@ -129,14 +129,16 @@ export function normalizeScene(scene: AdvancedBattleScene): AdvancedBattleScene 
       ? { npCard: "auto", ...scene.mainOutput }
       : { servant: null, outputType: null, npCard: "auto" },
     grandAutoOrderChange: scene.grandAutoOrderChange ?? null,
-    commandConditions:
-      scene.commandConditions && scene.commandConditions.length === 5
-        ? scene.commandConditions.map((card) => ({ ...card, minCritChance: null }))
-        : [0, 1, 2, 3, 4].map(defaultCommandCard),
+    commandConditions: [
+      ...(scene.commandConditions ?? []),
+      ...[0, 1, 2, 3, 4]
+        .filter(slot => !scene.commandConditions?.some(card => card.slot === slot))
+        .map(defaultCommandCard),
+    ].sort((left, right) => left.slot - right.slot),
     controlActions: scene.controlActions ?? [],
     turns,
     startupActions: [],
-    rules: [],
+    rules: scene.rules ?? [],
   };
 }
 
@@ -185,6 +187,7 @@ export function normalizeGrandServants(
     })
     .slice(0, roleDefinitions.length)
     .map((item, index) => ({
+      ...(item.formationLinked === true ? { formationLinked: true } : {}),
       memberId: item.memberId ?? null,
       slotIndex: item.slotIndex,
       servantId: item.servantId ?? null,

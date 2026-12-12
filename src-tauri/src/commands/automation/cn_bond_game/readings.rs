@@ -1,0 +1,136 @@
+//! Pure OCR, identity, fee, and result interpretation for dreamfire pages.
+use super::BondQuote;
+use crate::screen::{NormRect, OcrFragment, Point};
+
+pub(super) fn rect(x: u32, y: u32, r: u32, b: u32) -> NormRect {
+    NormRect {
+        x: x as f64 / 960.,
+        y: y as f64 / 540.,
+        w: (r - x) as f64 / 960.,
+        h: (b - y) as f64 / 540.,
+    }
+}
+
+pub(super) fn number_from_rows(rows: &[OcrFragment]) -> Result<u64, String> {
+    let digits: Vec<_> = rows
+        .iter()
+        .filter(|r| r.ocr_confidence >= 0.92)
+        .filter_map(|r| r.text.replace([',', '，', ' '], "").parse::<u64>().ok())
+        .collect();
+    match digits.as_slice() {
+        [n] => Ok(*n),
+        _ => Err("未能核对梦火页面的数量".into()),
+    }
+}
+
+pub(super) fn pair_from_rows(rows: &[OcrFragment]) -> Result<(u32, u32), String> {
+    let text: String = rows
+        .iter()
+        .filter(|r| r.ocr_confidence >= 0.92)
+        .map(|r| r.text.replace(' ', ""))
+        .collect();
+    let (a, b) = text.split_once('/').ok_or("未能核对牵绊等级与上限")?;
+    Ok((
+        a.parse().map_err(|_| "未能读取牵绊等级")?,
+        b.parse().map_err(|_| "未能读取牵绊上限")?,
+    ))
+}
+
+pub(super) fn button(rows: &[OcrFragment], name: &str) -> Option<Point> {
+    let mut hits = rows
+        .iter()
+        .filter(|r| r.ocr_confidence >= 0.92 && r.text.replace(' ', "") == name);
+    let row = hits.next()?;
+    hits.next().is_none().then(|| {
+        Point::new(
+            row.region.x + row.region.w / 2.,
+            row.region.y + row.region.h / 2.,
+        )
+    })
+}
+
+pub(super) fn confirmation_point(
+    dialog: &[OcrFragment],
+    cost: u64,
+    owned: u64,
+    quote: &BondQuote,
+) -> Option<Point> {
+    if !has_text(dialog, "牵绊等级上限开放")
+        || !has_text(dialog, "是否进行牵绊等级上限开放")
+        || !has_text(dialog, "开放牵绊等级上限所需的量子")
+        || cost != quote.qp
+        || owned != quote.owned_qp
+        || owned < cost
+        || button(dialog, "取消").is_none()
+    {
+        return None;
+    }
+    // The observed CN font reads 决定 at 0.918 confidence. This concession is
+    // local to a verified bond confirmation and its fixed right-hand button.
+    // It does not lower the threshold for unrelated dialogs or general taps.
+    let region = rect(530, 410, 735, 470);
+    let mut hits = dialog.iter().filter(|r| {
+        let x = r.region.x + r.region.w / 2.;
+        let y = r.region.y + r.region.h / 2.;
+        r.ocr_confidence >= 0.90
+            && canonical(&r.text) == "决定"
+            && x >= region.x
+            && x <= region.x + region.w
+            && y >= region.y
+            && y <= region.y + region.h
+    });
+    let row = hits.next()?;
+    hits.next().is_none().then(|| {
+        Point::new(
+            row.region.x + row.region.w / 2.,
+            row.region.y + row.region.h / 2.,
+        )
+    })
+}
+
+pub(super) fn has_text(rows: &[OcrFragment], expected: &str) -> bool {
+    rows.iter()
+        .any(|r| r.ocr_confidence >= 0.92 && canonical(&r.text) == expected)
+}
+
+pub(super) fn result_point(
+    title: &[OcrFragment],
+    previous: &[OcrFragment],
+    next: &[OcrFragment],
+    footer: &[OcrFragment],
+    quote: &BondQuote,
+) -> Option<Point> {
+    if !has_text(title, "牵绊等级上限开放")
+        || pair_from_rows(previous).ok() != Some((quote.level, quote.previous_cap))
+        || pair_from_rows(next).ok() != Some((quote.level, quote.next_cap))
+    {
+        return None;
+    }
+    button(footer, "请点击游戏界面")
+}
+
+pub(super) fn canonical(text: &str) -> String {
+    crate::commands::automation::cn_nav::canonical_alnum(text)
+}
+
+pub(super) fn matched_name(actual: &str, expected: &str, allowed_ids: &[u32]) -> bool {
+    use crate::commands::catalog::resolve_cn_servant_identity_name;
+    match (
+        resolve_cn_servant_identity_name(actual, allowed_ids),
+        resolve_cn_servant_identity_name(expected, allowed_ids),
+    ) {
+        (Ok(actual_id), Ok(expected_id)) => actual_id == expected_id,
+        _ => false,
+    }
+}
+
+pub(super) fn same_card(first: &[u8], second: &[u8]) -> bool {
+    first.len() == 360
+        && second.len() == 360
+        && first
+            .iter()
+            .zip(second)
+            .map(|(a, b)| a.abs_diff(*b) as u32)
+            .sum::<u32>()
+            <= 360 * 4
+}

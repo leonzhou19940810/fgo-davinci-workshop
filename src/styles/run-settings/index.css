@@ -33,7 +33,7 @@
   min-height: 273px;
 }
 
-.battle-page .battle-panel:first-child {
+.battle-page .battle-repeat-panel {
   min-height: 127.5px;
   gap: 16.5px;
 }
@@ -256,7 +256,8 @@
 
 .battle-page .battle-recovery-option,
 .battle-page .battle-recovery-option.is-selected {
-  height: 211.5px;
+  min-height: 211.5px;
+  height: auto;
   display: flex;
   flex-direction: column;
   border-radius: 0;
@@ -266,9 +267,9 @@
 .battle-page .battle-recovery-option .battle-recovery-card,
 .battle-page .battle-recovery-option.is-selected .battle-recovery-card {
   box-sizing: border-box;
-  flex: 0 0 141.75px;
+  flex: 0 0 auto;
   min-height: 141.75px;
-  height: 141.75px;
+  height: auto;
   padding: 27px 9px 10.5px;
   gap: 0;
   border-radius: 0;
@@ -392,7 +393,7 @@
     justify-self: start;
   }
 
-  .battle-page .battle-panel:first-child {
+  .battle-page .battle-repeat-panel {
     min-height: 145.5px;
   }
 }
@@ -403,7 +404,7 @@
     gap: 12px;
   }
 
-  .battle-page .battle-panel:first-child {
+  .battle-page .battle-repeat-panel {
     min-height: 0;
   }
 
@@ -431,3 +432,23 @@
     gap: 6px;
   }
 }
+
+/* The full route name remains above the action and in its accessible label. */
+.battle-task-actions-route .task-action-button { width: clamp(195px, 32vw, 360px); }
+.battle-task-actions-route .task-action-copy { min-width: 0; }
+.battle-task-actions-route .task-action-copy strong {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.battle-page .battle-activity-panel { min-height: 0; }
+
+.storm-pod-trigger.is-compact { height: 34px; padding: 2px 0; border-bottom: 0; }
+.storm-pod-trigger[data-enabled="true"] .formation-teapot-state { background: var(--accent-a4); color: var(--accent-11); }
+.storm-pod-popover { overflow-y: auto; }
+.storm-pod-budget { width: 88px; flex-shrink: 0; }
+.battle-page .battle-maintenance-panel { min-height: 0; padding-bottom: 16px; }
+.battle-page .battle-recovery-card > .battle-recovery-balance { font-size: 12px; line-height: 18px; font-weight: 400; color: var(--gray-11); }
+.battle-resource-toolbar { padding: 0 var(--run-content-inset); flex: 0 0 auto; min-height: 38px; }

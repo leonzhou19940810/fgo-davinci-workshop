@@ -81,9 +81,14 @@ export function buildProjectRunConfig(
 
   return {
     projectId: project.id,
+    activityQuest: project.activityQuest ?? null,
+    useTeapot: project.useTeapot ?? false,
+    useStormPod: project.useStormPod ?? false,
+    stormPodRestock: project.stormPodRestock ?? null,
+    bondRotation: project.bondRotation ?? null,
     mysticCodeId: project.mysticCodeId ?? null,
     partyOrder: null,
-    supportClassFilter: null,
+    supportClassFilter: project.supportClassFilter ?? null,
     supportClassFilterMode: project.recognitionSettings?.supportClassFilterMode ?? "correspondingClass",
     supportServantName: null,
     supportServantId: project.supportServantId ?? null,

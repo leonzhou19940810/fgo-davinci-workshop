@@ -2,6 +2,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 
 pub(super) const REFERENCES: &[&str] = &[
+    "slotId",
     "memberId",
     "servantMemberId",
     "targetMemberId",

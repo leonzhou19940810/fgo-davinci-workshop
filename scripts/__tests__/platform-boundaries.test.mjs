@@ -12,7 +12,7 @@ const osDependency = /#\s*\[\s*cfg(?:_attr)?\s*\([^\]]*\b(?:windows|unix|desktop
 async function rustSources(directory) {
   const files = [];
   for (const entry of await readdir(directory, { withFileTypes: true })) {
-    if (entry.name === "platform" || entry.name === "tests.rs" || entry.name.endsWith("_tests.rs")) continue;
+    if (entry.name === "platform" || entry.name === "tests" || entry.name === "tests.rs" || entry.name.endsWith("_tests.rs")) continue;
     const name = path.join(directory, entry.name);
     if (entry.isDirectory()) files.push(...await rustSources(name));
     else if (entry.name.endsWith(".rs")) files.push(name);
@@ -21,8 +21,9 @@ async function rustSources(directory) {
 }
 
 function productionSource(source) {
-  // Test files and trailing unit-test modules may use host fixtures.
-  return source.split(/#\[cfg\(test\)\]\s*mod\s+tests\s*[{;]/)[0]
+  // Only trailing inline modules end production code. An external tests;
+  // declaration can precede real code, which must still be scanned.
+  return source.split(/#\[cfg\(test\)\]\s*mod\s+tests\s*\{/)[0]
     .replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
 }
 
@@ -53,6 +54,12 @@ test("boundary check catches nested cfg, host APIs and runtime OS checks", () =>
   )));
 });
 
+test("external unit-test declarations preserve following production checks", () => {
+  const source = '#[cfg(test)]\nmod tests;\nfn production() { let host = std::env::consts::OS; }';
+  assert.match(productionSource(source), /fn production/);
+  assert.ok(osDependency.test(productionSource(source)));
+});
+
 test("source scan excludes named test fixtures while retaining production modules", async t => {
   const directory = mkdtempSync(path.join(os.tmpdir(), "mash-platform-boundary-"));
   assert.equal(path.dirname(path.resolve(directory)), path.resolve(os.tmpdir()));
@@ -64,5 +71,16 @@ test("source scan excludes named test fixtures while retaining production module
   }
   const sources = await rustSources(directory);
   assert.deepEqual(sources.map(name => path.relative(directory, name)), [path.join("packet_capture", "capture.rs")]);
+  assert.ok(osDependency.test(productionSource(await readFile(sources[0], "utf8"))));
+});
+
+test("domain test directories stay excluded without hiding adjacent production", async t => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "mash-platform-domain-tests-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  mkdirSync(path.join(directory, "runner", "tests"), { recursive: true });
+  writeFileSync(path.join(directory, "runner", "tests", "lifecycle.rs"), "#[cfg(unix)] fn fixture() {}\n");
+  writeFileSync(path.join(directory, "runner", "engine.rs"), "fn run() { let host = std::env::consts::OS; }\n");
+  const sources = await rustSources(directory);
+  assert.deepEqual(sources.map(name => path.relative(directory, name)), [path.join("runner", "engine.rs")]);
   assert.ok(osDependency.test(productionSource(await readFile(sources[0], "utf8"))));
 });

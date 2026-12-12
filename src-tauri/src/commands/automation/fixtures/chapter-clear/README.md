@@ -1,0 +1,13 @@
+`oc3-catalog.json` is a field-reduced fixture from the Atlas Academy CN API, fetched on 2026-12-03: `https://api.atlasacademy.io/nice/CN/war/404`. It retains the 15 Free Quests, their 3 phase IDs, Saint Quartz gifts, release conditions, and map/spot metadata used in navigation. `93040415` depends on first clearing `93040412`. Spot `40442` has the base name `？？？` and the official name override `千年城游乐园`. These are catalog facts, not account progress or current AP.
+
+`oc3-terminal-ocr.json` is actual native runtime OCR of a sanitized 2026-12-03 CN terminal capture, stored as `sidecar/cv-code/tests/test_data/cn_free_quest/oc3-terminal.png`. The chapter card renders the subtitle on separate lines: `新灵长后继战` is confidently read while the place name is obscured by the chapter badge. This fixture verifies exact long-name segment matching without relaxing OCR confidence or confusing roman numerals. Account HUD was redacted before OCR.
+
+No quest is entered or game resource used by these fixtures or their tests.
+
+`ap-zero-ocr.json` records an actual 2026-12-03 CN 幻想巡游 listing. Native OCR of the production title/AP region reads the discounted yellow zero as `APO`; a second, independent read of just the numeric cost returns literal `0` at confidence 0.98971. The parser requires that numeric read and never infers zero from a promotion notice or substitutes every letter O. Tests verify an existing AP22 stays 22 and a different row's zero cannot fill the current cost.
+
+`listing-route-ocr.json` is actual native OCR of the same chapter's existing 幻想巡游 list: the chapter header, its 关闭 button, and the selected place 千年城游乐园. The sequential-navigation regression keeps this list when it is the target, closes it once when another known place is requested, and requires the same chapter's map before locating the next node. Unknown locations, changed chapters, and a non-closing list do not cause repeated or speculative taps.
+
+`map-pan-ocr.json` records the bright OC3 map after an actual menu-only pan. Buildings obscure part of its chapter header, but `原型肇始` is read at confidence 0.99962 and `返回` at 0.99998. The regression verifies the official independent place name and bounds unreadable-map retries to three still observations, without repeating a pan.
+
+`closed-map-header-ocr.json` records the actual map after closing the first location's quest list. The primary header crop is unreadable; an independent narrower right-header crop reads `长后继战原型肇始` at confidence 0.97915. Shared header confirmation tries this crop only when needed and never concatenates words from different crops. The regression also distinguishes an observed return-to-map with unreadable chapter identity from a list that never closed.

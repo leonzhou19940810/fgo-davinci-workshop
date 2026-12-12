@@ -11,7 +11,7 @@ const pendingMessages: Partial<Record<Operation, string>> = {
   export: "正在导出抓包结果…",
 };
 
-export function usePacketCapture() {
+export function usePacketCapture(captureSupported: boolean) {
   const [authorization, setAuthorization] = useState<CaptureAuthorizationPrompt | null>(null);
   const [clients, setClients] = useState<CaptureAppList | null>(null);
   const [clientOperation, setClientOperation] = useState<"load" | "select" | null>(null);
@@ -257,10 +257,10 @@ export function usePacketCapture() {
 
   useEffect(() => {
     // Wait for the old query/operation to release its device lease before reload.
-    if (!workspace || !clientRefreshPending.current || operation || clientOperation || hasCaptureTask || awaitingCaptureStatus) return;
+    if (!captureSupported || !workspace || !clientRefreshPending.current || operation || clientOperation || hasCaptureTask || awaitingCaptureStatus) return;
     clientRefreshPending.current = false;
     void performClientRequest("load", getPacketCaptureApps);
-  }, [workspace, clientContextVersion, operation, clientOperation, hasCaptureTask, awaitingCaptureStatus, performClientRequest]);
+  }, [captureSupported, workspace, clientContextVersion, operation, clientOperation, hasCaptureTask, awaitingCaptureStatus, performClientRequest]);
 
   const currentClientContext = (): CaptureClientContext | undefined => {
     if (clientContextStale.current) throw new Error("客户端信息已变更，请刷新客户端列表后重试");
@@ -275,7 +275,7 @@ export function usePacketCapture() {
   return {
     workspace, authorization: operation === "start" ? authorization : null, submitApiKey: submitPacketCaptureApiKey, clients, clientOperation, clientError, clientBusy: clientOperation !== null, operation, capturing, copied, exported, selectedId, selected, initialLoading, recordLoading, recordError: detailError,
     canStop: hasCaptureTask || awaitingCaptureStatus || operation === "setup" || operation === "start" || operation === "stop",
-    navigationLocked: initialLoading || operation !== null || hasCaptureTask || awaitingCaptureStatus,
+    navigationLocked: initialLoading || operation !== null || capturing || awaitingCaptureStatus,
     busy: operation !== null,
     error: error || (operation === null ? detailError || readError || captureError : null),
     message: ((operation === "setup" || operation === "start") && progressMessage) || (operation && pendingMessages[operation]) || workspace?.capture.message || result,

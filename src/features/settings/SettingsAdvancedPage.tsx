@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Box, Button, Dialog, Flex, Select, Text, TextField } from "@radix-ui/themes";
 import { DiamondSwitch } from "../../components/common/DiamondSwitch";
 import { SettingsRow } from "./SettingsRow";
-import preAttackNpGaugeDialogImage from "../../../src-tauri/resources/images/battle/pre_attack_np_gauge_dialog.png";
+import preAttackNpGaugeDialogImage from "../../../src-tauri/resources/images/battle/pre_attack_np_gauge_dialog.webp";
 import { invoke } from "../../tauri";
 import type { NoblePhantasmDetectionMode, RecognitionSettings } from "../../types/recognition";
 import {

@@ -4,10 +4,47 @@ use std::str::FromStr;
 // Core geometry types (normalized 0.0..1.0)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Point {
     pub x: f64,
     pub y: f64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum TeapotState {
+    On { point: Point },
+    Off { point: Point },
+    Absent,
+    Unknown,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestItems {
+    pub teapot: TeapotState,
+    pub storm_pod: TeapotState,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct EmberStock {
+    pub rows: [[Option<u32>; 5]; 8],
+}
+
+#[derive(serde::Deserialize)]
+pub struct EmberCard {
+    pub badge: Vec<u8>,
+    pub point: Point,
+    pub stars: u8,
+    pub selected: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub struct EmberCardView {
+    pub cards: Vec<EmberCard>,
+    pub portrait: Vec<u8>,
+    pub empty: Option<usize>,
+    pub scroll: Option<i32>,
 }
 
 impl Point {
@@ -101,7 +138,7 @@ pub struct SupportCeVerificationResult {
     /// the runner's `SUPPORT_CE_THRESHOLD` for normal rows, but is
     /// relaxed (currently to 0.65) for Grand-Saber bond / bondNp slots
     /// because bond-CE artwork matches sit closer to the threshold —
-    /// see `BOND_CE_ARTWORK_THRESHOLD` in `sidecar/cv-code/mash_cv/cv.py`.
+    /// see `BOND_CE_ARTWORK_THRESHOLD` in `sidecar/cv-code/mash_cv/support_ce.py`.
     /// Surfacing this lets the runner log and the debug overlay display
     /// the threshold that was actually applied instead of the static
     /// `SUPPORT_CE_THRESHOLD`, which would otherwise contradict the
@@ -528,6 +565,30 @@ pub struct CommandCardMatch {
     pub support_icon_score: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub support_icon_region: Option<NormRect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_code: Option<CommandCodeMatch>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CommandCodeMatch {
+    pub id: u32,
+    pub score: f64,
+    pub region: NormRect,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct CommandCodeTemplates {
+    pub(crate) directory: std::path::PathBuf,
+    pub(crate) ids: Vec<u32>,
+    pub(crate) revision: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CommandCardRead {
+    pub(crate) cards: Vec<CommandCardMatch>,
+    #[serde(default)]
+    pub(crate) loaded_command_code_ids: Vec<u32>,
 }
 
 /// Result of NP-readiness detection for a single Noble Phantasm card slot.
@@ -647,6 +708,10 @@ pub struct SupportRowMatch {
     /// when the caller enables support-detail extraction.
     #[serde(default)]
     pub servant_level: Option<u32>,
+    /// Set to `"atk"` or `"hp"` when the portrait header shows ATK/HP instead of Lv
+    /// because the in-game support list is sorted by ATK/HP.
+    #[serde(default)]
+    pub servant_level_header_hint: Option<String>,
     /// Current right-side skill panel kind: "owned" or "append".
     #[serde(default)]
     pub skill_panel: Option<String>,
@@ -838,6 +903,7 @@ pub enum Screen {
     InterludeCompletion,
     TeamConfirm,
     TeamChange,
+    OwnedGrandCePopup,
     SupportSelect,
     ServantSelect,
     Battle,
@@ -861,7 +927,9 @@ pub enum Screen {
 pub(super) const BATTLE_DETECTION_SCREENS: &[&str] = &[
     "RankUpQuest",
     "TeamConfirm",
+    "TeamConfirmBattleStart",
     "TeamChange",
+    "OwnedGrandCePopup",
     "SupportSelect",
     "ServantSelect",
     "Battle",
@@ -888,6 +956,7 @@ impl std::fmt::Display for Screen {
             Self::InterludeCompletion => write!(f, "InterludeCompletion"),
             Self::TeamConfirm => write!(f, "TeamConfirm"),
             Self::TeamChange => write!(f, "TeamChange"),
+            Self::OwnedGrandCePopup => write!(f, "OwnedGrandCePopup"),
             Self::SupportSelect => write!(f, "SupportSelect"),
             Self::ServantSelect => write!(f, "ServantSelect"),
             Self::Battle => write!(f, "Battle"),
@@ -913,8 +982,9 @@ impl FromStr for Screen {
             "InterludeMap" => Self::InterludeMap,
             "InterludeStory" => Self::InterludeStory,
             "InterludeCompletion" => Self::InterludeCompletion,
-            "TeamConfirm" => Self::TeamConfirm,
+            "TeamConfirm" | "TeamConfirmBattleStart" => Self::TeamConfirm,
             "TeamChange" => Self::TeamChange,
+            "OwnedGrandCePopup" => Self::OwnedGrandCePopup,
             "SupportSelect" => Self::SupportSelect,
             "ServantSelect" => Self::ServantSelect,
             "Battle" => Self::Battle,
@@ -931,4 +1001,103 @@ impl FromStr for Screen {
         };
         Ok(screen)
     }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreeQuestProgress {
+    pub progress: Option<u32>,
+    pub total: Option<u32>,
+    pub reward_claimed: Option<bool>,
+    pub first_clear_crystal: Option<bool>,
+    pub evidence: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoryQuestRow {
+    pub title: String,
+    pub ap: Option<u32>,
+    pub progress: Option<u32>,
+    pub total: Option<u32>,
+    pub cleared: Option<bool>,
+    pub is_free_quest: bool,
+    pub restricted: bool,
+    pub pre_battle_formation: bool,
+    #[serde(default)]
+    pub support_only: bool,
+    #[serde(default)]
+    pub locked: bool,
+    pub tap: Point,
+    pub row_top: i32,
+    pub evidence: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoryQuestListView {
+    pub rows: Vec<StoryQuestRow>,
+    #[allow(dead_code)]
+    pub at_top: bool,
+    pub at_bottom: bool,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapSpotBadge {
+    pub badge_x: f64,
+    pub badge_y: f64,
+    pub tap_x: f64,
+    pub tap_y: f64,
+    pub fallback_tap_y: f64,
+    #[allow(dead_code)]
+    pub circularity: f64,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapNextMarkerResult {
+    pub found: bool,
+    pub score: f64,
+    #[allow(dead_code)]
+    pub marker_x: f64,
+    #[allow(dead_code)]
+    pub marker_y: f64,
+    pub tap_x: f64,
+    pub tap_y: f64,
+    pub fallback_tap_y: f64,
+    #[serde(default)]
+    pub spot_badges: Vec<MapSpotBadge>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalBannerBadge {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    #[allow(dead_code)]
+    pub circularity: f64,
+    #[serde(default)]
+    pub suspect: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalBannerBadges {
+    pub badges: Vec<TerminalBannerBadge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalHudReading {
+    pub on_terminal: bool,
+    pub ap_current: Option<u32>,
+    pub ap_max: Option<u32>,
+    pub storm_pods: Option<u32>,
+    pub storm_pods_max: Option<u32>,
+    pub master_level: Option<u32>,
+    pub master_level_cap: Option<u32>,
+    pub evidence: String,
 }

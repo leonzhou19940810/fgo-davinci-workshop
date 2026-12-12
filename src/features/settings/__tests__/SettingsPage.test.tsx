@@ -1,87 +1,31 @@
-import { useState } from "react";
-import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { renderWithTheme } from "../../../test/renderWithTheme";
-import { SettingsPage, type SettingsSection } from "../SettingsPage";
-import type { AssetBundleImportResult, AssetBundleStatus } from "../../../types/assets";
-import type { SelfCheckStatus } from "../../../types/selfCheck";
-import type { Project } from "../../../types/project";
 
-const selfCheckStatus: SelfCheckStatus = {
-  appVersion: "0.5.4",
-  cvRuntimeVersion: "2026.05.08-runtime1",
-  cvRuntimeInstalled: true,
-  assetVersion: 2,
-  appAssetsVersion: 2,
-  servants: { entries: 3, hasImage: true, hasJson: true },
-  ces: { entries: 5, hasImage: true, hasJson: false },
-  templates: [
-    { server: "JP", checked: 120, errors: [] },
-    { server: "CN", checked: 90, errors: ["模板缺失: button_notification"] },
-  ],
-};
+import { SettingsPage } from "../SettingsPage";
 
-const importedProject: Project = {
-  id: "imported-1",
-  name: "导入配置",
-  advancedMode: false,
-  slots: [],
-};
 
-function SettingsHarness({
-  initialSection = "selfCheck",
-  onProjectsImported = vi.fn(),
-}: {
-  initialSection?: SettingsSection;
-  onProjectsImported?: (projects: Project[]) => void;
-}) {
-  const [section, setSection] = useState<SettingsSection>(initialSection);
-  return (
-    <SettingsPage
-      open
-      section={section}
-      onOpenChange={vi.fn()}
-      onSectionChange={setSection}
-      onProjectsImported={onProjectsImported}
-    />
-  );
-}
 
-function argValue(args: unknown) {
-  return typeof args === "object" && args != null && "value" in args
-    ? (args as { value?: unknown }).value
-    : undefined;
-}
 
-function resourceAssetStatus(version: number): AssetBundleStatus {
-  const updateAvailable = version < 2;
-  return {
-    installed: !updateAvailable,
-    importedServants: true,
-    importedCraftEssences: true,
-    servantFiles: 12,
-    craftEssenceFiles: 8,
-    installDir: "/tmp/mash-assets",
-    currentVersion: version,
-    appAssetsVersion: 2,
-    remoteLatestVersion: null,
-    remoteLatestBaseVersion: null,
-    targetVersion: updateAvailable ? 2 : null,
-    updateAvailable,
-    updateDownloadSize: 0,
-    updatePlan: updateAvailable ? "pending" : "none",
-    latestUrl: "https://mash.xiaotongx.com/mash/assets/latest.json",
-    remoteManifestUrl: null,
-    updateCheckError: null,
-  };
-}
+import { selfCheckStatus } from "./helpers/SettingsPageFixtures";
+
+import { argValue } from "./helpers/SettingsPageFixtures";
+
+import { SettingsHarness } from "./helpers/SettingsPageHarness";
+
 
 describe("SettingsPage", () => {
+
   afterEach(() => {
+    vi.mocked(listen).mockImplementation(async () => () => {});
     vi.unstubAllEnvs();
+    vi.doUnmock("../../../../src-tauri/tauri.conf.json");
   });
+
 
   beforeEach(() => {
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
@@ -302,6 +246,7 @@ describe("SettingsPage", () => {
     });
   });
 
+
   it("closes a dropdown with Escape before exiting the page", async () => {
     const onOpenChange = vi.fn();
     const user = userEvent.setup();
@@ -316,172 +261,10 @@ describe("SettingsPage", () => {
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
-  it("runs self-check on entry and can run it again", async () => {
-    const user = userEvent.setup();
-    renderWithTheme(<SettingsHarness />);
 
-    expect(await screen.findByText("0.5.4")).toBeInTheDocument();
-    expect(invoke).toHaveBeenCalledWith("get_self_check_status");
-
-    await user.click(screen.getByRole("button", { name: "重新自检" }));
-
-    await waitFor(() => {
-      expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "get_self_check_status"))
-        .toHaveLength(2);
-    });
-  });
-
-  it("shows template health and the failing template names", async () => {
-    const user = userEvent.setup();
-    renderWithTheme(<SettingsHarness />);
-    expect(await screen.findByText("识别模板")).toBeInTheDocument();
-    expect(screen.getByText("日服 · 已检查 120 张")).toBeInTheDocument();
-    expect(screen.getByText("国服 · 已检查 90 张")).toBeInTheDocument();
-    expect(screen.getByText("正常")).toBeInTheDocument();
-    expect(screen.getByText("1 项异常")).toBeInTheDocument();
-    await user.click(screen.getByText("查看模板异常"));
-    expect(screen.getByText("模板缺失: button_notification")).toBeVisible();
-  });
-
-  it("switches to resource management from the left navigation", async () => {
-    const user = userEvent.setup();
-    renderWithTheme(<SettingsHarness />);
-
-    await user.click(screen.getByRole("button", { name: "资源管理" }));
-
-    expect(await screen.findByText("CV 运行时")).toBeInTheDocument();
-    expect(screen.getByText("素材包")).toBeInTheDocument();
-  });
-
-  it("blocks leaving resource management until an imported old bundle is updated", async () => {
-    const onOpenChange = vi.fn();
-    const onSectionChange = vi.fn();
-    let installedVersion = 2;
-    let finishImport!: () => void;
-    const importPromise = new Promise<AssetBundleImportResult>((resolve) => {
-      finishImport = () => {
-        installedVersion = 1;
-        resolve({
-          installedVersion: 1,
-          importedServants: true,
-          importedCraftEssences: true,
-          servantFiles: 12,
-          craftEssenceFiles: 8,
-          installDir: "/tmp/mash-assets",
-        });
-      };
-    });
-    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-      if (cmd === "get_runtime_status") return { installed: true };
-      if (cmd === "get_asset_bundle_status") return resourceAssetStatus(installedVersion);
-      if (cmd === "pick_asset_bundle") return ["/tmp/mash-assets-v1.zip"];
-      if (cmd === "import_asset_bundle") return importPromise;
-      if (cmd === "download_asset_bundles") {
-        installedVersion = 2;
-        return {
-          installed: true,
-          installedVersion: 2,
-          plan: "patch",
-          servantFiles: 12,
-          craftEssenceFiles: 8,
-          installDir: "/tmp/mash-assets",
-        };
-      }
-      return null;
-    });
-    const user = userEvent.setup();
-
-    renderWithTheme(
-      <SettingsPage
-        open
-        section="resources"
-        onOpenChange={onOpenChange}
-        onSectionChange={onSectionChange}
-      />
-    );
-
-    const close = await screen.findByRole("button", { name: "关闭设置" });
-    await waitFor(() => expect(close).toBeEnabled());
-    await user.click(within(screen.getByText("素材包").parentElement!).getByRole("button", { name: "从本地导入" }));
-
-    expect(await screen.findByRole("button", { name: "导入中…" })).toBeInTheDocument();
-    expect(close).toBeDisabled();
-    await user.keyboard("{Escape}");
-    expect(onOpenChange).not.toHaveBeenCalled();
-
-    finishImport();
-    expect(await screen.findByText("需要更新素材包 v1 → v2")).toBeInTheDocument();
-    expect(close).toBeDisabled();
-    expect(screen.getByRole("button", { name: "基础设置" })).toBeDisabled();
-
-    await user.click(screen.getByRole("button", { name: "在线更新" }));
-    await waitFor(() => expect(close).toBeEnabled());
-    await user.click(close);
-
-    expect(onOpenChange).toHaveBeenCalledWith(false);
-    expect(onSectionChange).not.toHaveBeenCalled();
-  });
-
-  it("groups settings navigation and switches to data management", async () => {
-    const user = userEvent.setup();
-    renderWithTheme(<SettingsHarness />);
-
-    expect(screen.getByText("游戏")).toBeInTheDocument();
-    expect(screen.getByText("应用")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "基础设置" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "阈值设置" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "调试" })).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "队伍管理" }));
-
-    expect(await screen.findByRole("button", { name: "导入队伍" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "导出队伍" })).toBeInTheDocument();
-  });
-
-  it("opens account management from settings navigation", async () => {
-    const user = userEvent.setup();
-    renderWithTheme(<SettingsHarness />);
-
-    await user.click(screen.getByRole("button", { name: "账号管理" }));
-
-    expect(screen.getByRole("button", { name: "账号管理", current: "page" })).toBeVisible();
-    const content = screen.getByRole("region", { name: "账号管理内容" });
-    expect(within(content).getByRole("button", { name: "新建账号配置" })).toBeVisible();
-  });
-
-  it("groups basic settings and opens advanced settings in the requested order", async () => {
-    const user = userEvent.setup();
-    renderWithTheme(<SettingsHarness initialSection="basic" />);
-
-    const appearance = screen.getByRole("region", { name: "外观" });
-    expect(within(appearance).getAllByRole("combobox").map((control) => control.getAttribute("aria-label")))
-      .toEqual(["主题", "技能设置", "御主性别"]);
-    const runtime = screen.getByRole("region", { name: "运行" });
-    expect(within(runtime).getByRole("combobox", { name: "触控方式" })).toBeInTheDocument();
-    expect(within(runtime).getByRole("combobox", { name: "自动展开" })).toBeInTheDocument();
-    expect(within(runtime).getByRole("switch", { name: "额外职阶筛选" })).toBeInTheDocument();
-    expect(within(runtime).getByText("此为国服特有功能").tagName).toBe("STRONG");
-    const bond = screen.getByRole("region", { name: "牵绊" });
-    expect(within(bond).getAllByRole("switch").map((control) => control.getAttribute("aria-label")))
-      .toEqual(["自动截图", "升级自动停止", "满级自动停止"]);
-    expect(screen.queryByRole("combobox", { name: "宝具识别" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("spinbutton", { name: "回复道具等待时长" })).not.toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "高级设置" }));
-    const advanced = screen.getByRole("region", { name: "高级设置内容" });
-    expect(within(advanced).getAllByRole("spinbutton").map((control) => control.getAttribute("aria-label")))
-      .toEqual(["回复道具等待时长", "识别超时次数"]);
-    expect(within(advanced).getByRole("combobox", { name: "宝具识别" })).toBeInTheDocument();
-    expect(within(advanced).getAllByRole("switch").map((control) => control.getAttribute("aria-label")))
-      .toEqual(["画面识别超时", "技能使用确认", "使用全列表 OCR"]);
-    expect(screen.queryByRole("region", { name: "外观" })).not.toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "基础设置" }));
-    expect(screen.getByRole("region", { name: "外观" })).toBeInTheDocument();
-  });
-
-  it("hides debug settings outside local development", async () => {
+  it("hides application debug settings in a stable release", async () => {
     vi.stubEnv("DEV", false);
+    vi.doMock("../../../../src-tauri/tauri.conf.json", () => ({ version: "0.33.0" }));
     vi.resetModules();
     const { SettingsPage: ProductionSettingsPage } = await import("../SettingsPage");
 
@@ -494,11 +277,48 @@ describe("SettingsPage", () => {
       />
     );
 
-    expect(screen.queryByRole("button", { name: "调试" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "应用调试" })).not.toBeInTheDocument();
     expect(screen.queryByText("点击攻击前自动截图")).not.toBeInTheDocument();
     expect(screen.queryByText("自动截图战利品页面")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "基础设置" })).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "外观" })).toBeInTheDocument();
+  });
+
+  it("shows the application debug warning and reloads a saved setting in Beta", async () => {
+    vi.stubEnv("DEV", false);
+    vi.doMock("../../../../src-tauri/tauri.conf.json", () => ({ version: "0.33.0-beta.148" }));
+    vi.resetModules();
+    const { SettingsPage: BetaSettingsPage } = await import("../SettingsPage");
+    const defaultInvoke = vi.mocked(invoke).getMockImplementation()!;
+    let autoCaptureBattleBeforeAttack = false;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "set_auto_capture_battle_before_attack") {
+        autoCaptureBattleBeforeAttack = Boolean(argValue(args));
+      }
+      if (command === "get_debug_settings" || command === "set_auto_capture_battle_before_attack") {
+        return { autoCaptureBattleBeforeAttack };
+      }
+      return defaultInvoke(command, args);
+    });
+    const user = userEvent.setup();
+    renderWithTheme(<SettingsHarness Page={BetaSettingsPage} />);
+
+    const openDebug = screen.getByRole("button", { name: "应用调试" });
+    await user.click(openDebug);
+    const page = within(screen.getByRole("region", { name: "应用调试内容" }));
+    const capture = page.getByRole("switch", { name: "点击攻击前自动截图" });
+    expect(capture).not.toBeChecked();
+    const warning = page.getByRole("note");
+    expect(warning).toHaveTextContent("此处为开发者选项，请勿更改。");
+    expect(capture.compareDocumentPosition(warning) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    await user.click(capture);
+    expect(await page.findByText("已保存")).toBeInTheDocument();
+    expect(capture).toBeChecked();
+
+    await user.click(screen.getByRole("button", { name: "基础设置" }));
+    await user.click(openDebug);
+    await waitFor(() => expect(screen.getByRole("switch", { name: "点击攻击前自动截图" })).toBeChecked());
   });
 
   it("loads and saves debug settings from the debug page", async () => {
@@ -575,6 +395,7 @@ describe("SettingsPage", () => {
     expect(await screen.findByText("已保存")).toBeInTheDocument();
   });
 
+
   it("loads and saves the support CE recognition threshold", async () => {
     const user = userEvent.setup();
     renderWithTheme(<SettingsHarness initialSection="recognition" />);
@@ -602,6 +423,7 @@ describe("SettingsPage", () => {
     expect(await screen.findByText("已保存")).toBeInTheDocument();
   });
 
+
   it("keeps NP-card detection as the default and can opt into gauge detection", async () => {
     const user = userEvent.setup();
     renderWithTheme(<SettingsHarness initialSection="advanced" />);
@@ -628,24 +450,6 @@ describe("SettingsPage", () => {
     });
   });
 
-  it("offers gauge detection before attack with a dialogue warning", async () => {
-    const user = userEvent.setup();
-    renderWithTheme(<SettingsHarness initialSection="advanced" />);
-
-    const modeSelect = await screen.findByRole("combobox", { name: "宝具识别" });
-    await user.click(modeSelect);
-    await user.click(await screen.findByText("宝具条识别（选卡前）"));
-
-    await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith("set_noble_phantasm_detection_mode", {
-        value: "gaugeBeforeAttack",
-      });
-    });
-    expect(await screen.findByText("当前模式宝具条可能被从者台词遮挡，请在设置中关闭台词")).toBeInTheDocument();
-    expect(
-      await screen.findByRole("img", { name: "关闭战斗中宝具语音字幕的设置示例" })
-    ).toBeInTheDocument();
-  });
 
   it("loads bond auto-stop switches disabled by default", async () => {
     renderWithTheme(<SettingsHarness initialSection="basic" />);
@@ -654,6 +458,7 @@ describe("SettingsPage", () => {
     expect(screen.getByRole("switch", { name: "满级自动停止" })).not.toBeChecked();
     expect(screen.getByRole("switch", { name: "自动截图" })).not.toBeChecked();
   });
+
 
   it("saves automatic bond level-up screenshots", async () => {
     const user = userEvent.setup();
@@ -668,6 +473,7 @@ describe("SettingsPage", () => {
     expect(screen.getByRole("switch", { name: "自动截图" })).toBeChecked();
   });
 
+
   it("opens the bond level-up screenshot folder", async () => {
     const user = userEvent.setup();
     renderWithTheme(<SettingsHarness initialSection="basic" />);
@@ -679,6 +485,7 @@ describe("SettingsPage", () => {
     });
     expect(await screen.findByText("已打开截图文件夹")).toBeInTheDocument();
   });
+
 
   it("enabling bond max auto-stop disables bond level-up auto-stop with a tooltip", async () => {
     const user = userEvent.setup();
@@ -706,6 +513,7 @@ describe("SettingsPage", () => {
     ).not.toHaveLength(0);
   });
 
+
   it("saves bond level-up auto-stop without changing bond max auto-stop", async () => {
     const user = userEvent.setup();
     renderWithTheme(<SettingsHarness initialSection="basic" />);
@@ -725,6 +533,7 @@ describe("SettingsPage", () => {
     expect(screen.getByRole("switch", { name: "升级自动停止" })).toBeChecked();
     expect(screen.getByRole("switch", { name: "满级自动停止" })).not.toBeChecked();
   });
+
 
   it("saves support CE icon recognition thresholds", async () => {
     const user = userEvent.setup();
@@ -755,6 +564,7 @@ describe("SettingsPage", () => {
     });
   });
 
+
   it("saves the support CE full-match gate threshold", async () => {
     const user = userEvent.setup();
     renderWithTheme(<SettingsHarness initialSection="recognition" />);
@@ -774,6 +584,7 @@ describe("SettingsPage", () => {
     });
   });
 
+
   it("saves the global skill activation verification toggle", async () => {
     const user = userEvent.setup();
     renderWithTheme(<SettingsHarness initialSection="advanced" />);
@@ -789,228 +600,5 @@ describe("SettingsPage", () => {
       });
     });
     expect(screen.getByRole("switch", { name: "技能使用确认" })).toBeChecked();
-  });
-
-  it("saves the global Extra class filter toggle", async () => {
-    const user = userEvent.setup();
-    renderWithTheme(<SettingsHarness initialSection="basic" />);
-
-    const toggle = await screen.findByRole("switch", {
-      name: "额外职阶筛选",
-    });
-    expect(toggle).toBeChecked();
-
-    await user.click(toggle);
-
-    await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith("set_enable_extra_class_filter", {
-        value: false,
-      });
-    });
-    expect(
-      screen.getByRole("switch", { name: "额外职阶筛选" })
-    ).not.toBeChecked();
-  });
-
-  it("auto-saves the shared timeout count and disables the limit with a toggle", async () => {
-    const user = userEvent.setup();
-    renderWithTheme(<SettingsHarness initialSection="advanced" />);
-
-    const timeoutInput = await screen.findByRole("spinbutton", {
-      name: "识别超时次数",
-    });
-    expect(timeoutInput).toHaveValue(100);
-    expect(timeoutInput).toHaveAttribute("min", "50");
-    expect(timeoutInput).toHaveAttribute("max", "1000");
-    expect(
-      screen.queryByRole("button", { name: "保存识别超时" })
-    ).not.toBeInTheDocument();
-
-    await user.clear(timeoutInput);
-    await user.type(timeoutInput, "120");
-
-    await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith("set_unknown_screen_timeout_count", {
-        value: 120,
-      });
-    });
-
-    const timeoutLimit = screen.getByRole("switch", {
-      name: "画面识别超时",
-    });
-    expect(timeoutLimit).toBeChecked();
-
-    await user.click(timeoutLimit);
-
-    await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith("set_unknown_screen_timeout_count", {
-        value: 9999,
-      });
-    });
-    expect(timeoutInput).toBeDisabled();
-
-    await user.click(timeoutLimit);
-
-    await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith("set_unknown_screen_timeout_count", {
-        value: 120,
-      });
-    });
-    expect(timeoutInput).toBeEnabled();
-  });
-
-  it("shows export configs and disables export after deselecting all", async () => {
-    const user = userEvent.setup();
-    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-      if (cmd === "list_exportable_configs") {
-        return [
-          {
-            id: "project-1",
-            name: "第一套",
-            advancedMode: false,
-            battleSceneCount: 1,
-            advancedBattleSceneCount: 0,
-          },
-          {
-            id: "project-2",
-            name: "第二套",
-            advancedMode: true,
-            battleSceneCount: 0,
-            advancedBattleSceneCount: 2,
-          },
-        ];
-      }
-      return null;
-    });
-    renderWithTheme(<SettingsHarness initialSection="dataManagement" />);
-
-    await user.click(screen.getByRole("button", { name: "导出队伍" }));
-
-    expect(await screen.findByText("第一套")).toBeInTheDocument();
-    expect(screen.getByText("第二套")).toBeInTheDocument();
-    expect(screen.queryByText(/普通指令/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/高级指令/)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "导出" })).toBeEnabled();
-
-    await user.click(screen.getByRole("checkbox", { name: "全选" }));
-
-    expect(screen.getByRole("button", { name: "导出" })).toBeDisabled();
-  });
-
-  it.each(["cancelled", "failed"] as const)("shows %s import feedback below the management actions", async (outcome) => {
-    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-      if (cmd === "pick_config_import_file") {
-        if (outcome === "failed") throw new Error("文件读取失败");
-        return null;
-      }
-      return null;
-    });
-    const user = userEvent.setup();
-    renderWithTheme(<SettingsHarness initialSection="dataManagement" />);
-    await user.click(screen.getByRole("button", { name: "导入队伍" }));
-    const feedback = await screen.findByRole(outcome === "failed" ? "alert" : "status");
-    expect(feedback).toHaveTextContent(outcome === "failed" ? "导入失败：Error: 文件读取失败" : "已取消导入");
-    const lastAction = screen.getByRole("button", { name: "导出队伍" });
-    expect(lastAction.compareDocumentPosition(feedback) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-  });
-
-  it.each([null, { exportedCount: 1, filePath: "/tmp/config.mashconfig.json" }])("shows export results in the footer", async (result) => {
-    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-      if (cmd === "list_exportable_configs") return [{ id: "project-1", name: "第一套", advancedMode: false, battleSceneCount: 1, advancedBattleSceneCount: 0 }];
-      if (cmd === "export_configs") return result;
-      return null;
-    });
-    const user = userEvent.setup();
-    renderWithTheme(<SettingsHarness initialSection="dataManagement" />);
-    await user.click(screen.getByRole("button", { name: "导出队伍" }));
-    await user.click(await screen.findByRole("button", { name: "导出" }));
-    const feedback = await screen.findByRole("status");
-    expect(feedback).toHaveTextContent(result ? "已导出 1 个配置：/tmp/config.mashconfig.json" : "已取消导出");
-    expect(screen.getByRole("button", { name: "导出队伍" }).compareDocumentPosition(feedback) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  });
-
-  it("previews import results and imports only selected configs", async () => {
-    const user = userEvent.setup();
-    const onProjectsImported = vi.fn();
-    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-      if (cmd === "pick_config_import_file") return "/tmp/config.mashconfig.json";
-      if (cmd === "preview_config_import") {
-        return {
-          fileName: "config.mashconfig.json",
-          validConfigs: [
-            {
-              importKey: "0",
-              sourceName: "第一套",
-              targetName: "第一套（导入）",
-              advancedMode: false,
-              battleSceneCount: 1,
-              advancedBattleSceneCount: 0,
-            },
-            {
-              importKey: "1",
-              sourceName: "第二套",
-              targetName: "第二套（导入）",
-              advancedMode: true,
-              battleSceneCount: 0,
-              advancedBattleSceneCount: 2,
-            },
-          ],
-          invalidItems: [{ label: "第 2 项", reason: "配置结构无法识别" }],
-        };
-      }
-      if (cmd === "import_configurations") {
-        return { importedProjects: [importedProject] };
-      }
-      return null;
-    });
-    renderWithTheme(
-      <SettingsHarness
-        initialSection="dataManagement"
-        onProjectsImported={onProjectsImported}
-      />,
-    );
-
-    await user.click(screen.getByRole("button", { name: "导入队伍" }));
-
-    expect(await screen.findByText("第一套 → 第一套（导入）")).toBeInTheDocument();
-    expect(screen.getByText("第二套 → 第二套（导入）")).toBeInTheDocument();
-    expect(screen.queryByText(/普通指令/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/高级指令/)).not.toBeInTheDocument();
-    expect(screen.getByText("配置结构无法识别")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("checkbox", { name: /第二套/ }));
-    await user.click(screen.getByRole("button", { name: "导入" }));
-
-    await waitFor(() => {
-      expect(onProjectsImported).toHaveBeenCalledWith([importedProject]);
-    });
-    expect(screen.queryByRole("button", { name: "导入" })).not.toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent("已导入 1 个配置");
-    expect(invoke).toHaveBeenCalledWith("import_configurations", {
-      filePath: "/tmp/config.mashconfig.json",
-      importKeys: ["0"],
-    });
-  });
-
-  it("disables import when preview has no valid configs", async () => {
-    const user = userEvent.setup();
-    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-      if (cmd === "pick_config_import_file") return "/tmp/config.mashconfig.json";
-      if (cmd === "preview_config_import") {
-        return {
-          fileName: "config.mashconfig.json",
-          validConfigs: [],
-          invalidItems: [{ label: "第 1 项", reason: "配置结构无法识别" }],
-        };
-      }
-      return null;
-    });
-    renderWithTheme(<SettingsHarness initialSection="dataManagement" />);
-
-    await user.click(screen.getByRole("button", { name: "导入队伍" }));
-
-    expect(await screen.findByText("没有可导入的配置。")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "导入" })).toBeDisabled();
   });
 });

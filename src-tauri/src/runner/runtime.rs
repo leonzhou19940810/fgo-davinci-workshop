@@ -5,6 +5,7 @@
 //! makes the domain modules depend on one small runtime surface instead of each
 //! owning its own ADB or sidecar plumbing.
 
+use crate::sync_util::MutexExt;
 use super::*;
 
 impl Runner {
@@ -14,7 +15,7 @@ impl Runner {
         &self,
         event: RunnerLifecycleEvent,
     ) -> RunnerLifecycleTransition {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock_or_recover();
         let transition = runner_lifecycle_transition(state.clone(), event);
         if transition.accepted {
             *state = transition.next.clone();
@@ -70,7 +71,7 @@ impl Runner {
         action: Option<ActionLogMeta>,
     ) {
         let (state_str, status) = {
-            let s = self.state.lock().unwrap();
+            let s = self.state.lock_or_recover();
             (format!("{:?}", *s), s.status())
         };
         crate::recognition_diagnostics::logs::record(&self.app_handle, screen, message);
@@ -97,7 +98,7 @@ impl Runner {
             max_runs: self.config.max_mission_runs,
             ap_recovery_usage: self.ap_recovery_usage.clone(),
         };
-        *self.progress.lock().unwrap() = progress.clone();
+        *self.progress.lock_or_recover() = progress.clone();
         let _ = self.app_handle.emit("battle-run-progress", progress);
     }
 
@@ -137,14 +138,18 @@ impl Runner {
     }
 
     pub(crate) fn tap_at(&mut self, screen: &str, point: Point) -> bool {
-        let (px, py) = point.to_physical(self.screen_w, self.screen_h);
-        match self.touch.tap(px, py) {
+        match self.try_tap_at(point) {
             Ok(()) => true,
             Err(err) => {
                 self.fail_action(screen, "点击", err);
                 false
             }
         }
+    }
+
+    pub(super) fn try_tap_at(&mut self, point: Point) -> Result<(), String> {
+        let (px, py) = point.to_physical(self.screen_w, self.screen_h);
+        self.touch.tap(px, py)
     }
 
     /// Hold a stationary touch at `point` for a controlled duration. The
@@ -405,19 +410,39 @@ impl Runner {
         }
     }
 
-    /// Block until the Battle HUD is reliably interactive again after a
-    /// skill or swap animation. We require both the attack button and the
-    /// battle action menu to be visible so a transient match in the
-    /// bottom-right corner does not release the runner while overlays are
-    /// still unwinding.
+    /// Block until the Battle HUD is reliably interactive again after
+    /// returning from an overlay or card selection.
     pub(crate) fn wait_for_attack_button(
         &mut self,
         screen: &str,
         timeout: Duration,
     ) -> AutomationResult<bool> {
+        self.wait_for_attack_button_inner(screen, timeout, false)
+    }
+
+    /// Block until the Battle HUD is reliably interactive again after a
+    /// skill, Order Change, or Command Spell animation. While the HUD is
+    /// completely hidden, holds the safe top-right skip zone on streamed touch
+    /// backends (scrcpy) to keep FGO's press-and-hold skill acceleration
+    /// engaged.
+    pub(crate) fn wait_for_skill_animation_finish(
+        &mut self,
+        screen: &str,
+        timeout: Duration,
+    ) -> AutomationResult<bool> {
+        self.wait_for_attack_button_inner(screen, timeout, true)
+    }
+
+    fn wait_for_attack_button_inner(
+        &mut self,
+        screen: &str,
+        timeout: Duration,
+        accelerate_skill: bool,
+    ) -> AutomationResult<bool> {
         #[cfg(dev)]
         let _span = battle_span!(self, "battle.actionable_wait").entered();
         let start = Instant::now();
+        let mut last_skip_tap = start;
         let mut tick: u32 = 0;
         let mut last_visibility: Option<(bool, bool)> = None;
         loop {
@@ -459,11 +484,43 @@ impl Runner {
                 self.emit_warn(screen, "等待攻击按钮超时");
                 return Ok(false);
             }
+            let mut held_to_accelerate = false;
+            if !attack_visible && !menu_visible {
+                if accelerate_skill {
+                    match skill_animation_skip_gesture(self.touch.timing()) {
+                        SkillSkipGesture::HoldMs(hold_ms) => {
+                            if !battle_step!(
+                                self,
+                                "battle.skip_animation",
+                                self.hold_skip_animation_button(
+                                    "等待技能动画结束时长按加速",
+                                    hold_ms,
+                                )
+                            ) {
+                                return Ok(false);
+                            }
+                            last_skip_tap = Instant::now();
+                            held_to_accelerate = true;
+                        }
+                        SkillSkipGesture::Tap => {
+                            if last_skip_tap.elapsed() >= Duration::from_millis(450) {
+                                let _ = self.tap_skip_animation_button("等待技能动画结束时快进");
+                                last_skip_tap = Instant::now();
+                            }
+                        }
+                    }
+                } else if last_skip_tap.elapsed() >= Duration::from_millis(450) {
+                    let _ = self.tap_skip_animation_button("等待技能动画结束时快进");
+                    last_skip_tap = Instant::now();
+                }
+            }
             tick += 1;
             if tick % 4 == 1 {
                 self.emit_debug(screen, "等待技能动画结束…");
             }
-            battle_step!(self, "battle.poll_wait", thread::sleep(SKILL_POLL_INTERVAL));
+            if !held_to_accelerate {
+                battle_step!(self, "battle.poll_wait", thread::sleep(SKILL_POLL_INTERVAL));
+            }
         }
     }
 }

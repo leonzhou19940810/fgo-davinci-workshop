@@ -1,6 +1,7 @@
 mod adb;
 mod automation_error;
 mod battle_statistics;
+mod bond_team_autofill;
 mod commands;
 mod craft_essence_enhancement_runner;
 mod device_operation;
@@ -11,14 +12,19 @@ mod friend_point_summon_runner;
 mod models;
 mod operation_log;
 mod packet_capture;
+mod chaldea_account;
 mod paths;
 mod platform;
 mod profiles;
+#[cfg(test)]
+mod property_invariants;
 mod recognition_diagnostics;
 mod runner;
+mod scheduler;
 mod screen;
 mod server;
 mod storage;
+pub(crate) mod sync_util;
 #[cfg(any(dev, test))]
 mod telemetry;
 mod touch;
@@ -60,6 +66,7 @@ pub fn run() {
             return;
         }
     };
+    let auto_resume_chapter_clear = std::env::args_os().any(|arg| arg == "--resume-chapter-clear");
     #[cfg(dev)]
     let mut telemetry = telemetry::init();
 
@@ -71,6 +78,7 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(move |app| {
             let data_root = paths::app_data_dir(app.handle());
+            sync_util::install_global_panic_hook(data_root.clone());
             let report_open_error = |error| {
                 let handle = app.handle().clone();
                 profiles::windows::report_open_error(app.handle(), error, move |_| handle.exit(1));
@@ -87,6 +95,22 @@ pub fn run() {
                     return Ok(());
                 }
             };
+            // Only reclaim already-installed `.downloads/*.zip` archives after
+            // claiming single-instance ownership and before opening any profile
+            // windows, checking each archive against its installed version receipt.
+            let assets_root = paths::app_assets_dir(app.handle());
+            let runtime_root = commands::runtime::runtime_root_dir(app.handle());
+            let reclaimed_assets =
+                commands::download_util::cleanup_installed_asset_downloads(&assets_root);
+            let reclaimed_runtime =
+                commands::download_util::cleanup_installed_runtime_downloads(&runtime_root);
+            let reclaimed_total = reclaimed_assets.saturating_add(reclaimed_runtime);
+            if reclaimed_total > 0 {
+                eprintln!(
+                    "[startup] reclaimed {:.1} MB of already-installed download archives",
+                    reclaimed_total as f64 / (1024.0 * 1024.0)
+                );
+            }
             let (profiles, migration) = match profiles::prepare_startup(&data_root) {
                 Ok(startup) => startup,
                 Err(error) => {
@@ -94,6 +118,8 @@ pub fn run() {
                     return Ok(());
                 }
             };
+            app.manage(commands::quest_guide::QuestGuideCache::default());
+            app.manage(commands::ap_notices::NoticeCache::default());
             app.manage(profiles);
             app.manage(migration);
             app.manage(profiles::windows::ProfileWindows::default());
@@ -111,6 +137,41 @@ pub fn run() {
                 }
             }
             profiles::instance::watch_application(app.handle(), instance, data_root);
+            if auto_resume_chapter_clear {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                    let focused = handle
+                        .state::<profiles::windows::ProfileWindows>()
+                        .focused(&handle);
+                    if let Some(profile_app) = focused {
+                        match commands::automation::get_cn_chapter_clear_workflow(profile_app.clone()) {
+                            Ok(Some(wf))
+                                if wf.stage
+                                    != commands::automation::ChapterClearStage::Completed =>
+                            {
+                                eprintln!(
+                                    "[startup] auto-resuming chapter-clear workflow {} (stage={:?})",
+                                    wf.id, wf.stage
+                                );
+                                if let Err(err) = commands::automation::resume_cn_chapter_clear_workflow(
+                                    profile_app,
+                                    wf.id,
+                                    None,
+                                ) {
+                                    eprintln!("[startup] auto-resume failed: {err}");
+                                }
+                            }
+                            Ok(Some(wf)) => eprintln!(
+                                "[startup] chapter-clear workflow {} already completed",
+                                wf.id
+                            ),
+                            Ok(None) => eprintln!("[startup] no saved chapter-clear workflow to resume"),
+                            Err(err) => eprintln!("[startup] read chapter-clear workflow failed: {err}"),
+                        }
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -126,6 +187,63 @@ pub fn run() {
             profiles::shared_resources::finish_application_update,
             profiles::debug_preferences::load_debug_page_preferences,
             profiles::debug_preferences::save_debug_page_preferences,
+            commands::quest_guide::search_cn_quests,
+            commands::quest_guide::get_cn_activity_quests,
+            commands::quest_guide::resolve_cn_activity_quest_rollover,
+            commands::quest_guide::get_cn_chapter_map,
+            commands::quest_guide::list_cn_free_chapters,
+            commands::quest_guide::get_cn_chapter_clear_plan,
+            commands::quest_guide::get_cn_zero_ap_queue_preset,
+            commands::quest_guide::list_cn_main_interludes,
+            commands::quest_guide::get_cn_main_interlude_plan,
+            commands::quest_guide::get_cn_quest_battle_intel,
+            commands::automation::probe_cn_chapter_quest,
+            commands::automation::get_cn_chapter_clear_workflow,
+            commands::automation::start_cn_chapter_clear_workflow,
+            commands::automation::start_cn_chapter_clear_queue_workflow,
+            commands::automation::retry_skipped_cn_chapter_clear_workflow,
+            commands::automation::start_cn_story_list_workflow,
+            commands::automation::start_cn_story_chapter_workflow,
+            commands::automation::resume_cn_chapter_clear_workflow,
+            commands::automation::stop_cn_chapter_clear_workflow,
+            commands::automation::open_cn_servant_enhancement,
+            commands::automation::open_cn_bond_limit,
+            commands::automation::get_cn_bond_workflow,
+            commands::automation::get_pending_bond_route,
+            commands::automation::get_cn_battle_maintenance,
+            commands::automation::retry_cn_battle_maintenance,
+            commands::automation::cancel_cn_battle_maintenance,
+            commands::automation::prepare_cn_activity_quest,
+            commands::automation::enter_cn_activity_quest,
+            commands::automation::prepare_cn_bond_workflow,
+            commands::automation::apply_cn_bond_workflow,
+            commands::automation::resume_cn_bond_workflow,
+            commands::automation::cancel_cn_bond_workflow,
+            commands::automation::read_cn_servant_level,
+            commands::automation::read_cn_ember_stock,
+            commands::automation::get_cn_active_workflows,
+            scheduler::get_cn_scheduler_snapshot,
+            scheduler::start_cn_scheduler,
+            scheduler::stop_cn_scheduler,
+            scheduler::update_cn_scheduler_task,
+            scheduler::update_cn_scheduler_policy,
+            scheduler::run_cn_scheduler_task_now,
+            scheduler::probe_cn_terminal_hud,
+            commands::automation::get_cn_ember_workflow,
+            commands::automation::start_cn_ember_workflow,
+            commands::automation::approve_cn_ember_workflow,
+            commands::automation::stop_cn_ember_workflow,
+            commands::automation::capture_cn_ember_target,
+            commands::automation::restore_cn_ember_target,
+            commands::automation::prepare_cn_ember_batch,
+            commands::automation::apply_cn_ember_batch,
+            commands::automation::locate_cn_chapter_quest,
+            commands::automation::enter_cn_chapter_quest,
+            commands::automation::locate_cn_ember_quest,
+            commands::automation::locate_cn_ember_for_class,
+            commands::automation::enter_cn_ember_quest,
+            commands::automation::plan_cn_embers,
+            commands::ap_notices::get_cn_ap_notices,
             commands::settings::check_application_update,
             mcp::get_mcp_server_status,
             mcp::start_mcp_server,
@@ -135,12 +253,19 @@ pub fn run() {
             commands::packet_capture::install_capture_certificate,
             commands::packet_capture::configure_packet_capture,
             commands::packet_capture::start_packet_capture,
+            commands::packet_capture::sync_chaldea,
+            commands::packet_capture::get_chaldea_workspace,
+            commands::packet_capture::get_account_resource_counts,
+            commands::packet_capture::cancel_chaldea_sync,
             commands::packet_capture::get_packet_capture_authorization,
             commands::packet_capture::submit_packet_capture_api_key,
             commands::packet_capture::setup_packet_capture,
             commands::packet_capture::get_packet_capture_apps,
             commands::packet_capture::select_packet_capture_app,
             commands::packet_capture::get_packet_capture_workspace,
+            commands::packet_capture::list_team_autofill_sources,
+            commands::projects::autofill::preview_team_autofill,
+            commands::projects::autofill::apply_team_autofill,
             commands::packet_capture::select_packet_capture_record,
             commands::packet_capture::delete_packet_capture_record,
             commands::packet_capture::copy_packet_capture_response,
@@ -150,6 +275,7 @@ pub fn run() {
             commands::window_chrome::window_chrome_action,
             commands::catalog::get_servants,
             commands::catalog::get_craft_essences,
+            commands::catalog::get_bond_targets,
             commands::catalog::get_craft_essence_picker_data,
             commands::catalog::get_mystic_codes,
             commands::catalog::get_servant_skill_selection,
@@ -172,6 +298,7 @@ pub fn run() {
             commands::catalog::get_append_skill_icon_paths,
             commands::catalog::get_command_spell_icon_paths,
             commands::catalog::get_attack_card_icon_paths,
+            commands::catalog::get_command_codes,
             commands::catalog::get_template_asset_path,
             commands::catalog::list_servant_portraits,
             commands::catalog::save_servant_portrait_selection,
@@ -219,15 +346,18 @@ pub fn run() {
             commands::projects::create_project,
             commands::projects::duplicate_project,
             commands::projects::update_project,
+            commands::projects::get_battle_maintenance_settings,
+            commands::projects::update_owned_grand_slot,
             commands::projects::get_project_recognition_settings,
             commands::projects::set_project_recognition_threshold,
             commands::projects::delete_project,
             commands::projects::delete_slot_servant,
+            commands::projects::clear_support_servant,
             commands::adb::check_adb,
             commands::adb::connect_adb_device,
             commands::adb::get_selected_adb_device,
             commands::adb::refresh_adb_devices_with_previews,
-            commands::adb::reset_bluestacks_adb_connection,
+            commands::adb::reset_adb_connection,
             commands::adb::save_adb_screenshot,
             commands::adb::resolution::get_device_resolution,
             commands::adb::resolution::reset_device_resolution,
@@ -290,8 +420,15 @@ pub fn run() {
             commands::automation::start_friend_point_summon_automation,
             commands::automation::stop_friend_point_summon_automation,
             commands::automation::get_friend_point_summon_automation_status,
+            commands::automation::start_lottery_draw,
+            commands::automation::stop_lottery_draw,
+            commands::automation::get_lottery_draw_status,
+            commands::automation::capture_lottery_draw_screen,
+            commands::automation::get_lottery_draw_position,
+            commands::automation::save_lottery_draw_position,
             recognition_diagnostics::list_recognition_diagnostics,
             recognition_diagnostics::export_recognition_diagnostic,
+            recognition_diagnostics::export_workflow_diagnostic_bundle,
             recognition_diagnostics::delete_recognition_diagnostic,
             recognition_diagnostics::clear_recognition_diagnostics,
             commands::debug::debug_capture,

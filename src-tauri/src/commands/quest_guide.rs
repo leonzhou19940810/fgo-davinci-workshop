@@ -1,0 +1,670 @@
+//! Read-only CN quest catalog and sampled drop rates. Quest IDs join both sources.
+use super::quest_map::{ChapterMap, MapQuest, MapSpot, SourceMap};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Duration,
+};
+
+#[derive(Deserialize)]
+struct War {
+    #[serde(default)]
+    id: u32,
+    #[serde(default, rename = "longName")]
+    long_name: String,
+    #[serde(default)]
+    maps: Vec<SourceMap>,
+    name: String,
+    spots: Vec<Spot>,
+}
+#[derive(Deserialize)]
+struct Spot {
+    #[serde(default, rename = "spotAdds")]
+    spot_adds: Vec<SpotAdd>,
+    #[serde(default)]
+    id: u32,
+    #[serde(rename = "mapId", default)]
+    map_id: u32,
+    #[serde(default)]
+    x: f64,
+    #[serde(default)]
+    y: f64,
+    name: String,
+    quests: Vec<Quest>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SpotAdd {
+    override_type: String,
+    #[serde(default)]
+    target_text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Quest {
+    #[serde(default)]
+    release_conditions: Vec<QuestRelease>,
+    #[serde(default)]
+    phases: Vec<u32>,
+    #[serde(default)]
+    phases_no_battle: Vec<u32>,
+    #[serde(default)]
+    phases_with_enemies: Option<Vec<u32>>,
+    #[serde(default)]
+    recommend_lv: Option<serde_json::Value>,
+    #[serde(default)]
+    gifts: Vec<QuestGift>,
+    #[serde(default)]
+    flags: Vec<String>,
+    #[serde(default)]
+    after_clear: String,
+    #[serde(default)]
+    consume_item: Vec<ConsumedItem>,
+    id: u32,
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    consume_type: String,
+    consume: u32,
+    opened_at: i64,
+    closed_at: i64,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QuestGift {
+    #[serde(rename = "type")]
+    kind: String,
+    object_id: u32,
+    num: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QuestRelease {
+    #[serde(rename = "type")]
+    kind: String,
+    target_id: u32,
+}
+
+#[derive(Deserialize)]
+struct ConsumedItem {
+    item: Item,
+    amount: u32,
+}
+
+#[derive(Deserialize)]
+struct Item {
+    id: u32,
+    name: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Domus {
+    updated_at: i64,
+    new_data: Rates,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Rates {
+    item_ids: Vec<u32>,
+    quest_ids: Vec<u32>,
+    runs: Vec<u32>,
+    sparse_matrix: HashMap<usize, HashMap<usize, f64>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Row {
+    #[serde(default)]
+    clear_dependencies: Vec<u32>,
+    #[serde(default)]
+    chapter_id: u32,
+    #[serde(default)]
+    phase_count: Option<u32>,
+    #[serde(default)]
+    reward_count: Option<u32>,
+    id: u32,
+    name: String,
+    war: String,
+    spot: String,
+    kind: String,
+    ap: Option<u32>,
+    #[serde(default)]
+    storm_pods: u32,
+    opened_at: i64,
+    closed_at: i64,
+    runs: u32,
+    rates: HashMap<u32, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recommend_lv: Option<u32>,
+    #[serde(default)]
+    no_battle: bool,
+    #[serde(default)]
+    no_continue: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    battle_phases: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    battle_intel: Option<QuestBattleIntel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    estimate: Option<RunEstimate>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct RunEstimate {
+    runs: u64,
+    ap: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Guide {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    maps: Option<Vec<ChapterMap>>,
+    quests: Vec<Row>,
+    items: BTreeMap<u32, String>,
+    #[serde(default)]
+    chapter_aliases: HashMap<u32, Vec<String>>,
+    updated: i64,
+}
+#[derive(Default)]
+pub(crate) struct QuestGuideCache {
+    inner: tokio::sync::Mutex<Option<Guide>>,
+    live_intel: tokio::sync::Mutex<HashMap<u32, Option<QuestBattleIntel>>>,
+    svt_names: tokio::sync::Mutex<Option<HashMap<u32, String>>>,
+}
+
+impl QuestGuideCache {
+    pub(crate) async fn chapter_headers(&self) -> Vec<(String, String)> {
+        self.inner
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|g| g.maps.as_ref())
+            .map(|maps| {
+                maps.iter()
+                    .map(|m| (m.war.clone(), m.long_name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn ember_title(&self, id: u32) -> Option<String> {
+        self.inner
+            .lock()
+            .await
+            .as_ref()?
+            .quests
+            .iter()
+            .find(|q| q.id == id && q.is_ember())
+            .map(|q| q.name.clone())
+    }
+}
+
+pub(super) const FORCE_FALSE_FILTERED_GUIDE_VERSION: u32 = 6;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ActivityQuest {
+    pub quest_id: u32,
+    pub title: String,
+    pub war: String,
+    pub kind: String,
+    pub ap: u32,
+    pub storm_pods: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ActivityQuestRollover {
+    pub expired_title: String,
+    pub successor: ActivityQuest,
+    pub message: String,
+}
+
+fn find_open_grand_successor(guide: &Guide, q: &Row, now: i64) -> Option<ActivityQuest> {
+    if q.kind != "grand" || q.closed_at <= 0 || q.closed_at > now {
+        return None;
+    }
+    guide.quests.iter().find_map(|other| {
+        (other.id != q.id
+            && other.kind == "grand"
+            && other.war == q.war
+            && other.name == q.name
+            && other.ap.is_some()
+            && validate_activity_window(other.opened_at, other.closed_at, now).is_ok())
+        .then(|| ActivityQuest {
+            quest_id: other.id,
+            title: other.name.clone(),
+            war: other.war.clone(),
+            kind: other.kind.clone(),
+            ap: other.ap.unwrap(),
+            storm_pods: other.storm_pods,
+        })
+    })
+}
+
+fn build_grand_rollover(guide: &Guide, quest_id: u32, now: i64) -> Option<ActivityQuestRollover> {
+    let q = guide
+        .quests
+        .iter()
+        .find(|q| q.id == quest_id && q.kind == "grand")?;
+    let successor = find_open_grand_successor(guide, q, now)?;
+    let message = format!(
+        "原「{}」限时时段已结束，当前开放版费用为 {} AP / {} 风暴罐；请重新选择当前开放关卡后开始",
+        q.name, successor.ap, successor.storm_pods
+    );
+    Some(ActivityQuestRollover {
+        expired_title: q.name.clone(),
+        successor,
+        message,
+    })
+}
+
+fn validate_activity_quest_window(guide: &Guide, q: &Row, now: i64) -> Result<(), String> {
+    if let Err(err) = validate_activity_window(q.opened_at, q.closed_at, now) {
+        if let Some(rollover) = build_grand_rollover(guide, q.id, now) {
+            return Err(format!(
+                "原「{}」限时时段已结束，当前开放版费用为 {} AP / {} 风暴罐；请先停止当前任务，再到运行设置重新选择当前开放关卡后开始",
+                rollover.expired_title, rollover.successor.ap, rollover.successor.storm_pods
+            ));
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(crate) async fn activity_quest_for(
+    app: &crate::ProfileApp,
+    cache: &QuestGuideCache,
+    id: u32,
+) -> Result<ActivityQuest, String> {
+    pack::ensure_loaded_guide(app, cache, false, FORCE_FALSE_FILTERED_GUIDE_VERSION).await?;
+    let memory = cache.inner.lock().await;
+    let guide = memory.as_ref().ok_or("关卡目录未加载")?;
+    let q = guide
+        .quests
+        .iter()
+        .find(|q| q.id == id && matches!(q.kind.as_str(), "grand" | "raid"))
+        .ok_or("国服目录中没有此可重复活动关卡")?;
+    validate_activity_quest_window(guide, q, chrono::Utc::now().timestamp())?;
+    Ok(ActivityQuest {
+        quest_id: id,
+        title: q.name.clone(),
+        war: q.war.clone(),
+        kind: q.kind.clone(),
+        ap: q.ap.ok_or("该活动使用未支持的入场资源")?,
+        storm_pods: q.storm_pods,
+    })
+}
+
+/// Check whether a saved expired Grand Duel target has an active open successor
+/// with the same class & difficulty so Run Settings can surface the updated cost
+/// and let the user explicitly switch.
+#[tauri::command]
+pub(crate) async fn resolve_cn_activity_quest_rollover(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    quest_id: u32,
+) -> Result<Option<ActivityQuestRollover>, String> {
+    pack::ensure_loaded_guide(&app, &cache, false, FORCE_FALSE_FILTERED_GUIDE_VERSION).await?;
+    let memory = cache.inner.lock().await;
+    let guide = memory.as_ref().ok_or("关卡目录未加载")?;
+    Ok(build_grand_rollover(
+        guide,
+        quest_id,
+        chrono::Utc::now().timestamp(),
+    ))
+}
+
+/// Reuse the CN catalog projection used by the activity navigator. Difficulty
+/// remains part of the exact quest title/ID; the frontend never guesses tiers.
+#[tauri::command]
+pub(crate) async fn get_cn_activity_quests(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+) -> Result<Vec<ActivityQuest>, String> {
+    pack::ensure_loaded_guide(&app, &cache, false, FORCE_FALSE_FILTERED_GUIDE_VERSION).await?;
+    let memory = cache.inner.lock().await;
+    let now = chrono::Utc::now().timestamp();
+    Ok(memory
+        .as_ref()
+        .ok_or("关卡目录未加载")?
+        .quests
+        .iter()
+        .filter(|q| {
+            q.kind == "grand"
+                && q.ap.is_some()
+                && validate_activity_window(q.opened_at, q.closed_at, now).is_ok()
+        })
+        .map(|q| ActivityQuest {
+            quest_id: q.id,
+            title: q.name.clone(),
+            war: q.war.clone(),
+            kind: q.kind.clone(),
+            ap: q.ap.unwrap(),
+            storm_pods: q.storm_pods,
+        })
+        .collect())
+}
+
+#[derive(Serialize)]
+pub(crate) struct GuidePage {
+    total: usize,
+    quests: Vec<Row>,
+    items: BTreeMap<u32, String>,
+    updated: i64,
+}
+
+#[tauri::command]
+pub(crate) async fn search_cn_quests(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    query: String,
+    kind: String,
+    item: Option<u32>,
+    offset: usize,
+    refresh: bool,
+    needed: Option<u32>,
+) -> Result<GuidePage, String> {
+    let min_version = if matches!(kind.as_str(), "grand" | "raid") {
+        FORCE_FALSE_FILTERED_GUIDE_VERSION
+    } else {
+        1
+    };
+    pack::ensure_loaded_guide(&app, &cache, refresh, min_version).await?;
+    let memory = cache.inner.lock().await;
+    let mut page = memory
+        .as_ref()
+        .ok_or("关卡目录未加载")?
+        .search(&query, &kind, item, offset);
+    if let (Some(id), Some(needed)) = (item, needed) {
+        page.estimate(id, needed);
+    }
+    Ok(page)
+}
+
+#[tauri::command]
+pub(crate) async fn get_cn_chapter_map(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    quest_id: u32,
+) -> Result<ChapterMap, String> {
+    chapter_map_for(app, cache, quest_id, false).await
+}
+
+pub(super) async fn chapter_map_for(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    quest_id: u32,
+    need_header: bool,
+) -> Result<ChapterMap, String> {
+    let min_version = if need_header { 3 } else { 1 };
+    pack::ensure_loaded_guide(&app, &cache, false, min_version).await?;
+    let need_refresh = {
+        let memory = cache.inner.lock().await;
+        let maps = memory.as_ref().and_then(|g| g.maps.as_ref());
+        maps.is_none()
+            || (need_header
+                && maps.is_some_and(|m| m.iter().all(|chapter| chapter.long_name.is_empty())))
+    };
+    if need_refresh {
+        pack::ensure_loaded_guide(&app, &cache, true, 4).await?;
+    }
+    cache
+        .inner
+        .lock()
+        .await
+        .as_ref()
+        .and_then(|g| g.map_for_quest(quest_id))
+        .cloned()
+        .ok_or_else(|| "国服目录中此关卡没有关联地图".into())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChapterClearQuest {
+    pub quest_id: u32,
+    pub name: String,
+    pub spot: String,
+    pub phase_count: Option<u32>,
+    pub reward_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommend_lv: Option<u32>,
+    #[serde(default)]
+    pub no_battle: bool,
+    #[serde(default)]
+    pub no_continue: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battle_intel: Option<QuestBattleIntel>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChapterClearPlan {
+    pub chapter_id: u32,
+    pub chapter_name: String,
+    pub quests: Vec<ChapterClearQuest>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FreeChapter {
+    pub id: u32,
+    pub name: String,
+    pub quest_count: usize,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FreeChapters {
+    pub chapters: Vec<FreeChapter>,
+    pub updated: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_pack: Option<pack::DataPackStatus>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum MainInterludeRouteMode {
+    GateList,
+    SingleMap,
+    ListOnly,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MainInterludeSummary {
+    pub id: u32,
+    pub name: String,
+    pub quest_count: usize,
+    pub quartz_total: u32,
+    pub auto_route_mode: MainInterludeRouteMode,
+    pub gimmick_note: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MainInterludeCatalog {
+    pub chapters: Vec<MainInterludeSummary>,
+    pub updated: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_pack: Option<pack::DataPackStatus>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MainInterludePlan {
+    pub chapter_id: u32,
+    pub chapter_name: String,
+    pub auto_route_mode: MainInterludeRouteMode,
+    pub gimmick_note: String,
+    pub quartz_total: u32,
+    pub quests: Vec<ChapterClearQuest>,
+}
+
+pub(crate) async fn load_cn_main_interlude_plan(
+    app: &crate::ProfileApp,
+    cache: &QuestGuideCache,
+    chapter_id: u32,
+) -> Result<MainInterludePlan, String> {
+    ensure_clear_catalog(app, cache, false).await?;
+    cache
+        .inner
+        .lock()
+        .await
+        .as_ref()
+        .ok_or("关卡目录未加载")?
+        .main_interlude_plan(chapter_id)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ZeroApQueuePresetChapter {
+    pub id: u32,
+    pub name: String,
+    pub quest_count: usize,
+    pub claimed_count: usize,
+    pub group: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ZeroApQueuePreset {
+    pub preset_id: String,
+    pub label: String,
+    pub chapter_ids: Vec<u32>,
+    pub total_quests: usize,
+    pub claimed_quests: usize,
+    pub chapters: Vec<ZeroApQueuePresetChapter>,
+}
+
+pub(crate) async fn load_cn_chapter_clear_plan(
+    app: &crate::ProfileApp,
+    cache: &QuestGuideCache,
+    chapter_id: u32,
+) -> Result<ChapterClearPlan, String> {
+    ensure_clear_catalog(app, cache, false).await?;
+    cache
+        .inner
+        .lock()
+        .await
+        .as_ref()
+        .ok_or("关卡目录未加载")?
+        .clear_plan(chapter_id)
+}
+
+pub(crate) async fn load_cn_chapter_clear_queue_plans(
+    app: &crate::ProfileApp,
+    cache: &QuestGuideCache,
+    chapter_ids: &[u32],
+) -> Result<Vec<ChapterClearPlan>, String> {
+    ensure_clear_catalog(app, cache, false).await?;
+    cache
+        .inner
+        .lock()
+        .await
+        .as_ref()
+        .ok_or("关卡目录未加载")?
+        .clear_queue_plans(chapter_ids)
+}
+
+#[tauri::command]
+pub(crate) async fn get_cn_zero_ap_queue_preset(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+) -> Result<ZeroApQueuePreset, String> {
+    ensure_clear_catalog(&app, &cache, false).await?;
+    let serial = {
+        use crate::sync_util::MutexExt;
+        app.state::<std::sync::Mutex<crate::commands::settings::AdbDeviceSettings>>()
+            .lock_or_recover()
+            .selected_adb_serial
+            .clone()
+    };
+    let claimed = crate::commands::automation::cn_chapter_clear::load_claimed_for_app(
+        &app,
+        serial.as_deref(),
+    );
+    Ok(cache
+        .inner
+        .lock()
+        .await
+        .as_ref()
+        .ok_or("关卡目录未加载")?
+        .zero_ap_queue_preset(&claimed))
+}
+
+#[tauri::command]
+pub(crate) async fn list_cn_free_chapters(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    refresh: Option<bool>,
+) -> Result<FreeChapters, String> {
+    let status = ensure_clear_catalog(&app, &cache, refresh.unwrap_or(false)).await?;
+    let mut catalog = cache
+        .inner
+        .lock()
+        .await
+        .as_ref()
+        .ok_or("关卡目录未加载")?
+        .free_chapters();
+    catalog.data_pack = status;
+    Ok(catalog)
+}
+
+#[tauri::command]
+pub(crate) async fn get_cn_chapter_clear_plan(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    chapter_id: u32,
+) -> Result<ChapterClearPlan, String> {
+    load_cn_chapter_clear_plan(&app, &cache, chapter_id).await
+}
+
+#[tauri::command]
+pub(crate) async fn list_cn_main_interludes(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    refresh: Option<bool>,
+) -> Result<MainInterludeCatalog, String> {
+    let status = ensure_clear_catalog(&app, &cache, refresh.unwrap_or(false)).await?;
+    let mut catalog = cache
+        .inner
+        .lock()
+        .await
+        .as_ref()
+        .ok_or("关卡目录未加载")?
+        .main_interludes();
+    catalog.data_pack = status;
+    Ok(catalog)
+}
+
+#[tauri::command]
+pub(crate) async fn get_cn_main_interlude_plan(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    chapter_id: u32,
+) -> Result<MainInterludePlan, String> {
+    load_cn_main_interlude_plan(&app, &cache, chapter_id).await
+}
+
+#[tauri::command]
+pub(crate) async fn get_cn_quest_battle_intel(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    quest_id: u32,
+) -> Result<Option<QuestBattleIntel>, String> {
+    intel::load_cn_quest_battle_intel(&app, &cache, quest_id).await
+}
+
+#[cfg(test)]
+mod tests;
+
+mod intel;
+pub(crate) use intel::QuestBattleIntel;
+mod pack;
+mod source;
+use source::*;
+mod search;
+use search::*;
+mod chapters;
+use chapters::*;

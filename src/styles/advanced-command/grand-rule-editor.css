@@ -1,0 +1,23 @@
+
+.grand-rule-editor-dialog {
+  min-width: min(560px, calc(100vw - 32px));
+  border-radius: 18px;
+}
+
+@media (max-width: 720px) {
+  .grand-rule-row {
+    grid-template-columns: 22px minmax(0, 1fr);
+  }
+
+  .grand-rule-cards {
+    grid-template-columns: repeat(3, minmax(58px, 1fr));
+  }
+
+  .grand-rule-card {
+    width: 100%;
+  }
+
+  .grand-rule-row-spacer {
+    display: none;
+  }
+}

@@ -9,11 +9,6 @@
       "runtimeVersion": "0.2.0",
       "runtimeUrl": "https://mash.xiaotongx.com/mash/runtime/mash-cv/runtime/windows-x86_64/mash-cv-runtime-windows-x86_64-v0.2.0.zip",
       "runtimeSha256": "28be9af24bab26d589b1218abd6631e59d4e9d84b86927910d6c8d49293ac017"
-    },
-    "darwin-x86_64": {
-      "runtimeVersion": "2026.05.08-runtime1",
-      "runtimeUrl": "https://cdn.example.com/mash-cv-runtime-darwin-x86_64-v2026.05.08-runtime1.zip",
-      "runtimeSha256": "0000000000000000000000000000000000000000000000000000000000000000"
     }
   }
 }

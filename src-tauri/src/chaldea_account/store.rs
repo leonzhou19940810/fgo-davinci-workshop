@@ -1,0 +1,315 @@
+use super::{
+    parse::{self, Mode, TABLES},
+    *,
+};
+use crate::storage::{open_lock_file, read_json_or_default, write_json_atomic};
+use serde_json::{Map, Value};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TableState {
+    complete: bool,
+    present_in_last_sync: bool,
+    captured_at: Option<u64>,
+    rows: BTreeMap<String, Value>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Saved {
+    schema_version: u32,
+    revision: u64,
+    server: Server,
+    account_id: String,
+    source: SyncSource,
+    tables: BTreeMap<String, TableState>,
+    warnings: Vec<String>,
+}
+
+pub(crate) struct AccountStore {
+    root: PathBuf,
+}
+impl AccountStore {
+    pub(crate) fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    fn load(&self) -> Result<Option<Saved>, String> {
+        let saved: Option<Saved> =
+            read_json_or_default(&self.root.join("chaldea-account.json"), "本地迦勒底")?;
+        if let Some(value) = &saved {
+            if value.schema_version != 1 || value.account_id.is_empty() || value.revision == 0 {
+                return Err("本地迦勒底数据版本或身份无效，已保留原文件".into());
+            }
+        }
+        Ok(saved)
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<Option<AccountSnapshot>, String> {
+        self.load()?.map(|saved| snapshot(&saved)).transpose()
+    }
+
+    pub(crate) fn resource_counts(&self, server: Server) -> Result<AccountResourceCounts, String> {
+        use super::resources::ResourceSnapshotStatus;
+        let Some(saved) = self.load()? else {
+            return Ok(AccountResourceCounts::unavailable(
+                server,
+                ResourceSnapshotStatus::NotSynced,
+            ));
+        };
+        if saved.server != server {
+            return Ok(AccountResourceCounts::unavailable(
+                server,
+                ResourceSnapshotStatus::ServerMismatch,
+            ));
+        }
+        // Do not build or send the full servant/CE/quest workspace for a resource row.
+        let mut masters: Vec<MasterInfo> = rows(&saved, "userGame")?;
+        if masters.len() != 1 {
+            return Err("本地御主资料不完整，暂时无法读取资源余量".into());
+        }
+        let captured_at = |table: &str| saved.tables.get(table).and_then(|table| table.captured_at);
+        Ok(AccountResourceCounts::from_snapshot(
+            server,
+            &saved.source,
+            captured_at("userItem"),
+            captured_at("userGame"),
+            &masters.remove(0),
+            &rows(&saved, "userItem")?,
+        ))
+    }
+
+    /// The parser never returns arbitrary response fields. The only persisted
+    /// JSON values below are its explicit business-field allowlist.
+    pub(crate) fn import_snapshot(
+        &self,
+        raw: &str,
+        server: Server,
+        metadata: ImportMetadata,
+        catalog: &AccountCatalog,
+    ) -> Result<AccountSnapshot, String> {
+        let parsed = parse::parse(raw)?;
+        if metadata.capture_id.is_empty() || metadata.captured_at == 0 {
+            return Err("抓包来源或时间缺失；未更新本地资料".into());
+        }
+        // A file lock covers read/merge/write across independent store instances.
+        // Atomic rename also lets readers observe either complete version.
+        let lock = open_lock_file(&self.root.join("chaldea-account.lock"))
+            .map_err(|_| "无法打开本地迦勒底存储锁")?;
+        lock.lock().map_err(|_| "无法取得本地迦勒底存储锁")?;
+        let current = self.load()?;
+        if let Some(previous) = &current {
+            if previous.server != server || previous.account_id != parsed.account_id {
+                return Err(
+                    "本账号配置已绑定另一位御主或服务器；请新建账号配置后同步，原资料未变".into(),
+                );
+            }
+            if previous.source.capture_id == metadata.capture_id {
+                return snapshot(previous);
+            }
+            if metadata.captured_at < previous.source.captured_at {
+                return Err("这份抓包早于已保存资料；未用旧快照覆盖新数据".into());
+            }
+        }
+        let synced_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "系统时间无效")?
+            .as_millis() as u64;
+        let mut next = current.unwrap_or_else(|| Saved {
+            schema_version: 1,
+            revision: 0,
+            server,
+            account_id: parsed.account_id.clone(),
+            source: SyncSource {
+                capture_id: String::new(),
+                captured_at: 0,
+                synced_at: 0,
+            },
+            tables: BTreeMap::new(),
+            warnings: vec![],
+        });
+        next.warnings = parsed.warnings;
+        for state in next.tables.values_mut() {
+            state.present_in_last_sync = false;
+        }
+        for patch in parsed.patches {
+            let table = next.tables.entry(patch.table.clone()).or_default();
+            let mut rows = if patch.mode == Mode::Replace {
+                BTreeMap::new()
+            } else {
+                table.rows.clone()
+            };
+            for (key, incoming) in patch.rows {
+                if patch.mode == Mode::Delete {
+                    rows.remove(&key);
+                    continue;
+                }
+                let mut merged = table
+                    .rows
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                let Some(object) = merged.as_object_mut() else {
+                    return Err("本地迦勒底记录结构无效，原文件未变".into());
+                };
+                let Some(incoming) = incoming.as_object() else {
+                    return Err("账号解析结果无效，原文件未变".into());
+                };
+                object.extend(incoming.clone());
+                let missing_identity = match patch.table.as_str() {
+                    "userSvt" | "userSvtStorage" => !object.contains_key("svtId"),
+                    "userEquip" => !object.contains_key("equipId"),
+                    _ => false,
+                };
+                if missing_identity {
+                    next.warnings.push(format!(
+                        "{} 有未提供标准身份的新记录，未加入本地资料",
+                        patch.table
+                    ));
+                    continue;
+                }
+                enrich(&patch.table, object, catalog);
+                rows.insert(key, merged);
+            }
+            table.rows = rows;
+            table.present_in_last_sync = true;
+            table.captured_at = Some(metadata.captured_at);
+            if patch.mode == Mode::Replace {
+                table.complete = true;
+            }
+        }
+        next.source = SyncSource {
+            capture_id: metadata.capture_id,
+            captured_at: metadata.captured_at,
+            synced_at,
+        };
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or("本地资料版本号超出范围")?;
+        let result = snapshot(&next)?;
+        write_json_atomic(
+            &self.root.join("chaldea-account.json"),
+            &Some(next),
+            "本地迦勒底",
+        )?;
+        Ok(result)
+    }
+}
+
+fn enrich(table: &str, row: &mut Map<String, Value>, catalog: &AccountCatalog) {
+    if matches!(table, "userSvt" | "userSvtStorage") {
+        if let Some(info) = row
+            .get("svtId")
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(|id| catalog.cards.get(&id))
+        {
+            row.insert("kind".into(), serde_json::to_value(info.kind).unwrap());
+            row.insert("name".into(), info.name.clone().into());
+            row.insert(
+                "collectionNo".into(),
+                info.collection_no.map(Value::from).unwrap_or(Value::Null),
+            );
+        }
+    } else if table == "userItem" {
+        if let Some(name) = row
+            .get("itemId")
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(|id| catalog.items.get(&id))
+        {
+            row.insert("name".into(), name.clone().into());
+        }
+    }
+}
+
+fn with_arrays(mut value: Value, table: &str) -> Value {
+    let Some(row) = value.as_object_mut() else {
+        return value;
+    };
+    if matches!(table, "userSvt" | "userSvtStorage" | "userSvtGrand") {
+        let skills = (1..=3)
+            .map(|i| {
+                row.get(&format!("skill{i}"))
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            })
+            .collect();
+        row.insert("skillLevels".into(), Value::Array(skills));
+    }
+    if table == "userSvtGrand" {
+        let equipment = (1..=3)
+            .map(|i| {
+                row.get(&format!("equipment{i}"))
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            })
+            .collect();
+        row.insert("equipment".into(), Value::Array(equipment));
+    }
+    value
+}
+fn rows<T: serde::de::DeserializeOwned>(saved: &Saved, table: &str) -> Result<Vec<T>, String> {
+    saved
+        .tables
+        .get(table)
+        .into_iter()
+        .flat_map(|table| table.rows.values())
+        .map(|row| {
+            serde_json::from_value(with_arrays(row.clone(), table))
+                .map_err(|_| format!("本地迦勒底 {table} 记录格式错误；原文件未变"))
+        })
+        .collect()
+}
+fn snapshot(saved: &Saved) -> Result<AccountSnapshot, String> {
+    let mut masters: Vec<MasterInfo> = rows(saved, "userGame")?;
+    if masters.len() != 1 {
+        return Err("本地御主资料不完整；未更新资料".into());
+    }
+    let mut cards: Vec<OwnedCard> = rows(saved, "userSvt")?;
+    cards.extend(rows::<OwnedCard>(saved, "userSvtStorage")?);
+    let mut identities = std::collections::HashSet::new();
+    if cards
+        .iter()
+        .any(|card| !identities.insert(&card.instance_id))
+    {
+        return Err("同一实例同时出现在持有栏和保管室，无法安全合并；原资料未变".into());
+    }
+    let sections = TABLES
+        .iter()
+        .map(|name| {
+            let state = saved.tables.get(*name);
+            SectionStatus {
+                name: (*name).into(),
+                complete: state.is_some_and(|s| s.complete),
+                present_in_last_sync: state.is_some_and(|s| s.present_in_last_sync),
+                rows: state.map_or(0, |s| s.rows.len()),
+                captured_at: state.and_then(|s| s.captured_at),
+            }
+        })
+        .collect();
+    Ok(AccountSnapshot {
+        schema_version: saved.schema_version,
+        revision: saved.revision,
+        server: saved.server,
+        account_id: saved.account_id.clone(),
+        master: masters.remove(0),
+        source: saved.source.clone(),
+        sections,
+        cards,
+        collections: rows(saved, "userSvtCollection")?,
+        append_unlocks: rows(saved, "userSvtAppendPassiveSkill")?,
+        append_levels: rows(saved, "userSvtAppendPassiveSkillLv")?,
+        coins: rows(saved, "userSvtCoin")?,
+        grand_servants: rows(saved, "userSvtGrand")?,
+        items: rows(saved, "userItem")?,
+        mystic_codes: rows(saved, "userEquip")?,
+        quests: rows(saved, "userQuest")?,
+        warnings: saved.warnings.clone(),
+    })
+}

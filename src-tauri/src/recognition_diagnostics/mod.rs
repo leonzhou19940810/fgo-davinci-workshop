@@ -1,15 +1,18 @@
 //! Recognition evidence lifecycle. CV collection lives in the sidecar; this
 //! module owns persistence, bounded retention, redaction and user-facing access.
+use crate::sync_util::MutexExt;
 mod archive;
 mod commands;
 mod description;
 pub(crate) mod logs;
 mod maintenance;
 mod stream;
+mod workflow_export;
 
 pub(crate) use commands::*;
 pub(crate) use logs::DiagnosticLogs;
 pub(crate) use stream::save_stream_resolution_failure;
+pub(crate) use workflow_export::*;
 #[derive(Default)]
 pub(crate) struct DiagnosticStore(pub std::sync::Mutex<()>);
 use serde_json::{json, Value};
@@ -111,7 +114,7 @@ fn save_report(
     logs::collect_path_replacements(&report, &mut replacements);
     replacements.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
     let store = app.state::<DiagnosticStore>();
-    let _guard = store.0.lock().unwrap();
+    let _guard = store.0.lock_or_recover();
     let summary = archive::persist(
         &root(app),
         report,

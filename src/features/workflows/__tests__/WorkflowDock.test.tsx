@@ -1,0 +1,461 @@
+import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { renderWithTheme } from "../../../test/renderWithTheme";
+import { invoke } from "../../../tauri";
+import type { CnActiveWorkflows } from "../../../types/activeWorkflows";
+import type { BondWorkflow } from "../../../types/bondWorkflow";
+import { WorkflowDock } from "../WorkflowDock";
+
+vi.mock("../../../tauri", () => ({
+  invoke: vi.fn(),
+  listen: vi.fn(async () => () => {}),
+}));
+
+const emptyWorkflows = (overrides: Partial<CnActiveWorkflows> = {}): CnActiveWorkflows => ({
+  ember: null,
+  bond: null,
+  maintenance: null,
+  chapterClear: null,
+  ...overrides,
+});
+
+beforeEach(() => {
+  vi.resetAllMocks();
+});
+
+describe("WorkflowDock", () => {
+  it("renders nothing when no background workflow is active and polls via one aggregated command", async () => {
+    vi.mocked(invoke).mockResolvedValue(emptyWorkflows());
+    renderWithTheme(<WorkflowDock />);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("get_cn_active_workflows"));
+    expect(screen.queryByRole("region", { name: "后台任务进度" })).not.toBeInTheDocument();
+  });
+
+  it("renders a persisted ember batch with an attention badge and confirms only its workflow id", async () => {
+    const user = userEvent.setup();
+    const ember = {
+      id: "saved-run",
+      stage: "awaitingApproval" as const,
+      target: { servant: "水妃摩根", current: 109, cap: 110, remaining: 0, portrait: [], thumbnail: [], serial: "s" },
+      goal: 110,
+      questId: 1,
+      expectedAp: 20,
+      runs: 1,
+      completedRuns: 1,
+      budget: null,
+      batch: { servant: "水妃摩根", current: 109, cap: 110, goal: 110, remaining: 0, stars: [4, 4, 5, 5], experience: 496800, qp: 40080, portrait: [], badges: [] },
+      message: "本批种火已选好",
+      serial: "s",
+      bondTicket: null,
+      spentCards: 0,
+      spentQp: 0,
+      batches: 0,
+      batchesSinceFarm: 0,
+      refillRuns: 0,
+    };
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(emptyWorkflows({ ember }))
+      .mockResolvedValueOnce({ ...ember, stage: "completed", message: "本批强化完成", batch: null });
+
+    renderWithTheme(<WorkflowDock />);
+    expect(await screen.findByText(/40,080 QP/)).toBeVisible();
+    expect(screen.getByText("待你确认")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "确认本批强化" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("approve_cn_ember_workflow", { id: "saved-run" }));
+    expect(await screen.findByText("本批强化完成")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "确认本批强化" })).toBeNull();
+  });
+
+  it("stops a returning ember workflow and shows cumulative spending during readingResult", async () => {
+    const user = userEvent.setup();
+    const ember = {
+      id: "loop",
+      stage: "readingResult" as const,
+      target: { servant: "水妃摩根", current: 102, cap: 110, remaining: 0, portrait: [], thumbnail: [], serial: "s" },
+      goal: 105,
+      questId: 1,
+      expectedAp: 20,
+      runs: 1,
+      completedRuns: 1,
+      budget: { maxCards: 60, maxQp: 60000 },
+      batch: null,
+      message: "本批已完成，正在核对实际等级和经验",
+      serial: "s",
+      bondTicket: null,
+      spentCards: 40,
+      spentQp: 40000,
+      batches: 2,
+      batchesSinceFarm: 0,
+      refillRuns: 0,
+    };
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(emptyWorkflows({ ember }))
+      .mockResolvedValueOnce({ ...ember, stage: "stopped", message: "已停止" });
+
+    renderWithTheme(<WorkflowDock />);
+    expect(await screen.findByText("水妃摩根 · Lv. 102 → 105")).toBeVisible();
+    expect(screen.getByText(/已完成 2 批 · 累计 40 张 \/ 40,000 QP/)).toBeVisible();
+    expect(screen.getByText(/总预算 60 张 \/ 60,000 QP/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "停止补刷与强化" }));
+    expect(invoke).toHaveBeenCalledWith("stop_cn_ember_workflow", { id: "loop" });
+    expect(await screen.findByText("已停止")).toBeVisible();
+  });
+
+  it("auto-previews a pending bond workflow and resumes remaining rounds only after confirmation", async () => {
+    const initial: BondWorkflow = {
+      id: "bond-1",
+      phase: "awaitingPreview",
+      servant: "阿尔托莉雅·潘德拉贡",
+      level: 10,
+      completedRuns: 3,
+      remainingRuns: 5,
+      quote: null,
+      message: "已保存满绊对象",
+      route: { questId: 93040504, ap: 21, title: "禁果之园", ember: false },
+    };
+    const quote = {
+      servant: initial.servant,
+      level: 10,
+      previousCap: 10,
+      nextCap: 11,
+      lanterns: 1,
+      ownedLanterns: 23,
+      qp: 10000000,
+      ownedQp: 20000000,
+      portrait: [1],
+    };
+    let state: BondWorkflow = { ...initial };
+    const resources = { lanterns: 23, qp: 20000000, runs: 0 };
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "get_cn_active_workflows") return emptyWorkflows({ bond: structuredClone(state) });
+      if (cmd === "prepare_cn_bond_workflow") {
+        state = { ...state, phase: "awaitingApproval", quote, message: "请核对梦火预览" };
+        return structuredClone(state);
+      }
+      if (cmd === "apply_cn_bond_workflow") {
+        resources.lanterns -= 1;
+        resources.qp -= quote.qp;
+        resources.runs += 5;
+        state = { ...state, phase: "finished", message: "已启动原关卡的剩余场数" };
+        return structuredClone(state);
+      }
+      return null;
+    });
+
+    const user = userEvent.setup();
+    renderWithTheme(<WorkflowDock />);
+    const confirm = await screen.findByRole("button", { name: "确认使用梦火并续刷" });
+    expect(resources).toEqual({ lanterns: 23, qp: 20000000, runs: 0 });
+    expect(screen.getByText(/10,000,000 QP/)).toBeVisible();
+    await user.click(confirm);
+    await waitFor(() => expect(screen.getByText("已启动原关卡的剩余场数")).toBeVisible());
+    expect(resources).toEqual({ lanterns: 22, qp: 10000000, runs: 5 });
+  });
+
+  it("handles submitted verification and manual return for bond workflows without catalog routes", async () => {
+    const base: BondWorkflow = {
+      id: "bond-2",
+      phase: "submitted",
+      servant: "梅林",
+      level: 10,
+      completedRuns: 1,
+      remainingRuns: 4,
+      quote: {
+        servant: "梅林",
+        level: 10,
+        previousCap: 10,
+        nextCap: 11,
+        lanterns: 1,
+        ownedLanterns: 5,
+        qp: 10000000,
+        ownedQp: 30000000,
+        portrait: [1],
+      },
+      message: "请核对开放结果",
+      route: null,
+    };
+    let state: BondWorkflow = { ...base };
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "get_cn_active_workflows") return emptyWorkflows({ bond: structuredClone(state) });
+      if (cmd === "apply_cn_bond_workflow") {
+        state = { ...state, phase: "opened", message: "请手动返回原关卡助战页" };
+        return structuredClone(state);
+      }
+      if (cmd === "resume_cn_bond_workflow") {
+        state = { ...state, phase: "finished", message: "已继续原任务" };
+        return structuredClone(state);
+      }
+      return null;
+    });
+
+    const user = userEvent.setup();
+    renderWithTheme(<WorkflowDock />);
+    await user.click(await screen.findByRole("button", { name: "核对开放结果" }));
+    expect(invoke).toHaveBeenCalledWith("apply_cn_bond_workflow", { id: "bond-2" });
+    await user.click(await screen.findByRole("button", { name: "已返回原关助战，继续" }));
+    expect(invoke).toHaveBeenCalledWith("resume_cn_bond_workflow", { id: "bond-2", manualReturned: true });
+  });
+
+  it("routes uncertain maintenance purchases to verification and omits retry while backend is busy", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd) =>
+      cmd === "get_cn_active_workflows"
+        ? emptyWorkflows({
+            maintenance: {
+              id: "task",
+              phase: "submitted",
+              message: "购买结果待核对",
+              completedRuns: 9,
+              remainingRuns: 11,
+              purchased: 9,
+              manaPrismsSpent: 90,
+              purchaseLimit: 20,
+              manaPrismLimit: 200,
+              rotations: 1,
+              needsVerification: true,
+              canRetry: true,
+            },
+          })
+        : null,
+    );
+
+    renderWithTheme(<WorkflowDock />);
+    const region = await screen.findByRole("region", { name: "自动续刷进度" });
+    expect(region).toHaveTextContent("已完成 9 场 · 剩余 11 场");
+    expect(region).toHaveTextContent("已补购 9/20 罐");
+    await userEvent.setup().click(screen.getByRole("button", { name: "核对操作结果" }));
+    expect(invoke).toHaveBeenCalledWith("retry_cn_battle_maintenance", { id: "task" });
+  });
+
+  it("displays active chapter clear progress in the dock and routes resume/open actions", async () => {
+    const onOpenChapterClear = vi.fn();
+    const chapterClear = {
+      id: "cc-1",
+      chapterId: 400,
+      chapterName: "奏章Ⅲ",
+      projectId: "p1",
+      stage: "paused" as const,
+      quests: [],
+      currentQuestId: 9401,
+      completedQuests: 3,
+      skippedQuests: 1,
+      totalQuests: 8,
+      battleRuns: 9,
+      message: "请核对当前关卡 AP 后继续",
+    };
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "get_cn_active_workflows") return emptyWorkflows({ chapterClear });
+      if (cmd === "resume_cn_chapter_clear_workflow") return { ...chapterClear, stage: "scanning", message: "正在恢复" };
+      return null;
+    });
+
+    const user = userEvent.setup();
+    renderWithTheme(<WorkflowDock onOpenChapterClear={onOpenChapterClear} />);
+    const region = await screen.findByRole("region", { name: "章节首通清理进度" });
+    expect(region).toHaveTextContent("奏章Ⅲ");
+    expect(region).toHaveTextContent("待你确认");
+    expect(region).toHaveTextContent("0 AP · 禁石 · 禁苹果/茶壶/风暴罐");
+    expect(region).not.toHaveTextContent("禁令咒");
+    await user.click(screen.getByRole("button", { name: "查看清单" }));
+    expect(onOpenChapterClear).toHaveBeenCalledOnce();
+    await user.click(screen.getByRole("button", { name: "重新核对并继续" }));
+    expect(invoke).toHaveBeenCalledWith("resume_cn_chapter_clear_workflow", { workflowId: "cc-1" });
+  });
+
+  it("displays Main Interlude story-list mode label and counters in the dock", async () => {
+    const chapterClear = {
+      id: "story-1",
+      mode: "storyList" as const,
+      chapterId: 8354,
+      chapterName: "圣诞节2018（冥界的圣诞快乐）",
+      projectId: "p1",
+      stage: "entering" as const,
+      quests: [],
+      currentQuestId: 94046901,
+      completedQuests: 3,
+      skippedQuests: 0,
+      totalQuests: 4,
+      battleRuns: 2,
+      message: "「第4节」：跳过剧情",
+    };
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "get_cn_active_workflows") return emptyWorkflows({ chapterClear });
+      return null;
+    });
+
+    renderWithTheme(<WorkflowDock />);
+    const region = await screen.findByRole("region", { name: "章节首通清理进度" });
+    expect(region).toHaveTextContent("主线物语 0 AP 剧情 · 圣诞节2018（冥界的圣诞快乐）");
+    expect(region).toHaveTextContent("已完成 3 节 · 累计 2 场战斗");
+  });
+
+  it("displays FreeQueue multi-chapter progress and skip breakdown in the dock", async () => {
+    const chapterClear = {
+      id: "queue-dock-1",
+      mode: "freeQueue" as const,
+      chapterId: 307,
+      chapterName: "第2部 第5.5章 地狱界曼荼罗 平安京",
+      projectId: "p1",
+      stage: "scanning" as const,
+      currentChapterIndex: 6,
+      queuedChapterIds: [301, 302, 303, 304, 305, 306, 307, 308, 310, 311, 402, 403, 404, 405],
+      chapters: Array.from({ length: 14 }, (_, idx) => ({
+        chapterId: 301 + idx,
+        chapterName: `章${idx + 1}`,
+        status: idx < 6 ? "completed" as const : "pending" as const,
+        totalQuests: 10,
+        completedQuests: idx === 0 ? 5 : 0,
+        skippedQuests: idx === 0 ? 5 : idx === 1 ? 3 : 0,
+        skippedClaimed: idx === 0 ? 5 : 0,
+        skippedNotZeroAp: idx === 1 ? 2 : 0,
+        skippedLocked: idx === 1 ? 1 : 0,
+        skippedNotFound: 0,
+      })),
+      quests: [],
+      currentQuestId: 93030801,
+      completedQuests: 5,
+      skippedQuests: 8,
+      totalQuests: 178,
+      battleRuns: 15,
+      message: "第 7/14 章 平安京 · 核对「朱雀门」的首通状态",
+    };
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "get_cn_active_workflows") return emptyWorkflows({ chapterClear });
+      return null;
+    });
+
+    renderWithTheme(<WorkflowDock />);
+    const region = await screen.findByRole("region", { name: "章节首通清理进度" });
+    expect(region).toHaveTextContent("多章 0 AP 首通 · 第 7/14 章 · 第2部 第5.5章 地狱界曼荼罗 平安京");
+    expect(region).toHaveTextContent("首通 5 · 已领 5 · 非0AP 2 · 缺/锁 1 · 共 178 关");
+  });
+
+  it("displays Main Interlude full-auto chapter mode label and counters in the dock", async () => {
+    const chapterClear = {
+      id: "story-ch-1",
+      mode: "storyChapter" as const,
+      chapterId: 9135,
+      chapterName: "非灵长生存圈 通古斯卡·圣域",
+      projectId: "p1",
+      stage: "scanning" as const,
+      quests: [],
+      currentQuestId: 94071003,
+      completedQuests: 2,
+      skippedQuests: 1,
+      totalQuests: 19,
+      battleRuns: 4,
+      message: "正在寻路至「深邃的森林」核对「第3节 追求永恒者」",
+    };
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "get_cn_active_workflows") return emptyWorkflows({ chapterClear });
+      return null;
+    });
+
+    renderWithTheme(<WorkflowDock />);
+    const region = await screen.findByRole("region", { name: "章节首通清理进度" });
+    expect(region).toHaveTextContent("自动寻路核对");
+    expect(region).toHaveTextContent("主线物语自动推进 · 非灵长生存圈 通古斯卡·圣域");
+    expect(region).toHaveTextContent("已完成 2 节 · 跳过 1 节 · 共 19 节");
+  });
+
+  it("displays Alas scheduler live dock summary and routes open/stop actions", async () => {
+    const onOpenScheduler = vi.fn();
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "get_cn_active_workflows") {
+        return emptyWorkflows({
+          scheduler: {
+            phase: "sleeping",
+            activeTaskTitle: null,
+            nextWakeAt: 1_796_703_600,
+            apCurrent: 32,
+            apMax: 149,
+            stormPods: 0,
+            stormPodsMax: 9,
+            message: "自然体 32 不足 40 AP，按 5 分钟/点休眠回体",
+          },
+        });
+      }
+      return null;
+    });
+
+    const user = userEvent.setup();
+    renderWithTheme(<WorkflowDock onOpenScheduler={onOpenScheduler} />);
+    const region = await screen.findByRole("region", { name: "自动调度器进度" });
+    expect(region).toHaveTextContent("休眠回体中");
+    expect(region).toHaveTextContent("AP 32/149 · 风暴罐 0/9");
+    await user.click(screen.getByRole("button", { name: "打开调度台" }));
+    expect(onOpenScheduler).toHaveBeenCalledOnce();
+    await user.click(screen.getByRole("button", { name: "停止调度" }));
+    expect(invoke).toHaveBeenCalledWith("stop_cn_scheduler");
+  });
+
+  it("shows safety guardrail badges and exports local redacted diagnostics from paused cards", async () => {
+    const chapterClear = {
+      id: "cc-diag",
+      mode: "storyList" as const,
+      chapterId: 9135,
+      chapterName: "通古斯卡·圣域",
+      projectId: "p1",
+      stage: "paused" as const,
+      quests: [],
+      currentQuestId: 94071003,
+      completedQuests: 1,
+      skippedQuests: 0,
+      totalQuests: 5,
+      battleRuns: 2,
+      message: "当前画面未检测到游戏菜单",
+    };
+    const maintenance = {
+      id: "maint-diag",
+      phase: "paused" as const,
+      message: "未能核对风暴罐交换数量",
+      completedRuns: 1,
+      remainingRuns: 2,
+      purchased: 0,
+      manaPrismsSpent: 0,
+      purchaseLimit: 9,
+      manaPrismLimit: 90,
+      rotations: 0,
+      needsVerification: false,
+      canRetry: true,
+    };
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "get_cn_active_workflows") {
+        return emptyWorkflows({
+          chapterClear,
+          maintenance,
+          scheduler: {
+            phase: "circuitBroken",
+            activeTaskTitle: "戴冠战",
+            nextWakeAt: null,
+            apCurrent: 80,
+            apMax: 149,
+            stormPods: 2,
+            stormPodsMax: 9,
+            message: "连续 3 次异常，已熔断暂停",
+          },
+        });
+      }
+      if (cmd === "export_workflow_diagnostic_bundle") {
+        return "/tmp/mash-workflow-diag.zip";
+      }
+      return null;
+    });
+
+    const user = userEvent.setup();
+    renderWithTheme(<WorkflowDock />);
+    const chapterRegion = await screen.findByRole("region", { name: "章节首通清理进度" });
+    expect(chapterRegion).toHaveTextContent("0 AP · 禁石 · 禁令咒");
+    const maintenanceRegion = screen.getByRole("region", { name: "自动续刷进度" });
+    expect(maintenanceRegion).toHaveTextContent("绿方块上限 90");
+
+    const exportButtons = screen.getAllByRole("button", { name: "导出脱敏诊断包" });
+    expect(exportButtons).toHaveLength(3);
+    await user.click(exportButtons[0]);
+    expect(invoke).toHaveBeenCalledWith("export_workflow_diagnostic_bundle", {
+      workflowKind: "maintenance",
+      reason: "未能核对风暴罐交换数量",
+    });
+    expect(await screen.findByText("已保存脱敏诊断包：/tmp/mash-workflow-diag.zip")).toBeVisible();
+  });
+});

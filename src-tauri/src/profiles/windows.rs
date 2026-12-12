@@ -1,5 +1,6 @@
 //! Native account windows and the single desktop application instance.
 
+use crate::sync_util::MutexExt;
 use super::{runtime::ProfileRuntime, Profile, Profiles, PROFILES_CHANGED};
 use crate::device_operation::DeviceOperationCoordinator;
 use crate::storage::open_lock_file;
@@ -100,14 +101,13 @@ pub(crate) fn debug_window_label(label: &str) -> String {
 impl ProfileWindows {
     pub(crate) fn find(&self, app: &tauri::AppHandle, label: &str) -> Option<ProfileApp> {
         let label = account_label(label);
-        let runtime = self.windows.lock().unwrap().get(label)?.runtime.clone();
+        let runtime = self.windows.lock_or_recover().get(label)?.runtime.clone();
         Some(ProfileApp::new(app.clone(), runtime, label.into()))
     }
 
     pub(crate) fn all(&self, app: &tauri::AppHandle) -> Vec<ProfileApp> {
         self.windows
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .iter()
             .map(|(label, entry)| {
                 ProfileApp::new(app.clone(), entry.runtime.clone(), label.clone())
@@ -116,7 +116,7 @@ impl ProfileWindows {
     }
 
     pub(crate) fn focused(&self, app: &tauri::AppHandle) -> Option<ProfileApp> {
-        let recent = self.recent.lock().unwrap().clone();
+        let recent = self.recent.lock_or_recover().clone();
         if let Some(window) = app
             .webview_windows()
             .values()
@@ -135,16 +135,16 @@ impl ProfileWindows {
     pub(crate) fn record_focus(&self, label: &str) {
         let label = account_label(label);
         if is_account_window(label) {
-            *self.recent.lock().unwrap() = Some(label.into());
+            *self.recent.lock_or_recover() = Some(label.into());
         }
     }
 
     pub(crate) fn remove(&self, label: &str) {
-        self.windows.lock().unwrap().remove(label);
+        self.windows.lock_or_recover().remove(label);
     }
 
     pub(crate) fn begin_quit(&self, app: &tauri::AppHandle) -> Vec<ProfileApp> {
-        let _opening = self.open_gate.lock().unwrap();
+        let _opening = self.open_gate.lock_or_recover();
         self.quitting.store(true, Ordering::Release);
         self.all(app)
     }
@@ -154,7 +154,7 @@ impl ProfileWindows {
     }
 
     pub(crate) fn quit_is_drained(&self) -> bool {
-        self.is_quitting() && self.windows.lock().unwrap().is_empty()
+        self.is_quitting() && self.windows.lock_or_recover().is_empty()
     }
 
     fn is_quitting(&self) -> bool {
@@ -172,7 +172,7 @@ impl ProfileWindows {
     }
 
     fn open(&self, app: &tauri::AppHandle, requested: Option<Uuid>) -> Result<(), String> {
-        let _opening = self.open_gate.lock().unwrap();
+        let _opening = self.open_gate.lock_or_recover();
         if self.is_quitting() {
             return Err(WINDOW_CLOSING.into());
         }
@@ -211,7 +211,7 @@ impl ProfileWindows {
             .clone();
         config.label = label.clone();
         config.title = title(&current_profile(context)?);
-        self.windows.lock().unwrap().insert(
+        self.windows.lock_or_recover().insert(
             label.clone(),
             AccountWindow {
                 runtime,
@@ -246,11 +246,8 @@ fn focus(window: &WebviewWindow) -> tauri::Result<()> {
 }
 
 fn title(profile: &Profile) -> String {
-    let region = match profile.server {
-        crate::Server::Cn => "国服",
-        crate::Server::Jp => "日服",
-    };
-    format!("Mash · {} · {region}", profile.name)
+    let region = profile.server.label();
+    format!("达·芬奇工房 · {} · {region}", profile.name)
 }
 
 pub(crate) fn profile_changed(app: &ProfileApp) {
@@ -324,7 +321,7 @@ pub(crate) async fn delete_profile(
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let windows = app.state::<ProfileWindows>();
-        let _opening = windows.open_gate.lock().unwrap();
+        let _opening = windows.open_gate.lock_or_recover();
         let root = crate::paths::app_data_dir(&app);
         delete_closed_profile(&app.state::<Profiles>(), &root, id, &confirmation)?;
         let _ = app.emit(PROFILES_CHANGED, ());
@@ -338,7 +335,7 @@ pub(crate) async fn delete_profile(
 pub(crate) async fn open_debug_canvas(app: ProfileApp) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let windows = app.global().state::<ProfileWindows>();
-        let _opening = windows.open_gate.lock().unwrap();
+        let _opening = windows.open_gate.lock_or_recover();
         if app
             .state::<crate::device_operation::DeviceOperationCoordinator>()
             .is_closing()
@@ -407,7 +404,7 @@ pub(crate) fn report_open_error(
 
 pub(crate) fn close_account_windows(app: &ProfileApp) {
     let windows = app.global().state::<ProfileWindows>();
-    let _opening = windows.open_gate.lock().unwrap();
+    let _opening = windows.open_gate.lock_or_recover();
     if let Some(debug_window) = app.get_webview_window(&debug_window_label(app.label())) {
         let _ = debug_window.destroy();
     }

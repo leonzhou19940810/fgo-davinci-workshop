@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "purpose": "Verified CN identity names absent from the installed catalog; shared by bond OCR and maintenance identity checks, not variant-scoped support names.",
+  "entries": [
+    {
+      "collectionNo": 385,
+      "atlasId": 505300,
+      "cnNames": ["梣"],
+      "source": "https://fgo.wiki/w/梣",
+      "sourceNames": ["雨之魔女梣", "救世主梣", "水妃摩根", "梣"],
+      "verifiedOn": "2026-12-03",
+      "evidence": "Mooncell No.385 identity names and the CN bond-limit preview."
+    }
+  ]
+}

@@ -1,0 +1,610 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Badge, Box, Button, Flex, Text } from "@radix-ui/themes";
+import { InlineError } from "../../components/common/InlineError";
+import { invoke, listen } from "../../tauri";
+import type { CnActiveWorkflows } from "../../types/activeWorkflows";
+import type { ChapterClearStage } from "../../types/chapterClear";
+import { formatInvokeError } from "../../utils/formatInvokeError";
+
+const EMPTY: CnActiveWorkflows = {
+  ember: null,
+  bond: null,
+  maintenance: null,
+  chapterClear: null,
+  scheduler: null,
+};
+
+const CHAPTER_STAGE_LABELS: Record<ChapterClearStage, string> = {
+  scanning: "核对首通状态",
+  entering: "进入关卡",
+  battling: "战斗中",
+  verifying: "核对首通奖励",
+  completed: "清理完成",
+  paused: "已暂停",
+  stopped: "已停止",
+  interrupted: "等待恢复",
+};
+const STORY_CHAPTER_STAGE_LABELS: Record<ChapterClearStage, string> = {
+  scanning: "自动寻路核对",
+  entering: "推进剧情",
+  battling: "战斗中",
+  verifying: "核对阶段进度",
+  completed: "章节推进完成",
+  paused: "已暂停",
+  stopped: "已停止",
+  interrupted: "等待恢复",
+};
+
+interface WorkflowDockProps {
+  onOpenChapterClear?: () => void;
+  onOpenScheduler?: () => void;
+  hideSchedulerCard?: boolean;
+}
+
+export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedulerCard = false }: WorkflowDockProps) {
+  const [workflows, setWorkflows] = useState<CnActiveWorkflows>(EMPTY);
+  const [dismissed, setDismissed] = useState<Partial<Record<keyof CnActiveWorkflows, string>>>({});
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [exportingKeys, setExportingKeys] = useState<Partial<Record<keyof CnActiveWorkflows, string>>>({});
+  const [errors, setErrors] = useState<Partial<Record<keyof CnActiveWorkflows, string>>>({});
+  const [exportErrors, setExportErrors] = useState<Partial<Record<keyof CnActiveWorkflows, { id: string; text: string }>>>({});
+  const [notices, setNotices] = useState<Partial<Record<keyof CnActiveWorkflows, { id: string; text: string }>>>({});
+  const exportRequestSeq = useRef<Partial<Record<keyof CnActiveWorkflows, number>>>({});
+  const preparedBondIds = useRef(new Set<string>());
+  const alive = useRef(true);
+
+  const refresh = useCallback(async () => {
+    try {
+      const value = (await invoke<CnActiveWorkflows | null>("get_cn_active_workflows")) ?? EMPTY;
+      if (!alive.current) return;
+      if (value.bond?.phase === "awaitingPreview" && !preparedBondIds.current.has(value.bond.id)) {
+        const bondId = value.bond.id;
+        preparedBondIds.current.add(bondId);
+        setWorkflows(value);
+        setBusyKey("bond");
+        try {
+          const prepared = await invoke<CnActiveWorkflows["bond"]>("prepare_cn_bond_workflow", { id: bondId });
+          if (alive.current) {
+            setWorkflows((current) => ({ ...current, bond: prepared }));
+          }
+        } catch (error) {
+          if (alive.current) {
+            setErrors((current) => ({ ...current, bond: formatInvokeError(error) }));
+          }
+        } finally {
+          if (alive.current) setBusyKey((current) => (current === "bond" ? null : current));
+        }
+        return;
+      }
+      setWorkflows(value);
+    } catch {
+      /* Individual actions report actionable errors in their own card. */
+    }
+  }, []);
+
+  useEffect(() => {
+    alive.current = true;
+    void refresh();
+    const timer = window.setInterval(() => { void refresh(); }, 1500);
+    const unlistenChapter = listen("cn-chapter-clear-workflow", () => { void refresh(); });
+    const unlistenScheduler = listen("cn-scheduler-updated", () => { void refresh(); });
+    const unlistenProfile = listen("profile-changed", () => {
+      preparedBondIds.current.clear();
+      setDismissed({});
+      setExportingKeys({});
+      setErrors({});
+      setExportErrors({});
+      setNotices({});
+      void refresh();
+    });
+    return () => {
+      alive.current = false;
+      window.clearInterval(timer);
+      void unlistenChapter.then((stop) => stop()).catch(() => {});
+      void unlistenScheduler.then((stop) => stop()).catch(() => {});
+      void unlistenProfile.then((stop) => stop()).catch(() => {});
+    };
+  }, [refresh]);
+
+  const ember = workflows.ember && dismissed.ember !== workflows.ember.id ? workflows.ember : null;
+  const bond = workflows.bond && dismissed.bond !== workflows.bond.id ? workflows.bond : null;
+  const maintenance = workflows.maintenance && dismissed.maintenance !== workflows.maintenance.id ? workflows.maintenance : null;
+  const chapterClear = workflows.chapterClear && dismissed.chapterClear !== workflows.chapterClear.id ? workflows.chapterClear : null;
+  const scheduler = !hideSchedulerCard && workflows.scheduler && dismissed.scheduler !== `${workflows.scheduler.phase}:${workflows.scheduler.message}` ? workflows.scheduler : null;
+
+  if (!ember && !bond && !maintenance && !chapterClear && !scheduler) return null;
+
+  const dismiss = (key: keyof CnActiveWorkflows, id: string) => {
+    setDismissed((current) => ({ ...current, [key]: id }));
+  };
+
+  async function runAction(
+    key: keyof CnActiveWorkflows,
+    action: () => Promise<void>,
+  ) {
+    setBusyKey(key);
+    setErrors((current) => ({ ...current, [key]: "" }));
+    try {
+      await action();
+    } catch (error) {
+      if (alive.current) setErrors((current) => ({ ...current, [key]: formatInvokeError(error) }));
+    } finally {
+      if (alive.current) setBusyKey((current) => (current === key ? null : current));
+    }
+  }
+
+  async function exportDiagnostic(
+    key: keyof CnActiveWorkflows,
+    workflowId: string,
+    workflowKind: string,
+    reason: string,
+  ) {
+    const seq = (exportRequestSeq.current[key] ?? 0) + 1;
+    exportRequestSeq.current[key] = seq;
+    setExportingKeys((current) => ({ ...current, [key]: workflowId }));
+    setNotices((current) => ({ ...current, [key]: undefined }));
+    setExportErrors((current) => ({ ...current, [key]: undefined }));
+    try {
+      const savedPath = await invoke<string | null>("export_workflow_diagnostic_bundle", {
+        workflowKind,
+        reason,
+      });
+      if (alive.current && exportRequestSeq.current[key] === seq) {
+        setNotices((current) => ({
+          ...current,
+          [key]: {
+            id: workflowId,
+            text: savedPath ? `已保存脱敏诊断包：${savedPath}` : "已取消导出",
+          },
+        }));
+      }
+    } catch (error) {
+      if (alive.current && exportRequestSeq.current[key] === seq) {
+        setExportErrors((current) => ({
+          ...current,
+          [key]: { id: workflowId, text: formatInvokeError(error) },
+        }));
+      }
+    } finally {
+      if (alive.current && exportRequestSeq.current[key] === seq) {
+        setExportingKeys((current) =>
+          current[key] === workflowId ? { ...current, [key]: undefined } : current,
+        );
+      }
+    }
+  }
+
+  const emberFinished = ember != null && ["completed", "stopped", "failed", "interrupted", "awaitingResources"].includes(ember.stage);
+  const emberAttention = ember?.stage === "awaitingApproval";
+
+  const bondTerminal = bond != null && (bond.phase === "finished" || bond.phase === "cancelled");
+  const bondAttention = bond != null && (bond.phase === "awaitingApproval" || bond.phase === "submitted" || bond.phase === "opened");
+
+  const maintenanceTerminal = maintenance != null && (maintenance.phase === "finished" || maintenance.phase === "cancelled");
+  const maintenanceAttention = maintenance?.canRetry === true;
+
+  const chapterTerminal = chapterClear != null && (chapterClear.stage === "completed" || chapterClear.stage === "stopped");
+  const chapterResumable = chapterClear != null && (chapterClear.stage === "paused" || chapterClear.stage === "interrupted");
+  const schedulerAttention = scheduler?.phase === "circuitBroken" || scheduler?.phase === "paused";
+  const schedulerActive = scheduler?.phase === "running" || scheduler?.phase === "sleeping";
+
+  return (
+    <Box className="workflow-dock" role="region" aria-label="后台任务进度">
+      {ember && (
+        <Box
+          className={`workflow-dock-card${emberAttention ? " workflow-dock-card--attention" : ""}`}
+          role="region"
+          aria-label="种火补刷与强化进度"
+        >
+          <Flex align="center" justify="between" gap="3" wrap="wrap">
+            <Box className="workflow-dock-main">
+              <Flex align="center" gap="2" wrap="wrap">
+                {emberAttention && <Badge color="amber" variant="soft">待你确认</Badge>}
+                <Text size="2" weight="bold">{ember.target.servant} · Lv. {ember.target.current} → {ember.goal}</Text>
+                <Text size="2" role="status">{ember.message}</Text>
+              </Flex>
+              <Text as="p" size="1" color="gray" mt="1" mb="0">
+                已完成 {ember.batches ?? 0} 批 · 累计 {ember.spentCards ?? 0} 张 / {(ember.spentQp ?? 0).toLocaleString()} QP
+                {ember.budget && ` · 总预算 ${ember.budget.maxCards} 张 / ${ember.budget.maxQp.toLocaleString()} QP`}
+              </Text>
+              {emberAttention && ember.batch && (
+                <Text as="p" size="2" weight="medium" color="amber" mt="1" mb="0">
+                  本批 {ember.batch.stars.length} 张 · +{ember.batch.experience.toLocaleString()} EXP · {ember.batch.qp.toLocaleString()} QP
+                </Text>
+              )}
+            </Box>
+            <Flex align="center" gap="2" wrap="wrap" className="workflow-dock-actions">
+              {emberAttention && ember.batch && (
+                <Button
+                  size="2"
+                  disabled={busyKey === "ember"}
+                  onClick={() => void runAction("ember", async () => {
+                    const updated = await invoke<CnActiveWorkflows["ember"]>("approve_cn_ember_workflow", { id: ember.id });
+                    if (alive.current) setWorkflows((current) => ({ ...current, ember: updated }));
+                  })}
+                >
+                  确认本批强化
+                </Button>
+              )}
+              {emberFinished ? (
+                <Button size="1" variant="ghost" color="gray" onClick={() => dismiss("ember", ember.id)}>收起</Button>
+              ) : (
+                <Button
+                  size="1"
+                  variant="soft"
+                  color="gray"
+                  disabled={busyKey === "ember"}
+                  onClick={() => void runAction("ember", async () => {
+                    const updated = await invoke<CnActiveWorkflows["ember"]>("stop_cn_ember_workflow", { id: ember.id });
+                    if (alive.current) setWorkflows((current) => ({ ...current, ember: updated }));
+                  })}
+                >
+                  停止补刷与强化
+                </Button>
+              )}
+            </Flex>
+          </Flex>
+          <InlineError message={errors.ember} />
+        </Box>
+      )}
+
+      {bond && (
+        <Box
+          className={`workflow-dock-card${bondAttention ? " workflow-dock-card--attention" : ""}`}
+          role="region"
+          aria-label="梦火与续刷进度"
+        >
+          <Flex align="center" justify="between" gap="4" wrap="wrap">
+            <Box className="workflow-dock-main">
+              <Flex align="center" gap="2" wrap="wrap">
+                {bondAttention && <Badge color="amber" variant="soft">待你确认</Badge>}
+                <Text size="2" weight="bold">{bond.servant} · 牵绊 Lv. {bond.level}</Text>
+                {bond.route && !bondTerminal && (
+                  <Text size="1" color="gray">
+                    {bond.route.title} · {bond.remainingRuns == null ? "继续原任务" : `剩余 ${bond.remainingRuns} 场`}
+                  </Text>
+                )}
+              </Flex>
+              {bond.phase === "awaitingApproval" && bond.quote ? (
+                <Text as="p" size="2" weight="medium" color="purple" mt="1" mb="0">
+                  牵绊上限 {bond.quote.previousCap} → {bond.quote.nextCap} · 梦火 {bond.quote.lanterns} 个 · {bond.quote.qp.toLocaleString()} QP
+                </Text>
+              ) : (
+                <Text as="p" size="2" color="gray" role="status" mt="1" mb="0">{bond.message}</Text>
+              )}
+              {!bond.route && !bondTerminal && (
+                <Text as="p" size="1" color="gray" mt="1" mb="0">
+                  原任务没有关卡目录记录。开放后请手动返回原关卡的助战页，{bond.remainingRuns == null ? "再继续原任务" : `继续剩余 ${bond.remainingRuns} 场`}。
+                </Text>
+              )}
+            </Box>
+            <Flex align="center" gap="2" wrap="wrap" className="workflow-dock-actions">
+              {bond.phase === "awaitingPreview" && (
+                <Button
+                  size="2"
+                  variant="soft"
+                  disabled={busyKey === "bond"}
+                  onClick={() => void runAction("bond", async () => {
+                    await invoke("prepare_cn_bond_workflow", { id: bond.id });
+                    await refresh();
+                  })}
+                >
+                  {busyKey === "bond" ? "正在核对梦火对象…" : "重新读取梦火预览"}
+                </Button>
+              )}
+              {bond.phase === "awaitingApproval" && bond.quote && (
+                <Button
+                  size="2"
+                  disabled={busyKey === "bond"}
+                  onClick={() => void runAction("bond", async () => {
+                    await invoke("apply_cn_bond_workflow", { id: bond.id });
+                    await refresh();
+                  })}
+                >
+                  {bond.route ? "确认使用梦火并续刷" : "确认使用梦火"}
+                </Button>
+              )}
+              {bond.phase === "submitted" && (
+                <Button
+                  size="2"
+                  disabled={busyKey === "bond"}
+                  onClick={() => void runAction("bond", async () => {
+                    await invoke("apply_cn_bond_workflow", { id: bond.id });
+                    await refresh();
+                  })}
+                >
+                  {bond.route ? "核对开放结果并续刷" : "核对开放结果"}
+                </Button>
+              )}
+              {bond.phase === "opened" && (
+                <Button
+                  size="2"
+                  disabled={busyKey === "bond"}
+                  onClick={() => void runAction("bond", async () => {
+                    await invoke("resume_cn_bond_workflow", {
+                      id: bond.id,
+                      ...(!bond.route ? { manualReturned: true } : {}),
+                    });
+                    await refresh();
+                  })}
+                >
+                  {bond.route ? "返回原关卡续刷" : "已返回原关助战，继续"}
+                </Button>
+              )}
+              {bondTerminal ? (
+                <Button size="2" variant="ghost" color="gray" onClick={() => dismiss("bond", bond.id)}>收起</Button>
+              ) : bond.phase !== "submitted" && bond.phase !== "resuming" && (
+                <Button
+                  size="2"
+                  variant="soft"
+                  color="gray"
+                  disabled={busyKey === "bond"}
+                  onClick={() => void runAction("bond", async () => {
+                    await invoke("cancel_cn_bond_workflow", { id: bond.id });
+                    await refresh();
+                  })}
+                >
+                  取消梦火续刷
+                </Button>
+              )}
+            </Flex>
+          </Flex>
+          <InlineError message={errors.bond} />
+        </Box>
+      )}
+
+      {maintenance && (
+        <Box
+          className={`workflow-dock-card${maintenanceAttention ? " workflow-dock-card--attention" : ""}`}
+          role="region"
+          aria-label="自动续刷进度"
+        >
+          <Flex align="center" justify="between" gap="3" wrap="wrap">
+            <Box className="workflow-dock-main">
+              <Flex align="center" gap="2" wrap="wrap">
+                {maintenanceAttention && <Badge color="amber" variant="soft">待你确认</Badge>}
+                <Text size="2" weight="medium">
+                  自动续刷 · 已完成 {maintenance.completedRuns} 场{maintenance.remainingRuns != null ? ` · 剩余 ${maintenance.remainingRuns} 场` : ""}
+                </Text>
+                <Badge size="1" color="teal" variant="soft">
+                  绿方块上限 {maintenance.manaPrismLimit}
+                </Badge>
+              </Flex>
+              <Text as="p" size="2" role="status" mt="1" mb="0">{maintenance.message}</Text>
+              <Text as="p" size="1" color="gray" mt="1" mb="0">
+                已补购 {maintenance.purchased}/{maintenance.purchaseLimit} 罐 · 魔力棱镜 {maintenance.manaPrismsSpent}/{maintenance.manaPrismLimit} · 已换人 {maintenance.rotations} 次
+              </Text>
+            </Box>
+            <Flex gap="2" wrap="wrap" className="workflow-dock-actions">
+              {maintenance.canRetry && (
+                <Button
+                  size="2"
+                  disabled={busyKey === "maintenance"}
+                  onClick={() => void runAction("maintenance", async () => {
+                    await invoke("retry_cn_battle_maintenance", { id: maintenance.id });
+                    await refresh();
+                  })}
+                >
+                  {maintenance.needsVerification ? "核对操作结果" : "重新核对并继续"}
+                </Button>
+              )}
+              {maintenanceAttention && (
+                <Button
+                  size="2"
+                  variant="soft"
+                  color="gray"
+                  disabled={exportingKeys.maintenance === maintenance.id}
+                  onClick={() => void exportDiagnostic("maintenance", maintenance.id, "maintenance", maintenance.message)}
+                >
+                  {exportingKeys.maintenance === maintenance.id ? "导出中…" : "导出脱敏诊断包"}
+                </Button>
+              )}
+              {maintenanceTerminal ? (
+                <Button size="2" variant="ghost" color="gray" onClick={() => dismiss("maintenance", maintenance.id)}>收起</Button>
+              ) : (
+                <Button
+                  size="2"
+                  variant="soft"
+                  color="gray"
+                  disabled={busyKey === "maintenance"}
+                  onClick={() => void runAction("maintenance", async () => {
+                    await invoke("cancel_cn_battle_maintenance", { id: maintenance.id });
+                    await refresh();
+                  })}
+                >
+                  停止任务
+                </Button>
+              )}
+            </Flex>
+          </Flex>
+          {notices.maintenance?.id === maintenance.id && (
+            <Text as="p" size="1" color="gray" role="status" mt="1" mb="0">{notices.maintenance.text}</Text>
+          )}
+          <InlineError message={errors.maintenance || (exportErrors.maintenance?.id === maintenance.id ? exportErrors.maintenance.text : "")} />
+        </Box>
+      )}
+
+      {chapterClear && (
+        <Box
+          className={`workflow-dock-card${chapterResumable ? " workflow-dock-card--attention" : ""}`}
+          role="region"
+          aria-label="章节首通清理进度"
+        >
+          <Flex align="center" justify="between" gap="3" wrap="wrap">
+            <Box className="workflow-dock-main">
+              <Flex align="center" gap="2" wrap="wrap">
+                <Badge color={chapterResumable ? "amber" : "gray"} variant="soft">
+                  {chapterResumable
+                    ? "待你确认"
+                    : chapterClear.mode === "storyChapter"
+                      ? STORY_CHAPTER_STAGE_LABELS[chapterClear.stage]
+                      : CHAPTER_STAGE_LABELS[chapterClear.stage]}
+                </Badge>
+                <Text size="2" weight="bold">
+                  {chapterClear.mode === "storyChapter"
+                    ? "主线物语自动推进"
+                    : chapterClear.mode === "storyList"
+                      ? "主线物语 0 AP 剧情"
+                      : chapterClear.mode === "freeQueue"
+                        ? `多章 0 AP 首通 · 第 ${(chapterClear.currentChapterIndex ?? 0) + 1}/${chapterClear.chapters?.length || chapterClear.queuedChapterIds?.length || 1} 章`
+                        : "章节首通清理"} · {chapterClear.chapterName}
+                </Text>
+                <Text size="1" color="gray">
+                  {chapterClear.mode === "storyChapter"
+                    ? `已完成 ${chapterClear.completedQuests} 节 · 跳过 ${chapterClear.skippedQuests} 节 · 共 ${chapterClear.totalQuests} 节`
+                    : chapterClear.mode === "storyList"
+                      ? `已完成 ${chapterClear.completedQuests} 节 · 累计 ${chapterClear.battleRuns} 场战斗`
+                      : chapterClear.mode === "freeQueue"
+                        ? (() => {
+                            const chs = chapterClear.chapters ?? [];
+                            const claimed = chs.reduce((s, c) => s + c.skippedClaimed, 0);
+                            const nonZero = chs.reduce((s, c) => s + c.skippedNotZeroAp, 0);
+                            const missing = chs.reduce((s, c) => s + c.skippedLocked + c.skippedNotFound, 0);
+                            return `首通 ${chapterClear.completedQuests} · 已领 ${claimed}${nonZero > 0 ? ` · 非0AP ${nonZero}` : ""}${missing > 0 ? ` · 缺/锁 ${missing}` : ""} · 共 ${chapterClear.totalQuests} 关`;
+                          })()
+                        : `首通 ${chapterClear.completedQuests} 关 · 跳过 ${chapterClear.skippedQuests} 关 · 共 ${chapterClear.totalQuests} 关`}
+                </Text>
+                <Badge size="1" color="teal" variant="soft">
+                  {chapterClear.mode === "storyList" || chapterClear.mode === "storyChapter"
+                    ? "0 AP · 禁石 · 禁令咒"
+                    : "0 AP · 禁石 · 禁苹果/茶壶/风暴罐"}
+                </Badge>
+              </Flex>
+              <Text as="p" size="2" color="gray" role="status" mt="1" mb="0">{chapterClear.message}</Text>
+            </Box>
+            <Flex gap="2" wrap="wrap" className="workflow-dock-actions">
+              {chapterResumable && (
+                <Button
+                  size="2"
+                  disabled={busyKey === "chapterClear"}
+                  onClick={() => void runAction("chapterClear", async () => {
+                    const updated = await invoke<CnActiveWorkflows["chapterClear"]>("resume_cn_chapter_clear_workflow", { workflowId: chapterClear.id });
+                    if (alive.current) setWorkflows((current) => ({ ...current, chapterClear: updated }));
+                  })}
+                >
+                  重新核对并继续
+                </Button>
+              )}
+              {chapterResumable && (
+                <Button
+                  size="2"
+                  variant="soft"
+                  color="gray"
+                  disabled={exportingKeys.chapterClear === chapterClear.id}
+                  onClick={() => void exportDiagnostic("chapterClear", chapterClear.id, "chapterClear", chapterClear.message)}
+                >
+                  {exportingKeys.chapterClear === chapterClear.id ? "导出中…" : "导出脱敏诊断包"}
+                </Button>
+              )}
+              {onOpenChapterClear && (
+                <Button size="2" variant="soft" onClick={onOpenChapterClear}>查看清单</Button>
+              )}
+              {chapterTerminal ? (
+                <Button size="2" variant="ghost" color="gray" onClick={() => dismiss("chapterClear", chapterClear.id)}>收起</Button>
+              ) : (
+                <Button
+                  size="2"
+                  variant="soft"
+                  color="gray"
+                  disabled={busyKey === "chapterClear"}
+                  onClick={() => void runAction("chapterClear", async () => {
+                    const updated = await invoke<CnActiveWorkflows["chapterClear"]>("stop_cn_chapter_clear_workflow", { workflowId: chapterClear.id });
+                    if (alive.current) setWorkflows((current) => ({ ...current, chapterClear: updated }));
+                  })}
+                >
+                  停止清理
+                </Button>
+              )}
+            </Flex>
+          </Flex>
+          {notices.chapterClear?.id === chapterClear.id && (
+            <Text as="p" size="1" color="gray" role="status" mt="1" mb="0">{notices.chapterClear.text}</Text>
+          )}
+          <InlineError message={errors.chapterClear || (exportErrors.chapterClear?.id === chapterClear.id ? exportErrors.chapterClear.text : "")} />
+        </Box>
+      )}
+
+      {scheduler && (
+        <Box
+          className={`workflow-dock-card${schedulerAttention ? " workflow-dock-card--attention" : ""}`}
+          role="region"
+          aria-label="自动调度器进度"
+        >
+          <Flex align="center" justify="between" gap="3" wrap="wrap">
+            <Box className="workflow-dock-main">
+              <Flex align="center" gap="2" wrap="wrap">
+                <Badge
+                  color={scheduler.phase === "circuitBroken" ? "red" : scheduler.phase === "paused" ? "amber" : scheduler.phase === "sleeping" ? "blue" : "green"}
+                  variant="soft"
+                >
+                  {scheduler.phase === "circuitBroken"
+                    ? "熔断待确认"
+                    : scheduler.phase === "paused"
+                      ? "调度已暂停"
+                      : scheduler.phase === "sleeping"
+                        ? "休眠回体中"
+                        : "自动调度中"}
+                </Badge>
+                <Text size="2" weight="bold">
+                  自动调度台{scheduler.activeTaskTitle ? ` · ${scheduler.activeTaskTitle}` : ""}
+                </Text>
+                {scheduler.apCurrent != null && scheduler.apMax != null && (
+                  <Text size="1" color="gray">
+                    AP {scheduler.apCurrent}/{scheduler.apMax}
+                    {scheduler.stormPods != null && scheduler.stormPodsMax != null
+                      ? ` · 风暴罐 ${scheduler.stormPods}/${scheduler.stormPodsMax}`
+                      : ""}
+                  </Text>
+                )}
+              </Flex>
+              <Text as="p" size="2" color="gray" role="status" mt="1" mb="0">{scheduler.message}</Text>
+            </Box>
+            <Flex gap="2" wrap="wrap" className="workflow-dock-actions">
+              {schedulerAttention && (
+                <Button
+                  size="2"
+                  variant="soft"
+                  color="gray"
+                  disabled={exportingKeys.scheduler === `${scheduler.phase}:${scheduler.message}`}
+                  onClick={() => void exportDiagnostic("scheduler", `${scheduler.phase}:${scheduler.message}`, "scheduler", scheduler.message)}
+                >
+                  {exportingKeys.scheduler === `${scheduler.phase}:${scheduler.message}` ? "导出中…" : "导出脱敏诊断包"}
+                </Button>
+              )}
+              {onOpenScheduler && (
+                <Button size="2" variant="soft" onClick={onOpenScheduler}>打开调度台</Button>
+              )}
+              {schedulerActive ? (
+                <Button
+                  size="2"
+                  variant="soft"
+                  color="gray"
+                  disabled={busyKey === "scheduler"}
+                  onClick={() => void runAction("scheduler", async () => {
+                    await invoke("stop_cn_scheduler");
+                    await refresh();
+                  })}
+                >
+                  停止调度
+                </Button>
+              ) : (
+                <Button
+                  size="2"
+                  variant="ghost"
+                  color="gray"
+                  onClick={() => dismiss("scheduler", `${scheduler.phase}:${scheduler.message}`)}
+                >
+                  收起
+                </Button>
+              )}
+            </Flex>
+          </Flex>
+          {notices.scheduler?.id === `${scheduler.phase}:${scheduler.message}` && (
+            <Text as="p" size="1" color="gray" role="status" mt="1" mb="0">{notices.scheduler.text}</Text>
+          )}
+          <InlineError message={errors.scheduler || (exportErrors.scheduler?.id === `${scheduler.phase}:${scheduler.message}` ? exportErrors.scheduler.text : "")} />
+        </Box>
+      )}
+    </Box>
+  );
+}

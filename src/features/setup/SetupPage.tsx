@@ -11,6 +11,7 @@ interface SetupPageProps {
   onBack?: () => void;
   onReady?: () => void;
   onExitBlockedChange?: (blocked: boolean) => void;
+  onOpenChaldea?: () => void;
 }
 
 interface ResourceManagementPanelProps {
@@ -81,33 +82,8 @@ export function ResourceManagementPanel({
 
   useEffect(() => () => onExitBlockedChange?.(false), [onExitBlockedChange]);
 
-  return (
-    <Flex direction="column" gap="4" className={embedded ? "resource-panel-embedded" : undefined}>
-      {!embedded && (
-        <Flex align="start" justify="between" gap="3">
-          <Box>
-            <Text size="6" weight="bold">
-              资源管理
-            </Text>
-          </Box>
-          {mode === "manage" && onBack && (
-            <Flex align="center" gap="2">
-              <Button
-                type="button"
-                variant="soft"
-                color="gray"
-                onClick={handleCancel}
-                disabled={exitBlocked}
-              >
-                取消
-              </Button>
-              <Button type="button" onClick={handleDone} disabled={exitBlocked}>
-                完成
-              </Button>
-            </Flex>
-          )}
-        </Flex>
-      )}
+  const statusFeedback = (
+    <>
       {checking && (
         <Flex align="center" gap="2">
           <Spinner size="1" />
@@ -122,7 +98,57 @@ export function ResourceManagementPanel({
           检查失败：{error}
         </Text>
       )}
+    </>
+  );
 
+  if (embedded) {
+    return (
+      <Flex direction="column" className="settings-section-panel settings-basic settings-resources">
+        <Flex direction="column" className="recognition-setting-block">
+          <RuntimeBundleButton
+            layout="settings"
+            status={runtimeStatus}
+            onInstalled={refresh}
+            onBusyChange={setRuntimeBusy}
+          />
+          <AssetBundleButton
+            layout="settings"
+            status={assetStatus}
+            onImported={refresh}
+            onBusyChange={setAssetsBusy}
+          />
+          {statusFeedback}
+        </Flex>
+      </Flex>
+    );
+  }
+
+  return (
+    <Flex direction="column" gap="4">
+      <Flex align="start" justify="between" gap="3">
+        <Box>
+          <Text size="6" weight="bold">
+            资源管理
+          </Text>
+        </Box>
+        {mode === "manage" && onBack && (
+          <Flex align="center" gap="2">
+            <Button
+              type="button"
+              variant="soft"
+              color="gray"
+              onClick={handleCancel}
+              disabled={exitBlocked}
+            >
+              取消
+            </Button>
+            <Button type="button" onClick={handleDone} disabled={exitBlocked}>
+              完成
+            </Button>
+          </Flex>
+        )}
+      </Flex>
+      {statusFeedback}
       <Box className={`setup-requirement ${runtimeReady ? "ready" : "missing"}`}>
         <Text size="3" weight="bold">
           CV 运行时
@@ -160,10 +186,11 @@ export function ResourceManagementPanel({
   );
 }
 
-export function SetupPage({ mode = "setup", onBack, onReady, onExitBlockedChange }: SetupPageProps) {
+export function SetupPage({ mode = "setup", onBack, onReady, onExitBlockedChange, onOpenChaldea }: SetupPageProps) {
   return (
     <Flex direction="column" className="setup-page">
       <Box className="setup-panel">
+        {onOpenChaldea && <Flex className="chaldea-setup-entry" gap="3" align="center" wrap="wrap"><Button variant="soft" onClick={onOpenChaldea}>同步迦勒底</Button><Text size="1" color="gray">账号同步可独立使用，无需先下载战斗资源。</Text></Flex>}
         <ResourceManagementPanel mode={mode} onBack={onBack} onReady={onReady} onExitBlockedChange={onExitBlockedChange} />
       </Box>
     </Flex>

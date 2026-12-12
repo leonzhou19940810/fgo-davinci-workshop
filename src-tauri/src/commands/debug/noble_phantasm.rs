@@ -1,3 +1,4 @@
+use crate::sync_util::MutexExt;
 use super::*;
 
 #[tauri::command]
@@ -26,7 +27,7 @@ pub fn debug_read_noble_phantasm_gauges_live(
 
     loop {
         let sample = {
-            let mut guard = debug_state.0.lock().unwrap();
+            let mut guard = debug_state.0.lock_or_recover();
             let client = guard
                 .as_mut()
                 .ok_or_else(|| "debug sidecar not initialized".to_string())?;
@@ -68,7 +69,7 @@ fn read_noble_phantasm_gauges(
 
     ensure_debug_sidecar(app, debug_state, current_server(server_state))?;
 
-    let mut guard = debug_state.0.lock().unwrap();
+    let mut guard = debug_state.0.lock_or_recover();
     let client = guard
         .as_mut()
         .ok_or_else(|| "debug sidecar not initialized".to_string())?;

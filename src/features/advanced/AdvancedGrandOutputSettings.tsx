@@ -63,7 +63,7 @@ export function GrandOutputSettings({
     const member = partyMembers[slotIndex];
     if (!selectingRole || !member?.servant) return;
     const existing = normalized.find(config => config.role === selectingRole);
-    const next = { ...existing, memberId: member.memberId ?? null, slotIndex, servantId: member.servant.id, isSupport: member.isSupport, npCard: existing?.npCard ?? "auto" as const, priority: existing?.priority ?? "damage" as const, role: selectingRole };
+    const next = { ...existing, formationLinked: false, memberId: member.memberId ?? null, slotIndex, servantId: member.servant.id, isSupport: member.isSupport, npCard: existing?.npCard ?? "auto" as const, priority: existing?.priority ?? "damage" as const, role: selectingRole };
     persist([...normalized.filter(config => config.role !== selectingRole), next]);
     setSelectingRole(null);
   };
@@ -77,7 +77,7 @@ export function GrandOutputSettings({
   ) => {
     persist(
       normalized.map((item, itemIndex) =>
-        itemIndex === index ? { ...item, ...patch } : item
+        itemIndex === index ? { ...item, ...patch, formationLinked: false } : item
       )
     );
   };
@@ -88,7 +88,11 @@ export function GrandOutputSettings({
     const primaryIndex = next.findIndex((item) => item.role === primaryRole);
     const previousRole = next[index].role;
     next[index].role = primaryRole;
-    if (primaryIndex >= 0) next[primaryIndex].role = previousRole;
+    next[index].formationLinked = false;
+    if (primaryIndex >= 0) {
+      next[primaryIndex].role = previousRole;
+      next[primaryIndex].formationLinked = false;
+    }
     persist(next);
     setSettingsIndex(primaryIndex >= 0 ? primaryIndex : index);
   };

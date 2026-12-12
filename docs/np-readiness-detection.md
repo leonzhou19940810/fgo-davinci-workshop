@@ -1,6 +1,6 @@
 # 宝具就绪检测
 
-Sidecar 提供宝具卡、底部条亮度及数字槽的原始测量，Rust 根据配置选择就绪规则。识别位于 [cv.py](../sidecar/cv-code/mash_cv/cv.py)，采样位于 [attack/selection_runtime.rs](../src-tauri/src/runner/attack/selection_runtime.rs)，完整性与聚合规则位于 [attack/noble_phantasm.rs](../src-tauri/src/runner/attack/noble_phantasm.rs)。
+Sidecar 提供宝具卡、底部条亮度及数字槽的原始测量，Rust 根据配置选择就绪规则。识别位于 [noble_phantasms.py](../sidecar/cv-code/mash_cv/noble_phantasms.py)，采样位于 [attack/selection_runtime.rs](../src-tauri/src/runner/attack/selection_runtime.rs)，完整性与聚合规则位于 [attack/noble_phantasm.rs](../src-tauri/src/runner/attack/noble_phantasm.rs)。
 
 ## 三种模式
 
@@ -29,7 +29,7 @@ Attack 页面先等待全部五张普通卡都有 suit / icon 信号，再读取
 
 选卡前默认用 CNN-CTC 读取完整百分比，接受置信度合格且范围为 0–300 的结果。模型没有可靠读数或无法运行时，使用固定百位检测。百位检测先检查白色数字主体的高度与位置，再按当前数字槽的像素高度缩放通用数字模板进行匹配，以排除宝具标签笔画、底线、百分号和字幕残片。
 
-开发版的“图像识别调试”可单独验证单数字模型，“完整数字识别调试”可单独验证 CNN-CTC。影子模式比较结果，不一致即停止。规则见[识别模式](battle-scene-detection.md#识别模式)。
+Beta 和开发版的「设置 → 应用 → 应用调试」中，「图像识别调试」可单独验证单数字模型，「完整数字识别调试」可单独验证 CNN-CTC。影子模式比较结果，不一致即停止。规则见[识别模式](battle-scene-detection.md#识别模式)。
 
 ## 响应字段
 
@@ -50,7 +50,7 @@ Attack 页面先等待全部五张普通卡都有 suit / icon 信号，再读取
 
 ```bash
 cd sidecar/cv-code
-poetry -P ../cv-runtime run pytest tests/test_cv.py -k NoblePhantasms
+poetry -P ../cv-runtime run pytest tests/test_cv_noble_phantasms.py
 cd ../..
 cargo test --manifest-path src-tauri/Cargo.toml np_gauge
 ```

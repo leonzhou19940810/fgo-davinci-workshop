@@ -1,5 +1,6 @@
 //! Servant portrait and face asset selection.
 
+use crate::sync_util::MutexExt;
 use super::servants::{servants_data, ServantInfo};
 use crate::commands::projects::update_app_ui_settings;
 use crate::commands::runtime::resolve_servant_assets_dir;
@@ -181,7 +182,7 @@ fn allowed_portrait_ids(servant_id: u32, variant_key: Option<&str>) -> Result<Ve
 }
 
 fn saved_portrait_id(settings: &Mutex<AppUiSettings>, variant_key: Option<&str>) -> Option<u32> {
-    let settings = settings.lock().unwrap();
+    let settings = settings.lock_or_recover();
     variant_key.and_then(|key| settings.servant_portrait_selections.get(key).copied())
 }
 

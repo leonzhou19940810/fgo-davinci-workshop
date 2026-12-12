@@ -43,6 +43,89 @@ pub(super) fn needs_api_key(version: &str) -> bool {
     super::version::parse(version).is_some_and(|parts| parts >= [3, 3, 9])
 }
 
+/// Device verification harness: production uses authorize_automatically inside
+/// the capture operation so the same device lease spans setup and collection.
+#[cfg(test)]
+fn initialize_api_access(
+    adb_path: &Path,
+    serial: &str,
+    cancellation: &OperationCancellation,
+    keys: &ApiKeyStore,
+    jar_path: &Path,
+    progress: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    client::on_device(adb_path, serial, |port, _| {
+        authorize_automatically(
+            keys,
+            adb_path,
+            jar_path,
+            serial,
+            port,
+            cancellation,
+            progress,
+        )
+        .map(|_| ())
+    })
+}
+
+pub(super) fn authorize_automatically(
+    store: &ApiKeyStore,
+    adb_path: &Path,
+    jar_path: &Path,
+    serial: &str,
+    port: u16,
+    cancellation: &OperationCancellation,
+    progress: &mut dyn FnMut(&str),
+) -> Result<String, String> {
+    cancellation.check()?;
+    if let Some(key) = store.get(serial)? {
+        match validate_saved_key(
+            &mut |timeout| validate_with_timeout(port, &key, timeout),
+            &mut || cancellation.wait(Duration::from_millis(250)),
+            cancellation,
+        ) {
+            Ok(()) => return Ok(key),
+            Err(error)
+                if error == client::AUTHENTICATION_FAILED || error == client::API_DISABLED => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let mut clipboard = ClipboardReader::start(adb_path, jar_path, serial, cancellation)?;
+    super::api_setup::copy_sync_token(adb_path, serial, cancellation, progress)?;
+    let started = Instant::now();
+    loop {
+        cancellation.check()?;
+        if started.elapsed() > Duration::from_secs(30) {
+            return Err("未能自动读取 Reqable 专用令牌，请重试同步".into());
+        }
+        let Some(text) = clipboard.next_text()? else {
+            continue;
+        };
+        let Some(key) = candidate(&text) else {
+            continue;
+        };
+        if !check_reqable_focus(&mut |command| {
+            run_adb(adb_path, &["-s", serial, "shell", command])
+        })? {
+            return Err("Reqable 已离开前台，已取消令牌导入，请重试同步".into());
+        }
+        match validate_saved_key(
+            &mut |timeout| validate_with_timeout(port, key, timeout),
+            &mut || cancellation.wait(Duration::from_millis(250)),
+            cancellation,
+        ) {
+            Ok(()) => {
+                cancellation.check()?;
+                store.save(serial, key)?;
+                progress("Reqable 专用访问令牌已自动验证并保存");
+                return Ok(key.into());
+            }
+            Err(error) if error == client::AUTHENTICATION_FAILED => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn candidate(text: &str) -> Option<&str> {
     let key = text.trim();
     // Bearer-token syntax; accept UUIDs and future token formats without guessing

@@ -1,0 +1,62 @@
+/* ── Advanced Command Editor ── */
+
+.advanced-strategy-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.advanced-strategy-section {
+  padding-right: 116px;
+}
+
+.advanced-inline-delete {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--red-10);
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-1);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: background 0.12s;
+}
+
+.advanced-inline-delete:hover {
+  background: var(--red-3);
+}
+
+.advanced-delete-spacer {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+}
+
+.advanced-rule-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.advanced-condition-row {
+  min-height: 54px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.advanced-grand-order-choice,
+.advanced-grand-order-note {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.advanced-grand-order-note {
+  color: var(--gray-12);
+}

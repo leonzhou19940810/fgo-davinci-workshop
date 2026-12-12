@@ -1,0 +1,279 @@
+
+/* Align preparation source, skill and target in consistent columns. */
+
+.command-workspace .battle-action-row.committed:has(.command-row-source) {
+  display: grid;
+  grid-template-columns: 12px minmax(0,1fr) 51px 24px;
+  gap: 12px;
+}
+
+.command-workspace .battle-action-row.committed:has(.command-row-source) > .command-row-controls {
+  grid-column: 3;
+  grid-row: 1;
+}
+
+.command-workspace .battle-action-row.committed:has(.command-row-source) > .battle-action-summary {
+  grid-column: 2;
+  grid-row: 1;
+  display: grid;
+  grid-template-columns: 201px 210px minmax(0,1fr);
+  gap: 12px;
+}
+
+.command-row-source,
+.command-row-outcome,
+.command-row-skill {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.command-row-source .battle-action-name,
+.command-row-outcome .battle-action-name,
+.command-row-skill-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.command-row-skill {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
+  gap: 9px;
+}
+
+.command-row-skill > .command-row-skill-name:only-child {
+  grid-column: 1 / -1;
+}
+
+.command-row-skill > span:first-child,
+.command-row-outcome .battle-action-to,
+.command-row-skill .battle-inline-skill-icon {
+  flex-shrink: 0;
+}
+
+.command-row-skill .battle-inline-skill-icon {
+  margin-left: 0;
+}
+
+.command-row-skill small {
+  grid-column: 1 / -1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--gray-10);
+}
+
+.command-inline-draft {
+  position: relative;
+  display: grid !important;
+  grid-template-columns: minmax(0,1fr) auto 48px;
+  padding: 16px !important;
+  border-top: 1px solid var(--blue-6);
+  border-bottom: 1px solid var(--blue-4);
+  background: var(--color-panel-solid);
+  margin-top: 24px !important;
+}
+
+.command-draft-heading {
+  grid-column: 1;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  height: 36px;
+  min-width: 0;
+}
+
+.command-draft-heading strong {
+  font-size: 16px;
+}
+
+.command-draft-heading .command-diamond {
+  border-color: var(--blue-9);
+}
+
+.command-mystic-choice .rt-AvatarImage {
+  object-fit: contain;
+}
+
+.command-draft-heading > span {
+  margin: auto;
+  font-size: 12px;
+  color: var(--gray-10);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.command-inline-draft > .battle-draft-cancel,
+.command-inline-draft > .command-draft-reselect {
+  align-self: center;
+  justify-self: end;
+  width: 48px;
+  height: 36px;
+  color: var(--gray-10);
+  font: inherit;
+  font-size: 12px;
+}
+
+.command-inline-draft > .battle-draft-cancel {
+  grid-column: 3;
+}
+
+.command-inline-draft > .command-draft-reselect {
+  grid-column: 2;
+  width: auto;
+  min-width: 48px;
+  white-space: nowrap;
+  color: var(--blue-11);
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.command-inline-draft > .battle-choice-row,
+.command-inline-draft > .battle-order-change-grid {
+  grid-column: 1 / -1;
+  width: 100%;
+  border-top: 1px solid var(--blue-4);
+  margin-top: 10px;
+}
+
+.command-inline-draft > .battle-choice-row {
+  display: grid;
+  grid-template-columns: repeat(4,minmax(0,1fr));
+  gap: 12px;
+}
+
+.command-inline-draft > .battle-choice-row > .battle-enemy-target-row {
+  grid-column: 1 / -1;
+}
+
+.command-inline-draft .command-actor-choice {
+  min-height: 60px;
+  padding: 9px;
+  gap: 9px;
+}
+
+.command-inline-draft .command-actor-choice.selected {
+  border-radius: 3px 3px 0 0;
+  color: var(--blue-11);
+  box-shadow: none;
+  padding-right: 21px;
+}
+
+.command-inline-draft .command-actor-choice.selected::after {
+  top: calc(50% - 3px);
+  bottom: auto;
+  right: 6px;
+  box-sizing: border-box;
+  border: 1px solid var(--blue-9);
+  background: none;
+}
+
+.command-inline-draft .command-actor-choice .battle-actor-icon,
+.command-inline-draft .command-actor-choice .rt-AvatarRoot,
+.command-inline-draft .command-empty-face {
+  width: 33px;
+  height: 33px;
+  flex-basis: 33px;
+}
+
+.command-inline-draft .command-actor-copy {
+  gap: 6px;
+}
+
+.command-inline-draft .command-actor-copy b {
+  font-size: 10.5px;
+}
+
+.command-inline-draft .command-actor-copy small {
+  font-size: 9px;
+}
+
+.command-inline-draft .command-skill-options {
+  grid-column: 2 / -1;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.command-inline-draft .command-skill-option {
+  box-sizing: border-box;
+  display: flex;
+  justify-content: flex-start;
+  gap: 9px;
+  min-width: 0;
+  height: 60px;
+  padding: 9px;
+  border: 0;
+  border-bottom: 1px solid var(--blue-6);
+  border-radius: 0;
+  background: none;
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.command-inline-draft .command-skill-option:hover {
+  border-color: var(--blue-9);
+  background: var(--blue-a2);
+  transform: none;
+}
+
+.command-inline-draft .command-skill-option .rt-AvatarRoot {
+  width: 28.5px;
+  height: 28.5px;
+  flex: 0 0 28.5px;
+}
+
+.command-skill-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.command-workspace .battle-action-delete,
+.command-workspace .advanced-inline-delete {
+  opacity: 1;
+  width: 20px;
+}
+
+.command-workspace .battle-action-delete:disabled,
+.command-workspace .advanced-inline-delete:disabled {
+  opacity: .4;
+}
+
+.command-entry-actions .command-diamond {
+  width: 10px;
+  height: 10px;
+  flex-basis: 10px;
+  margin: 0 3px;
+  border-color: var(--blue-9);
+}
+
+@container command-body (max-width: 680px) {
+
+  .command-workspace .battle-action-row.committed:has(.command-row-source) > .battle-action-summary {
+    grid-template-columns: minmax(30px,1fr) 190px minmax(30px,1fr);
+  }
+}
+
+@container command-body (max-width: 600px) {
+
+  .command-row-source .battle-action-name,
+  .command-row-outcome .battle-action-name,
+  .command-row-outcome .battle-action-to,
+  .command-draft-heading > span {
+    display: none;
+  }
+
+  .command-inline-draft > .battle-choice-row {
+    grid-template-columns: repeat(4,minmax(0,1fr));
+  }
+}

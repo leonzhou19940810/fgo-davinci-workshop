@@ -212,11 +212,7 @@ pub(crate) fn read_asset_version(assets_root: &Path) -> Option<AssetVersionRecor
 pub(crate) fn write_asset_version(assets_root: &Path, version: u32) -> Result<(), String> {
     fs::create_dir_all(assets_root).map_err(|e| format!("创建素材目录失败: {e}"))?;
     let record = AssetVersionRecord { version };
-    fs::write(
-        asset_version_path(assets_root),
-        serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| format!("写入素材包版本记录失败: {e}"))
+    crate::storage::write_json_atomic(&asset_version_path(assets_root), &record, "素材包版本记录")
 }
 
 pub(crate) fn local_asset_version(

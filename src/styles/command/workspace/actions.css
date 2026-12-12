@@ -1,0 +1,288 @@
+
+.command-workspace .battle-phase {
+  padding: 0;
+  margin: 0 0 28px;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+}
+
+.command-workspace .battle-section-heading {
+  border: 0;
+  padding: 0 0 12px;
+  margin: 0;
+}
+
+.command-workspace .battle-section-heading > .rt-Flex {
+  gap: 12px;
+}
+
+.command-workspace .battle-section-heading .rt-Text {
+  font-size: 15px;
+}
+
+.command-workspace .battle-action-list,
+.command-workspace .advanced-rule-section {
+  gap: 0;
+  background: none;
+}
+
+.command-workspace .battle-action-row {
+  min-height: 54px;
+  border-bottom: 1px solid var(--blue-a4);
+  padding: 6px 0;
+  align-items: center;
+  gap: 12px;
+  box-sizing: border-box;
+}
+
+.command-workspace .battle-action-summary {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+}
+
+.command-workspace .battle-inline-face,
+.command-workspace .battle-inline-square {
+  box-sizing: border-box;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+}
+
+.command-workspace .battle-inline-face .rt-AvatarRoot,
+.command-workspace .battle-inline-square .rt-AvatarRoot {
+  width: 30px;
+  height: 30px;
+  border-radius: 3px;
+}
+
+.command-workspace .battle-action-name {
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.command-workspace .battle-inline-skill-icon .rt-AvatarRoot {
+  width: 21px;
+  height: 21px;
+}
+
+.command-entry-actions {
+  display: flex;
+  justify-content: flex-start;
+  align-items: center;
+  flex: 1;
+  gap: 24px;
+  padding: 0 24px;
+  color: var(--blue-11);
+  margin-top: 21px;
+  flex-wrap: wrap;
+}
+
+.command-entry-actions > button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  background: none;
+  font-size: 11px;
+  white-space: nowrap;
+  color: inherit;
+  cursor: pointer;
+  height: 33px;
+  min-height: 33px;
+  padding: 0;
+}
+
+.command-entry-actions > .add-row-trigger {
+  width: auto;
+  padding: 0;
+}
+
+.command-entry-actions .add-row-trigger-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px !important;
+  height: 16px !important;
+  flex-basis: 16px !important;
+  background: none;
+  border: 0;
+  color: var(--blue-9);
+  line-height: 0;
+}
+
+.command-entry-actions .add-row-trigger:hover .add-row-trigger-icon {
+  transform: none;
+}
+
+.command-entry-actions .add-row-trigger .rt-Text {
+  line-height: normal;
+}
+
+.command-workspace .battle-add-row {
+  align-items: flex-start;
+  margin: 0;
+  min-width: 0;
+}
+
+.command-workspace .battle-choice-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px 0;
+}
+
+.command-actor-choice {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 12px;
+  min-width: 0;
+  max-width: 100%;
+  border: 0;
+  border-bottom: 1px solid var(--blue-6);
+  border-radius: 0;
+  box-shadow: none;
+  padding: 10px 8px;
+  background: transparent;
+  color: var(--gray-12);
+  cursor: pointer;
+  position: relative;
+  height: auto;
+}
+
+.command-actor-choice.selected {
+  border-color: var(--blue-9);
+  background: var(--blue-a2);
+}
+
+.command-actor-choice.selected::after {
+  content: "";
+  position: absolute;
+  right: 4px;
+  bottom: 3px;
+  width: 6px;
+  height: 6px;
+  transform: rotate(45deg);
+  background: var(--blue-9);
+}
+
+.command-actor-choice:disabled {
+  opacity: .45;
+  cursor: default;
+}
+
+.command-actor-choice .battle-actor-icon,
+.command-actor-choice .rt-AvatarRoot,
+.command-empty-face {
+  width: 40px;
+  height: 40px;
+  flex: 0 0 40px;
+  border-radius: 3px;
+}
+
+.command-empty-face {
+  display: grid;
+  place-items: center;
+  border: 1px dashed var(--gray-7);
+  background: var(--gray-a2);
+}
+
+.command-actor-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  text-align: left;
+}
+
+.command-actor-copy b {
+  font-size: 12px;
+  font-weight: 500;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.command-actor-copy small {
+  font-size: 10px;
+  color: var(--gray-10);
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.command-mode-options {
+  display: flex;
+  gap: 24px;
+}
+
+.command-mode-options button {
+  position: relative;
+  border: 0;
+  border-bottom: 1px solid var(--blue-6);
+  border-radius: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  background: none;
+  color: var(--gray-10);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.command-mode-options [aria-pressed="true"] {
+  color: var(--blue-11);
+  border-color: var(--blue-9);
+}
+
+.command-workspace .battle-attack-heading {
+  position: static;
+  min-height: 42px;
+  margin-bottom: 18px;
+  justify-content: space-between;
+}
+
+.command-workspace .battle-attack-heading > .battle-phase-label {
+  display: block;
+  order: -1;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--gray-10);
+}
+
+.command-workspace .option-card-radio-content > .rt-Text:nth-child(2) {
+  display: none;
+}
+
+.command-workspace .battle-enemy-target:nth-child(1),
+.command-workspace .battle-enemy-target:nth-child(4) {
+  grid-column: 1;
+}
+
+.command-workspace .battle-enemy-target:nth-child(2),
+.command-workspace .battle-enemy-target:nth-child(5) {
+  grid-column: 2;
+}
+
+.command-workspace .battle-enemy-target:nth-child(3),
+.command-workspace .battle-enemy-target:nth-child(6) {
+  grid-column: 3;
+}
+
+.command-workspace button:focus-visible {
+  outline: 2px solid var(--blue-9);
+  outline-offset: 3px;
+}

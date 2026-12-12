@@ -1,5 +1,50 @@
 use super::*;
 
+#[test]
+fn account_cache_is_device_and_server_scoped_and_never_returns_untrusted_routes() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = HistoryStore::new(temp.path().into());
+    let valid = |time, serial: Option<&str>, url: &str| {
+        let mut value = capture(
+            &uuid::Uuid::new_v4().to_string(),
+            time,
+            "synthetic-account-data",
+        );
+        value.serial = serial.map(str::to_owned);
+        let mut encoded = serde_json::to_value(value.response.as_ref().unwrap()).unwrap();
+        encoded["url"] = url.into();
+        value.response = Some(serde_json::from_value(encoded).unwrap());
+        value
+    };
+    let cn = "https://line3-s2-ios-fate.bilibiligame.net/rongame_beta/rgfate/60_2_0/ac.php?_key=toplogin";
+    let accepted = valid(1, Some("device"), cn);
+    let expected = accepted.response.as_ref().unwrap().capture_id.clone();
+    store.sync_for_client(&accepted, "client-a").unwrap();
+    store.sync(&valid(2, Some("other-device"), cn)).unwrap();
+    store.sync(&valid(3, None, cn)).unwrap();
+    store
+        .sync(&valid(
+            4,
+            Some("device"),
+            "https://example.test/?_key=toplogin",
+        ))
+        .unwrap();
+    let result = store
+        .latest_account_capture(crate::Server::Cn, "device", "client-a")
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.capture_id, expected);
+    assert_eq!(result.captured_at, 1);
+    assert!(store
+        .latest_account_capture(crate::Server::Jp, "device", "client-a")
+        .unwrap()
+        .is_none());
+    assert!(store
+        .latest_account_capture(crate::Server::Cn, "missing", "client-a")
+        .unwrap()
+        .is_none());
+}
+
 fn capture(id: &str, time: u64, raw: &str) -> ResponseState {
     let response = serde_json::from_value(serde_json::json!({
         "captureId": id, "capturedAt": time, "recordId": 42,
@@ -12,6 +57,77 @@ fn capture(id: &str, time: u64, raw: &str) -> ResponseState {
         serial: Some("device".into()),
         ..Default::default()
     }
+}
+
+#[test]
+fn account_cache_never_crosses_selected_clients_or_uses_unattributed_legacy_history() {
+    let root = tempfile::tempdir().unwrap();
+    let store = HistoryStore::new(root.path().into());
+    let make = |time| {
+        let mut state = capture(&uuid::Uuid::new_v4().to_string(), time, "synthetic");
+        let mut value = serde_json::to_value(state.response.as_ref().unwrap()).unwrap();
+        value["url"]="https://line3-s2-ios-fate.bilibiligame.net/rongame_beta/rgfate/60_2_0/ac.php?_key=toplogin".into();
+        state.response = Some(serde_json::from_value(value).unwrap());
+        state
+    };
+    let first = make(1);
+    let second = make(2);
+    let legacy = make(3);
+    store.sync_for_client(&first, "client-a").unwrap();
+    store.sync_for_client(&second, "client-b").unwrap();
+    store.sync(&legacy).unwrap();
+    let reloaded = HistoryStore::new(root.path().into());
+    for (package, expected) in [("client-a", &first), ("client-b", &second)] {
+        let found = reloaded
+            .latest_account_capture(crate::Server::Cn, "device", package)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            found.capture_id,
+            expected.response.as_ref().unwrap().capture_id
+        );
+    }
+    assert!(reloaded
+        .latest_account_capture(crate::Server::Cn, "device", "client-c")
+        .unwrap()
+        .is_none());
+    assert!(reloaded
+        .record(&legacy.response.unwrap().capture_id)
+        .unwrap()
+        .source_package
+        .is_none());
+}
+
+#[test]
+fn owning_watcher_can_backfill_polling_race_but_cannot_relabel_or_resurrect() {
+    let root = tempfile::tempdir().unwrap();
+    let store = HistoryStore::new(root.path().into());
+    let id = uuid::Uuid::new_v4().to_string();
+    let response = capture(&id, 1, "same-complete-response");
+    store.sync(&response).unwrap(); // UI workspace won the first persistence race.
+    assert!(store.record(&id).unwrap().source_package.is_none());
+    store.sync_for_client(&response, "client-a").unwrap();
+    store.sync(&response).unwrap(); // Later UI polls cannot remove provenance.
+    assert_eq!(
+        store.record(&id).unwrap().source_package.as_deref(),
+        Some("client-a")
+    );
+    let reopened = HistoryStore::new(root.path().into());
+    assert_eq!(
+        reopened.record(&id).unwrap().source_package.as_deref(),
+        Some("client-a")
+    );
+    assert!(store.sync_for_client(&response, "client-b").is_err());
+    let mut changed = response.clone();
+    changed.response.as_mut().unwrap().body = "different-body".into();
+    assert!(store.sync_for_client(&changed, "client-a").is_err());
+    store.delete(Some(&id)).unwrap();
+    assert!(store
+        .sync_for_client(&response, "client-a")
+        .unwrap()
+        .records
+        .is_empty());
+    assert!(!store.path(&id).unwrap().exists());
 }
 
 #[test]
@@ -77,6 +193,8 @@ fn migrates_legacy_once_then_returns_index_before_reading_any_payload() {
                 serial: capture.serial,
             },
             response: capture.response.unwrap(),
+            source_package: None,
+            inventory: Default::default(),
         };
         write_json_atomic(&temp.path().join(format!("{id}.json")), &record, "test").unwrap();
     }
@@ -278,4 +396,107 @@ fn corrupted_and_unwritable_history_is_reported_without_overwriting_data() {
     assert_eq!(fs::read_to_string(&file).unwrap(), "broken");
     let store = HistoryStore::new(file);
     assert!(store.sync(&capture(&id, 1, "secret-response")).is_err());
+}
+
+#[test]
+fn sources_scope_by_store_and_region_and_read_legacy_headers() {
+    use crate::Server;
+    let temp = tempfile::tempdir().unwrap();
+    let store = HistoryStore::new(temp.path().join("first"));
+    let other = HistoryStore::new(temp.path().join("other"));
+    let mut ids = Vec::new();
+    for (i, url) in [
+        "https://game.fate-go.jp/login/top",
+        "https://le1-ios-fate.bilibiligame.net/rongame_beta/rgfate/60_1001/ac.php?_key=toplogin",
+        "https://game.fate-go.jp/login/top",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut state = capture(&id, i as u64, "unparseable inventory");
+        state.response.as_mut().unwrap().url = url.to_string();
+        store.sync(&state).unwrap();
+        ids.push(id);
+    }
+    let mut index = store.inner.lock().unwrap().index.clone();
+    index.servers.remove(&ids[0]);
+    store.save_index(&index).unwrap();
+    let reopened = HistoryStore::new(temp.path().join("first"));
+    fs::remove_file(store.path(&ids[2]).unwrap()).unwrap();
+    let jp = reopened.autofill_sources(Server::Jp).unwrap();
+    assert_eq!(
+        jp.iter().map(|s| &s.id).collect::<Vec<_>>(),
+        [&ids[2], &ids[0]]
+    );
+    assert_eq!(reopened.autofill_sources(Server::Cn).unwrap()[0].id, ids[1]);
+    assert!(other.autofill_sources(Server::Jp).unwrap().is_empty());
+}
+
+#[test]
+fn autofill_reads_inventory_from_a_nested_jp_history_record() {
+    use crate::Server;
+    let temp = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let raw = r#"{"response":[{"success":{"cache":{"replaced":{
+        "userGame":[{"costMax":113}],
+        "userSvt":[{"id":20,"svtId":800100},{"id":21,"svtId":9400010,"limitCount":4}],
+        "userSvtCollection":[{"svtId":800100,"friendshipRank":7}]
+    }}}}]}"#;
+    let mut state = capture(&id, 1, raw);
+    state.response.as_mut().unwrap().url = "https://game.fate-go.jp/login/top".into();
+    HistoryStore::new(temp.path().into()).sync(&state).unwrap();
+
+    let reopened = HistoryStore::new(temp.path().into());
+    let sources = reopened.autofill_sources(Server::Jp).unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].id, id);
+    let inventory = reopened
+        .account_inventory(&sources[0].id, Server::Jp)
+        .unwrap();
+    assert_eq!(inventory.cost_max, Some(113));
+    assert_eq!(inventory.cards[&20].master_id, 800100);
+    assert_eq!(inventory.cards[&21].limit_count, Some(4));
+    assert_eq!(inventory.bonds[&800100].rank, Some(7));
+    assert_eq!(reopened.body(&id).unwrap(), raw);
+}
+
+#[test]
+fn inventory_is_shared_by_concurrent_reads_and_follows_record_eviction_and_deletion() {
+    use crate::Server;
+    let temp = tempfile::tempdir().unwrap();
+    let store = HistoryStore::new(temp.path().into());
+    let insert = |time| {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut state = capture(
+            &id,
+            time,
+            r#"{"cache":{"replaced":{"userGame":[{"costMax":113}]}}}"#,
+        );
+        state.response.as_mut().unwrap().url = "https://game.fate-go.jp/login/top".into();
+        store.sync(&state).unwrap();
+        id
+    };
+    let id = insert(1);
+    let initial = std::thread::scope(|s| {
+        let read = || store.account_inventory(&id, Server::Jp).unwrap();
+        let a = s.spawn(read);
+        let b = s.spawn(read);
+        let a = a.join().unwrap();
+        assert!(Arc::ptr_eq(&a, &b.join().unwrap()));
+        a
+    });
+    assert!(store.account_inventory(&id, Server::Cn).is_err());
+    for t in 2..=4 {
+        insert(t);
+    }
+    let reloaded = store.account_inventory(&id, Server::Jp).unwrap();
+    assert!(!Arc::ptr_eq(&initial, &reloaded));
+    assert_eq!(reloaded.cost_max, Some(113));
+    assert_eq!(store.with_autofill_record(&id, || Ok(42)).unwrap(), 42);
+    store.delete(Some(&id)).unwrap();
+    let mut wrote = false;
+    assert!(store.with_autofill_record(&id, || { wrote = true; Ok(()) }).is_err());
+    assert!(!wrote);
+    assert!(store.account_inventory(&id, Server::Jp).is_err());
 }

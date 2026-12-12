@@ -1,3 +1,5 @@
+import type { Server } from "./server";
+
 export interface CertificateInstallation {
   serial: string;
   alreadyInstalled: boolean;
@@ -24,6 +26,12 @@ export interface CapturedItem {
   itemId: number;
   name: string;
   quantity: number;
+}
+
+export interface AutofillSource {
+  id: string;
+  capturedAt: number;
+  server: Server;
 }
 
 export interface CaptureHistoryEntry {
@@ -65,7 +73,7 @@ export interface PacketCaptureWorkspace {
 
 export interface CaptureClientContext {
   serial: string;
-  server: "JP" | "CN";
+  server: Server;
   selectedPackage: string | null;
 }
 

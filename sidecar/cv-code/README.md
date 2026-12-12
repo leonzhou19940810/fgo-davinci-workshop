@@ -17,7 +17,13 @@ The Tauri development build reads Python source from this directory, using the i
 
 | Path | Purpose |
 | --- | --- |
-| `mash_cv/cv.py` | Command loop and recognition |
+| `mash_cv/cv.py` | Stable command/API facade; owns template/config, OCR and stream lifecycles |
+| `mash_cv/template_matching.py`, `screen_detection.py`, `recognition_geometry.py` | Shared template matching, screen probes and coordinates |
+| `mash_cv/battle_digits.py`, `level_digits.py` | Battle progress, critical/turn digits and level readers |
+| `mash_cv/battle_cards.py`, `noble_phantasms.py`, `servant_faces.py`, `battle_layout.py` | Cards, NP readiness, face/artwork caches and battle layout |
+| `mash_cv/support_*.py` | Support text, rows, anchors, scores, skills, selection and CE verification |
+| `mash_cv/item_grid.py`, `ce_enhancement.py` | Enhancement target/material grid and CE level recognition |
+| `mash_cv/quest_rows.py`, `bond_reading.py` | Quest list rows and bond level-up/identity recognition |
 | `mash_cv/stream.py` | scrcpy / PyAV video pipeline |
 | `mash_cv/host/` | OS-specific I/O and process handling |
 | `mash_cv/region_tool.py` | Template-region CLI |
@@ -65,13 +71,26 @@ poetry -P ../cv-runtime run python -m mash_cv.region_tool --screenshot /path/to/
 
 Outputs JSON with `found`, `score`, the normalized center `x` / `y`, matched `region` / `originalRegion`, and expanded `paddedRoi`. Use `--padding-x` and `--padding-y` to override padding per axis.
 
+Recognition algorithms live in the domain modules above. Existing `mash_cv`
+and `mash_cv.cv` entry points keep their signatures and response shapes.
+Readers obtain runtime services through a function-local import of the canonical
+`mash_cv.cv` module, after initialization has completed. Do not copy its mutable
+configuration or create additional OCR/stream instances in a domain module.
+Face/artwork caches belong to their domain and are re-exported by reference.
+
 ## Tests
 
 ```bash
 poetry -P ../cv-runtime run pytest
 ```
 
-For focused runs, pass a test path such as `tests/test_cv.py`. Keep fixtures under `tests/test_data/`; routine tests need no ADB device or running stream. Tests of packaged runtimes additionally require the built artifacts.
+For focused runs, pass a domain path such as `tests/test_cv_battle_digits.py`.
+`tests/test_cv.py` covers the JSON REPL; the former combined suite is split into
+`tests/test_cv_*.py`. Shared fixtures in `tests/cv_test_support.py` are explicitly
+imported by these tests, without changing fixture scope for unrelated suites.
+Patch private helpers in their owning module; patch runtime state and services
+on `mash_cv.cv`. Keep fixtures under `tests/test_data/`; routine tests need no ADB
+device or running stream. Packaged runtime tests also require built artifacts.
 
 New template probes should include a 1920×1080 downscaled fixture to check resolution independence. See [sidecar conventions](AGENTS.md).
 

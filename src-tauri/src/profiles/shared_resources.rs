@@ -1,3 +1,4 @@
+use crate::sync_util::MutexExt;
 use crate::device_operation::{DeviceOperation, DeviceOperationCoordinator, DeviceOperationLease};
 use crate::packet_capture::ResponseStore;
 use crate::storage::{open_lock_file, write_bytes_atomic};
@@ -78,7 +79,7 @@ impl Drop for ProfileWorkLease {
         if let Some(lock) = self.lock.take() {
             let _ = lock.unlock();
         }
-        let mut pending = self.pending.lock().unwrap();
+        let mut pending = self.pending.lock_or_recover();
         pending.count -= 1;
         if self.exclusive_update {
             pending.exclusive_update = false;
@@ -105,7 +106,7 @@ impl ProfileWork {
         exclusive_update: bool,
         reserve_lock: impl FnOnce() -> Result<Option<File>, String>,
     ) -> Result<ProfileWorkLease, String> {
-        let mut pending = self.pending.lock().unwrap();
+        let mut pending = self.pending.lock_or_recover();
         if pending.closing {
             return Err("当前账号窗口正在关闭".into());
         }
@@ -126,11 +127,11 @@ impl ProfileWork {
     }
 
     pub(crate) fn set_closing(&self, closing: bool) {
-        self.pending.lock().unwrap().closing = closing;
+        self.pending.lock_or_recover().closing = closing;
     }
 
     pub(crate) fn is_busy(&self) -> bool {
-        self.pending.lock().unwrap().count != 0
+        self.pending.lock_or_recover().count != 0
     }
 
     fn begin_application_update(
@@ -139,7 +140,7 @@ impl ProfileWork {
         exclusive: bool,
         reserve_devices: impl FnOnce() -> Result<Option<DeviceOperationLease>, String>,
     ) -> Result<(), String> {
-        let mut active = self.application.lock().unwrap();
+        let mut active = self.application.lock_or_recover();
         let application = Resource::Application.lease(root)?;
         let devices = reserve_devices()?;
         // Publish exclusivity only after checking devices. Accepted automation
@@ -153,7 +154,7 @@ impl ProfileWork {
     }
 
     fn finish_application_update(&self) {
-        let lease = self.application.lock().unwrap().take();
+        let lease = self.application.lock_or_recover().take();
         drop(lease);
     }
 }
@@ -257,6 +258,10 @@ fn change_path(root: &Path, resource: Resource) -> PathBuf {
 
 fn read_change(root: &Path, resource: Resource) -> Option<String> {
     fs::read_to_string(change_path(root, resource)).ok()
+}
+
+pub(crate) fn asset_change_revision(root: &Path) -> Option<String> {
+    read_change(root, Resource::Assets)
 }
 
 pub(crate) enum ResourceChange {

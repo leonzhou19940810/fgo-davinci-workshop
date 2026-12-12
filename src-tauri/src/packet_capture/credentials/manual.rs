@@ -1,4 +1,5 @@
 //! Pending manual authorization is bound to one cancellable start operation.
+use crate::sync_util::MutexExt;
 use super::{candidate, OperationCancellation};
 use std::sync::{Arc, Mutex};
 
@@ -32,7 +33,7 @@ impl AuthorizationStore {
         cancellation: &OperationCancellation,
     ) -> AuthorizationSession {
         let id = uuid::Uuid::new_v4().to_string();
-        *self.0.lock().unwrap() = Some(Pending {
+        *self.0.lock_or_recover() = Some(Pending {
             prompt: AuthorizationPrompt {
                 request_id: id.clone(),
                 serial: serial.into(),
@@ -50,8 +51,7 @@ impl AuthorizationStore {
 
     pub(crate) fn prompt(&self) -> Option<AuthorizationPrompt> {
         self.0
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .as_ref()
             .filter(|pending| !pending.cancellation.is_cancelled())
             .map(|pending| pending.prompt.clone())
@@ -59,7 +59,7 @@ impl AuthorizationStore {
 
     pub(crate) fn submit(&self, request_id: &str, key: &str) -> Result<(), String> {
         let key = candidate(key).ok_or("API key 格式无效，请检查后重试")?;
-        let mut pending = self.0.lock().unwrap();
+        let mut pending = self.0.lock_or_recover();
         let pending = pending
             .as_mut()
             .filter(|pending| pending.prompt.request_id == request_id)
@@ -80,8 +80,7 @@ impl AuthorizationSession {
         if let Some(pending) = self
             .store
             .0
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .as_mut()
             .filter(|pending| pending.prompt.request_id == self.id)
         {
@@ -92,8 +91,7 @@ impl AuthorizationSession {
     pub(super) fn take_key(&self) -> Option<String> {
         self.store
             .0
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .as_mut()
             .filter(|pending| pending.prompt.request_id == self.id)
             .and_then(|pending| pending.key.take())
@@ -102,8 +100,7 @@ impl AuthorizationSession {
         if let Some(pending) = self
             .store
             .0
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .as_mut()
             .filter(|pending| pending.prompt.request_id == self.id)
         {
@@ -115,7 +112,7 @@ impl AuthorizationSession {
 
 impl Drop for AuthorizationSession {
     fn drop(&mut self) {
-        let mut pending = self.store.0.lock().unwrap();
+        let mut pending = self.store.0.lock_or_recover();
         if pending
             .as_ref()
             .is_some_and(|pending| pending.prompt.request_id == self.id)

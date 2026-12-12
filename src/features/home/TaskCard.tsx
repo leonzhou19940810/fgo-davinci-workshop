@@ -6,16 +6,18 @@ interface TaskCardProps {
   caption: string;
   title: string;
   description: string;
+  disabled?: boolean;
   onClick: () => void;
 }
 
 /** 主页任务入口；主题由应用现有的浅色 / 深色设置控制。 */
-export function TaskCard({ appearance, number, caption, title, description, onClick }: TaskCardProps) {
+export function TaskCard({ appearance, number, caption, title, description, disabled = false, onClick }: TaskCardProps) {
   return (
     <button
       type="button"
       className={`home-action home-action--${appearance}`}
       aria-label={title}
+      disabled={disabled}
       onClick={onClick}
     >
       <span className="home-action-orbit" aria-hidden="true" />

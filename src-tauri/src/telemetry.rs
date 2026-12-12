@@ -107,6 +107,7 @@ pub(crate) fn sidecar_span(request: &serde_json::Value) -> tracing::Span {
 
 #[cfg(all(dev, test))]
 pub(crate) mod test_support {
+    use crate::sync_util::MutexExt;
     use std::sync::{Arc, Mutex};
 
     use opentelemetry::Context;
@@ -122,7 +123,7 @@ pub(crate) mod test_support {
         fn on_start(&self, _: &mut Span, _: &Context) {}
 
         fn on_end(&self, span: SpanData) {
-            self.0.lock().unwrap().push(span);
+            self.0.lock_or_recover().push(span);
         }
 
         fn force_flush(&self) -> OTelSdkResult {

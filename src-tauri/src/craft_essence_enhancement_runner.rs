@@ -672,7 +672,7 @@ impl CraftEssenceEnhancementRunner {
 impl Drop for CraftEssenceEnhancementRunner {
     fn drop(&mut self) {
         if let Some(sidecar) = self.sidecar.take() {
-            sidecar.return_to_cache(self.sidecar_cache.as_deref());
+            sidecar.return_to_cache_arc(self.sidecar_cache.as_ref());
         }
     }
 }

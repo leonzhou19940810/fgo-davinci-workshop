@@ -1,13 +1,14 @@
 //! Profile ownership shared by device automation and maintenance.
 //! Each operation holds a lease from acceptance until its worker exits.
 
+use crate::sync_util::MutexExt;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use uuid::Uuid;
 
 mod cancellation;
 mod shared;
-pub(crate) use cancellation::OperationCancellation;
+pub(crate) use cancellation::{CancellationLink, OperationCancellation};
 use shared::SharedDevices;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +17,7 @@ pub(crate) enum AutomationKind {
     ServantEnhancement,
     CraftEssenceEnhancement,
     FriendPointSummon,
+    LotteryDraw,
 }
 
 impl AutomationKind {
@@ -25,6 +27,7 @@ impl AutomationKind {
             Self::ServantEnhancement => "从者强化自动化",
             Self::CraftEssenceEnhancement => "概念礼装强化自动化",
             Self::FriendPointSummon => "友情点抽取自动化",
+            Self::LotteryDraw => "奖池抽取",
         }
     }
 }
@@ -32,6 +35,7 @@ impl AutomationKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeviceOperation {
     Automation(AutomationKind),
+    NavigateMenus,
     ResetResolution,
     ResetAdbConnection,
     InstallCaptureCertificate,
@@ -54,6 +58,7 @@ impl DeviceOperation {
     fn busy_message(self) -> String {
         match self {
             Self::Automation(kind) => format!("{}正在运行中，请先停止", kind.label()),
+            Self::NavigateMenus => "正在浏览游戏菜单，请稍后重试".into(),
             Self::ResetResolution => "设备分辨率正在重置，请稍后重试".into(),
             Self::ResetAdbConnection => "ADB 连接正在重置，请稍后重试".into(),
             Self::InstallCaptureCertificate => "抓包证书正在安装，请稍后重试".into(),
@@ -100,6 +105,7 @@ impl DeviceOperationCoordinator {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn reserve_adb_restart(&self) -> Result<AdbRestartLease, String> {
         let local = self.reserve(DeviceOperation::ResetAdbConnection)?;
         let adb_server = self
@@ -117,7 +123,7 @@ impl DeviceOperationCoordinator {
         &self,
         operation: DeviceOperation,
     ) -> Result<DeviceOperationLease, String> {
-        let mut state = self.shared.state.lock().unwrap();
+        let mut state = self.shared.state.lock_or_recover();
         if state.closing {
             return Err("当前账号窗口正在关闭".into());
         }
@@ -156,7 +162,7 @@ impl DeviceOperationCoordinator {
         ),
         String,
     > {
-        let mut state = self.shared.state.lock().unwrap();
+        let mut state = self.shared.state.lock_or_recover();
         if state.stopping {
             return Err(DeviceOperation::StopPacketCapture.busy_message());
         }
@@ -183,7 +189,7 @@ impl DeviceOperationCoordinator {
     }
 
     pub(crate) fn require_idle(&self) -> Result<(), String> {
-        let state = self.shared.state.lock().unwrap();
+        let state = self.shared.state.lock_or_recover();
         if state.closing {
             return Err("当前账号窗口正在关闭".into());
         }
@@ -198,7 +204,7 @@ impl DeviceOperationCoordinator {
     }
 
     pub(crate) fn begin_close(&self) -> bool {
-        let mut state = self.shared.state.lock().unwrap();
+        let mut state = self.shared.state.lock_or_recover();
         if state.closing {
             return false;
         }
@@ -216,7 +222,7 @@ impl DeviceOperationCoordinator {
     }
 
     pub(crate) fn is_drained(&self) -> bool {
-        let state = self.shared.state.lock().unwrap();
+        let state = self.shared.state.lock_or_recover();
         state.active.is_none()
             && state.interrupted_capture.is_none()
             && !state.stopping
@@ -224,11 +230,11 @@ impl DeviceOperationCoordinator {
     }
 
     pub(crate) fn is_closing(&self) -> bool {
-        self.shared.state.lock().unwrap().closing
+        self.shared.state.lock_or_recover().closing
     }
 
     pub(crate) fn capture_needs_stop(&self) -> bool {
-        let state = self.shared.state.lock().unwrap();
+        let state = self.shared.state.lock_or_recover();
         !state.stopping
             && !state
                 .active
@@ -238,7 +244,7 @@ impl DeviceOperationCoordinator {
     }
 
     pub(crate) fn abort_close(&self) {
-        self.shared.state.lock().unwrap().closing = false;
+        self.shared.state.lock_or_recover().closing = false;
     }
 
     #[cfg(test)]
@@ -259,6 +265,7 @@ pub(crate) struct DeviceOperationLease {
     cancellation: OperationCancellation,
 }
 
+#[cfg(test)]
 pub(crate) struct AdbRestartLease {
     _adb_server: Option<std::fs::File>,
     _local: DeviceOperationLease,
@@ -274,7 +281,7 @@ impl DeviceOperationLease {
     }
 
     pub(crate) fn begin_capture_session(&self) -> Result<CaptureSessionLease, String> {
-        let mut state = self.coordinator.shared.state.lock().unwrap();
+        let mut state = self.coordinator.shared.state.lock_or_recover();
         self.cancellation.check()?;
         state.capturing = true;
         Ok(CaptureSessionLease {
@@ -298,13 +305,13 @@ struct CaptureSession {
 
 impl Drop for CaptureSession {
     fn drop(&mut self) {
-        self.coordinator.shared.state.lock().unwrap().capturing = false;
+        self.coordinator.shared.state.lock_or_recover().capturing = false;
     }
 }
 
 impl Drop for DeviceOperationLease {
     fn drop(&mut self) {
-        let mut state = self.coordinator.shared.state.lock().unwrap();
+        let mut state = self.coordinator.shared.state.lock_or_recover();
         if state
             .active
             .as_ref()

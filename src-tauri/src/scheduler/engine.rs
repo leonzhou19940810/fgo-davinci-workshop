@@ -1,0 +1,426 @@
+//! Pure deterministic FGO-Alas scheduling, AP sleep calculation, and circuit-breaker logic.
+
+use super::model::{
+    ScheduledTaskEntry, ScheduledTaskKind, SchedulerPhase, SchedulerState, TaskStatus,
+    TerminalHudSnapshot, HUD_FRESHNESS_SECS, SECONDS_PER_AP,
+};
+
+const CN_UTC_OFFSET_SECS: i64 = 8 * 3600;
+const CN_DAILY_RESET_SECS_IN_DAY: i64 = 4 * 3600;
+const DAY_SECS: i64 = 86_400;
+
+/// Next FGO CN daily reset at 04:00 UTC+8 (20:00 UTC), strictly greater than `now_ts`.
+pub(crate) fn next_cn_daily_reset(now_ts: i64) -> i64 {
+    let cst = now_ts + CN_UTC_OFFSET_SECS;
+    let day_start_cst = cst.div_euclid(DAY_SECS) * DAY_SECS;
+    let today_reset_cst = day_start_cst + CN_DAILY_RESET_SECS_IN_DAY;
+    let next_reset_cst = if cst < today_reset_cst {
+        today_reset_cst
+    } else {
+        today_reset_cst + DAY_SECS
+    };
+    next_reset_cst - CN_UTC_OFFSET_SECS
+}
+
+/// Exact natural-AP recovery timestamp (5 min / AP) needed to reach `ap_needed`.
+/// Returns `None` when `ap_current >= ap_needed` (ready immediately).
+pub(crate) fn ap_recovery_ready_at(now_ts: i64, ap_current: u32, ap_needed: u32) -> Option<i64> {
+    if ap_current >= ap_needed {
+        return None;
+    }
+    Some(now_ts + i64::from(ap_needed - ap_current) * SECONDS_PER_AP)
+}
+
+/// Project current natural AP from the last observed Terminal HUD snapshot at 5 min/AP.
+/// Preserves overflow AP when `ap_current >= ap_max`; never extrapolates above `ap_max`.
+pub(crate) fn projected_ap(hud: &TerminalHudSnapshot, now_ts: i64) -> Option<(u32, u32)> {
+    let cur = hud.ap_current?;
+    let cap = hud.ap_max?;
+    if cur >= cap || now_ts <= hud.captured_at {
+        return Some((cur, cap));
+    }
+    let gained = ((now_ts - hud.captured_at) / SECONDS_PER_AP) as u32;
+    Some((cur.saturating_add(gained).min(cap), cap))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TaskReadiness {
+    Ready,
+    NeedsHudRefresh,
+    WaitUntil { wake_at: i64, reason: String },
+    Blocked(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SchedulerDecision {
+    RunNow {
+        task_id: String,
+        manual: bool,
+    },
+    SleepUntil {
+        wake_at: i64,
+        task_id: String,
+        reason: String,
+    },
+    Idle(String),
+    CircuitBroken(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TaskOutcome {
+    Succeeded {
+        message: String,
+        next_run_at: Option<i64>,
+    },
+    Deferred {
+        wake_at: i64,
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
+    FatalSafetyPause {
+        reason: String,
+    },
+}
+
+fn hud_is_fresh(hud: Option<&TerminalHudSnapshot>, now_ts: i64) -> bool {
+    hud.is_some_and(|h| {
+        h.on_terminal
+            && h.ap_current.is_some()
+            && now_ts.saturating_sub(h.captured_at) <= HUD_FRESHNESS_SECS
+    })
+}
+
+pub(crate) fn evaluate_task_readiness(
+    task: &ScheduledTaskEntry,
+    state: &SchedulerState,
+    now_ts: i64,
+) -> TaskReadiness {
+    if !task.enabled {
+        return TaskReadiness::Blocked("任务未启用".into());
+    }
+    if task.status == TaskStatus::DisabledByBreaker {
+        return TaskReadiness::Blocked("任务连续失败已熔断，请检查后重置".into());
+    }
+    if task.manual_run_requested {
+        return TaskReadiness::Ready;
+    }
+    if let Some(next_at) = task.next_run_at {
+        if now_ts < next_at {
+            return TaskReadiness::WaitUntil {
+                wake_at: next_at,
+                reason: format!("「{}」等待排程时间到达", task.title),
+            };
+        }
+    }
+
+    match task.kind {
+        ScheduledTaskKind::TerminalHudCheck => TaskReadiness::Ready,
+        ScheduledTaskKind::StormPodClear => {
+            if task.config.project_id.as_deref().is_none_or(str::is_empty) {
+                return TaskReadiness::Blocked("未绑定出击队伍".into());
+            }
+            if task.config.quest_id.is_none() {
+                return TaskReadiness::Blocked("未指定白纸化或戴冠目标关卡".into());
+            }
+            let Some(hud) = state.hud.as_ref() else {
+                return TaskReadiness::NeedsHudRefresh;
+            };
+            if !hud_is_fresh(Some(hud), now_ts) {
+                return TaskReadiness::NeedsHudRefresh;
+            }
+            let min_pods = task.config.min_storm_pods.max(1);
+            match hud.storm_pods {
+                Some(pods) if pods < min_pods => {
+                    return TaskReadiness::WaitUntil {
+                        wake_at: next_cn_daily_reset(now_ts),
+                        reason: format!("风暴罐余量 {pods} 不足 {min_pods}，等待次日 04:00 刷新"),
+                    };
+                }
+                None => return TaskReadiness::NeedsHudRefresh,
+                Some(_) => {}
+            }
+            let needed_ap = task.config.min_ap_to_start.max(task.config.ap_cost.max(1));
+            let Some((ap_cur, _ap_max)) = projected_ap(hud, now_ts) else {
+                return TaskReadiness::NeedsHudRefresh;
+            };
+            if let Some(wake_at) = ap_recovery_ready_at(now_ts, ap_cur, needed_ap) {
+                return TaskReadiness::WaitUntil {
+                    wake_at,
+                    reason: format!(
+                        "自然体 {ap_cur} 不足 {needed_ap} AP，按 5 分钟/点休眠等待回体"
+                    ),
+                };
+            }
+            TaskReadiness::Ready
+        }
+        ScheduledTaskKind::NaturalApFarm => {
+            if task.config.project_id.as_deref().is_none_or(str::is_empty) {
+                return TaskReadiness::Blocked("未绑定出击队伍".into());
+            }
+            if task.config.quest_id.is_none() {
+                return TaskReadiness::Blocked("未指定日常清体目标关卡".into());
+            }
+            let Some(hud) = state.hud.as_ref() else {
+                return TaskReadiness::NeedsHudRefresh;
+            };
+            if !hud_is_fresh(Some(hud), now_ts) {
+                return TaskReadiness::NeedsHudRefresh;
+            }
+            let Some((ap_cur, _ap_max)) = projected_ap(hud, now_ts) else {
+                return TaskReadiness::NeedsHudRefresh;
+            };
+            let ap_cost = task.config.ap_cost.max(1);
+            let needed_total = task
+                .config
+                .min_ap_to_start
+                .max(ap_cost)
+                .saturating_add(task.config.ap_reserve);
+            if let Some(wake_at) = ap_recovery_ready_at(now_ts, ap_cur, needed_total) {
+                return TaskReadiness::WaitUntil {
+                    wake_at,
+                    reason: format!(
+                        "自然体 {ap_cur} 低于阈值 {needed_total} AP（含预留 {}），按 5 分钟/点休眠回体",
+                        task.config.ap_reserve
+                    ),
+                };
+            }
+            TaskReadiness::Ready
+        }
+        ScheduledTaskKind::ZeroApChapterClear => {
+            if task.config.project_id.as_deref().is_none_or(str::is_empty) {
+                return TaskReadiness::Blocked("未绑定清理队伍".into());
+            }
+            let mode = task
+                .config
+                .chapter_clear_mode
+                .as_deref()
+                .unwrap_or("storyChapter");
+            if mode == "freeQueue" {
+                if task.config.chapter_ids.is_empty() {
+                    return TaskReadiness::Blocked("未指定 0 AP 多章首通队列".into());
+                }
+            } else if mode != "storyList" && task.config.chapter_id.is_none() {
+                return TaskReadiness::Blocked("未指定 0 AP 目标章节".into());
+            }
+            TaskReadiness::Ready
+        }
+        ScheduledTaskKind::DailyFriendSummon => TaskReadiness::Ready,
+    }
+}
+
+pub(crate) fn pick_next_decision(state: &SchedulerState, now_ts: i64) -> SchedulerDecision {
+    if state.phase == SchedulerPhase::CircuitBroken {
+        return SchedulerDecision::CircuitBroken(state.message.clone());
+    }
+
+    // 1. Explicit manual jump ("立即执行") wins immediately through the single channel.
+    if let Some(manual) = state
+        .tasks
+        .iter()
+        .find(|t| t.manual_run_requested && t.status != TaskStatus::DisabledByBreaker)
+    {
+        return SchedulerDecision::RunNow {
+            task_id: manual.id.clone(),
+            manual: true,
+        };
+    }
+
+    let mut needs_hud = false;
+    let mut earliest_wait: Option<(i64, String, String)> = None;
+    let mut enabled_count = 0usize;
+
+    for task in &state.tasks {
+        if !task.enabled || task.status == TaskStatus::DisabledByBreaker {
+            continue;
+        }
+        enabled_count += 1;
+        match evaluate_task_readiness(task, state, now_ts) {
+            TaskReadiness::Ready => {
+                // If an AP task needed a fresh HUD reading and we haven't checked HUD yet,
+                // run HUD check first when available.
+                if needs_hud && task.kind != ScheduledTaskKind::TerminalHudCheck {
+                    if let Some(hud_task) = state.tasks.iter().find(|t| {
+                        t.kind == ScheduledTaskKind::TerminalHudCheck
+                            && t.status != TaskStatus::DisabledByBreaker
+                    }) {
+                        return SchedulerDecision::RunNow {
+                            task_id: hud_task.id.clone(),
+                            manual: false,
+                        };
+                    }
+                }
+                return SchedulerDecision::RunNow {
+                    task_id: task.id.clone(),
+                    manual: false,
+                };
+            }
+            TaskReadiness::NeedsHudRefresh => {
+                needs_hud = true;
+            }
+            TaskReadiness::WaitUntil { wake_at, reason } => {
+                let replace = earliest_wait
+                    .as_ref()
+                    .is_none_or(|(best, _, _)| wake_at < *best);
+                if replace {
+                    earliest_wait = Some((wake_at, task.id.clone(), reason));
+                }
+            }
+            TaskReadiness::Blocked(_) => {}
+        }
+    }
+
+    if needs_hud {
+        if let Some(hud_task) = state.tasks.iter().find(|t| {
+            t.kind == ScheduledTaskKind::TerminalHudCheck
+                && t.status != TaskStatus::DisabledByBreaker
+        }) {
+            return SchedulerDecision::RunNow {
+                task_id: hud_task.id.clone(),
+                manual: false,
+            };
+        }
+    }
+
+    if let Some((wake_at, task_id, reason)) = earliest_wait {
+        return SchedulerDecision::SleepUntil {
+            wake_at,
+            task_id,
+            reason,
+        };
+    }
+
+    if enabled_count == 0 {
+        SchedulerDecision::Idle("尚未启用任何调度任务，请在任务队列中开启并配置队伍/关卡".into())
+    } else {
+        SchedulerDecision::Idle(
+            "已启用的任务尚缺少队伍或目标关卡配置，请点对应任务的「配置」完善参数".into(),
+        )
+    }
+}
+
+pub(crate) fn apply_task_outcome(
+    state: &mut SchedulerState,
+    task_id: &str,
+    outcome: TaskOutcome,
+    now_ts: i64,
+) {
+    state.active_task_id = None;
+    let task_limit = state.policy.max_consecutive_task_failures.max(1);
+    let global_limit = state.policy.max_consecutive_global_failures.max(1);
+
+    let Some(idx) = state.tasks.iter().position(|t| t.id == task_id) else {
+        return;
+    };
+    state.tasks[idx].manual_run_requested = false;
+    state.tasks[idx].last_run_at = Some(now_ts);
+    let title = state.tasks[idx].title.clone();
+
+    match outcome {
+        TaskOutcome::Succeeded {
+            message,
+            next_run_at,
+        } => {
+            state.tasks[idx].consecutive_failures = 0;
+            state.tasks[idx].total_runs += 1;
+            state.tasks[idx].next_run_at = next_run_at;
+            state.tasks[idx].status = if next_run_at.is_some() {
+                TaskStatus::Waiting
+            } else {
+                TaskStatus::Completed
+            };
+            state.tasks[idx].last_message = message.clone();
+            state.consecutive_global_failures = 0;
+            state.message = format!("「{title}」完成：{message}");
+            state.push_log(now_ts, "info", Some(task_id), format!("「{title}」{message}"));
+        }
+        TaskOutcome::Deferred { wake_at, reason } => {
+            state.tasks[idx].next_run_at = Some(wake_at);
+            state.tasks[idx].status = TaskStatus::Waiting;
+            state.tasks[idx].last_message = reason.clone();
+            state.message = format!("「{title}」挂起：{reason}");
+            state.push_log(now_ts, "info", Some(task_id), format!("「{title}」{reason}"));
+        }
+        TaskOutcome::Failed { reason } => {
+            state.tasks[idx].consecutive_failures += 1;
+            state.consecutive_global_failures += 1;
+            let count = state.tasks[idx].consecutive_failures;
+            state.tasks[idx].last_message = reason.clone();
+            if count >= task_limit {
+                state.tasks[idx].status = TaskStatus::DisabledByBreaker;
+                state.tasks[idx].enabled = false;
+                state.push_log(
+                    now_ts,
+                    "error",
+                    Some(task_id),
+                    format!("「{title}」连续失败 {count} 次已触发任务级熔断禁用：{reason}"),
+                );
+            } else {
+                // Back off 5 minutes before retrying a failed task.
+                state.tasks[idx].status = TaskStatus::Waiting;
+                state.tasks[idx].next_run_at = Some(now_ts + 300);
+                state.push_log(
+                    now_ts,
+                    "warn",
+                    Some(task_id),
+                    format!("「{title}」失败（第 {count}/{task_limit} 次），5 分钟后重试：{reason}"),
+                );
+            }
+
+            if state.consecutive_global_failures >= global_limit {
+                state.phase = SchedulerPhase::CircuitBroken;
+                state.next_wake_at = None;
+                state.message = format!(
+                    "连续失败达到 {global_limit} 次，触发全局熔断保护并挂起，请检查蓝叠画面后恢复：{reason}"
+                );
+                state.push_log(now_ts, "error", None, state.message.clone());
+            } else {
+                state.message = format!("「{title}」失败：{reason}");
+            }
+        }
+        TaskOutcome::FatalSafetyPause { reason } => {
+            state.tasks[idx].last_message = reason.clone();
+            state.tasks[idx].status = TaskStatus::Idle;
+            state.phase = SchedulerPhase::CircuitBroken;
+            state.next_wake_at = None;
+            state.message = format!("安全闸触发暂停（零误耗保护）：{reason}");
+            state.push_log(now_ts, "error", Some(task_id), state.message.clone());
+        }
+    }
+}
+
+/// Never auto-resume after app crash/restart without explicit user approval.
+pub(crate) fn mark_interrupted_on_load(state: &mut SchedulerState) -> bool {
+    if !state.phase.active() {
+        return false;
+    }
+    state.phase = SchedulerPhase::Paused;
+    state.active_task_id = None;
+    state.next_wake_at = None;
+    for task in &mut state.tasks {
+        if task.status == TaskStatus::Running {
+            task.status = TaskStatus::Idle;
+        }
+        task.manual_run_requested = false;
+    }
+    state.message =
+        "上次自动调度会话已中断；重新启动前会先核对终端体力与任务状态，不重放未确认操作".into();
+    true
+}
+
+/// Pure helper computing safe run count for an AP/Storm-Pod cycle without overspending.
+pub(crate) fn compute_safe_cycle_runs(
+    ap_current: u32,
+    ap_cost: u32,
+    ap_reserve: u32,
+    storm_pods: Option<u32>,
+    max_runs_per_cycle: u32,
+) -> u32 {
+    let cost = ap_cost.max(1);
+    let usable_ap = ap_current.saturating_sub(ap_reserve);
+    let ap_runs = usable_ap / cost;
+    let cap = max_runs_per_cycle.max(1);
+    let pod_runs = storm_pods.unwrap_or(cap);
+    ap_runs.min(pod_runs).min(cap)
+}

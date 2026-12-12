@@ -1,6 +1,228 @@
 {
   "$comment": "Screen + variant + element template mapping. All coordinates are normalized (0.0..1.0). 'template' refers to a PNG filename (without extension) in resources/templates/. Detection is template matching: for each screen, find its 'detect' template within its region at >= threshold; the highest-scoring screen wins. Every screen has at least variants.main. Variants describe alternate views of the same screen; elements are used for interactions and status probes.",
   "screens": {
+    "Enhancement": {
+      "detect": {
+        "template": "enhancement/menu_servant_entry",
+        "minimumLumaRatio": 0.80,
+        "region": {
+          "x": 0.7,
+          "y": 0.14,
+          "w": 0.18,
+          "h": 0.17
+        },
+        "templateReferenceWidth": 1920,
+        "threshold": 0.85
+      },
+      "variants": {
+        "main": {
+          "elements": {
+            "servantEntry": {
+              "template": "enhancement/menu_servant_entry",
+              "minimumLumaRatio": 0.80,
+              "region": {
+                "x": 0.7,
+                "y": 0.14,
+                "w": 0.18,
+                "h": 0.17
+              },
+              "templateReferenceWidth": 1920,
+              "threshold": 0.85
+            }
+          }
+        }
+      },
+      "elements": {
+        "synthesisMenuTitle": {"template": "enhancement/synthesisMenuTitle", "region": {"x": 0.88, "y": 0, "w": 0.12, "h": 0.13}, "templateReferenceWidth": 1920, "minimumLumaRatio": 0.84, "threshold": 0.9},
+        "bondEntry": {"template": "enhancement/bondEntry", "region": {"x": 0.58, "y": 0.12, "w": 0.38, "h": 0.77}, "templateReferenceWidth": 1920, "minimumLumaRatio": 0.84, "threshold": 0.9},
+        "bondTitle": {"template": "enhancement/bondTitle", "region": {"x": 0.62, "y": 0, "w": 0.38, "h": 0.12}, "templateReferenceWidth": 1920, "minimumLumaRatio": 0.84, "threshold": 0.9},
+        "bondEmpty": {"template": "enhancement/bondEmpty", "region": {"x": 0.015, "y": 0.66, "w": 0.28, "h": 0.23}, "templateReferenceWidth": 1920, "minimumLumaRatio": 0.84, "threshold": 0.9},
+        "bondSelect": {"template": "enhancement/bondSelect", "region": {"x": 0.12, "y": 0, "w": 0.33, "h": 0.13}, "templateReferenceWidth": 1920, "minimumLumaRatio": 0.84, "threshold": 0.9},
+        "bondReselect": {"template": "enhancement/bondReselect", "region": {"x": 0.135, "y": 0, "w": 0.13, "h": 0.13}, "templateReferenceWidth": 1920, "minimumLumaRatio": 0.84, "threshold": 0.9},
+        "terminalTitle": {
+          "template": "enhancement/terminalTitle",
+          "region": {
+            "x": 0.90469,
+            "y": 0.0,
+            "w": 0.09531,
+            "h": 0.08519
+          },
+          "templateReferenceWidth": 1920,
+          "threshold": 0.87
+        },
+        "terminalMenu": {
+          "template": "enhancement/terminalMenu",
+          "minimumLumaRatio": 0.80,
+          "region": {
+            "x": 0.86719,
+            "y": 0.85278,
+            "w": 0.11094,
+            "h": 0.08981
+          },
+          "templateReferenceWidth": 1920,
+          "threshold": 0.87
+        },
+        "terminalEnhance": {
+          "template": "enhancement/terminalEnhance",
+          "minimumLumaRatio": 0.80,
+          "region": {
+            "x": 0.32448,
+            "y": 0.72407,
+            "w": 0.08594,
+            "h": 0.18333
+          },
+          "templateReferenceWidth": 1920,
+          "threshold": 0.87
+        }
+      }
+    },
+    "DailyQuestMenu": {
+      "elements": {
+        "gateEntry": {
+          "template": "daily/gateEntry",
+          "region": {
+            "x": 0.5,
+            "y": 0.13,
+            "w": 0.38,
+            "h": 0.78
+          },
+          "threshold": 0.87,
+          "minimumLumaRatio": 0.82,
+          "templateReferenceWidth": 1920
+        },
+        "gateTitle": {
+          "template": "daily/gateTitle",
+          "region": {
+            "x": 0.75,
+            "y": 0,
+            "w": 0.25,
+            "h": 0.13
+          },
+          "threshold": 0.87,
+          "minimumLumaRatio": 0.82,
+          "templateReferenceWidth": 1920
+        },
+        "dailyEntry": {
+          "template": "daily/dailyEntry",
+          "region": {
+            "x": 0.62,
+            "y": 0.13,
+            "w": 0.29,
+            "h": 0.76
+          },
+          "threshold": 0.87,
+          "minimumLumaRatio": 0.82,
+          "templateReferenceWidth": 1920
+        },
+        "dailyTitle": {
+          "template": "daily/dailyTitle",
+          "region": {
+            "x": 0.79,
+            "y": 0,
+            "w": 0.21,
+            "h": 0.13
+          },
+          "threshold": 0.87,
+          "minimumLumaRatio": 0.82,
+          "templateReferenceWidth": 1920
+        },
+        "infoPanel": {
+          "template": "daily/infoPanel",
+          "region": {
+            "x": 0.18,
+            "y": 0.13,
+            "w": 0.18,
+            "h": 0.09
+          },
+          "threshold": 0.87,
+          "minimumLumaRatio": 0.82,
+          "templateReferenceWidth": 1920
+        }
+      }
+    },
+    "ServantEnhancement": {
+      "elements": {
+        "synthesisCost": {"template":"enhancement/synthesisCost","region":{"x":0.20,"y":0.30,"w":0.45,"h":0.45},"templateReferenceWidth":1920,"threshold":0.89},
+        "synthesisResult": {"template":"enhancement/synthesisResult","region":{"x":0.36,"y":0.88,"w":0.28,"h":0.12},"templateReferenceWidth":1920,"threshold":0.87},
+        "backToEnhancementMenu": {"template":"enhancement/backToEnhancementMenu","region":{"x":0,"y":0,"w":0.15,"h":0.12},"templateReferenceWidth":1920,"threshold":0.90},
+        "materialGrid": {"template": "enhancement/materialGrid", "region": {"x": 0.13, "y": 0, "w": 0.21, "h": 0.084}, "templateReferenceWidth": 1920, "threshold": 0.88, "minimumLumaRatio": 0.82},
+        "emptyMaterial": {"template": "enhancement/emptyMaterial", "region": {"x": 0.305, "y": 0.26, "w": 0.07, "h": 0.14}, "templateReferenceWidth": 1920, "threshold": 0.88, "minimumLumaRatio": 0.82},
+        "materialDone": {"template": "enhancement/materialDone", "region": {"x": 0.8, "y": 0.86, "w": 0.2, "h": 0.14}, "templateReferenceWidth": 1920, "threshold": 0.88, "minimumLumaRatio": 0.82},
+        "startSynthesis": {"template": "enhancement/startSynthesis", "region": {"x": 0.8, "y": 0.87, "w": 0.2, "h": 0.13}, "templateReferenceWidth": 1920, "threshold": 0.88, "minimumLumaRatio": 0.82},
+        "synthesisQuestion": {"template": "enhancement/synthesisQuestion", "region": {"x": 0.3, "y": 0.45, "w": 0.4, "h": 0.36}, "templateReferenceWidth": 1920, "threshold": 0.88, "minimumLumaRatio": 0.82},
+        "approveSynthesis": {"template": "enhancement/approveSynthesis", "region": {"x": 0.5, "y": 0.72, "w": 0.29, "h": 0.23}, "templateReferenceWidth": 1920, "threshold": 0.88, "minimumLumaRatio": 0.82},
+        "closeTargetList": {
+          "template": "enhancement/closeTargetList",
+          "region": { "x": 0, "y": 0, "w": 0.14, "h": 0.12 },
+          "templateReferenceWidth": 1920,
+          "minimumLumaRatio": 0.8,
+          "threshold": 0.90
+        },
+        "levelSlash": {
+          "template": "enhancement/levelSlash",
+          "region": {
+            "x": 0.34,
+            "y": 0.62,
+            "w": 0.12,
+            "h": 0.075
+          },
+          "templateReferenceWidth": 1920,
+          "threshold": 0.83
+        },
+        "targetSelected": {
+          "template": "enhancement/targetSelected",
+          "region": {
+            "x": 0.14,
+            "y": 0,
+            "w": 0.12,
+            "h": 0.12
+          },
+          "templateReferenceWidth": 1920,
+          "threshold": 0.85
+        }
+      },
+      "detect": {
+        "template": "enhancement/text_enhancement_servant",
+        "region": {
+          "x": 0.8037,
+          "y": 0,
+          "w": 0.1925,
+          "h": 0.1022
+        },
+        "templateReferenceWidth": 1920,
+        "threshold": 0.85
+      },
+      "variants": {
+        "main": {
+          "detect": {
+            "template": "enhancement/text_enhancement_result",
+            "region": {
+              "x": 0.3025,
+              "y": 0.5444,
+              "w": 0.1163,
+              "h": 0.0778
+            },
+            "templateReferenceWidth": 1920,
+            "threshold": 0.85
+          },
+          "elements": {}
+        },
+        "servantSelect": {
+          "detect": {
+            "template": "enhancement/text_enhancement_servant_select",
+            "region": {
+              "x": 0.1363,
+              "y": 0.0267,
+              "w": 0.2112,
+              "h": 0.0733
+            },
+            "templateReferenceWidth": 1920,
+            "threshold": 0.85
+          },
+          "elements": {}
+        }
+      }
+    },
     "InterludeCompletion": {
       "detect": {
         "templateOptions": [
@@ -165,6 +387,17 @@
                 "h": 0.105
               },
               "threshold": 0.82,
+              "templateReferenceWidth": 1920
+            },
+            "tutorial_close": {
+              "template": "interlude/tutorial-close",
+              "region": {
+                "x": 0.935,
+                "y": 0.0,
+                "w": 0.065,
+                "h": 0.11
+              },
+              "threshold": 0.85,
               "templateReferenceWidth": 1920
             }
           }
@@ -395,6 +628,50 @@
         }
       }
     },
+    "TeamConfirmBattleStart": {
+      "detect": {
+        "requiredTemplates": [
+          {
+            "template": "screen_team_confirm/button_battle_start",
+            "region": {
+              "x": 0.85,
+              "y": 0.86,
+              "w": 0.15,
+              "h": 0.14
+            },
+            "threshold": 0.82,
+            "templateReferenceWidth": 1920
+          },
+          {
+            "template": "button_return",
+            "region": {
+              "x": 0,
+              "y": 0,
+              "w": 0.155,
+              "h": 0.131
+            },
+            "threshold": 0.8
+          }
+        ]
+      },
+      "variants": {
+        "main": {
+          "elements": {
+            "battle_start": {
+              "template": "screen_team_confirm/button_battle_start",
+              "region": {
+                "x": 0.85,
+                "y": 0.86,
+                "w": 0.15,
+                "h": 0.14
+              },
+              "threshold": 0.82,
+              "templateReferenceWidth": 1920
+            }
+          }
+        }
+      }
+    },
     "TeamConfirm": {
       "variants": {
         "main": {
@@ -420,6 +697,25 @@
               "threshold": 0.8
             }
           }
+        }
+      }
+    },
+    "OwnedGrandCePopup": {
+      "detect": {
+        "template": "team_grand_ce/title",
+        "region": {
+          "x": 0.39375,
+          "y": 0.1111,
+          "w": 0.2146,
+          "h": 0.0982
+        },
+        "threshold": 0.88,
+        "templateReferenceWidth": 1920,
+        "priority": 10
+      },
+      "variants": {
+        "main": {
+          "elements": {}
         }
       }
     },
@@ -643,7 +939,30 @@
       },
       "variants": {
         "main": {
-          "elements": {}
+          "elements": {
+            "friend_limit_reached": {
+              "template": "battle-result/text_friend_limit_reached",
+              "templateReferenceWidth": 1920,
+              "region": {
+                "x": 0.40,
+                "y": 0.43,
+                "w": 0.20,
+                "h": 0.08
+              },
+              "threshold": 0.85
+            },
+            "friend_limit_close": {
+              "template": "battle-result/button_friend_limit_close",
+              "templateReferenceWidth": 1920,
+              "region": {
+                "x": 0.38,
+                "y": 0.72,
+                "w": 0.24,
+                "h": 0.12
+              },
+              "threshold": 0.85
+            }
+          }
         }
       }
     },
@@ -946,6 +1265,39 @@
               "templateReferenceWidth": 1920
             }
           }
+        }
+      }
+    },
+    "ActivityNavigation": {
+      "variants": {
+        "main": {
+          "elements": {}
+        }
+      },
+      "elements": {
+        "grandUp": {
+          "template": "activity/grandUp",
+          "region": {
+            "x": 0.1,
+            "y": 0.15,
+            "w": 0.15,
+            "h": 0.25
+          },
+          "templateReferenceWidth": 1920,
+          "threshold": 0.88,
+          "minimumLumaRatio": 0.82
+        },
+        "grandDown": {
+          "template": "activity/grandDown",
+          "region": {
+            "x": 0.1,
+            "y": 0.6,
+            "w": 0.15,
+            "h": 0.25
+          },
+          "templateReferenceWidth": 1920,
+          "threshold": 0.88,
+          "minimumLumaRatio": 0.82
         }
       }
     }

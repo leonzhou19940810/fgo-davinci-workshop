@@ -1,11 +1,12 @@
 """Regression coverage for ready frames and optional command-card work."""
 
+from mash_cv import battle_cards as _battle_cards
+from mash_cv import battle_digits as _battle_digits
+from mash_cv import servant_faces as _servant_faces
 from pathlib import Path
-
 import cv2
 import numpy as np
 import pytest
-
 from mash_cv import cv
 
 
@@ -94,11 +95,11 @@ def test_reports_faces_in_slot_order_with_or_without_critical_chance(monkeypatch
         owner = slot[0] // 384 + 1
         return {"servantId": owner, "ascension": 1, "faceScore": .9}
 
-    monkeypatch.setattr(cv, "_read_crit_digits", read_critical)
-    monkeypatch.setattr(cv, "_identify_servant_in_slot", identify)
-    monkeypatch.setattr(cv, "_ensure_icon_color_sigs", lambda _: None)
-    monkeypatch.setattr(cv, "_command_card_is_stunned", lambda *args: False)
-    monkeypatch.setattr(cv, "_classify_suit_in_slot", lambda *args: None)
+    monkeypatch.setattr(_battle_digits, "_read_crit_digits", read_critical)
+    monkeypatch.setattr(_servant_faces, "_identify_servant_in_slot", identify)
+    monkeypatch.setattr(_servant_faces, "_ensure_icon_color_sigs", lambda _: None)
+    monkeypatch.setattr(_battle_cards, "_command_card_is_stunned", lambda *args: False)
+    monkeypatch.setattr(_servant_faces, "_classify_suit_in_slot", lambda *args: None)
     monkeypatch.setattr(cv, "_get_template", lambda _: None)
     monkeypatch.setattr(cv.os, "cpu_count", lambda: 3)
 

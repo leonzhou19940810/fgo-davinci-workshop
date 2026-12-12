@@ -14,18 +14,23 @@ mod engine;
 mod fault_injection;
 mod grand;
 mod interlude;
+mod maintenance;
 mod party;
 mod prebattle;
+mod quest_items;
 mod rank_up_quest;
 mod results;
 mod runtime;
 mod state;
 mod support;
 mod team_verification;
+mod team_verification_grand;
 
 pub(crate) use actions::*;
 #[cfg(test)]
 pub(crate) use ap_recovery::*;
+#[cfg(test)]
+pub(crate) use prebattle::has_cn_special_story_formation_evidence;
 pub(crate) use attack::*;
 use config::GrandServantRuntimeConfig;
 pub use config::*;
@@ -37,7 +42,8 @@ pub(crate) use rank_up_quest::*;
 pub(crate) use results::*;
 pub(crate) use state::*;
 pub(crate) use support::*;
-pub(crate) use team_verification::{build_team_check_targets, TeamCheckTarget};
+pub(crate) use team_verification::{build_team_check_targets, GrandCeExpectation, TeamCheckTarget};
+use team_verification::TeamCheckPlan;
 pub use team_verification::{
     TeamCheckIssue, TeamVerificationControl, TeamVerificationDecision, TeamVerificationReport,
 };
@@ -92,7 +98,7 @@ use battle_step;
 
 /// Poll cadence for `wait_for_attack_button` while a skill animation
 /// (cut-in, NP charge effect, etc.) is hiding the attack button.
-const SKILL_POLL_INTERVAL: Duration = Duration::from_millis(300);
+const SKILL_POLL_INTERVAL: Duration = Duration::from_millis(120);
 /// Hard cap on how long we'll wait for the attack button to come back
 /// after a skill. Some skills trigger long buff cut-ins or animations
 /// (and a few skills push an NP-charge cut-in on top), so this needs
@@ -126,11 +132,9 @@ const ATTACK_RETRY_NAVIGATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// disappear if the game accepted the input. Keep this small so a missed
 /// tap retries promptly instead of stalling the whole turn.
 const SKILL_ACTIVATION_START_TIMEOUT: Duration = Duration::from_secs(2);
-/// After a submitted attack resolves back to Battle, wait briefly for a
-/// reliable `BATTLE m/n` HUD read before advancing the normal-mode turn
-/// counter. If CV keeps failing, fall back to the legacy turn-advance logic
-/// so automation does not stall forever.
-const POST_ATTACK_HUD_READ_TIMEOUT: Duration = Duration::from_secs(3);
+/// Allow the HUD to settle before selecting the initial normal-mode scene
+/// or advancing the turn after a submitted attack.
+const BATTLE_HUD_READ_TIMEOUT: Duration = Duration::from_secs(3);
 const COMMAND_CARD_COUNT: usize = 5;
 const DEFAULT_W: u32 = 1080;
 const DEFAULT_H: u32 = 1920;
@@ -138,6 +142,7 @@ const DEFAULT_FRAME_W: u32 = 1920;
 const DEFAULT_FRAME_H: u32 = 1080;
 
 pub struct Runner {
+    bond_route: Option<crate::commands::automation::cn_bond_workflow::BondRoute>,
     sidecar: Option<SidecarClient>,
     sidecar_cache: Option<Arc<Mutex<Option<SidecarClient>>>>,
     config: RunConfig,
@@ -175,6 +180,7 @@ pub struct Runner {
     // Pre-battle progress tracking
     team_changed: bool,
     support_selected: bool,
+    support_selected_at: Option<Instant>,
     support_scroll_count: u32,
     support_scroll_end_progress: SupportScrollEndProgress,
     /// How many times we've tapped the friend-list refresh button this run.
@@ -188,7 +194,7 @@ pub struct Runner {
     support_extra_class_filter_configured: bool,
     /// Per-run recoverable gate shared with the IPC commands.
     team_verification: Arc<Mutex<TeamVerificationControl>>,
-    team_check_targets: Vec<TeamCheckTarget>,
+    team_check_targets: TeamCheckPlan,
     mystic_code_name: Option<String>,
     /// Cached `(name, np_names, class_name)` for the pinned support
     /// servant. Loaded lazily on the first `handle_support_select` poll so
@@ -205,6 +211,9 @@ pub struct Runner {
     /// only satisfy both groups across multiple OCR polls.
     support_level_progress: SupportLevelPanelProgress,
     servants_placed: Vec<u32>,
+    maintenance_team_checked: bool,
+    maintenance_rotation_due: bool,
+    maintenance_require_start_page: bool,
     // Battle progress tracking
     battle: BattleState,
     #[cfg(dev)]
@@ -224,8 +233,10 @@ pub struct Runner {
     /// Keep its settlement log to one entry per result sequence.
     battle_result_bond_handled: bool,
     battle_result_loot_handled: bool,
-    battle_result_friend_request_handled: bool,
+    friend_request: FriendRequestProgress,
     battle_result_continue_handled: bool,
+    story_info_modal_dismissals: u32,
+    story_auto_formation_steps: u32,
     /// Pluggable touch-injection backend (see `touch::TouchBackend`).
     /// Chooses scrcpy when available, otherwise ADB Input.
     /// The runner just calls `tap` / `swipe` /
@@ -235,6 +246,7 @@ pub struct Runner {
 }
 
 impl Runner {
+    pub(crate) fn set_bond_route(&mut self, route: Option<crate::commands::automation::cn_bond_workflow::BondRoute>) { self.bond_route=route; }
     pub(crate) fn new(
         adb: Adb,
         sidecar: SidecarClient,
@@ -256,7 +268,7 @@ impl Runner {
         run_recorder: Option<BattleRunRecorder>,
         progress: Arc<Mutex<BattleRunProgressEvent>>,
         team_verification: Arc<Mutex<TeamVerificationControl>>,
-        team_check_targets: Vec<TeamCheckTarget>,
+        team_check_targets: TeamCheckPlan,
         mystic_code_name: Option<String>,
         #[cfg(dev)] run_id: uuid::Uuid,
     ) -> Self {
@@ -268,6 +280,7 @@ impl Runner {
         Self {
             diagnostic_adb: adb,
             touch,
+            bond_route: None,
             sidecar: Some(sidecar),
             sidecar_cache,
             config,
@@ -290,6 +303,7 @@ impl Runner {
             server,
             team_changed: false,
             support_selected: false,
+            support_selected_at: None,
             support_scroll_count: 0,
             support_scroll_end_progress: SupportScrollEndProgress::default(),
             support_refresh_count: 0,
@@ -300,6 +314,9 @@ impl Runner {
             support_grand_ce_templates: None,
             support_level_progress: SupportLevelPanelProgress::default(),
             servants_placed: Vec::new(),
+            maintenance_team_checked: false,
+            maintenance_rotation_due: false,
+            maintenance_require_start_page: false,
             battle: BattleState::new(),
             #[cfg(dev)]
             battle_trace: battle_trace::BattleTrace::new(run_id),
@@ -313,8 +330,10 @@ impl Runner {
             five_star_ce_drop_count: 0,
             battle_result_bond_handled: false,
             battle_result_loot_handled: false,
-            battle_result_friend_request_handled: false,
+            friend_request: FriendRequestProgress::default(),
             battle_result_continue_handled: false,
+            story_info_modal_dismissals: 0,
+            story_auto_formation_steps: 0,
             team_verification,
             team_check_targets,
             mystic_code_name,
@@ -331,7 +350,7 @@ impl Drop for Runner {
         // sendevent / native helper) release resources here.
 
         if let Some(sidecar) = self.sidecar.take() {
-            sidecar.return_to_cache(self.sidecar_cache.as_deref());
+            sidecar.return_to_cache_arc(self.sidecar_cache.as_ref());
         }
     }
 }

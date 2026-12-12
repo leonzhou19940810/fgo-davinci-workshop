@@ -1,0 +1,87 @@
+/* Shared primitives use theme colors in both light and dark appearances. */
+
+.section-rail-icon {
+  width: 12px;
+  height: 28px;
+  flex: 0 0 12px;
+  color: var(--blue-9);
+}
+
+.section-heading-english {
+  color: var(--gray-10);
+  font-size: 10px;
+  letter-spacing: 1.4px;
+  margin-left: 16px;
+}
+
+.mystic-code-trigger.is-expanded.rt-Button {
+  display: grid;
+  grid-template-columns: 46px minmax(0,1fr) 20px;
+  grid-template-rows: 20px 50px;
+  gap: 4px 18px;
+  width: min(340px, 40vw);
+  height: auto;
+  padding: 0 6px 4px;
+  border: 0;
+  border-bottom: 1px solid var(--blue-7);
+  border-radius: 0;
+  box-shadow: none;
+  background: none;
+  justify-content: stretch;
+}
+
+.mystic-code-label {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  text-align: left;
+  min-width: max-content;
+  white-space: nowrap;
+  font-size: 10px;
+  letter-spacing: 1.7px;
+  color: var(--gray-11);
+}
+
+.mystic-code-label::before {
+  content: "";
+  flex: 0 0 5px;
+  width: 5px;
+  height: 10px;
+  background: var(--blue-9);
+  clip-path: polygon(0 0, 100% 50%, 0 100%);
+}
+
+.mystic-code-label::after {
+  content: "";
+  flex: 1 1 0;
+  min-width: 0;
+  height: 1px;
+  background: var(--blue-6);
+}
+
+.mystic-code-trigger.is-expanded .rt-AvatarRoot {
+  width: 42px;
+  height: 48px;
+  border-radius: 0;
+  box-shadow: none;
+  background: none;
+}
+
+.mystic-code-trigger.is-expanded .rt-AvatarImage {
+  object-fit: contain;
+}
+
+.mystic-code-name {
+  text-align: left;
+  font-size: 13px;
+  color: var(--gray-12);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mystic-code-chevron {
+  color: var(--gray-10);
+  font-size: 22px;
+}

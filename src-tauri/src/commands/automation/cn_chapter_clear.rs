@@ -1,0 +1,816 @@
+//! Clear a chapter's unclaimed first-clear rewards one verified battle at a time.
+use crate::sync_util::MutexExt;
+use super::*;
+use crate::commands::quest_guide::{
+    load_cn_chapter_clear_plan, load_cn_chapter_clear_queue_plans, load_cn_main_interlude_plan,
+    QuestGuideCache,
+};
+use crate::storage::{read_json_or_default, write_json_atomic};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
+
+pub(super) const SPECIAL_QUEST_PAUSE_TOKEN: &str = "__pause__";
+
+pub(in crate::commands::automation) fn is_non_story_activity_title(title: &str) -> bool {
+    [
+        "冠位钻研战",
+        "冠位认定战",
+        "冠位解放战",
+        "冠位戴冠战",
+        "搜集种火",
+        "打开宝物库",
+        "修炼场",
+    ]
+    .iter()
+    .any(|kw| title.contains(kw))
+}
+
+pub(super) fn is_special_story_quest(
+    name: &str,
+    no_battle: bool,
+    no_continue: bool,
+    recommend_lv: Option<u32>,
+) -> bool {
+    if no_battle {
+        return false;
+    }
+    no_continue
+        || recommend_lv.is_some_and(|lv| lv >= 90)
+        || ["攻略战", "决战", "强敌", "高难", "终战", "魔神柱"]
+            .iter()
+            .any(|kw| name.contains(kw))
+}
+
+pub(super) fn is_special_story_quest_entry(
+    quest: &crate::commands::quest_guide::ChapterClearQuest,
+) -> bool {
+    if quest.no_battle {
+        return false;
+    }
+    if quest
+        .battle_intel
+        .as_ref()
+        .is_some_and(|intel| !intel.special_reasons.is_empty())
+    {
+        return true;
+    }
+    is_special_story_quest(
+        &quest.name,
+        quest.no_battle,
+        quest.no_continue,
+        quest.recommend_lv,
+    )
+}
+
+mod ledger;
+mod runtime;
+mod story_phase;
+#[cfg(test)]
+mod tests;
+mod workflow;
+
+pub(crate) use ledger::load_claimed_for_app;
+use runtime::launch;
+use workflow::{
+    new_free_queue_saved, new_saved, new_story_chapter_saved, new_story_list_saved,
+    prepare_auto_resume, prepare_retry_skipped, refresh_counts, sync_workflow_flags,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ChapterClearMode {
+    #[default]
+    Free,
+    FreeQueue,
+    StoryList,
+    StoryChapter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ChapterClearSkipReason {
+    AlreadyClaimed,
+    ClaimedLedger,
+    NotZeroAp,
+    Locked,
+    ChapterNotFound,
+    UserStart,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ChapterClearStage {
+    Scanning,
+    Entering,
+    Battling,
+    Verifying,
+    Completed,
+    Paused,
+    Stopped,
+    Interrupted,
+}
+impl ChapterClearStage {
+    fn active(self) -> bool {
+        matches!(
+            self,
+            Self::Scanning | Self::Entering | Self::Battling | Self::Verifying
+        )
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ChapterClearQuestStatus {
+    Pending,
+    Running,
+    Completed,
+    Skipped,
+    Paused,
+}
+impl ChapterClearQuestStatus {
+    fn done(self) -> bool {
+        matches!(self, Self::Completed | Self::Skipped)
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChapterClearQuestProgress {
+    quest_id: u32,
+    #[serde(default)]
+    chapter_id: u32,
+    #[serde(default)]
+    chapter_name: String,
+    title: String,
+    spot: String,
+    status: ChapterClearQuestStatus,
+    completed_runs: u32,
+    observed_remaining: Option<u32>,
+    message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skip_reason: Option<ChapterClearSkipReason>,
+    #[serde(default)]
+    special_quest: bool,
+    #[serde(default)]
+    assigned_team_name: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChapterClearChapterSummary {
+    pub(crate) chapter_id: u32,
+    pub(crate) chapter_name: String,
+    pub(crate) status: ChapterClearQuestStatus,
+    pub(crate) total_quests: usize,
+    pub(crate) completed_quests: usize,
+    pub(crate) skipped_quests: usize,
+    pub(crate) skipped_claimed: usize,
+    pub(crate) skipped_not_zero_ap: usize,
+    pub(crate) skipped_locked: usize,
+    pub(crate) skipped_not_found: usize,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChapterClearWorkflow {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) mode: ChapterClearMode,
+    pub(crate) chapter_id: u32,
+    pub(crate) chapter_name: String,
+    pub(crate) project_id: String,
+    pub(crate) stage: ChapterClearStage,
+    quests: Vec<ChapterClearQuestProgress>,
+    #[serde(default)]
+    pub(crate) chapters: Vec<ChapterClearChapterSummary>,
+    #[serde(default)]
+    pub(crate) current_chapter_index: usize,
+    #[serde(default)]
+    pub(crate) queued_chapter_ids: Vec<u32>,
+    #[serde(default)]
+    pub(crate) paused_by_activity_end: bool,
+    #[serde(default)]
+    pub(crate) ignore_ledger: bool,
+    #[serde(default)]
+    pub(crate) awaiting_manual_confirmation: bool,
+    current_quest_id: Option<u32>,
+    completed_quests: usize,
+    skipped_quests: usize,
+    total_quests: usize,
+    battle_runs: u32,
+    pub(crate) message: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RetryResumeSnapshot {
+    pub(super) stage: ChapterClearStage,
+    pub(super) message: String,
+    pub(super) current_quest_id: Option<u32>,
+    pub(super) paused_by_activity_end: bool,
+    pub(super) awaiting_verification: bool,
+    pub(super) prior: Option<ChapterQuestObservation>,
+    pub(super) attempt_id: Option<String>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Saved {
+    workflow: ChapterClearWorkflow,
+    config: RunConfig,
+    serial: Option<String>,
+    prior: Option<ChapterQuestObservation>,
+    awaiting_verification: bool,
+    attempt_id: Option<String>,
+    counted_attempt: Option<String>,
+    #[serde(default)]
+    quest_team_overrides: BTreeMap<u32, String>,
+    #[serde(default)]
+    confirmed_special_quests: Vec<u32>,
+    #[serde(default)]
+    pause_on_special_quests: bool,
+    #[serde(default)]
+    confirmed_special_titles: Vec<String>,
+    #[serde(default)]
+    pending_special_quest_id: Option<u32>,
+    #[serde(default)]
+    pending_special_title: Option<String>,
+    #[serde(default)]
+    ignore_ledger: bool,
+    #[serde(default)]
+    consecutive_not_zero_ap: u32,
+    #[serde(default)]
+    consecutive_not_zero_ap_spots: Vec<String>,
+    #[serde(default)]
+    retry_only_quest_ids: Vec<u32>,
+    #[serde(default)]
+    retry_resume_snapshot: Option<RetryResumeSnapshot>,
+}
+#[derive(Default)]
+struct Control {
+    loaded: bool,
+    current: Option<Saved>,
+    cancel: Arc<AtomicBool>,
+    battle: Option<Arc<BattleRunHandle>>,
+    working: bool,
+    generation: u64,
+}
+#[derive(Default)]
+pub(crate) struct ChapterClearWorkflowStore(Mutex<Control>);
+impl ChapterClearWorkflowStore {
+    pub(crate) fn is_running(&self) -> bool {
+        let state = self.0.lock_or_recover();
+        state.working
+            || state
+                .current
+                .as_ref()
+                .is_some_and(|w| w.workflow.stage.active())
+    }
+}
+
+fn path(app: &crate::ProfileApp) -> PathBuf {
+    crate::paths::profile_data_dir(app).join("chapter-clear-workflow.json")
+}
+fn interrupted(saved: &mut Saved) -> bool {
+    if !saved.workflow.stage.active() {
+        return false;
+    }
+    saved.workflow.stage = ChapterClearStage::Interrupted;
+    saved.workflow.message = "上次章节清理已中断；继续时先重新核对关卡进度，不重放上次出击".into();
+    true
+}
+fn load(app: &crate::ProfileApp, state: &mut Control) -> Result<(), String> {
+    if !state.loaded {
+        state.current = read_json_or_default(&path(app), "章节首通流程")?;
+        if let Some(saved) = state.current.as_mut() {
+            let changed = interrupted(saved);
+            sync_workflow_flags(saved);
+            if changed {
+                write_json_atomic(&path(app), &state.current, "章节首通流程")?;
+            }
+        }
+        state.loaded = true;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn get_cn_chapter_clear_workflow(
+    app: crate::ProfileApp,
+) -> Result<Option<ChapterClearWorkflow>, String> {
+    let store = app.state::<ChapterClearWorkflowStore>();
+    let mut state = store.0.lock_or_recover();
+    load(&app, &mut state)?;
+    Ok(state.current.as_ref().map(|s| s.workflow.clone()))
+}
+#[tauri::command]
+pub(crate) async fn start_cn_chapter_clear_workflow(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    config: RunConfig,
+    chapter_id: u32,
+) -> Result<ChapterClearWorkflow, String> {
+    if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
+        return Err("章节首通清理使用国服关卡".into());
+    }
+    let project = read_projects(&app)?
+        .into_iter()
+        .find(|p| p.id == config.project_id)
+        .ok_or("请先配置并保存队伍")?;
+    if project.advanced_mode {
+        return Err("请为自由关卡首通选择普通队伍".into());
+    }
+    app.state::<DeviceOperationCoordinator>().require_idle()?;
+    let plan = load_cn_chapter_clear_plan(&app, &cache, chapter_id).await?;
+    if plan.quests.is_empty() {
+        return Err("本章没有可清理的自由关卡".into());
+    }
+    let serial = Some(
+        crate::commands::adb::resolve_effective_adb_serial(&app)
+            .await
+            .ok_or("未确定目标 ADB 设备（可能未连接或存在多台未选定设备），请先在右上角选择设备后再开始")?,
+    );
+    let saved = new_saved(config, plan, serial);
+    let workflow = saved.workflow.clone();
+    let generation = {
+        let store = app.state::<ChapterClearWorkflowStore>();
+        let mut state = store.0.lock_or_recover();
+        load(&app, &mut state)?;
+        if state.working
+            || state.current.as_ref().is_some_and(|s| {
+                !matches!(
+                    s.workflow.stage,
+                    ChapterClearStage::Completed | ChapterClearStage::Stopped
+                )
+            })
+        {
+            return Err("请先继续或停止现有章节清理流程".into());
+        }
+        write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
+        state.current = Some(saved);
+        state.cancel = Arc::new(AtomicBool::new(false));
+        state.working = true;
+        state.battle = None;
+        state.generation += 1;
+        state.generation
+    };
+    let _ = app.emit("cn-chapter-clear-workflow", &workflow);
+    launch(app, workflow.id.clone(), generation);
+    Ok(workflow)
+}
+
+#[tauri::command]
+pub(crate) async fn start_cn_chapter_clear_queue_workflow(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    config: RunConfig,
+    chapter_ids: Vec<u32>,
+    ignore_ledger: Option<bool>,
+) -> Result<ChapterClearWorkflow, String> {
+    if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
+        return Err("章节首通清理使用国服关卡".into());
+    }
+    if chapter_ids.is_empty() {
+        return Err("请至少选择一个首通章节".into());
+    }
+    let project = read_projects(&app)?
+        .into_iter()
+        .find(|p| p.id == config.project_id)
+        .ok_or("请先配置并保存队伍")?;
+    if project.advanced_mode {
+        return Err("请为自由关卡首通选择普通队伍".into());
+    }
+    app.state::<DeviceOperationCoordinator>().require_idle()?;
+    let plans = load_cn_chapter_clear_queue_plans(&app, &cache, &chapter_ids).await?;
+    let serial = Some(
+        crate::commands::adb::resolve_effective_adb_serial(&app)
+            .await
+            .ok_or("未确定目标 ADB 设备（可能未连接或存在多台未选定设备），请先在右上角选择设备后再开始")?,
+    );
+    let ignore = ignore_ledger.unwrap_or(false);
+    let claimed = if ignore {
+        std::collections::HashSet::new()
+    } else {
+        ledger::load_claimed_for_app(&app, serial.as_deref())
+    };
+    let saved = new_free_queue_saved(config, plans, serial, &claimed, ignore)?;
+    let workflow = saved.workflow.clone();
+    let generation = {
+        let store = app.state::<ChapterClearWorkflowStore>();
+        let mut state = store.0.lock_or_recover();
+        load(&app, &mut state)?;
+        if state.working
+            || state.current.as_ref().is_some_and(|s| {
+                !matches!(
+                    s.workflow.stage,
+                    ChapterClearStage::Completed | ChapterClearStage::Stopped
+                )
+            })
+        {
+            return Err("请先继续或停止现有章节清理流程".into());
+        }
+        write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
+        state.current = Some(saved);
+        state.cancel = Arc::new(AtomicBool::new(false));
+        state.working = true;
+        state.battle = None;
+        state.generation += 1;
+        state.generation
+    };
+    let _ = app.emit("cn-chapter-clear-workflow", &workflow);
+    launch(app, workflow.id.clone(), generation);
+    Ok(workflow)
+}
+
+#[tauri::command]
+pub(crate) fn retry_skipped_cn_chapter_clear_workflow(
+    app: crate::ProfileApp,
+    workflow_id: String,
+) -> Result<ChapterClearWorkflow, String> {
+    app.state::<DeviceOperationCoordinator>().require_idle()?;
+    let (workflow, generation) = {
+        let store = app.state::<ChapterClearWorkflowStore>();
+        let mut state = store.0.lock_or_recover();
+        load(&app, &mut state)?;
+        if state.working {
+            return Err("上一段操作仍在退出，请稍后重试".into());
+        }
+        let mut saved = state
+            .current
+            .clone()
+            .filter(|s| s.workflow.id == workflow_id)
+            .ok_or("章节清理已变化")?;
+        if saved.workflow.mode != ChapterClearMode::FreeQueue {
+            return Err("仅多章首通队列支持重试跳过关卡".into());
+        }
+        if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn
+            || app
+                .state::<Mutex<AdbDeviceSettings>>()
+                .lock_or_recover()
+                .selected_adb_serial
+                != saved.serial
+        {
+            return Err("请恢复原区服和设备后继续，或停止后新建清理流程".into());
+        }
+        let reopened = prepare_retry_skipped(&mut saved)?;
+        saved.workflow.stage = ChapterClearStage::Scanning;
+        saved.workflow.message = format!("仅重新核对 {reopened} 个此前跳过的自由关");
+        refresh_counts(&mut saved.workflow);
+        sync_workflow_flags(&mut saved);
+        write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
+        let workflow = saved.workflow.clone();
+        state.current = Some(saved);
+        state.cancel = Arc::new(AtomicBool::new(false));
+        state.working = true;
+        state.battle = None;
+        state.generation += 1;
+        (workflow, state.generation)
+    };
+    let _ = app.emit("cn-chapter-clear-workflow", &workflow);
+    launch(app, workflow_id, generation);
+    Ok(workflow)
+}
+
+#[tauri::command]
+pub(crate) async fn start_cn_story_list_workflow(
+    app: crate::ProfileApp,
+    config: RunConfig,
+    chapter_id: Option<u32>,
+    chapter_name: Option<String>,
+    pause_on_special_quests: Option<bool>,
+) -> Result<ChapterClearWorkflow, String> {
+    if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
+        return Err("主线物语 0 AP 剧情推进仅支持国服".into());
+    }
+    let project = read_projects(&app)?
+        .into_iter()
+        .find(|p| p.id == config.project_id)
+        .ok_or("请先配置并保存队伍")?;
+    if project.advanced_mode {
+        return Err("请为主线物语剧情推进选择普通队伍".into());
+    }
+    app.state::<DeviceOperationCoordinator>().require_idle()?;
+    let serial = Some(
+        crate::commands::adb::resolve_effective_adb_serial(&app)
+            .await
+            .ok_or("未确定目标 ADB 设备（可能未连接或存在多台未选定设备），请先在右上角选择设备后再开始")?,
+    );
+    let label = chapter_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "当前主线物语剧情列表".into());
+    let mut saved = new_story_list_saved(config, chapter_id.unwrap_or(0), label, serial);
+    saved.pause_on_special_quests = pause_on_special_quests.unwrap_or(false);
+    let workflow = saved.workflow.clone();
+    let generation = {
+        let store = app.state::<ChapterClearWorkflowStore>();
+        let mut state = store.0.lock_or_recover();
+        load(&app, &mut state)?;
+        if state.working
+            || state.current.as_ref().is_some_and(|s| {
+                !matches!(
+                    s.workflow.stage,
+                    ChapterClearStage::Completed | ChapterClearStage::Stopped
+                )
+            })
+        {
+            return Err("请先继续或停止现有章节清理流程".into());
+        }
+        write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
+        state.current = Some(saved);
+        state.cancel = Arc::new(AtomicBool::new(false));
+        state.working = true;
+        state.battle = None;
+        state.generation += 1;
+        state.generation
+    };
+    let _ = app.emit("cn-chapter-clear-workflow", &workflow);
+    launch(app, workflow.id.clone(), generation);
+    Ok(workflow)
+}
+
+#[tauri::command]
+pub(crate) async fn start_cn_story_chapter_workflow(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    config: RunConfig,
+    chapter_id: u32,
+    start_from_quest_id: Option<u32>,
+    quest_team_overrides: Option<BTreeMap<u32, String>>,
+) -> Result<ChapterClearWorkflow, String> {
+    if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
+        return Err("主线物语全自动章节推进仅支持国服".into());
+    }
+    let projects = read_projects(&app)?;
+    let project = projects
+        .iter()
+        .find(|p| p.id == config.project_id)
+        .ok_or("请先配置并保存队伍")?;
+    if project.advanced_mode {
+        return Err("请为主线物语剧情推进选择普通队伍".into());
+    }
+    let overrides = quest_team_overrides.unwrap_or_default();
+    let mut team_names = BTreeMap::new();
+    for pid in overrides.values() {
+        if pid == SPECIAL_QUEST_PAUSE_TOKEN {
+            continue;
+        }
+        let chosen = projects
+            .iter()
+            .find(|p| p.id == *pid)
+            .ok_or_else(|| format!("特殊关卡所选队伍已不存在（{pid}），请重新选择"))?;
+        if chosen.advanced_mode {
+            return Err(format!("特殊关卡自选队伍「{}」需为普通队伍", chosen.name));
+        }
+        team_names.insert(pid.clone(), chosen.name.clone());
+    }
+    app.state::<DeviceOperationCoordinator>().require_idle()?;
+    let plan = load_cn_main_interlude_plan(&app, &cache, chapter_id).await?;
+    let serial = Some(
+        crate::commands::adb::resolve_effective_adb_serial(&app)
+            .await
+            .ok_or("未确定目标 ADB 设备（可能未连接或存在多台未选定设备），请先在右上角选择设备后再开始")?,
+    );
+    let saved = new_story_chapter_saved(
+        config,
+        plan,
+        start_from_quest_id,
+        serial,
+        overrides,
+        &team_names,
+    )?;
+    let workflow = saved.workflow.clone();
+    let generation = {
+        let store = app.state::<ChapterClearWorkflowStore>();
+        let mut state = store.0.lock_or_recover();
+        load(&app, &mut state)?;
+        if state.working
+            || state.current.as_ref().is_some_and(|s| {
+                !matches!(
+                    s.workflow.stage,
+                    ChapterClearStage::Completed | ChapterClearStage::Stopped
+                )
+            })
+        {
+            return Err("请先继续或停止现有章节清理流程".into());
+        }
+        write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
+        state.current = Some(saved);
+        state.cancel = Arc::new(AtomicBool::new(false));
+        state.working = true;
+        state.battle = None;
+        state.generation += 1;
+        state.generation
+    };
+    let _ = app.emit("cn-chapter-clear-workflow", &workflow);
+    launch(app, workflow.id.clone(), generation);
+    Ok(workflow)
+}
+#[tauri::command]
+pub(crate) fn resume_cn_chapter_clear_workflow(
+    app: crate::ProfileApp,
+    workflow_id: String,
+    override_project_id: Option<String>,
+) -> Result<ChapterClearWorkflow, String> {
+    app.state::<DeviceOperationCoordinator>().require_idle()?;
+    let override_project = match override_project_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(pid) => {
+            let chosen = read_projects(&app)?
+                .into_iter()
+                .find(|p| p.id == pid)
+                .ok_or("所选继续队伍已不存在，请重新选择")?;
+            if chosen.advanced_mode {
+                return Err(format!("继续队伍「{}」需为普通队伍", chosen.name));
+            }
+            Some(chosen)
+        }
+        None => None,
+    };
+    let (workflow, generation) = {
+        let store = app.state::<ChapterClearWorkflowStore>();
+        let mut state = store.0.lock_or_recover();
+        load(&app, &mut state)?;
+        if state.working {
+            return Err("上一段操作仍在退出，请稍后重试".into());
+        }
+        let mut saved = state
+            .current
+            .clone()
+            .filter(|s| s.workflow.id == workflow_id)
+            .ok_or("章节清理已变化")?;
+        if saved.workflow.stage == ChapterClearStage::Completed {
+            return Ok(saved.workflow);
+        }
+        if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn
+            || app
+                .state::<Mutex<AdbDeviceSettings>>()
+                .lock_or_recover()
+                .selected_adb_serial
+                != saved.serial
+        {
+            return Err("请恢复原区服和设备后继续，或停止后新建清理流程".into());
+        }
+        if let Some(qid) = saved.pending_special_quest_id.take() {
+            if !saved.confirmed_special_quests.contains(&qid) {
+                saved.confirmed_special_quests.push(qid);
+            }
+            if let Some(ref proj) = override_project {
+                saved.quest_team_overrides.insert(qid, proj.id.clone());
+                if let Some(q) = saved.workflow.quests.iter_mut().find(|q| q.quest_id == qid) {
+                    q.assigned_team_name = Some(proj.name.clone());
+                }
+            }
+        } else if let Some(ref proj) = override_project {
+            if let Some(qid) = saved.workflow.current_quest_id {
+                if saved.workflow.mode == ChapterClearMode::StoryChapter {
+                    saved.quest_team_overrides.insert(qid, proj.id.clone());
+                    if let Some(q) = saved.workflow.quests.iter_mut().find(|q| q.quest_id == qid) {
+                        q.assigned_team_name = Some(proj.name.clone());
+                    }
+                } else {
+                    saved.config = RunConfig::from_project(proj);
+                    saved.workflow.project_id = proj.id.clone();
+                    if let Some(q) = saved.workflow.quests.iter_mut().find(|q| q.quest_id == qid) {
+                        q.assigned_team_name = Some(proj.name.clone());
+                    }
+                }
+            } else {
+                saved.config = RunConfig::from_project(proj);
+                saved.workflow.project_id = proj.id.clone();
+            }
+        }
+        if let Some(canon) = saved.pending_special_title.take() {
+            if !saved.confirmed_special_titles.contains(&canon) {
+                saved.confirmed_special_titles.push(canon);
+            }
+            if let Some(ref proj) = override_project {
+                saved.config = RunConfig::from_project(proj);
+                saved.workflow.project_id = proj.id.clone();
+                if let Some(qid) = saved.workflow.current_quest_id {
+                    if let Some(q) = saved.workflow.quests.iter_mut().find(|q| q.quest_id == qid) {
+                        q.assigned_team_name = Some(proj.name.clone());
+                    }
+                }
+            }
+        }
+        let was_activity_end_pause = saved.workflow.paused_by_activity_end;
+        saved.consecutive_not_zero_ap = 0;
+        saved.consecutive_not_zero_ap_spots.clear();
+        saved.workflow.paused_by_activity_end = false;
+        if was_activity_end_pause
+            && saved.workflow.mode == ChapterClearMode::FreeQueue
+            && !saved.workflow.quests.iter().any(|q| !q.status.done())
+        {
+            for q in &mut saved.workflow.quests {
+                if q.status == ChapterClearQuestStatus::Skipped
+                    && q.skip_reason == Some(ChapterClearSkipReason::NotZeroAp)
+                {
+                    q.status = ChapterClearQuestStatus::Pending;
+                    q.skip_reason = None;
+                    q.message = "待重新核对 0 AP 活动状态".into();
+                }
+            }
+        }
+        saved.workflow.stage = ChapterClearStage::Scanning;
+        saved.workflow.message = match &override_project {
+            Some(proj) => format!("已切换至「{}」，重新读取关卡进度后继续", proj.name),
+            None => "重新读取关卡进度后继续".into(),
+        };
+        refresh_counts(&mut saved.workflow);
+        sync_workflow_flags(&mut saved);
+        write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
+        let workflow = saved.workflow.clone();
+        state.current = Some(saved);
+        state.cancel = Arc::new(AtomicBool::new(false));
+        state.working = true;
+        state.generation += 1;
+        (workflow, state.generation)
+    };
+    let _ = app.emit("cn-chapter-clear-workflow", &workflow);
+    launch(app, workflow_id, generation);
+    Ok(workflow)
+}
+
+/// Scheduler-only resume entrypoint: never auto-confirms pending manual
+/// special/high-difficulty pauses and never mutates manual team overrides.
+pub(crate) fn resume_cn_chapter_clear_workflow_auto(
+    app: crate::ProfileApp,
+    workflow_id: String,
+) -> Result<ChapterClearWorkflow, String> {
+    app.state::<DeviceOperationCoordinator>().require_idle()?;
+    let (workflow, generation) = {
+        let store = app.state::<ChapterClearWorkflowStore>();
+        let mut state = store.0.lock_or_recover();
+        load(&app, &mut state)?;
+        if state.working {
+            return Err("上一段操作仍在退出，请稍后重试".into());
+        }
+        let mut saved = state
+            .current
+            .clone()
+            .filter(|s| s.workflow.id == workflow_id)
+            .ok_or("章节清理已变化")?;
+        if saved.workflow.stage == ChapterClearStage::Completed {
+            return Ok(saved.workflow);
+        }
+        if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn
+            || app
+                .state::<Mutex<AdbDeviceSettings>>()
+                .lock_or_recover()
+                .selected_adb_serial
+                != saved.serial
+        {
+            return Err("请恢复原区服和设备后继续，或停止后新建清理流程".into());
+        }
+        prepare_auto_resume(&mut saved)?;
+        write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
+        let workflow = saved.workflow.clone();
+        state.current = Some(saved);
+        state.cancel = Arc::new(AtomicBool::new(false));
+        state.working = true;
+        state.generation += 1;
+        (workflow, state.generation)
+    };
+    let _ = app.emit("cn-chapter-clear-workflow", &workflow);
+    launch(app, workflow_id, generation);
+    Ok(workflow)
+}
+#[tauri::command]
+pub(crate) fn stop_cn_chapter_clear_workflow(
+    app: crate::ProfileApp,
+    workflow_id: String,
+) -> Result<ChapterClearWorkflow, String> {
+    let store = app.state::<ChapterClearWorkflowStore>();
+    let mut state = store.0.lock_or_recover();
+    load(&app, &mut state)?;
+    let mut saved = state
+        .current
+        .clone()
+        .filter(|s| s.workflow.id == workflow_id)
+        .ok_or("章节清理已变化")?;
+    state.cancel.store(true, Ordering::Relaxed);
+    if let Some(run) = &state.battle {
+        run.cancel.store(true, Ordering::Relaxed);
+    }
+    saved.workflow.stage = ChapterClearStage::Stopped;
+    saved.workflow.message = "已停止章节清理；再次继续会先核对游戏进度".into();
+    refresh_counts(&mut saved.workflow);
+    sync_workflow_flags(&mut saved);
+    write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
+    let workflow = saved.workflow.clone();
+    state.current = Some(saved);
+    drop(state);
+    let _ = app.emit("cn-chapter-clear-workflow", &workflow);
+    Ok(workflow)
+}
+pub(super) fn stop_for_profile(app: &crate::ProfileApp) {
+    let id = app
+        .state::<ChapterClearWorkflowStore>()
+        .0
+        .lock_or_recover()
+        .current
+        .as_ref()
+        .filter(|s| s.workflow.stage != ChapterClearStage::Completed)
+        .map(|s| s.workflow.id.clone());
+    if let Some(id) = id {
+        let _ = stop_cn_chapter_clear_workflow(app.clone(), id);
+    }
+}

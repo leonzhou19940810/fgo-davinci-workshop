@@ -1,0 +1,185 @@
+.quest-guide-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  gap: 12px;
+  padding: 12px var(--workspace-inline-inset) 0;
+}
+
+.quest-guide-tabs {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.quest-guide-tab-panel[data-state="active"] {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  gap: 12px;
+  padding-top: 12px;
+}
+
+.quest-guide-tab-panel--chapter-clear[data-state="active"] {
+  overflow-y: auto;
+  padding-bottom: 16px;
+}
+
+.quest-guide-tab-panel--chapter-clear .quest-scroll-list {
+  flex: 0 0 auto;
+  overflow-y: visible;
+}
+
+.quest-search-field {
+  flex: 1 1 16rem;
+}
+
+.quest-quantity-field {
+  width: 6.5em;
+}
+
+.quest-scroll-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.quest-list-row {
+  border-bottom: 1px solid var(--gray-5);
+}
+
+.quest-list-row-main {
+  min-width: 0;
+}
+
+.quest-list-row-badge {
+  flex-shrink: 0;
+}
+
+.quest-farm-continuation {
+  padding: 10px 12px;
+  border-radius: var(--radius-3);
+  border: 1px solid var(--accent-a5);
+  background: var(--accent-a2);
+}
+
+.quest-dialog-field {
+  min-width: 140px;
+  flex: 1;
+}
+
+.ember-inline-error {
+  margin-top: 10px;
+}
+
+.quest-result-name {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  background: transparent;
+  border: 0;
+  padding: 3px 0;
+  color: var(--gray-12);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.quest-result-name:hover, .quest-result-name[aria-expanded="true"], .quest-efficiency {
+  color: var(--accent-11);
+}
+
+.quest-efficiency {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.quest-guide > .page-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.quest-result-description {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+}
+
+.quest-result-name[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.ember-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+.ember-fields label {
+  display: grid;
+  gap: 4px;
+  font-size: var(--font-size-2);
+  color: var(--gray-11);
+}
+.ember-result {
+  border-inline-start: 2px solid var(--accent-8);
+  background: var(--accent-a2);
+  padding: 8px 12px;
+  margin-block-start: 12px;
+}
+
+.quest-map-scroll {
+  margin-block-start: 12px;
+  max-height: 47vh;
+  overflow: auto;
+  border-radius: var(--radius-3);
+  background: var(--gray-3);
+}
+.quest-map-canvas { position: relative; }
+.quest-map-canvas img { display: block; width: 100%; height: 100%; }
+.quest-map-node {
+  position: absolute;
+  width: 17px;
+  height: 17px;
+  transform: translate(-50%, -50%);
+  border: 2px solid white;
+  border-radius: 50%;
+  background: var(--accent-9);
+  box-shadow: 0 0 0 1px #2229;
+  cursor: pointer;
+}
+.quest-map-node[aria-pressed="true"] {
+  z-index: 1;
+  box-shadow: 0 0 0 3px var(--amber-9), 0 0 0 5px #2229;
+}
+
+.ember-inventory { margin-block: 12px; }
+.ember-inventory summary { font-weight: 600; cursor: pointer; }
+.ember-inventory table { width: 100%; border-collapse: collapse; text-align: center; font-variant-numeric: tabular-nums; }
+.ember-inventory caption { text-align: left; font-size: 12px; color: var(--gray-11); margin-block: 6px; }
+.ember-inventory th, .ember-inventory td { font-size: 13px; padding: 2px; border-bottom: 1px solid var(--gray-a4); }
+.ember-inventory td button { background: none; color: var(--accent-11); border: 0; font: inherit; cursor: pointer; width: 100%; border-radius: var(--radius-2); }
+.ember-inventory td button:hover { background: var(--accent-a3); }
+.ember-fields .ember-event-bonus { display: flex; flex-direction: row; align-items: center; }
+
+
+.ember-batch {
+  margin-block: 16px 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--accent-a5);
+  border-radius: var(--radius-3);
+  background: var(--accent-a2);
+}
+.ember-batch-summary { margin: 8px 0 4px; font-size: var(--font-size-2); }
+.ember-batch-summary > div { display: flex; justify-content: space-between; gap: 12px; padding-block: 3px; }
+.ember-batch-summary dt { color: var(--gray-11); }
+.ember-batch-summary dd { margin: 0; font-variant-numeric: tabular-nums; }

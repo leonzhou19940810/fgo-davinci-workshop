@@ -1,0 +1,35 @@
+/* ── Status Bar ── */
+
+.profile-menu-item.rt-Button {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: var(--space-6);
+  flex-shrink: 0;
+  margin: 0;
+  padding: 0 var(--space-2);
+}
+
+.profile-menu-item.rt-Button[aria-current="true"] {
+  color: var(--accent-11);
+  background-color: var(--accent-a4);
+}
+
+.status-bar {
+  width: 100%;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 12px;
+  box-sizing: border-box;
+  position: relative;
+  z-index: 1;
+  background: var(--fgo-surface);
+  border-top: 1px solid var(--fgo-surface-border);
+  box-shadow: 0 -10px 28px var(--fgo-shadow);
+  backdrop-filter: blur(16px);
+}
+
+.app-status-dock {
+  position: relative;
+  flex-shrink: 0;
+}

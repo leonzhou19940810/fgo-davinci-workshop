@@ -1,5 +1,6 @@
 //! Persisted input preference, shared by stream startup and the settings UI.
 
+use crate::sync_util::MutexExt;
 use super::update_persisted_state;
 use crate::paths::profile_data_dir;
 use crate::storage::{read_json_or_default, write_json_atomic};
@@ -42,7 +43,7 @@ pub(crate) fn load_touch_control_settings(
 pub(crate) fn get_touch_control_mode(
     state: crate::ProfileState<TouchControlSettingsState>,
 ) -> TouchControlMode {
-    state.0.lock().unwrap().mode
+    state.0.lock_or_recover().mode
 }
 
 #[tauri::command]

@@ -12,7 +12,22 @@ use recovery::ActiveRun;
 
 const HISTORY_UPDATED_EVENT: &str = "battle-run-history-updated";
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+const RELIABILITY_WINDOW_DAYS: u32 = 7;
+const MS_PER_DAY: i64 = 86_400_000;
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BattleReliabilitySummary {
+    pub(crate) window_days: u32,
+    pub(crate) total_sessions: u64,
+    pub(crate) finished_sessions: u64,
+    pub(crate) error_sessions: u64,
+    pub(crate) interrupted_sessions: u64,
+    pub(crate) total_completed_runs: u64,
+    pub(crate) mean_runs_before_error: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BattleDailyStatistics {
     pub(crate) day_start_ms: i64,
@@ -20,6 +35,8 @@ pub(crate) struct BattleDailyStatistics {
     pub(crate) completed_runs: u32,
     pub(crate) duration_ms: u64,
     pub(crate) ap_recovery_usage: BattleRunApRecoveryUsage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reliability: Option<BattleReliabilitySummary>,
 }
 
 #[derive(Clone)]
@@ -294,6 +311,7 @@ fn daily_statistics_path(
     day_start_ms: i64,
     day_end_ms: i64,
     calculated_at_ms: i64,
+    reliability_start_ms: Option<i64>,
 ) -> Result<BattleDailyStatistics, String> {
     if day_end_ms <= day_start_ms {
         return Err("invalid daily statistics range".into());
@@ -345,13 +363,74 @@ fn daily_statistics_path(
         }
     }
 
+    let window_start_ms = reliability_start_ms
+        .filter(|&start| start < day_end_ms)
+        .unwrap_or_else(|| day_end_ms.saturating_sub(i64::from(RELIABILITY_WINDOW_DAYS) * MS_PER_DAY));
+    let reliability = match query_reliability_summary(&connection, window_start_ms, day_end_ms) {
+        Ok(summary) => summary,
+        Err(err) => {
+            eprintln!("[battle-statistics] {err}");
+            None
+        }
+    };
+
     Ok(BattleDailyStatistics {
         day_start_ms,
         calculated_at_ms,
         completed_runs,
         duration_ms,
         ap_recovery_usage: usage,
+        reliability,
     })
+}
+
+fn query_reliability_summary(
+    connection: &Connection,
+    window_start_ms: i64,
+    window_end_ms: i64,
+) -> Result<Option<BattleReliabilitySummary>, String> {
+    let (total_sessions, finished_sessions, error_sessions, interrupted_sessions, total_completed_runs) =
+        connection
+            .query_row(
+                "SELECT
+                     COUNT(*),
+                     COALESCE(SUM(CASE WHEN status = 'finished' THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN status = 'interrupted' THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(completed_runs), 0)
+                 FROM battle_runs
+                 WHERE ended_at_ms IS NOT NULL
+                   AND ended_at_ms >= ?1
+                   AND ended_at_ms < ?2",
+                params![window_start_ms, window_end_ms],
+                |row| {
+                    Ok((
+                        row.get::<_, u64>(0)?,
+                        row.get::<_, u64>(1)?,
+                        row.get::<_, u64>(2)?,
+                        row.get::<_, u64>(3)?,
+                        row.get::<_, u64>(4)?,
+                    ))
+                },
+            )
+            .map_err(|err| format!("read battle reliability summary failed: {err}"))?;
+    if total_sessions == 0 {
+        return Ok(None);
+    }
+    let mean_runs_before_error = if error_sessions > 0 {
+        Some(((total_completed_runs as f64 / error_sessions as f64) * 10.0).round() / 10.0)
+    } else {
+        None
+    };
+    Ok(Some(BattleReliabilitySummary {
+        window_days: RELIABILITY_WINDOW_DAYS,
+        total_sessions,
+        finished_sessions,
+        error_sessions,
+        interrupted_sessions,
+        total_completed_runs,
+        mean_runs_before_error,
+    }))
 }
 
 #[tauri::command]
@@ -359,12 +438,14 @@ pub(crate) fn get_battle_daily_statistics(
     app: crate::ProfileApp,
     day_start_ms: i64,
     day_end_ms: i64,
+    reliability_start_ms: Option<i64>,
 ) -> Result<BattleDailyStatistics, String> {
     daily_statistics_path(
         &battle_statistics_path(&app),
         day_start_ms,
         day_end_ms,
         unix_timestamp_ms(),
+        reliability_start_ms,
     )
 }
 
@@ -410,7 +491,7 @@ mod tests {
         checkpoint_path(&path, "run-1", 3_000, 1, &usage(1, 0)).unwrap();
         checkpoint_path(&path, "run-1", 4_000, 3, &usage(2, 1)).unwrap();
 
-        let statistics = daily_statistics_path(&path, 0, 10_000, 5_000).unwrap();
+        let statistics = daily_statistics_path(&path, 0, 10_000, 5_000, None).unwrap();
         assert_eq!(statistics.completed_runs, 3);
         assert_eq!(statistics.ap_recovery_usage.gold, 2);
         assert_eq!(statistics.ap_recovery_usage.silver, 1);
@@ -432,13 +513,13 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            daily_statistics_path(&path, 0, 10_000, 30_000)
+            daily_statistics_path(&path, 0, 10_000, 30_000, None)
                 .unwrap()
                 .duration_ms,
             5_000
         );
         assert_eq!(
-            daily_statistics_path(&path, 10_000, 20_000, 30_000)
+            daily_statistics_path(&path, 10_000, 20_000, 30_000, None)
                 .unwrap()
                 .duration_ms,
             10_000
@@ -452,7 +533,7 @@ mod tests {
         insert_run(&path, "run-1", 1_000);
 
         assert_eq!(
-            daily_statistics_path(&path, 0, 10_000, 4_000)
+            daily_statistics_path(&path, 0, 10_000, 4_000, None)
                 .unwrap()
                 .duration_ms,
             3_000
@@ -472,14 +553,14 @@ mod tests {
         let mut connection = open_connection(&path).unwrap();
         recovery::recover(&path, &mut connection).unwrap();
         assert!(checkpoint_path(&path, &run_id, 3_000, 2, &usage(1, 0)).unwrap());
-        let running = daily_statistics_path(&path, 0, 10_000, 5_000).unwrap();
+        let running = daily_statistics_path(&path, 0, 10_000, 5_000, None).unwrap();
         assert_eq!(running.completed_runs, 2);
         assert_eq!(running.duration_ms, 4_000);
 
         drop(active_run);
         recovery::recover(&path, &mut connection).unwrap();
         assert!(!checkpoint_path(&path, &run_id, 6_000, 3, &usage(2, 0)).unwrap());
-        let recovered = daily_statistics_path(&path, 0, 10_000, 8_000).unwrap();
+        let recovered = daily_statistics_path(&path, 0, 10_000, 8_000, None).unwrap();
         assert_eq!(recovered.completed_runs, 2);
         assert_eq!(recovered.duration_ms, 2_000);
         assert_eq!(recovered.ap_recovery_usage.gold, 1);
@@ -509,13 +590,100 @@ mod tests {
 
         recovery::recover(&path, &mut connection).unwrap();
         recovery::recover(&path, &mut connection).unwrap();
-        let before_midnight = daily_statistics_path(&path, 0, 4_000, 9_000).unwrap();
+        let before_midnight = daily_statistics_path(&path, 0, 4_000, 9_000, None).unwrap();
         assert_eq!(before_midnight.completed_runs, 3);
         assert_eq!(before_midnight.ap_recovery_usage.gold, 2);
         assert_eq!(before_midnight.duration_ms, 3_000);
-        let after_midnight = daily_statistics_path(&path, 4_000, 10_000, 9_000).unwrap();
+        let after_midnight = daily_statistics_path(&path, 4_000, 10_000, 9_000, None).unwrap();
         assert_eq!(after_midnight.completed_runs, 2);
         assert_eq!(after_midnight.ap_recovery_usage.gold, 1);
         assert_eq!(after_midnight.duration_ms, 4_000);
+    }
+
+    #[test]
+    fn reliability_summary_honors_dst_calendar_bounds_cross_midnight_and_u64_totals() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("statistics.sqlite3");
+        initialize_path(&path).unwrap();
+        let conn = open_connection(&path).unwrap();
+        let hour_ms = 3_600_000i64;
+        let day_end_ms = 20 * MS_PER_DAY;
+        // Spring-forward DST week: 7 local calendar days = 167 hours (not 168 hours).
+        let spring_start_ms = day_end_ms - (7 * 24 - 1) * hour_ms;
+        // Fall-back DST week: 7 local calendar days = 169 hours.
+        let fall_start_ms = day_end_ms - (7 * 24 + 1) * hour_ms;
+
+        for (id, started, ended, status, runs) in [
+            // Ended 30 minutes BEFORE spring local midnight (inside fixed 168h, outside 167h).
+            ("before-spring", spring_start_ms - hour_ms, Some(spring_start_ms - 1_800_000), "error", 5i64),
+            // Started before window, ended AT spring local midnight (cross-midnight -> included).
+            ("cross-midnight", spring_start_ms - 60_000, Some(spring_start_ms), "finished", 12i64),
+            ("err-1", spring_start_ms + hour_ms, Some(spring_start_ms + 2 * hour_ms), "error", 4i64),
+            ("int-1", spring_start_ms + 3 * hour_ms, Some(spring_start_ms + 4 * hour_ms), "interrupted", 2i64),
+            // Ended AT upper bound -> excluded by half-open [start, end).
+            ("at-end", day_end_ms - 1_000, Some(day_end_ms), "finished", 50i64),
+            // Live running session -> excluded.
+            ("live", day_end_ms - 1_000, None, "running", 99i64),
+        ] {
+            conn.execute(
+                "INSERT INTO battle_runs (
+                    run_id, started_at_ms, updated_at_ms, ended_at_ms, status, completed_runs
+                 ) VALUES (?1, ?2, ?2, ?3, ?4, ?5)",
+                params![id, started, ended, status, runs],
+            )
+            .unwrap();
+        }
+
+        let spring_stats = daily_statistics_path(
+            &path,
+            day_end_ms - MS_PER_DAY,
+            day_end_ms,
+            day_end_ms,
+            Some(spring_start_ms),
+        )
+        .unwrap();
+        let spring_rel = spring_stats.reliability.expect("spring reliability present");
+        assert_eq!(spring_rel.total_sessions, 3);
+        assert_eq!(spring_rel.finished_sessions, 1);
+        assert_eq!(spring_rel.error_sessions, 1);
+        assert_eq!(spring_rel.interrupted_sessions, 1);
+        assert_eq!(spring_rel.total_completed_runs, 18);
+        assert_eq!(spring_rel.mean_runs_before_error, Some(18.0));
+
+        // Fall-back 169h window includes the session 30 min before 167h mark too.
+        let fall_stats = daily_statistics_path(
+            &path,
+            day_end_ms - MS_PER_DAY,
+            day_end_ms,
+            day_end_ms,
+            Some(fall_start_ms),
+        )
+        .unwrap();
+        let fall_rel = fall_stats.reliability.expect("fall reliability present");
+        assert_eq!(fall_rel.total_sessions, 4);
+        assert_eq!(fall_rel.error_sessions, 2);
+        assert_eq!(fall_rel.total_completed_runs, 23);
+        assert_eq!(fall_rel.mean_runs_before_error, Some(11.5));
+
+        // Totals exceeding u32::MAX must not fail daily statistics.
+        conn.execute(
+            "INSERT INTO battle_runs (
+                run_id, started_at_ms, updated_at_ms, ended_at_ms, status, completed_runs
+             ) VALUES ('huge', ?1, ?1, ?1, 'finished', ?2)",
+            params![day_end_ms - 5_000, i64::from(u32::MAX) + 10],
+        )
+        .unwrap();
+        let huge_stats = daily_statistics_path(
+            &path,
+            day_end_ms - MS_PER_DAY,
+            day_end_ms,
+            day_end_ms,
+            Some(spring_start_ms),
+        )
+        .unwrap();
+        assert_eq!(
+            huge_stats.reliability.unwrap().total_completed_runs,
+            u64::from(u32::MAX) + 28
+        );
     }
 }

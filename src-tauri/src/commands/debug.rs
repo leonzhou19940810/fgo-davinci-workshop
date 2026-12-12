@@ -1,3 +1,4 @@
+use crate::sync_util::MutexExt;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -14,10 +15,10 @@ use crate::enhancement_runner::{
 use crate::friend_point_summon_runner::FriendPointSummonRunnerHandle;
 use crate::runner::{self, aggregate_np_gauge_samples, RunnerHandle};
 use crate::screen::{
-    BondLevelUpReadResult, CommandCardMatch, ElementMatch, FindEnhancementServantGridResult,
-    FindSupportsResult, NoblePhantasmMatch, NormRect, Point, ServantGridAnchor, ServantGridCell,
-    ServantGridFaceMatch, SupportCeArtworkCheck, SupportCeIconCheck, SupportCeVerificationOptions,
-    SupportDiagnostics, SupportRowMatch,
+    BondLevelUpReadResult, ElementMatch, FindEnhancementServantGridResult, FindSupportsResult,
+    NoblePhantasmMatch, NormRect, Point, ServantGridAnchor, ServantGridCell, ServantGridFaceMatch,
+    SupportCeArtworkCheck, SupportCeIconCheck, SupportCeVerificationOptions, SupportDiagnostics,
+    SupportRowMatch,
 };
 use crate::{
     load_servant_metadata_for_variant, resolve_ce_assets_dir, resolve_cv_config_path,
@@ -25,8 +26,10 @@ use crate::{
 };
 
 mod capture;
+mod command_codes;
 mod session;
 pub use capture::*;
+use command_codes::{CommandCardCheck, CommandCardScreen, DebugCommandCards};
 
 use session::{
     current_server, debug_image_path, debug_stream_status, ensure_debug_stream,
@@ -173,7 +176,7 @@ pub fn debug_find_element(
         region.x, region.y, region.w, region.h
     );
 
-    let mut guard = debug_state.0.lock().unwrap();
+    let mut guard = debug_state.0.lock_or_recover();
     let client = guard
         .as_mut()
         .ok_or_else(|| "debug sidecar not initialized".to_string())?;
@@ -213,7 +216,7 @@ pub fn debug_read_bond_level_up(
 
     ensure_debug_sidecar(&app, &debug_state, current_server(&server_state))?;
 
-    let mut guard = debug_state.0.lock().unwrap();
+    let mut guard = debug_state.0.lock_or_recover();
     let client = guard
         .as_mut()
         .ok_or_else(|| "debug sidecar not initialized".to_string())?;
@@ -321,7 +324,7 @@ pub fn debug_find_element_by_name(
 
     eprintln!("[debug_find_element_by_name] screen={screen} element={element}");
 
-    let mut guard = debug_state.0.lock().unwrap();
+    let mut guard = debug_state.0.lock_or_recover();
     let client = guard
         .as_mut()
         .ok_or_else(|| "debug sidecar not initialized".to_string())?;
@@ -365,7 +368,7 @@ pub fn debug_reload_sidecar(
         &friend_point_summon_handle_state,
     )?;
     {
-        let mut guard = debug_state.0.lock().unwrap();
+        let mut guard = debug_state.0.lock_or_recover();
         guard.take();
     }
     ensure_debug_sidecar(&app, &debug_state, current_server(&server_state))
@@ -373,7 +376,7 @@ pub fn debug_reload_sidecar(
 
 #[tauri::command]
 pub fn debug_shutdown(debug_state: crate::ProfileState<DebugSidecar>) -> Result<(), String> {
-    let mut guard = debug_state.0.lock().unwrap();
+    let mut guard = debug_state.0.lock_or_recover();
     guard.take();
     Ok(())
 }
@@ -398,8 +401,9 @@ pub fn debug_find_command_cards(
     enhancement_handle_state: crate::ProfileState<Mutex<EnhancementRunnerHandle>>,
     ce_enhancement_handle_state: crate::ProfileState<Mutex<CraftEssenceEnhancementRunnerHandle>>,
     friend_point_summon_handle_state: crate::ProfileState<Mutex<FriendPointSummonRunnerHandle>>,
-    servant_ids: Vec<u32>,
-) -> Result<Vec<CommandCardMatch>, String> {
+    mut servant_ids: Vec<u32>,
+    conditions: Option<Vec<CommandCardCheck>>,
+) -> Result<DebugCommandCards, String> {
     require_automation_idle(
         &handle_state,
         &enhancement_handle_state,
@@ -412,8 +416,22 @@ pub fn debug_find_command_cards(
         return Err("尚未截取画面，请先点击 截取画面".into());
     }
 
-    ensure_debug_sidecar(&app, &debug_state, current_server(&server_state))?;
-
+    let server = current_server(&server_state);
+    ensure_debug_sidecar(&app, &debug_state, server)?;
+    let conditions = conditions.unwrap_or_default();
+    for condition in &conditions {
+        if !servant_ids.contains(&condition.servant_id) {
+            servant_ids.push(condition.servant_id);
+        }
+    }
+    let templates = crate::commands::catalog::command_code_templates(
+        &crate::paths::app_assets_dir(&app),
+        server,
+        conditions
+            .iter()
+            .map(|condition| condition.command_code_id)
+            .collect(),
+    );
     let assets_dir = resolve_servant_assets_dir(&app);
     eprintln!(
         "[debug_find_command_cards] servant_ids={servant_ids:?} assets_dir={}",
@@ -423,20 +441,34 @@ pub fn debug_find_command_cards(
             .unwrap_or_else(|| "<none>".into()),
     );
 
-    let mut guard = debug_state.0.lock().unwrap();
+    let mut guard = debug_state.0.lock_or_recover();
     let client = guard
         .as_mut()
         .ok_or_else(|| "debug sidecar not initialized".to_string())?;
-    let cards = client.find_command_cards(
+    let screen = match client.detect_label_full(Some(&image_path)) {
+        Ok((label, _)) => CommandCardScreen::from(label.as_str()),
+        Err(error) => {
+            eprintln!("[debug_find_command_cards] screenshot classification failed: {error}");
+            CommandCardScreen::Unknown
+        }
+    };
+    if screen == CommandCardScreen::Other {
+        return Ok(DebugCommandCards::non_attack());
+    }
+    let read = client.find_command_cards_with_codes(
         Some(&image_path),
         None,
         &servant_ids,
         assets_dir.as_deref(),
         false,
         true,
+        templates.as_ref(),
     )?;
-    eprintln!("[debug_find_command_cards] {} card(s) found", cards.len());
-    Ok(cards)
+    eprintln!(
+        "[debug_find_command_cards] {} card(s) found",
+        read.cards.len()
+    );
+    Ok(DebugCommandCards::from_read(read, conditions, screen))
 }
 
 mod battle;

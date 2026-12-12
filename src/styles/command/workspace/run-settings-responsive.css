@@ -1,0 +1,165 @@
+
+/* Running setup keeps its real repeat/AP controls; only their visual shell changes. */
+
+.battle-page {
+  background: linear-gradient(var(--blue-a2) 1px, transparent 1px),linear-gradient(90deg,var(--blue-a2) 1px,transparent 1px),var(--color-background);
+  background-size: 40px 40px;
+}
+
+.battle-page .battle-panel {
+  border: 0;
+  box-shadow: none;
+  border-radius: 0;
+  background: transparent;
+}
+
+.battle-page .battle-section-heading {
+  border: 0;
+  padding-left: 0;
+}
+
+.battle-page .battle-section-heading > .rt-Flex {
+  gap: 12px;
+}
+
+.battle-page .battle-repeat-cards .option-card-radio-item {
+  border: 0;
+  border-bottom: 1px solid var(--blue-6);
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+}
+
+.battle-page .battle-repeat-cards .option-card-radio-item.is-selected {
+  border-color: var(--blue-9);
+}
+
+.battle-page .battle-recovery-option {
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+
+.battle-page .battle-recovery-card {
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+
+.battle-page .battle-footer {
+  border-top: 1px solid var(--blue-6);
+  background: none;
+}
+
+@container command-body (max-width:600px) {
+
+  .command-actor-copy {
+    display: none;
+  }
+
+  .command-actor-choice {
+    justify-content: center;
+    padding: 8px;
+  }
+
+  .command-inline-editor .grand-rule-editor-servants {
+    grid-template-columns: repeat(6,minmax(0,1fr));
+    gap: 8px;
+  }
+
+  .command-entry-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 20px;
+  }
+
+  .section-heading-english {
+    display: none;
+  }
+}
+
+@container command-body (max-width:380px) {
+
+  .command-inline-editor .grand-rule-editor-servants {
+    grid-template-columns: repeat(3,minmax(0,1fr));
+  }
+}
+
+@media (max-width:900px) {
+
+  .command-workspace {
+    grid-template-columns: 166px minmax(0,1fr);
+    gap: 20px;
+  }
+
+  .command-sidebar {
+    padding-right: 16px;
+  }
+
+  .command-rail-label {
+    gap: 6px;
+    letter-spacing: .6px;
+  }
+
+  .command-scene-controls {
+    display: flex;
+    gap: 4px;
+    margin-left: 14px;
+    flex-wrap: wrap;
+  }
+
+  .command-step-copy {
+    padding: 6px;
+  }
+
+  .command-step-copy small {
+    font-size: 8px;
+  }
+
+  .mystic-code-trigger.is-expanded.rt-Button {
+    gap: 4px 10px;
+  }
+}
+
+@media (max-width:680px) {
+
+  .command-workspace {
+    grid-template-columns: 134px minmax(0,1fr);
+    gap: 12px;
+  }
+
+  .command-sidebar {
+    padding-right: 12px;
+  }
+
+  .command-rail-label .turn-help-trigger {
+    display: none;
+  }
+
+  .command-step-list button {
+    gap: 8px;
+  }
+
+  .command-step-copy small {
+    font-size: 7px;
+  }
+
+  .command-mode-options {
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .command-mode-options {
+    gap: 12px;
+  }
+
+  .command-phase-header > div {
+    gap: 14px;
+  }
+
+  .mystic-code-name {
+    font-size: 11px;
+  }
+
+}

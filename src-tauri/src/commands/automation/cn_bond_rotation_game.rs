@@ -1,0 +1,618 @@
+//! CN six-column formation selector. Uses the existing OCR and portrait matcher;
+//! never enters a quest, spends an item or opens the Dream Lantern screen.
+use super::*;
+use crate::adb::Adb;
+use crate::commands::catalog::load_enhancement_target;
+use crate::commands::runtime::{resolve_ce_assets_dir, resolve_servant_assets_dir};
+use crate::runner::{build_team_check_targets, RunConfig};
+use crate::screen::{NormRect, OcrFragment, Point, Screen, SidecarClient};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub(crate) struct RotationOutcome {
+    pub project: Project,
+    pub replacements: Vec<RotationPlan>,
+}
+#[derive(Clone)]
+pub(super) struct Card {
+    point: Point,
+    region: NormRect,
+    pub(super) bond: BondGauge,
+    pub(super) selected: bool,
+    in_team: bool,
+}
+fn rect(x: f64, y: f64, w: f64, h: f64) -> NormRect {
+    NormRect { x, y, w, h }
+}
+fn compact(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+pub(super) fn parse_gauge(s: &str) -> Option<BondGauge> {
+    let text = compact(s);
+    let rest = text
+        .strip_prefix("牵绊等级")
+        .or_else(|| text.strip_prefix("羁绊等级"))?;
+    let (a, b) = rest.split_once('/')?;
+    let gauge = BondGauge {
+        level: a.parse().ok()?,
+        cap: b.parse().ok()?,
+    };
+    gauge.at_cap().ok()?;
+    Some(gauge)
+}
+fn png_size(path: &Path) -> Result<(u32, u32), String> {
+    let r = png::Decoder::new(std::fs::File::open(path).map_err(|e| e.to_string())?)
+        .read_info()
+        .map_err(|e| e.to_string())?;
+    Ok(r.info().size())
+}
+fn contains(r: NormRect, p: Point) -> bool {
+    p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h
+}
+fn center(r: NormRect) -> Point {
+    Point::new(r.x + r.w / 2., r.y + r.h / 2.)
+}
+pub(super) fn cards(rows: &[OcrFragment]) -> Vec<Card> {
+    rows.iter()
+        .filter(|r| r.ocr_confidence >= 0.94)
+        .filter_map(|row| {
+            let bond = parse_gauge(&row.text)?;
+            let p = center(row.region);
+            let col = ((p.x - 0.155) / 0.1465).round();
+            if !(0.0..=5.0).contains(&col) {
+                return None;
+            }
+            let region = rect(0.074 + col * 0.1465, p.y - 0.0305, 0.128, 0.249);
+            if region.y < 0.24 || region.y + region.h > 0.995 {
+                return None;
+            }
+            let labelled = |text: &str| {
+                rows.iter().any(|r| {
+                    r.ocr_confidence >= 0.93
+                        && compact(&r.text) == text
+                        && contains(region, center(r.region))
+                })
+            };
+            Some(Card {
+                point: Point::new(region.x + region.w / 2., region.y + 0.12),
+                region,
+                bond,
+                selected: labelled("卸除"),
+                in_team: labelled("编队"),
+            })
+        })
+        .collect()
+}
+
+/// Compact RGB grid for unchanged servants, support and all six CE strips.
+/// Stored in the journal so an interrupted replacement can be read back safely.
+fn signatures(path: &Path) -> Result<Vec<Vec<u8>>, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mut decoder = png::Decoder::new(bytes.as_slice());
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let mut data = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut data).map_err(|e| e.to_string())?;
+    let channels = match info.color_type {
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        _ => return Err("编队截图颜色格式不可用".into()),
+    };
+    let mut result = Vec::new();
+    for ce in [false, true] {
+        for slot in 0..6 {
+            let x = if slot < 3 {
+                0.030 + slot as f64 * 0.157
+            } else {
+                0.512 + (slot - 3) as f64 * 0.157
+            };
+            let (top, height) = if ce { (0.620, 0.082) } else { (0.315, 0.16) };
+            let mut sample = Vec::new();
+            for iy in 0..12 {
+                for ix in 0..12 {
+                    let px = ((x + 0.025 + (ix as f64 + 0.5) / 12. * 0.095) * info.width as f64)
+                        as usize;
+                    let py =
+                        ((top + (iy as f64 + 0.5) / 12. * height) * info.height as f64) as usize;
+                    let offset = (py * info.width as usize + px) * channels;
+                    sample.extend_from_slice(
+                        data.get(offset..offset + 3).ok_or("编队截图尺寸不完整")?,
+                    );
+                }
+            }
+            result.push(sample);
+        }
+    }
+    Ok(result)
+}
+fn close_signature(a: &[u8], b: &[u8]) -> bool {
+    a.len() == 432
+        && b.len() == 432
+        && a.iter()
+            .zip(b)
+            .map(|(a, b)| a.abs_diff(*b) as u64)
+            .sum::<u64>()
+            <= a.len() as u64 * 13
+}
+pub(super) fn unchanged(before: &[Vec<u8>], after: &[Vec<u8>], slot: usize) -> bool {
+    before.len() == 12
+        && after.len() == 12
+        && (0..12)
+            .filter(|i| *i != slot)
+            .all(|i| close_signature(&before[i], &after[i]))
+}
+
+struct Native<'a> {
+    app: &'a crate::ProfileApp,
+    project: &'a Project,
+    cv: &'a mut SidecarClient,
+    device: &'a Adb,
+    cancel: &'a dyn Fn() -> Result<(), String>,
+    frame: PathBuf,
+    before: Vec<Vec<u8>>,
+}
+impl Native<'_> {
+    fn refresh(&mut self) -> Result<(), String> {
+        (self.cancel)()?;
+        let cancel = crate::device_operation::OperationCancellation::default();
+        crate::commands::automation::cn_nav::capture_fresh_frame(self.cv, self.device, &self.frame, &cancel)
+    }
+    fn rows(&mut self, area: NormRect) -> Result<Vec<OcrFragment>, String> {
+        self.cv
+            .ocr_region(Some(&self.frame), area)
+            .map(|r| r.fragments)
+            .map_err(|e| e.to_string())
+    }
+    fn text(&mut self, area: NormRect) -> Result<String, String> {
+        Ok(self
+            .rows(area)?
+            .iter()
+            .filter(|r| r.ocr_confidence >= 0.9)
+            .map(|r| compact(&r.text))
+            .collect())
+    }
+    fn tap(&mut self, p: Point) -> Result<(), String> {
+        (self.cancel)()?;
+        let size =
+            super::super::input_size_for_taps(self.device.screen_size(), png_size(&self.frame)?);
+        let (x, y) = p.to_physical(size.0, size.1);
+        let (dx, dy) = crate::touch::jitter_offset();
+        self.device.tap(
+            (x as i64 + dx as i64).clamp(0, size.0.saturating_sub(1) as i64) as u32,
+            (y as i64 + dy as i64).clamp(0, size.1.saturating_sub(1) as i64) as u32,
+        )?;
+        for _ in 0..8 {
+            (self.cancel)()?;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.refresh()
+    }
+    fn require_selector(&mut self) -> Result<(), String> {
+        if self.text(rect(0.76, 0., 0.24, 0.12))?.contains("从者选择") {
+            Ok(())
+        } else {
+            Err("未识别到从者选择页，已停止轮换".into())
+        }
+    }
+    fn team_page(&mut self) -> Result<bool, String> {
+        Ok(self
+            .cv
+            .detect(Some(&self.frame))
+            .map_err(|e| e.to_string())?
+            == Screen::TeamConfirm
+            || self.text(rect(0.76, 0., 0.24, 0.12))?.contains("队伍编制"))
+    }
+    fn verify_project(&mut self, project: &Project) -> Result<(), String> {
+        if !self.team_page()? {
+            return Err("请停在队伍确认页核对轮换结果".into());
+        }
+        let servants = resolve_servant_assets_dir(self.app).ok_or("缺少从者图片，无法核对编队")?;
+        let ces = resolve_ce_assets_dir(self.app);
+        let plan = build_team_check_targets(
+            project,
+            Some(&servants),
+            ces.as_deref(),
+            crate::Server::Cn,
+        )?;
+        for attempt in 0..12 {
+            let (issues, _) = self
+                .cv
+                .verify_team_slots(&self.frame, &plan.formation)
+                .map_err(|e| e.to_string())?;
+            if issues.is_empty() {
+                return Ok(());
+            }
+            if attempt < 11 {
+                (self.cancel)()?;
+                std::thread::sleep(Duration::from_millis(180));
+                self.refresh()?;
+                if !self.team_page()? {
+                    break;
+                }
+            }
+        }
+        Err("游戏编队与任务的从者／礼装不一致，未继续出击".into())
+    }
+    fn open_slot(&mut self, index: usize) -> Result<(), String> {
+        if !self.team_page()? {
+            return Err("打开候补前页面已变化".into());
+        }
+        let x = if index < 3 {
+            0.104 + index as f64 * 0.157
+        } else {
+            0.586 + (index - 3) as f64 * 0.157
+        };
+        self.tap(Point::new(x, 0.40))?;
+        self.require_selector()?;
+        if !self
+            .text(rect(0.81, 0.13, 0.14, 0.095))?
+            .contains("牵绊等级顺序")
+        {
+            self.tap(Point::new(0.878, 0.18))?;
+            let rows = self.rows(rect(0.15, 0.20, 0.70, 0.40))?;
+            let hits: Vec<_> = rows
+                .iter()
+                .filter(|r| r.ocr_confidence >= 0.94 && compact(&r.text) == "牵绊等级顺序")
+                .collect();
+            if hits.len() != 1 {
+                return Err("未能找到牵绊等级排序，请核对从者列表".into());
+            }
+            self.tap(center(hits[0].region))?;
+            if !self.text(rect(0.35, 0.04, 0.3, 0.09))?.contains("筛选设定") {
+                return Err("排序设定页面已变化".into());
+            }
+            self.tap(Point::new(0.667, 0.883))?;
+            self.require_selector()?;
+        }
+        Ok(())
+    }
+    fn faces(&self, id: u32) -> Result<Vec<PathBuf>, String> {
+        let data = servants_data()?;
+        let key = &data
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or("候补从者不在资料目录中")?
+            .variant_key;
+        Ok(load_enhancement_target(self.app, key)?.face_template_paths)
+    }
+    fn matches(&mut self, id: u32, only_selected: bool) -> Result<Vec<Card>, String> {
+        self.require_selector()?;
+        let rows = self.rows(rect(0.06, 0.24, 0.88, 0.755))?;
+        let faces = self.faces(id)?;
+        let width = png::Decoder::new(std::fs::File::open(&self.frame).map_err(|e| e.to_string())?)
+            .read_info()
+            .map_err(|e| e.to_string())?
+            .info()
+            .width;
+        let size = (width as f64 * 0.124).round() as u32;
+        let mut hits = Vec::new();
+        for card in cards(&rows)
+            .into_iter()
+            .filter(|c| !only_selected || c.selected)
+        {
+            for face in &faces {
+                let found = self
+                    .cv
+                    .find_region_with_template_crop_full(
+                        Some(&self.frame),
+                        face,
+                        card.region,
+                        rect(0.2, 0.28, 0.6, 0.34),
+                        Some((size, size)),
+                        0.93,
+                    )
+                    .map_err(|e| e.to_string())?;
+                if found.found {
+                    hits.push(card);
+                    break;
+                }
+            }
+        }
+        Ok(hits)
+    }
+    fn swipe(&mut self, down: bool) -> Result<(), String> {
+        self.require_selector()?;
+        (self.cancel)()?;
+        let (w, h) =
+            super::super::input_size_for_taps(self.device.screen_size(), png_size(&self.frame)?);
+        let (from, to) = if down { (0.87, 0.39) } else { (0.39, 0.87) };
+        let point = |y: f64| (w * 9 / 10, (h as f64 * y).round().clamp(0.0, h.saturating_sub(1) as f64) as u32);
+        crate::touch::swipe_settled(&self.device, (w, h), point(from), point(to), 360, 220)?;
+        std::thread::sleep(Duration::from_millis(550));
+        self.refresh()
+    }
+    fn top(&mut self) -> Result<(), String> {
+        let mut last: Option<Vec<u8>> = None;
+        for _ in 0..45 {
+            self.require_selector()?;
+            // Bond labels can repeat across pages, so compare actual artwork.
+            let bytes = std::fs::read(&self.frame).map_err(|e| e.to_string())?;
+            let hash = page_hash(&bytes)?;
+            if last
+                .as_ref()
+                .is_some_and(|previous| same_page(previous, &hash))
+            {
+                return Ok(());
+            }
+            last = Some(hash);
+            self.swipe(false)?;
+        }
+        Err("从者列表未到达顶端，请核对筛选设置".into())
+    }
+    fn find_card(&mut self, id: u32, selected: bool) -> Result<Option<Card>, String> {
+        // The active card is automatically centered when opening this slot.
+        let hits = self.matches(id, selected)?;
+        if hits.len() > 1 {
+            return Err("同一从者存在多个可选实例，请先整理候补或筛选列表".into());
+        }
+        if let Some(c) = hits.into_iter().next() {
+            return Ok(Some(c));
+        }
+        self.top()?;
+        let mut last: Option<Vec<u8>> = None;
+        for _ in 0..70 {
+            let hits = self.matches(id, selected)?;
+            if hits.len() > 1 {
+                return Err("同一从者存在多个可选实例，未擅自选择".into());
+            }
+            if let Some(c) = hits.into_iter().next() {
+                return Ok(Some(c));
+            }
+            let hash = page_hash(&std::fs::read(&self.frame).map_err(|e| e.to_string())?)?;
+            if last
+                .as_ref()
+                .is_some_and(|previous| same_page(previous, &hash))
+            {
+                return Ok(None);
+            }
+            last = Some(hash);
+            self.swipe(true)?;
+        }
+        Err("候补列表未完成核对，请检查筛选条件".into())
+    }
+    fn close_selector(&mut self) -> Result<(), String> {
+        self.require_selector()?;
+        self.tap(Point::new(0.07, 0.06))?;
+        if self.team_page()? {
+            Ok(())
+        } else {
+            Err("关闭候补列表后未回到编队".into())
+        }
+    }
+    fn finish_edit(&mut self) -> Result<(), String> {
+        if self
+            .cv
+            .detect(Some(&self.frame))
+            .map_err(|e| e.to_string())?
+            == Screen::TeamConfirm
+        {
+            return Ok(());
+        }
+        if !self.text(rect(0.76, 0., 0.24, 0.12))?.contains("队伍编制")
+            || self.text(rect(0.84, 0.87, 0.15, 0.12))? != "决定"
+        {
+            return Err("未识别到安全的编队保存按钮，未继续出击".into());
+        }
+        self.tap(Point::new(0.91, 0.93))?;
+        if self
+            .cv
+            .detect(Some(&self.frame))
+            .map_err(|e| e.to_string())?
+            != Screen::TeamConfirm
+        {
+            return Err("编队已保存，尚未回到任务确认页；请核对后续跑".into());
+        }
+        Ok(())
+    }
+}
+/// Page signature excludes the animated header and scroll handle.
+fn same_page(a: &[u8], b: &[u8]) -> bool {
+    a.len() == 432
+        && b.len() == 432
+        && a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 1).count() <= 12
+}
+fn page_hash(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut reader = png::Decoder::new(bytes)
+        .read_info()
+        .map_err(|e| e.to_string())?;
+    let mut data = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut data).map_err(|e| e.to_string())?;
+    let stride = match info.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        _ => return Err("列表图片不可用".into()),
+    };
+    let mut s = Vec::new();
+    for y in 0..18 {
+        for x in 0..24 {
+            let px = ((0.10 + x as f64 / 24. * 0.82) * info.width as f64) as usize;
+            let py = ((0.28 + y as f64 / 18. * 0.66) * info.height as f64) as usize;
+            let offset = (py * info.width as usize + px) * stride;
+            s.push(data[offset] / 16);
+        }
+    }
+    Ok(s)
+}
+impl RotationGame for Native<'_> {
+    fn position(&mut self, plan: &RotationPlan) -> Result<RotationPosition, String> {
+        self.refresh()?;
+        if !self.team_page()? {
+            return Ok(RotationPosition::Unknown);
+        }
+        let expected = apply_plan(self.project, plan)?;
+        if self.verify_project(&expected).is_ok() {
+            return Ok(RotationPosition::Replaced);
+        }
+        if self.verify_project(self.project).is_ok()
+            && unchanged(&self.before, &signatures(&self.frame)?, usize::MAX)
+        {
+            return Ok(RotationPosition::Original);
+        }
+        Ok(RotationPosition::Unknown)
+    }
+    fn select(&mut self, plan: &RotationPlan) -> Result<(), String> {
+        self.open_slot(plan.slot_index as usize)?;
+        let source = self
+            .find_card(plan.old_servant_id, true)?
+            .ok_or("当前从者未能重新核对")?;
+        if source.bond != plan.source_bond || !source.bond.at_cap()? {
+            return Err("当前从者的羁绊状态已变化".into());
+        }
+        let card = self
+            .find_card(plan.new_servant_id, false)?
+            .ok_or("候补从者已不在可选列表")?;
+        if card.bond != plan.candidate_bond || card.bond.at_cap()? || card.in_team || card.selected
+        {
+            return Err("候补已变化或在队伍中，未更换".into());
+        }
+        self.tap(card.point)?;
+        // No second tap if the selector reports cost/filter problems.
+        if !self.team_page()? {
+            return Err("游戏未接受换人，请核对费用上限或候补条件".into());
+        }
+        Ok(())
+    }
+    fn verify(&mut self, plan: &RotationPlan) -> Result<(), String> {
+        let expected = apply_plan(self.project, plan)?;
+        self.refresh()?;
+        self.verify_project(&expected)?;
+        if !unchanged(
+            &self.before,
+            &signatures(&self.frame)?,
+            plan.slot_index as usize,
+        ) {
+            return Err("非轮换位置或礼装发生变化，请核对全队后续跑".into());
+        }
+        self.finish_edit()?;
+        self.refresh()?;
+        self.verify_project(&expected)?;
+        if !unchanged(
+            &self.before,
+            &signatures(&self.frame)?,
+            plan.slot_index as usize,
+        ) {
+            return Err("保存后全队或礼装核对未通过".into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn rotate_on_team_confirm(
+    app: &crate::ProfileApp,
+    project: &Project,
+    config: &RunConfig,
+    cv: &mut SidecarClient,
+    device: &Adb,
+    cancel: &dyn Fn() -> Result<(), String>,
+    resume_record: Option<&RotationRecord>,
+    persist: &mut dyn FnMut(&RotationRecord) -> Result<(), String>,
+) -> Result<RotationOutcome, String> {
+    let no_change = || RotationOutcome {
+        project: project.clone(),
+        replacements: Vec::new(),
+    };
+    let Some(settings) = config.bond_rotation.as_ref().filter(|s| s.enabled) else {
+        return Ok(no_change());
+    };
+    let protected = protected_slots(app, project)?;
+    validate_settings(project, settings, &protected)?;
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut native = Native {
+        app,
+        project,
+        cv,
+        device,
+        cancel,
+        frame: dir.path().join("rotation.png"),
+        before: Vec::new(),
+    };
+    native.refresh()?;
+    if let Some(previous) = resume_record {
+        if previous.before_signatures.len() != 12 {
+            return Err("上次换人缺少全队核对记录，请人工检查后重新开始任务".into());
+        }
+        let mut record = previous.clone();
+        native.before = record.before_signatures.clone();
+        execute_rotation(&mut native, &mut record, persist)?;
+        return Ok(RotationOutcome {
+            project: apply_plan(project, &record.plan)?,
+            replacements: vec![record.plan],
+        });
+    }
+    native.verify_project(project)?;
+    native.before = signatures(&native.frame)?;
+    let occupied: BTreeSet<_> = project
+        .slots
+        .iter()
+        .filter(|s| s.kind == "servant")
+        .filter_map(|s| s.servant_id)
+        .collect();
+    for entry in &settings.slots {
+        let index = project
+            .slots
+            .iter()
+            .position(|s| s.id == entry.slot_id)
+            .ok_or("轮换槽位已变化")?;
+        let old = project.slots[index].servant_id.ok_or("轮换槽位尚未配置")?;
+        native.open_slot(index)?;
+        let source = native
+            .find_card(old, true)?
+            .ok_or("未能核对当前槽位从者及羁绊上限")?;
+        if !source.bond.at_cap()? {
+            native.close_selector()?;
+            continue;
+        }
+        let mut seen = BTreeSet::new();
+        let mut live = BTreeMap::from([(old, source.bond.clone())]);
+        for id in entry
+            .candidates
+            .iter()
+            .copied()
+            .filter(|id| !occupied.contains(id) && seen.insert(*id))
+        {
+            if let Some(card) = native.find_card(id, false)? {
+                if !card.selected && !card.in_team {
+                    let eligible = !card.bond.at_cap()?;
+                    live.insert(id, card.bond);
+                    if eligible {
+                        break;
+                    }
+                }
+            }
+        }
+        native.close_selector()?;
+        // Use the same policy as the offline workflow tests, with only freshly
+        // read and selectable cards; no parallel production-only planner.
+        let single_slot = BondRotationSettings {
+            enabled: true,
+            slots: vec![entry.clone()],
+        };
+        let plan = plan_rotations(project, &single_slot, &protected, &live)?
+            .into_iter()
+            .next()
+            .ok_or("当前槽位无需轮换")?;
+        let mut record = RotationRecord {
+            plan: plan.clone(),
+            phase: RotationPhase::Planned,
+            before_signatures: native.before.clone(),
+        };
+        persist(&record)?;
+        execute_rotation(&mut native, &mut record, persist)?;
+        return Ok(RotationOutcome {
+            project: apply_plan(project, &plan)?,
+            replacements: vec![plan],
+        });
+    }
+    // Opening and closing a selector must leave a stable confirmation page.
+    native.verify_project(project)?;
+    if !unchanged(&native.before, &signatures(&native.frame)?, usize::MAX) {
+        return Err("读取羁绊后编队画面变化，请核对再继续".into());
+    }
+    native.finish_edit()?;
+    native.refresh()?;
+    native.verify_project(project)?;
+    if !unchanged(&native.before, &signatures(&native.frame)?, usize::MAX) {
+        return Err("返回任务页后编队或礼装变化，已停止".into());
+    }
+    Ok(no_change())
+}

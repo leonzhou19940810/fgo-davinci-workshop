@@ -1,3 +1,4 @@
+use crate::sync_util::MutexExt;
 use super::*;
 use crate::profiles::shared_resources::ProfileWork;
 
@@ -21,8 +22,7 @@ pub fn debug_capture(
     )?;
 
     let selected_adb_serial = adb_settings_state
-        .lock()
-        .unwrap()
+        .lock_or_recover()
         .selected_adb_serial
         .clone();
     let server = current_server(&server_state);
@@ -46,7 +46,7 @@ pub fn debug_capture(
     let dest = debug_image_path(&app);
 
     let (jpeg, screen, score, stream_size) = {
-        let mut guard = debug_state.0.lock().unwrap();
+        let mut guard = debug_state.0.lock_or_recover();
         let client = guard
             .as_mut()
             .ok_or_else(|| "debug sidecar not initialized".to_string())?;
@@ -113,13 +113,14 @@ pub fn debug_stream_disconnect(
 ) -> Result<DebugStreamStatus, String> {
     let _work = app.state::<ProfileWork>().reserve_io()?;
     {
-        let mut guard = debug_state.0.lock().unwrap();
+        let mut guard = debug_state.0.lock_or_recover();
         if let Some(client) = guard.as_mut() {
             if client.stream_size().is_some() {
                 client.stop_stream()?;
             }
         }
     }
+    debug_state.schedule_idle_hibernation();
     Ok(debug_stream_status(&debug_state))
 }
 
@@ -144,7 +145,7 @@ pub fn debug_stream_frame(
     ensure_debug_stream_for_current_device(&app, &adb_settings_state, &server_state, &debug_state)?;
 
     let (jpeg_base64, width, height, screen, score) = {
-        let mut guard = debug_state.0.lock().unwrap();
+        let mut guard = debug_state.0.lock_or_recover();
         let client = guard
             .as_mut()
             .ok_or_else(|| "debug sidecar not initialized".to_string())?;

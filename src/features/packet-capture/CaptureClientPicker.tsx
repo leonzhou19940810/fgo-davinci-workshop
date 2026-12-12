@@ -3,7 +3,9 @@ import { CheckIcon, ChevronDownIcon, DotsHorizontalIcon, ReloadIcon } from "@rad
 import { useState } from "react";
 import type { usePacketCapture } from "./usePacketCapture";
 
-export function CaptureClientPicker({ capture }: { capture: ReturnType<typeof usePacketCapture> }) {
+type ClientPickerState = Pick<ReturnType<typeof usePacketCapture>, "clients" | "busy" | "clientOperation" | "canStop" | "initialLoading" | "loadClients" | "chooseClient" | "clientBusy" | "clientError">;
+
+export function CaptureClientPicker({ capture }: { capture: ClientPickerState }) {
   const [open, setOpen] = useState(false);
   const clients = capture.clients;
   const disabled = capture.busy || capture.clientOperation === "select" || capture.canStop || capture.initialLoading;

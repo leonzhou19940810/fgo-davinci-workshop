@@ -1,3 +1,5 @@
+import { version } from "../src-tauri/tauri.conf.json";
+
 interface FeatureToggleEnv {
   DEV: boolean;
   VITE_FEATURE_SERVANT_ENHANCEMENT?: string;
@@ -7,7 +9,6 @@ interface FeatureToggleEnv {
   VITE_FEATURE_CV_DEBUG?: string;
   VITE_FEATURE_GRAND_CARD_PRIORITY?: string;
   VITE_FEATURE_TURN_ATTACK_MODES?: string;
-  VITE_FEATURE_AUTO_FRIEND_REQUEST?: string;
   VITE_FEATURE_TILTED_STAR_ORBITS_BACKGROUND?: string;
 }
 
@@ -20,7 +21,6 @@ export interface FeatureToggles {
   grandCardPriority: boolean;
   turnAttackModes: boolean;
   settingsDebug: boolean;
-  autoFriendRequest: boolean;
   tiltedStarOrbitsBackground: boolean;
 }
 
@@ -30,7 +30,7 @@ function envFlag(value: string | undefined, fallback: boolean): boolean {
   return ["1", "true", "yes", "on", "enabled"].includes(normalized);
 }
 
-export function createFeatureToggles(env: FeatureToggleEnv): FeatureToggles {
+export function createFeatureToggles(env: FeatureToggleEnv, appVersion: string): FeatureToggles {
   return {
     servantEnhancement: envFlag(
       env.VITE_FEATURE_SERVANT_ENHANCEMENT,
@@ -48,10 +48,9 @@ export function createFeatureToggles(env: FeatureToggleEnv): FeatureToggles {
     cvDebug: envFlag(env.VITE_FEATURE_CV_DEBUG, env.DEV),
     grandCardPriority: envFlag(env.VITE_FEATURE_GRAND_CARD_PRIORITY, env.DEV),
     turnAttackModes: envFlag(env.VITE_FEATURE_TURN_ATTACK_MODES, true),
-    settingsDebug: env.DEV,
-    autoFriendRequest: envFlag(env.VITE_FEATURE_AUTO_FRIEND_REQUEST, false),
+    settingsDebug: env.DEV || /-beta\.[1-9]\d*$/.test(appVersion),
     tiltedStarOrbitsBackground: envFlag(env.VITE_FEATURE_TILTED_STAR_ORBITS_BACKGROUND, true),
   };
 }
 
-export const featureToggles = createFeatureToggles(import.meta.env);
+export const featureToggles = createFeatureToggles(import.meta.env, version);

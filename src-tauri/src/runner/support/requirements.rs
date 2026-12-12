@@ -106,7 +106,7 @@ pub(crate) fn support_level_wait_diagnostic(
 }
 
 pub(crate) fn support_level_filtering_enabled(server: Server) -> bool {
-    matches!(server, Server::Jp | Server::Cn)
+    Server::ALL.contains(&server)
 }
 
 pub(crate) fn support_score_filter_mismatch(
@@ -174,10 +174,20 @@ pub(crate) fn support_row_matches_level_requirements_with_progress(
     }
     if let Some(min) = config.support_servant_level_min {
         if !row.servant_level.is_some_and(|level| level >= min) {
+            let sort_hint = match row.servant_level_header_hint.as_deref() {
+                Some("atk") if row.servant_level.is_none() => {
+                    "；头像显示攻击力，请将游戏助战排序切回「等级顺序」或「登录顺序」"
+                }
+                Some("hp") if row.servant_level.is_none() => {
+                    "；头像显示 HP，请将游戏助战排序切回「等级顺序」或「登录顺序」"
+                }
+                _ => "",
+            };
             return SupportLevelFilter::Fail(format!(
-                "从者等级 ≥ {}（实际 {}）",
+                "从者等级 ≥ {}（实际 {}{}）",
                 min,
                 format_actual_level(row.servant_level),
+                sort_hint,
             ));
         }
     }

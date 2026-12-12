@@ -1,0 +1,45 @@
+.command-view-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0; min-height: 38px; margin-bottom: 12px; padding: 0 4px 10px; border-bottom: 1px solid var(--gray-5); }
+.command-view-toolbar > span { font-size: 15px; font-weight: 600; color: var(--gray-12); }
+.command-view-toolbar > div { display: flex; gap: 4px; }
+.command-workspace.is-quick { grid-template-columns: 224px minmax(0, 1fr); gap: 22px; margin: 12px max(24px, calc((100% - 1280px) / 2)) 8px; }
+.command-workspace.is-quick::before { display: none; }
+.is-quick .command-content { container-type: inline-size; container-name: command-body; }
+.command-timeline { display: flex; flex-direction: column; min-height: 0; min-width: 0; border-right: 1px solid var(--gray-5); padding-right: 16px; }
+.command-timeline-heading { display: flex; justify-content: space-between; align-items: center; min-height: 38px; padding-bottom: 10px; gap: 6px; font-size: 12px; font-weight: 600; flex-shrink: 0; }
+.command-timeline-scroll { flex: 1; overflow-y: auto; scrollbar-width: thin; min-height: 0; padding: 0 5px 8px 0; }
+.command-timeline-wave + .command-timeline-wave { margin-top: 14px; }
+.command-timeline-wave-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--gray-11); font-size: 11px; padding: 7px 5px; }
+.command-timeline-wave-title small { font-size: 9px; letter-spacing: 1.5px; color: var(--gray-10); }
+.command-timeline-turn { display: block; width: 100%; text-align: left; border: 1px solid transparent; border-left: 2px solid var(--gray-6); border-radius: 0 var(--radius-2) var(--radius-2) 0; background: transparent; color: var(--gray-11); padding: 9px 10px; cursor: pointer; margin-bottom: 4px; }
+.command-timeline-turn:hover { background: var(--gray-a3); }
+.command-timeline-turn[aria-pressed="true"] { border-color: var(--blue-a5); border-left-color: var(--blue-9); background: var(--blue-a3); color: var(--gray-12); }
+.command-timeline-turn:focus-visible { outline: 2px solid var(--blue-8); outline-offset: -2px; }
+.command-timeline-turn:disabled { cursor: wait; }
+.command-timeline-turn-label { display: flex; gap: 8px; align-items: baseline; }
+.command-timeline-turn-label b { font-size: 16px; font-variant-numeric: tabular-nums; color: var(--blue-11); }
+.command-timeline-turn-label small { font-size: 10px; color: var(--gray-10); }
+.command-timeline-turn ol { margin: 5px 0 0; padding-left: 14px; font-size: 10px; line-height: 1.65; }
+.command-timeline-turn li { overflow-wrap: anywhere; }
+.command-timeline-empty { display: block; margin-top: 3px; font-size: 11px; color: var(--gray-10); }
+.command-timeline-actions { display: flex; flex-direction: column; gap: 7px; padding: 12px 4px 2px; border-top: 1px solid var(--gray-5); flex-shrink: 0; }
+.command-timeline-actions > div { display: flex; align-items: center; gap: 6px; margin-top: 2px; color: var(--gray-10); }
+.command-timeline-actions small { font-size: 10px; }
+.command-timeline-actions > div > .rt-IconButton:nth-of-type(2) { margin-left: auto; }
+.is-quick .command-scroll-region { padding: 2px 8px 16px 0; }
+.is-quick .command-edit-surface { padding: 0; }
+.is-quick .advanced-strategy-editor > .battle-phase { margin-bottom: 12px; }
+.is-quick .simple-preparation { height: auto; gap: 10px; }
+.is-quick .simple-preparation-menu { position: static; display: flex; justify-content: flex-end; }
+.is-quick .simple-preparation-sequence { flex: none; padding-top: 0; }
+.is-quick .simple-preparation-scroll { height: auto; max-height: none; overflow: visible; }
+.is-quick .simple-preview-divider { display: none; }
+@media (max-width: 980px) {
+  .command-workspace.is-quick { grid-template-columns: 184px minmax(0, 1fr); gap: 14px; margin-inline: 16px; }
+  .command-timeline { padding-right: 10px; }
+  .command-timeline-heading { font-size: 11px; }
+}
+@media (max-width: 760px) {
+  .command-workspace.is-quick { grid-template-columns: 150px minmax(0, 1fr); gap: 10px; margin-inline: 10px; }
+  .command-timeline-heading { align-items: flex-start; flex-direction: column; gap: 8px; }
+  .command-view-toolbar { flex-wrap: wrap; }
+}

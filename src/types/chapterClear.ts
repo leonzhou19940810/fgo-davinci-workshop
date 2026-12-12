@@ -1,0 +1,165 @@
+import type { QuestBattleIntel } from "./questGuide";
+
+export type DataPackOrigin = "userPack" | "bundled" | "legacyCache";
+
+export interface DataPackStatus {
+  origin: DataPackOrigin;
+  dataVersion: string;
+  builtAt: number;
+  updatedAt: number;
+  questCount: number;
+  mapCount: number;
+  intelQuestCount?: number;
+  staleDays: number;
+}
+
+export type MainInterludeRouteMode = "gateList" | "singleMap" | "listOnly";
+
+export interface FreeChapter {
+  id: number;
+  name: string;
+  questCount: number;
+}
+
+export interface FreeChapterCatalog {
+  chapters: FreeChapter[];
+  updated: number;
+  dataPack?: DataPackStatus | null;
+}
+
+export interface MainInterludeSummary {
+  id: number;
+  name: string;
+  questCount: number;
+  quartzTotal: number;
+  autoRouteMode?: MainInterludeRouteMode;
+  gimmickNote: string;
+}
+
+export interface MainInterludeCatalog {
+  chapters: MainInterludeSummary[];
+  updated: number;
+  dataPack?: DataPackStatus | null;
+}
+
+export interface ChapterClearQuest {
+  questId: number;
+  name: string;
+  spot: string;
+  phaseCount: number | null;
+  rewardCount: number | null;
+  recommendLv?: number | null;
+  noBattle?: boolean;
+  noContinue?: boolean;
+  battleIntel?: QuestBattleIntel | null;
+}
+
+export interface ChapterClearPlan {
+  chapterId: number;
+  chapterName: string;
+  quests: ChapterClearQuest[];
+}
+
+export interface MainInterludePlan {
+  chapterId: number;
+  chapterName: string;
+  autoRouteMode?: MainInterludeRouteMode;
+  gimmickNote: string;
+  quartzTotal: number;
+  quests: ChapterClearQuest[];
+}
+
+export interface ZeroApQueuePresetChapter {
+  id: number;
+  name: string;
+  questCount: number;
+  claimedCount: number;
+  group: "part2" | "ordealCall" | string;
+}
+
+export interface ZeroApQueuePreset {
+  presetId: string;
+  label: string;
+  chapterIds: number[];
+  totalQuests: number;
+  claimedQuests: number;
+  chapters: ZeroApQueuePresetChapter[];
+}
+
+export type ChapterClearMode = "free" | "freeQueue" | "storyList" | "storyChapter";
+export type ChapterClearSkipReason =
+  | "alreadyClaimed"
+  | "claimedLedger"
+  | "notZeroAp"
+  | "locked"
+  | "chapterNotFound"
+  | "userStart";
+export type ChapterClearStage = "scanning" | "entering" | "battling" | "verifying" | "completed" | "paused" | "stopped" | "interrupted";
+export type ChapterClearQuestStatus = "pending" | "running" | "completed" | "skipped" | "paused";
+
+export interface ChapterClearChapterSummary {
+  chapterId: number;
+  chapterName: string;
+  status: ChapterClearQuestStatus;
+  totalQuests: number;
+  completedQuests: number;
+  skippedQuests: number;
+  skippedClaimed: number;
+  skippedNotZeroAp: number;
+  skippedLocked: number;
+  skippedNotFound: number;
+}
+
+export interface ChapterClearWorkflow {
+  id: string;
+  mode?: ChapterClearMode;
+  chapterId: number;
+  chapterName: string;
+  projectId: string;
+  stage: ChapterClearStage;
+  quests: {
+    questId: number;
+    chapterId?: number;
+    chapterName?: string;
+    title: string;
+    spot: string;
+    status: ChapterClearQuestStatus;
+    completedRuns: number;
+    observedRemaining?: number | null;
+    message: string;
+    skipReason?: ChapterClearSkipReason | null;
+    specialQuest?: boolean;
+    assignedTeamName?: string | null;
+  }[];
+  chapters?: ChapterClearChapterSummary[];
+  currentChapterIndex?: number;
+  queuedChapterIds?: number[];
+  pausedByActivityEnd?: boolean;
+  ignoreLedger?: boolean;
+  awaitingManualConfirmation?: boolean;
+  currentQuestId: number | null;
+  completedQuests: number;
+  skippedQuests: number;
+  totalQuests: number;
+  battleRuns: number;
+  message: string;
+}
+
+export interface ChapterClearStart {
+  teamName: string;
+  start: (chapterId: number) => Promise<ChapterClearWorkflow>;
+  startQueue?: (options: {
+    chapterIds: number[];
+    ignoreLedger?: boolean;
+  }) => Promise<ChapterClearWorkflow>;
+  startStoryList?: (options?: {
+    chapterId?: number;
+    chapterName?: string;
+    pauseOnSpecialQuests?: boolean;
+  }) => Promise<ChapterClearWorkflow>;
+  startStoryChapter?: (options: {
+    chapterId: number;
+    startFromQuestId?: number | null;
+    questTeamOverrides?: Record<number, string>;
+  }) => Promise<ChapterClearWorkflow>;
+}

@@ -1,0 +1,93 @@
+
+/* Opt-in diamond indicators leave other feature controls unchanged. */
+
+.mash-diamond-options .rt-BaseRadioRoot {
+  --radio-size: 10px;
+}
+
+.mash-diamond-options .rt-BaseRadioRoot::before {
+  border-radius: 0;
+  transform: rotate(45deg);
+  background: none;
+  box-shadow: none;
+  border: 1px solid var(--gray-9);
+}
+
+.mash-diamond-options .rt-BaseRadioRoot[data-state="checked"]::before {
+  border-color: var(--blue-9);
+  background: var(--blue-9);
+}
+
+.mash-diamond-options .rt-BaseRadioRoot::after {
+  content: none;
+}
+
+.command-workspace .grand-rule-editor-grand-option {
+  height: 36px;
+  border: 0;
+  border-bottom: 1px solid var(--blue-6);
+  border-radius: 0;
+  box-shadow: none;
+  background: none;
+  color: var(--gray-11);
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
+.command-workspace .grand-rule-editor-grand-option.selected {
+  border-color: var(--blue-9);
+  background: var(--blue-a2);
+  color: var(--blue-11);
+  box-shadow: none;
+}
+
+.command-workspace .grand-rule-editor-grand-option::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border: 1px solid var(--gray-9);
+  transform: rotate(45deg);
+}
+
+.command-workspace .grand-rule-editor-grand-option.selected::before {
+  background: var(--blue-9);
+  border-color: var(--blue-9);
+}
+
+.command-workspace .option-card-radio-item.is-selected {
+  border-color: var(--blue-9);
+  background: var(--blue-a2);
+  box-shadow: none;
+}
+
+.battle-page .battle-recovery-option.is-selected {
+  height: auto;
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+
+.battle-page .battle-recovery-option.is-selected .battle-recovery-card {
+  height: auto;
+  min-height: 130px;
+  flex-basis: auto;
+  padding: 16px 10px;
+}
+
+.battle-page .battle-recovery-card .rt-CheckboxButton {
+  border-radius: 0;
+  transform: rotate(45deg);
+  width: 10px;
+  height: 10px;
+}
+
+.battle-page .battle-recovery-card .rt-CheckboxButton svg {
+  display: none;
+}
+
+.battle-page .battle-recovery-card .rt-CheckboxButton[data-state="checked"] {
+  background: var(--blue-9);
+}

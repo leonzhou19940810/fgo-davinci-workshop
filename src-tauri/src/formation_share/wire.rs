@@ -1,6 +1,7 @@
 //! Protocol v1 field dictionary and defaults. Keep published field meanings stable.
 
 use super::identity::REFERENCES;
+use super::OWNED_GRAND_FEATURE;
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
@@ -23,6 +24,9 @@ const FIELDS: &[(&str, &str)] = &[
     ("craftEssenceIds", "ces"),
     ("craftEssenceMultiSelect", "cm"),
     ("craftEssenceMlbRequired", "mlb"),
+    ("ownedGrandMode", "og"),
+    ("ownedGrandBondCraftEssenceId", "ogb"),
+    ("ownedGrandCraftEssenceId", "ogc"),
     ("advancedMode", "am"),
     ("supportServantId", "ss"),
     ("supportServantVariantKey", "sk"),
@@ -157,12 +161,19 @@ pub(super) fn portable_entry(input: &Value) -> Result<Value, String> {
         "repeatMission",
         "repeatMode",
         "repeatCount",
+        "useTeapot",
+        "useStormPod",
+        "activityQuest",
+        "stormPodRestock",
+        "bondRotation",
+        "ownedGrand",
         "apRecoveryItems",
         "apRecoveryLimits",
         "server",
         "sourceServer",
         "region",
         "recognitionSettings",
+        "supportClassFilter",
     ];
     for key in project.keys() {
         if !PROJECT_FIELDS.contains(&key.as_str()) && !LOCAL_FIELDS.contains(&key.as_str()) {
@@ -235,11 +246,21 @@ pub(super) fn required_features(entry: &Value) -> Vec<u8> {
         }
     }
     walk(entry, &mut flags);
-    flags
+    let mut features: Vec<u8> = flags
         .iter()
         .enumerate()
         .filter_map(|(i, required)| required.then_some(i as u8 + 1))
-        .collect()
+        .collect();
+    if entry["project"]["slots"].as_array().is_some_and(|slots| {
+        slots.iter().any(|slot| {
+            slot["ownedGrandMode"] == true
+                || !slot["ownedGrandBondCraftEssenceId"].is_null()
+                || !slot["ownedGrandCraftEssenceId"].is_null()
+        })
+    }) {
+        features.push(OWNED_GRAND_FEATURE);
+    }
+    features
 }
 
 pub(super) fn pack(mut entry: Value) -> Result<Value, String> {

@@ -1,35 +1,24 @@
-import { AttackCommandDraft } from "./AttackCommandDraft";
-import { MashSkillTwoSummary } from "./MashSkillTwoChoice";
-import { EnemyTargetActionSummary } from "../../components/common/EnemyTargetActionSummary";
-import { useCommandSpellSkillIcons, type CommandSpellSkillIcons } from "./useCommandSpellSkillIcons";
-import { CommandSpellChoice } from "../../components/common/CommandSpellChoice";
-import { SimplePreparationPanel } from "./SimplePreparationPanel";
-import { collectPreparationSkillUsage, type PreparationSkillUsage } from "./preparationSkillUsage";
-import { makePreparationAction, makeOrderChangeAction, startPreparationSkill, selectPreparationSkillOption, type PreparationResult } from "./preparationActions";
-import type { MysticCodeGender, SkillEditorLayout } from "../../types/appUiSettings";
+import { ChevronDownIcon, ChevronUpIcon } from "@radix-ui/react-icons";
+import { IconButton, Text } from "@radix-ui/themes";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import type React from "react";
-import { Text } from "@radix-ui/themes";
-import { Cross2Icon } from "@radix-ui/react-icons";
+import { ActionRowControls } from "../../components/common/ActionRowControls";
+import { AddRowTrigger } from "../../components/common/AddRowTrigger";
+import { CommandDraftHeading } from "../../components/common/CommandDraftHeading";
+import { CommandSpellChoice } from "../../components/common/CommandSpellChoice";
+import { CommandSpellOptionButtons } from "../../components/common/CommandSpellOptionButtons";
+import { MysticCodeChoice } from "../../components/common/MysticCodeChoice";
+import { SectionHeading } from "../../components/common/SectionHeading";
+import { SkillOptionButtons } from "../../components/common/SkillOptionButtons";
 import { SkillTargetChoices } from "../../components/common/SkillTargetChoices";
 import { convertFileSrc } from "../../tauri";
-import { MysticCodeIcon } from "../../components/common/MysticCodeIcon";
-import { BattleActorIcon } from "../../components/common/BattleActorIcon";
-import { battleActorLabel, servantLabel } from "../../components/common/battleActorLabels";
-import { useServantFaceImages } from "../team/useServantFaceImages";
-import { useServantSkillIcons, type SkillIcons } from "../team/useServantSkillIcons";
-import { CommandSpellOptionButtons } from "../../components/common/CommandSpellOptionButtons";
-import { SkillOptionButtons } from "../../components/common/SkillOptionButtons";
-import { AddRowTrigger } from "../../components/common/AddRowTrigger";
-import { EnemyTargetButtons, EnemyTargetSelector } from "./EnemyTargetSelector";
-import { useServantSkillTargeting } from "./useServantSkillTargeting";
-import { useServantSkillSelections } from "./useServantSkillSelections";
-import type { CommandStep } from "./CommandWorkspace";
-import { ServantChoice } from "../../components/common/ServantChoice";
-import { MysticCodeChoice } from "../../components/common/MysticCodeChoice";
-import { CommandDraftHeading } from "../../components/common/CommandDraftHeading";
-import { ActionRowControls } from "../../components/common/ActionRowControls";
-import { CriticalStrategyEditor } from "./CriticalStrategyEditor";
+import type { MysticCodeGender, SkillEditorLayout } from "../../types/appUiSettings";
+import type {
+  AttackCard,
+  BattleTurn,
+  PreparationAction,
+} from "../../types/command";
+import { mysticCodeSkill, type MysticCode } from "../../types/mysticCode";
+import type { Servant } from "../../types/servant";
 import { GrandCardStrategyPanel } from "../advanced/AdvancedGrandStrategyPanel";
 import {
   deriveMembersAfterAttackCards,
@@ -38,36 +27,48 @@ import {
   partyMembersToServants,
   resolveMemberRefIndex,
   toPartyMembers,
-  type PartyMember,
+  type PartyMember
 } from "../team/partyServants";
+import { useServantFaceImages } from "../team/useServantFaceImages";
+import { useServantSkillIcons, type SkillIcons } from "../team/useServantSkillIcons";
+import { AttackCommandDraft } from "./AttackCommandDraft";
+import { ActionClearButton, ActionDeleteButton, AttackActionFace, PreparationActionSummary, ServantFaceButton } from "./BattleActionSummary";
+import type { CommandStep } from "./CommandWorkspace";
+import { CriticalStrategyEditor } from "./CriticalStrategyEditor";
+import { EnemyTargetButtons, EnemyTargetSelector } from "./EnemyTargetSelector";
+import { QuickNpPalette } from "./QuickNpPalette";
+import { SimplePreparationPanel } from "./SimplePreparationPanel";
+import { attackSlotLabel, attackSummary } from "./attackSummaryLabels";
 import {
   CARD_LABELS,
-  COMMAND_SPELL_LABELS,
   FIXED_ATTACK_CARD_COUNT,
-  SKILL_LABELS,
-  skillSlotIndex,
   createId,
   emptyLegacyFields,
   normalizeAttackPriority,
+  preparationDraftTitle,
+  preparationEditDraft,
   sourceIndex,
   type AttackDraft,
   type AttackSource,
   type EnemyTarget,
   type PartySlot,
-  preparationEditDraft,
-  preparationDraftTitle,
   type PrepDraft,
-  type PrepSource,
+  type PrepSource
 } from "./battleSceneModel";
-import type {
-  AttackCard,
-  BattleTurn,
-  PreparationAction,
-} from "../../types/command";
-import type { Servant } from "../../types/servant";
-import { mysticCodeSkill, type MysticCode } from "../../types/mysticCode";
+import {
+  makeOrderChangeAction,
+  makePreparationAction,
+  selectPreparationSkillOption,
+  startPreparationSkill,
+  type PreparationResult
+} from "./preparationActions";
+import { collectPreparationSkillUsage, type PreparationSkillUsage } from "./preparationSkillUsage";
+import { useCommandSpellSkillIcons } from "./useCommandSpellSkillIcons";
+import { useServantSkillSelections } from "./useServantSkillSelections";
+import { useServantSkillTargeting } from "./useServantSkillTargeting";
 
 interface BattleSceneBlockProps {
+  quickMode?: boolean;
   previousSkillUsage?: PreparationSkillUsage;
   skillEditorLayout?: SkillEditorLayout;
   scene: BattleTurn;
@@ -82,396 +83,8 @@ interface BattleSceneBlockProps {
   onChange: (updated: BattleTurn) => void;
 }
 
-function ServantFaceButton({
-  servant,
-  index,
-  faceSrc,
-  onClick,
-  disabled = false,
-  selected = false,
-  isSupport = false,
-}: {
-  servant: Servant | null;
-  index: number;
-  faceSrc: string | null | undefined;
-  onClick: () => void;
-  disabled?: boolean;
-  selected?: boolean;
-  isSupport?: boolean;
-}) {
-  return <ServantChoice servant={servant} index={index} src={faceSrc} isSupport={isSupport} disabled={disabled} selected={selected} onClick={onClick} className="battle-face-btn" />;
-}
-
-function ServantInlineFace({
-  servant,
-  index,
-  faceSrc,
-  isSupport = false,
-}: {
-  servant: Servant | null;
-  index: number;
-  faceSrc: string | null | undefined;
-  isSupport?: boolean;
-}) {
-  return (
-    <BattleActorIcon
-      kind="servant"
-      src={faceSrc}
-      label={servantLabel(index, servant)}
-      isSupport={isSupport}
-      size="inline"
-    />
-  );
-}
-
-function PreparationActionSummary({
-  action,
-  partyMembers,
-  faces,
-  skillIcons,
-  commandSpellIcons,
-  mysticCode,
-  homeMasterCode,
-  mysticCodeGender,
-}: {
-  action: PreparationAction;
-  partyMembers: PartyMember[];
-  faces: Record<string, string | null>;
-  skillIcons: Record<string, SkillIcons>;
-  commandSpellIcons: CommandSpellSkillIcons;
-  mysticCode?: MysticCode | null;
-  homeMasterCode?: MysticCode | null;
-  mysticCodeGender?: MysticCodeGender;
-}) {
-  if (action.type === "enemyTarget") {
-    return <EnemyTargetActionSummary target={action.target} code={mysticCode ?? homeMasterCode} gender={mysticCodeGender} label={actionSummary(action, partyMembers)} />;
-  }
-  const partyServants = partyMembersToServants(partyMembers);
-  const targetIndex = frontMemberIndex(
-    partyMembers,
-    action.target,
-    action.type === "servant" ||
-      action.type === "equipment" ||
-      action.type === "commandSpell"
-      ? action.targetMemberId
-      : null,
-    action.type === "servant" ||
-      action.type === "equipment" ||
-      action.type === "commandSpell"
-      ? action.targetServantId
-      : null,
-    action.type === "servant" ||
-      action.type === "equipment" ||
-      action.type === "commandSpell"
-      ? action.targetIsSupport
-      : false
-  );
-  const orderChangeSlots =
-    action.type === "equipment" && action.orderChange
-      ? {
-        front: memberIndex(
-          partyMembers,
-          action.orderChange.front,
-          action.orderChange.frontMemberId,
-          action.orderChange.frontServantId,
-          action.orderChange.frontIsSupport
-        ),
-        back: memberIndex(
-          partyMembers,
-          action.orderChange.back,
-          action.orderChange.backMemberId,
-          action.orderChange.backServantId,
-          action.orderChange.backIsSupport
-        ),
-      }
-      : null;
-  let sourceFace: React.ReactNode;
-  let sourceText: string;
-  let skillIconSrc: string | null;
-  let skillLabel: string;
-  let skillSlot = 0;
-  let skillServant: Servant | null = null;
-
-  if (action.type === "servant") {
-    const src = frontMemberIndex(
-      partyMembers,
-      action.servant,
-      action.servantMemberId,
-      action.servantId,
-      action.servantIsSupport
-    );
-    const member =
-      src == null
-        ? { servant: null, isSupport: false }
-        : partyMembers[src] ?? { servant: null, isSupport: false };
-    const servant = member.servant;
-    skillServant = servant;
-    sourceFace = (
-      <ServantInlineFace
-        servant={servant}
-        index={src ?? 0}
-        faceSrc={servant ? faces[servant.variantKey] : null}
-        isSupport={member.isSupport}
-      />
-    );
-    sourceText = src == null ? "从者" : servantLabel(src, servant);
-    const idx = skillSlotIndex(action.skill);
-    const skillEntry = servant && idx >= 0 ? (skillIcons[servant.variantKey]?.[idx] ?? null) : null;
-    skillIconSrc = skillEntry?.src ?? null;
-    skillLabel = skillEntry?.name || (SKILL_LABELS[action.skill ?? ""] ?? "技能");
-    skillSlot = idx >= 0 ? idx : 0;
-
-  } else {
-    const kind = action.type === "equipment" ? "equipment" : "commandSpell";
-    sourceFace = action.type === "equipment" ? (
-      <MysticCodeIcon code={mysticCode} gender={mysticCodeGender} label="御主礼装" size="2" inline />
-    ) : (
-      <BattleActorIcon kind={kind} gender={mysticCodeGender} label={battleActorLabel({ kind })} size="inline" />
-    );
-    sourceText = action.type === "equipment" ? (mysticCode?.name ?? "御主礼装") : "令咒";
-    if (action.type === "equipment") {
-      const entry = mysticCodeSkill(mysticCode, action.skill ?? "");
-      skillIconSrc = entry?.iconPath ? convertFileSrc(entry.iconPath) : null;
-      skillLabel = entry?.name ?? SKILL_LABELS[action.skill ?? ""] ?? "技能";
-      skillSlot = Math.max(0, skillSlotIndex(action.skill));
-    } else {
-      const entry = action.spell ? commandSpellIcons[action.spell] : null;
-      skillIconSrc = entry?.src ?? null;
-      skillLabel = entry?.name ?? "行动";
-    }
-  }
-
-  return (
-    <span
-      className="battle-action-summary"
-      aria-label={actionSummary(action, partyMembers)}
-    >
-      <span className="command-row-source">{sourceFace}<Text size="2" weight="medium" className="battle-action-name">
-        {sourceText}
-      </Text></span>
-      <span className="command-row-skill">
-        <MashSkillTwoSummary action={action} servant={skillServant} src={skillIconSrc} name={skillLabel} fallback={String(skillSlot + 1)} />
-        {action.type === "servant" && action.skillSelection ? <small>并选择 {action.skillSelection.label ?? `选项 ${action.skillSelection.index + 1}`}</small> : null}
-      </span>
-      <span className="command-row-outcome">
-      {orderChangeSlots?.front != null && orderChangeSlots.back != null ? (
-        <>
-          <ServantInlineFace
-            servant={partyServants[orderChangeSlots.front] ?? null}
-            index={orderChangeSlots.front}
-            faceSrc={
-              partyServants[orderChangeSlots.front]
-                ? faces[partyServants[orderChangeSlots.front]!.variantKey]
-                : null
-            }
-            isSupport={partyMembers[orderChangeSlots.front]?.isSupport ?? false}
-          />
-          <span className="battle-action-to">↔</span>
-          <ServantInlineFace
-            servant={partyServants[orderChangeSlots.back] ?? null}
-            index={orderChangeSlots.back}
-            faceSrc={
-              partyServants[orderChangeSlots.back]
-                ? faces[partyServants[orderChangeSlots.back]!.variantKey]
-                : null
-            }
-            isSupport={partyMembers[orderChangeSlots.back]?.isSupport ?? false}
-          />
-        </>
-      ) : (
-        targetIndex != null && (
-          <>
-            <ServantInlineFace
-              servant={partyServants[targetIndex] ?? null}
-              index={targetIndex}
-              faceSrc={
-                partyServants[targetIndex]
-                  ? faces[partyServants[targetIndex]!.variantKey]
-                  : null
-              }
-              isSupport={partyMembers[targetIndex]?.isSupport ?? false}
-            />
-            <Text size="2" weight="medium" className="battle-action-name">
-              {servantLabel(targetIndex, partyServants[targetIndex] ?? null)}
-            </Text>
-          </>
-        )
-      )}
-      </span>
-    </span>
-  );
-}
-
-function memberIndex(
-  members: PartyMember[],
-  fallbackValue: string | null | undefined,
-  memberId: string | null | undefined,
-  servantId: number | null | undefined,
-  isSupport: boolean | null | undefined
-): number | null {
-  return resolveMemberRefIndex(members, fallbackValue, memberId, servantId, isSupport);
-}
-
-function frontMemberIndex(
-  members: PartyMember[],
-  fallbackValue: string | null | undefined,
-  memberId: string | null | undefined,
-  servantId: number | null | undefined,
-  isSupport: boolean | null | undefined
-): number | null {
-  const index = memberIndex(members, fallbackValue, memberId, servantId, isSupport);
-  return index != null && index >= 0 && index < 3 ? index : null;
-}
-
-function AttackActionFace({
-  card,
-  partyMembers,
-  faces,
-  onSelect,
-}: {
-  card: AttackCard;
-  partyMembers: PartyMember[];
-  faces: Record<string, string | null>;
-  onSelect: () => void;
-}) {
-  const match = card.card?.match(/^servant_([1-3])_/);
-  if (!match) return <button type="button" className="command-attack-source command-attack-source-placeholder" onClick={onSelect}>请选择从者</button>;
-  const index = Number(match[1]) - 1;
-  const member = partyMembers[index] ?? { servant: null, isSupport: false };
-  const servant = member.servant;
-  return (
-    <button type="button" className="command-attack-source" aria-label={`重新选择${servantLabel(index, servant)}`} title="重新选择从者" onClick={onSelect}>
-      <ServantInlineFace
-        servant={servant}
-        index={index}
-        faceSrc={servant ? faces[servant.variantKey] : null}
-        isSupport={member.isSupport}
-      />
-      <Text className="battle-action-name">{servantLabel(index, servant)}</Text>
-    </button>
-  );
-}
-
-function ActionDeleteButton({ onClick, disabled = false }: { onClick: () => void; disabled?: boolean }) {
-  return (
-    <button
-      type="button"
-      className="battle-action-delete"
-      aria-label="删除行动"
-      disabled={disabled}
-      onClick={onClick}
-    >
-      <Cross2Icon width={13} height={13} />
-    </button>
-  );
-}
-
-function ActionClearButton({ onClick }: { onClick: () => void }) {
-  return (
-    <button
-      type="button"
-      className="battle-action-clear"
-      aria-label="清除指令卡"
-      onClick={onClick}
-    >
-      <Cross2Icon width={13} height={13} />
-    </button>
-  );
-}
-
-function actionSummary(
-  action: PreparationAction,
-  partyMembers: PartyMember[]
-): string {
-  if (action.type === "enemyTarget") {
-    return `选择敌方目标 ${action.target?.replace("enemy_", "") ?? "?"}`;
-  }
-  const partyServants = partyMembersToServants(partyMembers);
-  if (action.type === "servant") {
-    const src = frontMemberIndex(
-      partyMembers,
-      action.servant,
-      action.servantMemberId,
-      action.servantId,
-      action.servantIsSupport
-    );
-    const target = frontMemberIndex(
-      partyMembers,
-      action.target,
-      action.targetMemberId,
-      action.targetServantId,
-      action.targetIsSupport
-    );
-    const sourceLabel = src == null ? "从者" : servantLabel(src, partyServants[src] ?? null);
-    const selection = action.skillSelection
-      ? `并选择 ${action.skillSelection.label ?? `选项 ${action.skillSelection.index + 1}`}`
-      : "";
-    return target == null
-      ? `${sourceLabel} 释放 ${SKILL_LABELS[action.skill ?? ""] ?? "技能"}${selection}`
-      : `${sourceLabel} 释放 ${SKILL_LABELS[action.skill ?? ""] ?? "技能"}${selection} to ${servantLabel(target, partyServants[target] ?? null)}`;
-  }
-
-  if (action.type === "equipment") {
-    if (action.orderChange) {
-      const front = memberIndex(
-        partyMembers,
-        action.orderChange.front,
-        action.orderChange.frontMemberId,
-        action.orderChange.frontServantId,
-        action.orderChange.frontIsSupport
-      );
-      const back = memberIndex(
-        partyMembers,
-        action.orderChange.back,
-        action.orderChange.backMemberId,
-        action.orderChange.backServantId,
-        action.orderChange.backIsSupport
-      );
-      const summary =
-        front == null || back == null
-          ? null
-          : `${servantLabel(front, partyServants[front] ?? null)} ↔ ${servantLabel(back, partyServants[back] ?? null)}`;
-      return summary
-        ? `御主礼装 释放 ${SKILL_LABELS[action.skill ?? ""] ?? "技能"} Order Change ${summary}`
-        : `御主礼装 释放 ${SKILL_LABELS[action.skill ?? ""] ?? "技能"} Order Change`;
-    }
-    const target = frontMemberIndex(
-      partyMembers,
-      action.target,
-      action.targetMemberId,
-      action.targetServantId,
-      action.targetIsSupport
-    );
-    return target == null
-      ? `御主礼装 释放 ${SKILL_LABELS[action.skill ?? ""] ?? "技能"}`
-      : `御主礼装 释放 ${SKILL_LABELS[action.skill ?? ""] ?? "技能"} to ${servantLabel(target, partyServants[target] ?? null)}`;
-  }
-
-  const target = frontMemberIndex(
-    partyMembers,
-    action.target,
-    action.targetMemberId,
-    action.targetServantId,
-    action.targetIsSupport
-  );
-  return target == null
-    ? `令咒 ${COMMAND_SPELL_LABELS[action.spell ?? ""] ?? "行动"}`
-    : `令咒 ${COMMAND_SPELL_LABELS[action.spell ?? ""] ?? "行动"} to ${servantLabel(target, partyServants[target] ?? null)}`;
-}
-
-function attackSummary(card: AttackCard, partyServants: (Servant | null)[]): string {
-  const match = card.card?.match(/^servant_([1-3])_(np|buster|arts|quick|all)$/);
-  if (!match) return "未设置攻击";
-  const index = Number(match[1]) - 1;
-  const kind = match[2];
-  return `${servantLabel(index, partyServants[index] ?? null)} ${CARD_LABELS[kind]}`;
-}
-
-function attackSlotLabel(index: number): string {
-  return index < FIXED_ATTACK_CARD_COUNT ? `指令卡${["一", "二", "三"][index]}` : "";
-}
-
 export function BattleSceneBlock({
+  quickMode = false,
   previousSkillUsage,
   skillEditorLayout = "guided",
   scene,
@@ -483,12 +96,13 @@ export function BattleSceneBlock({
   mysticCodeGender = "female",
   turnAttackModesEnabled = false,
   step,
-  onChange,
+  onChange
 }: BattleSceneBlockProps) {
   const preparationDraftRef = useRef<HTMLDivElement>(null);
   const [editingPrepIndex, setEditingPrepIndex] = useState<number | null>(null);
   const [prepDraft, setPrepDraft] = useState<PrepDraft | null>(null);
   const [attackDraft, setAttackDraft] = useState<AttackDraft | null>(null);
+  const [specialOpen, setSpecialOpen] = useState(false);
   const hasDraft = Boolean(prepDraft || attackDraft);
   useEffect(() => {
     if (!hasDraft) return;
@@ -522,7 +136,7 @@ export function BattleSceneBlock({
       name: skill?.name ?? "",
     };
   }) as SkillIcons;
-  const attackMode = turnAttackModesEnabled ? (scene.attackMode ?? "normal") : "normal";
+  const attackMode = turnAttackModesEnabled || quickMode ? (scene.attackMode ?? "normal") : "normal";
   const preparationActions = useMemo(
     () =>
       scene.preparationActions ??
@@ -557,7 +171,7 @@ export function BattleSceneBlock({
   );
   const draftPartyMembers = editingPrepIndex == null ? currentPartyMembers : preparationActionLineups[editingPrepIndex] ?? initialPartyMembers;
   const commitPrep = (action: PreparationAction) => {
-    updatePreparationActions(editingPrepIndex == null ? [...preparationActions, action] : preparationActions.map((existing,index) => index === editingPrepIndex ? {...action,id:existing.id} : existing));
+    updatePreparationActions(editingPrepIndex == null ? [...preparationActions, action] : preparationActions.map((existing, index) => index === editingPrepIndex ? { ...action, id: existing.id } : existing));
     setPrepDraft(null); setEditingPrepIndex(null);
   };
   const attackPriority = useMemo(
@@ -584,6 +198,41 @@ export function BattleSceneBlock({
 
   const updateAttackPriority = (next: AttackCard[]) => {
     onChange(emptyLegacyFields({ ...scene, attackPriority: next }));
+  };
+
+  const emptyAttackIndex = attackPriority.findIndex(card => !card.card);
+  const quickAttackIndex = emptyAttackIndex < 0 ? attackPriority.length : emptyAttackIndex;
+  const quickAttackMembers = attackActionLineups[quickAttackIndex] ?? currentAttackPartyMembers;
+  const addQuickNp = (index: number) => {
+    const source = `servant_${index + 1}` as AttackSource;
+    const ref = memberRefAt(quickAttackMembers, source);
+    const next = [...attackPriority];
+    next[quickAttackIndex] = {
+      ...(next[quickAttackIndex] ?? { id: createId("atk") }),
+      card: `${source}_np`, memberId: ref.memberId, servantId: ref.servantId, isSupport: ref.isSupport,
+    };
+    updateAttackPriority(next);
+  };
+
+  const quickNpOrders = quickAttackMembers.slice(0, 3).map(member => attackPriority.flatMap((card, index) => {
+    const match = card.card?.match(/^servant_([1-3])_np$/);
+    if (!match) return [];
+    const lineup = attackActionLineups[index] ?? currentPartyMembers;
+    // Do not bulk-cancel stale or ambiguous legacy references via a fallback slot.
+    if (card.memberId != null && !lineup.some(candidate => candidate.memberId === card.memberId)) return [];
+    if (card.memberId == null && card.servantId != null && lineup.filter(candidate => candidate.servant?.id === card.servantId && candidate.isSupport === (card.isSupport === true)).length !== 1) return [];
+    const sourceIndex = resolveMemberRefIndex(lineup, `servant_${match[1]}`, card.memberId, card.servantId, card.isSupport);
+    const sourceMember = sourceIndex == null ? null : lineup[sourceIndex];
+    const sameLegacyIdentity = (candidate: PartyMember) => candidate.servant != null && candidate.servant.id === member.servant?.id && candidate.isSupport === member.isSupport;
+    const sameMember = member.memberId != null ? sourceMember?.memberId === member.memberId
+      : sourceMember != null && sameLegacyIdentity(sourceMember) && quickAttackMembers.filter(sameLegacyIdentity).length === 1;
+    return sameMember ? [index + 1] : [];
+  }));
+  const toggleQuickNp = (index: number) => {
+    const selected = quickNpOrders[index];
+    if (!selected.length) { addQuickNp(index); return; }
+    updateAttackPriority(attackPriority.flatMap((card, cardIndex) => !selected.includes(cardIndex + 1) ? [card]
+      : cardIndex < FIXED_ATTACK_CARD_COUNT ? [{ ...card, card: null, memberId: null, servantId: null, isSupport: false }] : []));
   };
 
   const updateAttackMode = (attackMode: "normal" | "critical" | "advanced") => {
@@ -617,7 +266,10 @@ export function BattleSceneBlock({
   const finishAttackAction = (source: AttackSource, option: string) => {
     const next = [...attackPriority];
     const card = `${source}_${option}`;
-    const ref = memberRefAt(currentPartyMembers, source);
+    const draftMembers = attackDraft?.targetIndex != null
+      ? attackActionLineups[attackDraft.targetIndex] ?? currentPartyMembers
+      : currentAttackPartyMembers;
+    const ref = memberRefAt(draftMembers, source);
     const patch = {
       card,
       memberId: ref.memberId,
@@ -649,14 +301,25 @@ export function BattleSceneBlock({
   };
 
   const renderAttackDraft = (draft: AttackDraft, draftPartyMembers: PartyMember[]) => (
-    <AttackCommandDraft key={`attack-draft-${draft.targetIndex ?? "new"}`} draft={draft}
-      members={draftPartyMembers} faces={faces} onDraftChange={setAttackDraft}
-      onSelect={finishAttackAction} onCancel={() => setAttackDraft(null)} />
+    <AttackCommandDraft
+      key={`attack-draft-${draft.targetIndex ?? "new"}`}
+      draft={draft}
+      members={draftPartyMembers}
+      faces={faces}
+      onDraftChange={setAttackDraft}
+      onSelect={finishAttackAction}
+      onCancel={() => setAttackDraft(null)}
+    />
   );
 
   const preparationDraftEditor = (
     <div ref={preparationDraftRef} className={`battle-add-row${prepDraft ? " command-inline-draft" : ""}`}>
-      {prepDraft && <CommandDraftHeading title={preparationDraftTitle(prepDraft, editingPrepIndex != null)} hint={prepDraft.step === "source" ? "选择前排从者或御主礼装" : prepDraft.step === "option" ? "选择技能" : prepDraft.step === "target" ? "选择目标" : prepDraft.step === "orderChange" ? "从前排和后排各选择一名从者" : "选择技能选项"} onReselect={prepDraft.step === "option" && prepDraft.source !== "commandSpell" ? () => setPrepDraft({ step: "source" }) : undefined} onCancel={() => {setPrepDraft(null);setEditingPrepIndex(null);}} />}
+      {prepDraft && <CommandDraftHeading
+        title={preparationDraftTitle(prepDraft, editingPrepIndex != null)}
+        hint={prepDraft.step === "source" ? "选择前排从者或御主礼装" : prepDraft.step === "option" ? "选择技能" : prepDraft.step === "target" ? "选择目标" : prepDraft.step === "orderChange" ? "从前排和后排各选择一名从者" : "选择技能选项"}
+        onReselect={prepDraft.step === "option" && prepDraft.source !== "commandSpell" ? () => setPrepDraft({ step: "source" }) : undefined}
+        onCancel={() => { setPrepDraft(null); setEditingPrepIndex(null); }}
+      />}
       {!prepDraft ? (
         skillEditorLayout === "simple" ? null : <div className="command-entry-actions">
           <AddRowTrigger iconSize={16} transparentIconBackground onClick={() => setPrepDraft({ step: "source" })}>添加技能指令</AddRowTrigger>
@@ -759,15 +422,15 @@ export function BattleSceneBlock({
               onNoTarget={() => finishPrepAction(prepDraft, null)}
               onOrderChange={
                 prepDraft.source === "equipment" &&
-                (disableAutoSkillTargetRecognition ||
-                  mysticCodeSkill(mysticCode, prepDraft.option)?.targetingMode == null ||
-                  mysticCodeSkill(mysticCode, prepDraft.option)?.targetingMode === "unknown")
+                  (disableAutoSkillTargetRecognition ||
+                    mysticCodeSkill(mysticCode, prepDraft.option)?.targetingMode == null ||
+                    mysticCodeSkill(mysticCode, prepDraft.option)?.targetingMode === "unknown")
                   ? () => setPrepDraft({
-                      step: "orderChange",
-                      source: "equipment",
-                      option: prepDraft.option,
-                      front: null,
-                    })
+                    step: "orderChange",
+                    source: "equipment",
+                    option: prepDraft.option,
+                    front: null,
+                  })
                   : undefined
               }
             >
@@ -830,137 +493,195 @@ export function BattleSceneBlock({
     </div>
   );
 
+  const attackModeOptions = <div className="command-mode-options" role="group" aria-label="攻击模式">
+    {([['normal', '普通模式'], ['critical', '暴击模式'], ['advanced', '高级模式']] as const).map(([mode, label]) => <button type="button" key={mode} aria-pressed={attackMode === mode} onClick={() => updateAttackMode(mode)}><i className="command-diamond" />{label}</button>)}
+  </div>;
+  const strategyEditor = attackMode === "critical" ? <CriticalStrategyEditor
+    strategy={scene.criticalStrategy}
+    partyMembers={currentPartyMembers}
+    faces={faces}
+    onChange={criticalStrategy => onChange(emptyLegacyFields({ ...scene, criticalStrategy }))}
+  /> : attackMode === "advanced" ? <GrandCardStrategyPanel
+    strategy={{ customRules: scene.advancedCardStrategy?.customRules ?? [] }}
+    partyMembers={currentPartyMembers}
+    faces={faces}
+    allowGrandServant={false}
+    embedded
+    onChange={advancedCardStrategy => onChange(emptyLegacyFields({ ...scene, advancedCardStrategy: { customRules: advancedCardStrategy.customRules ?? [] } }))}
+  /> : null;
+  const specialSummary = [
+    scene.enemyTarget ? `敌人 ${scene.enemyTarget.replace("enemy_", "")}` : null,
+    attackMode === "critical" ? "暴击策略" : attackMode === "advanced" ? "高级出卡策略" : null,
+    attackMode !== "advanced" && scene.advancedCardStrategy?.customRules.length ? `保留 ${scene.advancedCardStrategy.customRules.length} 条高级规则` : null,
+  ].filter(Boolean).join(" · ");
+
   return (
-    <div className="battle-scene-editor">
-      {(step == null || step === "prep") && <section className="battle-phase">
-        <SimplePreparationPanel usedSkills={usedSkills} actionCount={preparationActions.length} enabled={skillEditorLayout === "simple"} members={currentPartyMembers} faces={faces} skillIcons={skillIcons} mysticCode={mysticCode} gender={mysticCodeGender} disableAutoSkillTargetRecognition={disableAutoSkillTargetRecognition} skillTargetStatus={skillTargetStatus} skillSelection={skillSelection} isSkillLoading={servant => skillTargetStatus.isLoading(servant) || skillSelection.isLoading(servant)} disabled={prepDraft != null} onAction={commitPrep}>
-        <div className="battle-action-list">
-          {preparationActions.map((action, index) => (
-            <Fragment key={action.id}>
-            <div className="battle-action-row committed">
-              <ActionDeleteButton
-                disabled={prepDraft != null}
-                onClick={() =>
-                  updatePreparationActions(
-                    preparationActions.filter((_, i) => i !== index)
-                  )
-                }
-              />
-              <ActionRowControls index={index} count={preparationActions.length} disabled={prepDraft != null}
-                onEdit={() => {setEditingPrepIndex(index);setPrepDraft(preparationEditDraft(action));}}
-                onMove={direction => {const next=[...preparationActions];[next[index],next[index+direction]]=[next[index+direction],next[index]];updatePreparationActions(next);}} />
-              <PreparationActionSummary
-                action={action}
-                partyMembers={preparationActionLineups[index] ?? initialPartyMembers}
-                faces={faces}
-                skillIcons={skillIcons}
-                commandSpellIcons={commandSpellIcons}
-                mysticCode={mysticCode} homeMasterCode={homeMasterCode} mysticCodeGender={mysticCodeGender}
-              />
-            </div>
-            {editingPrepIndex === index && preparationDraftEditor}
-            </Fragment>
-          ))}
-          {editingPrepIndex == null && preparationDraftEditor}
-        </div>
+    <div className={`battle-scene-editor${quickMode ? " is-quick-actions" : ""}`}>
+      {(quickMode || step == null || step === "prep") && <section className="battle-phase quick-preparation-phase">
+        {quickMode && <SectionHeading english="SKILLS">技能顺序</SectionHeading>}
+        <SimplePreparationPanel
+          inlineTargets={quickMode}
+          usedSkills={usedSkills}
+          actionCount={preparationActions.length}
+          enabled={skillEditorLayout === "simple"}
+          members={currentPartyMembers}
+          faces={faces}
+          skillIcons={skillIcons}
+          mysticCode={mysticCode}
+          gender={mysticCodeGender}
+          disableAutoSkillTargetRecognition={disableAutoSkillTargetRecognition}
+          skillTargetStatus={skillTargetStatus}
+          skillSelection={skillSelection}
+          isSkillLoading={servant => skillTargetStatus.isLoading(servant) || skillSelection.isLoading(servant)}
+          disabled={prepDraft != null}
+          onAction={commitPrep}
+        >
+          <div className="battle-action-list">
+            {preparationActions.map((action, index) => (
+              <Fragment key={action.id}>
+                <div className="battle-action-row committed">
+                  <ActionDeleteButton
+                    disabled={prepDraft != null}
+                    onClick={() =>
+                      updatePreparationActions(
+                        preparationActions.filter((_, i) => i !== index)
+                      )
+                    }
+                  />
+                  <ActionRowControls
+                    index={index}
+                    count={preparationActions.length}
+                    disabled={prepDraft != null}
+                    onEdit={() => { setEditingPrepIndex(index); setPrepDraft(preparationEditDraft(action)); }}
+                    onMove={direction => { const next = [...preparationActions];[next[index], next[index + direction]] = [next[index + direction], next[index]]; updatePreparationActions(next); }}
+                  />
+                  <PreparationActionSummary
+                    action={action}
+                    partyMembers={preparationActionLineups[index] ?? initialPartyMembers}
+                    faces={faces}
+                    skillIcons={skillIcons}
+                    commandSpellIcons={commandSpellIcons}
+                    mysticCode={mysticCode}
+                    homeMasterCode={homeMasterCode}
+                    mysticCodeGender={mysticCodeGender}
+                  />
+                </div>
+                {editingPrepIndex === index && preparationDraftEditor}
+              </Fragment>
+            ))}
+            {editingPrepIndex == null && preparationDraftEditor}
+          </div>
         </SimplePreparationPanel>
       </section>}
 
-      {(step == null || step === "enemy") && <EnemyTargetSelector
+      {!quickMode && (step == null || step === "enemy") && <EnemyTargetSelector
         value={scene.enemyTarget}
         onChange={updateEnemyTarget}
       />}
 
-      {(step == null || step === "attack") && <section className={`battle-phase${turnAttackModesEnabled ? " battle-attack-phase" : ""}`}>
-        {turnAttackModesEnabled ? (
+      {(quickMode ? attackMode === "normal" : step == null || step === "attack") && <section className={`battle-phase quick-attack-phase${turnAttackModesEnabled ? " battle-attack-phase" : ""}`}>
+        {quickMode ? <SectionHeading english="ATTACK">宝具与出卡</SectionHeading> : turnAttackModesEnabled ? (
           <div className="battle-attack-heading">
-            <div className="command-mode-options" role="group" aria-label="攻击模式">
-              {([['normal', '普通模式'], ['critical', '暴击模式'], ['advanced', '高级模式']] as const).map(([mode, label]) => <button type="button" key={mode} aria-pressed={attackMode === mode} onClick={() => updateAttackMode(mode)}><i className="command-diamond" />{label}</button>)}
-            </div>
+            {attackModeOptions}
             <div className="battle-phase-label">攻击模式</div>
           </div>
         ) : (
           <div className="battle-phase-label">攻击阶段</div>
         )}
+        {quickMode && <QuickNpPalette
+          members={quickAttackMembers}
+          faces={faces}
+          disabled={hasDraft}
+          orders={quickNpOrders}
+          toggle
+          onSelect={toggleQuickNp}
+        />}
         {attackMode === "normal" ? (
-        <div className="battle-action-list">
-          {attackPriority.map((card, index) => {
-            const rowDraft = attackDraft?.targetIndex === index ? attackDraft : null;
-            const attackPartyMembers =
-              attackActionLineups[index] ?? currentPartyMembers;
-            const attackPartyServants = partyMembersToServants(attackPartyMembers);
-            if (rowDraft) return renderAttackDraft(rowDraft, attackPartyMembers);
-            return (
-              <div className="battle-action-row committed command-attack-row" key={card.id}>
-                {index >= FIXED_ATTACK_CARD_COUNT ? (
-                  <ActionDeleteButton
-                    onClick={() =>
-                      updateAttackPriority(attackPriority.filter((_, i) => i !== index))
-                    }
-                  />
-                ) : (
-                  card.card ? (
-                    <ActionClearButton onClick={() => clearAttackAction(index)} />
+          <div className="battle-action-list">
+            {attackPriority.map((card, index) => {
+              const rowDraft = attackDraft?.targetIndex === index ? attackDraft : null;
+              const attackPartyMembers =
+                attackActionLineups[index] ?? currentPartyMembers;
+              const attackPartyServants = partyMembersToServants(attackPartyMembers);
+              if (rowDraft) return renderAttackDraft(rowDraft, attackPartyMembers);
+              return (
+                <div className="battle-action-row committed command-attack-row" key={card.id}>
+                  {index >= FIXED_ATTACK_CARD_COUNT ? (
+                    <ActionDeleteButton
+                      onClick={() =>
+                        updateAttackPriority(attackPriority.filter((_, i) => i !== index))
+                      }
+                    />
                   ) : (
-                    <span className="battle-action-delete-placeholder" aria-hidden />
-                  )
-                )}
-                {index < FIXED_ATTACK_CARD_COUNT && (
-                  <span className="battle-attack-slot-label">{attackSlotLabel(index)}</span>
-                )}
-                <AttackActionFace
-                  onSelect={() => setAttackDraft({ step: "source", targetIndex: index })}
-                  card={card}
-                  partyMembers={attackPartyMembers}
-                  faces={faces}
-                />
-                <button
-                  type="button"
-                  className="battle-attack-edit"
-                  aria-label={attackSummary(card, attackPartyServants)}
-                  onClick={() => setAttackDraft({ step: "source", targetIndex: index })}
-                >
-                  <Text size="2" weight="medium">
-                    {CARD_LABELS[card.card?.match(/^servant_[1-3]_(np|buster|arts|quick|all)$/)?.[1] ?? ""] ?? "设置攻击"}
-                  </Text>
-                </button>
+                    card.card ? (
+                      <ActionClearButton onClick={() => clearAttackAction(index)} />
+                    ) : (
+                      <span className="battle-action-delete-placeholder" aria-hidden />
+                    )
+                  )}
+                  {index < FIXED_ATTACK_CARD_COUNT && (
+                    <span className="battle-attack-slot-label">{attackSlotLabel(index)}</span>
+                  )}
+                  <AttackActionFace
+                    onSelect={() => setAttackDraft({ step: "source", targetIndex: index })}
+                    card={card}
+                    partyMembers={attackPartyMembers}
+                    faces={faces}
+                  />
+                  <button
+                    type="button"
+                    className="battle-attack-edit"
+                    aria-label={attackSummary(card, attackPartyServants)}
+                    onClick={() => setAttackDraft({ step: "source", targetIndex: index })}
+                  >
+                    <Text size="2" weight="medium">
+                      {CARD_LABELS[card.card?.match(/^servant_[1-3]_(np|buster|arts|quick|all)$/)?.[1] ?? ""] ?? "设置攻击"}
+                    </Text>
+                  </button>
+                  {quickMode && <span className="quick-attack-move">
+                    <IconButton
+                      type="button"
+                      size="1"
+                      variant="ghost"
+                      color="gray"
+                      aria-label={`前移出卡 ${index + 1}`}
+                      disabled={hasDraft || index === 0}
+                      onClick={() => { const next = [...attackPriority];[next[index - 1], next[index]] = [next[index], next[index - 1]]; updateAttackPriority(next); }}
+                    ><ChevronUpIcon /></IconButton>
+                    <IconButton
+                      type="button"
+                      size="1"
+                      variant="ghost"
+                      color="gray"
+                      aria-label={`后移出卡 ${index + 1}`}
+                      disabled={hasDraft || index === attackPriority.length - 1}
+                      onClick={() => { const next = [...attackPriority];[next[index + 1], next[index]] = [next[index], next[index + 1]]; updateAttackPriority(next); }}
+                    ><ChevronDownIcon /></IconButton>
+                  </span>}
+                </div>
+              );
+            })}
+            {attackDraft?.targetIndex === null ? renderAttackDraft(attackDraft, currentAttackPartyMembers) : (
+              <div className="battle-add-row">
+                <AddRowTrigger
+                  iconSize={16}
+                  transparentIconBackground
+                  onClick={() => setAttackDraft({ step: "source", targetIndex: null })}
+                >添加一项新的行动</AddRowTrigger>
               </div>
-            );
-          })}
-          {attackDraft?.targetIndex === null ? renderAttackDraft(attackDraft, currentAttackPartyMembers) : (
-            <div className="battle-add-row">
-              <AddRowTrigger iconSize={16} transparentIconBackground
-                onClick={() => setAttackDraft({ step: "source", targetIndex: null })}
-              >添加一项新的行动</AddRowTrigger>
-            </div>
-          )}
-        </div>
-        ) : attackMode === "critical" ? (
-          <CriticalStrategyEditor
-            strategy={scene.criticalStrategy}
-            partyMembers={currentPartyMembers}
-            faces={faces}
-            onChange={(criticalStrategy) =>
-              onChange(emptyLegacyFields({ ...scene, criticalStrategy }))
-            }
-          />
-        ) : (
-          <GrandCardStrategyPanel
-            strategy={{ customRules: scene.advancedCardStrategy?.customRules ?? [] }}
-            partyMembers={currentPartyMembers}
-            faces={faces}
-            allowGrandServant={false}
-            embedded
-            onChange={(advancedCardStrategy) =>
-              onChange(emptyLegacyFields({
-                ...scene,
-                advancedCardStrategy: {
-                  customRules: advancedCardStrategy.customRules ?? [],
-                },
-              }))
-            }
-          />
-        )}
+            )}
+          </div>
+        ) : strategyEditor}
+      </section>}
+      {quickMode && <section className="quick-special-settings">
+        <button type="button" className="quick-special-trigger" aria-expanded={specialOpen} onClick={() => setSpecialOpen(value => !value)}>
+          <ChevronDownIcon /><strong>特殊设置</strong><span>{specialSummary || "敌方目标 · 出卡策略"}</span>
+        </button>
+        {specialOpen && <div className="quick-special-content">
+          <EnemyTargetSelector value={scene.enemyTarget} onChange={updateEnemyTarget} />
+          {(turnAttackModesEnabled || attackMode !== "normal") && attackModeOptions}
+          {strategyEditor}
+        </div>}
       </section>}
     </div>
   );

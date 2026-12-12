@@ -1,0 +1,584 @@
+//! Activity-page OCR, identity and cost readings.
+
+use super::*;
+
+pub(super) fn area(x: f64, y: f64, w: f64, h: f64) -> NormRect {
+    NormRect { x, y, w, h }
+}
+pub(super) fn canonical(text: &str) -> String {
+    text.replace('Ⅰ', "I")
+        .replace('Ⅱ', "II")
+        .replace('Ⅲ', "III")
+        .replace('Ⅳ', "IV")
+        .replace('Ⅴ', "V")
+        .replace('Ⅵ', "VI")
+        .replace('Ⅶ', "VII")
+        .replace('Ⅷ', "VIII")
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+pub(super) fn unique(rows: &[OcrFragment], text: &str, bounds: NormRect) -> Option<Point> {
+    let expected = canonical(text);
+    let mut hits = rows.iter().filter(|r| {
+        r.ocr_confidence >= 0.85
+            && canonical(&r.text) == expected
+            && r.region.x >= bounds.x
+            && r.region.y >= bounds.y
+            && r.region.x < bounds.x + bounds.w
+            && r.region.y < bounds.y + bounds.h
+    });
+    let r = hits.next()?;
+    hits.next().is_none().then_some(Point::new(
+        r.region.x + r.region.w / 2.,
+        r.region.y + r.region.h / 2.,
+    ))
+}
+/// Match the genuine red `冠位戴冠战` entry banner on the CN Terminal list.
+///
+/// The CN Terminal can also display `"冠位戴冠战"` in two non-entry places:
+/// 1. The top rotating news carousel (`x ≈ 0.535, w ≈ 0.176, h ≈ 0.098`).
+/// 2. A promotional badge stamped on the right half of the `迦勒底之门` banner
+///    (`x ≈ 0.806, w ≈ 0.123, h ≈ 0.072`).
+///
+/// Genuine red entry banners across 720p/1080p/1440p consistently have
+/// `x ∈ [0.57, 0.72]`, `w >= 0.19`, `h >= 0.105` and never share a horizontal
+/// banner band with `迦勒底之门`.
+pub(super) fn terminal_grand_entry(rows: &[OcrFragment]) -> Option<Point> {
+    let expected = canonical("冠位戴冠战");
+    let chaldea_gate_ys: Vec<f64> = rows
+        .iter()
+        .filter(|r| {
+            r.ocr_confidence >= 0.85
+                && canonical(&r.text) == "迦勒底之门"
+                && r.region.x >= 0.48
+                && r.region.x < 0.85
+                && r.region.y >= 0.12
+                && r.region.y < 0.85
+        })
+        .map(|r| r.region.y + r.region.h / 2.)
+        .collect();
+    let mut hits = rows.iter().filter(|r| {
+        if r.ocr_confidence < 0.85 || canonical(&r.text) != expected {
+            return false;
+        }
+        let b = r.region;
+        if !(b.x >= 0.57 && b.x <= 0.72 && b.y >= 0.12 && b.y < 0.85) {
+            return false;
+        }
+        if b.w < 0.19 || b.h < 0.105 {
+            return false;
+        }
+        let cy = b.y + b.h / 2.;
+        !chaldea_gate_ys
+            .iter()
+            .any(|gate_y| (cy - gate_y).abs() <= 0.10)
+    });
+    let r = hits.next()?;
+    hits.next().is_none().then_some(Point::new(
+        r.region.x + r.region.w / 2.,
+        r.region.y + r.region.h / 2.,
+    ))
+}
+pub(super) fn selected_grand_class(rows: &[OcrFragment], class: &str) -> bool {
+    let center = area(0.03, 0.40, 0.3, 0.20);
+    unique(rows, class, center).is_some()
+        || (class == "魔术师" && unique(rows, "魔木师", center).is_some())
+}
+pub(super) fn matches_grand_class_text(text: &str, class: &str) -> bool {
+    let canon = canonical(text);
+    let expected = canonical(class);
+    !expected.is_empty()
+        && (canon.contains(&expected) || (class == "魔术师" && canon.contains("魔木师")))
+}
+pub(super) fn is_grand_list_row_text(text: &str) -> bool {
+    ["冠位钻研战", "冠位认定战", "冠位解放战"]
+        .iter()
+        .any(|prefix| {
+            text.strip_prefix(prefix).is_some_and(|tail| {
+                let tail = tail.trim();
+                (tail.starts_with('〔') || tail.starts_with('[') || tail.starts_with('【'))
+                    && (tail.contains('〕') || tail.contains(']') || tail.contains('】'))
+            })
+        })
+}
+pub(super) fn grand_difficulty_list(rows: &[OcrFragment]) -> bool {
+    // The class carousel heading disappears after entering the difficulty list.
+    // Identify that page by its own quest labels in the list, not the old header.
+    rows.iter().any(|r| {
+        r.ocr_confidence >= 0.85
+            && r.region.x >= 0.47
+            && r.region.x < 0.94
+            && r.region.y >= 0.12
+            && r.region.y < 0.89
+            && is_grand_list_row_text(&r.text)
+    })
+}
+
+pub(in crate::commands::automation) fn quantity(rows: &[OcrFragment], label: &str) -> Option<u32> {
+    let label = canonical(label);
+    let mut labels = rows
+        .iter()
+        .filter(|r| r.ocr_confidence >= 0.88 && canonical(&r.text) == label);
+    let row = labels.next()?;
+    if labels.next().is_some() || row.region.h <= 0. {
+        return None;
+    }
+    let mut numbers = rows
+        .iter()
+        .filter(|r| {
+            r.ocr_confidence >= 0.88
+                && r.region.x > row.region.x + row.region.w
+                // Broad OCR can merge vertically adjacent cost 0 and owned 9
+                // into a confident "09". A quantity must fit one label line;
+                // top-edge proximity alone would incorrectly accept it as 9.
+                && r.region.h > 0.
+                && r.region.h <= row.region.h * 1.6
+                && (r.region.y + r.region.h / 2. - row.region.y - row.region.h / 2.)
+                    .abs()
+                    <= row.region.h * 0.4
+        })
+        .filter_map(|r| r.text.trim().parse::<u32>().ok());
+    let number = numbers.next()?;
+    numbers.next().is_none().then_some(number)
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CostReadError {
+    /// Dialog is present ("任务开始" visible), but title or numeric cost rows
+    /// could not be read on this frame (e.g. mid-fade-in animation with
+    /// background quest-list bleed). Safe to wait for a strictly newer frame.
+    Unreadable(String),
+    /// Dialog title, AP/storm-pod cost, or held stock was positively read and
+    /// contradicts the selected quest or entering requirements. Fail immediately.
+    ConfirmedMismatch(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GrandQuestTitle {
+    kind: &'static str,
+    class_label: String,
+    suffix: Option<String>,
+}
+
+fn is_valid_grand_class(s: &str) -> bool {
+    matches!(
+        s,
+        "剑士"
+            | "弓兵"
+            | "枪兵"
+            | "骑兵"
+            | "魔术师"
+            | "暗匿者"
+            | "狂战士"
+            | "额外职阶"
+            | "额外职阶I"
+            | "额外职阶II"
+    )
+}
+
+fn is_valid_roman_tier(s: &str) -> bool {
+    matches!(s, "I" | "II" | "III" | "IV" | "V" | "VI" | "VII" | "VIII")
+}
+
+/// Parse a complete, valid CN Grand quest title into `(kind, class, suffix)`.
+///
+/// Any corrupted Roman suffix (e.g. `V1`, `Vl`, `VI|`), missing difficulty tier
+/// on `冠位钻研战`, garbled class name (e.g. `魔木师`), missing Extra element
+/// (`地`/`火`/`水`/`风`), or trailing bleed text returns `None` so fade-in OCR
+/// glitches wait as `Unreadable` rather than raising a false mismatch.
+fn parse_grand_quest_title(text: &str) -> Option<GrandQuestTitle> {
+    let trimmed = text.trim();
+    let (kind, rest) = ["冠位钻研战", "冠位认定战", "冠位解放战"]
+        .into_iter()
+        .find_map(|prefix| trimmed.strip_prefix(prefix).map(|r| (prefix, r)))?;
+    let rest = rest.trim_start();
+    let open = rest.chars().next()?;
+    if !matches!(open, '〔' | '[' | '【') {
+        return None;
+    }
+    let after_open = &rest[open.len_utf8()..];
+    let close_idx = after_open.find(['〕', ']', '】'])?;
+    let inner = &after_open[..close_idx];
+    if inner.contains(['〔', '[', '【'])
+        || inner
+            .chars()
+            .any(|c| !c.is_alphanumeric() && !c.is_whitespace())
+    {
+        return None;
+    }
+    let class_label = canonical(inner);
+    if !is_valid_grand_class(&class_label) {
+        return None;
+    }
+    let close_char = after_open[close_idx..].chars().next()?;
+    let tail_raw = after_open[close_idx + close_char.len_utf8()..].trim();
+    if kind != "冠位钻研战" {
+        return tail_raw.is_empty().then_some(GrandQuestTitle {
+            kind,
+            class_label,
+            suffix: None,
+        });
+    }
+    if tail_raw.is_empty() {
+        return None;
+    }
+    let (elem_prefix, roman_raw) = if class_label.starts_with("额外职阶") {
+        let first = tail_raw.chars().next()?;
+        if !matches!(first, '地' | '火' | '水' | '风') {
+            return None;
+        }
+        (Some(first), tail_raw[first.len_utf8()..].trim_start())
+    } else {
+        (None, tail_raw)
+    };
+    if roman_raw.is_empty()
+        || !roman_raw.chars().all(|c| {
+            matches!(
+                c,
+                'Ⅰ' | 'Ⅱ' | 'Ⅲ' | 'Ⅳ' | 'Ⅴ' | 'Ⅵ' | 'Ⅶ' | 'Ⅷ' | 'I' | 'V'
+            )
+        })
+    {
+        return None;
+    }
+    let roman = canonical(roman_raw);
+    if !is_valid_roman_tier(&roman) {
+        return None;
+    }
+    let suffix = match elem_prefix {
+        Some(elem) => format!("{elem}{roman}"),
+        None => roman,
+    };
+    Some(GrandQuestTitle {
+        kind,
+        class_label,
+        suffix: Some(suffix),
+    })
+}
+
+pub(super) fn cost_checked(
+    rows: &[OcrFragment],
+    quest: &ActivityQuest,
+    entering: bool,
+) -> Result<Option<ActivityPreview>, CostReadError> {
+    let confirm = unique(rows, "任务开始", area(0.5, 0.65, 0.3, 0.2));
+    if confirm.is_none() {
+        return Ok(None);
+    }
+    let title_bounds = area(0.2, 0.10, 0.6, 0.13);
+    let expected_grand = (quest.kind == "grand")
+        .then(|| parse_grand_quest_title(&quest.title))
+        .flatten();
+    let title_matched = if let Some(ref expected) = expected_grand {
+        let mut hits = rows.iter().filter(|r| {
+            r.ocr_confidence >= 0.85
+                && r.region.x >= title_bounds.x
+                && r.region.y >= title_bounds.y
+                && r.region.x < title_bounds.x + title_bounds.w
+                && r.region.y < title_bounds.y + title_bounds.h
+                && parse_grand_quest_title(&r.text).as_ref() == Some(expected)
+        });
+        hits.next().is_some() && hits.next().is_none()
+    } else {
+        unique(rows, &quest.title, title_bounds).is_some()
+    };
+    if !title_matched {
+        let expected_title = canonical(&quest.title);
+        let title_candidates: Vec<&OcrFragment> = rows
+            .iter()
+            .filter(|r| {
+                r.ocr_confidence >= 0.85
+                    && !canonical(&r.text).is_empty()
+                    && r.region.x >= title_bounds.x
+                    && r.region.y >= title_bounds.y
+                    && r.region.x < title_bounds.x + title_bounds.w
+                    && r.region.y < title_bounds.y + title_bounds.h
+            })
+            .collect();
+        // Only treat a missing title match as a confirmed mismatch when the header
+        // uniquely and completely names a DIFFERENT valid quest. For Grand quests,
+        // compare structured (kind, class, difficulty suffix) so corrupted tiers like
+        // `V1` or `VI|` wait as Unreadable (and never falsely match `VI`) while
+        // distinct valid tiers like `VI` vs `VII` fail immediately on frame 1.
+        let confirmed_different_quest = match title_candidates.as_slice() {
+            [only] => {
+                if let Some(ref expected) = expected_grand {
+                    parse_grand_quest_title(&only.text)
+                        .is_some_and(|actual| &actual != expected)
+                } else {
+                    let cand = canonical(&only.text);
+                    only.region.x >= 0.25
+                        && only.region.w >= 0.12
+                        && !expected_title.contains(&cand)
+                }
+            }
+            _ => false,
+        };
+        let msg = "任务开始弹窗的关卡与所选活动不一致".to_string();
+        return Err(if confirmed_different_quest {
+            CostReadError::ConfirmedMismatch(msg)
+        } else {
+            CostReadError::Unreadable(msg)
+        });
+    }
+    let ap_opt = quantity(rows, "AP消耗");
+    let has_pod_label = rows.iter().any(|r| canonical(&r.text) == "风暴罐消耗");
+    let pods_opt = if has_pod_label {
+        quantity(rows, "风暴罐消耗")
+    } else if quest.kind == "grand" || quest.storm_pods > 0 {
+        None
+    } else {
+        Some(0)
+    };
+    let held_storm_pods = quantity(rows, "风暴罐持有");
+
+    // Check every positively-read cost/stock field BEFORE treating a missing
+    // sibling row as transiently unreadable, so a confirmed AP mismatch,
+    // storm-pod cost mismatch, or insufficient held stock against the confirmed
+    // entry quote always fails on frame 1 even if another row is still fading in.
+    if entering {
+        if let Some(ap) = ap_opt {
+            if ap != quest.ap {
+                return Err(CostReadError::ConfirmedMismatch(
+                    "活动入场费用与原关记录不一致，请重新定位预览".into(),
+                ));
+            }
+        }
+        if let Some(storm_pods) = pods_opt {
+            if storm_pods != quest.storm_pods {
+                return Err(CostReadError::ConfirmedMismatch(
+                    "活动入场费用与原关记录不一致，请重新定位预览".into(),
+                ));
+            }
+        }
+        if quest.storm_pods > 0 && held_storm_pods.is_some_and(|n| n < quest.storm_pods) {
+            return Err(CostReadError::ConfirmedMismatch(
+                "风暴罐数量不足或未能读取，已保留费用预览".into(),
+            ));
+        }
+    }
+
+    let ap = ap_opt.ok_or_else(|| CostReadError::Unreadable("未能核对活动入场 AP".into()))?;
+    let storm_pods = match pods_opt {
+        Some(n) => n,
+        None if has_pod_label => {
+            return Err(CostReadError::Unreadable("未能核对风暴罐费用".into()));
+        }
+        None => {
+            return Err(CostReadError::Unreadable(
+                "未能核对风暴罐费用，已保留入场预览".into(),
+            ));
+        }
+    };
+    if entering && storm_pods > 0 && held_storm_pods.is_none() {
+        return Err(CostReadError::Unreadable(
+            "风暴罐数量不足或未能读取，已保留费用预览".into(),
+        ));
+    }
+    Ok(Some(ActivityPreview {
+        ap,
+        storm_pods,
+        held_storm_pods,
+        confirm_point: confirm,
+        ..preview(quest, true)
+    }))
+}
+
+pub(super) fn cost(
+    rows: &[OcrFragment],
+    quest: &ActivityQuest,
+    entering: bool,
+) -> Result<Option<ActivityPreview>, String> {
+    cost_checked(rows, quest, entering).map_err(|e| match e {
+        CostReadError::Unreadable(msg) | CostReadError::ConfirmedMismatch(msg) => msg,
+    })
+}
+pub(super) fn row_ap(rows: &[OcrFragment], title: &str) -> Option<u32> {
+    let row = rows
+        .iter()
+        .find(|r| r.ocr_confidence >= 0.85 && canonical(&r.text) == canonical(title))?;
+    let mut values = rows
+        .iter()
+        .filter(|r| {
+            r.ocr_confidence >= 0.88
+                && r.region.y > row.region.y
+                && r.region.y < row.region.y + 0.18
+                && r.region.x < 0.78
+        })
+        .filter_map(|r| {
+            r.text
+                .replace(' ', "")
+                .strip_prefix("AP")
+                .and_then(|s| s.parse().ok())
+        });
+    let ap = values.next()?;
+    values.next().is_none().then_some(ap)
+}
+
+pub(super) fn preview(q: &ActivityQuest, dialog: bool) -> ActivityPreview {
+    ActivityPreview {
+        quest_id: q.quest_id,
+        title: q.title.clone(),
+        war: q.war.clone(),
+        ap: q.ap,
+        storm_pods: q.storm_pods,
+        confirmation_required: dialog,
+        message: if dialog {
+            "已核对活动入场费用，尚未确认".into()
+        } else {
+            "已定位活动关卡，尚未进入".into()
+        },
+        held_storm_pods: None,
+        confirm_point: None,
+    }
+}
+/// During limited events an "活动报酬 Reward" button replaces the top-right
+/// "终端" title text, so also accept bottom-right "菜单" + top-left "通知".
+pub(super) fn is_cn_terminal(
+    terminal_title: bool,
+    terminal_menu: bool,
+    top: &[OcrFragment],
+) -> bool {
+    terminal_title || (terminal_menu && unique(top, "通知", area(0., 0., 0.14, 0.12)).is_some())
+}
+
+/// Safely exit an accidental non-target pre-battle `队伍确认` screen or its
+/// centered `编制限制` notice modal (e.g. if the screen was left on a 5 AP
+/// certification quest) without ever pressing start or touching AP/SQ dialogs.
+pub(super) fn prebattle_leave_point(
+    rows: &[OcrFragment],
+    top: &[OcrFragment],
+    team_confirm_screen: bool,
+) -> Option<Point> {
+    let has_formation_restriction = unique(rows, "编制限制", area(0.32, 0.08, 0.36, 0.14))
+        .is_some()
+        || unique(rows, "编成限制", area(0.32, 0.08, 0.36, 0.14)).is_some();
+    if has_formation_restriction {
+        if let Some(close) = unique(rows, "关闭", area(0.35, 0.72, 0.30, 0.16)) {
+            return Some(close);
+        }
+    }
+    let on_team_confirm =
+        team_confirm_screen || unique(rows, "队伍确认", area(0.70, 0., 0.30, 0.12)).is_some();
+    if on_team_confirm {
+        return unique(top, "返回", area(0., 0., 0.14, 0.12));
+    }
+    None
+}
+
+/// Safely exit a benign non-target Terminal subpage (`迦勒底之门` with top-left
+/// `关闭`) back to Terminal without touching any quest or modal.
+pub(super) fn chaldea_gate_leave_point(
+    rows: &[OcrFragment],
+    top: &[OcrFragment],
+) -> Option<Point> {
+    unique(rows, "迦勒底之门", area(0.70, 0., 0.30, 0.12))?;
+    unique(top, "关闭", area(0., 0., 0.14, 0.12))
+}
+
+/// Top-left OCR is only needed to confirm event-active Terminal ("通知"),
+/// leave enhancement/pre-battle/Chaldea-Gate menus, or back out of an unrelated Grand difficulty list.
+pub(super) fn needs_top_ocr(
+    terminal_title: bool,
+    terminal_menu: bool,
+    bond: bool,
+    enhancement: bool,
+    rows: &[OcrFragment],
+    target_title: Option<&str>,
+) -> bool {
+    if (!terminal_title && terminal_menu) || bond || enhancement {
+        return true;
+    }
+    if unique(rows, "队伍确认", area(0.70, 0., 0.30, 0.12)).is_some()
+        || unique(rows, "迦勒底之门", area(0.70, 0., 0.30, 0.12)).is_some()
+    {
+        return true;
+    }
+    let grand = unique(rows, "冠位戴冠战", area(0.72, 0., 0.28, 0.12)).is_some();
+    let grand_list = grand_difficulty_list(rows);
+    if !(grand || grand_list) {
+        return false;
+    }
+    let has_cost = unique(rows, "任务开始", area(0.5, 0.65, 0.3, 0.2)).is_some();
+    let has_challenge = unique(rows, "挑战", area(0.65, 0.7, 0.3, 0.18)).is_some();
+    let has_target = target_title
+        .is_some_and(|title| unique(rows, title, area(0.47, 0.12, 0.47, 0.77)).is_some());
+    !has_cost && !has_challenge && !has_target
+}
+
+pub(in crate::commands::automation) fn read(
+    cv: &mut SidecarClient,
+    frame: Option<&Path>,
+    target_title: Option<&str>,
+) -> Result<View, String> {
+    let detected_screen = cv.detect(frame)?;
+    if detected_screen == Screen::SupportSelect {
+        return Ok(View {
+            rows: Vec::new(),
+            support: true,
+            terminal: false,
+            grand: false,
+            back: None,
+            leave: None,
+            down: None,
+            up: None,
+        });
+    }
+    let team_confirm_screen = detected_screen == Screen::TeamConfirm;
+    let probe = |cv: &mut SidecarClient, screen, key| {
+        cv.find_element_by_name(frame, screen, key)
+            .map(|m| m.found.then_some(Point::new(m.x, m.y)))
+            .map_err(|e| e.to_string())
+    };
+    let terminal_title = probe(cv, "Enhancement", "terminalTitle")?.is_some();
+    let terminal_menu = probe(cv, "Enhancement", "terminalMenu")?.is_some();
+    let bond = probe(cv, "Enhancement", "bondTitle")?.is_some();
+    let enhancement = probe(cv, "ServantEnhancement", "detect")?.is_some()
+        || probe(cv, "Enhancement", "synthesisMenuTitle")?.is_some();
+    let rows = cv
+        .ocr_activity(frame, area(0.14, 0., 0.86, 0.88), target_title)?
+        .fragments;
+    let top = if team_confirm_screen
+        || needs_top_ocr(
+            terminal_title,
+            terminal_menu,
+            bond,
+            enhancement,
+            &rows,
+            target_title,
+        ) {
+        cv.ocr_region(frame, area(0., 0., 0.14, 0.12))?.fragments
+    } else {
+        Vec::new()
+    };
+    let terminal = is_cn_terminal(terminal_title, terminal_menu, &top);
+    let grand = unique(&rows, "冠位戴冠战", area(0.72, 0., 0.28, 0.12)).is_some();
+    let back = unique(&top, "返回", area(0., 0., 0.14, 0.12))
+        .or_else(|| unique(&top, "关闭", area(0., 0., 0.14, 0.12)));
+    let leave = if bond || enhancement {
+        probe(cv, "ServantEnhancement", "backToEnhancementMenu")?.or(back)
+    } else {
+        prebattle_leave_point(&rows, &top, team_confirm_screen)
+            .or_else(|| chaldea_gate_leave_point(&rows, &top))
+    };
+    let down = if grand {
+        probe(cv, "ActivityNavigation", "grandDown")?
+    } else {
+        None
+    };
+    let up = if grand {
+        probe(cv, "ActivityNavigation", "grandUp")?
+    } else {
+        None
+    };
+    Ok(View {
+        rows,
+        support: false,
+        terminal,
+        grand,
+        back,
+        leave,
+        down,
+        up,
+    })
+}

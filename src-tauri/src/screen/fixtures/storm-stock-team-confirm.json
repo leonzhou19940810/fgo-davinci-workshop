@@ -1,0 +1,20 @@
+[
+  {
+    "ok": true,
+    "server": "CN",
+    "ocrReset": true,
+    "id": 1
+  },
+  {
+    "owned": 9,
+    "id": 2
+  },
+  {
+    "owned": 9,
+    "id": 3
+  },
+  {
+    "owned": 9,
+    "id": 4
+  }
+]

@@ -1,0 +1,1069 @@
+//! Pure label, chapter identity, map geometry and entry-cost checks.
+use super::ChapterQuestObservation;
+use crate::commands::quest_map::{ChapterMap, MapSpot};
+use crate::screen::{OcrFragment, Point, TerminalBannerBadge};
+
+pub(super) fn canonical(text: &str) -> String {
+    let normalized = text
+        .replace('Ⅰ', "I")
+        .replace('Ⅱ', "II")
+        .replace('Ⅲ', "III")
+        .replace('Ⅳ', "IV")
+        .replace('Ⅴ', "V")
+        .replace('Ⅵ', "VI")
+        .replace('Ⅶ', "VII")
+        .replace('Ⅷ', "VIII");
+    crate::commands::automation::cn_nav::canonical_alnum(&normalized)
+}
+
+/// Whole-token match so ASCII/Roman prefixes like `奏章I` or `OrdealCallI`
+/// never match `奏章II` / `奏章IV` / `OrdealCallIV`, and `LostbeltNo1` never
+/// matches `LostbeltNo10`.
+pub(super) fn contains_whole_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || haystack.is_empty() {
+        return false;
+    }
+    let needle_starts_ascii = needle
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    let needle_ends_ascii = needle
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    for (idx, _) in haystack.match_indices(needle) {
+        if needle_starts_ascii {
+            if let Some(prev) = haystack[..idx].chars().next_back() {
+                if prev.is_ascii_alphanumeric() {
+                    continue;
+                }
+            }
+        }
+        if needle_ends_ascii {
+            let after = idx + needle.len();
+            if let Some(next) = haystack[after..].chars().next() {
+                if next.is_ascii_alphanumeric() {
+                    continue;
+                }
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Return a distinctive canonical war token only when `war` uniquely identifies
+/// a single chapter. Placeholder `"-"` (平安京 307 / Traum 310) and shared
+/// `"Lostbelt No.5"` (亚特兰蒂斯 305 / 奥林波斯 306) MUST return `None` so they
+/// never match blank headers or cross-match sibling chapters.
+pub(super) fn distinctive_war_key(war: &str) -> Option<String> {
+    let key = canonical(war);
+    if key.is_empty() || key.eq_ignore_ascii_case("LostbeltNo5") {
+        None
+    } else {
+        Some(key)
+    }
+}
+
+fn chapter_exclusions(war: &str, full: &str) -> &'static [&'static str] {
+    let _ = war;
+    if full.contains("亚特兰蒂斯") || full.contains("神代巨神海洋") {
+        &["奥林波斯", "星间都市山脉"]
+    } else if full.contains("奥林波斯") || full.contains("星间都市山脉") {
+        &["亚特兰蒂斯", "神代巨神海洋"]
+    } else {
+        &[]
+    }
+}
+
+pub(super) fn spot_label(text: &str) -> String {
+    let value = canonical(text);
+    if value.is_empty() && text.chars().any(|c| matches!(c, '?' | '？')) {
+        text.chars()
+            .filter(|c| matches!(c, '?' | '？'))
+            .map(|_| '?')
+            .collect()
+    } else {
+        value
+    }
+}
+
+pub(super) fn spot_point(rows: &[OcrFragment], names: &[String]) -> Option<Point> {
+    let labels: Vec<_> = names
+        .iter()
+        .map(|s| spot_label(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut hits = rows
+        .iter()
+        .filter(|r| r.ocr_confidence >= 0.90 && labels.contains(&spot_label(&r.text)));
+    let row = hits.next()?;
+    if hits.next().is_some() {
+        return None;
+    }
+    Some(Point::new(
+        row.region.x + row.region.w / 2.,
+        row.region.y + row.region.h / 2.,
+    ))
+}
+
+/// On CN chapter maps every spot's clickable icon sits directly above its dark
+/// name plaque (~0.075 screen height up). Closely stacked spots (e.g. OC3
+/// 哈利法塔 above 喷泉广场) have the lower spot's icon/badge hitbox overlapping
+/// the upper spot's text plaque, so tapping the icon center avoids mis-opening
+/// the spot underneath.
+pub(super) fn spot_tap_point(label_center: Point) -> Point {
+    Point::new(label_center.x, (label_center.y - 0.075).max(0.12))
+}
+
+pub(super) fn unique_label(rows: &[OcrFragment], label: &str) -> Option<Point> {
+    let label = canonical(label);
+    let mut hits = rows
+        .iter()
+        .filter(|row| row.ocr_confidence >= 0.90 && canonical(&row.text) == label);
+    let row = hits.next()?;
+    hits.next().is_none().then(|| {
+        Point::new(
+            row.region.x + row.region.w * 0.5,
+            row.region.y + row.region.h * 0.5,
+        )
+    })
+}
+
+fn subtitle_for<'a>(war: &str, full: &'a str) -> &'a str {
+    let trimmed = full.trim();
+    trimmed
+        .strip_prefix(war)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+}
+
+pub(super) const ARCHIVE_MAIN_INTERLUDE: &str = "main-interlude";
+
+fn chapter_aliases(war: &str, full: &str) -> &'static [&'static str] {
+    if war.contains("圣诞节2018") || full.contains("圣诞节2018") || full.contains("冥界的圣诞快乐")
+    {
+        &["冥界的圣诞快乐", "圣诞节2018"]
+    } else if war.contains("迪拜") || full.contains("迪拜") || full.contains("幸福累计都市")
+    {
+        &["名流夏日体验", "夏日体验", "幸福累计都市"]
+    } else if war.contains("通古斯卡") || full.contains("通古斯卡") || full.contains("非灵长生存圈")
+    {
+        &["通古斯卡", "通古斯卡圣域", "非灵长生存圈"]
+    } else if full.contains("平安京") || full.contains("地狱界曼荼罗") {
+        &["地狱界曼荼罗", "平安京"]
+    } else if full.contains("Traum") || full.contains("死想显现界域") {
+        &["死想显现界域", "Traum"]
+    } else if full.contains("亚特兰蒂斯") || full.contains("神代巨神海洋") {
+        &["神代巨神海洋", "亚特兰蒂斯"]
+    } else if full.contains("奥林波斯") || full.contains("星间都市山脉") {
+        &["星间都市山脉", "奥林波斯"]
+    } else {
+        &[]
+    }
+}
+
+pub(super) fn chapter_matches(rows: &[OcrFragment], war: &str, full: &str) -> bool {
+    let header: String = rows
+        .iter()
+        .filter(|r| r.ocr_confidence >= 0.90)
+        .map(|r| canonical(&r.text))
+        .collect();
+    if header.is_empty() {
+        return false;
+    }
+    if chapter_exclusions(war, full)
+        .iter()
+        .any(|excl| contains_whole_token(&header, &canonical(excl)))
+    {
+        return false;
+    }
+    let subtitle = subtitle_for(war, full);
+    // The game can render punctuation as separate glyphs. A distinctive final
+    // place name often remains intact even when the chapter prefix is fragmented.
+    let suffix: String = canonical(subtitle)
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let place = chapter_suffix(war, full);
+    (suffix.chars().count() >= 4 && contains_whole_token(&header, &suffix))
+        || (place.chars().count() >= 4 && contains_whole_token(&header, &place))
+        || distinctive_war_key(war).is_some_and(|w| contains_whole_token(&header, &w))
+        || chapter_aliases(war, full)
+            .iter()
+            .any(|alias| contains_whole_token(&header, &canonical(alias)))
+}
+
+/// Identify Lostbelt No.7 (纳维·米克特兰), which is a 9-layer 3D vertical pit
+/// map with 9 fixed right-edge layer jump tabs (`第九层`..`第一层`, `x >= 0.86`).
+pub(super) fn is_lb7_map(map: &ChapterMap) -> bool {
+    canonical(&map.war) == canonical("Lostbelt No.7")
+        || canonical(&map.long_name).contains("纳维米克特兰")
+        || canonical(&map.long_name).contains("黄金树海纪行")
+}
+
+/// Live-verified preferred LB7 layer (`1..=9`) for each free-quest spot so
+/// `PanPlanner` jumps directly to the right depth in 1 tap before falling back
+/// across the remaining layers.
+pub(super) fn lb7_preferred_layer(spot_names: &[String]) -> Option<usize> {
+    let labels: Vec<String> = spot_names
+        .iter()
+        .map(|s| spot_label(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has = |k: &str| labels.iter().any(|l| l == &spot_label(k));
+    if has("奇科莫斯托克") || has("角形岩山") || has("贤者的隐居之所") || has("玉米地") {
+        Some(1)
+    } else if has("特拉特拉乌基") {
+        Some(2)
+    } else if has("大平原") || has("奇琴伊察") || has("卡恩的废墟") || has("坠机点") {
+        Some(3)
+    } else if has("伊斯塔乌基") {
+        Some(4)
+    } else if has("烤玉米地") || has("墨西哥城") || has("蒂卡尔遗迹") {
+        Some(5)
+    } else if has("索索亚乌基") {
+        Some(6)
+    } else if has("梅兹蒂特兰") {
+        Some(7)
+    } else if has("亚亚乌基") {
+        Some(8)
+    } else if has("卡拉克穆尔") {
+        Some(9)
+    } else {
+        None
+    }
+}
+
+/// Compute tap point for LB7 right-edge layer button `layer` (`1..=9`, where
+/// `9` is top `第九层` and `1` is bottom `第一层`). Uses OCR coordinates in the
+/// right-edge column (`x >= 0.86`) when readable, falling back to live-measured
+/// 16:9 positions (`x = 0.94`, `y = 0.178 + (9 - layer) * 0.075`).
+pub(super) fn lb7_layer_tab_point(rows: &[OcrFragment], layer: usize) -> Point {
+    const LAYER_CN: [&str; 9] = [
+        "第一层", "第二层", "第三层", "第四层", "第五层", "第六层", "第七层", "第八层", "第九层",
+    ];
+    if let Some(tag) = LAYER_CN.get(layer.saturating_sub(1)) {
+        if let Some(hit) = rows.iter().find(|r| {
+            r.ocr_confidence >= 0.85
+                && r.region.x >= 0.86
+                && canonical(&r.text).contains(tag)
+        }) {
+            return Point::new(
+                (hit.region.x + hit.region.w * 0.5).clamp(0.90, 0.97),
+                (hit.region.y + hit.region.h * 0.5).clamp(0.15, 0.81),
+            );
+        }
+    }
+    let idx_from_top = 9usize.saturating_sub(layer.clamp(1, 9));
+    Point::new(0.94, 0.178 + (idx_from_top as f64) * 0.075)
+}
+
+pub(super) fn is_sentinel_spot(spot: &MapSpot) -> bool {
+    let name_trimmed = spot.name.trim();
+    let label = spot_label(&spot.name);
+    spot.x.abs() > 90_000.0
+        || spot.y.abs() > 90_000.0
+        || (spot.aliases.is_empty()
+            && (label.is_empty()
+                || name_trimmed == "0"
+                || label.chars().all(|c| c == '?')))
+}
+
+pub(super) fn is_valid_spot_coord(x: f64, y: f64, map: &ChapterMap) -> bool {
+    x.is_finite()
+        && y.is_finite()
+        && x >= 0.0
+        && y >= 0.0
+        && x < 90_000.0
+        && y < 90_000.0
+        && (map.width == 0 || x <= map.width as f64)
+        && (map.height == 0 || y <= map.height as f64)
+}
+
+/// Evaluate whether catalog `(x, y)` coordinates represent usable 2D map pixel
+/// coordinates for directional panning. Chapters with negative/off-image or
+/// collapsed-axis coordinates (such as LB7's 3D/strata map) return `false` so
+/// panning falls back to a deterministic serpentine sweep instead of drifting
+/// along invalid vectors.
+pub(super) fn map_geometry_trust(map: &ChapterMap) -> bool {
+    if map.width == 0 || map.height == 0 {
+        return false;
+    }
+    let free_spots: Vec<&MapSpot> = map
+        .spots
+        .iter()
+        .filter(|s| !is_sentinel_spot(s) && s.quests.iter().any(|q| q.kind == "free"))
+        .collect();
+    let sample: Vec<&MapSpot> = if !free_spots.is_empty() {
+        free_spots
+    } else {
+        map.spots.iter().filter(|s| !is_sentinel_spot(s)).collect()
+    };
+    if sample.is_empty() {
+        return false;
+    }
+    if sample.iter().any(|s| !is_valid_spot_coord(s.x, s.y, map)) {
+        return false;
+    }
+    if sample.len() >= 10 {
+        let min_y = sample.iter().map(|s| s.y).fold(f64::INFINITY, f64::min);
+        let max_y = sample.iter().map(|s| s.y).fold(f64::NEG_INFINITY, f64::max);
+        if max_y - min_y < map.height as f64 * 0.15 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Fallback chapter-map identity check when bright map scenery (such as OC3's
+/// white skyscrapers) washes out the white top-right chapter title. Requires
+/// at least two distinct catalog spots with distinct canonical names (`>= 2`
+/// alphanumeric chars, excluding `???` and sentinel placeholders) recognized at
+/// high OCR confidence.
+pub(super) fn map_spots_confirm_chapter(rows: &[OcrFragment], spots: &[MapSpot]) -> bool {
+    let mut matched_spots = std::collections::HashSet::new();
+    let mut matched_labels = std::collections::HashSet::new();
+    for row in rows.iter().filter(|r| r.ocr_confidence >= 0.90) {
+        let observed = canonical(&row.text);
+        if observed.chars().count() < 2 || matched_labels.contains(&observed) {
+            continue;
+        }
+        for (idx, spot) in spots.iter().enumerate() {
+            if matched_spots.contains(&idx) || is_sentinel_spot(spot) {
+                continue;
+            }
+            let matches_spot = std::iter::once(&spot.name)
+                .chain(spot.aliases.iter())
+                .any(|name| {
+                    let expected = canonical(name);
+                    expected.chars().count() >= 2 && expected == observed
+                });
+            if matches_spot {
+                matched_spots.insert(idx);
+                matched_labels.insert(observed);
+                if matched_spots.len() >= 2 {
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn chapter_suffix(war: &str, full: &str) -> String {
+    let same_title = full.trim() == war.trim();
+    let title = subtitle_for(war, full);
+    // Catalog long names separate their place name with whitespace. Taking a
+    // fixed suffix across that boundary misses separately rendered title lines.
+    let segment = title.split_whitespace().next_back().unwrap_or(title);
+    if same_title && segment.chars().all(|c| c.is_ascii()) {
+        return String::new();
+    }
+    canonical(segment)
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+pub(super) fn archive_for(war: &str, long_name: &str) -> Option<&'static str> {
+    const MAIN_INTERLUDE_MARKERS: &[&str] = &[
+        "SE.RA.PH",
+        "深海电脑乐土",
+        "圣诞节2018",
+        "冥界的圣诞快乐",
+        "非灵长生存圈",
+        "通古斯卡",
+        "幸福累计都市",
+        "迪拜",
+        "凹型虚数怪理",
+        "幻想海沟",
+        "虚数大海战",
+        "德川回天迷宫",
+        "大奥",
+        "地狱界曼荼罗",
+        "平安京",
+        "死想显现界域",
+        "Traum",
+    ];
+    if MAIN_INTERLUDE_MARKERS
+        .iter()
+        .any(|marker| long_name.contains(marker) || war.contains(marker))
+    {
+        return Some(ARCHIVE_MAIN_INTERLUDE);
+    }
+    if war.starts_with("亚种") {
+        Some("1.5")
+    } else if war.starts_with("第") && war.contains("特异点")
+        || war == "特异点F"
+        || war == "终局特异点"
+    {
+        Some("1")
+    } else {
+        None
+    }
+}
+
+/// Optional fallback archive when a chapter can live either directly on the
+/// CN Terminal OR inside an archive menu depending on clear state / version:
+/// - 5.5 平安京 & 6.5 Traum move into `主线物语` once cleared.
+/// - Part 2 Lostbelts can be tried under `主线记录 2` if absent from Terminal.
+pub(super) fn fallback_archive_for(war: &str, long_name: &str) -> Option<&'static str> {
+    if long_name.contains("平安京")
+        || long_name.contains("地狱界曼荼罗")
+        || long_name.contains("Traum")
+        || long_name.contains("死想显现界域")
+    {
+        Some(ARCHIVE_MAIN_INTERLUDE)
+    } else if war.starts_with("Lostbelt") || long_name.contains("Lostbelt") {
+        Some("2")
+    } else {
+        None
+    }
+}
+
+pub(super) fn archive_number(rows: &[OcrFragment]) -> Option<&'static str> {
+    ["2", "1.5", "1", ARCHIVE_MAIN_INTERLUDE]
+        .into_iter()
+        .find(|number| archive_entry(rows, number).is_some())
+}
+pub(super) fn archive_entry(rows: &[OcrFragment], number: &str) -> Option<Point> {
+    if number == ARCHIVE_MAIN_INTERLUDE {
+        return rows.iter().filter(|r| r.ocr_confidence >= 0.90).find_map(|r| {
+            (canonical(&r.text) == "主线物语").then(|| {
+                let cx = r.region.x + r.region.w / 2.;
+                let cy = r.region.y + r.region.h / 2.;
+                // On Terminal the gold 主线物语 banner sits at the very bottom
+                // beside the 菜单 button (x >= 0.855); clamp tap X clear of 菜单.
+                let x = if r.region.y > 0.12 {
+                    cx.clamp(0.55, 0.80)
+                } else {
+                    cx
+                };
+                Point::new(x, cy)
+            })
+        });
+    }
+    rows.iter()
+        .filter(|r| r.ocr_confidence >= 0.9)
+        .find_map(|r| {
+            let label = r.text.replace(' ', "");
+            let direct = label == format!("主线记录{number}");
+            let split = label == "主线记录"
+                && rows.iter().any(|n| {
+                    n.ocr_confidence >= 0.9
+                        && n.text.trim() == number
+                        && (n.region.y - r.region.y).abs() < 0.035
+                });
+            (direct || split)
+                .then(|| Point::new(r.region.x + r.region.w / 2., r.region.y + r.region.h / 2.))
+        })
+}
+
+pub(super) fn header_is_empty(header: &[OcrFragment]) -> bool {
+    !header
+        .iter()
+        .any(|r| r.ocr_confidence >= 0.90 && !canonical(&r.text).is_empty())
+}
+
+/// CN's 主线物语 archive has an empty top-right header and prints a "主线物语"
+/// label above every banner card in the right-hand list (with top-left "关闭").
+pub(super) fn is_main_interlude_archive(
+    header: &[OcrFragment],
+    buttons: &[OcrFragment],
+    banners: &[OcrFragment],
+    terminal: bool,
+) -> bool {
+    if terminal || unique_label(buttons, "关闭").is_none() {
+        return false;
+    }
+    if archive_number(header) == Some(ARCHIVE_MAIN_INTERLUDE) {
+        return true;
+    }
+    header_is_empty(header)
+        && banners.iter().any(|r| {
+            r.ocr_confidence >= 0.90 && r.region.y < 0.80 && canonical(&r.text) == "主线物语"
+        })
+}
+
+pub(super) fn pick_uncompleted_main_interlude_banner(
+    rows: &[OcrFragment],
+) -> Option<(String, Point)> {
+    const KNOWN_INTERLUDE_KEYS: &[&str] = &[
+        "冥界的圣诞快乐",
+        "圣诞节2018",
+        "名流夏日体验",
+        "夏日体验",
+        "非灵长生存圈",
+        "通古斯卡圣域",
+        "通古斯卡",
+        "幸福累计都市",
+        "迪拜",
+        "深海电脑乐土",
+        "SERAPH",
+        "凹型虚数怪理",
+        "幻想海沟",
+        "虚数大海战",
+        "德川回天迷宫",
+        "大奥",
+        "牢狱塔",
+        "全信长总进击",
+    ];
+    const NOISE_PREFIXES: &[&str] = &[
+        "完成",
+        "CLEAR",
+        "主线物语",
+        "菜单",
+        "限时",
+        "消耗",
+        "举办期间",
+        "剩余",
+        "开放条件",
+        "主线记录",
+        "每日任务",
+        "幕间物语",
+        "强化任务",
+    ];
+    let completed_ys: Vec<f64> = rows
+        .iter()
+        .filter(|r| {
+            r.ocr_confidence >= 0.88
+                && matches!(canonical(&r.text).to_ascii_uppercase().as_str(), "完成" | "CLEAR")
+        })
+        .map(|r| r.region.y + r.region.h * 0.5)
+        .collect();
+    let is_completed = |cy: f64| completed_ys.iter().any(|y| (y - cy).abs() <= 0.11);
+
+    let mut visible: Vec<&OcrFragment> = rows
+        .iter()
+        .filter(|r| {
+            r.ocr_confidence >= 0.90 && r.region.y >= 0.13 && r.region.y + r.region.h < 0.845
+        })
+        .collect();
+    visible.sort_by(|a, b| a.region.y.total_cmp(&b.region.y));
+
+    let make_hit = |r: &OcrFragment| {
+        let cx = (r.region.x + r.region.w * 0.5).clamp(0.55, 0.82);
+        let cy = r.region.y + r.region.h * 0.5;
+        (r.text.trim().to_string(), Point::new(cx, cy))
+    };
+
+    for r in &visible {
+        let key = canonical(&r.text);
+        let cy = r.region.y + r.region.h * 0.5;
+        if is_completed(cy) {
+            continue;
+        }
+        if KNOWN_INTERLUDE_KEYS
+            .iter()
+            .any(|known| key.contains(known) || known.contains(key.as_str()) && key.chars().count() >= 3)
+        {
+            return Some(make_hit(r));
+        }
+    }
+
+    for r in &visible {
+        let key = canonical(&r.text);
+        let cy = r.region.y + r.region.h * 0.5;
+        if is_completed(cy)
+            || key.chars().count() < 3
+            || key.chars().all(|c| c.is_ascii())
+            || NOISE_PREFIXES.iter().any(|noise| key.starts_with(noise) || key.contains(noise))
+        {
+            continue;
+        }
+        return Some(make_hit(r));
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct BannerHit {
+    pub(super) tap: Point,
+    pub(super) header_y: Option<f64>,
+    pub(super) top_body_y: Option<f64>,
+    pub(super) bot_body_y: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BannerClearVerdict {
+    HasUnread,
+    ConfirmedCleared,
+    NeedsRecenter { upward: bool },
+    UncertainEnter,
+}
+
+pub(super) fn banner_match(rows: &[OcrFragment], war: &str, full: &str) -> Option<BannerHit> {
+    let suffix = chapter_suffix(war, full);
+    let subtitle = subtitle_for(war, full);
+    let war_key = distinctive_war_key(war);
+    let exclusions: Vec<String> = chapter_exclusions(war, full)
+        .iter()
+        .map(|s| canonical(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    // CN terminal cards can obscure the place-name line with the story badge.
+    // The other long-name segment remains useful only as an exact, confident
+    // catalog label; never accept generic Ordeal Call / a partial roman numeral.
+    let mut labels: Vec<_> = subtitle
+        .split_whitespace()
+        .map(canonical)
+        .filter(|label| label.chars().count() >= 4 && !label.chars().all(|c| c.is_ascii()))
+        .collect();
+    for alias in chapter_aliases(war, full) {
+        let canon = canonical(alias);
+        if !canon.is_empty() && !labels.contains(&canon) {
+            labels.push(canon);
+        }
+    }
+    let excluded_ys: Vec<f64> = rows
+        .iter()
+        .filter(|r| r.ocr_confidence >= 0.90)
+        .filter(|r| {
+            let v = canonical(&r.text);
+            !v.is_empty() && exclusions.iter().any(|ex| contains_whole_token(&v, ex))
+        })
+        .map(|r| r.region.y + r.region.h / 2.)
+        .collect();
+    let matched: Vec<(&OcrFragment, bool)> = rows
+        .iter()
+        .filter_map(|row| {
+            let value = canonical(&row.text);
+            if value.is_empty() || row.ocr_confidence < 0.92 || row.region.y + row.region.h >= 0.845
+            {
+                return None;
+            }
+            let cy = row.region.y + row.region.h / 2.;
+            if excluded_ys.iter().any(|ey| (ey - cy).abs() <= 0.12) {
+                return None;
+            }
+            let body_match = (!suffix.is_empty()
+                && suffix.chars().count() >= 2
+                && value.ends_with(&suffix))
+                || labels.contains(&value);
+            let war_match = war_key.as_ref().is_some_and(|w| value == *w);
+            (body_match || war_match).then_some((row, war_match && !body_match))
+        })
+        .collect();
+    let (first, _) = *matched.first()?;
+    // Two labels of the same chapter can appear inside one banner, but entries
+    // farther apart are ambiguous and must not be guessed.
+    if matched
+        .iter()
+        .skip(1)
+        .any(|(other, _)| (other.region.y - first.region.y).abs() > 0.12)
+    {
+        return None;
+    }
+    let header_y = matched
+        .iter()
+        .find(|(_, is_war_only)| *is_war_only)
+        .map(|(r, _)| r.region.y + r.region.h / 2.);
+    let body_hits: Vec<&OcrFragment> = matched
+        .iter()
+        .filter(|(_, is_war_only)| !*is_war_only)
+        .map(|(r, _)| *r)
+        .collect();
+    let top_body_y = body_hits
+        .iter()
+        .map(|r| r.region.y + r.region.h / 2.)
+        .reduce(f64::min);
+    let bot_body_y = body_hits
+        .iter()
+        .map(|r| r.region.y + r.region.h / 2.)
+        .reduce(f64::max);
+    // Prefer tapping inside the hexagonal banner body (subtitle / place-name line)
+    // rather than the small outside ASCII header caption ("Lostbelt No.1") sitting
+    // above the card. When only the outside header line matched, shift Y slightly
+    // downward into the card body while staying clear of bottom-right 菜单.
+    let tap = if let Some(body) = body_hits.first() {
+        Point::new(
+            (body.region.x + body.region.w / 2.).clamp(0.55, 0.87),
+            body.region.y + body.region.h / 2.,
+        )
+    } else {
+        Point::new(
+            (first.region.x + first.region.w / 2.).clamp(0.55, 0.82),
+            (first.region.y + first.region.h / 2. + 0.050).min(0.835),
+        )
+    };
+    Some(BannerHit {
+        tap,
+        header_y,
+        top_body_y,
+        bot_body_y,
+    })
+}
+
+#[cfg(test)]
+pub(super) fn banner_point(rows: &[OcrFragment], war: &str, full: &str) -> Option<Point> {
+    banner_match(rows, war, full).map(|hit| hit.tap)
+}
+
+/// Evaluate whether a matched CN Terminal chapter banner is proven 100% cleared
+/// (`-完成-` ribbon strictly below THIS banner + unobstructed top-right badge zone +
+/// zero unread orange circle in BOTH OpenCV badge detection and OCR).
+///
+/// Any uncertainty, occlusion, or missing CV probe falls back safely to
+/// `NeedsRecenter` (1 scroll) or `UncertainEnter` (enter chapter normally).
+pub(super) fn evaluate_banner_clear_status(
+    hit: &BannerHit,
+    banners: &[OcrFragment],
+    cv_badges: Option<&[TerminalBannerBadge]>,
+) -> BannerClearVerdict {
+    let Some(badges) = cv_badges else {
+        return BannerClearVerdict::UncertainEnter;
+    };
+    let (badge_band_min, badge_band_max, complete_min, complete_max, expected_complete_y) =
+        if let Some(hy) = hit.header_y {
+            let expected_badge_y = hy + 0.028;
+            (
+                expected_badge_y - 0.055,
+                expected_badge_y + 0.055,
+                hy + 0.135,
+                hy + 0.215,
+                hy + 0.172,
+            )
+        } else if let (Some(top_y), Some(bot_y)) = (hit.top_body_y, hit.bot_body_y) {
+            if bot_y - top_y >= 0.040 {
+                let expected_badge_y = top_y - 0.031;
+                (
+                    expected_badge_y - 0.055,
+                    expected_badge_y + 0.055,
+                    bot_y + 0.020,
+                    top_y + 0.160,
+                    top_y + 0.116,
+                )
+            } else {
+                // Single body line matched without ASCII header: could be line 1
+                // (badge at y - 0.031) or line 2 (badge at y - 0.088). Cover both
+                // conservatively so top-clipped banners (e.g. LB4 line 2 at y=0.197)
+                // trigger recentering instead of falsely assuming zero badges.
+                (
+                    top_y - 0.120,
+                    top_y + 0.025,
+                    bot_y + 0.020,
+                    top_y + 0.155,
+                    top_y + 0.116,
+                )
+            }
+        } else {
+            return BannerClearVerdict::UncertainEnter;
+        };
+
+    // 1. Check for ANY unread badge first (both CV pixel detection and OCR digits
+    // in the right-edge column). Uncleared chapters enter immediately without recentering.
+    let cv_has_unread = badges
+        .iter()
+        .any(|b| b.y >= badge_band_min && b.y <= badge_band_max);
+    let ocr_has_unread = banners.iter().any(|r| {
+        if r.ocr_confidence < 0.75 || r.region.x < 0.895 || r.region.y + r.region.h >= 0.855 {
+            return false;
+        }
+        let cy = r.region.y + r.region.h * 0.5;
+        cy >= badge_band_min
+            && cy <= badge_band_max
+            && r.text.chars().any(|c| c.is_ascii_digit())
+    });
+    if cv_has_unread || ocr_has_unread {
+        return BannerClearVerdict::HasUnread;
+    }
+
+    // 2. Require the entire badge inspection zone to sit cleanly inside the
+    // unobstructed Terminal band (below top-right HUD 0.115, above bottom-right 菜单 0.855).
+    if badge_band_min < 0.130 {
+        return BannerClearVerdict::NeedsRecenter { upward: true };
+    }
+    if badge_band_max > 0.840 {
+        return BannerClearVerdict::NeedsRecenter { upward: false };
+    }
+
+    // 3. Require positive OCR confirmation of THIS banner's own `-完成-` / `CLEAR`
+    // ribbon strictly BELOW its title line (never borrowing the banner above!).
+    let complete_found = banners.iter().any(|r| {
+        if r.ocr_confidence < 0.85 || r.region.x < 0.50 || r.region.x > 0.93 {
+            return false;
+        }
+        let cy = r.region.y + r.region.h * 0.5;
+        cy >= complete_min
+            && cy <= complete_max
+            && matches!(
+                canonical(&r.text).to_ascii_uppercase().as_str(),
+                "完成" | "CLEAR"
+            )
+    });
+    if complete_found {
+        return BannerClearVerdict::ConfirmedCleared;
+    }
+
+    // 4. If `-完成-` was not read only because this banner sits near bottom-right 菜单
+    // (e.g. LB1 / OC1 sitting at y >= 0.70), scroll once to lift it into clear view.
+    if expected_complete_y > 0.835 {
+        return BannerClearVerdict::NeedsRecenter { upward: false };
+    }
+    BannerClearVerdict::UncertainEnter
+}
+
+pub(super) fn world_header(rows: &[OcrFragment]) -> bool {
+    let words: String = rows
+        .iter()
+        .filter(|r| r.ocr_confidence >= 0.90)
+        .map(|r| canonical(&r.text))
+        .collect();
+    words.contains("OrdealCall") && !words.contains("OrdealCallI")
+}
+
+/// Resolve a unique `(x, y)` coordinate for a recognized spot name on a map.
+/// Identical-coordinate story/free duplicates collapse into one point; if a name
+/// appears at multiple distinct coordinates (e.g. `破神同盟基地`, `外围部`,
+/// `格拉纳托`), returns `None` because on-screen OCR cannot tell which copy a
+/// lone label plaque represents without an independent sibling anchor.
+pub(super) fn resolve_unique_anchor(
+    spots: &[MapSpot],
+    observed_label: &str,
+) -> Option<(f64, f64)> {
+    if observed_label.is_empty() {
+        return None;
+    }
+    let matching: Vec<&MapSpot> = spots
+        .iter()
+        .filter(|s| {
+            !is_sentinel_spot(s)
+                && std::iter::once(&s.name)
+                    .chain(s.aliases.iter())
+                    .any(|name| {
+                        let lbl = spot_label(name);
+                        !lbl.is_empty() && lbl == observed_label
+                    })
+        })
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+    let first = matching.first()?;
+    if matching
+        .iter()
+        .all(|s| (s.x - first.x).abs() <= 1.0 && (s.y - first.y).abs() <= 1.0)
+    {
+        Some((first.x, first.y))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when the chapter catalog contains two or more valid-coordinate
+/// spots sharing any of `names` at distinct map coordinates (`> 1.0` apart),
+/// meaning a lone label match on screen (or an already-open spot listing) is
+/// ambiguous and must be disambiguated via a unique sibling map anchor.
+pub(super) fn spot_name_has_distinct_coords(map: &ChapterMap, names: &[String]) -> bool {
+    let labels: Vec<_> = names
+        .iter()
+        .map(|s| spot_label(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if labels.is_empty() {
+        return false;
+    }
+    let matching: Vec<(f64, f64)> = map
+        .spots
+        .iter()
+        .filter(|s| {
+            !is_sentinel_spot(s)
+                && std::iter::once(&s.name)
+                    .chain(s.aliases.iter())
+                    .any(|name| {
+                        let lbl = spot_label(name);
+                        !lbl.is_empty() && labels.contains(&lbl)
+                    })
+        })
+        .map(|s| (s.x, s.y))
+        .collect();
+    let Some(first) = matching.first() else {
+        return false;
+    };
+    matching
+        .iter()
+        .skip(1)
+        .any(|(x, y)| ((x - first.0).powi(2) + (y - first.1).powi(2)).sqrt() > 1.0)
+}
+
+/// Locate a target spot on screen, disambiguating duplicate spot labels
+/// (whether two copies are simultaneously visible OR only one copy of a
+/// catalog-ambiguous spot name like OC4 `格拉纳托` `40509`/`40525` is on screen)
+/// using a unique sibling anchor on the same frame and calibrated map scale.
+/// Refuses to guess when no unique anchor confirms the right copy.
+pub(super) fn spot_point_disambiguated(
+    rows: &[OcrFragment],
+    names: &[String],
+    target_xy: (f64, f64),
+    map: &ChapterMap,
+    scale: (f64, f64),
+) -> Option<Point> {
+    let labels: Vec<_> = names
+        .iter()
+        .map(|s| spot_label(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let hits: Vec<Point> = rows
+        .iter()
+        .filter(|r| r.ocr_confidence >= 0.90 && labels.contains(&spot_label(&r.text)))
+        .map(|r| Point::new(r.region.x + r.region.w / 2., r.region.y + r.region.h / 2.))
+        .collect();
+    if hits.is_empty() {
+        return None;
+    }
+    let catalog_ambiguous = spot_name_has_distinct_coords(map, names);
+    if hits.len() == 1 && !catalog_ambiguous {
+        return Some(hits[0]);
+    }
+    if !map_geometry_trust(map) || !is_valid_spot_coord(target_xy.0, target_xy.1, map) {
+        return None;
+    }
+    // Find a unique non-target anchor fragment on this frame.
+    let mut label_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for r in rows.iter().filter(|r| r.ocr_confidence >= 0.92) {
+        let lbl = spot_label(&r.text);
+        if !lbl.is_empty() {
+            *label_counts.entry(lbl).or_default() += 1;
+        }
+    }
+    let anchor = rows.iter().filter(|r| r.ocr_confidence >= 0.92).find_map(|r| {
+        let lbl = spot_label(&r.text);
+        if labels.contains(&lbl) || label_counts.get(&lbl).copied().unwrap_or(0) != 1 {
+            return None;
+        }
+        let coords = resolve_unique_anchor(&map.spots, &lbl)?;
+        if !is_valid_spot_coord(coords.0, coords.1, map) {
+            return None;
+        }
+        Some((
+            Point::new(r.region.x + r.region.w / 2., r.region.y + r.region.h / 2.),
+            coords,
+        ))
+    })?;
+    let expected_screen = |xy: (f64, f64)| -> (f64, f64) {
+        (
+            anchor.0.x + (xy.0 - anchor.1.0) / scale.0,
+            anchor.0.y + (xy.1 - anchor.1.1) / scale.1,
+        )
+    };
+    let (exp_x, exp_y) = expected_screen(target_xy);
+    // Only require distance-margin separation against *far* distinct copies
+    // (projected distance >= 0.12 screen units, e.g. OC4 40509 vs 40525 or
+    // OC1 40250/40260 vs 40273 or LB5 30603/30606 vs 30607). Close co-located
+    // story/free overlays (like OC1 40208 at 54.7px / 0.063 screen units from
+    // 40273) cannot be separated by coordinates alone and are instead protected
+    // downstream by downgrading missing-quest results on ambiguous spots to
+    // `NavError::Uncertain` rather than `SpotLocked`.
+    let far_other_expected: Vec<(f64, f64)> = map
+        .spots
+        .iter()
+        .filter(|s| {
+            !is_sentinel_spot(s)
+                && is_valid_spot_coord(s.x, s.y, map)
+                && std::iter::once(&s.name)
+                    .chain(s.aliases.iter())
+                    .any(|n| labels.contains(&spot_label(n)))
+                && ((s.x - target_xy.0).powi(2) + (s.y - target_xy.1).powi(2)).sqrt() > 1.0
+        })
+        .map(|s| expected_screen((s.x, s.y)))
+        .filter(|(ox, oy)| ((ox - exp_x).powi(2) + (oy - exp_y).powi(2)).sqrt() >= 0.12)
+        .collect();
+    let mut ranked: Vec<(f64, f64, Point)> = hits
+        .iter()
+        .map(|p| {
+            let d_target = ((p.x - exp_x).powi(2) + (p.y - exp_y).powi(2)).sqrt();
+            let d_far_other = far_other_expected
+                .iter()
+                .map(|(ox, oy)| ((p.x - ox).powi(2) + (p.y - oy).powi(2)).sqrt())
+                .fold(f64::INFINITY, f64::min);
+            (d_target, d_far_other, *p)
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (best_d, best_d_far_other, best_p) = ranked[0];
+    if best_d > 0.18 || best_d + 0.08 > best_d_far_other {
+        return None;
+    }
+    if let Some((second_d, _, _)) = ranked.get(1) {
+        if second_d - best_d < 0.08 {
+            return None;
+        }
+    }
+    Some(best_p)
+}
+
+// Use catalog geometry only to pan. A tap still requires an exact on-screen label.
+pub(super) fn map_drag_scaled(
+    rows: &[OcrFragment],
+    spots: &[MapSpot],
+    target: (f64, f64),
+    scale: (f64, f64),
+) -> Option<((f64, f64), String, Point)> {
+    let mut label_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for r in rows.iter().filter(|r| r.ocr_confidence >= 0.92) {
+        let lbl = spot_label(&r.text);
+        if !lbl.is_empty() {
+            *label_counts.entry(lbl).or_default() += 1;
+        }
+    }
+    for row in rows.iter().filter(|r| r.ocr_confidence >= 0.92) {
+        let lbl = spot_label(&row.text);
+        if label_counts.get(&lbl).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        let Some(anchor) = resolve_unique_anchor(spots, &lbl) else {
+            continue;
+        };
+        let dx = target.0 - anchor.0;
+        let dy = target.1 - anchor.1;
+        if !dx.is_finite() || !dy.is_finite() || dx.abs().max(dy.abs()) > 20000. {
+            continue;
+        }
+        let screen_pt = Point::new(
+            row.region.x + row.region.w * 0.5,
+            row.region.y + row.region.h * 0.5,
+        );
+        let offset_x = screen_pt.x - 0.5 + dx / scale.0;
+        let offset_y = screen_pt.y - 0.45 + dy / scale.1;
+        // If already near the center, the corresponding node may still be locked.
+        if offset_x.abs() < 0.12 && offset_y.abs() < 0.12 {
+            continue;
+        }
+        return Some((
+            (-offset_x.clamp(-0.20, 0.20), -offset_y.clamp(-0.30, 0.30)),
+            lbl,
+            screen_pt,
+        ));
+    }
+    None
+}
+
+pub(super) fn validate_free_entry(view: &ChapterQuestObservation) -> Result<(), String> {
+    if view.ap != Some(0) {
+        return Err("当前关卡未确认 0 AP，已暂停，请核对优惠或刷新进度".into());
+    }
+    if view.reward_claimed != Some(false) || view.first_clear_crystal != Some(true) {
+        return Err("当前关卡未确认尚有首通圣晶石，已暂停，请重新核对进度".into());
+    }
+    let remaining = view
+        .progress
+        .zip(view.total)
+        .and_then(|(progress, total)| (progress <= total).then_some(total - progress));
+    if remaining.is_none_or(|n| n == 0) {
+        return Err("未读清剩余首通阶段，已暂停，请重新核对进度".into());
+    }
+    Ok(())
+}

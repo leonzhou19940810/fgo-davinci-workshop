@@ -27,7 +27,7 @@ jobs:
       pull-requests: read
     outputs:
       rust: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || steps.filter.outputs.rust == 'true' || steps.filter.outputs.unknown == 'true' }}
-      scripts: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || steps.filter.outputs.scripts == 'true' || steps.filter.outputs.release_skill == 'true' || steps.filter.outputs.unknown == 'true' }}
+      scripts: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || steps.filter.outputs.scripts == 'true' || steps.filter.outputs.invariants_docs == 'true' || steps.filter.outputs.release_skill == 'true' || steps.filter.outputs.unknown == 'true' }}
     steps:
       - uses: actions/checkout@v4
         if: github.event_name == 'push'
@@ -59,6 +59,8 @@ jobs:
               - '.github/workflows/rust.yml'
               - '!**/*.md'
               - '!**/{LICENSE,NOTICE}{,.*}'
+            invariants_docs:
+              - 'docs/bug-invariants.md'
             release_skill:
               - '.codex/skills/mash-release-app/SKILL.md'
             unknown:
@@ -130,6 +132,38 @@ jobs:
         shell: bash
         run: pnpm test:scripts
 
+  invariants:
+    name: Bug-fix invariants gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify bug-fix invariant ledger and commit range
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+          MG_BASE: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD: ${{ github.event.merge_group.head_sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE" ] && [ -n "$PR_HEAD" ] && [ "$PR_BASE" != "$PR_HEAD" ]; then
+            node scripts/shared/check-fix-invariants.mjs --check-range "${PR_BASE}..${PR_HEAD}"
+          elif [ "$EVENT_NAME" = "merge_group" ] && [ -n "$MG_BASE" ] && [ -n "$MG_HEAD" ] && [ "$MG_BASE" != "$MG_HEAD" ]; then
+            node scripts/shared/check-fix-invariants.mjs --check-range "${MG_BASE}..${MG_HEAD}"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && [ "$PUSH_BEFORE" != "$PUSH_AFTER" ]; then
+            node scripts/shared/check-fix-invariants.mjs --check-range "${PUSH_BEFORE}..${PUSH_AFTER}"
+          else
+            node scripts/shared/check-fix-invariants.mjs
+          fi
+
   installer:
     name: Windows installer (manual)
     needs: [changes, test, scripts]
@@ -166,7 +200,7 @@ jobs:
   result:
     name: Rust result
     if: always()
-    needs: [changes, test, scripts, installer]
+    needs: [changes, test, scripts, invariants, installer]
     runs-on: ubuntu-latest
     steps:
       - name: Check selected jobs
@@ -177,6 +211,7 @@ jobs:
           TEST_EXPECTED: ${{ needs.changes.outputs.rust == 'true' && 'success' || 'skipped' }}
           SCRIPTS_RESULT: ${{ needs.scripts.result }}
           SCRIPTS_EXPECTED: ${{ needs.changes.outputs.scripts == 'true' && 'success' || 'skipped' }}
+          INVARIANTS_RESULT: ${{ needs.invariants.result }}
           INSTALLER_RESULT: ${{ needs.installer.result }}
           INSTALLER_EXPECTED: ${{ github.event_name == 'workflow_dispatch' && inputs.build_installer && 'success' || 'skipped' }}
         run: |
@@ -184,4 +219,5 @@ jobs:
           test "$CHANGES_RESULT" = success
           test "$TEST_RESULT" = "$TEST_EXPECTED"
           test "$SCRIPTS_RESULT" = "$SCRIPTS_EXPECTED"
+          test "$INVARIANTS_RESULT" = success
           test "$INSTALLER_RESULT" = "$INSTALLER_EXPECTED"

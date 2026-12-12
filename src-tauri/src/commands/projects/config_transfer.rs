@@ -8,11 +8,26 @@ use super::*;
 #[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExportableConfigSummary {
-    id: String,
-    name: String,
-    advanced_mode: bool,
-    battle_scene_count: usize,
-    advanced_battle_scene_count: usize,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) advanced_mode: bool,
+    pub(crate) battle_scene_count: usize,
+    pub(crate) advanced_battle_scene_count: usize,
+}
+
+#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExportableConfigSection {
+    pub(crate) group_id: Option<String>,
+    pub(crate) name: String,
+    pub(crate) configs: Vec<ExportableConfigSummary>,
+}
+
+#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExportableConfigs {
+    pub(crate) sections: Vec<ExportableConfigSection>,
+    pub(crate) catalog_warning: Option<String>,
 }
 
 #[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
@@ -167,22 +182,63 @@ pub(crate) fn write_advanced_battle_scenes_to_root(
     write_json_atomic(&path, &scenes, "高级指令配置")
 }
 
-pub(crate) fn exportable_config_summaries_from_root(
-    root: &Path,
-) -> Result<Vec<ExportableConfigSummary>, String> {
+pub(crate) fn exportable_configs_from_root(root: &Path) -> Result<ExportableConfigs, String> {
     let projects = read_projects_from_path(&root.join("projects.json"))?;
-    let mut summaries = Vec::with_capacity(projects.len());
-    for project in projects {
-        summaries.push(ExportableConfigSummary {
-            battle_scene_count: load_battle_scenes_from_root(root, &project.id)?.len(),
-            advanced_battle_scene_count: load_advanced_battle_scenes_from_root(root, &project.id)?
+    let (catalog, catalog_warning) = match super::read_project_catalog_from_path(
+        &root.join("project_catalog.json"),
+        &projects,
+    ) {
+        Ok(catalog) => (catalog, None),
+        Err(error) => (
+            super::normalize_project_catalog(ProjectCatalog::default(), &projects),
+            Some(format!("队伍分组读取失败，已暂按未分组显示。{error}")),
+        ),
+    };
+
+    let mut summaries_by_id = std::collections::HashMap::with_capacity(projects.len());
+    for project in &projects {
+        summaries_by_id.insert(
+            project.id.clone(),
+            ExportableConfigSummary {
+                battle_scene_count: load_battle_scenes_from_root(root, &project.id)?.len(),
+                advanced_battle_scene_count: load_advanced_battle_scenes_from_root(
+                    root,
+                    &project.id,
+                )?
                 .len(),
-            id: project.id,
-            name: project.name,
-            advanced_mode: project.advanced_mode,
-        });
+                id: project.id.clone(),
+                name: project.name.clone(),
+                advanced_mode: project.advanced_mode,
+            },
+        );
     }
-    Ok(summaries)
+
+    let mut sections = Vec::with_capacity(catalog.groups.len() + 1);
+    sections.push(ExportableConfigSection {
+        group_id: None,
+        name: "未分组".to_string(),
+        configs: catalog
+            .ungrouped_project_ids
+            .into_iter()
+            .filter_map(|project_id| summaries_by_id.remove(&project_id))
+            .collect(),
+    });
+    sections.extend(catalog.groups.into_iter().map(|group| {
+        ExportableConfigSection {
+            group_id: Some(group.id),
+            name: group.name,
+            configs: group
+                .project_ids
+                .into_iter()
+                .filter_map(|project_id| summaries_by_id.remove(&project_id))
+                .collect(),
+        }
+    }));
+
+    Ok(ExportableConfigs {
+        sections,
+        catalog_warning,
+    })
 }
 
 pub(crate) fn current_export_timestamp() -> String {
@@ -360,6 +416,36 @@ pub(crate) fn parse_config_import_from_bytes(
     Ok(ParsedConfigImport { valid, invalid })
 }
 
+#[cfg(test)]
+#[test]
+fn owned_grand_slots_round_trip_through_saved_projects_and_config_packages() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("projects.json");
+    fs::write(&path, r#"[{"id":"team","name":"队伍","slots":[{"id":"owned","type":"servant","servantId":1,"craftEssenceId":10}]}]"#).unwrap();
+    let mut projects = read_projects_from_path(&path).unwrap();
+    let slot = &mut projects[0].slots[0];
+    assert!(!slot.owned_grand_mode);
+    assert_eq!(slot.owned_grand_bond_craft_essence_id, None);
+    assert_eq!(slot.owned_grand_craft_essence_id, None);
+    assert_eq!(slot.craft_essence_id, Some(10));
+
+    slot.owned_grand_mode = true;
+    slot.owned_grand_bond_craft_essence_id = Some(20);
+    slot.owned_grand_craft_essence_id = Some(30);
+    write_projects_to_path(&path, &projects).unwrap();
+    let package = export_package_for_project_ids(root, &["team".into()]).unwrap();
+    let zip = root.join("config.zip");
+    write_config_package_zip(&package, &zip).unwrap();
+    let imported = parse_config_import_from_bytes(&read_config_package_bytes(&zip).unwrap(), &[])
+        .unwrap();
+    let slot = &imported.valid[0].entry.project.slots[0];
+    assert!(slot.owned_grand_mode);
+    assert_eq!(slot.craft_essence_id, Some(10));
+    assert_eq!(slot.owned_grand_bond_craft_essence_id, Some(20));
+    assert_eq!(slot.owned_grand_craft_essence_id, Some(30));
+}
+
 pub(crate) fn unique_import_name(source_name: &str, existing_names: &[String]) -> String {
     let base = format!("{source_name}（导入）");
     if !existing_names.iter().any(|name| name == &base) {
@@ -450,11 +536,9 @@ pub(crate) fn import_configurations_from_path(
 }
 
 #[tauri::command]
-pub(crate) fn list_exportable_configs(
-    app: crate::ProfileApp,
-) -> Result<Vec<ExportableConfigSummary>, String> {
+pub(crate) fn list_exportable_configs(app: crate::ProfileApp) -> Result<ExportableConfigs, String> {
     let _guard = app.state::<ProjectStoreLock>().inner().lock()?;
-    exportable_config_summaries_from_root(&profile_data_dir(&app))
+    exportable_configs_from_root(&profile_data_dir(&app))
 }
 
 #[tauri::command]

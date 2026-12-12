@@ -20,6 +20,7 @@ type Pending = { draft: Extract<PrepDraft, { step: "target" | "skillSelection" |
 
 interface Props {
   enabled: boolean;
+  inlineTargets?: boolean;
   actionCount: number;
   usedSkills?: PreparationSkillUsage;
   members: PartyMember[];
@@ -41,7 +42,7 @@ function memberKey(member: PartyMember | undefined, index: number) {
 }
 
 /** Alternative entry layout using the same action builders and metadata as guided entry. */
-export function SimplePreparationPanel({ enabled, actionCount, usedSkills, members, faces, skillIcons, mysticCode, gender, disableAutoSkillTargetRecognition, skillTargetStatus, skillSelection, isSkillLoading, disabled = false, onAction, children }: Props) {
+export function SimplePreparationPanel({ enabled, inlineTargets = false, actionCount, usedSkills, members, faces, skillIcons, mysticCode, gender, disableAutoSkillTargetRecognition, skillTargetStatus, skillSelection, isSkillLoading, disabled = false, onAction, children }: Props) {
   const [targetKey, setTargetKey] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [pending, setPending] = useState<Pending | null>(null);
@@ -50,6 +51,7 @@ export function SimplePreparationPanel({ enabled, actionCount, usedSkills, membe
   const previousActionCount = useRef(actionCount);
   const enemyTargetDraft = useRef<HTMLDivElement>(null);
   const enemyTargetOpen = pending?.draft.step === "target" && pending.draft.source === "enemyTarget";
+  const inlineDraftOpen = pending != null && (enemyTargetOpen || inlineTargets);
   const closeDraft = useCallback(() => {
     setPending(null);
   }, []);
@@ -72,14 +74,14 @@ export function SimplePreparationPanel({ enabled, actionCount, usedSkills, membe
     }
   }, [actionCount, enabled]);
   useEffect(() => {
-    if (!enemyTargetOpen) return;
+    if (!inlineDraftOpen) return;
     enemyTargetDraft.current?.scrollIntoView({ block: "end" });
     const cancel = (event: KeyboardEvent) => {
       if (event.key === "Escape") { event.preventDefault(); closeDraft(); }
     };
     document.addEventListener("keydown", cancel);
     return () => document.removeEventListener("keydown", cancel);
-  }, [enemyTargetOpen, closeDraft]);
+  }, [inlineDraftOpen, closeDraft]);
   if (!enabled) return <>{children}</>;
 
   const selectedIndex = members.slice(0, 3).findIndex((m, i) => memberKey(m, i) === targetKey && m.servant);
@@ -94,7 +96,27 @@ export function SimplePreparationPanel({ enabled, actionCount, usedSkills, membe
     if (!disabled) applyResult(startPreparationSkill(context, source, skill, selectedTarget), selectedTarget);
   };
   const locked = disabled || pending != null;
-  return <div className={`simple-preparation${expanded ? " is-expanded" : ""}`}>
+  const pendingTitle = pending?.draft.step === "orderChange" ? "选择换人从者" : pending?.draft.step === "skillSelection" ? "选择技能选项" : pending?.draft.source === "commandSpell" ? "选择令咒目标" : "选择技能目标";
+  const pendingHint = pending?.draft.step === "orderChange" ? (pending.draft.front == null ? "选择前排从者" : "选择后排从者") : pending?.draft.step === "target" && pending.draft.source !== "commandSpell" ? "该技能需要指定目标，请选择一名从者。" : "选择后添加到当前回合";
+  const targetChoices = <Flex wrap="wrap" gap="2" mt="3">
+    {pending?.draft.step === "skillSelection" ? pending.draft.options.map(option => <Button key={option.index} disabled={disabled} onClick={() => { if (pending.draft.step === "skillSelection") applyResult(selectPreparationSkillOption(context, pending.draft, option, pending.target), pending.target); }}>{option.label}</Button>)
+      : pending && members.map((member, index) => {
+        const draft = pending.draft;
+        const orderChange = draft.step === "orderChange";
+        if (!orderChange && index >= 3) return null;
+        const front = orderChange ? draft.front : null;
+        const selectable = !orderChange || (front == null ? index < 3 : index >= 3);
+        return <ServantChoice key={index} servant={member.servant} index={index} src={member.servant ? faces[member.servant.variantKey] : null} isSupport={member.isSupport} selected={front === `servant_${index + 1}`} disabled={disabled || !selectable}
+          onClick={() => {
+            const slot = `servant_${index + 1}` as PartySlot;
+            if (orderChange) {
+              if (front == null) setPending({ ...pending, draft: { ...draft, front: slot } });
+              else { const action = makeOrderChangeAction(draft, slot, members); if (action) commit(action); }
+            } else if (draft.step === "target") commit(makePreparationAction(draft, slot, members));
+          }} />;
+      })}
+  </Flex>;
+  return <div className={`simple-preparation${expanded ? " is-expanded" : ""}${inlineTargets ? " has-inline-targets" : ""}`}>
     <div className="simple-preparation-menu">
       <DropdownMenu.Root>
         <DropdownMenu.Trigger disabled={locked}>
@@ -148,6 +170,10 @@ export function SimplePreparationPanel({ enabled, actionCount, usedSkills, membe
         </div>;
       })}
     </div>
+    {inlineTargets && pending && !enemyTargetOpen && <div ref={enemyTargetDraft} className="command-inline-draft simple-target-draft" role="group" aria-label={pendingTitle}>
+      <CommandDraftHeading title={pendingTitle} hint={pendingHint} onCancel={closeDraft} />
+      {targetChoices}
+    </div>}
     <div className="simple-preparation-sequence">
       <button type="button" className="simple-preview-divider" aria-label={expanded ? "恢复技能设置" : "展开配置预览"} aria-expanded={expanded} disabled={locked}
         onClick={() => setExpanded(value => !value)}><span aria-hidden="true">{expanded ? <ChevronDownIcon /> : <ChevronUpIcon />}</span></button>
@@ -163,28 +189,11 @@ export function SimplePreparationPanel({ enabled, actionCount, usedSkills, membe
         )}
       </div>
     </div>
-    <Dialog.Root open={pending != null && !enemyTargetOpen} onOpenChange={open => { if (!open) closeDraft(); }}>
+    <Dialog.Root open={!inlineTargets && pending != null && !enemyTargetOpen} onOpenChange={open => { if (!open) closeDraft(); }}>
       <Dialog.Content maxWidth="780px" className="simple-preparation-dialog">
-        <Dialog.Title>{pending?.draft.step === "orderChange" ? "选择换人从者" : pending?.draft.step === "skillSelection" ? "选择技能选项" : pending?.draft.source === "commandSpell" ? "选择令咒目标" : "选择技能目标"}</Dialog.Title>
-        <Dialog.Description size="2" color="gray">{pending?.draft.step === "orderChange" ? (pending.draft.front == null ? "选择前排从者" : "选择后排从者") : pending?.draft.step === "target" && pending.draft.source !== "commandSpell" ? "该技能需要指定目标，请选择一名从者。" : "选择后添加到当前回合"}</Dialog.Description>
-        <Flex wrap="wrap" gap="2" mt="4">
-          {pending?.draft.step === "skillSelection" ? pending.draft.options.map(option => <Button key={option.index} disabled={disabled} onClick={() => { if (pending.draft.step === "skillSelection") applyResult(selectPreparationSkillOption(context, pending.draft, option, pending.target), pending.target); }}>{option.label}</Button>)
-            : pending && members.map((member, index) => {
-              const draft = pending.draft;
-              const orderChange = draft.step === "orderChange";
-              if (!orderChange && index >= 3) return null;
-              const front = orderChange ? draft.front : null;
-              const selectable = !orderChange || (front == null ? index < 3 : index >= 3);
-              return <ServantChoice key={index} servant={member.servant} index={index} src={member.servant ? faces[member.servant.variantKey] : null} isSupport={member.isSupport} selected={front === `servant_${index + 1}`} disabled={disabled || !selectable}
-                onClick={() => {
-                  const slot = `servant_${index + 1}` as PartySlot;
-                  if (orderChange) {
-                    if (front == null) setPending({ ...pending, draft: { ...draft, front: slot } });
-                    else { const action = makeOrderChangeAction(draft, slot, members); if (action) commit(action); }
-                  } else if (draft.step === "target") commit(makePreparationAction(draft, slot, members));
-                }} />;
-            })}
-        </Flex>
+        <Dialog.Title>{pendingTitle}</Dialog.Title>
+        <Dialog.Description size="2" color="gray">{pendingHint}</Dialog.Description>
+        {targetChoices}
         <Flex justify="end" mt="4"><Dialog.Close><Button variant="soft" color="gray">取消</Button></Dialog.Close></Flex>
       </Dialog.Content>
     </Dialog.Root>

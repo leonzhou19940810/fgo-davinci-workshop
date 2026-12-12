@@ -1,0 +1,89 @@
+
+.battle-log-drawer {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 70px;
+  z-index: 3;
+  height: min(42vh, 320px);
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--gray-6);
+  border-radius: 12px 12px 0 0;
+  background: var(--gray-1);
+  box-shadow: 0 -18px 42px rgba(15, 23, 42, 0.16);
+  overflow: hidden;
+}
+
+.battle-log-drawer-header {
+  flex-shrink: 0;
+  padding: 10px 12px 10px 16px;
+  border-bottom: 1px solid var(--gray-5);
+}
+
+.battle-log {
+  flex: 1;
+  min-height: 0;
+  max-height: 100%;
+  overflow-y: auto;
+  background: var(--gray-2);
+  padding: 10px 14px;
+  font-family: "SF Mono", "Fira Code", "Cascadia Code", monospace;
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.battle-log-placeholder {
+  color: var(--gray-9);
+}
+
+.battle-log-entry {
+  display: flex;
+  gap: 10px;
+}
+
+.battle-log-time {
+  color: var(--gray-9);
+  flex-shrink: 0;
+}
+
+.battle-log-msg {
+  color: var(--gray-12);
+  word-break: break-all;
+}
+
+.enhancement-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--gray-6);
+  background: var(--gray-2);
+  border-radius: var(--radius-2);
+}
+
+.enhancement-servant-trigger {
+  width: 100%;
+  text-align: left;
+  justify-content: space-between;
+}
+
+@media (max-width: 720px) {
+  .battle-page {
+    padding: 12px;
+  }
+
+  .battle-recovery-cards {
+    grid-template-columns: 1fr;
+  }
+
+  .battle-footer {
+    align-items: stretch;
+  }
+
+  .battle-log-drawer {
+    left: 12px;
+    right: 12px;
+    bottom: 82px;
+  }
+}

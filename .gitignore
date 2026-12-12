@@ -33,10 +33,10 @@ src-tauri/binaries/
 src-tauri/resources/mash-cv-code/
 
 # Local digit-classifier training data and runs
-sidecar/cv-code/training/digit_classifier/.venv/
-sidecar/cv-code/training/digit_classifier/.pytest_cache/
-sidecar/cv-code/training/digit_classifier/data/
-sidecar/cv-code/training/digit_classifier/runs/
+tools/cv-training/digit_classifier/.venv/
+tools/cv-training/digit_classifier/.pytest_cache/
+tools/cv-training/digit_classifier/data/
+tools/cv-training/digit_classifier/runs/
 
 # Editor directories and files
 .vscode/*
@@ -54,3 +54,6 @@ sidecar/cv-code/training/digit_classifier/runs/
 
 # Mise
 .mise.toml
+
+# Codex
+.codex/environments/

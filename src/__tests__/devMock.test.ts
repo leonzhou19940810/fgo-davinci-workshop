@@ -16,6 +16,40 @@ it("returns an empty packet capture index without a default record and rejects m
   await expect(invokeDevMock("select_packet_capture_record", { recordId: "missing" })).rejects.toThrow("抓包记录不存在");
 });
 
+it("clears the support servant and identity filters while preserving all equipment", async () => {
+  const created = await invokeDevMock<Project>("create_project", { name: "不限助战测试" });
+  const configured: Project = {
+    ...created,
+    supportServantId: 1, supportServantVariantKey: "1:1",
+    supportServantLevelMin: 120, supportNoblePhantasmLevelMin: 5,
+    supportStarMapScoreMin: 40, supportGrandStarMapScoreMin: 20,
+    supportSkillLevelMins: [10, 10, 10], supportAppendSkillLevelMins: [10, 10, 10, 10, 10],
+    supportGrandMode: true, supportGrandCraftEssenceIds: [1, 2, 3],
+    supportGrandCraftEssenceIdLists: [[1, 4], [2], [3, 5]],
+    supportGrandCraftEssenceMlbRequired: [false, true, false], supportGrandBondCeMode: "bondNp",
+    slots: created.slots.map((slot, index) => ({
+      ...slot, servantId: index === 0 || slot.type === "support" ? 1 : null,
+      servantVariantKey: index === 0 || slot.type === "support" ? "1:1" : null, craftEssenceId: 1,
+      craftEssenceIds: [1, 4], craftEssenceMultiSelect: true, craftEssenceMlbRequired: false,
+    })),
+  };
+  try {
+    await invokeDevMock("update_project", { project: configured });
+    const saved = await invokeDevMock<Project>("clear_support_servant", { projectId: created.id });
+    expect(saved).toEqual({
+      ...configured, supportServantId: null, supportServantVariantKey: null,
+      supportServantLevelMin: null, supportNoblePhantasmLevelMin: null,
+      supportStarMapScoreMin: null, supportGrandStarMapScoreMin: null,
+      supportSkillLevelMins: [null, null, null], supportAppendSkillLevelMins: [null, null, null, null, null],
+      slots: configured.slots.map(slot => slot.type === "support" ? { ...slot, servantId: null, servantVariantKey: null } : slot),
+    });
+    const listed = await invokeDevMock<Project[]>("list_projects");
+    expect(listed.find(project => project.id === created.id)).toEqual(saved);
+  } finally {
+    await invokeDevMock("delete_project", { id: created.id });
+  }
+});
+
 describe("invokeDevMock manual ADB connections", () => {
   it.each(["1e3", "0x15b3", "0", "65536"])("rejects invalid port %s", async (port) => {
     await expect(invokeDevMock("connect_adb_device", { host: "android.local", port }))

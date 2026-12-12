@@ -1,5 +1,6 @@
 //! Shared process and stream lifecycle for Debug CV commands.
 
+use crate::sync_util::MutexExt;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -19,7 +20,6 @@ use crate::runner::{RunnerHandle, RunnerState};
 use crate::screen::SidecarClient;
 use crate::{
     profile_data_dir, resolve_cv_config_paths, resolve_scrcpy_jar, resolve_template_dirs, Server,
-    STREAM_BIT_RATE, STREAM_MAX_FPS, STREAM_MAX_SIZE,
 };
 
 // ---------------------------------------------------------------------------
@@ -31,6 +31,10 @@ pub struct DebugSidecar(pub Arc<Mutex<Option<SidecarClient>>>);
 impl DebugSidecar {
     pub fn new() -> Self {
         Self(Arc::new(Mutex::new(None)))
+    }
+
+    pub(crate) fn schedule_idle_hibernation(&self) {
+        crate::screen::arm_idle_hibernation(&self.0, crate::screen::DEFAULT_SIDECAR_IDLE_TIMEOUT);
     }
 }
 
@@ -75,7 +79,7 @@ pub(super) fn debug_image_path(app: &crate::ProfileApp) -> PathBuf {
 }
 
 pub(super) fn current_server(server_state: &Mutex<Server>) -> Server {
-    *server_state.lock().unwrap()
+    *server_state.lock_or_recover()
 }
 
 pub(crate) fn ensure_debug_sidecar(
@@ -83,7 +87,7 @@ pub(crate) fn ensure_debug_sidecar(
     debug_state: &DebugSidecar,
     server: Server,
 ) -> Result<(), String> {
-    let mut guard = debug_state.0.lock().unwrap();
+    let mut guard = debug_state.0.lock_or_recover();
     if guard.as_ref().is_some_and(|client| !client.is_healthy()) {
         *guard = None;
     }
@@ -117,6 +121,8 @@ pub(crate) fn ensure_debug_sidecar(
         eprintln!("[debug] sidecar ready");
         *guard = Some(client);
     }
+    drop(guard);
+    debug_state.schedule_idle_hibernation();
     Ok(())
 }
 
@@ -127,9 +133,20 @@ pub(super) fn ensure_debug_stream(
     server: Server,
     adb_dev: &adb::Adb,
 ) -> Result<(), String> {
+    struct RearmIdleOnDrop<'a>(&'a DebugSidecar);
+    impl Drop for RearmIdleOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.schedule_idle_hibernation();
+        }
+    }
+    // Always re-arm 3-minute idle hibernation if this function returns with a
+    // healthy, stream-less client in cache (for example after stopping a stale
+    // stream whose reconnect attempt failed). No-op when a live stream is active.
+    let _rearm = RearmIdleOnDrop(debug_state);
+
     ensure_debug_sidecar(app, debug_state, server)?;
 
-    let mut guard = debug_state.0.lock().unwrap();
+    let mut guard = debug_state.0.lock_or_recover();
     let client = guard
         .as_mut()
         .ok_or_else(|| "debug sidecar not initialized".to_string())?;
@@ -161,13 +178,7 @@ pub(super) fn ensure_debug_stream(
         adb_dev.serial().unwrap_or("<auto>"),
         jar.display()
     );
-    let (w, h) = client.start_stream(
-        adb_dev,
-        &jar,
-        STREAM_MAX_SIZE,
-        STREAM_BIT_RATE,
-        STREAM_MAX_FPS,
-    )?;
+    let (w, h) = client.start_stream(app, adb_dev, &jar, None)?;
     eprintln!("[debug] scrcpy stream started: {w}x{h}");
     validate_stream_resolution(app, client, adb_dev, (w, h))?;
     Ok(())
@@ -181,8 +192,7 @@ pub(super) fn ensure_debug_stream_for_current_device(
 ) -> Result<(), String> {
     let _work = app.state::<ProfileWork>().reserve_io()?;
     let selected_adb_serial = adb_settings_state
-        .lock()
-        .unwrap()
+        .lock_or_recover()
         .selected_adb_serial
         .clone();
     let server = current_server(server_state);
@@ -194,8 +204,7 @@ pub(super) fn ensure_debug_stream_for_current_device(
 pub(super) fn debug_stream_status(debug_state: &DebugSidecar) -> DebugStreamStatus {
     let screen_size = debug_state
         .0
-        .lock()
-        .unwrap()
+        .lock_or_recover()
         .as_ref()
         .and_then(|client| client.stream_size())
         .map(|(w, h)| DebugScreenSize { w, h });
@@ -214,32 +223,32 @@ pub(super) fn require_automation_idle(
     ce_enhancement_handle_state: &Mutex<CraftEssenceEnhancementRunnerHandle>,
     friend_point_summon_handle_state: &Mutex<FriendPointSummonRunnerHandle>,
 ) -> Result<(), String> {
-    let handle = handle_state.lock().unwrap();
-    let state = handle.current.state.lock().unwrap().clone();
+    let handle = handle_state.lock_or_recover();
+    let state = handle.current.state.lock_or_recover().clone();
     if matches!(
         state,
         RunnerState::Starting | RunnerState::Running | RunnerState::Paused
     ) {
         return Err("自动化正在运行中，请先停止后再使用调试功能".into());
     }
-    let handle = enhancement_handle_state.lock().unwrap();
-    let state = handle.state.lock().unwrap().clone();
+    let handle = enhancement_handle_state.lock_or_recover();
+    let state = handle.state.lock_or_recover().clone();
     if matches!(
         state,
         EnhancementRunnerState::Starting | EnhancementRunnerState::Running
     ) {
         return Err("强化自动化正在运行中，请先停止后再使用调试功能".into());
     }
-    let handle = ce_enhancement_handle_state.lock().unwrap();
-    let state = handle.state.lock().unwrap().clone();
+    let handle = ce_enhancement_handle_state.lock_or_recover();
+    let state = handle.state.lock_or_recover().clone();
     if matches!(
         state,
         CraftEssenceEnhancementRunnerState::Starting | CraftEssenceEnhancementRunnerState::Running
     ) {
         return Err("概念礼装强化自动化正在运行中，请先停止后再使用调试功能".into());
     }
-    let handle = friend_point_summon_handle_state.lock().unwrap();
-    let state = handle.state.lock().unwrap().clone();
+    let handle = friend_point_summon_handle_state.lock_or_recover();
+    let state = handle.state.lock_or_recover().clone();
     if matches!(
         state,
         FriendPointSummonRunnerState::Starting | FriendPointSummonRunnerState::Running

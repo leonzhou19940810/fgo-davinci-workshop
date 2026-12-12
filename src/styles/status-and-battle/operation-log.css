@@ -1,0 +1,270 @@
+
+.operation-log-panel {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  z-index: 8;
+  height: 50vh;
+  max-height: calc(100dvh - 100% - 40px);
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--fgo-surface-border);
+  background: var(--gray-1);
+  box-shadow: 0 -18px 42px var(--fgo-shadow);
+}
+
+.operation-log-header {
+  flex-shrink: 0;
+  min-height: 48px;
+  padding: 0 20px 0 24px;
+}
+
+.operation-log-close {
+  appearance: none;
+  border: none;
+  background: none;
+  color: var(--gray-12);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-2);
+}
+
+.operation-log-close:hover {
+  background: var(--fgo-control-hover);
+}
+
+.operation-log-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 24px 22px;
+  font-family: "SF Mono", "Fira Code", "Cascadia Code", monospace;
+  font-size: 12px;
+  line-height: 2.3;
+}
+
+.update-log-content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 24px 22px;
+}
+
+.update-log-notes {
+  margin-top: var(--space-3);
+  max-width: 90ch;
+  color: var(--gray-12);
+  font-size: var(--font-size-2);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.update-log-notes > :where(p, h3, ul, ol) {
+  margin: 0 0 var(--space-2);
+}
+
+.update-log-notes :where(ul, ol) {
+  padding-inline-start: var(--space-4);
+}
+
+.update-log-notes li::marker {
+  color: var(--accent-11);
+}
+
+.update-log-notes li > :where(ul, ol) {
+  margin: 0;
+}
+
+.update-log-notes h3 {
+  color: var(--gray-11);
+}
+
+.update-log-version.rt-Heading {
+  padding: var(--space-2) 0;
+  margin: var(--space-4) 0 var(--space-2);
+  border-top: 1px solid var(--fgo-surface-border);
+  color: var(--accent-11);
+}
+
+.operation-log-placeholder {
+  color: var(--gray-9);
+}
+
+.battle-run-status-items {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.battle-run-status-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.battle-run-status-item-image {
+  width: 23px;
+  height: 23px;
+  object-fit: contain;
+}
+
+.operation-log-entry {
+  display: flex;
+  gap: 10px;
+}
+
+.operation-log-time {
+  width: 88px;
+  color: var(--gray-9);
+  flex-shrink: 0;
+}
+
+.operation-log-msg {
+  color: var(--gray-12);
+  word-break: break-all;
+}
+
+.operation-log-rich,
+.operation-log-face-row,
+.operation-log-card-list,
+.operation-log-card-item,
+.operation-log-pick-result {
+  display: inline-flex;
+  align-items: center;
+}
+
+.operation-log-rich {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.operation-log-face-row,
+.operation-log-card-list {
+  gap: 5px;
+}
+
+.operation-log-card-item,
+.operation-log-pick-result {
+  gap: 4px;
+}
+
+.operation-log-face {
+  width: 23px;
+  height: 23px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  border: 1px solid var(--gray-6);
+  background: var(--gray-3);
+  overflow: hidden;
+  vertical-align: middle;
+}
+
+.operation-log-face .rt-AvatarRoot {
+  width: 23px;
+  height: 23px;
+}
+
+.operation-log-skill-icon {
+  width: 23px;
+  height: 23px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  border: 1px solid var(--gray-6);
+  border-radius: var(--radius-1);
+  background: var(--gray-3);
+  overflow: hidden;
+  color: var(--gray-12);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  vertical-align: middle;
+}
+
+.operation-log-skill-icon .rt-AvatarRoot {
+  width: 23px;
+  height: 23px;
+}
+
+.operation-log-skill-icon--fallback {
+  background: var(--blue-3);
+  border-color: var(--blue-6);
+}
+
+.operation-log-skill-icon--command {
+  color: var(--red-11);
+  background: var(--red-3);
+  border-color: var(--red-6);
+}
+
+.operation-log-face--muted {
+  filter: grayscale(1);
+  opacity: 0.42;
+}
+
+.operation-log-face--highlighted {
+  border-color: var(--amber-9);
+  box-shadow: 0 0 0 1px var(--amber-9);
+}
+
+.operation-log-face--stunned {
+  border-color: var(--yellow-9);
+  box-shadow: 0 0 0 1px var(--yellow-9);
+}
+
+.operation-log-suit-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  display: inline-block;
+  border: 1px solid color-mix(in srgb, currentColor 70%, transparent);
+  flex-shrink: 0;
+}
+
+.operation-log-suit-dot--q {
+  background: var(--green-9);
+  color: var(--green-9);
+}
+
+.operation-log-suit-dot--a {
+  background: var(--blue-9);
+  color: var(--blue-9);
+}
+
+.operation-log-suit-dot--b {
+  background: var(--red-9);
+  color: var(--red-9);
+}
+
+.operation-log-suit-dot--unknown {
+  background: var(--gray-8);
+  color: var(--gray-8);
+}
+
+.operation-log-entry--debug .operation-log-time,
+.operation-log-entry--debug .operation-log-msg {
+  color: var(--gray-9);
+}
+
+.operation-log-entry--warn .operation-log-time,
+.operation-log-entry--warn .operation-log-msg {
+  color: var(--amber-11);
+}
+
+.operation-log-debug-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--gray-11);
+  cursor: pointer;
+  user-select: none;
+}

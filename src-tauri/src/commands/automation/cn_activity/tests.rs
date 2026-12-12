@@ -1,0 +1,1677 @@
+use super::*;
+#[test]
+fn actual_caster_selector_ocr_alias_only_matches_the_selected_center_class() {
+    let parsed: crate::screen::OcrRegionResult = serde_json::from_str(include_str!(
+        "../fixtures/activity/grand-caster-selector.json"
+    ))
+    .unwrap();
+    let mut v = view("selector");
+    v.rows = parsed.fragments;
+    let mut q = quest("grand");
+    q.war = "冠位戴冠战\n魔术师".into();
+    let mut route = RouteState::default();
+    let Action::Tap(p) = route.next(&v, &q, false).unwrap() else {
+        panic!("must select verified class challenge")
+    };
+    assert!(p.x > 0.65 && p.y > 0.7);
+    assert!(!selected_grand_class(&v.rows, "弓兵"));
+    for row in &mut v.rows {
+        if row.text == "魔木师" {
+            row.region.y = 0.2;
+        }
+    }
+    assert!(!selected_grand_class(&v.rows, "魔术师"));
+}
+#[test]
+fn submitted_receipt_is_observed_not_requoted_for_another_initial_entry() {
+    let mut route = RouteState {
+        sent: Some(Sent::Confirmation),
+        ..Default::default()
+    };
+    assert!(matches!(
+        route.next(&view("cost"), &quest("grand"), false).unwrap(),
+        Action::Wait
+    ));
+    assert!(matches!(
+        route
+            .next(&view("support"), &quest("grand"), false)
+            .unwrap(),
+        Action::Arrived
+    ));
+    assert!(RouteState::default()
+        .next(&view("support"), &quest("grand"), false)
+        .is_err());
+}
+#[test]
+fn ingress_receipt_preserves_discounted_costs_and_reads_legacy_receipts() {
+    let value = serde_json::json!({"questId": 700, "serial":"sim", "sent":"Confirmation"});
+    let old: Receipt = serde_json::from_value(value.clone()).unwrap();
+    assert!(old.ap.is_none() && old.storm_pods.is_none());
+    let mut discounted = value;
+    discounted["ap"] = serde_json::json!(20);
+    discounted["stormPods"] = serde_json::json!(0);
+    let actual: Receipt = serde_json::from_value(discounted).unwrap();
+    let reopened: Receipt = serde_json::from_str(&serde_json::to_string(&actual).unwrap()).unwrap();
+    assert_eq!((reopened.ap, reopened.storm_pods), (Some(20), Some(0)));
+}
+fn quest(kind: &str) -> ActivityQuest {
+    ActivityQuest {
+        quest_id: 94150841,
+        title: "冠位钻研战〔弓兵〕 Ⅰ".into(),
+        war: "冠位戴冠战\n弓兵".into(),
+        kind: kind.into(),
+        ap: 40,
+        storm_pods: 1,
+    }
+}
+fn view(name: &str) -> View {
+    let text = match name {
+        "terminal" => include_str!("../fixtures/activity/grand-terminal.json"),
+        "selector" => include_str!("../fixtures/activity/grand-selector.json"),
+        "list" => include_str!("../fixtures/activity/grand-archer-list.json"),
+        "wide-list" => include_str!("../fixtures/activity/grand-list-wide-box.json"),
+        "cost" => include_str!("../fixtures/activity/grand-cost-dialog.json"),
+        _ => "{\"fragments\":[]}",
+    };
+    let data: crate::screen::OcrRegionResult = serde_json::from_str(text).unwrap();
+    View {
+        rows: data.fragments,
+        support: name == "support",
+        terminal: name == "terminal",
+        grand: matches!(name, "selector" | "list" | "wide-list" | "cost"),
+        back: Some(Point::new(0.05, 0.05)),
+        leave: None,
+        up: Some(Point::new(0.18, 0.27)),
+        down: Some(Point::new(0.18, 0.71)),
+    }
+}
+fn replace_value(v: &mut View, label: &str, text: &str) {
+    let row = v
+        .rows
+        .iter()
+        .find(|r| canonical(&r.text) == canonical(label))
+        .unwrap()
+        .region;
+    v.rows
+        .iter_mut()
+        .filter(|r| r.region.x > row.x + row.w && (r.region.y - row.y).abs() < 0.025)
+        .find(|r| r.text.parse::<u32>().is_ok())
+        .unwrap()
+        .text = text.into();
+}
+#[test]
+fn real_grand_screens_reach_preview_across_loading_without_resource_action() {
+    let mut state = RouteState::default();
+    let q = quest("grand");
+    for name in ["terminal", "selector", "list"] {
+        assert!(
+            matches!(state.next(&view(name), &q, false).unwrap(), Action::Tap(_)),
+            "{name}"
+        );
+        assert!(matches!(
+            state.next(&view("loading"), &q, false).unwrap(),
+            Action::Wait
+        ));
+    }
+    let Action::Quote(p) = state.next(&view("cost"), &q, false).unwrap() else {
+        panic!()
+    };
+    assert_eq!((p.quest_id, p.ap, p.storm_pods), (94150841, 40, 1));
+    assert!(p.confirmation_required);
+    assert!(state.sent.is_none());
+}
+#[test]
+fn real_wide_ocr_box_enters_tier_one_without_scrolling_the_whole_list() {
+    assert!(matches!(
+        RouteState::default()
+            .next(&view("wide-list"), &quest("grand"), false)
+            .unwrap(),
+        Action::Tap(_)
+    ));
+}
+#[test]
+fn caster_difficulty_list_without_carousel_heading_can_seek_other_tiers() {
+    let mut v = view("loading");
+    let data: crate::screen::OcrRegionResult = serde_json::from_str(include_str!(
+        "../../../../../sidecar/cv-code/tests/test_data/cn_activity/grand-caster-vii-list.json"
+    ))
+    .unwrap();
+    v.rows = data.fragments;
+    let q = ActivityQuest {
+        title: "冠位钻研战〔魔术师〕 VII".into(),
+        war: "冠位戴冠战\n魔术师".into(),
+        ..quest("grand")
+    };
+    assert!(!v.grand);
+    assert!(matches!(
+        RouteState::default().next(&v, &q, false).unwrap(),
+        Action::Scroll(_)
+    ));
+}
+#[test]
+fn actual_caster_vii_frozen_replay_selects_vii_but_not_vi() {
+    // Real 1920x1080 ADB frame, replayed at all three resolutions through
+    // the installed Frozen runtime's production ocr_activity request.
+    // Only generic quest labels are retained in this fixture.
+    let frames: serde_json::Value = serde_json::from_str(include_str!(
+        "../fixtures/activity/grand-caster-vii-list.json"
+    ))
+    .unwrap();
+    for width in ["1280", "1920", "2560"] {
+        let data: crate::screen::OcrRegionResult =
+            serde_json::from_value(frames[width].clone()).unwrap();
+        let mut v = view("loading");
+        v.rows = data.fragments;
+        assert!(!v.grand && grand_difficulty_list(&v.rows));
+        let q = ActivityQuest {
+            title: "冠位钻研战〔魔术师〕 VII".into(),
+            war: "冠位戴冠战\n魔术师".into(),
+            ..quest("grand")
+        };
+        let mut state = RouteState::default();
+        let action = state.next(&v, &q, false).unwrap();
+        let Action::Tap(point) = action else {
+            panic!("{width}: wrong route action")
+        };
+        assert!((0.67..0.72).contains(&point.x) && (0.24..0.29).contains(&point.y));
+        println!(
+            "actual-list {width}: VII -> open row ({:.6}, {:.6}), no resource confirmation",
+            point.x, point.y
+        );
+        let mut game = Sim {
+            ap: 120,
+            pods: 0,
+            submissions: 0,
+        };
+        game.dispatch(&mut state, action, &q);
+        assert_eq!((game.ap, game.pods, game.submissions), (120, 0, 0));
+        // Stable page after the tap must not be tapped a second time.
+        assert!(matches!(state.next(&v, &q, false).unwrap(), Action::Wait));
+        let vi = ActivityQuest {
+            title: "冠位钻研战〔魔术师〕 VI".into(),
+            ..q
+        };
+        assert!(matches!(
+            RouteState::default().next(&v, &vi, false).unwrap(),
+            Action::Scroll(_)
+        ));
+        println!("actual-list {width}: VI -> search list; VII is not selected");
+    }
+}
+#[test]
+fn grand_list_identity_requires_a_confident_label_in_the_list_region() {
+    let mut v = view("loading");
+    let data: crate::screen::OcrRegionResult = serde_json::from_str(include_str!(
+        "../../../../../sidecar/cv-code/tests/test_data/cn_activity/grand-caster-vii-list.json"
+    ))
+    .unwrap();
+    v.rows = data.fragments;
+    for row in &mut v.rows {
+        row.ocr_confidence = 0.84;
+    }
+    assert!(!grand_difficulty_list(&v.rows));
+    for row in &mut v.rows {
+        row.ocr_confidence = 0.99;
+        row.region.y = 0.1;
+    }
+    assert!(!grand_difficulty_list(&v.rows));
+    for row in &mut v.rows {
+        row.region.y = 0.3;
+        row.text = "魔术师".into();
+    }
+    assert!(!grand_difficulty_list(&v.rows));
+}
+#[test]
+fn actual_half_ap_quote_is_accepted_but_changed_cost_is_not_submitted() {
+    let mut v = view("cost");
+    replace_value(&mut v, "AP消耗", "20");
+    let q = quest("grand");
+    assert_eq!(cost(&v.rows, &q, false).unwrap().unwrap().ap, 20);
+    assert!(cost(&v.rows, &q, true).is_err());
+    let q = ActivityQuest { ap: 20, ..q };
+    assert!(cost(&v.rows, &q, true).unwrap().is_some());
+    replace_value(&mut v, "风暴罐消耗", "2");
+    assert!(cost(&v.rows, &q, true).is_err());
+}
+#[test]
+fn wrong_tier_insufficient_items_and_ambiguous_title_never_submit() {
+    let q = quest("grand");
+    let mut v = view("cost");
+    let mut other = q.clone();
+    other.title = "冠位钻研战〔弓兵〕 Ⅱ".into();
+    assert!(cost(&v.rows, &other, true).is_err());
+    replace_value(&mut v, "风暴罐持有", "0");
+    assert!(cost(&v.rows, &q, false).unwrap().is_some());
+    assert!(cost(&v.rows, &q, true).is_err());
+    let mut v = view("list");
+    let row = v
+        .rows
+        .iter()
+        .find(|r| canonical(&r.text) == canonical(&q.title))
+        .unwrap()
+        .clone();
+    v.rows.push(row);
+    assert!(!matches!(
+        RouteState::default().next(&v, &q, true).unwrap(),
+        Action::Tap(_) | Action::EnterRow(_)
+    ));
+}
+#[test]
+fn missing_storm_cost_is_not_quoted_as_free() {
+    let mut v = view("cost");
+    v.rows.retain(|r| canonical(&r.text) != "风暴罐消耗");
+    assert!(cost(&v.rows, &quest("grand"), false).is_err());
+    assert!(cost(&v.rows, &quest("grand"), true).is_err());
+}
+#[test]
+fn actual_merged_zero_and_owned_digit_is_not_a_single_row_quantity() {
+    let frames: serde_json::Value = serde_json::from_str(include_str!(
+        "../fixtures/activity/grand-caster-zero-cost-dialog.json"
+    ))
+    .unwrap();
+    for width in ["1280", "1920", "2560"] {
+        let data: crate::screen::OcrRegionResult =
+            serde_json::from_value(frames["before"][width].clone()).unwrap();
+        // Actual broad OCR joined the vertically adjacent cost 0 and stock
+        // 9 as "09". At 1280px its confidence is high enough to parse as 9.
+        assert_eq!(quantity(&data.fragments, "风暴罐消耗"), None, "{width}");
+        assert_eq!(quantity(&data.fragments, "风暴罐持有"), None, "{width}");
+    }
+}
+fn actual_zero_cost_view(width: &str) -> View {
+    let frames: serde_json::Value = serde_json::from_str(include_str!(
+        "../fixtures/activity/grand-caster-zero-cost-dialog.json"
+    ))
+    .unwrap();
+    let data: crate::screen::OcrRegionResult =
+        serde_json::from_value(frames["after"][width].clone()).unwrap();
+    let mut v = view("loading");
+    v.rows = data.fragments;
+    v
+}
+#[test]
+fn actual_zero_cost_dialog_quotes_and_enters_without_spending_pods() {
+    let q = ActivityQuest {
+        title: "冠位钻研战〔魔术师〕 VII".into(),
+        war: "冠位戴冠战\n魔术师".into(),
+        ..quest("grand")
+    };
+    for width in ["1280", "1920", "2560"] {
+        let v = actual_zero_cost_view(width);
+        assert_eq!(quantity(&v.rows, "AP消耗"), Some(40), "{width}");
+        assert_eq!(quantity(&v.rows, "风暴罐消耗"), Some(0), "{width}");
+        assert_eq!(quantity(&v.rows, "风暴罐持有"), Some(9), "{width}");
+        let mut state = RouteState::default();
+        let Action::Quote(quoted) = state.next(&v, &q, false).unwrap() else {
+            panic!("{width}: expected actual cost preview")
+        };
+        assert_eq!((quoted.ap, quoted.storm_pods), (40, 0));
+        let actual = ActivityQuest {
+            ap: quoted.ap,
+            storm_pods: quoted.storm_pods,
+            ..q.clone()
+        };
+        let mut game = Sim {
+            ap: 120,
+            pods: 9,
+            submissions: 0,
+        };
+        let action = state.next(&v, &actual, true).unwrap();
+        assert!(matches!(action, Action::Confirm(_)));
+        game.dispatch(&mut state, action, &actual);
+        // A stable confirmation frame after a submission is observed only.
+        let action = state.next(&v, &actual, true).unwrap();
+        assert!(matches!(action, Action::Wait));
+        game.dispatch(&mut state, action, &actual);
+        assert!(matches!(
+            state.next(&view("support"), &actual, true).unwrap(),
+            Action::Arrived
+        ));
+        assert_eq!((game.ap, game.pods, game.submissions), (80, 9, 1));
+        println!(
+            "actual fee {width}: AP 40, pods 0, owned 9; simulated entry once, pods unchanged"
+        );
+    }
+}
+#[test]
+fn actual_normal_one_pod_dialog_remains_a_paid_entry() {
+    let frames: serde_json::Value = serde_json::from_str(include_str!(
+        "../fixtures/activity/grand-caster-zero-cost-dialog.json"
+    ))
+    .unwrap();
+    for width in ["1280", "1920", "2560"] {
+        let data: crate::screen::OcrRegionResult =
+            serde_json::from_value(frames["normalCost"][width].clone()).unwrap();
+        let quoted = cost(&data.fragments, &quest("grand"), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!((quoted.ap, quoted.storm_pods), (40, 1), "{width}");
+        assert_eq!(quantity(&data.fragments, "风暴罐持有"), Some(9));
+    }
+}
+#[test]
+fn promotion_ending_after_zero_quote_requires_a_new_fee_confirmation() {
+    let mut v = actual_zero_cost_view("1920");
+    let quoted = ActivityQuest {
+        title: "冠位钻研战〔魔术师〕 VII".into(),
+        storm_pods: 0,
+        ..quest("grand")
+    };
+    assert!(cost(&v.rows, &quoted, true).unwrap().is_some());
+    // Synthetic change to the real zero-fee OCR models a promotion ending.
+    replace_value(&mut v, "风暴罐消耗", "1");
+    assert!(RouteState::default().next(&v, &quoted, true).is_err());
+    let Action::Quote(updated) = RouteState::default().next(&v, &quoted, false).unwrap() else {
+        panic!("changed cost should remain available for review")
+    };
+    assert_eq!(updated.storm_pods, 1);
+    let accepted = ActivityQuest {
+        storm_pods: 1,
+        ..quoted
+    };
+    assert!(matches!(
+        RouteState::default().next(&v, &accepted, true).unwrap(),
+        Action::Confirm(_)
+    ));
+}
+#[test]
+fn unclear_or_conflicting_storm_cost_never_becomes_zero() {
+    for failure in ["missing", "letter", "confidence", "conflict", "label"] {
+        let mut v = view("cost");
+        replace_value(&mut v, "风暴罐消耗", "0");
+        let index = v.rows.iter().position(|r| r.text == "0").unwrap();
+        match failure {
+            "missing" => {
+                v.rows.remove(index);
+            }
+            "letter" => v.rows[index].text = "O".into(),
+            "confidence" => v.rows[index].ocr_confidence = 0.87,
+            "conflict" => {
+                let mut different = v.rows[index].clone();
+                different.text = "1".into();
+                v.rows.push(different);
+            }
+            "label" => {
+                let label = v
+                    .rows
+                    .iter()
+                    .find(|r| canonical(&r.text) == "风暴罐消耗")
+                    .unwrap()
+                    .clone();
+                v.rows.push(label);
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(quantity(&v.rows, "风暴罐消耗"), None, "{failure}");
+        assert!(cost(&v.rows, &quest("grand"), false).is_err(), "{failure}");
+    }
+}
+#[test]
+fn unresolved_animation_is_bounded_and_never_clicked() {
+    let mut state = RouteState::default();
+    for _ in 0..10 {
+        assert!(matches!(
+            state
+                .next(&view("loading"), &quest("grand"), false)
+                .unwrap(),
+            Action::Wait
+        ));
+    }
+    assert!(state
+        .next(&view("loading"), &quest("grand"), false)
+        .is_err());
+}
+struct Sim {
+    ap: u32,
+    pods: u32,
+    submissions: u32,
+}
+impl Sim {
+    fn dispatch(&mut self, state: &mut RouteState, action: Action, q: &ActivityQuest) {
+        match action {
+            Action::Confirm(_) => {
+                self.ap -= q.ap;
+                self.pods -= q.storm_pods;
+                self.submissions += 1;
+                state.sent = Some(Sent::Confirmation);
+            }
+            Action::EnterRow(_) => {
+                self.ap -= q.ap;
+                self.pods -= q.storm_pods;
+                self.submissions += 1;
+                state.sent = Some(Sent::Row);
+            }
+            _ => {}
+        }
+    }
+}
+pub(crate) fn replay_return(q: &ActivityQuest, resources: &mut (u32, u32)) -> Result<(), String> {
+    let mut game = Sim {
+        ap: resources.0,
+        pods: resources.1,
+        submissions: 0,
+    };
+    let mut state = RouteState::default();
+    let initial = if q.kind == "grand" { "cost" } else { "list" };
+    let action = state.next(&view(initial), q, true)?;
+    game.dispatch(&mut state, action, q);
+    let action = state.next(&view(initial), q, true)?;
+    if !matches!(action, Action::Wait) {
+        return Err("重复资源提交".into());
+    }
+    if !matches!(state.next(&view("support"), q, true)?, Action::Arrived) {
+        return Err("未返回助战".into());
+    }
+    *resources = (game.ap, game.pods);
+    Ok(())
+}
+#[test]
+fn simulated_grand_return_debits_once_and_retry_only_observes_support() {
+    let q = quest("grand");
+    let mut state = RouteState::default();
+    let mut game = Sim {
+        ap: 130,
+        pods: 9,
+        submissions: 0,
+    };
+    let action = state.next(&view("cost"), &q, true).unwrap();
+    game.dispatch(&mut state, action, &q);
+    let saved = serde_json::to_string(&Receipt {
+        ap: Some(40),
+        storm_pods: Some(1),
+        quest_id: q.quest_id,
+        serial: "fake".into(),
+        sent: state.sent.unwrap(),
+    })
+    .unwrap();
+    let restored: Receipt = serde_json::from_str(&saved).unwrap();
+    state = RouteState {
+        sent: Some(restored.sent),
+        ..Default::default()
+    };
+    for name in ["cost", "loading", "cost"] {
+        let action = state.next(&view(name), &q, true).unwrap();
+        assert!(matches!(action, Action::Wait));
+        game.dispatch(&mut state, action, &q);
+    }
+    assert!(matches!(
+        state.next(&view("support"), &q, true).unwrap(),
+        Action::Arrived
+    ));
+    assert_eq!((game.ap, game.pods, game.submissions), (90, 8, 1));
+}
+#[test]
+fn simulated_raid_list_quote_to_cost_to_same_support_does_not_repeat_row() {
+    let mut q = quest("raid");
+    q.storm_pods = 0;
+    let v = view("list");
+    let mut state = RouteState::default();
+    let Action::Quote(p) = state.next(&v, &q, false).unwrap() else {
+        panic!()
+    };
+    assert_eq!(p.ap, 40);
+    let mut game = Sim {
+        ap: 100,
+        pods: 9,
+        submissions: 0,
+    };
+    let action = state.next(&v, &q, true).unwrap();
+    game.dispatch(&mut state, action, &q);
+    assert!(matches!(state.next(&v, &q, true).unwrap(), Action::Wait));
+    assert!(matches!(
+        state.next(&view("support"), &q, true).unwrap(),
+        Action::Arrived
+    ));
+    assert_eq!((game.ap, game.submissions), (60, 1));
+    let mut q2 = q.clone();
+    q2.ap = 20;
+    assert!(RouteState::default().next(&v, &q2, true).is_err());
+}
+#[test]
+fn unbound_support_cannot_silently_claim_a_different_quest() {
+    assert!(RouteState::default()
+        .next(&view("support"), &quest("grand"), true)
+        .is_err());
+}
+#[test]
+fn event_reward_terminal_without_terminal_title_still_routes_to_grand_duel() {
+    let notice = OcrFragment {
+        text: "通知".into(),
+        region: area(0.062, 0.032, 0.045, 0.05),
+        ocr_confidence: 0.999,
+    };
+    let back = OcrFragment {
+        text: "返回".into(),
+        region: area(0.04, 0.03, 0.06, 0.05),
+        ocr_confidence: 0.99,
+    };
+    // Event reward button hides top-right "终端" title, but "菜单" + "通知" uniquely identifies Terminal.
+    assert!(is_cn_terminal(false, true, std::slice::from_ref(&notice)));
+    assert!(!is_cn_terminal(false, true, &[back]));
+    assert!(!is_cn_terminal(false, false, std::slice::from_ref(&notice)));
+    assert!(is_cn_terminal(true, false, &[]));
+
+    // Real event-active CN terminal layout (活动报酬 at top-right, 冠位戴冠战 Caster banner on right list).
+    let rows = vec![
+        OcrFragment {
+            text: "活动报酬".into(),
+            region: area(0.876, 0.016, 0.096, 0.065),
+            ocr_confidence: 0.999,
+        },
+        OcrFragment {
+            text: "冠位戴冠战".into(),
+            region: area(0.605, 0.223, 0.321, 0.163),
+            ocr_confidence: 0.911,
+        },
+        OcrFragment {
+            text: "Caster".into(),
+            region: area(0.852, 0.324, 0.056, 0.041),
+            ocr_confidence: 0.999,
+        },
+        OcrFragment {
+            text: "冠位戴冠战开幕纪念".into(),
+            region: area(0.378, 0.769, 0.088, 0.033),
+            ocr_confidence: 0.999,
+        },
+    ];
+    let v = View {
+        rows,
+        support: false,
+        terminal: is_cn_terminal(false, true, &[notice]),
+        grand: false,
+        back: None,
+        leave: None,
+        up: None,
+        down: None,
+    };
+    let caster_vii = ActivityQuest {
+        quest_id: 94150871,
+        title: "冠位钻研战〔魔术师〕 VII".into(),
+        war: "冠位戴冠战\n魔术师".into(),
+        ..quest("grand")
+    };
+    let Action::Tap(p) = RouteState::default().next(&v, &caster_vii, true).unwrap() else {
+        panic!("expected tap on Grand Duel banner from event-active Terminal");
+    };
+    assert!((0.70..0.82).contains(&p.x) && (0.25..0.36).contains(&p.y));
+}
+
+#[test]
+fn needs_top_ocr_only_runs_when_terminal_enhancement_or_back_is_needed() {
+    let q = quest("grand");
+    // Event-active terminal (menu present without terminalTitle) needs top OCR for "通知".
+    assert!(needs_top_ocr(false, true, false, false, &[], Some(&q.title)));
+    // Normal terminal with terminalTitle skips top OCR.
+    assert!(!needs_top_ocr(true, true, false, false, &[], Some(&q.title)));
+    // Enhancement / bond screens always need top OCR to find leave button.
+    assert!(needs_top_ocr(false, false, true, false, &[], Some(&q.title)));
+    assert!(needs_top_ocr(false, false, false, true, &[], Some(&q.title)));
+    // Loading frame (no menu/grand/enhancement) skips top OCR.
+    assert!(!needs_top_ocr(false, false, false, false, &[], Some(&q.title)));
+    // Grand selector ("挑战") and Cost dialog ("任务开始") skip top OCR.
+    assert!(!needs_top_ocr(
+        false,
+        false,
+        false,
+        false,
+        &view("selector").rows,
+        Some(&q.title),
+    ));
+    assert!(!needs_top_ocr(
+        false,
+        false,
+        false,
+        false,
+        &view("cost").rows,
+        Some(&q.title),
+    ));
+    // Difficulty list with target title already present skips top OCR.
+    assert!(!needs_top_ocr(
+        false,
+        false,
+        false,
+        false,
+        &view("list").rows,
+        Some(&q.title),
+    ));
+    // Difficulty list missing target title (e.g. wrong class) keeps top OCR for "返回".
+    assert!(needs_top_ocr(
+        false,
+        false,
+        false,
+        false,
+        &view("list").rows,
+        Some("冠位钻研战〔魔术师〕 VII"),
+    ));
+}
+
+#[test]
+fn cost_records_confirm_point_and_fast_confirm_guard_enforces_exact_fresh_match() {
+    let q = quest("grand");
+    let preview = cost(&view("cost").rows, &q, false).unwrap().unwrap();
+    let confirm_point = preview
+        .confirm_point
+        .expect("cost dialog preview must retain 任务开始 tap point");
+    assert!((0.5..0.8).contains(&confirm_point.x) && (0.65..0.85).contains(&confirm_point.y));
+
+    let now = Instant::now();
+    let verified = VerifiedConfirm {
+        quest_id: q.quest_id,
+        ap: q.ap,
+        storm_pods: q.storm_pods,
+        verified_at: now,
+    };
+    assert!(can_fast_confirm(verified, &q, true, false, now));
+    assert!(!can_fast_confirm(verified, &q, false, false, now));
+    assert!(!can_fast_confirm(verified, &q, true, true, now));
+    assert!(!can_fast_confirm(
+        verified,
+        &q,
+        true,
+        false,
+        now + Duration::from_secs(4),
+    ));
+    let mut wrong_ap = q.clone();
+    wrong_ap.ap = 20;
+    assert!(!can_fast_confirm(verified, &wrong_ap, true, false, now));
+    let mut wrong_pods = q.clone();
+    wrong_pods.storm_pods = 0;
+    assert!(!can_fast_confirm(verified, &wrong_pods, true, false, now));
+    let mut wrong_id = q;
+    wrong_id.quest_id += 1;
+    assert!(!can_fast_confirm(verified, &wrong_id, true, false, now));
+}
+
+#[test]
+fn screen_transition_resets_upward_scroll_state_so_grand_list_scrolls_down_from_top() {
+    let caster_vii = ActivityQuest {
+        quest_id: 94151207,
+        title: "冠位钻研战〔魔术师〕 Ⅶ".into(),
+        war: "冠位戴冠战\n魔术师".into(),
+        ..quest("grand")
+    };
+    let mut state = RouteState::default();
+    // Simulate Terminal scrolling down, flipping upward=true, then finding 冠位戴冠战 banner.
+    let terminal_other = View {
+        rows: vec![OcrFragment {
+            text: "奏章Ⅳ".into(),
+            region: area(0.60, 0.30, 0.25, 0.08),
+            ocr_confidence: 0.99,
+        }],
+        support: false,
+        terminal: true,
+        grand: false,
+        back: None,
+        leave: None,
+        up: None,
+        down: None,
+    };
+    assert!(matches!(
+        state.next(&terminal_other, &caster_vii, true).unwrap(),
+        Action::Scroll(false)
+    ));
+    // Seeing the same Terminal frame again flips upward=true.
+    assert!(matches!(
+        state.next(&terminal_other, &caster_vii, true).unwrap(),
+        Action::Scroll(true)
+    ));
+    assert!(state.upward);
+
+    // Right after scrolling Terminal, first frame waits for vertical settle;
+    // second stationary frame taps 冠位戴冠战 and MUST reset scroll direction & seen set.
+    assert!(matches!(
+        state.next(&view("terminal"), &caster_vii, true).unwrap(),
+        Action::Wait
+    ));
+    let Action::Tap(_) = state.next(&view("terminal"), &caster_vii, true).unwrap() else {
+        panic!("expected tap on 冠位戴冠战 after stationary settle");
+    };
+    assert!(!state.upward && state.scrolls == 0 && state.seen.is_empty());
+
+    // Simulate carousel flipping upward=true before matching 魔术师 and tapping 挑战.
+    state.upward = true;
+    state.seen.push("stale-carousel-frame".into());
+    let parsed: crate::screen::OcrRegionResult = serde_json::from_str(include_str!(
+        "../fixtures/activity/grand-caster-selector.json"
+    ))
+    .unwrap();
+    let mut selector = view("selector");
+    selector.rows = parsed.fragments;
+    let Action::Tap(_) = state.next(&selector, &caster_vii, true).unwrap() else {
+        panic!("expected tap on 挑战");
+    };
+    assert!(!state.upward && state.scrolls == 0 && state.seen.is_empty());
+
+    // Landing on the top of the Grand Caster list (I/II/III) MUST scroll DOWN (false), never UP.
+    let caster_top = View {
+        rows: vec![
+            OcrFragment {
+                text: "冠位钻研战〔魔术师] Ⅰ".into(),
+                region: area(0.607, 0.191, 0.165, 0.032),
+                ocr_confidence: 0.92,
+            },
+            OcrFragment {
+                text: "冠位钻研战〔魔术师]".into(),
+                region: area(0.607, 0.451, 0.151, 0.032),
+                ocr_confidence: 0.95,
+            },
+        ],
+        support: false,
+        terminal: false,
+        grand: false,
+        back: Some(Point::new(0.05, 0.05)),
+        leave: None,
+        up: None,
+        down: None,
+    };
+    assert!(matches!(
+        state.next(&caster_top, &caster_vii, true).unwrap(),
+        Action::Scroll(false)
+    ));
+}
+
+#[test]
+fn bottom_grand_recognition_row_and_cjk_brackets_stay_in_target_class_list() {
+    let caster_vii = ActivityQuest {
+        quest_id: 94151207,
+        title: "冠位钻研战〔魔术师〕 Ⅶ".into(),
+        war: "冠位戴冠战\n魔术师".into(),
+        ..quest("grand")
+    };
+    // Exact bottom frame observed on live device: only 冠位认定战[魔术师] at y=0.164 is visible.
+    let bottom = View {
+        rows: vec![OcrFragment {
+            text: "冠位认定战[魔术师]".into(),
+            region: area(0.607, 0.164, 0.146, 0.032),
+            ocr_confidence: 0.97,
+        }],
+        support: false,
+        terminal: false,
+        grand: false,
+        back: Some(Point::new(0.05, 0.05)),
+        leave: None,
+        up: None,
+        down: None,
+    };
+    assert!(grand_difficulty_list(&bottom.rows));
+    let mut state = RouteState::default();
+    // Must scroll rather than tapping `返回` (back).
+    assert!(matches!(
+        state.next(&bottom, &caster_vii, true).unwrap(),
+        Action::Scroll(false)
+    ));
+
+    // CJK lenticular bracket `【` from RapidOCR must also be recognized as grand list.
+    let lenticular = vec![OcrFragment {
+        text: "冠位钻研战【魔术师]IV".into(),
+        region: area(0.607, 0.413, 0.168, 0.033),
+        ocr_confidence: 0.89,
+    }];
+    assert!(grand_difficulty_list(&lenticular));
+}
+
+#[test]
+fn target_row_after_scroll_requires_two_stationary_frames_before_tapping() {
+    let caster_vii = ActivityQuest {
+        quest_id: 94151207,
+        title: "冠位钻研战〔魔术师〕 Ⅶ".into(),
+        war: "冠位戴冠战\n魔术师".into(),
+        ..quest("grand")
+    };
+    let make_list = |rows: Vec<OcrFragment>| View {
+        rows,
+        support: false,
+        terminal: false,
+        grand: false,
+        back: Some(Point::new(0.05, 0.05)),
+        leave: None,
+        up: None,
+        down: None,
+    };
+    let mut state = RouteState::default();
+    let top = make_list(vec![OcrFragment {
+        text: "冠位钻研战[魔术师] Ⅰ".into(),
+        region: area(0.607, 0.19, 0.165, 0.032),
+        ocr_confidence: 0.95,
+    }]);
+    assert!(matches!(
+        state.next(&top, &caster_vii, true).unwrap(),
+        Action::Scroll(false)
+    ));
+
+    // Frame 1 right after scroll: Ⅶ appears at y=0.63 while list may still be gliding -> Wait.
+    let moving_1 = make_list(vec![OcrFragment {
+        text: "冠位钻研战[魔术师] Ⅶ".into(),
+        region: area(0.607, 0.63, 0.165, 0.032),
+        ocr_confidence: 0.96,
+    }]);
+    assert!(matches!(
+        state.next(&moving_1, &caster_vii, true).unwrap(),
+        Action::Wait
+    ));
+
+    // Frame 2: Ⅶ drifted upward to y=0.52 (inertia!) -> MUST still Wait, never tap old y=0.63!
+    let moving_2 = make_list(vec![OcrFragment {
+        text: "冠位钻研战[魔术师] Ⅶ".into(),
+        region: area(0.607, 0.52, 0.165, 0.032),
+        ocr_confidence: 0.96,
+    }]);
+    assert!(matches!(
+        state.next(&moving_2, &caster_vii, true).unwrap(),
+        Action::Wait
+    ));
+
+    // Frame 3: Ⅶ stayed stationary at y=0.522 (delta 0.002 <= 0.015) -> Tap settled coordinate!
+    let settled = make_list(vec![OcrFragment {
+        text: "冠位钻研战[魔术师] Ⅶ".into(),
+        region: area(0.607, 0.522, 0.165, 0.032),
+        ocr_confidence: 0.96,
+    }]);
+    let Action::Tap(p) = state.next(&settled, &caster_vii, true).unwrap() else {
+        panic!("must tap once target row is stationary across two consecutive frames")
+    };
+    assert!((p.y - 0.538).abs() < 0.01);
+}
+
+#[test]
+fn stranded_formation_restriction_and_team_confirm_yield_safe_exit_taps() {
+    let restriction_rows = vec![
+        OcrFragment {
+            text: "队伍确认".into(),
+            region: area(0.813, 0.0, 0.184, 0.095),
+            ocr_confidence: 0.97,
+        },
+        OcrFragment {
+            text: "编制限制".into(),
+            region: area(0.438, 0.102, 0.124, 0.063),
+            ocr_confidence: 0.999,
+        },
+        OcrFragment {
+            text: "关闭".into(),
+            region: area(0.466, 0.801, 0.068, 0.068),
+            ocr_confidence: 0.999,
+        },
+    ];
+    let top_back = vec![OcrFragment {
+        text: "返回".into(),
+        region: area(0.055, 0.021, 0.059, 0.070),
+        ocr_confidence: 0.999,
+    }];
+    // First closes centered `关闭` on `编制限制` modal.
+    let close_pt = prebattle_leave_point(&restriction_rows, &top_back, true).unwrap();
+    assert!(close_pt.x > 0.40 && close_pt.y > 0.75);
+
+    // Once modal is gone, taps top-left `返回` on `队伍确认`.
+    let team_rows = vec![OcrFragment {
+        text: "队伍确认".into(),
+        region: area(0.813, 0.0, 0.184, 0.095),
+        ocr_confidence: 0.97,
+    }];
+    let back_pt = prebattle_leave_point(&team_rows, &top_back, true).unwrap();
+    assert!(back_pt.x < 0.14 && back_pt.y < 0.12);
+}
+
+#[test]
+fn terminal_grand_entry_ignores_top_carousel_and_chaldea_gate_promo_badge() {
+    let caster_vii = ActivityQuest {
+        quest_id: 94151207,
+        title: "冠位钻研战〔魔术师〕 Ⅶ".into(),
+        war: "冠位戴冠战\n魔术师".into(),
+        ..quest("grand")
+    };
+    let make_terminal = |rows: Vec<OcrFragment>| View {
+        rows,
+        support: false,
+        terminal: true,
+        grand: false,
+        back: None,
+        leave: None,
+        up: None,
+        down: None,
+    };
+
+    // 1. Live top-of-Terminal screenshot with BOTH top rotating news carousel
+    //    (x=0.535, w=0.176, h=0.098) and genuine red 冠位戴冠战 entry banner
+    //    (x=0.608, w=0.315, h=0.141) -> MUST immediately tap the red entry banner,
+    //    never fail uniqueness or scroll past it.
+    let top_with_carousel = make_terminal(vec![
+        OcrFragment {
+            text: "冠位戴冠战".into(),
+            region: area(0.535, 0.153, 0.176, 0.098),
+            ocr_confidence: 1.0,
+        },
+        OcrFragment {
+            text: "冠位戴冠战".into(),
+            region: area(0.608, 0.408, 0.315, 0.141),
+            ocr_confidence: 0.978,
+        },
+    ]);
+    let Action::Tap(p) = RouteState::default()
+        .next(&top_with_carousel, &caster_vii, true)
+        .unwrap()
+    else {
+        panic!("must tap genuine red 冠位戴冠战 banner even when top news carousel also shows it")
+    };
+    assert!((0.70..0.82).contains(&p.x) && (0.44..0.52).contains(&p.y));
+
+    // 1b. Live returned-terminal capture where the top news carousel slide
+    //     ("冠位戴冠战 开幕前夕纪念活动") has x=0.653 INSIDE [0.57, 0.72] and is
+    //     excluded by its smaller box dimensions (w=0.147, h=0.085) so the red
+    //     entry banner (x=0.610, y=0.419, w=0.227, h=0.123) is still uniquely tapped.
+    let returned_terminal_carousel = make_terminal(vec![
+        OcrFragment {
+            text: "活动报酬".into(),
+            region: area(0.877, 0.017, 0.097, 0.064),
+            ocr_confidence: 1.0,
+        },
+        OcrFragment {
+            text: "冠位戴冠战".into(),
+            region: area(0.653, 0.131, 0.147, 0.085),
+            ocr_confidence: 0.996,
+        },
+        OcrFragment {
+            text: "开幕前夕纪念活动".into(),
+            region: area(0.670, 0.257, 0.115, 0.037),
+            ocr_confidence: 0.997,
+        },
+        OcrFragment {
+            text: "冠位戴冠战".into(),
+            region: area(0.610, 0.419, 0.227, 0.123),
+            ocr_confidence: 0.999,
+        },
+    ]);
+    let Action::Tap(p) = RouteState::default()
+        .next(&returned_terminal_carousel, &caster_vii, true)
+        .unwrap()
+    else {
+        panic!("must reject centered smaller carousel slide and tap genuine red entry banner")
+    };
+    assert!((0.70..0.76).contains(&p.x) && (0.46..0.50).contains(&p.y));
+
+    // 2. Live scrolled-up Terminal frame showing ONLY 迦勒底之门 + its right-side
+    //    promo badge `冠位戴冠战` at (x=0.806, y=0.249, w=0.123, h=0.072, ctr=(0.868, 0.285))
+    //    -> MUST NOT tap the promo badge into 迦勒底之门; must keep scrolling.
+    let chaldea_promo_only = make_terminal(vec![
+        OcrFragment {
+            text: "迦勒底之门".into(),
+            region: area(0.559, 0.276, 0.177, 0.072),
+            ocr_confidence: 1.0,
+        },
+        OcrFragment {
+            text: "冠位戴冠战".into(),
+            region: area(0.806, 0.249, 0.123, 0.072),
+            ocr_confidence: 0.897,
+        },
+        OcrFragment {
+            text: "开幕前夕紀念活动".into(),
+            region: area(0.815, 0.350, 0.099, 0.035),
+            ocr_confidence: 0.954,
+        },
+    ]);
+    assert!(terminal_grand_entry(&chaldea_promo_only.rows).is_none());
+    assert!(matches!(
+        RouteState::default()
+            .next(&chaldea_promo_only, &caster_vii, true)
+            .unwrap(),
+        Action::Scroll(false)
+    ));
+
+    // 3. When BOTH 迦勒底之门 promo badge AND the genuine red 冠位戴冠战 banner
+    //    appear together (chapter-navigation/ocr.json), MUST select ONLY the red banner.
+    let both = make_terminal(vec![
+        OcrFragment {
+            text: "迦勒底之门".into(),
+            region: area(0.559, 0.276, 0.177, 0.072),
+            ocr_confidence: 1.0,
+        },
+        OcrFragment {
+            text: "冠位戴冠战".into(),
+            region: area(0.806, 0.249, 0.123, 0.072),
+            ocr_confidence: 0.897,
+        },
+        OcrFragment {
+            text: "冠位戴冠战".into(),
+            region: area(0.610, 0.475, 0.221, 0.124),
+            ocr_confidence: 0.998,
+        },
+    ]);
+    let Action::Tap(p) = RouteState::default()
+        .next(&both, &caster_vii, true)
+        .unwrap()
+    else {
+        panic!("must tap genuine red banner when Chaldea Gate promo badge is also visible")
+    };
+    assert!((0.70..0.76).contains(&p.x) && (0.51..0.57).contains(&p.y));
+}
+
+#[test]
+fn chaldea_gate_subpage_exits_via_top_left_close_button() {
+    let gate_rows = vec![
+        OcrFragment {
+            text: "迦勒底之门".into(),
+            region: area(0.775, 0.0, 0.224, 0.090),
+            ocr_confidence: 1.0,
+        },
+        OcrFragment {
+            text: "魔术师测试关卡".into(),
+            region: area(0.608, 0.704, 0.105, 0.031),
+            ocr_confidence: 0.998,
+        },
+    ];
+    let top_close = vec![OcrFragment {
+        text: "关闭".into(),
+        region: area(0.058, 0.026, 0.054, 0.065),
+        ocr_confidence: 1.0,
+    }];
+    assert!(needs_top_ocr(
+        false,
+        false,
+        false,
+        false,
+        &gate_rows,
+        Some("冠位钻研战〔魔术师〕 Ⅶ"),
+    ));
+    let close_pt = chaldea_gate_leave_point(&gate_rows, &top_close).unwrap();
+    assert!(close_pt.x < 0.14 && close_pt.y < 0.12);
+
+    let v = View {
+        rows: gate_rows,
+        support: false,
+        terminal: false,
+        grand: false,
+        back: Some(close_pt),
+        leave: Some(close_pt),
+        up: None,
+        down: None,
+    };
+    let Action::Tap(p) = RouteState::default()
+        .next(&v, &quest("grand"), true)
+        .unwrap()
+    else {
+        panic!("must exit Chaldea Gate back to Terminal via top-left 关闭")
+    };
+    assert_eq!(p, close_pt);
+}
+
+#[test]
+fn cost_dialog_fade_in_unreadable_retries_bounded_frames_while_confirmed_mismatch_fails_immediately() {
+    let caster_vii = ActivityQuest {
+        quest_id: 94151247,
+        title: "冠位钻研战〔魔术师〕 Ⅶ".into(),
+        war: "冠位戴冠战\n魔术师".into(),
+        kind: "grand".into(),
+        ap: 40,
+        storm_pods: 0,
+    };
+    let make_dialog = |rows: Vec<OcrFragment>| View {
+        rows,
+        support: false,
+        terminal: false,
+        grand: true,
+        back: None,
+        leave: None,
+        up: None,
+        down: None,
+    };
+    // Exact settled 2026-12-11 live Grand Caster VII cost dialog fragments (40 AP, 0 pods, 5 held).
+    let settled_rows = vec![
+        OcrFragment {
+            text: "冠位钻研战〔魔术师〕VII".into(),
+            region: area(0.3432, 0.1343, 0.3146, 0.0583),
+            ocr_confidence: 0.8894,
+        },
+        OcrFragment {
+            text: "AP 消耗：".into(),
+            region: area(0.3922, 0.3639, 0.1010, 0.0500),
+            ocr_confidence: 0.9398,
+        },
+        OcrFragment {
+            text: "40".into(),
+            region: area(0.5719, 0.3657, 0.0365, 0.0463),
+            ocr_confidence: 1.0,
+        },
+        OcrFragment {
+            text: "风暴罐消耗：".into(),
+            region: area(0.4594, 0.4870, 0.1276, 0.0472),
+            ocr_confidence: 0.9798,
+        },
+        OcrFragment {
+            text: "0".into(),
+            region: area(0.6299, 0.4935, 0.0174, 0.0370),
+            ocr_confidence: 0.9996,
+        },
+        OcrFragment {
+            text: "风暴罐持有：".into(),
+            region: area(0.4599, 0.5343, 0.1271, 0.0463),
+            ocr_confidence: 0.9663,
+        },
+        OcrFragment {
+            text: "5".into(),
+            region: area(0.6299, 0.5375, 0.0185, 0.0398),
+            ocr_confidence: 1.0,
+        },
+        OcrFragment {
+            text: "任务开始".into(),
+            region: area(0.6068, 0.7583, 0.0984, 0.0509),
+            ocr_confidence: 0.9991,
+        },
+    ];
+    // Mid-fade-in frame: 任务开始 and title are readable, but AP value dropped out due to background bleed.
+    let fade_in_missing_ap = make_dialog(
+        settled_rows
+            .iter()
+            .filter(|r| r.text != "40")
+            .cloned()
+            .collect(),
+    );
+    let settled = make_dialog(settled_rows.clone());
+
+    // 1. Transient unreadable AP waits cleanly for up to 4 frames, forces strictly-newer
+    //    frame capture on every retry, issues zero taps/submissions, then quotes once settled.
+    let mut state = RouteState::default();
+    let mut game = Sim {
+        ap: 110,
+        pods: 5,
+        submissions: 0,
+    };
+    let a1 = state.next(&fade_in_missing_ap, &caster_vii, false).unwrap();
+    assert!(matches!(a1, Action::Wait));
+    assert_eq!(state.cost_read_retries, 1);
+    assert!(runtime::needs_fresh_frame(false, &state));
+    game.dispatch(&mut state, a1, &caster_vii);
+    let a2 = state.next(&fade_in_missing_ap, &caster_vii, false).unwrap();
+    assert!(matches!(a2, Action::Wait));
+    assert_eq!(state.cost_read_retries, 2);
+    assert!(runtime::needs_fresh_frame(false, &state));
+    game.dispatch(&mut state, a2, &caster_vii);
+    assert_eq!((game.ap, game.pods, game.submissions), (110, 5, 0));
+    let Action::Quote(quote) = state.next(&settled, &caster_vii, false).unwrap() else {
+        panic!("expected Quote once fade-in dialog settles")
+    };
+    assert_eq!((quote.ap, quote.storm_pods, quote.held_storm_pods), (40, 0, Some(5)));
+    assert_eq!(state.cost_read_retries, 0);
+    assert!(!runtime::needs_fresh_frame(false, &state));
+
+    // 2. Split fade-in title fragments ("冠位钻研战" + "魔术师"), corrupted Roman
+    //    suffixes ("V1", "Vl", "VI|"), dropped suffixes, garbled class names, or
+    //    translucent background bleed in header MUST retry as Unreadable (never ConfirmedMismatch).
+    let mut split_title_rows: Vec<OcrFragment> = settled_rows[1..].to_vec();
+    split_title_rows.push(OcrFragment {
+        text: "冠位钻研战".into(),
+        region: area(0.3432, 0.1343, 0.1400, 0.0583),
+        ocr_confidence: 0.96,
+    });
+    split_title_rows.push(OcrFragment {
+        text: "魔术师".into(),
+        region: area(0.4900, 0.1343, 0.0900, 0.0583),
+        ocr_confidence: 0.94,
+    });
+    let mut split_state = RouteState::default();
+    assert!(matches!(
+        split_state
+            .next(&make_dialog(split_title_rows), &caster_vii, false)
+            .unwrap(),
+        Action::Wait
+    ));
+    assert!(matches!(
+        split_state.next(&settled, &caster_vii, false).unwrap(),
+        Action::Quote(_)
+    ));
+
+    for corrupted_title in [
+        "冠位钻研战〔魔术师〕V1",
+        "冠位钻研战〔魔术师〕Vl",
+        "冠位钻研战〔魔术师〕VI|",
+        "冠位钻研战〔魔术师〕",
+        "冠位钻研战〔魔木师〕VII",
+        "冠位钻研战〔魔术师〕VII 推荐",
+        "推荐 职阶",
+    ] {
+        let mut glitch_rows = settled_rows.clone();
+        glitch_rows[0].text = corrupted_title.into();
+        glitch_rows[0].ocr_confidence = 0.95;
+        let mut glitch_state = RouteState::default();
+        assert!(
+            matches!(
+                glitch_state
+                    .next(&make_dialog(glitch_rows), &caster_vii, false)
+                    .unwrap(),
+                Action::Wait
+            ),
+            "corrupted header {corrupted_title:?} must retry as Unreadable"
+        );
+        assert!(matches!(
+            glitch_state.next(&settled, &caster_vii, false).unwrap(),
+            Action::Quote(_)
+        ));
+    }
+
+    let mut unreadable_title_rows = settled_rows.clone();
+    unreadable_title_rows[0].ocr_confidence = 0.0;
+    let unreadable_title = make_dialog(unreadable_title_rows);
+    let mut title_state = RouteState::default();
+    assert!(matches!(
+        title_state.next(&unreadable_title, &caster_vii, false).unwrap(),
+        Action::Wait
+    ));
+    assert!(matches!(
+        title_state.next(&settled, &caster_vii, false).unwrap(),
+        Action::Quote(_)
+    ));
+
+    // 3. Persistently unreadable AP fails on the 5th frame (after 4 bounded retries).
+    let mut bounded = RouteState::default();
+    for _ in 0..4 {
+        assert!(matches!(
+            bounded.next(&fade_in_missing_ap, &caster_vii, false).unwrap(),
+            Action::Wait
+        ));
+    }
+    assert!(bounded
+        .next(&fade_in_missing_ap, &caster_vii, false)
+        .unwrap_err()
+        .contains("未能核对活动入场 AP"));
+
+    // 4. Confirmed different complete quest titles — including a distinct Roman
+    //    tier (`VI` / `Ⅵ`) that is a prefix of `VII`, a different quest kind
+    //    (`冠位认定战`), or another class — fail IMMEDIATELY on frame 1 (zero retries).
+    for wrong_title in [
+        "冠位钻研战〔魔术师〕VI",
+        "冠位钻研战〔魔术师〕 Ⅵ",
+        "冠位认定战〔魔术师〕",
+        "冠位解放战〔魔术师〕",
+        "冠位钻研战〔弓兵〕 Ⅰ",
+    ] {
+        let mut wrong_title_rows = settled_rows.clone();
+        wrong_title_rows[0].text = wrong_title.into();
+        wrong_title_rows[0].ocr_confidence = 0.99;
+        let mut mismatch_state = RouteState::default();
+        assert!(
+            mismatch_state
+                .next(&make_dialog(wrong_title_rows), &caster_vii, false)
+                .unwrap_err()
+                .contains("不一致"),
+            "confirmed different quest {wrong_title:?} must fail on frame 1"
+        );
+        assert_eq!(mismatch_state.cost_read_retries, 0);
+    }
+
+    // 4b. Extra-class Grand titles validate both element prefix (`地`/`火`/`水`/`风`) and tier.
+    let extra_earth_vii = ActivityQuest {
+        quest_id: 94151307,
+        title: "冠位钻研战〔额外职阶Ⅰ〕 地Ⅶ".into(),
+        war: "冠位戴冠战\n额外职阶Ⅰ".into(),
+        kind: "grand".into(),
+        ap: 40,
+        storm_pods: 0,
+    };
+    let mut extra_fire_rows = settled_rows.clone();
+    extra_fire_rows[0].text = "冠位钻研战〔额外职阶Ⅰ〕 火Ⅶ".into();
+    extra_fire_rows[0].ocr_confidence = 0.98;
+    let mut extra_mismatch_state = RouteState::default();
+    assert!(extra_mismatch_state
+        .next(&make_dialog(extra_fire_rows), &extra_earth_vii, false)
+        .unwrap_err()
+        .contains("不一致"));
+    assert_eq!(extra_mismatch_state.cost_read_retries, 0);
+
+    for extra_glitch in [
+        "冠位钻研战〔额外职阶Ⅰ〕 地V1",
+        "冠位钻研战〔额外职阶Ⅰ〕 Ⅶ",
+    ] {
+        let mut rows = settled_rows.clone();
+        rows[0].text = extra_glitch.into();
+        rows[0].ocr_confidence = 0.95;
+        let mut st = RouteState::default();
+        assert!(matches!(
+            st.next(&make_dialog(rows), &extra_earth_vii, false).unwrap(),
+            Action::Wait
+        ));
+    }
+
+    // 5. Confirmed AP mismatch (e.g. half-AP 20 reverted to 40) fails IMMEDIATELY on frame 1
+    //    EVEN IF the storm-pod cost row is transiently missing on the same fade-in frame.
+    let half_ap_caster = ActivityQuest {
+        ap: 20,
+        ..caster_vii.clone()
+    };
+    let ap_40_missing_pods: Vec<OcrFragment> = settled_rows
+        .iter()
+        .filter(|r| r.text != "0")
+        .cloned()
+        .collect();
+    let mut ap_mismatch_state = RouteState::default();
+    assert!(ap_mismatch_state
+        .next(&make_dialog(ap_40_missing_pods), &half_ap_caster, true)
+        .unwrap_err()
+        .contains("费用与原关记录不一致"));
+    assert_eq!(ap_mismatch_state.cost_read_retries, 0);
+
+    // 6. Confirmed insufficient storm pods when entering fails IMMEDIATELY on frame 1,
+    //    BOTH when storm-pod cost is readable AND when storm-pod cost is transiently missing.
+    let paid_caster = ActivityQuest {
+        storm_pods: 1,
+        ..caster_vii
+    };
+    let mut low_pod_rows = settled_rows.clone();
+    low_pod_rows[4].text = "1".into();
+    low_pod_rows[6].text = "0".into();
+    let mut stock_state = RouteState::default();
+    assert!(stock_state
+        .next(&make_dialog(low_pod_rows), &paid_caster, true)
+        .unwrap_err()
+        .contains("风暴罐数量不足"));
+    assert_eq!(stock_state.cost_read_retries, 0);
+
+    let mut low_pod_missing_cost_rows = settled_rows;
+    low_pod_missing_cost_rows[6].text = "0".into();
+    low_pod_missing_cost_rows.remove(4); // drop storm-pod cost value while keeping held=0
+    let mut stock_missing_cost_state = RouteState::default();
+    assert!(stock_missing_cost_state
+        .next(&make_dialog(low_pod_missing_cost_rows), &paid_caster, true)
+        .unwrap_err()
+        .contains("风暴罐数量不足"));
+    assert_eq!(stock_missing_cost_state.cost_read_retries, 0);
+}
+
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// P2/P5 (81a55cd9, f48aafc4):
+        /// Right after any scroll, if the target row drifts vertically by > 0.015
+        /// between frames, `RouteState::next` MUST return `Action::Wait` (never `Tap`).
+        /// Once two consecutive frames settle within <= 0.015, it taps the settled row.
+        /// Distinct Roman tiers `Ⅰ..Ⅶ` with arbitrary CJK brackets never collide.
+        #[test]
+        fn prop_p2_scroll_inertia_never_taps_drifting_row_and_tiers_never_collide(
+            y1 in 0.25f64..0.70f64,
+            drift in 0.025f64..0.18f64,
+            settle_eps in -0.008f64..0.008f64,
+            bracket_pair in prop_oneof![Just(("[", "]")), Just(("〔", "〕")), Just(("【", "】"))],
+            tier_idx in 0usize..7usize,
+        ) {
+            let tiers = ["Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ", "Ⅵ", "Ⅶ"];
+            let target_tier = tiers[tier_idx];
+            let other_tier = tiers[(tier_idx + 1) % tiers.len()];
+            let q = ActivityQuest {
+                quest_id: 94151201 + tier_idx as u32,
+                title: format!("冠位钻研战〔魔术师〕 {target_tier}"),
+                war: "冠位戴冠战\n魔术师".into(),
+                ..quest("grand")
+            };
+            let make_list = |rows: Vec<OcrFragment>| View {
+                rows,
+                support: false,
+                terminal: false,
+                grand: false,
+                back: Some(Point::new(0.05, 0.05)),
+                leave: None,
+                up: None,
+                down: None,
+            };
+            let mut state = RouteState::default();
+            // Frame 0: only non-target tier visible -> triggers scroll.
+            let other_frame = make_list(vec![OcrFragment {
+                text: format!("冠位钻研战{}魔术师{} {other_tier}", bracket_pair.0, bracket_pair.1),
+                region: area(0.60, 0.22, 0.18, 0.032),
+                ocr_confidence: 0.96,
+            }]);
+            prop_assert!(matches!(state.next(&other_frame, &q, true).unwrap(), Action::Scroll(false)));
+
+            // Frame 1 right after scroll: target appears at y1 -> must Wait.
+            let f1 = make_list(vec![OcrFragment {
+                text: format!("冠位钻研战{}魔术师{} {target_tier}", bracket_pair.0, bracket_pair.1),
+                region: area(0.60, y1, 0.18, 0.032),
+                ocr_confidence: 0.96,
+            }]);
+            prop_assert!(matches!(state.next(&f1, &q, true).unwrap(), Action::Wait));
+
+            // Frame 2: drifted by `drift` (> 0.015) -> MUST still Wait, never tap!
+            let y2 = (y1 - drift).max(0.14);
+            if (y1 - y2).abs() > 0.016 {
+                let f2 = make_list(vec![OcrFragment {
+                    text: format!("冠位钻研战{}魔术师{} {target_tier}", bracket_pair.0, bracket_pair.1),
+                    region: area(0.60, y2, 0.18, 0.032),
+                    ocr_confidence: 0.96,
+                }]);
+                prop_assert!(matches!(state.next(&f2, &q, true).unwrap(), Action::Wait));
+
+                // Frame 3: settled within <= 0.015 of y2 -> taps settled coordinate and resets scroll state!
+                let y3 = (y2 + settle_eps).clamp(0.14, 0.78);
+                let f3 = make_list(vec![OcrFragment {
+                    text: format!("冠位钻研战{}魔术师{} {target_tier}", bracket_pair.0, bracket_pair.1),
+                    region: area(0.60, y3, 0.18, 0.032),
+                    ocr_confidence: 0.96,
+                }]);
+                let action = state.next(&f3, &q, true).unwrap();
+                prop_assert!(matches!(action, Action::Tap(_)), "expected Tap once stationary, got {action:?}");
+                prop_assert!(!state.just_scrolled);
+                prop_assert!(!state.upward);
+                prop_assert_eq!(state.scrolls, 0);
+            }
+        }
+
+        /// P2 (Terminal false-positive & inertia guard):
+        /// Top news carousel slides and Chaldea Gate right-side promo badges
+        /// reading `冠位戴冠战` MUST NEVER be matched by `terminal_grand_entry`.
+        /// When a genuine red `冠位戴冠战` banner is also present outside the
+        /// Chaldea Gate band, `terminal_grand_entry` ALWAYS picks the red banner;
+        /// and after a Terminal scroll, a drifting banner MUST wait until settled.
+        #[test]
+        fn prop_p2_terminal_grand_entry_rejects_carousel_and_chaldea_gate_promo_badges(
+            carousel_x in 0.51f64..0.70f64,
+            carousel_w in 0.13f64..0.185f64,
+            carousel_h in 0.075f64..0.104f64,
+            promo_x in 0.78f64..0.84f64,
+            promo_y in 0.16f64..0.38f64,
+            promo_w in 0.10f64..0.15f64,
+            promo_h in 0.06f64..0.09f64,
+            real_x in 0.59f64..0.63f64,
+            real_y in 0.54f64..0.72f64,
+            real_w in 0.21f64..0.32f64,
+            real_h in 0.115f64..0.16f64,
+            drift in 0.025f64..0.10f64,
+        ) {
+            let fake_rows = vec![
+                OcrFragment {
+                    text: "冠位戴冠战".into(),
+                    region: area(carousel_x, 0.15, carousel_w, carousel_h),
+                    ocr_confidence: 1.0,
+                },
+                OcrFragment {
+                    text: "迦勒底之门".into(),
+                    region: area(0.555, promo_y + 0.02, 0.18, 0.072),
+                    ocr_confidence: 1.0,
+                },
+                OcrFragment {
+                    text: "冠位戴冠战".into(),
+                    region: area(promo_x, promo_y, promo_w, promo_h),
+                    ocr_confidence: 0.95,
+                },
+            ];
+            prop_assert!(terminal_grand_entry(&fake_rows).is_none());
+
+            let mut with_real = fake_rows;
+            with_real.push(OcrFragment {
+                text: "冠位戴冠战".into(),
+                region: area(real_x, real_y, real_w, real_h),
+                ocr_confidence: 0.98,
+            });
+            let picked = terminal_grand_entry(&with_real)
+                .expect("genuine red banner must be selected alongside fakes");
+            let expected_x = real_x + real_w / 2.0;
+            let expected_y = real_y + real_h / 2.0;
+            prop_assert!((picked.x - expected_x).abs() < 1e-6);
+            prop_assert!((picked.y - expected_y).abs() < 1e-6);
+
+            // After scrolling Terminal, a drifting genuine banner must Wait until stationary.
+            let mut state = RouteState {
+                just_scrolled: true,
+                ..Default::default()
+            };
+            let q = quest("grand");
+            let v1 = View {
+                rows: with_real.clone(),
+                support: false,
+                terminal: true,
+                grand: false,
+                back: None,
+                leave: None,
+                up: None,
+                down: None,
+            };
+            prop_assert!(matches!(state.next(&v1, &q, true).unwrap(), Action::Wait));
+
+            let mut shifted = with_real;
+            shifted.last_mut().unwrap().region.y = (real_y - drift).max(0.52);
+            let v2 = View { rows: shifted.clone(), ..v1 };
+            if (shifted.last().unwrap().region.y - real_y).abs() > 0.016 {
+                prop_assert!(matches!(state.next(&v2, &q, true).unwrap(), Action::Wait));
+                let v3 = View { rows: shifted, ..v2 };
+                prop_assert!(matches!(state.next(&v3, &q, true).unwrap(), Action::Tap(_)));
+            }
+        }
+
+        /// P5 (Cost-dialog fade-in retry vs confirmed mismatch):
+        /// 1. Any distinct valid Grand quest title (different tier including prefix
+        ///    tiers like `VI` vs `VII`, different class, or different Extra element)
+        ///    MUST return `ConfirmedMismatch` on frame 1 (never wait/retry).
+        /// 2. Corrupted suffixes (`V1`, `Vl`, `VI|`, dropped tier, trailing bleed)
+        ///    MUST return `Unreadable` so fade-in OCR glitches retry cleanly.
+        /// 3. Entering with insufficient held storm pods against a confirmed quote
+        ///    MUST return `ConfirmedMismatch` on frame 1 even if the storm-pod cost
+        ///    row is transiently unreadable.
+        #[test]
+        fn prop_p5_cost_dialog_title_and_stock_classification(
+            class_idx in 0usize..7usize,
+            other_class_offset in 1usize..7usize,
+            tier_idx in 0usize..7usize,
+            other_tier_offset in 1usize..7usize,
+            bracket_pair in prop_oneof![Just(("〔", "〕")), Just(("[", "]")), Just(("【", "】"))],
+            corrupted in prop_oneof![Just("V1"), Just("Vl"), Just("VI|"), Just(""), Just("VII 推荐")],
+            required_pods in 1u32..=9u32,
+            shortfall in 1u32..=9u32,
+        ) {
+            let classes = ["剑士", "弓兵", "枪兵", "骑兵", "魔术师", "暗匿者", "狂战士"];
+            let tiers = ["Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ", "Ⅵ", "Ⅶ"];
+            let cls = classes[class_idx];
+            let other_cls = classes[(class_idx + other_class_offset) % classes.len()];
+            let tier = tiers[tier_idx];
+            let other_tier = tiers[(tier_idx + other_tier_offset) % tiers.len()];
+            let held = required_pods.saturating_sub(shortfall).min(required_pods - 1);
+
+            let q = ActivityQuest {
+                quest_id: 94151200 + (class_idx * 10 + tier_idx) as u32,
+                title: format!("冠位钻研战〔{cls}〕 {tier}"),
+                war: format!("冠位戴冠战\n{cls}"),
+                kind: "grand".into(),
+                ap: 40,
+                storm_pods: required_pods,
+            };
+            let base_rows = |title: String, include_pod_cost: bool| -> Vec<OcrFragment> {
+                let mut rows = vec![
+                    OcrFragment {
+                        text: title,
+                        region: area(0.34, 0.13, 0.32, 0.06),
+                        ocr_confidence: 0.96,
+                    },
+                    OcrFragment {
+                        text: "AP 消耗：".into(),
+                        region: area(0.39, 0.36, 0.10, 0.05),
+                        ocr_confidence: 0.96,
+                    },
+                    OcrFragment {
+                        text: "40".into(),
+                        region: area(0.57, 0.36, 0.04, 0.05),
+                        ocr_confidence: 0.99,
+                    },
+                    OcrFragment {
+                        text: "风暴罐消耗：".into(),
+                        region: area(0.46, 0.49, 0.13, 0.05),
+                        ocr_confidence: 0.97,
+                    },
+                    OcrFragment {
+                        text: "风暴罐持有：".into(),
+                        region: area(0.46, 0.54, 0.13, 0.05),
+                        ocr_confidence: 0.97,
+                    },
+                    OcrFragment {
+                        text: held.to_string(),
+                        region: area(0.63, 0.54, 0.02, 0.04),
+                        ocr_confidence: 0.99,
+                    },
+                    OcrFragment {
+                        text: "任务开始".into(),
+                        region: area(0.61, 0.76, 0.10, 0.05),
+                        ocr_confidence: 0.99,
+                    },
+                ];
+                if include_pod_cost {
+                    rows.push(OcrFragment {
+                        text: required_pods.to_string(),
+                        region: area(0.63, 0.49, 0.02, 0.04),
+                        ocr_confidence: 0.99,
+                    });
+                }
+                rows
+            };
+
+            let diff_tier_title = format!("冠位钻研战{}{cls}{} {other_tier}", bracket_pair.0, bracket_pair.1);
+            prop_assert!(matches!(
+                cost_checked(&base_rows(diff_tier_title, true), &q, false),
+                Err(CostReadError::ConfirmedMismatch(_))
+            ));
+
+            let diff_class_title = format!("冠位钻研战{}{other_cls}{} {tier}", bracket_pair.0, bracket_pair.1);
+            prop_assert!(matches!(
+                cost_checked(&base_rows(diff_class_title, true), &q, false),
+                Err(CostReadError::ConfirmedMismatch(_))
+            ));
+
+            let corrupted_title = format!("冠位钻研战{}{cls}{} {corrupted}", bracket_pair.0, bracket_pair.1);
+            prop_assert!(matches!(
+                cost_checked(&base_rows(corrupted_title, true), &q, false),
+                Err(CostReadError::Unreadable(_))
+            ));
+
+            // Entering with insufficient stock fails immediately even without the storm-pod cost row.
+            let exact_title = format!("冠位钻研战{}{cls}{} {tier}", bracket_pair.0, bracket_pair.1);
+            prop_assert!(matches!(
+                cost_checked(&base_rows(exact_title, false), &q, true),
+                Err(CostReadError::ConfirmedMismatch(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn fast_confirm_expires_when_recovery_exceeds_three_seconds() {
+        let q = quest("grand");
+        let t0 = Instant::now();
+        let verified = runtime::VerifiedConfirm {
+            quest_id: q.quest_id,
+            ap: q.ap,
+            storm_pods: q.storm_pods,
+            verified_at: t0,
+        };
+        assert!(runtime::can_fast_confirm(
+            verified,
+            &q,
+            true,
+            false,
+            t0 + Duration::from_secs(2)
+        ));
+        // If sidecar recovery takes longer than 3s, fast-confirm must refuse to
+        // issue any click and force full loop re-verification.
+        assert!(!runtime::can_fast_confirm(
+            verified,
+            &q,
+            true,
+            false,
+            t0 + Duration::from_secs(4)
+        ));
+    }
+}

@@ -1,0 +1,153 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke, listen } from "../../tauri";
+import type { ChaldeaWorkspace } from "../../types/chaldeaAccount";
+import type { CaptureAppList, CaptureClientContext } from "../../types/packetCapture";
+import { getPacketCaptureApps, selectPacketCaptureApp } from "../packet-capture/packetCaptureApi";
+
+export function useChaldeaSync() {
+  const [workspace, setWorkspace] = useState<ChaldeaWorkspace | null>(null);
+  const [error, setError] = useState("");
+  const [readError, setReadError] = useState("");
+  const [operation, setOperation] = useState<"sync" | "stop" | null>(null);
+  const [clients, setClients] = useState<CaptureAppList | null>(null);
+  const [clientOperation, setClientOperation] = useState<"load" | "select" | null>(null);
+  const [clientError, setClientError] = useState<string | null>(null);
+  const alive = useRef(true);
+  const epoch = useRef(0);
+  const request = useRef(0);
+  const action = useRef(0);
+  const pending = useRef<"sync" | "stop" | null>(null);
+  const pendingClient = useRef<Promise<void> | null>(null);
+  const clientSnapshot = useRef<CaptureAppList | null>(null);
+  const refreshCapture = useRef(false);
+
+  const refresh = useCallback(async () => {
+    const currentEpoch = epoch.current;
+    const sequence = ++request.current;
+    try {
+      const value = await invoke<ChaldeaWorkspace>("get_chaldea_workspace");
+      if (alive.current && currentEpoch === epoch.current && sequence === request.current) {
+        setWorkspace(value);
+        setReadError("");
+      }
+    } catch (reason) {
+      if (alive.current && currentEpoch === epoch.current && sequence === request.current) setReadError(String(reason));
+    }
+  }, []);
+
+  useEffect(() => {
+    const lifecycleEpoch = epoch;
+    alive.current = true;
+    void refresh();
+    const changes = listen("chaldea-sync-progress", () => { void refresh(); });
+    const context = listen("packet-capture-context-changed", () => {
+      lifecycleEpoch.current++;
+      request.current++;
+      action.current++;
+      pending.current = null;
+      clientSnapshot.current = null;
+      setWorkspace(null); setClients(null); setOperation(null); setClientOperation(null);
+      setError(""); setReadError(""); setClientError(null);
+      void refresh();
+    });
+    const profiles = listen("profile-changed", () => {
+      epoch.current++;
+      request.current++;
+      action.current++;
+      pending.current = null;
+      clientSnapshot.current = null;
+      setWorkspace(null); setClients(null); setOperation(null); setClientOperation(null);
+      setError(""); setReadError(""); setClientError(null);
+      void refresh();
+    });
+    return () => {
+      alive.current = false;
+      lifecycleEpoch.current++;
+      for (const subscription of [changes, context, profiles]) void subscription.then(unlisten => unlisten()).catch(() => {});
+    };
+  }, [refresh]);
+
+  const active = workspace?.active === true;
+  useEffect(() => {
+    if (!active && !operation && workspace && !readError) return;
+    const timer = window.setInterval(() => { void refresh(); }, 1000);
+    return () => window.clearInterval(timer);
+  }, [active, operation, workspace, readError, refresh]);
+
+  const sync = async (forceCapture = false, allowSetup = false) => {
+    if (pending.current || active) return;
+    refreshCapture.current = forceCapture;
+    const sequence = ++action.current;
+    const currentEpoch = epoch.current;
+    pending.current = "sync";
+    setOperation("sync"); setError("");
+    const isCurrent = () => alive.current && currentEpoch === epoch.current && sequence === action.current;
+    try {
+      if (pendingClient.current) await pendingClient.current;
+      if (!isCurrent()) return;
+      const list = clientSnapshot.current;
+      const clientContext: CaptureClientContext | null = list ? {
+        serial: list.serial, server: list.server, selectedPackage: list.selectedPackage,
+      } : null;
+      const value = await invoke<ChaldeaWorkspace>("sync_chaldea", { clientContext, refresh: forceCapture, allowSetup });
+      if (isCurrent()) { request.current++; setWorkspace(value); }
+    } catch (reason) {
+      if (isCurrent()) setError(String(reason));
+    } finally {
+      if (isCurrent()) { pending.current = null; setOperation(null); }
+    }
+  };
+
+  const stop = async () => {
+    if (pending.current === "stop") return;
+    const sequence = ++action.current;
+    const currentEpoch = epoch.current;
+    pending.current = "stop";
+    setOperation("stop"); setError("");
+    try {
+      const value = await invoke<ChaldeaWorkspace>("cancel_chaldea_sync");
+      if (alive.current && currentEpoch === epoch.current && sequence === action.current) {
+        request.current++; setWorkspace(value);
+      }
+    } catch (reason) {
+      if (alive.current && currentEpoch === epoch.current && sequence === action.current) setError(String(reason));
+    } finally {
+      if (alive.current && currentEpoch === epoch.current && sequence === action.current) {
+        pending.current = null; setOperation(null);
+      }
+    }
+  };
+
+  const clientRequest = async (kind: "load" | "select", packageName?: string) => {
+    if (pending.current || pendingClient.current || active) return false;
+    const currentEpoch = epoch.current;
+    let finish!: () => void;
+    const completion = new Promise<void>(resolve => { finish = resolve; });
+    pendingClient.current = completion;
+    setClientOperation(kind); setClientError(null);
+    try {
+      const value = kind === "load" ? await getPacketCaptureApps()
+        : clientSnapshot.current && packageName ? await selectPacketCaptureApp(clientSnapshot.current, packageName) : null;
+      if (!value || !alive.current || currentEpoch !== epoch.current) return false;
+      clientSnapshot.current = value;
+      setClients(value);
+      return true;
+    } catch (reason) {
+      if (alive.current && currentEpoch === epoch.current) setClientError(String(reason));
+      return false;
+    } finally {
+      if (alive.current && currentEpoch === epoch.current) setClientOperation(null);
+      if (pendingClient.current === completion) pendingClient.current = null;
+      finish();
+    }
+  };
+
+  const canStop = active || operation !== null;
+  return {
+    workspace, error: error || readError, operation, active, canStop, initialLoading: workspace === null && !readError,
+    navigationLocked: canStop, busy: operation !== null,
+    clients, clientOperation, clientError, clientBusy: clientOperation !== null,
+    loadClients: () => clientRequest("load"), chooseClient: (packageName: string) => clientRequest("select", packageName),
+    sync, confirmSetup: () => sync(refreshCapture.current, true), stop, refresh,
+  };
+}

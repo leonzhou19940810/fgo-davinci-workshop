@@ -1,3 +1,4 @@
+use crate::sync_util::MutexExt;
 use super::*;
 
 /// One above-threshold digit detection inside the BATTLE strip,
@@ -106,7 +107,7 @@ pub fn debug_read_battle_scene(
     ensure_debug_sidecar(&app, &debug_state, current_server(&server_state))?;
 
     let region = runner::BATTLE_SCENE_REGION;
-    let mut guard = debug_state.0.lock().unwrap();
+    let mut guard = debug_state.0.lock_or_recover();
     let client = guard
         .as_mut()
         .ok_or_else(|| "debug sidecar not initialized".to_string())?;
@@ -255,7 +256,7 @@ pub fn debug_find_attack_button(
         cv_element_spec(&app, server, "Battle", runner::ATTACK_BUTTON_ELEMENT)?;
     let tap_point = runner::ATTACK_BUTTON;
 
-    let mut guard = debug_state.0.lock().unwrap();
+    let mut guard = debug_state.0.lock_or_recover();
     let client = guard
         .as_mut()
         .ok_or_else(|| "debug sidecar not initialized".to_string())?;

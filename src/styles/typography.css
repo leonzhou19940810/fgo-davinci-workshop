@@ -1,10 +1,24 @@
-@import "@fontsource-variable/ibm-plex-sans/wght.css";
-@import "@fontsource-variable/noto-sans-sc/wght.css";
-@import "@fontsource-variable/cormorant-garamond/wght.css";
+/* Bundle only Latin variable font slices; CJK uses native OS system fonts (~7 MB saved vs Noto + non-Latin). */
+@font-face {
+  font-family: "IBM Plex Sans Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 700;
+  src: url("@fontsource-variable/ibm-plex-sans/files/ibm-plex-sans-latin-wght-normal.woff2") format("woff2-variations");
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+}
 
-/* Penpot typography B. Latin glyphs use Plex; Chinese falls back to Noto. */
+@font-face {
+  font-family: "Cormorant Garamond Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 300 700;
+  src: url("@fontsource-variable/cormorant-garamond/files/cormorant-garamond-latin-wght-normal.woff2") format("woff2-variations");
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+
 :root {
-  --mash-font-ui: "IBM Plex Sans Variable", "Noto Sans SC Variable", system-ui, sans-serif;
+  --mash-font-ui: "IBM Plex Sans Variable", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
   --mash-font-decorative: "Cormorant Garamond Variable", Georgia, serif;
   --mash-font-numeric: var(--mash-font-ui);
 }

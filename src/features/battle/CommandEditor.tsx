@@ -6,6 +6,7 @@ import { CommandWorkspace, type CommandStep } from "./CommandWorkspace";
 import { useCommandDocument } from "./useCommandDocument";
 import { BattleSceneBlock } from "./BattleSceneBlock";
 import { preparationSkillUsageBeforeTurn } from "./preparationSkillUsage";
+import { commandTimeline } from "./commandTimelineSummary";
 import {
   deriveTurnPartyMembers,
   partyMembersToServants,
@@ -18,6 +19,7 @@ import type { Servant } from "../../types/servant";
 import type { MysticCode } from "../../types/mysticCode";
 
 interface CommandEditorProps {
+  initialEditorMode?: "quick" | "detailed";
   skillEditorLayout?: SkillEditorLayout;
   projectId: string | null;
   onBusyChange?: (busy: boolean) => void;
@@ -38,6 +40,7 @@ interface CommandEditorProps {
 }
 
 export function CommandEditor({
+  initialEditorMode = "quick",
   skillEditorLayout = "guided",
   projectId,
   onBusyChange,
@@ -55,6 +58,7 @@ export function CommandEditor({
   turnAttackModesEnabled = false,
   onGrandServantsChange,
 }: CommandEditorProps) {
+  const [quickMode, setQuickMode] = useState(initialEditorMode === "quick");
   const [step, setStep] = useState<CommandStep>("prep");
   const editor = useCommandDocument<BattleScene>(advancedMode ? null : projectId, false);
   useEffect(() => {
@@ -67,6 +71,7 @@ export function CommandEditor({
   if (advancedMode) {
     return (
       <AdvancedCommandEditor
+        initialEditorMode={initialEditorMode}
         skillEditorLayout={skillEditorLayout}
         onBusyChange={onBusyChange}
         projectId={projectId}
@@ -89,8 +94,12 @@ export function CommandEditor({
   const activeScene = scenes[activeIndex];
   const activeTurn = activeScene.turns[activeTurnIndex];
   const activePartyMembers = deriveTurnPartyMembers(initialPartyMembers, scenes, activeIndex, activeTurnIndex);
-  const configured = (turn: BattleTurn) => Boolean(turn.preparationActions?.length || turn.enemyTarget || turn.attackPriority.some(card => card.card) || turn.attackMode !== "normal");
+  const configured = (turn: BattleTurn) => Boolean(turn.preparationActions?.length || turn.enemyTarget || turn.attackPriority.some(card => card.card) || (turn.attackMode ?? "normal") !== "normal");
   return <CommandWorkspace
+    quickMode={quickMode} onQuickModeChange={setQuickMode}
+    timeline={commandTimeline(scenes, initialPartyMembers)}
+    onSelectTurn={(wave, turn) => editor.navigate(wave, turn)}
+    onCopyTurn={() => void editor.mutate({ type: "copyTurn" })}
     wave={activeIndex} waveCount={scenes.length} turn={activeTurnIndex} turns={activeScene.turns}
     fixedPreparation={skillEditorLayout === "simple" && step === "prep"}
     step={step} onStep={setStep} busy={editor.busy} error={editor.error}
@@ -99,12 +108,12 @@ export function CommandEditor({
     onAddTurn={() => void editor.mutate({ type: "addTurn" })} onDeleteTurn={() => void editor.mutate({ type: "deleteTurn" })}
     configuredWave={activeScene.turns.some(configured)} configuredTurn={configured(activeTurn)}
   >
-    <BattleSceneBlock key={`${activeScene.id}:${activeTurn.id}:${step}`} scene={activeTurn}
-      previousSkillUsage={skillEditorLayout === "simple" ? preparationSkillUsageBeforeTurn(initialPartyMembers, scenes, activeIndex, activeTurnIndex) : undefined}
+    <BattleSceneBlock key={`${activeScene.id}:${activeTurn.id}:${quickMode ? "quick" : step}`} scene={activeTurn} quickMode={quickMode}
+      previousSkillUsage={quickMode || skillEditorLayout === "simple" ? preparationSkillUsageBeforeTurn(initialPartyMembers, scenes, activeIndex, activeTurnIndex) : undefined}
       partyServants={partyMembersToServants(activePartyMembers)} partyMembers={activePartyMembers}
       disableAutoSkillTargetRecognition={disableAutoSkillTargetRecognition} mysticCode={mysticCode} homeMasterCode={homeMasterCode} mysticCodeGender={mysticCodeGender}
-      skillEditorLayout={skillEditorLayout}
-      turnAttackModesEnabled={turnAttackModesEnabled} step={step}
+      skillEditorLayout={quickMode ? "simple" : skillEditorLayout}
+      turnAttackModesEnabled={turnAttackModesEnabled} step={quickMode ? undefined : step}
       onChange={turn => void editor.mutate({ type: "updateTurn", turn })} />
   </CommandWorkspace>;
 }

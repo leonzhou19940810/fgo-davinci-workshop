@@ -1,0 +1,275 @@
+
+.command-stage {
+  overflow: hidden;
+  background: linear-gradient(var(--blue-a2) 1px, transparent 1px), linear-gradient(90deg, var(--blue-a2) 1px, transparent 1px), var(--color-background);
+  background-size: 32px 32px;
+}
+
+.command-workspace {
+  display: grid;
+  grid-template-columns: 181.5px minmax(0, 1fr);
+  gap: 16.5px;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  margin: 18px max(16px, calc((100% - 930px) / 2)) 9px;
+  position: relative;
+}
+
+.command-sidebar {
+  box-sizing: border-box;
+  padding-right: 15px;
+  border-right: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  min-height: 0;
+}
+
+.command-rail-label {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 15px;
+  color: var(--blue-11);
+  font-size: 10px;
+  letter-spacing: 1.8px;
+  white-space: nowrap;
+  height: 15px;
+  font-weight: 700;
+  line-height: 15px;
+}
+
+.command-rail-label > .rt-IconButton:first-of-type {
+  margin-left: auto;
+}
+
+.command-rail-label .rt-IconButton {
+  box-sizing: border-box;
+  width: 18px;
+  height: 15px;
+  padding: 0;
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.command-rail-label .rt-IconButton svg {
+  width: 13px;
+  height: 13px;
+}
+
+.command-scene-controls {
+  display: grid;
+  grid-template-columns: 30px minmax(30px, 1fr) 30px 30px 24px;
+  align-items: center;
+  margin: 0 0 27px 21px;
+  min-height: 27px;
+}
+
+.command-turn-controls {
+  margin-bottom: 34.5px;
+}
+
+.command-scene-controls strong {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 27px;
+}
+
+.command-scene-controls > span {
+  font-size: 10px;
+  color: var(--gray-10);
+  margin-right: auto;
+  white-space: nowrap;
+}
+
+.command-scene-controls .rt-IconButton {
+  box-sizing: border-box;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.command-diamond {
+  display: inline-block;
+  flex: 0 0 8px;
+  width: 8px;
+  height: 8px;
+  border: 1px solid var(--gray-9);
+  transform: rotate(45deg);
+  background: var(--color-background);
+}
+
+[aria-pressed="true"] > .command-diamond {
+  background: var(--blue-9);
+  border-color: var(--blue-9);
+}
+
+.command-step-list {
+  position: relative;
+  display: grid;
+  margin: 6px 0 0 3px;
+  gap: 9px;
+}
+
+.command-step-list::before {
+  content: "";
+  position: absolute;
+  left: 9px;
+  top: 21px;
+  bottom: 21px;
+  width: 1px;
+  background: var(--blue-6);
+}
+
+.command-step-list button {
+  border: 0;
+  background: none;
+  color: var(--gray-12);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  text-align: left;
+  min-height: 42px;
+  padding: 0;
+  cursor: pointer;
+  position: relative;
+}
+
+.command-step-node {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  border: 1px solid var(--gray-7);
+  transform: rotate(45deg);
+  background: var(--color-background);
+}
+
+.command-step-node span {
+  transform: rotate(-45deg);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.command-step-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  padding: 5.25px 9px;
+  border-radius: 3px;
+  min-width: 0;
+}
+
+.command-step-copy b {
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 13.5px;
+}
+
+.command-step-copy small {
+  font-size: 10px;
+  color: var(--gray-10);
+  font-weight: 500;
+  line-height: 15px;
+}
+
+.command-step-list [aria-pressed="true"] .command-step-node {
+  border-color: var(--blue-9);
+  color: var(--blue-11);
+}
+
+.command-step-list [aria-pressed="true"] .command-step-copy {
+  background: var(--blue-a3);
+  color: var(--blue-11);
+}
+
+.command-step-list [aria-pressed="true"] small {
+  color: var(--blue-11);
+}
+
+.command-content {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.command-phase-header {
+  flex-shrink: 0;
+  min-height: 54px;
+  padding-left: 24px;
+  box-sizing: border-box;
+}
+
+.command-phase-header > small {
+  font-size: 10px;
+  color: var(--gray-10);
+  font-weight: 700;
+  display: block;
+  line-height: 15px;
+}
+
+.command-phase-header > div {
+  display: flex;
+  gap: 24px;
+  align-items: center;
+  margin-top: 0;
+  min-height: 39px;
+}
+
+.command-phase-header strong {
+  align-self: flex-start;
+  margin-top: 1.5px;
+  font-size: 18px;
+  font-weight: 700;
+  width: 36px;
+  border-right: 0;
+  flex: 0 0 36px;
+  line-height: 27px;
+  position: relative;
+}
+
+.command-phase-header h2 {
+  margin: 0 0 3px;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 21px;
+}
+
+.command-phase-header span small {
+  display: block;
+  font-size: 10px;
+  color: var(--gray-10);
+  letter-spacing: 0;
+  font-weight: 700;
+  line-height: 15px;
+}
+
+.command-content > .command-scroll-region {
+  overflow: auto;
+  flex: 1;
+  min-height: 0;
+  scrollbar-width: thin;
+  padding: 0 0 20px;
+  container: command-body / inline-size;
+  margin-top: 12px;
+}
+
+.command-edit-surface {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.command-error {
+  font-size: 12px;
+  color: var(--red-11);
+  padding: 8px;
+}

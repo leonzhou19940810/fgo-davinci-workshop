@@ -144,7 +144,7 @@ describe("RankUpQuestPage", () => {
     expect(screen.getByRole("button", { name: /强化分组/ })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "管理所有队伍…" })).toBeInTheDocument();
     await user.type(screen.getByRole("textbox", { name: "搜索队伍" }), "第二");
-    await user.click(screen.getByRole("button", { name: /第二强化队伍/ }));
+    await user.click(screen.getByRole("button", { name: /^普通 第二强化队伍/ }));
     expect(callbacks.onProjectSelect).toHaveBeenCalledWith(secondProject.id);
   });
 
