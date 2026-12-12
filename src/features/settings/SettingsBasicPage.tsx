@@ -5,13 +5,17 @@ import {
   Flex,
   Heading,
   Select,
+  Spinner,
   Text,
   Tooltip,
 } from "@radix-ui/themes";
+import type { Update } from "@tauri-apps/plugin-updater";
 import { DiamondSwitch } from "../../components/common/DiamondSwitch";
+import { forkAttribution } from "../../config/forkAttribution";
 import { SettingsRow } from "./SettingsRow";
 import { TouchControlSetting } from "./TouchControlSetting";
-import { invoke } from "../../tauri";
+import { invoke, openExternalUrl } from "../../tauri";
+import type { UpdateCheckNotice } from "../app/useAppTools";
 import {
   DEFAULT_BATTLE_START_PANEL,
   normalizeBattleStartPanel,
@@ -21,6 +25,7 @@ import {
 } from "../../types/appUiSettings";
 import type { RecognitionSettings } from "../../types/recognition";
 import { isAppColorTheme, type AppColorTheme } from "../../types/theme";
+import type { WindowChrome } from "../../types/windowChrome";
 import { normalizeRecognitionSettings } from "./recognitionSettingsModel";
 
 export function SettingsBasicPage({
@@ -33,6 +38,14 @@ export function SettingsBasicPage({
   colorThemeError,
   onColorThemeReload,
   onColorThemeChange,
+  availableUpdate,
+  updateChecking = false,
+  updateInstalling = false,
+  updateProgressText,
+  updateInstallError,
+  updateCheckNotice,
+  onCheckForUpdates,
+  onInstallUpdate,
 }: {
   active: boolean;
   onSkillEditorLayoutChange?: (value: SkillEditorLayout) => void;
@@ -43,7 +56,16 @@ export function SettingsBasicPage({
   colorThemeError?: string;
   onColorThemeReload?: () => Promise<void>;
   onColorThemeChange?: (value: AppColorTheme) => Promise<void>;
+  availableUpdate?: Pick<Update, "version" | "currentVersion" | "body"> | null;
+  updateChecking?: boolean;
+  updateInstalling?: boolean;
+  updateProgressText?: string | null;
+  updateInstallError?: string | null;
+  updateCheckNotice?: UpdateCheckNotice;
+  onCheckForUpdates?: () => void;
+  onInstallUpdate?: () => void;
 }) {
+  const [appVersion, setAppVersion] = useState<string | null>(null);
   const [skillEditorLayout, setSkillEditorLayout] = useState<SkillEditorLayout>("guided");
   const [battleStartPanel, setBattleStartPanel] = useState<BattleStartPanel>(
     DEFAULT_BATTLE_START_PANEL
@@ -58,6 +80,14 @@ export function SettingsBasicPage({
   const [savedMessage, setSavedMessage] = useState<string | null>(null);
   const [savingGender, setSavingGender] = useState(false);
   const [savingColorTheme, setSavingColorTheme] = useState(false);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+
+  const openFeedbackLink = useCallback((url: string) => {
+    setFeedbackError(null);
+    void openExternalUrl(url).catch((err) => {
+      setFeedbackError(`打开反馈页面失败：${String(err)}`);
+    });
+  }, []);
 
   const saveColorTheme = async (value: string) => {
     if (!isAppColorTheme(value) || !onColorThemeChange) return;
@@ -154,6 +184,21 @@ export function SettingsBasicPage({
     }
   }, [active, loadSettings]);
 
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    void invoke<WindowChrome | null>("get_window_chrome")
+      .then((chrome) => {
+        if (!cancelled && chrome?.version) {
+          setAppVersion(chrome.version);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [active]);
+
   const saveBondStopSetting = useCallback(
     async (command: string, value: boolean) => {
       setSaving(true);
@@ -220,9 +265,89 @@ export function SettingsBasicPage({
     }
   }, [applySettings]);
 
+  const updateHelp = updateInstallError ? (
+    <Text size="1" color="red" role="alert">更新失败：{updateInstallError}</Text>
+  ) : updateCheckNotice?.kind === "error" ? (
+    <Text size="1" color="red" role="alert">{updateCheckNotice.message}</Text>
+  ) : availableUpdate ? (
+    <Text size="1" color="blue">
+      发现新版本 v{availableUpdate.version}
+      {updateInstalling && updateProgressText ? `（${updateProgressText}）` : ""}
+    </Text>
+  ) : updateCheckNotice?.kind === "upToDate" ? (
+    <Text size="1" color="green">{updateCheckNotice.message}</Text>
+  ) : undefined;
+
   return (
     <Box className="settings-section-panel settings-basic">
       <Flex direction="column" className="recognition-setting-block">
+        <section className="settings-basic-group" aria-label="应用更新与反馈">
+          <Heading as="h3" size="3" className="settings-basic-group-title">应用更新与反馈</Heading>
+          <SettingsRow
+            label="检查应用更新"
+            description={`${forkAttribution.forkDisplayName}${appVersion ? ` v${appVersion}` : ""} · 支持签名应用内一键更新；国服关卡目录可在「国服关卡资料」刷新免发版更新`}
+            help={updateHelp}
+          >
+            {availableUpdate && onInstallUpdate ? (
+              <>
+                <Button
+                  type="button"
+                  size="1"
+                  variant="ghost"
+                  color="gray"
+                  disabled={updateChecking || updateInstalling || !onCheckForUpdates}
+                  onClick={onCheckForUpdates}
+                >
+                  重检
+                </Button>
+                <Button
+                  type="button"
+                  size="2"
+                  variant="solid"
+                  disabled={updateChecking || updateInstalling}
+                  onClick={onInstallUpdate}
+                >
+                  {updateInstalling ? <Spinner size="1" /> : null}
+                  {updateInstalling ? (updateProgressText ?? "更新中…") : `更新 v${availableUpdate.version}`}
+                </Button>
+              </>
+            ) : (
+              <Button
+                type="button"
+                size="2"
+                variant="soft"
+                disabled={updateChecking || updateInstalling || !onCheckForUpdates}
+                onClick={onCheckForUpdates}
+              >
+                {updateChecking ? <Spinner size="1" /> : null}
+                {updateChecking ? "检测中…" : "检查更新"}
+              </Button>
+            )}
+          </SettingsRow>
+          <SettingsRow
+            label="意见反馈与许愿池"
+            description="提交功能想法、查看高票需求或反馈 Bug（请勿将本分支衍生问题报给原项目 Mash；识别异常建议附带状态栏导出的脱敏诊断包）"
+            help={feedbackError ? <Text size="1" color="red" role="alert">{feedbackError}</Text> : undefined}
+          >
+            <Button
+              type="button"
+              size="1"
+              variant="soft"
+              onClick={() => openFeedbackLink(forkAttribution.forkFeedbackFormUrl)}
+            >
+              免登录反馈
+            </Button>
+            <Button
+              type="button"
+              size="1"
+              variant="ghost"
+              color="gray"
+              onClick={() => openFeedbackLink(forkAttribution.forkIssuesUrl)}
+            >
+              GitHub ↗
+            </Button>
+          </SettingsRow>
+        </section>
         <section className="settings-basic-group" aria-label="外观">
           <Heading as="h3" size="3" className="settings-basic-group-title">外观</Heading>
           <SettingsRow label="主题" description="选择界面主题颜色"
@@ -251,7 +376,7 @@ export function SettingsBasicPage({
               </Select.Content>
             </Select.Root>
           </SettingsRow>
-          <SettingsRow label="御主性别" description="仅影响 Mash 中的御主显示">
+          <SettingsRow label="御主性别" description={`仅影响 ${forkAttribution.forkDisplayName} 中的御主显示`}>
             <Select.Root value={mysticCodeGender ?? "female"}
               onValueChange={(value) => void saveMysticCodeGender(value as MysticCodeGender)} disabled={saving || savingGender}>
               <Select.Trigger aria-label="御主性别" className="recognition-mode-select" />

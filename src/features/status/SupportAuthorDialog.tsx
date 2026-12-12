@@ -56,9 +56,31 @@ export function SupportAuthorDialog() {
         </Dialog.Description>
 
         <section className="sponsorship-section" aria-label="支持本分支维护者">
-          <Flex align="center" gap="2" wrap="wrap" mb="2">
-            <Text size="3" weight="bold">支持 {forkAttribution.forkDisplayName} 维护者</Text>
-            <Badge color="blue" variant="soft">{forkAttribution.maintainerLabel}</Badge>
+          <Flex align="center" justify="between" gap="2" wrap="wrap" mb="2">
+            <Flex align="center" gap="2" wrap="wrap">
+              <Text size="3" weight="bold">支持 {forkAttribution.forkDisplayName} 维护者</Text>
+              <Badge color="blue" variant="soft">{forkAttribution.maintainerLabel}</Badge>
+            </Flex>
+            <Flex align="center" gap="2" wrap="wrap">
+              <Button
+                type="button"
+                size="1"
+                variant="soft"
+                onClick={() => void openExternalUrl(forkAttribution.forkFeedbackFormUrl).catch(console.error)}
+              >
+                意见反馈
+                <ExternalLinkIcon width={12} height={12} />
+              </Button>
+              <Button
+                type="button"
+                size="1"
+                variant="ghost"
+                onClick={() => void openExternalUrl(forkAttribution.forkDiscussionsUrl).catch(console.error)}
+              >
+                许愿池
+                <ExternalLinkIcon width={12} height={12} />
+              </Button>
+            </Flex>
           </Flex>
           {hasForkQr ? (
             <div className="sponsorship-code-grid">

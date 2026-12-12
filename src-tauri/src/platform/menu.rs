@@ -69,7 +69,7 @@ pub(crate) fn configure_app_menu(app: &tauri::App) -> tauri::Result<()> {
             &MenuItem::with_id(
                 handle,
                 CHECK_FOR_UPDATE_MENU_ID,
-                "Check for Update...",
+                "检查更新...",
                 true,
                 None::<&str>,
             )?,
@@ -127,7 +127,7 @@ pub(crate) fn configure_app_menu(app: &tauri::App) -> tauri::Result<()> {
                     &MenuItem::with_id(
                         handle,
                         CHECK_FOR_UPDATE_MENU_ID,
-                        "Check for Update...",
+                        "检查更新...",
                         true,
                         None::<&str>,
                     )?,

@@ -1,0 +1,66 @@
+name: Bug 反馈（达·芬奇工房）
+description: 反馈达·芬奇工房（DaVinci）的识别异常、功能故障或崩溃问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请注意：
+        - **本仓库为达·芬奇工房（DaVinci，基于 Mash MIT 二次开发）的独立衍生分支**，请勿将本分支新增功能（如 0 AP 自由关/剧情连清、LB7 九层地图切层等）的问题提交到原项目 `ZaiZheTingDun/mash-app`。
+        - 遇到识别或流程卡住时，强烈建议点击软件底部「操作日志 → 导出脱敏诊断包」，把生成的 `.zip` 拖入下方（诊断包不包含账号密码或个人敏感信息）。
+
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本
+      description: 可在软件「设置 → 基础设置」顶部查看
+      placeholder: 例如 v0.36.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 系统与模拟器
+      options:
+        - macOS · BlueStacks Air
+        - macOS · MuMu 模拟器
+        - Windows · MuMu 模拟器
+        - Windows · 雷电模拟器
+        - Windows · BlueStacks
+        - 其他模拟器 / 真机
+    validations:
+      required: true
+
+  - type: dropdown
+    id: server
+    attributes:
+      label: 游戏区服
+      options:
+        - 国服 CN
+        - 日服 JP
+        - 繁中 TW
+        - 美服 NA
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 问题现象与复现步骤
+      description: 请说明在哪个关卡/功能（如 0 AP 自由关首通、自动续刷、戴冠战等）卡住或报错
+      placeholder: |
+        1. 进入「国服关卡资料 → 章节首通清理」...
+        2. 跑到第 X 章某关时停在...
+        3. 预期行为 / 实际行为：
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostic
+    attributes:
+      label: 截图或脱敏诊断包（可选，但非常有助于快速修复）
+      description: 可直接把截图或脱敏诊断包 `.zip` 拖放到此文本框中
+    validations:
+      required: false

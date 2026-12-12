@@ -9,6 +9,11 @@ import { invoke } from "../../tauri";
 import type { SelfCheckStatus } from "../../types/selfCheck";
 import { checkApplicationUpdate } from "../settings/applicationUpdate";
 
+export type UpdateCheckNotice = {
+  kind: "upToDate" | "error";
+  message: string;
+} | null;
+
 export function useAppTools({
   appendOperationLog,
   availableUpdate,
@@ -20,6 +25,7 @@ export function useAppTools({
   setSelfCheckLoading,
   setSelfCheckOpen,
   setSelfCheckStatus,
+  setUpdateCheckNotice,
   setUpdateChecking,
   setUpdateInstallError,
   setUpdateInstalling,
@@ -36,6 +42,7 @@ export function useAppTools({
   setSelfCheckLoading: React.Dispatch<React.SetStateAction<boolean>>;
   setSelfCheckOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setSelfCheckStatus: React.Dispatch<React.SetStateAction<SelfCheckStatus | null>>;
+  setUpdateCheckNotice?: React.Dispatch<React.SetStateAction<UpdateCheckNotice>>;
   setUpdateChecking: React.Dispatch<React.SetStateAction<boolean>>;
   setUpdateInstallError: React.Dispatch<React.SetStateAction<string | null>>;
   setUpdateInstalling: React.Dispatch<React.SetStateAction<boolean>>;
@@ -47,28 +54,38 @@ export function useAppTools({
     updateInProgress.current = true;
     setUpdateChecking(true);
     setUpdateProgressText(null);
+    if (manual) {
+      setUpdateCheckNotice?.(null);
+      setUpdateInstallError(null);
+    }
     try {
       const update = await checkApplicationUpdate();
       downloadedUpdate.current = null;
       setAvailableUpdate(update);
       setUpdateInstallError(null);
       if (update) {
+        setUpdateCheckNotice?.(null);
         handleUpdateLogOpenChange(true);
       } else {
         handleUpdateLogOpenChange(false);
         if (manual) {
+          setUpdateCheckNotice?.({ kind: "upToDate", message: "当前已是最新版本" });
           handleOperationLogOpenChange(true);
           appendOperationLog("当前已是最新版本");
         }
       }
     } catch (err) {
-      if (manual) handleOperationLogOpenChange(true);
-      appendOperationLog(`检查更新失败: ${String(err)}`, "warn");
+      const message = `检查更新失败: ${String(err)}`;
+      if (manual) {
+        setUpdateCheckNotice?.({ kind: "error", message });
+        handleOperationLogOpenChange(true);
+      }
+      appendOperationLog(message, "warn");
     } finally {
       updateInProgress.current = false;
       setUpdateChecking(false);
     }
-  }, [appendOperationLog, downloadedUpdate, handleOperationLogOpenChange, handleUpdateLogOpenChange, setAvailableUpdate, setUpdateChecking, setUpdateInstallError, setUpdateProgressText, updateInProgress]);
+  }, [appendOperationLog, downloadedUpdate, handleOperationLogOpenChange, handleUpdateLogOpenChange, setAvailableUpdate, setUpdateCheckNotice, setUpdateChecking, setUpdateInstallError, setUpdateProgressText, updateInProgress]);
 
   const runSelfCheck = useCallback(async () => {
     setSelfCheckOpen(true);

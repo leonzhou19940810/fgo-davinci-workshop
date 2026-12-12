@@ -1,0 +1,272 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import {
+  assembleVerifiedRelease,
+  assertReleaseChannelSafety,
+  queryRemoteReleaseState,
+  validateReleaseIdentity,
+} from "../shared/davinci-release.mjs";
+
+const DAVINCI_PUBKEY =
+  "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE4MDNBRDNBQjcxNEUzOTQKUldTVTR4UzNPcTBER1BYZFkrR1lvMTQwdjA5b3czQXBvS3E3amtNakloVVd0NDdkSnZwMlNBcjQK";
+const UPSTREAM_PUBKEY =
+  "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVGODc4MTM2NzI2OTM1NDQKUldSRU5XbHlOb0dINzFpNWk5TnBIQUJzKzN5YXBkZU51VEhLUksyTzg3N2hDOUljSTZVRTcwZ0YK";
+
+function createRepoFixture(t, {
+  tauriVersion = "0.36.0",
+  cargoVersion = "0.36.0",
+  versionsTomlVersion = "0.36.0",
+  macPubkey = DAVINCI_PUBKEY,
+  winPubkey = DAVINCI_PUBKEY,
+} = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "davinci-release-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, "src-tauri"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "src-tauri/tauri.conf.json"),
+    JSON.stringify({
+      productName: "DaVinci",
+      version: tauriVersion,
+      plugins: { updater: { pubkey: macPubkey } },
+    }),
+  );
+  fs.writeFileSync(
+    path.join(dir, "src-tauri/tauri.windows.conf.json"),
+    JSON.stringify({
+      plugins: { updater: { pubkey: winPubkey } },
+    }),
+  );
+  fs.writeFileSync(
+    path.join(dir, "src-tauri/Cargo.toml"),
+    `[package]\nname = "mash"\nversion = "${cargoVersion}"\n`,
+  );
+  fs.writeFileSync(
+    path.join(dir, "versions.toml"),
+    `[app]\nversion = "${versionsTomlVersion}"\n`,
+  );
+  return dir;
+}
+
+function createDistFixture(t, { emptySig = false } = {}) {
+  const distDir = fs.mkdtempSync(path.join(os.tmpdir(), "davinci-dist-test-"));
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "davinci-out-test-"));
+  t.after(() => {
+    fs.rmSync(distDir, { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
+  });
+  const macDir = path.join(distDir, "davinci-build-darwin-aarch64");
+  const winDir = path.join(distDir, "davinci-build-windows-x86_64");
+  fs.mkdirSync(macDir, { recursive: true });
+  fs.mkdirSync(winDir, { recursive: true });
+
+  fs.writeFileSync(path.join(macDir, "DaVinci.app.tar.gz"), "mac-tar-payload");
+  fs.writeFileSync(path.join(macDir, "DaVinci.app.tar.gz.sig"), emptySig ? "   \n" : "bWFjLXNpZw==");
+  fs.writeFileSync(path.join(macDir, "DaVinci_0.36.0_aarch64.dmg"), "mac-dmg-payload");
+
+  fs.writeFileSync(path.join(winDir, "DaVinci_0.36.0_x64-setup.exe"), "win-exe-payload");
+  fs.writeFileSync(path.join(winDir, "DaVinci_0.36.0_x64-setup.exe.sig"), "d2luLXNpZw==");
+  return { distDir, outDir };
+}
+
+test("validateReleaseIdentity rejects mismatched tags, reserved tags, version drift, and upstream pubkeys", (t) => {
+  const repo = createRepoFixture(t);
+
+  const ok = validateReleaseIdentity({ rootDir: repo, refType: "tag", refName: "v0.36.0" });
+  assert.equal(ok.tag, "v0.36.0");
+  assert.equal(ok.version, "0.36.0");
+
+  assert.throws(
+    () => validateReleaseIdentity({ rootDir: repo, refType: "tag", refName: "v0.37.0" }),
+    /Git tag mismatch/,
+  );
+  assert.throws(
+    () => validateReleaseIdentity({ rootDir: repo, inputTag: "v0.34.0" }),
+    /Release tag mismatch/,
+  );
+  assert.throws(
+    () => validateReleaseIdentity({ rootDir: repo, inputTag: "app-latest" }),
+    /Refusing reserved release tag/,
+  );
+
+  const badCargo = createRepoFixture(t, { cargoVersion: "0.35.0" });
+  assert.throws(() => validateReleaseIdentity({ rootDir: badCargo }), /Version mismatch/);
+
+  const badUpstream = createRepoFixture(t, {
+    macPubkey: UPSTREAM_PUBKEY,
+    winPubkey: UPSTREAM_PUBKEY,
+  });
+  assert.throws(() => validateReleaseIdentity({ rootDir: badUpstream }), /upstream Mash/);
+});
+
+test("queryRemoteReleaseState distinguishes 404 from transient API failure and fails closed on network/5xx errors", () => {
+  // All 404 -> clean first-time release state.
+  const emptyState = queryRemoteReleaseState({
+    repo: "leonzhou19940810/fgo-davinci-workshop",
+    tag: "v0.36.0",
+    runGh: () => ({ status: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" }),
+  });
+  assert.equal(emptyState.existingReleaseCommit, "");
+  assert.equal(emptyState.existingFeed, null);
+  assert.equal(emptyState.existingRelease, null);
+
+  // Persistent 500 error MUST throw fail-closed after bounded retries instead of returning null.
+  let attempts = 0;
+  assert.throws(
+    () =>
+      queryRemoteReleaseState({
+        repo: "leonzhou19940810/fgo-davinci-workshop",
+        tag: "v0.36.0",
+        maxAttempts: 3,
+        runGh: () => {
+          attempts += 1;
+          return { status: 1, stdout: "", stderr: "gh: Internal Server Error (HTTP 500)" };
+        },
+      }),
+    /fail-closed/,
+  );
+  assert.equal(attempts, 3);
+
+  // Transient error that recovers on attempt 2 succeeds and preserves newer app-latest feed.
+  let feedAttempts = 0;
+  const recovered = queryRemoteReleaseState({
+    repo: "leonzhou19940810/fgo-davinci-workshop",
+    tag: "v0.36.0",
+    maxAttempts: 3,
+    runGh: (args) => {
+      const endpoint = args[args.length - 1];
+      if (endpoint.endsWith("/git/ref/tags/v0.36.0")) {
+        return { status: 1, stdout: "", stderr: "HTTP 404 Not Found" };
+      }
+      if (endpoint.endsWith("/releases/tags/app-latest")) {
+        feedAttempts += 1;
+        if (feedAttempts === 1) {
+          return { status: 1, stdout: "", stderr: "dial tcp: i/o timeout" };
+        }
+        return {
+          status: 0,
+          stdout: JSON.stringify({ assets: [{ id: 99, name: "latest.json" }] }),
+          stderr: "",
+        };
+      }
+      if (endpoint.endsWith("/releases/assets/99")) {
+        return { status: 0, stdout: JSON.stringify({ version: "0.37.0" }), stderr: "" };
+      }
+      if (endpoint.endsWith("/releases/tags/v0.36.0")) {
+        return { status: 1, stdout: "", stderr: "HTTP 404 Not Found" };
+      }
+      throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+    },
+  });
+  assert.equal(recovered.existingFeed?.version, "0.37.0");
+  assert.throws(
+    () => assertReleaseChannelSafety({ version: "0.36.0", tag: "v0.36.0", existingFeed: recovered.existingFeed }),
+    /Refusing to downgrade/,
+  );
+});
+
+test("assembleVerifiedRelease preserves existing release assets without clobbering, reuses pub_date, and enforces signatures", (t) => {
+  const { distDir, outDir } = createDistFixture(t);
+  const verifiedCalls = [];
+  const fakeVerify = (file, sig, key) => {
+    verifiedCalls.push({ file: path.basename(file), sig: path.basename(sig), key });
+  };
+
+  const first = assembleVerifiedRelease({
+    version: "0.36.0",
+    tag: "v0.36.0",
+    repo: "leonzhou19940810/fgo-davinci-workshop",
+    pubkey: DAVINCI_PUBKEY,
+    distDir,
+    outDir,
+    pubDate: "2026-12-12T08:00:00.000Z",
+    verifySigFn: fakeVerify,
+  });
+  assert.equal(verifiedCalls.length, 2);
+  assert.equal(first.releaseExists, false);
+  assert.equal(first.missingAssets.length, 7);
+
+  // Identical retry against existing release preserves pub_date and only reports truly missing assets.
+  const retry = assembleVerifiedRelease({
+    version: "0.36.0",
+    tag: "v0.36.0",
+    repo: "leonzhou19940810/fgo-davinci-workshop",
+    pubkey: DAVINCI_PUBKEY,
+    distDir,
+    outDir,
+    pubDate: "2026-12-12T09:00:00.000Z",
+    existingRelease: {
+      exists: true,
+      assets: [
+        "DaVinci.app.tar.gz",
+        "DaVinci.app.tar.gz.sig",
+        "DaVinci_0.36.0_aarch64.dmg",
+        "DaVinci_0.36.0_x64-setup.exe",
+        "DaVinci_0.36.0_x64-setup.exe.sig",
+        "SHA256SUMS.txt",
+      ],
+      checksumsText: first.checksumsText,
+      latestJson: first.latest,
+    },
+    verifySigFn: fakeVerify,
+  });
+  assert.equal(retry.releaseExists, true);
+  assert.equal(retry.latest.pub_date, "2026-12-12T08:00:00.000Z");
+  assert.deepEqual(retry.missingAssets, ["latest.json"]);
+
+  // Mutated existing release checksums are rejected.
+  assert.throws(
+    () =>
+      assembleVerifiedRelease({
+        version: "0.36.0",
+        tag: "v0.36.0",
+        repo: "leonzhou19940810/fgo-davinci-workshop",
+        pubkey: DAVINCI_PUBKEY,
+        distDir,
+        outDir,
+        existingRelease: {
+          exists: true,
+          assets: ["SHA256SUMS.txt"],
+          checksumsText: "0000000000000000000000000000000000000000000000000000000000000000  DaVinci.app.tar.gz\n",
+          latestJson: null,
+        },
+        verifySigFn: fakeVerify,
+      }),
+    /different SHA256SUMS/,
+  );
+
+  // Cryptographic verification failure blocks publish.
+  assert.throws(
+    () =>
+      assembleVerifiedRelease({
+        version: "0.36.0",
+        tag: "v0.36.0",
+        repo: "leonzhou19940810/fgo-davinci-workshop",
+        pubkey: DAVINCI_PUBKEY,
+        distDir,
+        outDir,
+        verifySigFn: () => {
+          throw new Error("Signature verification failed");
+        },
+      }),
+    /Signature verification failed/,
+  );
+
+  // Empty signature file is rejected even before invoking minisign.
+  const emptyFixture = createDistFixture(t, { emptySig: true });
+  assert.throws(
+    () =>
+      assembleVerifiedRelease({
+        version: "0.36.0",
+        tag: "v0.36.0",
+        repo: "leonzhou19940810/fgo-davinci-workshop",
+        pubkey: DAVINCI_PUBKEY,
+        distDir: emptyFixture.distDir,
+        outDir: emptyFixture.outDir,
+        verifySigFn: fakeVerify,
+      }),
+    /Empty updater signature/,
+  );
+});

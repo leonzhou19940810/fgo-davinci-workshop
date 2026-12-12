@@ -1,0 +1,26 @@
+name: 功能建议 / 需求许愿
+description: 提交新功能想法、交互优化或新的 FGO 自动化场景建议
+title: "[建议] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出任何能帮你省心省力的自动化想法！
+        如果你想和大家一起讨论、看看别人点赞最高的需求，也可以直接去 [GitHub Discussions 许愿池](https://github.com/leonzhou19940810/fgo-davinci-workshop/discussions) 发帖或点 👍 投票。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你想解决什么痛点 / 什么 FGO 场景？
+      placeholder: 例如：希望在 XX 活动/关卡里能自动……
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 你期望的使用方式（可选）
+      placeholder: 最好能描述你希望在哪个页面点什么按钮、遇到异常时如何安全停止
+    validations:
+      required: false

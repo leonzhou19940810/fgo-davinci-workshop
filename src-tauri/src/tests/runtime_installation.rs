@@ -53,9 +53,11 @@ fn windows_runtime_manifest_and_installer_are_configured() {
         config["bundle"]["windows"]["nsis"]["installMode"],
         "currentUser"
     );
+    let expected_endpoint =
+        "https://github.com/leonzhou19940810/fgo-davinci-workshop/releases/download/app-latest/latest.json";
     assert_eq!(
         config["plugins"]["updater"]["endpoints"],
-        serde_json::json!([])
+        serde_json::json!([expected_endpoint])
     );
     assert!(config["plugins"]["updater"]["pubkey"]
         .as_str()
@@ -72,23 +74,71 @@ fn windows_runtime_manifest_and_installer_are_configured() {
 #[test]
 fn fork_build_never_points_updater_at_official_release_feed() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let expected_endpoint =
+        "https://github.com/leonzhou19940810/fgo-davinci-workshop/releases/download/app-latest/latest.json";
+    let mut pubkeys = Vec::new();
     for file in ["tauri.conf.json", "tauri.windows.conf.json"] {
         let config: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(root.join(file)).unwrap()).unwrap();
+        let updater = config["plugins"].get("updater");
         assert!(
-            !crate::platform::updater_endpoints_enabled_from_json(
-                config["plugins"].get("updater")
-            ),
-            "{file} must not enable official Mash auto-updater endpoints"
+            crate::platform::updater_endpoints_enabled_from_json(updater),
+            "{file} must enable independent signed HTTPS fork updater endpoints"
         );
+        assert_eq!(
+            config["plugins"]["updater"]["endpoints"],
+            serde_json::json!([expected_endpoint]),
+            "{file} updater endpoint must point to fgo-davinci-workshop app-latest"
+        );
+        let pubkey = config["plugins"]["updater"]["pubkey"]
+            .as_str()
+            .expect("updater pubkey must be set");
+        assert!(!pubkey.is_empty());
+        pubkeys.push(pubkey.to_string());
     }
+    assert_eq!(
+        pubkeys[0], pubkeys[1],
+        "macOS and Windows configs must share the same DaVinci updater pubkey"
+    );
+    // Reject upstream official Mash endpoints (any case), upstream pubkeys (even re-encoded with
+    // altered comment text), missing/invalid pubkeys, and non-HTTPS feeds.
     assert!(!crate::platform::updater_endpoints_enabled_from_json(Some(
         &serde_json::json!({
-            "endpoints": ["https://mash.xiaotongx.com/mash/releases/stable/latest.json"]
+            "pubkey": pubkeys[0],
+            "endpoints": ["https://MASH.XIAOTONGX.COM/mash/releases/stable/latest.json"]
+        })
+    )));
+    assert!(!crate::platform::updater_endpoints_enabled_from_json(Some(
+        &serde_json::json!({
+            "pubkey": pubkeys[0],
+            "endpoints": ["https://GitHub.com/ZAIZHETINGDUN/mash-app/releases/latest/download/latest.json"]
+        })
+    )));
+    assert!(!crate::platform::updater_endpoints_enabled_from_json(Some(
+        &serde_json::json!({
+            "pubkey": pubkeys[0],
+            "endpoints": ["http://example.invalid/insecure/latest.json"]
+        })
+    )));
+    assert!(!crate::platform::updater_endpoints_enabled_from_json(Some(
+        &serde_json::json!({
+            "endpoints": [expected_endpoint]
+        })
+    )));
+    // Same upstream Ed25519 key payload wrapped with a different comment line must still be rejected.
+    let rewrapped_upstream = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        "untrusted comment: forged comment\nRWRENWlyNoGH71i5i9NpHABs+3yapdeNuTHKRK2O877hC9IcI6UE70gF\n",
+    );
+    assert!(!crate::platform::updater_endpoints_enabled_from_json(Some(
+        &serde_json::json!({
+            "pubkey": rewrapped_upstream,
+            "endpoints": [expected_endpoint]
         })
     )));
     assert!(crate::platform::updater_endpoints_enabled_from_json(Some(
         &serde_json::json!({
+            "pubkey": pubkeys[0],
             "endpoints": ["https://example.invalid/fork/releases/latest.json"]
         })
     )));

@@ -4,7 +4,7 @@
 
 基于 Tauri、Rust 和 React 的《Fate/Grand Order》自动化增强工具，通过 ADB 连接 Android 设备或模拟器，纯图像识别与模拟点击执行操作。重点面向国服玩家强化 **0 AP 自由关卡多章连清、主线物语 0 AP 剧情清理、复杂地图自动切层寻路与 Alas 式定时排程**。
 
-[上游原仓库（Mash）](https://github.com/ZaiZheTingDun/mash-app) · [原版使用文档](https://docs.mash.xiaotongx.com/) · [开发文档](docs/README.md) · [MIT 许可证](LICENSE)
+[上游原仓库（Mash）](https://github.com/ZaiZheTingDun/mash-app) · [功能许愿池（Discussions）](https://github.com/leonzhou19940810/fgo-davinci-workshop/discussions) · [国内免登录反馈表](https://kcnxk6y360mv.feishu.cn/share/base/shrcn0OqfgssQ1hTeWyFskEAE1b) · [MIT 许可证](LICENSE)
 
 ## 核心增强功能（达·芬奇工房分支）
 
@@ -58,6 +58,13 @@ docs/                 开发与设计文档
 ```
 
 Rust 管理应用状态与自动化决策，React 负责展示和交互；Python 子进程通过 scrcpy / PyAV 获取画面，使用 OpenCV 和 OCR 完成识别。详见 [模块结构](docs/module-structure.md)。
+
+## 意见反馈与交流
+
+- **功能许愿池 / 公开讨论**：前往 [GitHub Discussions](https://github.com/leonzhou19940810/fgo-davinci-workshop/discussions) 提出新想法或给高票需求点 👍。
+- **Bug 反馈**：前往 [GitHub Issues](https://github.com/leonzhou19940810/fgo-davinci-workshop/issues/new/choose)（遇到识别异常建议附带软件底部状态栏导出的「脱敏诊断包」）。
+- **国内免登录 10 秒反馈表**：[点击填写飞书收集表](https://kcnxk6y360mv.feishu.cn/share/base/shrcn0OqfgssQ1hTeWyFskEAE1b)（无需注册 GitHub / 飞书账号，支持匿名提交建议、Bug 与脱敏诊断包）。
+- **重要提醒**：请勿将达·芬奇工房新增功能（如 0 AP 自由关连清）的问题提交给上游原项目 Mash。
 
 ## 开源致谢与支持
 

@@ -26,6 +26,17 @@ jobs:
           node-version: 22
       - name: Run data-pack unit tests
         run: node --test scripts/__tests__/data-pack.test.mjs
+      - name: Seed previous manifest for diff-drop guard
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist-data-pack/cn
+          if gh release download data-pack-cn-latest -p manifest.json -D dist-data-pack/cn --clobber 2>/dev/null; then
+            echo "Seeded previous manifest from data-pack-cn-latest release"
+          elif [ -f src-tauri/resources/data-pack/manifest.json ]; then
+            cp src-tauri/resources/data-pack/manifest.json dist-data-pack/cn/manifest.json
+            echo "Seeded previous manifest from bundled fallback"
+          fi
       - name: Build verified CN offline data pack
         run: node scripts/data-pack/build-cn-pack.mjs --out dist-data-pack/cn
       - name: Upload CN data pack artifact
@@ -47,8 +58,8 @@ jobs:
           NOTES="CN Offline Data Pack v${VERSION} (${QUESTS} quests). SHA-256: \`${SHA}\`"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist-data-pack/cn/cn-v1.json.gz dist-data-pack/cn/manifest.json --clobber
-            gh release edit "$TAG" --title "CN Data Pack (${VERSION})" --notes "$NOTES"
+            gh release edit "$TAG" --title "CN Data Pack (${VERSION})" --notes "$NOTES" --latest=false
           else
             gh release create "$TAG" dist-data-pack/cn/cn-v1.json.gz dist-data-pack/cn/manifest.json \
-              --title "CN Data Pack (${VERSION})" --notes "$NOTES"
+              --title "CN Data Pack (${VERSION})" --notes "$NOTES" --latest=false
           fi

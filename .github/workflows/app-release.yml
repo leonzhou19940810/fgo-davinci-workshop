@@ -3,8 +3,6 @@ run-name: >-
   ${{ github.event_name == 'push' && format('Mash Beta #{0}', github.run_number) || format('App release v{0} from {1}', inputs.app_version, inputs.source_ref) }}
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       source_ref:

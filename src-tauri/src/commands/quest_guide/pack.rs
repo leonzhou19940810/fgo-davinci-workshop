@@ -16,6 +16,8 @@ use tauri::Manager;
 
 const PACK_FILE_NAME: &str = "cn-v1.json.gz";
 const MANIFEST_FILE_NAME: &str = "manifest.json";
+const DEFAULT_DATA_PACK_MANIFEST_URL: &str =
+    "https://github.com/leonzhou19940810/fgo-davinci-workshop/releases/download/data-pack-cn-latest/manifest.json";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,20 +86,28 @@ fn stale_days_from(built_at: i64, now: i64) -> i64 {
     }
 }
 
-pub(super) fn verify_and_decode_pack(dir: &Path) -> Result<(Guide, DataPackManifest), String> {
-    let manifest_bytes =
-        std::fs::read(dir.join(MANIFEST_FILE_NAME)).map_err(|e| format!("读取数据包清单失败：{e}"))?;
-    let manifest: DataPackManifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|e| format!("数据包清单格式无效：{e}"))?;
+fn validate_manifest_header(manifest: &DataPackManifest) -> Result<(), String> {
     if manifest.schema_version != 1 || manifest.region != "CN" {
         return Err("不支持的数据包版本或区服".into());
+    }
+    if manifest.pack_file != PACK_FILE_NAME {
+        return Err(format!("数据包文件名不受允许：{}", manifest.pack_file));
     }
     if manifest.pack_sha256.len() != 64
         || !manifest.pack_sha256.chars().all(|c| c.is_ascii_hexdigit())
     {
         return Err("数据包校验值无效".into());
     }
-    let pack_path = dir.join(&manifest.pack_file);
+    Ok(())
+}
+
+pub(super) fn verify_and_decode_pack(dir: &Path) -> Result<(Guide, DataPackManifest), String> {
+    let manifest_bytes =
+        std::fs::read(dir.join(MANIFEST_FILE_NAME)).map_err(|e| format!("读取数据包清单失败：{e}"))?;
+    let manifest: DataPackManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("数据包清单格式无效：{e}"))?;
+    validate_manifest_header(&manifest)?;
+    let pack_path = dir.join(PACK_FILE_NAME);
     let gzip_bytes = std::fs::read(&pack_path).map_err(|e| format!("读取离线数据包失败：{e}"))?;
     let actual_sha = sha256_hex(&gzip_bytes);
     if !actual_sha.eq_ignore_ascii_case(&manifest.pack_sha256) {
@@ -230,9 +240,7 @@ pub(super) fn decode_verified_remote_pack(
     gzip_bytes: &[u8],
     min_version: u32,
 ) -> Result<Guide, String> {
-    if manifest.schema_version != 1 || manifest.region != "CN" {
-        return Err("远端数据包版本不受支持".into());
-    }
+    validate_manifest_header(manifest)?;
     let actual_sha = sha256_hex(gzip_bytes);
     if !actual_sha.eq_ignore_ascii_case(&manifest.pack_sha256) {
         return Err("远端离线数据包校验失败（SHA-256 不匹配）".into());
@@ -258,14 +266,12 @@ async fn download_remote_pack(
 ) -> Result<(Guide, DataPackManifest), String> {
     let client = reqwest::Client::new();
     let manifest: DataPackManifest = super::download(&client, manifest_url).await?;
-    if manifest.schema_version != 1 || manifest.region != "CN" {
-        return Err("远端数据包版本不受支持".into());
-    }
+    validate_manifest_header(&manifest)?;
     let base = manifest_url
         .rsplit_once('/')
         .map(|(prefix, _)| prefix)
         .ok_or("远端数据包地址无效")?;
-    let pack_url = format!("{base}/{}", manifest.pack_file);
+    let pack_url = format!("{base}/{PACK_FILE_NAME}");
     let response = client
         .get(&pack_url)
         .timeout(std::time::Duration::from_secs(60))
@@ -276,7 +282,7 @@ async fn download_remote_pack(
         .map_err(|e| e.to_string())?;
     let gzip_bytes = response.bytes().await.map_err(|e| e.to_string())?;
     let guide = decode_verified_remote_pack(&manifest, &gzip_bytes, min_version)?;
-    crate::storage::write_bytes_atomic(&dest_dir.join(&manifest.pack_file), &gzip_bytes, "离线数据包")?;
+    crate::storage::write_bytes_atomic(&dest_dir.join(PACK_FILE_NAME), &gzip_bytes, "离线数据包")?;
     crate::storage::write_json_atomic(&dest_dir.join(MANIFEST_FILE_NAME), &manifest, "离线数据包清单")?;
     Ok((guide, manifest))
 }
@@ -314,18 +320,22 @@ pub(super) async fn ensure_loaded_guide(
     }
 
     if refresh || memory.as_ref().is_none_or(|g| g.version < min_version) {
-        if let Ok(manifest_url) = std::env::var("MASH_DATA_PACK_MANIFEST_URL") {
-            let trimmed = manifest_url.trim();
-            if !trimmed.is_empty() {
-                if let Ok((guide, manifest)) =
-                    download_remote_pack(trimmed, &user_dir, min_version).await
-                {
-                    if verify_and_decode_pack(&user_dir).is_ok() {
-                        remove_superseded_legacy_cache(&legacy_path, &guide);
-                    }
-                    *memory = Some(guide);
-                    return Ok(Some(status_from_manifest(DataPackOrigin::UserPack, &manifest)));
+        let remote_manifest_url = match std::env::var("MASH_DATA_PACK_MANIFEST_URL") {
+            Ok(url) => {
+                let trimmed = url.trim().to_string();
+                (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("off")).then_some(trimmed)
+            }
+            Err(_) => Some(DEFAULT_DATA_PACK_MANIFEST_URL.to_string()),
+        };
+        if let Some(manifest_url) = remote_manifest_url {
+            if let Ok((guide, manifest)) =
+                download_remote_pack(&manifest_url, &user_dir, min_version).await
+            {
+                if verify_and_decode_pack(&user_dir).is_ok() {
+                    remove_superseded_legacy_cache(&legacy_path, &guide);
                 }
+                *memory = Some(guide);
+                return Ok(Some(status_from_manifest(DataPackOrigin::UserPack, &manifest)));
             }
         }
         let mut guide = load_guide().await?;

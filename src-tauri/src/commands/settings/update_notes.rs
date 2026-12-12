@@ -8,7 +8,10 @@ pub(super) fn format_update_notes(
     history: &Value,
 ) -> Option<String> {
     let target_notes = target_notes.map(str::trim).filter(|notes| {
-        !notes.is_empty() && !notes.eq_ignore_ascii_case(&format!("Mash {target_version}"))
+        !notes.is_empty()
+            && !notes.eq_ignore_ascii_case(&format!("Mash {target_version}"))
+            && !notes.eq_ignore_ascii_case(&format!("DaVinci {target_version}"))
+            && !notes.eq_ignore_ascii_case(&format!("达·芬奇工房 {target_version}"))
     });
     let (Ok(current), Ok(target), Some(history)) = (
         Version::parse(current_version),

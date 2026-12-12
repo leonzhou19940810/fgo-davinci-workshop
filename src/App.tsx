@@ -13,7 +13,7 @@ import { useAppAutomationSubscriptions } from "./features/app/useAppAutomationSu
 import { useAppCatalogs } from "./features/app/useAppCatalogs";
 import { useAppMenuEvents } from "./features/app/useAppMenuEvents";
 import { useAppRunEvents } from "./features/app/useAppRunEvents";
-import { useAppTools } from "./features/app/useAppTools";
+import { useAppTools, type UpdateCheckNotice } from "./features/app/useAppTools";
 import { useProjectWorkspace } from "./features/app/useProjectWorkspace";
 import { BattlePage } from "./features/battle/BattlePage";
 import { StormPodPopover } from "./features/battle/StormPodPopover";
@@ -161,6 +161,7 @@ function App({
   const [updateInstalling, setUpdateInstalling] = useState(false);
   const [updateProgressText, setUpdateProgressText] = useState<string | null>(null);
   const [updateInstallError, setUpdateInstallError] = useState<string | null>(null);
+  const [updateCheckNotice, setUpdateCheckNotice] = useState<UpdateCheckNotice>(null);
   const updateInProgress = useRef(false);
   const downloadedUpdate = useRef<Update | null>(null);
   const [selfCheckOpen, setSelfCheckOpen] = useState(false);
@@ -202,6 +203,7 @@ function App({
     setSelfCheckLoading,
     setSelfCheckOpen,
     setSelfCheckStatus,
+    setUpdateCheckNotice,
     setUpdateChecking,
     setUpdateInstallError,
     setUpdateInstalling,
@@ -467,6 +469,14 @@ function App({
                   onColorThemeChange={onColorThemeChange}
                   mysticCodeGender={mysticCodeGender}
                   onMysticCodeGenderChange={onMysticCodeGenderChange}
+                  availableUpdate={availableUpdate}
+                  updateChecking={updateChecking}
+                  updateInstalling={updateInstalling}
+                  updateProgressText={updateProgressText}
+                  updateInstallError={updateInstallError}
+                  updateCheckNotice={updateCheckNotice}
+                  onCheckForUpdates={() => void checkForUpdates(true)}
+                  onInstallUpdate={() => void handleInstallUpdate()}
                 />
               </Suspense>
             </LazyPageErrorBoundary>

@@ -304,7 +304,7 @@ describe("App active project restore", () => {
 
     expect(await screen.findByRole("region", { name: "更新日志" })).toBeVisible();
     expect(screen.getByText("该版本暂无更新说明。")).toBeVisible();
-    expect(screen.getByText("Mash 0.8.0 已可用，当前版本为 0.7.26。")).toBeInTheDocument();
+    expect(screen.getByText("达·芬奇工房 0.8.0 已可用，当前版本为 0.7.26。")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "更新" }));
 
     expect(download).toHaveBeenCalledTimes(1);

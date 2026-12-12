@@ -380,6 +380,26 @@ fn update_notes_keep_valid_history_and_fall_back_for_older_feeds() {
     );
     assert_eq!(
         update_notes::format_update_notes(
+            "0.35.0",
+            "0.36.0",
+            Some("DaVinci 0.36.0"),
+            &serde_json::Value::Null,
+        )
+        .as_deref(),
+        None
+    );
+    assert_eq!(
+        update_notes::format_update_notes(
+            "0.35.0",
+            "0.36.0",
+            Some("达·芬奇工房 0.36.0"),
+            &serde_json::Value::Null,
+        )
+        .as_deref(),
+        None
+    );
+    assert_eq!(
+        update_notes::format_update_notes(
             "0.31.0",
             "0.34.0",
             Some("旧清单中的目标版本"),

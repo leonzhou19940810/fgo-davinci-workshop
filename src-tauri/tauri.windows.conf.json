@@ -4,7 +4,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Mash",
+        "title": "达·芬奇工房",
         "create": false,
         "visible": false,
         "width": 1100,
@@ -42,8 +42,10 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDg4MzRBQjM3NjcxNEQwNzYKUldSMjBCUm5ONnMwaUNqeHU1cExrZkdqUEwxZUJJREhia0t6YXRzS1IyQlhYZGQ1UzdleVdwdk0K",
-      "endpoints": []
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE4MDNBRDNBQjcxNEUzOTQKUldTVTR4UzNPcTBER1BYZFkrR1lvMTQwdjA5b3czQXBvS3E3amtNakloVVd0NDdkSnZwMlNBcjQK",
+      "endpoints": [
+        "https://github.com/leonzhou19940810/fgo-davinci-workshop/releases/download/app-latest/latest.json"
+      ]
     }
   }
 }

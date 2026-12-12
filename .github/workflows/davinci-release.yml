@@ -1,0 +1,179 @@
+name: DaVinci Release (GitHub Releases + Signed Updater)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (must match v<tauri.conf.json version>; leave empty to auto-use current version)
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: davinci-release
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Validate release identity & channel guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run release helper unit tests
+        run: node --test scripts/__tests__/davinci-release.test.mjs
+      - name: Check version, tag, pubkey and remote channel guard (fail-closed)
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: node scripts/shared/davinci-release.mjs preflight
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: [preflight]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            platform: darwin-aarch64
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+            config: src-tauri/tauri.macos.conf.json
+          - os: windows-2022
+            platform: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+            config: src-tauri/tauri.windows.conf.json
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build signed Tauri app and updater artifacts
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: >-
+          pnpm tauri build
+          --target ${{ matrix.target }}
+          --bundles ${{ matrix.bundles }}
+          --config ${{ matrix.config }}
+
+      - name: Collect release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release/${{ matrix.platform }}
+          BUNDLE_DIR="src-tauri/target/${{ matrix.target }}/release/bundle"
+          if [[ "${{ matrix.platform }}" == "darwin-aarch64" ]]; then
+            cp "$BUNDLE_DIR"/macos/*.app.tar.gz dist-release/${{ matrix.platform }}/
+            cp "$BUNDLE_DIR"/macos/*.app.tar.gz.sig dist-release/${{ matrix.platform }}/
+            cp "$BUNDLE_DIR"/dmg/*.dmg dist-release/${{ matrix.platform }}/
+          else
+            cp "$BUNDLE_DIR"/nsis/*-setup.exe dist-release/${{ matrix.platform }}/
+            cp "$BUNDLE_DIR"/nsis/*-setup.exe.sig dist-release/${{ matrix.platform }}/
+          fi
+          ls -la dist-release/${{ matrix.platform }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: davinci-build-${{ matrix.platform }}
+          path: dist-release/${{ matrix.platform }}/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [preflight, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install minisign for cryptographic signature verification
+        run: sudo apt-get update && sudo apt-get install -y minisign
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: davinci-build-*
+          path: dist-release
+          merge-multiple: false
+
+      - name: Verify signatures, enforce immutability, and build latest.json (fail-closed)
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          node scripts/shared/davinci-release.mjs assemble \
+            --dist dist-release \
+            --out publish-assets \
+            --missing-out publish-missing-assets.txt
+
+      - name: Publish immutable versioned GitHub Release and update app-latest feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_EXISTS: ${{ steps.meta.outputs.release_exists }}
+          MISSING_COUNT: ${{ steps.meta.outputs.missing_count }}
+        run: |
+          set -euo pipefail
+          NOTES="达·芬奇工房（DaVinci） ${TAG}，支持应用内签名一键更新。基于 Mash（ZaiZheTingDun，MIT 协议）二次开发。"
+          if [[ "$RELEASE_EXISTS" == "true" ]]; then
+            if [[ "$MISSING_COUNT" -gt 0 ]]; then
+              mapfile -t MISSING_FILES < publish-missing-assets.txt
+              echo "Uploading ${#MISSING_FILES[@]} missing asset(s) to verified existing release ${TAG} (no --clobber)..."
+              gh release upload "$TAG" "${MISSING_FILES[@]}"
+            else
+              echo "Release ${TAG} already contains all verified immutable assets; skipping re-upload."
+            fi
+          else
+            gh release create "$TAG" publish-assets/* \
+              --target "$GITHUB_SHA" \
+              --title "达·芬奇工房 ${TAG}" \
+              --notes "$NOTES" \
+              --latest
+          fi
+
+          FEED_TAG="app-latest"
+          FEED_NOTES="应用内一键更新清单指向 ${TAG}（自动由 CI 滚动维护，请勿手动编辑）。"
+          if gh release view "$FEED_TAG" >/dev/null 2>&1; then
+            gh release upload "$FEED_TAG" publish-assets/latest.json --clobber
+            gh release edit "$FEED_TAG" --title "Updater Feed (${TAG})" --notes "$FEED_NOTES" --latest=false
+          else
+            gh release create "$FEED_TAG" publish-assets/latest.json \
+              --target "$GITHUB_SHA" \
+              --title "Updater Feed (${TAG})" \
+              --notes "$FEED_NOTES" \
+              --latest=false
+          fi

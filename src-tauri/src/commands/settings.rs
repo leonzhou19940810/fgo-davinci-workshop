@@ -327,7 +327,7 @@ pub(crate) async fn check_application_update(
     }
     if !crate::platform::updater_endpoints_enabled(webview.config()) {
         return Err(
-            "当前为本地定制分支，已禁用官方自动更新以防覆盖自定义功能。如需升级请通过 Git 分支同步。"
+            "当前构建未配置自动更新源，请前往 GitHub Releases 手动升级。"
                 .into(),
         );
     }

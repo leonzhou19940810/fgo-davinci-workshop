@@ -540,6 +540,35 @@ fn bundled_data_pack_verifies_offline_and_tampered_user_pack_falls_back() {
     let decoded_v6 = pack::decode_verified_remote_pack(&manifest, &bundled_bytes, 1)
         .expect("remote v6 pack must pass verification");
     assert_eq!(decoded_v6.version, FORCE_FALSE_FILTERED_GUIDE_VERSION);
+
+    // Path traversal or arbitrary packFile names must be rejected by both remote and local decoders.
+    for bad_name in [
+        "../escape.json.gz",
+        "/tmp/escape.json.gz",
+        "subdir/cn-v1.json.gz",
+        "other.json.gz",
+    ] {
+        let mut bad_manifest = manifest.clone();
+        bad_manifest.pack_file = bad_name.to_string();
+        let err = pack::decode_verified_remote_pack(&bad_manifest, &bundled_bytes, 1)
+            .err()
+            .expect("bad pack_file must be rejected remotely");
+        assert!(err.contains("文件名不受允许"), "unexpected error for {bad_name}: {err}");
+
+        let bad_dir = tmp.path().join("bad-pack");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("cn-v1.json.gz"), &bundled_bytes).unwrap();
+        crate::storage::write_json_atomic(
+            &bad_dir.join("manifest.json"),
+            &bad_manifest,
+            "bad manifest",
+        )
+        .unwrap();
+        let local_err = pack::verify_and_decode_pack(&bad_dir)
+            .err()
+            .expect("bad pack_file must be rejected locally");
+        assert!(local_err.contains("文件名不受允许"), "unexpected local error for {bad_name}: {local_err}");
+    }
 }
 
 #[test]

@@ -1,5 +1,6 @@
 import { Cross1Icon } from "@radix-ui/react-icons";
 import { Box, Flex, IconButton, Text } from "@radix-ui/themes";
+import { forkAttribution } from "../../config/forkAttribution";
 import { UpdateLogMarkdown } from "./UpdateLogMarkdown";
 
 interface UpdateLogPanelProps {
@@ -12,6 +13,12 @@ interface UpdateLogPanelProps {
 
 export function UpdateLogPanel({ currentVersion, version, notes, error, onClose }: UpdateLogPanelProps) {
   const body = notes?.trim();
+  const normalizedBody = body?.toLowerCase();
+  const normalizedVersion = version.toLowerCase();
+  const isPlaceholderNotes =
+    normalizedBody === `mash ${normalizedVersion}` ||
+    normalizedBody === `davinci ${normalizedVersion}` ||
+    normalizedBody === `${forkAttribution.forkDisplayName.toLowerCase()} ${normalizedVersion}`;
 
   return (
     <Box role="region" aria-label="更新日志" className="operation-log-panel">
@@ -22,8 +29,8 @@ export function UpdateLogPanel({ currentVersion, version, notes, error, onClose 
         </IconButton>
       </Flex>
       <Box className="update-log-content">
-        <Text as="p" size="2" weight="bold">Mash {version} 已可用，当前版本为 {currentVersion}。</Text>
-        {body && body.toLowerCase() !== `mash ${version.toLowerCase()}`
+        <Text as="p" size="2" weight="bold">{forkAttribution.forkDisplayName} {version} 已可用，当前版本为 {currentVersion}。</Text>
+        {body && !isPlaceholderNotes
           ? <UpdateLogMarkdown body={body} />
           : <Text as="p" size="2" color="gray" mt="2">该版本暂无更新说明。</Text>}
         {error && <Text as="p" size="2" color="red" mt="2" role="alert">更新失败：{error}</Text>}

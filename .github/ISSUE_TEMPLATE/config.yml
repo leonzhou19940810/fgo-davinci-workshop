@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 💡 功能许愿池与公开讨论（GitHub Discussions）
+    url: https://github.com/leonzhou19940810/fgo-davinci-workshop/discussions
+    about: 提出新想法、看看大家点赞最高的功能诉求、交流配队与使用经验
+  - name: 📝 国内免登录 10 秒反馈表（飞书表单）
+    url: https://kcnxk6y360mv.feishu.cn/share/base/shrcn0OqfgssQ1hTeWyFskEAE1b
+    about: 无需注册 GitHub / 飞书账号，支持匿名提交建议、Bug 反馈与脱敏诊断包

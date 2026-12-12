@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Box, Button, Text } from "@radix-ui/themes";
+import type { Update } from "@tauri-apps/plugin-updater";
 import { PageHeader } from "../../components/common/PageHeader";
 import { invoke } from "../../tauri";
 import { featureToggles } from "../../featureToggles";
+import type { UpdateCheckNotice } from "../app/useAppTools";
 import type { BattleStartPanel, MysticCodeGender, SkillEditorLayout } from "../../types/appUiSettings";
 import type { Project } from "../../types/project";
 import type { AppColorTheme } from "../../types/theme";
@@ -42,11 +44,35 @@ interface SettingsPageProps {
   colorThemeError?: string;
   onColorThemeReload?: () => Promise<void>;
   onColorThemeChange?: (value: AppColorTheme) => Promise<void>;
+  availableUpdate?: Pick<Update, "version" | "currentVersion" | "body"> | null;
+  updateChecking?: boolean;
+  updateInstalling?: boolean;
+  updateProgressText?: string | null;
+  updateInstallError?: string | null;
+  updateCheckNotice?: UpdateCheckNotice;
+  onCheckForUpdates?: () => void;
+  onInstallUpdate?: () => void;
 }
 
 type SettingsRenderProps = Pick<
   SettingsPageProps,
-  "onProjectsImported" | "onSkillEditorLayoutChange" | "onBattleStartPanelChange" | "mysticCodeGender" | "onMysticCodeGenderChange" | "colorTheme" | "onColorThemeChange" | "colorThemeError" | "onColorThemeReload"
+  | "onProjectsImported"
+  | "onSkillEditorLayoutChange"
+  | "onBattleStartPanelChange"
+  | "mysticCodeGender"
+  | "onMysticCodeGenderChange"
+  | "colorTheme"
+  | "onColorThemeChange"
+  | "colorThemeError"
+  | "onColorThemeReload"
+  | "availableUpdate"
+  | "updateChecking"
+  | "updateInstalling"
+  | "updateProgressText"
+  | "updateInstallError"
+  | "updateCheckNotice"
+  | "onCheckForUpdates"
+  | "onInstallUpdate"
 > & {
   onResourcesExitBlockedChange: (blocked: boolean) => void;
 };
@@ -72,6 +98,14 @@ const navItems: Array<{
         onSkillEditorLayoutChange={props.onSkillEditorLayoutChange}
         mysticCodeGender={props.mysticCodeGender}
         onMysticCodeGenderChange={props.onMysticCodeGenderChange}
+        availableUpdate={props.availableUpdate}
+        updateChecking={props.updateChecking}
+        updateInstalling={props.updateInstalling}
+        updateProgressText={props.updateProgressText}
+        updateInstallError={props.updateInstallError}
+        updateCheckNotice={props.updateCheckNotice}
+        onCheckForUpdates={props.onCheckForUpdates}
+        onInstallUpdate={props.onInstallUpdate}
       />
     ),
   },
@@ -148,6 +182,14 @@ export function SettingsPage({
   colorThemeError,
   onColorThemeReload,
   onColorThemeChange,
+  availableUpdate,
+  updateChecking,
+  updateInstalling,
+  updateProgressText,
+  updateInstallError,
+  updateCheckNotice,
+  onCheckForUpdates,
+  onInstallUpdate,
 }: SettingsPageProps) {
   const [resourcesExitBlocked, setResourcesExitBlocked] = useState(false);
   const handleResourcesExitBlockedChange = useCallback((blocked: boolean) => {
@@ -230,6 +272,8 @@ export function SettingsPage({
               colorTheme, onColorThemeChange,
               colorThemeError, onColorThemeReload,
               onMysticCodeGenderChange, onResourcesExitBlockedChange: handleResourcesExitBlockedChange,
+              availableUpdate, updateChecking, updateInstalling, updateProgressText, updateInstallError,
+              updateCheckNotice, onCheckForUpdates, onInstallUpdate,
             })}
           </Box>
         </div>

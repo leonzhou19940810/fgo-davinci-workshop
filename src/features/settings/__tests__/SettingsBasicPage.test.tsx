@@ -1,12 +1,16 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { invoke } from "../../../tauri";
+import { invoke, openExternalUrl } from "../../../tauri";
+import { forkAttribution } from "../../../config/forkAttribution";
 import { renderWithTheme } from "../../../test/renderWithTheme";
 import { SettingsBasicPage } from "../SettingsBasicPage";
 import type { RecognitionSettings } from "../../../types/recognition";
 
-vi.mock("../../../tauri", () => ({ invoke: vi.fn() }));
+vi.mock("../../../tauri", () => ({
+  invoke: vi.fn(),
+  openExternalUrl: vi.fn().mockResolvedValue(undefined),
+}));
 
 const SETTINGS: RecognitionSettings = {
   autoFriendRequest: false,
@@ -177,5 +181,84 @@ describe("SettingsBasicPage", () => {
       });
     });
     expect(onBattleStartPanelChange).toHaveBeenCalledWith("runStatus");
+  });
+
+  it("triggers manual update checks and shows available update install action", async () => {
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_recognition_settings") return SETTINGS;
+      if (command === "get_window_chrome") {
+        return { customTitlebar: false, title: "达·芬奇工房", version: "0.36.0", maximized: false };
+      }
+      return null;
+    });
+
+    const onCheckForUpdates = vi.fn();
+    const onInstallUpdate = vi.fn();
+    const user = userEvent.setup();
+    const { rerender } = renderWithTheme(
+      <SettingsBasicPage
+        active
+        onCheckForUpdates={onCheckForUpdates}
+        onInstallUpdate={onInstallUpdate}
+      />
+    );
+
+    const updateSection = screen.getByRole("region", { name: "应用更新与反馈" });
+    expect(await within(updateSection).findByText(/达·芬奇工房 v0\.36\.0/)).toBeInTheDocument();
+
+    await user.click(within(updateSection).getByRole("button", { name: "检查更新" }));
+    expect(onCheckForUpdates).toHaveBeenCalledOnce();
+
+    rerender(
+      <SettingsBasicPage
+        active
+        updateChecking
+        onCheckForUpdates={onCheckForUpdates}
+        onInstallUpdate={onInstallUpdate}
+      />
+    );
+    expect(within(updateSection).getByRole("button", { name: "检测中…" })).toBeDisabled();
+
+    rerender(
+      <SettingsBasicPage
+        active
+        updateCheckNotice={{ kind: "upToDate", message: "当前已是最新版本" }}
+        onCheckForUpdates={onCheckForUpdates}
+        onInstallUpdate={onInstallUpdate}
+      />
+    );
+    expect(within(updateSection).getByText("当前已是最新版本")).toBeInTheDocument();
+
+    rerender(
+      <SettingsBasicPage
+        active
+        availableUpdate={{ currentVersion: "0.36.0", version: "0.37.0", body: "修复说明" }}
+        onCheckForUpdates={onCheckForUpdates}
+        onInstallUpdate={onInstallUpdate}
+      />
+    );
+    expect(within(updateSection).getByText("发现新版本 v0.37.0")).toBeInTheDocument();
+    await user.click(within(updateSection).getByRole("button", { name: "更新 v0.37.0" }));
+    expect(onInstallUpdate).toHaveBeenCalledOnce();
+    await user.click(within(updateSection).getByRole("button", { name: "重检" }));
+    expect(onCheckForUpdates).toHaveBeenCalledTimes(2);
+
+    rerender(
+      <SettingsBasicPage
+        active
+        availableUpdate={{ currentVersion: "0.36.0", version: "0.37.0", body: "修复说明" }}
+        updateCheckNotice={{ kind: "error", message: "检查更新失败: network timeout" }}
+        onCheckForUpdates={onCheckForUpdates}
+        onInstallUpdate={onInstallUpdate}
+      />
+    );
+    expect(within(updateSection).getByRole("alert")).toHaveTextContent(
+      "检查更新失败: network timeout"
+    );
+
+    await user.click(within(updateSection).getByRole("button", { name: "免登录反馈" }));
+    expect(openExternalUrl).toHaveBeenCalledWith(forkAttribution.forkFeedbackFormUrl);
+    await user.click(within(updateSection).getByRole("button", { name: "GitHub ↗" }));
+    expect(openExternalUrl).toHaveBeenCalledWith(forkAttribution.forkIssuesUrl);
   });
 });
