@@ -194,10 +194,34 @@ fn post_acknowledgement_is_not_success_and_failed_or_uncertain_starts_are_cancel
         stop_failed: true,
         ..Default::default()
     });
-    assert!(result.unwrap_err().contains("已退出 Reqable"));
+    let err = result.unwrap_err();
+    assert!(err.contains("已退出 Reqable"));
+    assert!(!err.stop_unconfirmed);
     assert!(commands
         .iter()
         .any(|c| c == "shell am force-stop com.reqable.android"));
+
+    // Pending VPN authorization prompt where API status is inactive but force-stop
+    // fails must classify as stop_unconfirmed so device ownership stays retained.
+    let (pending_vpn_err, _, _) = fake(Scenario {
+        never_active: true,
+        force_stop_failed: true,
+        ..Default::default()
+    });
+    let pending_vpn_err = pending_vpn_err.unwrap_err();
+    assert!(pending_vpn_err.contains("取消待确认的 VPN 弹窗"));
+    assert!(pending_vpn_err.stop_unconfirmed);
+
+    // When both API stop and force-stop fail, stop_unconfirmed must also be true.
+    let (both_failed_err, _, _) = fake(Scenario {
+        never_active: true,
+        stop_failed: true,
+        force_stop_failed: true,
+        ..Default::default()
+    });
+    let both_failed_err = both_failed_err.unwrap_err();
+    assert!(both_failed_err.contains("无法确认抓包已停止"));
+    assert!(both_failed_err.stop_unconfirmed);
 }
 
 #[test]

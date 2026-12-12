@@ -11,6 +11,7 @@ struct State {
     cancelled: bool,
     device: Option<String>,
     device_lease: Option<SharedDeviceLease>,
+    lease_holders: usize,
 }
 
 #[derive(Debug, Default)]
@@ -19,6 +20,22 @@ struct Signal {
     cancelled_flag: AtomicBool,
     changed: Condvar,
     devices: Option<SharedDevices>,
+}
+
+/// RAII token for legitimate device-lock owners (`DeviceOperationLease`,
+/// `CaptureSession`, and `InterruptedCapture`). Cloning `OperationCancellation`
+/// for UI cancellation/status checks never extends the OS device lock.
+#[derive(Debug)]
+pub(crate) struct DeviceLeaseGuard(Arc<Signal>);
+
+impl Drop for DeviceLeaseGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock_or_recover();
+        state.lease_holders = state.lease_holders.saturating_sub(1);
+        if state.lease_holders == 0 {
+            state.device_lease = None;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -30,6 +47,12 @@ impl OperationCancellation {
             devices,
             ..Signal::default()
         }))
+    }
+
+    pub(super) fn acquire_lease_guard(&self) -> DeviceLeaseGuard {
+        let mut state = self.0.state.lock_or_recover();
+        state.lease_holders += 1;
+        DeviceLeaseGuard(self.0.clone())
     }
 
     pub(crate) fn cancel(&self) {
@@ -58,6 +81,9 @@ impl OperationCancellation {
         let mut state = self.0.state.lock_or_recover();
         if state.cancelled {
             return Err("操作已停止".into());
+        }
+        if self.0.devices.is_some() && state.lease_holders == 0 {
+            return Err("操作已结束，设备租约已释放".into());
         }
         if state
             .device

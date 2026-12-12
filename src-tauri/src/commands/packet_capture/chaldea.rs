@@ -267,9 +267,17 @@ pub(crate) async fn sync_chaldea(
             allow_setup.unwrap_or(false),
         );
         if let Err(error) = &result {
+            let needs_stop = operation.responses.interrupted_stop_target().is_some()
+                || app
+                    .state::<crate::device_operation::DeviceOperationCoordinator>()
+                    .capture_needs_stop();
             app.state::<ChaldeaSyncStore>().edit(generation, |state| {
                 state.phase = Phase::Error;
                 state.message = error.clone();
+                // Never claim a pre-existing standalone packet-capture stop
+                // target when this sync run never claimed capture ownership.
+                state.owns_capture = state.owns_capture && needs_stop;
+                state.cancellation = None;
             });
             operation_log::emit(&app, LogLevel::Warn, error);
         }
@@ -308,6 +316,7 @@ fn synchronize(
             state.edit(generation, |s| {
                 s.phase = Phase::Synced;
                 s.message = "已读取本机登录缓存；数量以采集时间为准，可重新同步获取新数据".into();
+                s.cancellation = None;
             });
             return Ok(());
         }
@@ -335,6 +344,7 @@ fn synchronize(
                 "首次同步需要配置模拟器的抓包证书与仅 FGO 的 VPN。确认后继续。"
             }
             .into();
+            s.cancellation = None;
         });
         return Ok(());
     }
@@ -380,7 +390,7 @@ fn synchronize(
     );
     let jar = crate::resolve_scrcpy_jar(app).unwrap_or_default();
     let authorization = app.state::<packet_capture::AuthorizationStore>();
-    let started = packet_capture::start_capture_preserving_game(
+    let started = match packet_capture::start_capture_preserving_game(
         target.server,
         &target.package,
         &operation.adb_path,
@@ -394,7 +404,17 @@ fn synchronize(
             announce(app);
         },
         &mut |message| operation_log::emit_debug(app, operation_log::DebugSource::App, message),
-    )?;
+    ) {
+        Ok(started) => started,
+        Err(error) => {
+            operation.retain_if_stop_unconfirmed(
+                DeviceOperation::StartPacketCapture,
+                &target.serial,
+                &error,
+            );
+            return Err(error.message);
+        }
+    };
     operation.cancellation.check()?;
     let capture_generation = started.begin_response_watch(
         &operation.responses,
@@ -456,6 +476,7 @@ fn watch(
                             Ok(()) if stopped => {
                                 s.phase = Phase::Synced;
                                 s.message = "迦勒底数据已同步到当前配置档".into();
+                                s.cancellation = None;
                             }
                             Ok(()) => {
                                 s.phase = Phase::Error;
@@ -465,6 +486,9 @@ fn watch(
                             Err(error) => {
                                 s.phase = Phase::Error;
                                 s.message = error;
+                                if stopped {
+                                    s.cancellation = None;
+                                }
                             }
                         }
                     });
@@ -479,6 +503,9 @@ fn watch(
                         s.owns_capture = app
                             .state::<crate::device_operation::DeviceOperationCoordinator>()
                             .capture_needs_stop();
+                        if !s.owns_capture {
+                            s.cancellation = None;
+                        }
                     });
                     announce(&app);
                 }
@@ -495,7 +522,7 @@ fn watch(
 
 #[tauri::command]
 pub(crate) async fn cancel_chaldea_sync(app: ProfileApp) -> Result<ChaldeaWorkspace, String> {
-    let (owns_capture, worker_done) = {
+    let (owns_capture, token, worker_done) = {
         let store = app.state::<ChaldeaSyncStore>();
         let mut state = store.0.lock_or_recover();
         if (!state.phase.active() && !state.owns_capture) || state.phase == Phase::Stopping {
@@ -504,11 +531,22 @@ pub(crate) async fn cancel_chaldea_sync(app: ProfileApp) -> Result<ChaldeaWorksp
         }
         state.phase = Phase::Stopping;
         state.message = "正在停止账号同步…".into();
-        if let Some(token) = &state.cancellation {
+        (
+            state.owns_capture,
+            state.cancellation.clone(),
+            state.worker_done.clone(),
+        )
+    };
+    // Acquire interrupted-capture handoff under the coordinator lock before
+    // signalling cancellation, without holding the ChaldeaSyncStore lock.
+    if let Some(token) = token {
+        if owns_capture {
+            app.state::<crate::device_operation::DeviceOperationCoordinator>()
+                .interrupt_capture_setup(&token);
+        } else {
             token.cancel();
         }
-        (state.owns_capture, state.worker_done.clone())
-    };
+    }
     announce(&app);
     let result = if owns_capture {
         super::stop_packet_capture(app.clone()).await
@@ -523,6 +561,7 @@ pub(crate) async fn cancel_chaldea_sync(app: ProfileApp) -> Result<ChaldeaWorksp
         let store = app.state::<ChaldeaSyncStore>();
         let mut state = store.0.lock_or_recover();
         state.generation += 1;
+        state.cancellation = None;
         match result {
             Ok(()) => {
                 state.phase = Phase::Idle;
@@ -609,6 +648,27 @@ mod tests {
             state.owns_capture = true;
         });
         assert!(store.begin(OperationCancellation::default()).is_err());
+    }
+
+    #[test]
+    fn rejected_sync_never_claims_a_standalone_packet_capture_stop_target() {
+        let store = ChaldeaSyncStore::default();
+        let generation = store.begin(OperationCancellation::default()).unwrap();
+        // Sync failed before claim_capture (e.g., ResponseStore already held
+        // an unconfirmed stop target from standalone PacketCapturePage).
+        let external_needs_stop = true;
+        store.edit(generation, |state| {
+            state.phase = Phase::Error;
+            state.message = "请先停止抓包，再选择客户端或配置环境".into();
+            state.owns_capture = state.owns_capture && external_needs_stop;
+            state.cancellation = None;
+        });
+        let inner = store.0.lock().unwrap();
+        assert!(
+            !inner.owns_capture,
+            "sync must not claim ownership of another capture's stop target"
+        );
+        assert!(inner.cancellation.is_none());
     }
 
     #[test]

@@ -201,7 +201,7 @@ struct Inner {
     next_poll: Option<Instant>,
     state: ResponseState,
     interrupted_stop_target: Option<String>,
-    interrupted_owner: Option<crate::device_operation::OperationCancellation>,
+    interrupted_owner: Option<crate::device_operation::InterruptedCapture>,
     api_key: Option<String>,
     session: Option<crate::device_operation::CaptureSessionLease>,
     watch_polls: usize,

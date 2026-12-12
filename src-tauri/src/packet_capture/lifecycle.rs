@@ -35,10 +35,11 @@ fn stop_using(
     log(LogLevel::Info, "收到停止请求，正在停止抓包任务…");
     let result = (|| {
         let (_lease, interrupted) = coordinator.reserve_capture_stop()?;
-        if let Some((operation, cancellation)) = interrupted {
-            if let Some(serial) = cancellation.device() {
+        if let Some(interrupted) = interrupted {
+            let operation = interrupted.operation;
+            if let Some(serial) = interrupted.cancellation.device() {
                 if let Err(error) = stop_interrupted(&serial) {
-                    responses.mark_stop_failed(&serial, &error, Some(cancellation));
+                    responses.mark_stop_failed(&serial, &error, Some(interrupted));
                     return Err(error);
                 }
             }

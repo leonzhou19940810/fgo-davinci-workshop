@@ -59,7 +59,7 @@ impl ResponseStore {
         &self,
         serial: &str,
         error: &str,
-        owner: Option<crate::device_operation::OperationCancellation>,
+        owner: Option<crate::device_operation::InterruptedCapture>,
     ) {
         let mut inner = self.0.lock_or_recover();
         inner.generation = inner.generation.wrapping_add(1);

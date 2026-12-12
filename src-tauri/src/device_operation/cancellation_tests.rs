@@ -29,9 +29,12 @@ fn stop_cancels_capture_waits_for_cleanup_and_preserves_exclusive_ownership() {
         assert!(coordinator.reserve_capture_stop().is_err());
         drop(worker);
         let (lease, interrupted) = stop.join().unwrap();
-        let (kind, token) = interrupted.unwrap();
-        assert_eq!(kind, operation);
-        assert_eq!(token.device().as_deref(), Some("original-device"));
+        let interrupted = interrupted.unwrap();
+        assert_eq!(interrupted.operation, operation);
+        assert_eq!(
+            interrupted.cancellation.device().as_deref(),
+            Some("original-device")
+        );
         assert_eq!(
             coordinator.active(),
             Some(DeviceOperation::StopPacketCapture)

@@ -11,6 +11,60 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StartCaptureError {
+    pub(crate) message: String,
+    pub(crate) stop_unconfirmed: bool,
+}
+
+impl StartCaptureError {
+    fn confirmed(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            stop_unconfirmed: false,
+        }
+    }
+
+    fn unconfirmed(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            stop_unconfirmed: true,
+        }
+    }
+}
+
+impl From<String> for StartCaptureError {
+    fn from(message: String) -> Self {
+        Self::confirmed(message)
+    }
+}
+
+impl From<&str> for StartCaptureError {
+    fn from(message: &str) -> Self {
+        Self::confirmed(message)
+    }
+}
+
+impl std::fmt::Display for StartCaptureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::ops::Deref for StartCaptureError {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.message
+    }
+}
+
+impl PartialEq<&str> for StartCaptureError {
+    fn eq(&self, other: &&str) -> bool {
+        self.message == *other
+    }
+}
+
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CaptureStarted {
@@ -90,7 +144,7 @@ pub(crate) fn start_capture(
     authorization: &credentials::AuthorizationStore,
     progress: &mut dyn FnMut(&str),
     debug: &mut dyn FnMut(&str),
-) -> Result<CaptureStarted, String> {
+) -> Result<CaptureStarted, StartCaptureError> {
     start_capture_with_game_launch(
         server,
         package,
@@ -119,7 +173,7 @@ pub(crate) fn start_capture_preserving_game(
     authorization: &credentials::AuthorizationStore,
     progress: &mut dyn FnMut(&str),
     debug: &mut dyn FnMut(&str),
-) -> Result<CaptureStarted, String> {
+) -> Result<CaptureStarted, StartCaptureError> {
     start_capture_with_game_launch(
         server,
         package,
@@ -147,7 +201,7 @@ fn start_capture_with_game_launch(
     progress: &mut dyn FnMut(&str),
     debug: &mut dyn FnMut(&str),
     open_game: bool,
-) -> Result<CaptureStarted, String> {
+) -> Result<CaptureStarted, StartCaptureError> {
     target::login(server)?;
     let client = std::cell::RefCell::new(client::Client::new()?);
     let api_key = std::cell::RefCell::new(None);
@@ -385,7 +439,7 @@ fn start_controlled_using(
     pause: &mut dyn FnMut(),
     cancellation: &OperationCancellation,
     debug: &mut dyn FnMut(&str),
-) -> Result<CaptureStarted, String> {
+) -> Result<CaptureStarted, StartCaptureError> {
     debug(&format!(
         "开始准备{}抓包，客户端={package}",
         target::label(server)
@@ -562,10 +616,10 @@ fn start_controlled_using(
         }
         Err("抓包尚未启动，请在设备上允许 Reqable 的 VPN 授权后重试".into())
     })();
-    let result = if cancellation.is_cancelled() {
+    let result: Result<CaptureStarted, StartCaptureError> = if cancellation.is_cancelled() {
         // The stop command takes this lease after the worker exits, then closes
         // the pinned Reqable process, including any pending VPN authorization.
-        Err("抓包启动已停止".into())
+        Err(StartCaptureError::confirmed("抓包启动已停止"))
     } else if result.is_err() && may_be_active {
         // Cancel an enqueued start as well. Force-stop is the fallback when
         // VPN permissions or a broken API prevent confirming an HTTP stop.
@@ -584,35 +638,37 @@ fn start_controlled_using(
             let exited =
                 run(&["-s", &serial, "shell", "am force-stop com.reqable.android"]).is_ok();
             result.map_err(|error: String| {
-                format!(
-                    "{error}；{}",
-                    if exited {
-                        "抓包已关闭，已取消启动"
-                    } else if stopped {
-                        "抓包已关闭，请在设备上取消待确认的 VPN 弹窗"
-                    } else {
-                        "无法确认抓包已停止，请在设备上检查 Reqable"
-                    }
-                )
+                if exited {
+                    StartCaptureError::confirmed(format!("{error}；抓包已关闭，已取消启动"))
+                } else if stopped {
+                    // Pending VPN prompt was not dismissed by force-stop; keep
+                    // device ownership until a stop retry confirms cleanup.
+                    StartCaptureError::unconfirmed(format!(
+                        "{error}；抓包已关闭，请在设备上取消待确认的 VPN 弹窗"
+                    ))
+                } else {
+                    StartCaptureError::unconfirmed(format!(
+                        "{error}；无法确认抓包已停止，请在设备上检查 Reqable"
+                    ))
+                }
             })
         } else if stopped {
-            result.map_err(|error: String| format!("{error}；抓包已关闭"))
+            result.map_err(|error: String| StartCaptureError::confirmed(format!("{error}；抓包已关闭")))
         } else {
             let stopped =
                 run(&["-s", &serial, "shell", "am force-stop com.reqable.android"]).is_ok();
             result.map_err(|error: String| {
-                format!(
-                    "{error}；{}",
-                    if stopped {
-                        "已退出 Reqable，请重试"
-                    } else {
-                        "无法确认抓包已停止，请在设备上检查 Reqable"
-                    }
-                )
+                if stopped {
+                    StartCaptureError::confirmed(format!("{error}；已退出 Reqable，请重试"))
+                } else {
+                    StartCaptureError::unconfirmed(format!(
+                        "{error}；无法确认抓包已停止，请在设备上检查 Reqable"
+                    ))
+                }
             })
         }
     } else {
-        result
+        result.map_err(StartCaptureError::confirmed)
     };
     debug(&format!(
         "抓包启动流程结束，成功={}，已取消={}",

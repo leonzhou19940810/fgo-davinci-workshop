@@ -31,6 +31,7 @@ struct Scenario {
     post_failed: bool,
     status_disconnect: bool,
     stop_failed: bool,
+    force_stop_failed: bool,
     baseline_failed: bool,
     cancel_after_start: bool,
     cancel_during_baseline: bool,
@@ -42,14 +43,14 @@ struct Scenario {
     preserve_game: bool,
 }
 
-fn fake(s: Scenario) -> (Result<CaptureStarted, String>, Vec<String>, Vec<Request>) {
+fn fake(s: Scenario) -> (Result<CaptureStarted, StartCaptureError>, Vec<String>, Vec<Request>) {
     fake_with_cancellation(s, &OperationCancellation::default())
 }
 
 fn fake_with_cancellation(
     s: Scenario,
     cancellation: &OperationCancellation,
-) -> (Result<CaptureStarted, String>, Vec<String>, Vec<Request>) {
+) -> (Result<CaptureStarted, StartCaptureError>, Vec<String>, Vec<Request>) {
     fake_with_debug(s, cancellation, &mut |_| {})
 }
 
@@ -57,7 +58,7 @@ fn fake_with_debug(
     s: Scenario,
     cancellation: &OperationCancellation,
     debug: &mut dyn FnMut(&str),
-) -> (Result<CaptureStarted, String>, Vec<String>, Vec<Request>) {
+) -> (Result<CaptureStarted, StartCaptureError>, Vec<String>, Vec<Request>) {
     let server = s.server.unwrap_or(Server::Cn);
     let package = s.package.unwrap_or(target::package(server));
     let mut commands = Vec::new();
@@ -123,8 +124,14 @@ fn fake_with_debug(
                 "forward tcp:0 tcp:9016" => Ok(b"41001\n".to_vec()),
                 "forward --remove tcp:41001"
                 | "forward tcp:41001 tcp:9016"
-                | "wait-for-device"
-                | "shell am force-stop com.reqable.android" => Ok(Vec::new()),
+                | "wait-for-device" => Ok(Vec::new()),
+                "shell am force-stop com.reqable.android" => {
+                    if s.force_stop_failed {
+                        Err("adb disconnected".into())
+                    } else {
+                        Ok(Vec::new())
+                    }
+                }
                 "shell dumpsys connectivity" if s.unknown_vpn => {
                     Ok(b"unknown dump format".to_vec())
                 }

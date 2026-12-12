@@ -81,6 +81,27 @@ impl CaptureOperation {
             package,
         })
     }
+
+    /// When capture start fails and rollback could not confirm Reqable stopped,
+    /// hand the pinned device lease over to `ResponseStore` so the user can
+    /// retry stopping without losing exclusive device ownership.
+    pub(super) fn retain_if_stop_unconfirmed(
+        &self,
+        operation: DeviceOperation,
+        serial: &str,
+        error: &crate::packet_capture::StartCaptureError,
+    ) -> bool {
+        if !self.cancellation.is_cancelled() && error.stop_unconfirmed {
+            self.responses.mark_stop_failed(
+                serial,
+                &error.message,
+                Some(self.lease.retain_interrupted_capture(operation)),
+            );
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[cfg(test)]

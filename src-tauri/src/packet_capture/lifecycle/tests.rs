@@ -171,3 +171,57 @@ fn closing_retries_cleanup_on_the_original_device_after_capture_start_exits() {
     assert!(coordinator.is_drained());
     assert!(other.reserve_adb_restart().is_ok());
 }
+
+#[test]
+fn failed_start_unconfirmed_rollback_retains_device_lock_until_retry_succeeds() {
+    let root = tempfile::tempdir().unwrap();
+    let coordinator = DeviceOperationCoordinator::for_profile(root.path(), uuid::Uuid::new_v4());
+    let other = DeviceOperationCoordinator::for_profile(root.path(), uuid::Uuid::new_v4());
+    let worker = coordinator
+        .reserve(DeviceOperation::StartPacketCapture)
+        .unwrap();
+    worker.bind_device("127.0.0.1:5555").unwrap();
+
+    let responses = ResponseStore::default();
+    let unconfirmed_err = crate::packet_capture::StartCaptureError {
+        message: "抓包尚未启动；抓包已关闭，请在设备上取消待确认的 VPN 弹窗".into(),
+        stop_unconfirmed: true,
+    };
+    assert!(unconfirmed_err.stop_unconfirmed);
+    responses.mark_stop_failed(
+        "127.0.0.1:5555",
+        &unconfirmed_err.message,
+        Some(worker.retain_interrupted_capture(DeviceOperation::StartPacketCapture)),
+    );
+    drop(worker);
+
+    // Even after the start worker exits, peer profile cannot lock the device
+    // until a retry confirms Reqable has stopped.
+    let peer = other
+        .reserve(DeviceOperation::Automation(
+            crate::device_operation::AutomationKind::Battle,
+        ))
+        .unwrap();
+    assert!(peer.bind_device("127.0.0.1:5555").is_err());
+    drop(peer);
+
+    stop_using(
+        &coordinator,
+        &responses,
+        &mut |serial| {
+            assert_eq!(serial, "127.0.0.1:5555");
+            Ok(())
+        },
+        &mut || panic!("retry must target interrupted_stop_target"),
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert!(responses.interrupted_stop_target().is_none());
+
+    let peer_after = other
+        .reserve(DeviceOperation::Automation(
+            crate::device_operation::AutomationKind::Battle,
+        ))
+        .unwrap();
+    peer_after.bind_device("127.0.0.1:5555").unwrap();
+}

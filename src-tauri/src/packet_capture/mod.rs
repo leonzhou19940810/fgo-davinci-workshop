@@ -24,7 +24,9 @@ mod response;
 mod stop;
 mod target;
 mod version;
-pub(crate) use capture::{start_capture, start_capture_preserving_game, CaptureStarted};
+pub(crate) use capture::{
+    start_capture, start_capture_preserving_game, CaptureStarted, StartCaptureError,
+};
 pub(crate) use configuration::{configure, CaptureConfiguration};
 pub(crate) use credentials::{ApiKeyStore, AuthorizationPrompt, AuthorizationStore};
 pub(crate) use history::{AutofillSource, CaptureHistoryState, CaptureRecord, HistoryStore};

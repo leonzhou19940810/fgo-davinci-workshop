@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 mod cancellation;
 mod shared;
-pub(crate) use cancellation::{CancellationLink, OperationCancellation};
+pub(crate) use cancellation::{CancellationLink, DeviceLeaseGuard, OperationCancellation};
 use shared::SharedDevices;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +71,13 @@ impl DeviceOperation {
 }
 
 #[derive(Debug)]
+pub(crate) struct InterruptedCapture {
+    pub(crate) operation: DeviceOperation,
+    pub(crate) cancellation: OperationCancellation,
+    _lease_guard: DeviceLeaseGuard,
+}
+
+#[derive(Debug)]
 struct ActiveOperation {
     operation: DeviceOperation,
     cancellation: OperationCancellation,
@@ -79,7 +86,7 @@ struct ActiveOperation {
 #[derive(Debug, Default)]
 struct Ownership {
     active: Option<ActiveOperation>,
-    interrupted_capture: Option<(DeviceOperation, OperationCancellation)>,
+    interrupted_capture: Option<InterruptedCapture>,
     stopping: bool,
     closing: bool,
     capturing: bool,
@@ -133,7 +140,7 @@ impl DeviceOperationCoordinator {
         if let Some(current) = &state.active {
             return Err(current.operation.busy_message());
         }
-        if state.capturing {
+        if state.capturing || state.interrupted_capture.is_some() {
             return Err("当前账号正在抓包，请先停止抓包".into());
         }
         Ok(self.lease(&mut state, operation))
@@ -141,6 +148,7 @@ impl DeviceOperationCoordinator {
 
     fn lease(&self, state: &mut Ownership, operation: DeviceOperation) -> DeviceOperationLease {
         let cancellation = OperationCancellation::with_devices(self.devices.clone());
+        let lease_guard = cancellation.acquire_lease_guard();
         state.active = Some(ActiveOperation {
             operation,
             cancellation: cancellation.clone(),
@@ -148,6 +156,7 @@ impl DeviceOperationCoordinator {
         DeviceOperationLease {
             coordinator: self.clone(),
             cancellation,
+            lease_guard: Some(lease_guard),
         }
     }
 
@@ -155,28 +164,24 @@ impl DeviceOperationCoordinator {
     /// without allowing another device operation to slip into the handoff.
     pub(crate) fn reserve_capture_stop(
         &self,
-    ) -> Result<
-        (
-            DeviceOperationLease,
-            Option<(DeviceOperation, OperationCancellation)>,
-        ),
-        String,
-    > {
+    ) -> Result<(DeviceOperationLease, Option<InterruptedCapture>), String> {
         let mut state = self.shared.state.lock_or_recover();
         if state.stopping {
             return Err(DeviceOperation::StopPacketCapture.busy_message());
         }
         let active_capture = match &state.active {
-            Some(active) if active.operation.is_capture_setup() => {
-                Some((active.operation, active.cancellation.clone()))
-            }
+            Some(active) if active.operation.is_capture_setup() => Some(InterruptedCapture {
+                operation: active.operation,
+                cancellation: active.cancellation.clone(),
+                _lease_guard: active.cancellation.acquire_lease_guard(),
+            }),
             Some(active) => return Err(active.operation.busy_message()),
             None => None,
         };
         let interrupted = state.interrupted_capture.take().or(active_capture);
         state.stopping = true;
-        if let Some((_, cancellation)) = &interrupted {
-            cancellation.cancel();
+        if let Some(interrupted) = &interrupted {
+            interrupted.cancellation.cancel();
         }
         state = self
             .shared
@@ -186,6 +191,29 @@ impl DeviceOperationCoordinator {
         state.stopping = false;
         let lease = self.lease(&mut state, DeviceOperation::StopPacketCapture);
         Ok((lease, interrupted))
+    }
+
+    /// Atomically retain `InterruptedCapture` (and its device lease guard)
+    /// under the coordinator lock before signalling cancellation, so an early
+    /// worker exit cannot drop the OS device lock before `reserve_capture_stop`
+    /// runs.
+    pub(crate) fn interrupt_capture_setup(&self, token: &OperationCancellation) {
+        let mut state = self.shared.state.lock_or_recover();
+        if let Some(active) = &state.active {
+            if active.operation.is_capture_setup()
+                && active.cancellation.same_operation(token)
+                && !state.stopping
+                && state.interrupted_capture.is_none()
+            {
+                let lease_guard = active.cancellation.acquire_lease_guard();
+                state.interrupted_capture = Some(InterruptedCapture {
+                    operation: active.operation,
+                    cancellation: active.cancellation.clone(),
+                    _lease_guard: lease_guard,
+                });
+            }
+        }
+        token.cancel();
     }
 
     pub(crate) fn require_idle(&self) -> Result<(), String> {
@@ -198,7 +226,9 @@ impl DeviceOperationCoordinator {
         }
         match &state.active {
             Some(active) => Err(active.operation.busy_message()),
-            None if state.capturing => Err("当前账号正在抓包，请先停止抓包".into()),
+            None if state.capturing || state.interrupted_capture.is_some() => {
+                Err("当前账号正在抓包，请先停止抓包".into())
+            }
             None => Ok(()),
         }
     }
@@ -214,7 +244,12 @@ impl DeviceOperationCoordinator {
             let cancellation = active.cancellation.clone();
             if operation.is_capture_setup() && !state.stopping {
                 // Keep the worker's device lease until the stop command takes over.
-                state.interrupted_capture = Some((operation, cancellation.clone()));
+                let lease_guard = cancellation.acquire_lease_guard();
+                state.interrupted_capture = Some(InterruptedCapture {
+                    operation,
+                    cancellation: cancellation.clone(),
+                    _lease_guard: lease_guard,
+                });
             }
             cancellation.cancel();
         }
@@ -263,6 +298,7 @@ impl DeviceOperationCoordinator {
 pub(crate) struct DeviceOperationLease {
     coordinator: DeviceOperationCoordinator,
     cancellation: OperationCancellation,
+    lease_guard: Option<DeviceLeaseGuard>,
 }
 
 #[cfg(test)]
@@ -280,14 +316,29 @@ impl DeviceOperationLease {
         self.cancellation.bind_device(serial)
     }
 
+    /// Retain device-lock ownership for a failed-stop retry path before this
+    /// operation lease is dropped.
+    pub(crate) fn retain_interrupted_capture(
+        &self,
+        operation: DeviceOperation,
+    ) -> InterruptedCapture {
+        let lease_guard = self.cancellation.acquire_lease_guard();
+        InterruptedCapture {
+            operation,
+            cancellation: self.cancellation.clone(),
+            _lease_guard: lease_guard,
+        }
+    }
+
     pub(crate) fn begin_capture_session(&self) -> Result<CaptureSessionLease, String> {
         let mut state = self.coordinator.shared.state.lock_or_recover();
         self.cancellation.check()?;
+        let lease_guard = self.cancellation.acquire_lease_guard();
         state.capturing = true;
         Ok(CaptureSessionLease {
             _shared: Arc::new(CaptureSession {
                 coordinator: self.coordinator.clone(),
-                _device: self.cancellation.clone(),
+                lease_guard: Some(lease_guard),
             }),
         })
     }
@@ -300,18 +351,21 @@ pub(crate) struct CaptureSessionLease {
 
 struct CaptureSession {
     coordinator: DeviceOperationCoordinator,
-    _device: OperationCancellation,
+    lease_guard: Option<DeviceLeaseGuard>,
 }
 
 impl Drop for CaptureSession {
     fn drop(&mut self) {
-        self.coordinator.shared.state.lock_or_recover().capturing = false;
+        let mut state = self.coordinator.shared.state.lock_or_recover();
+        drop(self.lease_guard.take());
+        state.capturing = false;
     }
 }
 
 impl Drop for DeviceOperationLease {
     fn drop(&mut self) {
         let mut state = self.coordinator.shared.state.lock_or_recover();
+        drop(self.lease_guard.take());
         if state
             .active
             .as_ref()
@@ -524,5 +578,120 @@ mod tests {
         assert!(coordinator
             .reserve(DeviceOperation::ResetResolution)
             .is_ok());
+    }
+
+    #[test]
+    fn cloned_operation_cancellation_never_leaks_shared_device_lock_after_leases_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let profiles =
+            crate::profiles::Profiles::load(root.path(), "默认配置", crate::Server::Cn).unwrap();
+        let coordinator = DeviceOperationCoordinator::for_profile(
+            root.path(),
+            profiles.default_profile().unwrap().id,
+        );
+
+        // Scenario 1: direct operation (e.g., ChaldeaSync cache hit or preflight exit)
+        // leaves a cloned OperationCancellation token alive in UI state.
+        let op = coordinator
+            .reserve(DeviceOperation::StartPacketCapture)
+            .unwrap();
+        let leaked_token = op.cancellation();
+        op.bind_device("127.0.0.1:5555").unwrap();
+        drop(op);
+
+        // Same profile must immediately be able to lock the same device again.
+        assert!(coordinator.require_idle().is_ok());
+        let follow_up = coordinator
+            .reserve(DeviceOperation::Automation(AutomationKind::Battle))
+            .unwrap();
+        follow_up.bind_device("127.0.0.1:5555").unwrap();
+        drop(follow_up);
+        // Stale tokens (both already-bound and never-bound) cannot bind after
+        // their operation lease ended.
+        assert!(leaked_token.bind_device("127.0.0.1:5555").is_err());
+        let stale_unbound = {
+            let op2 = coordinator.reserve(DeviceOperation::NavigateMenus).unwrap();
+            op2.cancellation()
+        };
+        assert!(stale_unbound.bind_device("127.0.0.1:5555").is_err());
+        drop(leaked_token);
+
+        // Scenario 2: capture session starts and ends while cloned token stays alive.
+        let start = coordinator
+            .reserve(DeviceOperation::StartPacketCapture)
+            .unwrap();
+        let kept_sync_token = start.cancellation();
+        start.bind_device("127.0.0.1:5555").unwrap();
+        let session = start.begin_capture_session().unwrap();
+        drop(start);
+        // While capture session is active, device stays locked and coordinator reports busy.
+        assert!(coordinator.require_idle().is_err());
+        drop(session);
+
+        // Once CaptureSessionLease drops, device lock must be released even though
+        // `kept_sync_token` is still alive.
+        assert!(coordinator.require_idle().is_ok());
+        assert!(kept_sync_token.bind_device("127.0.0.1:5555").is_err());
+        let next = coordinator
+            .reserve(DeviceOperation::Automation(AutomationKind::Battle))
+            .unwrap();
+        next.bind_device("127.0.0.1:5555").unwrap();
+        drop(next);
+        drop(kept_sync_token);
+    }
+
+    #[test]
+    fn interrupt_capture_setup_preserves_device_lease_when_worker_exits_before_stop() {
+        let root = tempfile::tempdir().unwrap();
+        let profiles =
+            crate::profiles::Profiles::load(root.path(), "默认配置", crate::Server::Cn).unwrap();
+        let first = DeviceOperationCoordinator::for_profile(
+            root.path(),
+            profiles.default_profile().unwrap().id,
+        );
+        let second = DeviceOperationCoordinator::for_profile(
+            root.path(),
+            profiles
+                .create("国服小号".into(), crate::Server::Cn)
+                .unwrap()
+                .id,
+        );
+
+        let worker = first.reserve(DeviceOperation::StartPacketCapture).unwrap();
+        let token = worker.cancellation();
+        worker.bind_device("127.0.0.1:5555").unwrap();
+
+        // Cancel hands off InterruptedCapture atomically before signalling worker.
+        first.interrupt_capture_setup(&token);
+        assert!(token.is_cancelled());
+        // Worker exits BEFORE stop_packet_capture calls reserve_capture_stop().
+        drop(worker);
+
+        // Same profile's scheduler/automation and peer profiles must both stay
+        // blocked until stop_packet_capture takes over and clears the handoff.
+        assert!(first.require_idle().is_err());
+        assert!(first
+            .reserve(DeviceOperation::Automation(AutomationKind::Battle))
+            .is_err());
+        let peer_attempt = second
+            .reserve(DeviceOperation::Automation(AutomationKind::Battle))
+            .unwrap();
+        assert!(peer_attempt.bind_device("127.0.0.1:5555").is_err());
+        drop(peer_attempt);
+
+        let (stop_lease, interrupted) = first.reserve_capture_stop().unwrap();
+        let interrupted = interrupted.expect("interrupted capture must survive early worker exit");
+        assert_eq!(interrupted.operation, DeviceOperation::StartPacketCapture);
+        assert_eq!(
+            interrupted.cancellation.device().as_deref(),
+            Some("127.0.0.1:5555")
+        );
+        drop(interrupted);
+        drop(stop_lease);
+
+        let peer_after = second
+            .reserve(DeviceOperation::Automation(AutomationKind::Battle))
+            .unwrap();
+        peer_after.bind_device("127.0.0.1:5555").unwrap();
     }
 }

@@ -333,7 +333,7 @@ pub(crate) async fn start_packet_capture(
     let log_app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let target = operation.prepare(client_context.as_ref())?;
-        let result = packet_capture::start_capture(
+        let result = match packet_capture::start_capture(
             target.server,
             &target.package,
             &operation.adb_path,
@@ -351,7 +351,17 @@ pub(crate) async fn start_packet_capture(
             &mut |message| {
                 operation_log::emit_debug(&log_app, operation_log::DebugSource::App, message)
             },
-        )?;
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                operation.retain_if_stop_unconfirmed(
+                    DeviceOperation::StartPacketCapture,
+                    &target.serial,
+                    &error,
+                );
+                return Err(error.message);
+            }
+        };
         operation.cancellation.check()?;
         if let Some(error) = result.game_launch_error() {
             operation_log::emit_debug(
