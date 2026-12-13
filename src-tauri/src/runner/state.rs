@@ -404,6 +404,14 @@ pub(crate) enum BattleLoadGate {
     StartRetriesExhausted,
 }
 
+/// Minimum poll budget (~90s at ~500ms/poll) while FGO loads battle assets
+/// (e.g. tips + running Fou loading screen on first entry or heavy CPU load).
+pub(crate) const BATTLE_LOAD_MIN_TIMEOUT_POLLS: u32 = 180;
+
+pub(crate) fn battle_load_timeout_count(unknown_screen_timeout_count: u32) -> u32 {
+    unknown_screen_timeout_count.max(BATTLE_LOAD_MIN_TIMEOUT_POLLS)
+}
+
 fn observe_battle_load_wait(
     source: BattleLoadSource,
     mut wait: BattleLoadWait,

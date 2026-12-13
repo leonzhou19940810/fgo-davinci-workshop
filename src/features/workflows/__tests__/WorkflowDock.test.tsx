@@ -227,6 +227,27 @@ describe("WorkflowDock", () => {
     expect(invoke).toHaveBeenCalledWith("retry_cn_battle_maintenance", { id: "task" });
   });
 
+  it.each([
+    ["跳过本关并继续", "skip_current_cn_chapter_clear_quest", false],
+    ["撤退并重开本关（0 AP）", "retreat_and_retry_cn_chapter_clear_quest", true],
+  ] as const)("routes paused queue action %s only on click", async (label, command, safe) => {
+    const chapterClear = {
+      id: "paused-queue", chapterId: 404, chapterName: "奏章Ⅲ", projectId: "p",
+      stage: "paused" as const, mode: "freeQueue" as const,
+      pausedInBattle: true, canSafeRetreatZeroAp: safe, currentQuestId: 1,
+      quests: [{ questId: 1, title: "地点", spot: "地点", status: "paused" as const, completedRuns: 0, message: "" }],
+      completedQuests: 0, skippedQuests: 0, totalQuests: 1, battleRuns: 0, message: "暂停",
+    };
+    vi.mocked(invoke).mockImplementation(async cmd =>
+      cmd === "get_cn_active_workflows" ? emptyWorkflows({ chapterClear }) : { ...chapterClear, stage: "scanning" });
+    renderWithTheme(<WorkflowDock />);
+    const button = await screen.findByRole("button", { name: label });
+    if (!safe) expect(screen.queryByRole("button", { name: /撤退并重开/ })).not.toBeInTheDocument();
+    expect(invoke).not.toHaveBeenCalledWith(command, expect.anything());
+    await userEvent.setup().click(button);
+    expect(invoke).toHaveBeenCalledWith(command, { workflowId: chapterClear.id });
+  });
+
   it("displays active chapter clear progress in the dock and routes resume/open actions", async () => {
     const onOpenChapterClear = vi.fn();
     const chapterClear = {

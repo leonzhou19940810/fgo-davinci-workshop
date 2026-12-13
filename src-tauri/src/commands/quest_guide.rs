@@ -425,6 +425,8 @@ pub(super) async fn chapter_map_for(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ChapterClearQuest {
+    #[serde(default)]
+    pub clear_dependencies: Vec<u32>,
     pub quest_id: u32,
     pub name: String,
     pub spot: String,

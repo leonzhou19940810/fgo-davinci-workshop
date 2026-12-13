@@ -1,7 +1,8 @@
 //! Pure chapter-menu, map-panning, and spot quest-list transitions, independent of device input.
 use super::readings::{
     archive_entry, archive_for, archive_number, banner_match, canonical, chapter_matches,
-    evaluate_banner_clear_status, fallback_archive_for, is_lb7_map, is_main_interlude_archive,
+    evaluate_banner_clear_status, fallback_archive_for, is_bottom_left_map_hud,
+    is_bottom_right_map_hud, is_lb7_map, is_main_interlude_archive, is_map_hud_zone,
     lb7_layer_tab_point, lb7_preferred_layer, map_drag_scaled, map_geometry_trust,
     map_spots_confirm_chapter, spot_label, spot_name_has_distinct_coords, spot_point,
     spot_point_disambiguated, unique_label, world_header, BannerClearVerdict,
@@ -547,15 +548,19 @@ const SERPENTINE_SWEEP: &[(f64, f64)] = &[
 
 /// Pure map-panning state machine covering:
 /// - Adaptive pixel-per-screen calibration from consecutive frames,
-/// - Dynamic drag budget scaled to map dimensions (e.g. OC4 2048×3440 -> 18 drags),
+/// - Strict total drag budget scaled to map dimensions (e.g. OC4 2048×3440 -> 30 drags),
 /// - Duplicate-spot disambiguation via sibling anchors,
-/// - Automatic bounded recentering for bottom-left spots (`y > 0.72 && x < 0.40`),
+/// - Automatic bounded recentering for bottom-left Master HUD & bottom-right `菜单` spots,
+/// - Single bounded boosted stall retry (counted against `max_pans`),
+/// - Fail-closed `NavError::Uncertain` on unreachable/unseen map spots (never infers
+///   `SpotLocked` from map projection alone),
 /// - Deterministic serpentine sweep when catalog coordinates are untrusted (e.g. LB7).
 pub(super) struct PanPlanner {
     pub(super) geometry_trusted: bool,
     pub(super) scale: (f64, f64),
     lb7_mode: bool,
     max_pans: usize,
+    drags_issued: usize,
     visited: Vec<Vec<(String, i32, i32)>>,
     last_drag: Option<(f64, f64)>,
     last_anchor: Option<(String, Point, (f64, f64))>,
@@ -564,6 +569,7 @@ pub(super) struct PanPlanner {
     lb7_layer_queue: Option<Vec<usize>>,
     lb7_layer_cursor: usize,
     recenter_attempts: usize,
+    stall_retries: usize,
 }
 
 impl PanPlanner {
@@ -576,15 +582,16 @@ impl PanPlanner {
         } else if !geometry_trusted {
             SERPENTINE_SWEEP.len()
         } else if max_dim == 0 {
-            14
+            16
         } else {
-            (max_dim / 140).clamp(12, 26)
+            (max_dim / 110).clamp(16, 30)
         };
         Self {
             geometry_trusted,
             scale: (960.0, 540.0),
             lb7_mode,
             max_pans,
+            drags_issued: 0,
             visited: Vec::new(),
             last_drag: None,
             last_anchor: None,
@@ -593,6 +600,7 @@ impl PanPlanner {
             lb7_layer_queue: None,
             lb7_layer_cursor: 0,
             recenter_attempts: 0,
+            stall_retries: 0,
         }
     }
 
@@ -659,10 +667,21 @@ impl PanPlanner {
         if let Some(point) =
             spot_point_disambiguated(map_rows, spot_names, target, map, self.scale)
         {
-            if point.y > 0.72 && point.x < 0.40 {
-                if self.recenter_attempts < 2 {
+            if is_bottom_left_map_hud(point) {
+                if self.recenter_attempts < 2 && self.drags_issued < self.max_pans {
                     self.recenter_attempts += 1;
-                    let drag = (0.20, -0.24);
+                    self.drags_issued += 1;
+                    let drag = (0.22, -0.26);
+                    self.last_drag = Some(drag);
+                    return Ok(PanAction::Drag(drag.0, drag.1));
+                }
+                return Err(NavError::Uncertain("请将地点移到地图中央后重试".into()));
+            }
+            if is_bottom_right_map_hud(point) {
+                if self.recenter_attempts < 2 && self.drags_issued < self.max_pans {
+                    self.recenter_attempts += 1;
+                    self.drags_issued += 1;
+                    let drag = (-0.22, -0.26);
                     self.last_drag = Some(drag);
                     return Ok(PanAction::Drag(drag.0, drag.1));
                 }
@@ -691,9 +710,18 @@ impl PanPlanner {
             return Err(NavError::Uncertain(unreachable_spot_error.into()));
         }
 
+        // Exclude static HUD zones (Master portrait / SQ / AP / 菜单) from map
+        // movement signatures so static HUD digits never trigger false stalls
+        // over empty ocean.
         let state: Vec<_> = map_rows
             .iter()
-            .filter(|r| r.ocr_confidence >= 0.92)
+            .filter(|r| {
+                if r.ocr_confidence < 0.92 {
+                    return false;
+                }
+                let center = Point::new(r.region.x + r.region.w * 0.5, r.region.y + r.region.h * 0.5);
+                !is_map_hud_zone(center)
+            })
             .map(|r| {
                 (
                     canonical(&r.text),
@@ -703,7 +731,7 @@ impl PanPlanner {
             })
             .collect();
 
-        if self.visited.len() >= self.max_pans {
+        if self.drags_issued >= self.max_pans {
             return Err(NavError::Uncertain(unreachable_spot_error.into()));
         }
 
@@ -713,25 +741,41 @@ impl PanPlanner {
             while self.sweep_index < SERPENTINE_SWEEP.len() {
                 let drag = SERPENTINE_SWEEP[self.sweep_index];
                 self.sweep_index += 1;
+                self.drags_issued += 1;
                 self.last_drag = Some(drag);
                 return Ok(PanAction::Drag(drag.0, drag.1));
             }
             return Err(NavError::Uncertain(unreachable_spot_error.into()));
         }
 
+        let drag_opt = map_drag_scaled(map_rows, &map.spots, target, self.scale);
         if !state.is_empty() && self.visited.contains(&state) {
+            if let Some((drag, anchor_lbl, anchor_pt)) = drag_opt {
+                if self.stall_retries == 0 {
+                    self.stall_retries = 1;
+                    self.drags_issued += 1;
+                    let boosted = (
+                        (drag.0 * 1.35).clamp(-0.34, 0.34),
+                        (drag.1 * 1.35).clamp(-0.34, 0.34),
+                    );
+                    self.last_drag = Some(boosted);
+                    self.last_anchor = Some((anchor_lbl, anchor_pt, boosted));
+                    return Ok(PanAction::Drag(boosted.0, boosted.1));
+                }
+            }
             return Err(NavError::Uncertain(unreachable_spot_error.into()));
         }
+        self.stall_retries = 0;
         self.visited.push(state);
 
-        if let Some((drag, anchor_lbl, anchor_pt)) =
-            map_drag_scaled(map_rows, &map.spots, target, self.scale)
-        {
+        if let Some((drag, anchor_lbl, anchor_pt)) = drag_opt {
+            self.drags_issued += 1;
             self.last_drag = Some(drag);
             self.last_anchor = Some((anchor_lbl, anchor_pt, drag));
             return Ok(PanAction::Drag(drag.0, drag.1));
         }
         if let Some((dx, dy)) = self.last_drag.take() {
+            self.drags_issued += 1;
             let drag = (dx * 0.65, dy * 0.65);
             return Ok(PanAction::Drag(drag.0, drag.1));
         }
@@ -740,6 +784,7 @@ impl PanPlanner {
         // 3 bounded exploratory drags to uncover a readable anchor before pausing.
         if let Some(&drag) = EXPLORE_DRAGS.get(self.explore_index) {
             self.explore_index += 1;
+            self.drags_issued += 1;
             return Ok(PanAction::Drag(drag.0, drag.1));
         }
         Err(NavError::Uncertain(format!(

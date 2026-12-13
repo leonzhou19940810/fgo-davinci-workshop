@@ -147,6 +147,11 @@ impl BattleRunApRecoveryUsage {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BattleRunProgressEvent {
+    /// Only the in-process first-clear continuation consumes this observation.
+    #[serde(skip)]
+    pub(crate) returned_to_map: bool,
+    #[serde(skip)]
+    pub(crate) reached_settlement: bool,
     pub completed_runs: u32,
     pub max_runs: Option<u32>,
     pub ap_recovery_usage: BattleRunApRecoveryUsage,

@@ -274,18 +274,47 @@ fn extract(entry: &Notice, html: &str) -> Vec<ImportantNotice> {
     }
     items
 }
+const PERMANENT_NOTICE_FRESH_MS: i64 = 14 * 86_400_000;
+const UNVERIFIED_ARTICLE_FRESH_MS: i64 = 30 * 86_400_000;
+
+fn parse_revision_timestamp(revision: &str) -> Option<i64> {
+    let trimmed = revision.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp_millis());
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        return Some((dt.and_utc() - TimeDelta::hours(8)).timestamp_millis());
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return local_timestamp(date, None);
+    }
+    None
+}
+
 fn project(archive: &Archive, now: i64) -> Vec<ImportantNotice> {
     let mut items: Vec<_> = archive
         .articles
         .values()
-        .flat_map(|a| a.items.iter().cloned())
-        .filter_map(|mut item| {
+        .flat_map(|a| {
+            let revision_ts = parse_revision_timestamp(&a.revision);
+            a.items.iter().cloned().map(move |item| (item, revision_ts))
+        })
+        .filter_map(|(mut item, revision_ts)| {
             if item.end.is_some_and(|end| now >= end) {
                 return None;
+            }
+            if item.permanent {
+                let start = item.start?;
+                if now >= start + PERMANENT_NOTICE_FRESH_MS {
+                    return None;
+                }
             }
             item.status = if item.start.is_some_and(|start| now < start) {
                 "upcoming"
             } else if item.start.is_none() || (item.end.is_none() && !item.permanent) {
+                if revision_ts.is_some_and(|ts| now >= ts + UNVERIFIED_ARTICLE_FRESH_MS) {
+                    return None;
+                }
                 "unverified"
             } else if item.maintenance && item.start.is_some_and(|start| now < start + 86_400_000) {
                 "maintenance"
@@ -527,10 +556,49 @@ mod tests {
             project(&a, at("2026-12-06T00:00:00+08:00"))[0].status,
             "active"
         );
+        // Stale permanent announcements (>14 days after start) are dropped so
+        // months-old "永久 1/2" items do not clutter the active campaign feed.
+        assert!(
+            project(&a, at("2026-12-19T00:00:00+08:00")).is_empty(),
+            "permanent notice older than 14 days must be filtered out"
+        );
         let unknown = archive(extract(&entry(3), "<p>种火本AP消耗量减半</p>"));
         assert_eq!(
             project(&unknown, at("2026-12-03T12:00:00+08:00"))[0].status,
             "unverified"
+        );
+        let stale_unknown = Archive {
+            articles: BTreeMap::from([(
+                4,
+                CachedArticle {
+                    revision: "2026-07-30 18:30:47".into(),
+                    items: extract(&entry(4), "<p>▶【限时】主线关卡AP消耗量降为0！</p>"),
+                },
+            )]),
+            ..Default::default()
+        };
+        assert!(
+            project(&stale_unknown, at("2026-12-12T22:00:00+08:00")).is_empty(),
+            "unverified notice from >30-day-old article must be filtered out"
+        );
+        // Long-running timed notices with an explicit future end date are kept
+        // even when the article itself was published >30 days ago.
+        let long_timed = Archive {
+            articles: BTreeMap::from([(
+                5,
+                CachedArticle {
+                    revision: "2026-10-28 16:00:00".into(),
+                    items: extract(
+                        &entry(5),
+                        "<p>主线关卡AP消耗量降为0！</p><p>2026年10月28日维护后~12月20日13:59为止</p>",
+                    ),
+                },
+            )]),
+            ..Default::default()
+        };
+        assert_eq!(
+            project(&long_timed, at("2026-12-12T22:00:00+08:00")).len(),
+            1
         );
     }
     #[test]

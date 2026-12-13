@@ -91,6 +91,12 @@ pub(crate) enum BondResultStopAction {
     StopOnMaxLevel,
 }
 
+impl BattleRunProgressEvent {
+    pub(crate) fn observe_battle_screen(&mut self, screen: Screen) {
+        self.reached_settlement |= is_battle_result_screen(screen) || self.completed_runs > 0;
+    }
+}
+
 pub(crate) fn is_battle_result_screen(screen: Screen) -> bool {
     matches!(
         screen,
@@ -100,6 +106,39 @@ pub(crate) fn is_battle_result_screen(screen: Screen) -> bool {
             | Screen::BattleResultFriendRequest
             | Screen::BattleResultContinue
     )
+}
+
+/// Latch the most recent battle-result screen across the post-loot transition
+/// so a single false-positive `Screen::Battle` fade frame between
+/// `BattleResultLoot` and the returned chapter map / reward screen cannot wipe
+/// post-result probes (`chapter_clear_returned_to_map_probe`,
+/// `chapter_clear_reward_probe`, `story_clear_post_battle_handoff`,
+/// `story_clear_returned_to_list_probe`).
+///
+/// Resets immediately whenever a genuine pre-battle / active-attack screen is
+/// observed (`SupportSelect`, `TeamConfirm`, `TeamChange`, `ServantSelect`,
+/// `RankUpQuest`, `APRecovery`, `Attack`), so stale latches from a prior run
+/// never trigger post-result probes during mid-battle `Battle -> Unknown`.
+pub(crate) fn update_post_result_latch(
+    latched: Option<Screen>,
+    screen: Screen,
+) -> Option<Screen> {
+    if is_battle_result_screen(screen) {
+        Some(screen)
+    } else if matches!(
+        screen,
+        Screen::SupportSelect
+            | Screen::TeamConfirm
+            | Screen::TeamChange
+            | Screen::ServantSelect
+            | Screen::RankUpQuest
+            | Screen::APRecovery
+            | Screen::Attack
+    ) {
+        None
+    } else {
+        latched
+    }
 }
 
 pub(crate) fn chapter_clear_reward_probe(
@@ -1012,6 +1051,7 @@ impl Runner {
         }
         self.completed_mission_runs = 1;
         self.emit_run_progress();
+        self.progress.lock_or_recover().returned_to_map = true;
         self.emit("ChapterClear", "本场首通已返回关卡地图，交回核对进度");
         self.transition_lifecycle(RunnerLifecycleEvent::Finished);
         Ok(true)
@@ -1205,6 +1245,32 @@ impl Runner {
 #[cfg(test)]
 mod chapter_clear_reward_tests {
     use super::*;
+
+    #[test]
+    fn first_result_frame_or_count_latches_even_when_the_next_frame_is_battle() {
+        for screen in [
+            Screen::BattleResultBond,
+            Screen::BattleResultExp,
+            Screen::BattleResultLoot,
+            Screen::BattleResultFriendRequest,
+            Screen::BattleResultContinue,
+        ] {
+            let mut progress = BattleRunProgressEvent::default();
+            progress.observe_battle_screen(Screen::Battle);
+            assert!(!progress.reached_settlement);
+            progress.observe_battle_screen(screen);
+            assert!(progress.reached_settlement);
+            progress.observe_battle_screen(Screen::Unknown);
+            progress.observe_battle_screen(Screen::Battle);
+            assert!(progress.reached_settlement);
+        }
+        let mut progress = BattleRunProgressEvent {
+            completed_runs: 1,
+            ..Default::default()
+        };
+        progress.observe_battle_screen(Screen::Unknown);
+        assert!(progress.reached_settlement);
+    }
     #[test]
     fn reward_hook_is_scoped_to_confirmed_single_battle_settlement() {
         assert!(chapter_clear_reward_probe(
@@ -1309,6 +1375,81 @@ mod chapter_clear_reward_tests {
             Screen::Unknown,
             1
         ));
+    }
+
+    #[test]
+    fn post_result_latch_survives_phantom_post_loot_battle_frame_and_resets_on_new_entry() {
+        // Live OC4 regression: BattleResultBond -> Exp -> Loot -> 1 phantom
+        // Screen::Battle glitch during fade -> Unknown (spot quest list with 菜单).
+        let mut latch = None;
+        for screen in [
+            Screen::SupportSelect,
+            Screen::TeamConfirm,
+            Screen::Battle,
+            Screen::Attack,
+            Screen::Battle,
+        ] {
+            latch = update_post_result_latch(latch, screen);
+            assert_eq!(latch, None, "must stay unlatched before settlement");
+        }
+        latch = update_post_result_latch(latch, Screen::BattleResultBond);
+        assert_eq!(latch, Some(Screen::BattleResultBond));
+        latch = update_post_result_latch(latch, Screen::BattleResultExp);
+        assert_eq!(latch, Some(Screen::BattleResultExp));
+        latch = update_post_result_latch(latch, Screen::BattleResultLoot);
+        assert_eq!(latch, Some(Screen::BattleResultLoot));
+
+        // Phantom non-actionable Screen::Battle glitch during post-loot fade
+        // must NOT erase BattleResultLoot.
+        latch = update_post_result_latch(latch, Screen::Battle);
+        assert_eq!(latch, Some(Screen::BattleResultLoot));
+        let effective = latch.unwrap_or(Screen::Battle);
+        assert!(chapter_clear_returned_to_map_probe(
+            true,
+            Server::Cn,
+            effective,
+            Screen::Unknown,
+            0
+        ));
+        assert!(chapter_clear_reward_probe(
+            true,
+            Server::Cn,
+            effective,
+            Screen::Unknown,
+            0
+        ));
+        assert!(story_clear_returned_to_list_probe(
+            true,
+            Server::Cn,
+            effective,
+            Screen::Unknown,
+            0
+        ));
+
+        // Transitioning into BattleResultContinue updates the latch so map-return
+        // does not fire prematurely, and entering SupportSelect / TeamConfirm /
+        // Attack clears it for the next battle.
+        latch = update_post_result_latch(latch, Screen::BattleResultContinue);
+        assert_eq!(latch, Some(Screen::BattleResultContinue));
+        assert!(!chapter_clear_returned_to_map_probe(
+            true,
+            Server::Cn,
+            latch.unwrap(),
+            Screen::Unknown,
+            0
+        ));
+        for reset_screen in [
+            Screen::SupportSelect,
+            Screen::TeamConfirm,
+            Screen::TeamChange,
+            Screen::ServantSelect,
+            Screen::RankUpQuest,
+            Screen::Attack,
+            Screen::APRecovery,
+        ] {
+            let cleared = update_post_result_latch(Some(Screen::BattleResultLoot), reset_screen);
+            assert_eq!(cleared, None, "expected latch clear on {reset_screen:?}");
+        }
     }
 
     #[test]

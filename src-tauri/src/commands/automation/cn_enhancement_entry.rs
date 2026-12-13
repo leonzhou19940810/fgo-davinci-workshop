@@ -252,21 +252,84 @@ fn number_in(
     Ok(numbers.next().filter(|_| numbers.next().is_none()))
 }
 
-fn read_enhancement_frame<T>(
-    app: crate::ProfileApp,
-    serial: Option<String>,
+/// Field order returns the stream to the cache before releasing device ownership.
+pub(super) struct CnMenuSession {
+    cv: super::cn_nav::CnSidecarGuard,
+    temp: tempfile::TempDir,
+    device: adb::Adb,
+    _link: crate::device_operation::CancellationLink,
     lease: DeviceOperationLease,
-    read: impl FnOnce(&mut SidecarClient, &Path, &adb::Adb, &OperationCancellation) -> Result<T, String>,
+}
+
+impl CnMenuSession {
+    fn connect(
+        app: &crate::ProfileApp,
+        external_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Self, String> {
+        if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
+            return Err("此功能使用国服游戏菜单".into());
+        }
+        let serial = app
+            .state::<Mutex<AdbDeviceSettings>>()
+            .lock_or_recover()
+            .selected_adb_serial
+            .clone();
+        let lease = app
+            .state::<DeviceOperationCoordinator>()
+            .reserve(DeviceOperation::NavigateMenus)?;
+        let cancel = lease.cancellation();
+        let link = crate::device_operation::CancellationLink::new(external_cancel, cancel.clone());
+        cancel.check()?;
+        let mut device = adb::Adb::new(app, serial);
+        device.connect_for_game()?;
+        lease.bind_device(device.serial().ok_or("ADB 尚未连接")?)?;
+        let mut cv = super::cn_nav::CnSidecarGuard::acquire(app, &device, &cancel)?;
+        let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let frame = temp.path().join("enhancement.png");
+        super::cn_nav::observe_with_recovery(
+            app,
+            &mut cv,
+            &device,
+            &cancel,
+            &frame,
+            false,
+            |_, _, _| Ok(()),
+        )?;
+        Ok(Self {
+            cv,
+            temp,
+            device,
+            _link: link,
+            lease,
+        })
+    }
+}
+
+pub(super) async fn with_cn_menu_session<T: Send + 'static>(
+    session: &mut Option<CnMenuSession>,
+    app: crate::ProfileApp,
+    external_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    read: impl FnOnce(&mut SidecarClient, &Path, &adb::Adb, &OperationCancellation) -> Result<T, String>
+        + Send
+        + 'static,
 ) -> Result<T, String> {
-    let mut device = adb::Adb::new(&app, serial);
-    device.connect_for_game()?;
-    lease.bind_device(device.serial().ok_or("ADB 尚未连接")?)?;
-    let cancel = lease.cancellation();
-    let mut cv = super::cn_nav::CnSidecarGuard::acquire(&app, &device, &cancel)?;
-    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let frame = temp.path().join("enhancement.png");
-    super::cn_nav::observe_with_recovery(&app, &mut cv, &device, &cancel, &frame, false, |_, _, _| Ok(()))?;
-    read(&mut cv, &frame, &device, &cancel)
+    let current = session.take();
+    let (connected, result) = tauri::async_runtime::spawn_blocking(move || {
+        let mut connected = match current {
+            Some(existing) => existing,
+            None => CnMenuSession::connect(&app, external_cancel)?,
+        };
+        let cancel = connected.lease.cancellation();
+        cancel.check()?;
+        let frame = connected.temp.path().join("enhancement.png");
+        let result = read(&mut connected.cv, &frame, &connected.device, &cancel)?;
+        cancel.check()?;
+        Ok::<_, String>((connected, result))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    *session = Some(connected);
+    Ok(result)
 }
 
 fn ember_class_name(class: &str) -> Option<&'static str> {
@@ -408,25 +471,7 @@ pub(crate) async fn with_cn_menu_linked<T: Send + 'static>(
         + Send
         + 'static,
 ) -> Result<T, String> {
-    if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
-        return Err("此功能使用国服游戏菜单".into());
-    }
-    let serial = app
-        .state::<Mutex<AdbDeviceSettings>>()
-        .lock_or_recover()
-        .selected_adb_serial
-        .clone();
-    let lease = app
-        .state::<DeviceOperationCoordinator>()
-        .reserve(DeviceOperation::NavigateMenus)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let _link =
-            crate::device_operation::CancellationLink::new(external_cancel, lease.cancellation());
-        lease.cancellation().check()?;
-        read_enhancement_frame(app, serial, lease, read)
-    })
-        .await
-        .map_err(|e| e.to_string())?
+    with_cn_menu_session(&mut None, app, external_cancel, read).await
 }
 
 #[tauri::command]

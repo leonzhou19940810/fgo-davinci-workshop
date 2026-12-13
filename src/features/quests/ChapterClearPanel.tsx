@@ -17,6 +17,7 @@ import type {
   MainInterludePlan,
   ZeroApQueuePreset,
 } from "../../types/chapterClear";
+import { chapterPauseActions } from "../../types/chapterClear";
 import type { Project } from "../../types/project";
 import { formatInvokeError } from "../../utils/formatInvokeError";
 import { QuestBattleIntelSummary } from "./QuestBattleIntelSummary";
@@ -43,6 +44,7 @@ const skipReasonLabels: Record<ChapterClearSkipReason, string> = {
   locked: "未开放跳过",
   chapterNotFound: "未找到章跳过",
   userStart: "起点前跳过",
+  userSkipped: "手动跳过",
 };
 const storyQuestLabels: Record<ChapterClearQuestStatus, string> = {
   pending: "待推进", running: "推进中", completed: "本节完成", skipped: "已跳过", paused: "已暂停",
@@ -737,6 +739,18 @@ export function ChapterClearPanel({
           重新核对并继续
         </Button>
       )}
+      {selectedWorkflow && chapterPauseActions(selectedWorkflow).map(({ command, label }) => (
+        <Button
+          key={command}
+          size="2"
+          variant="soft"
+          color="gray"
+          disabled={busy}
+          onClick={() => void act(() => invoke<ChapterClearWorkflow>(command, { workflowId: selectedWorkflow.id }))}
+        >
+          {label}
+        </Button>
+      ))}
       {(running || resumable) && (
         <Button size="2" color="gray" variant="soft" disabled={busy} onClick={() => void act(() => invoke<ChapterClearWorkflow>("stop_cn_chapter_clear_workflow", { workflowId: selectedWorkflow.id }))}>
           停止清理
@@ -852,7 +866,7 @@ export function ChapterClearPanel({
                 quest.status === "completed"
                   ? "green"
                   : quest.status === "skipped"
-                    ? (quest.skipReason === "notZeroAp" || quest.skipReason === "locked" || quest.skipReason === "chapterNotFound" ? "amber" : "green")
+                    ? (quest.skipReason === "userSkipped" || quest.skipReason === "notZeroAp" || quest.skipReason === "locked" || quest.skipReason === "chapterNotFound" ? "amber" : "green")
                     : quest.status === "paused"
                       ? "amber"
                       : "gray"

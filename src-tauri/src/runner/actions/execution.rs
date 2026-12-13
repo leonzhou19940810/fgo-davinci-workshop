@@ -7,6 +7,9 @@ impl Runner {
         #[cfg(dev)]
         let _span = battle_span!(self, "battle.skills").entered();
         for action in turn_preparation_actions(turn) {
+            if self.is_cancelled() {
+                return Ok(false);
+            }
             match action {
                 Action::Servant {
                     servant,
@@ -47,14 +50,24 @@ impl Runner {
                         if attempt > 0 {
                             self.emit_warn("Battle", "技能点击未确认生效，重试一次");
                         }
+                        let slot = self.skill_slot_luma(pos).map(|pre| (pos, pre));
+                        if self.is_cancelled() {
+                            return Ok(false);
+                        }
                         self.emit_skill_tap_debug("点击从者技能", pos);
                         if !self.tap_at("Battle", pos) {
                             return Ok(self.fail_skill_execution(&action_label, "点击技能按钮失败"));
                         }
                         battle_step!(self, "battle.poll_wait", thread::sleep(SKILL_TAP_DELAY));
-                        let Some(outcome) =
-                            self.handle_skill_post_tap(&action_label, expectation)?
-                        else {
+                        if self.is_cancelled() {
+                            return Ok(false);
+                        }
+                        let outcome =
+                            self.handle_skill_post_tap(&action_label, expectation, slot)?;
+                        if outcome == SkillPostTapOutcome::Cancelled || self.is_cancelled() {
+                            return Ok(false);
+                        }
+                        if outcome == SkillPostTapOutcome::NotObserved {
                             match decide_unavailable_skill_action(
                                 self.config.story_clear,
                                 attempt,
@@ -89,7 +102,10 @@ impl Runner {
                                 if self.config.story_clear {
                                     skipped = true;
                                     triggered = true;
-                                    self.recover_story_clear_unavailable_skill(&action_label, false)?;
+                                    self.recover_story_clear_unavailable_skill(
+                                        &action_label,
+                                        false,
+                                    )?;
                                     break;
                                 }
                                 return Ok(false);
@@ -98,33 +114,37 @@ impl Runner {
 
                         if let Some(target_pos) = target_pos {
                             self.emit_debug("Battle", "等待目标选择框出现");
-                            if !self.wait_for_element_visible(
+                            match self.wait_for_element_visible(
                                 "Battle",
                                 SKILL_TARGET_CLOSE_BUTTON_ELEMENT,
                                 SKILL_WAIT_TIMEOUT,
                                 "等待目标选择框出现…",
                                 "等待目标选择框出现超时",
                             )? {
-                                match decide_unavailable_skill_action(
-                                    self.config.story_clear,
-                                    attempt,
-                                    self.config.verify_skill_activation,
-                                ) {
-                                    SkillUnavailableAction::SkipAndContinue => {
-                                        skipped = true;
-                                        triggered = true;
-                                        self.recover_story_clear_unavailable_skill(
-                                            &action_label,
-                                            false,
-                                        )?;
-                                        break;
-                                    }
-                                    SkillUnavailableAction::RetryTap => continue,
-                                    SkillUnavailableAction::FailBattle => {
-                                        return Ok(self.fail_skill_execution(
-                                            &action_label,
-                                            "等待目标选择框出现超时",
-                                        ));
+                                SkillWait::Cancelled => return Ok(false),
+                                SkillWait::Ready => {}
+                                SkillWait::TimedOut => {
+                                    match decide_unavailable_skill_action(
+                                        self.config.story_clear,
+                                        attempt,
+                                        self.config.verify_skill_activation,
+                                    ) {
+                                        SkillUnavailableAction::SkipAndContinue => {
+                                            skipped = true;
+                                            triggered = true;
+                                            self.recover_story_clear_unavailable_skill(
+                                                &action_label,
+                                                false,
+                                            )?;
+                                            break;
+                                        }
+                                        SkillUnavailableAction::RetryTap => continue,
+                                        SkillUnavailableAction::FailBattle => {
+                                            return Ok(self.fail_skill_execution(
+                                                &action_label,
+                                                "等待目标选择框出现超时",
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -136,25 +156,47 @@ impl Runner {
                                 );
                             }
                             self.emit_debug("Battle", "等待目标选择框关闭");
-                            if !self.wait_for_element_hidden(
+                            match self.wait_for_element_hidden(
                                 "Battle",
                                 SKILL_TARGET_CLOSE_BUTTON_ELEMENT,
                                 SKILL_WAIT_TIMEOUT,
                                 "等待目标选择框关闭…",
                                 "等待目标选择框关闭超时",
                             )? {
-                                if self.config.story_clear {
+                                SkillWait::Cancelled => return Ok(false),
+                                SkillWait::Ready => {}
+                                SkillWait::TimedOut => {
+                                    if self.config.story_clear {
+                                        skipped = true;
+                                        triggered = true;
+                                        self.recover_story_clear_unavailable_skill(
+                                            &action_label,
+                                            false,
+                                        )?;
+                                        break;
+                                    }
+                                    return Ok(self.fail_skill_execution(
+                                        &action_label,
+                                        "等待目标选择框关闭超时",
+                                    ));
+                                }
+                            }
+                        } else if !(matches!(expectation, SkillPostTapExpectation::ActivationStart)
+                            && outcome == SkillPostTapOutcome::ProceedWithoutDialog)
+                        {
+                            match self.wait_for_skill_activation_start(slot)? {
+                                SkillPostTapOutcome::Cancelled => return Ok(false),
+                                SkillPostTapOutcome::AlreadyUsed => {
                                     skipped = true;
                                     triggered = true;
-                                    self.recover_story_clear_unavailable_skill(&action_label, false)?;
                                     break;
                                 }
-                                return Ok(self.fail_skill_execution(
-                                    &action_label,
-                                    "等待目标选择框关闭超时",
-                                ));
+                                SkillPostTapOutcome::NotObserved => {}
+                                _ => {
+                                    triggered = true;
+                                    break;
+                                }
                             }
-                        } else if !self.wait_for_skill_activation_start()? {
                             if self.config.story_clear {
                                 skipped = true;
                                 triggered = true;
@@ -190,8 +232,8 @@ impl Runner {
                     // attack button. Wait for it to reappear before firing
                     // the next skill, otherwise rapid taps land on nothing
                     // or, worse, on whatever overlay is currently shown.
-                    if !self.wait_for_skill_animation_finish("Battle", SKILL_WAIT_TIMEOUT)? {
-                        return Ok(self.fail_skill_execution(&action_label, "等待攻击按钮超时"));
+                    if !self.finish_skill_animation(&action_label)? {
+                        return Ok(false);
                     }
                 }
                 Action::Equipment {
@@ -220,6 +262,9 @@ impl Runner {
                         return Ok(self.fail_skill_execution(&action_label, "打开御主技能面板失败"));
                     }
                     battle_step!(self, "battle.poll_wait", thread::sleep(ACTION_DELAY));
+                    if self.is_cancelled() {
+                        return Ok(false);
+                    }
 
                     self.emit_action(
                         "御主技能",
@@ -234,11 +279,18 @@ impl Runner {
                             return Ok(self.fail_skill_execution(&action_label, "点击御主技能失败"));
                         }
                         battle_step!(self, "battle.poll_wait", thread::sleep(SKILL_TAP_DELAY));
-                        let Some(outcome) = self.handle_skill_post_tap(
+                        if self.is_cancelled() {
+                            return Ok(false);
+                        }
+                        let outcome = self.handle_skill_post_tap(
                             &action_label,
                             SkillPostTapExpectation::OrderChange,
-                        )?
-                        else {
+                            None,
+                        )?;
+                        if outcome == SkillPostTapOutcome::Cancelled || self.is_cancelled() {
+                            return Ok(false);
+                        }
+                        if outcome == SkillPostTapOutcome::NotObserved {
                             if self.config.story_clear {
                                 self.recover_story_clear_unavailable_skill(&action_label, true)?;
                                 self.emit_warn(
@@ -264,7 +316,13 @@ impl Runner {
                             }
                             continue;
                         }
+                        if self.is_cancelled() {
+                            return Ok(false);
+                        }
                         if !self.execute_order_change(change)? {
+                            if self.is_cancelled() {
+                                return Ok(false);
+                            }
                             if self.config.story_clear {
                                 self.recover_story_clear_unavailable_skill(&action_label, true)?;
                                 self.emit_warn(
@@ -278,8 +336,8 @@ impl Runner {
                                 self.fail_skill_execution(&action_label, "Order Change 执行失败")
                             );
                         }
-                        if !self.wait_for_skill_animation_finish("Battle", SKILL_WAIT_TIMEOUT)? {
-                            return Ok(self.fail_skill_execution(&action_label, "等待攻击按钮超时"));
+                        if !self.finish_skill_animation(&action_label)? {
+                            return Ok(false);
                         }
                         battle_step!(
                             self,
@@ -292,6 +350,9 @@ impl Runner {
                         let mut triggered = false;
                         let mut skipped = false;
                         for attempt in 0..=1 {
+                            if self.is_cancelled() {
+                                return Ok(false);
+                            }
                             if attempt > 0 {
                                 self.emit_warn("Battle", "技能点击未确认生效，重试一次");
                             }
@@ -302,9 +363,15 @@ impl Runner {
                                 );
                             }
                             battle_step!(self, "battle.poll_wait", thread::sleep(SKILL_TAP_DELAY));
-                            let Some(outcome) =
-                                self.handle_skill_post_tap(&action_label, expectation)?
-                            else {
+                            if self.is_cancelled() {
+                                return Ok(false);
+                            }
+                            let outcome =
+                                self.handle_skill_post_tap(&action_label, expectation, None)?;
+                            if outcome == SkillPostTapOutcome::Cancelled || self.is_cancelled() {
+                                return Ok(false);
+                            }
+                            if outcome == SkillPostTapOutcome::NotObserved {
                                 if self.config.story_clear {
                                     skipped = true;
                                     triggered = true;
@@ -330,29 +397,33 @@ impl Runner {
 
                             if let Some(target_pos) = target_pos {
                                 self.emit_debug("Battle", "等待目标选择框出现");
-                                if !self.wait_for_element_visible(
+                                match self.wait_for_element_visible(
                                     "Battle",
                                     SKILL_TARGET_CLOSE_BUTTON_ELEMENT,
                                     SKILL_WAIT_TIMEOUT,
                                     "等待目标选择框出现…",
                                     "等待目标选择框出现超时",
                                 )? {
-                                    if self.config.story_clear {
-                                        skipped = true;
-                                        triggered = true;
-                                        self.recover_story_clear_unavailable_skill(
+                                    SkillWait::Cancelled => return Ok(false),
+                                    SkillWait::Ready => {}
+                                    SkillWait::TimedOut => {
+                                        if self.config.story_clear {
+                                            skipped = true;
+                                            triggered = true;
+                                            self.recover_story_clear_unavailable_skill(
+                                                &action_label,
+                                                true,
+                                            )?;
+                                            break;
+                                        }
+                                        if attempt == 0 && self.config.verify_skill_activation {
+                                            continue;
+                                        }
+                                        return Ok(self.fail_skill_execution(
                                             &action_label,
-                                            true,
-                                        )?;
-                                        break;
+                                            "等待目标选择框出现超时",
+                                        ));
                                     }
-                                    if attempt == 0 && self.config.verify_skill_activation {
-                                        continue;
-                                    }
-                                    return Ok(self.fail_skill_execution(
-                                        &action_label,
-                                        "等待目标选择框出现超时",
-                                    ));
                                 }
 
                                 self.emit_skill_tap_debug("点击技能目标", target_pos);
@@ -361,28 +432,44 @@ impl Runner {
                                         .fail_skill_execution(&action_label, "点击技能目标失败"));
                                 }
                                 self.emit_debug("Battle", "等待目标选择框关闭");
-                                if !self.wait_for_element_hidden(
+                                match self.wait_for_element_hidden(
                                     "Battle",
                                     SKILL_TARGET_CLOSE_BUTTON_ELEMENT,
                                     SKILL_WAIT_TIMEOUT,
                                     "等待目标选择框关闭…",
                                     "等待目标选择框关闭超时",
                                 )? {
-                                    if self.config.story_clear {
-                                        skipped = true;
-                                        triggered = true;
-                                        self.recover_story_clear_unavailable_skill(
+                                    SkillWait::Cancelled => return Ok(false),
+                                    SkillWait::Ready => {}
+                                    SkillWait::TimedOut => {
+                                        if self.config.story_clear {
+                                            skipped = true;
+                                            triggered = true;
+                                            self.recover_story_clear_unavailable_skill(
+                                                &action_label,
+                                                true,
+                                            )?;
+                                            break;
+                                        }
+                                        return Ok(self.fail_skill_execution(
                                             &action_label,
-                                            true,
-                                        )?;
+                                            "等待目标选择框关闭超时",
+                                        ));
+                                    }
+                                }
+                            } else if !(matches!(
+                                expectation,
+                                SkillPostTapExpectation::ActivationStart
+                            ) && outcome == SkillPostTapOutcome::ProceedWithoutDialog)
+                            {
+                                match self.wait_for_skill_activation_start(None)? {
+                                    SkillPostTapOutcome::Cancelled => return Ok(false),
+                                    SkillPostTapOutcome::NotObserved => {}
+                                    _ => {
+                                        triggered = true;
                                         break;
                                     }
-                                    return Ok(self.fail_skill_execution(
-                                        &action_label,
-                                        "等待目标选择框关闭超时",
-                                    ));
                                 }
-                            } else if !self.wait_for_skill_activation_start()? {
                                 if self.config.story_clear {
                                     skipped = true;
                                     triggered = true;
@@ -418,8 +505,8 @@ impl Runner {
                         if !self.skip_after_confirmed_skill() {
                             return Ok(self.fail_skill_execution(&action_label, "技能加速失败"));
                         }
-                        if !self.wait_for_skill_animation_finish("Battle", SKILL_WAIT_TIMEOUT)? {
-                            return Ok(self.fail_skill_execution(&action_label, "等待攻击按钮超时"));
+                        if !self.finish_skill_animation(&action_label)? {
+                            return Ok(false);
                         }
                     }
                 }
@@ -485,38 +572,48 @@ impl Runner {
                     );
 
                     self.emit_debug("Battle", "等待令咒目标选择框出现");
-                    if !self.wait_for_element_visible(
+                    match self.wait_for_element_visible(
                         "Battle",
                         COMMAND_SPELL_CLOSE_BUTTON_ELEMENT,
                         SKILL_WAIT_TIMEOUT,
                         "等待令咒目标选择框出现…",
                         "等待令咒目标选择框出现超时",
                     )? {
-                        return Ok(
-                            self.fail_skill_execution(&action_label, "等待令咒目标选择框出现超时")
-                        );
+                        SkillWait::Cancelled => return Ok(false),
+                        SkillWait::Ready => {}
+                        SkillWait::TimedOut => {
+                            return Ok(self.fail_skill_execution(
+                                &action_label,
+                                "等待令咒目标选择框出现超时",
+                            ));
+                        }
                     }
 
                     if !self.tap_at("Battle", target_pos) {
                         return Ok(self.fail_skill_execution(&action_label, "点击令咒目标失败"));
                     }
                     self.emit_debug("Battle", "等待令咒目标选择框关闭");
-                    if !self.wait_for_element_hidden(
+                    match self.wait_for_element_hidden(
                         "Battle",
                         COMMAND_SPELL_CLOSE_BUTTON_ELEMENT,
                         SKILL_WAIT_TIMEOUT,
                         "等待令咒目标选择框关闭…",
                         "等待令咒目标选择框关闭超时",
                     )? {
-                        return Ok(
-                            self.fail_skill_execution(&action_label, "等待令咒目标选择框关闭超时")
-                        );
+                        SkillWait::Cancelled => return Ok(false),
+                        SkillWait::Ready => {}
+                        SkillWait::TimedOut => {
+                            return Ok(self.fail_skill_execution(
+                                &action_label,
+                                "等待令咒目标选择框关闭超时",
+                            ));
+                        }
                     }
 
                     self.skip_after_skill()?;
 
-                    if !self.wait_for_skill_animation_finish("Battle", SKILL_WAIT_TIMEOUT)? {
-                        return Ok(self.fail_skill_execution(&action_label, "等待攻击按钮超时"));
+                    if !self.finish_skill_animation(&action_label)? {
+                        return Ok(false);
                     }
                 }
                 Action::EnemyTarget { target, .. } => {
@@ -524,6 +621,6 @@ impl Runner {
                 }
             }
         }
-        Ok(true)
+        Ok(!self.is_cancelled())
     }
 }

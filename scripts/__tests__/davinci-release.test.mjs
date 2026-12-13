@@ -10,6 +10,27 @@ import {
   validateReleaseIdentity,
 } from "../shared/davinci-release.mjs";
 
+test("public mirror tests validate the ledger on a shallow checkout before packaging", () => {
+  const workflow = fs.readFileSync(
+    new URL("../../.github/workflows/davinci-release.yml", import.meta.url),
+    "utf8",
+  );
+  const gate = workflow.split("\n  test:\n")[1]?.split("\n  build:\n")[0];
+  assert.ok(gate);
+  assert.match(gate, /actions\/checkout@\S+\s+with:\s+fetch-depth: 1\s/);
+  for (const command of [
+    "cargo test --locked --lib",
+    "poetry run pytest",
+    "pnpm test",
+    "pnpm build",
+    "brand-copy-guard.test.mjs",
+    "check-fix-invariants.mjs",
+  ]) {
+    assert.ok(gate.includes(command), command);
+  }
+  assert.match(workflow.split("\n  build:\n")[1], /needs: \[preflight, test\]/);
+});
+
 const DAVINCI_PUBKEY =
   "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE4MDNBRDNBQjcxNEUzOTQKUldTVTR4UzNPcTBER1BYZFkrR1lvMTQwdjA5b3czQXBvS3E3amtNakloVVd0NDdkSnZwMlNBcjQK";
 const UPSTREAM_PUBKEY =

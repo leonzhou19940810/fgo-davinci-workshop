@@ -3,7 +3,8 @@
 
 use crate::sync_util::MutexExt;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use uuid::Uuid;
 
 mod cancellation;
@@ -92,8 +93,14 @@ struct Ownership {
     capturing: bool,
 }
 
+// All windows invalidate old retreat authorizations, without sharing their
+// device locks or cancellation flags. A new app process starts from zero.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GameOperationGeneration(Arc<AtomicU64>);
+
 #[derive(Debug, Default)]
 struct SharedOwnership {
+    game_generation: OnceLock<GameOperationGeneration>,
     state: Mutex<Ownership>,
     changed: Condvar,
 }
@@ -146,7 +153,22 @@ impl DeviceOperationCoordinator {
         Ok(self.lease(&mut state, operation))
     }
 
+    pub(crate) fn share_game_generation(&self, generation: &GameOperationGeneration) {
+        self.shared.game_generation.get_or_init(|| generation.clone());
+    }
+
+    fn game_counter(&self) -> &AtomicU64 {
+        &self.shared.game_generation.get_or_init(Default::default).0
+    }
+
+    pub(crate) fn game_generation(&self) -> u64 {
+        self.game_counter().load(Ordering::Acquire)
+    }
+
     fn lease(&self, state: &mut Ownership, operation: DeviceOperation) -> DeviceOperationLease {
+        if matches!(operation, DeviceOperation::NavigateMenus | DeviceOperation::Automation(_)) {
+            self.game_counter().fetch_add(1, Ordering::AcqRel);
+        }
         let cancellation = OperationCancellation::with_devices(self.devices.clone());
         let lease_guard = cancellation.acquire_lease_guard();
         state.active = Some(ActiveOperation {
@@ -383,6 +405,23 @@ mod cancellation_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_window_invalidates_retreat_without_sharing_ownership() {
+        let app_generation = GameOperationGeneration::default();
+        let paused = DeviceOperationCoordinator::default();
+        let other = DeviceOperationCoordinator::default();
+        paused.share_game_generation(&app_generation);
+        other.share_game_generation(&app_generation);
+        for operation in [DeviceOperation::NavigateMenus, DeviceOperation::Automation(AutomationKind::Battle)] {
+            let before = paused.game_generation();
+            let lease = other.reserve(operation).unwrap();
+            assert_ne!(paused.game_generation(), before);
+            paused.require_idle().unwrap();
+            drop(lease);
+            assert_ne!(paused.game_generation(), before);
+        }
+    }
 
     #[test]
     fn separate_profiles_can_run_on_different_devices_and_busy_errors_name_the_owner() {

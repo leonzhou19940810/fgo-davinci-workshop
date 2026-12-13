@@ -1,9 +1,10 @@
 //! Read current frames and execute the existing chapter-navigation decisions.
 use super::readings::{
     archive_entry, archive_number, banner_match, canonical, chapter_matches, header_is_empty,
-    is_main_interlude_archive, map_spots_confirm_chapter,
-    pick_uncompleted_main_interlude_banner, spot_label, spot_name_has_distinct_coords, spot_point,
-    spot_tap_point, unique_label, validate_free_entry, world_header, ARCHIVE_MAIN_INTERLUDE,
+    is_main_interlude_archive, is_map_hud_zone, map_pan_swipe_endpoints,
+    map_spots_confirm_chapter, pick_uncompleted_main_interlude_banner, spot_label,
+    spot_name_has_distinct_coords, spot_point, spot_tap_point, unique_label, validate_free_entry,
+    world_header, ARCHIVE_MAIN_INTERLUDE,
 };
 use super::routing::{
     ChapterRoute, ListingAction, ListingRoute, ListingScroll, ListingScrollAction, MenuObservation,
@@ -14,7 +15,7 @@ use crate::adb;
 use crate::commands::automation::{
     cn_bond_workflow,
     cn_daily::{ambiguous_ap_digits_region, located, quest_row, quest_row_with_numeric_ap},
-    cn_enhancement_entry::with_cn_menu_linked,
+    cn_enhancement_entry::{with_cn_menu_linked, with_cn_menu_session, CnMenuSession},
     cn_nav::{
         capture_frame, capture_fresh_frame, dismiss_safe_cn_modal_if_present,
         input_size_for_frame, observe_with_recovery, probe_cn_modal, tap_and_refresh,
@@ -34,7 +35,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAP_BODY_AREA: [f64; 4] = [0.025, 0.115, 0.95, 0.73];
+// Cover down to y = 0.950 so unobstructed bottom-band spots (e.g. LB5
+// Atlantis 起航点 at x≈0.778, y≈0.878) are read directly, while PanPlanner
+// filters static HUD corners (bottom-left Master HUD & bottom-right 菜单).
+pub(super) const MAP_BODY_AREA: [f64; 4] = [0.025, 0.115, 0.95, 0.835];
 const BUTTON_AREA: [f64; 4] = [0.01, 0.006, 0.126, 0.106];
 // Include x up to 0.97 so the full right-edge orange unread badge (x ~= 0.926..0.958)
 // is read cleanly while staying strictly left of the scrollbar (x >= 0.973).
@@ -110,6 +114,13 @@ pub(super) fn verify_map_after_pan(
     Err("未能读清当前章节地图，请待画面稳定后重新定位".into())
 }
 
+struct Arrival {
+    size: (u32, u32),
+    header: Vec<OcrFragment>,
+    buttons: Vec<OcrFragment>,
+    map_spots: Option<Vec<OcrFragment>>,
+}
+
 struct ChapterNavigation<'a> {
     app: &'a crate::ProfileApp,
     cv: &'a mut SidecarClient,
@@ -137,7 +148,7 @@ impl ChapterNavigation<'_> {
         map: &ChapterMap,
         headers: &[(String, String)],
         skip_cleared_banner: bool,
-    ) -> Result<(), NavError> {
+    ) -> Result<Arrival, NavError> {
         let mut route = ChapterRoute::with_skip_cleared_banner(skip_cleared_banner);
         let mut need_fresh = false;
         eprintln!(
@@ -146,7 +157,7 @@ impl ChapterNavigation<'_> {
         );
         for _ in 0..96 {
             self.cancel.check()?;
-            let (size, view) = observe_with_recovery(
+            let (size, view, map_spots) = observe_with_recovery(
                 self.app,
                 self.cv,
                 self.device,
@@ -172,18 +183,20 @@ impl ChapterNavigation<'_> {
                         (war != &map.war || full != &map.long_name)
                             && chapter_matches(&header, war, full)
                     });
-                    let map_spots_confirmed = if !terminal
+                    let map_spots = if !terminal
                         && menu
                         && on_map_buttons
                         && !chapter_matches(&header, &map.war, &map.long_name)
                         && !other_chapter
                         && archive_number(&header).is_none()
                     {
-                        let rows = read(cv, frame, MAP_BODY_AREA)?;
-                        map_spots_confirm_chapter(&rows, &map.spots)
+                        Some(read(cv, frame, MAP_BODY_AREA)?)
                     } else {
-                        false
+                        None
                     };
+                    let map_spots_confirmed = map_spots
+                        .as_ref()
+                        .is_some_and(|rows| map_spots_confirm_chapter(rows, &map.spots));
                     let banners = if !map_spots_confirmed
                         && (terminal
                             || world_header(&header)
@@ -217,6 +230,7 @@ impl ChapterNavigation<'_> {
                             map_spots_confirmed,
                             terminal_badges,
                         },
+                        map_spots,
                     ))
                 },
             )?;
@@ -237,7 +251,14 @@ impl ChapterNavigation<'_> {
                     .collect::<Vec<_>>()
             );
             match route.next_typed(&view, map, headers)? {
-                RouteAction::Arrived => return Ok(()),
+                RouteAction::Arrived => {
+                    return Ok(Arrival {
+                        size,
+                        header: view.header,
+                        buttons: view.buttons,
+                        map_spots,
+                    })
+                }
                 RouteAction::Wait => {}
                 RouteAction::Tap(point) => {
                     eprintln!("[chapter route] tap {:.3},{:.3}", point.x, point.y);
@@ -288,7 +309,7 @@ fn open_chapter_spot_listing(
 ) -> Result<(u32, u32), NavError> {
     let button_area = BUTTON_AREA;
     let size = input_size_for_frame(device, frame)?;
-    ChapterNavigation {
+    let arrival = ChapterNavigation {
         app,
         cv,
         frame,
@@ -298,52 +319,68 @@ fn open_chapter_spot_listing(
     }
     .reach(map, headers, skip_cleared_banner)?;
 
+    let mut arrival = Some(arrival);
     let mut listing = ListingRoute::default();
     let mut prefetched_rows: Option<Vec<OcrFragment>> = None;
     let mut need_fresh = false;
-    let locate_map = loop {
+    let size = loop {
         cancel.check()?;
-        let (size, header, buttons, locations, map_spots) = observe_with_recovery(
-            app,
-            cv,
-            device,
-            cancel,
-            frame,
-            need_fresh,
-            |cv, frame, size| {
-                abort_if_dangerous_resource_screen(cv, frame)?;
-                let header = read_chapter_header(map, |area| read(cv, frame, area))?;
-                let buttons = read(cv, frame, button_area)?;
-                let close_visible = unique_label(&buttons, "关闭").is_some();
-                let locations = if close_visible {
-                    read(cv, frame, [0.14, 0.60, 0.27, 0.15])?
-                } else {
-                    vec![]
-                };
-                let map_spots = if !chapter_matches(&header, &map.war, &map.long_name)
-                    && !close_visible
-                    && unique_label(&buttons, "返回")
-                        .or_else(|| unique_label(&buttons, "管理室"))
-                        .is_some()
-                {
-                    read(cv, frame, MAP_BODY_AREA)?
-                } else {
-                    vec![]
-                };
-                Ok((size, header, buttons, locations, map_spots))
-            },
-        )?;
+        let Arrival {
+            size,
+            header,
+            buttons,
+            map_spots,
+        } = match arrival.take() {
+            Some(view) => view,
+            None => observe_with_recovery(
+                app,
+                cv,
+                device,
+                cancel,
+                frame,
+                need_fresh,
+                |cv, frame, size| {
+                    abort_if_dangerous_resource_screen(cv, frame)?;
+                    Ok(Arrival {
+                        size,
+                        header: read_chapter_header(map, |area| read(cv, frame, area))?,
+                        buttons: read(cv, frame, button_area)?,
+                        map_spots: None,
+                    })
+                },
+            )?,
+        };
+        let close_visible = unique_label(&buttons, "关闭").is_some();
+        let locations = if close_visible {
+            read(cv, frame, [0.14, 0.60, 0.27, 0.15])?
+        } else {
+            vec![]
+        };
+        let map_spots = match map_spots {
+            Some(rows) => rows,
+            None if !chapter_matches(&header, &map.war, &map.long_name)
+                && !close_visible
+                && unique_label(&buttons, "返回")
+                    .or_else(|| unique_label(&buttons, "管理室"))
+                    .is_some() =>
+            {
+                read(cv, frame, MAP_BODY_AREA)?
+            }
+            None => vec![],
+        };
         need_fresh = false;
         match listing.next(&header, &buttons, &locations, &map_spots, map, spot_names)? {
-            ListingAction::Read => break false,
+            ListingAction::Read => return Ok(size),
             ListingAction::Map => {
                 if !map_spots.is_empty() {
                     prefetched_rows = Some(map_spots);
                 }
-                break true;
+                break size;
             }
             ListingAction::Close(point) => {
-                tap_and_refresh(cv, device, frame, cancel, size, point, 450)?;
+                // Closing a spot listing on 3D maps (e.g. OC4 / LB7) slides the
+                // camera back over ~0.8s; let it settle before sampling spot coords.
+                tap_and_refresh(cv, device, frame, cancel, size, point, 900)?;
                 continue;
             }
             ListingAction::Wait => {}
@@ -352,8 +389,8 @@ fn open_chapter_spot_listing(
         need_fresh = true;
     };
 
-    if locate_map {
-        let (w, h) = input_size_for_frame(device, frame)?;
+    {
+        let (w, h) = size;
         let mut planner = PanPlanner::new(map);
         let point = loop {
             let rows = match prefetched_rows.take() {
@@ -378,9 +415,9 @@ fn open_chapter_spot_listing(
                     )?;
                 }
                 PanAction::Drag(dx, dy) => {
-                    let from = Point::new(0.52, 0.48).to_physical(w, h);
-                    let to = Point::new((0.52 + dx).clamp(0.10, 0.90), (0.48 + dy).clamp(0.15, 0.85))
-                        .to_physical(w, h);
+                    let (from_pt, to_pt) = map_pan_swipe_endpoints(dx, dy);
+                    let from = from_pt.to_physical(w, h);
+                    let to = to_pt.to_physical(w, h);
                     cancel.check()?;
                     crate::touch::swipe_settled(device, (w, h), from, to, 450, 240)?;
                     cancel.wait(Duration::from_millis(900));
@@ -397,18 +434,42 @@ fn open_chapter_spot_listing(
                 }
             }
         };
-        let icon_point = spot_tap_point(point);
-        tap_and_refresh(cv, device, frame, cancel, (w, h), icon_point, 850)?;
-        if unique_label(&read(cv, frame, button_area)?, "关闭").is_none()
-            && (icon_point.y - point.y).abs() > 1e-6
-        {
-            tap_and_refresh(cv, device, frame, cancel, (w, h), point, 850)?;
+        let ambiguous_spot = spot_name_has_distinct_coords(map, spot_names);
+        let mut target_point = point;
+        let mut open = false;
+        for attempt in 0..2 {
+            let icon_point = spot_tap_point(target_point);
+            tap_and_refresh(cv, device, frame, cancel, (w, h), icon_point, 850)?;
+            open = unique_label(&read(cv, frame, button_area)?, "关闭").is_some();
+            if !open
+                && (icon_point.y - target_point.y).abs() > 1e-6
+                && !is_map_hud_zone(target_point)
+            {
+                tap_and_refresh(cv, device, frame, cancel, (w, h), target_point, 850)?;
+                open = unique_label(&read(cv, frame, button_area)?, "关闭").is_some();
+            }
+            if open || attempt > 0 || ambiguous_spot {
+                break;
+            }
+            // If a 3D map camera was still settling when `point` was sampled
+            // (or a single tap dropped), re-read the settled spot once.
+            let settled_rows =
+                observe_with_recovery(app, cv, device, cancel, frame, true, |cv, frame, _| {
+                    read(cv, frame, MAP_BODY_AREA)
+                })?;
+            let Some(refreshed) = spot_point(&settled_rows, spot_names) else {
+                break;
+            };
+            target_point = refreshed;
+        }
+        if !open {
+            return Err(NavError::Uncertain(format!(
+                "未能核对「{spot}」的关卡列表，请查看蓝叠"
+            )));
         }
     }
 
-    if unique_label(&read(cv, frame, button_area)?, "关闭").is_none()
-        || spot_point(&read(cv, frame, [0.14, 0.60, 0.27, 0.15])?, spot_names).is_none()
-    {
+    if spot_point(&read(cv, frame, [0.14, 0.60, 0.27, 0.15])?, spot_names).is_none() {
         return Err(NavError::Uncertain(format!(
             "未能核对「{spot}」的关卡列表，请查看蓝叠"
         )));
@@ -425,6 +486,7 @@ pub(super) async fn chapter_quest(
     external_cancel: Option<Arc<AtomicBool>>,
 ) -> Result<ChapterQuestObservation, String> {
     chapter_quest_typed(
+        &mut None,
         app,
         cache,
         quest_id,
@@ -434,10 +496,119 @@ pub(super) async fn chapter_quest(
         false,
     )
     .await
+    .map(|card| card.view)
     .map_err(NavError::into_message)
 }
 
+pub(in crate::commands::automation) struct LocatedCard {
+    pub(in crate::commands::automation) view: ChapterQuestObservation,
+    point: Point,
+    size: (u32, u32),
+}
+
+fn read_free_card(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    rows: &[OcrFragment],
+    view: &mut ChapterQuestObservation,
+) -> Result<(), String> {
+    let title = &view.title;
+    let mut matched = rows
+        .iter()
+        .filter(|r| r.ocr_confidence >= 0.90 && canonical(&r.text) == canonical(title));
+    let row = matched.next().ok_or("未能核对自由关标题")?;
+    if matched.next().is_some() {
+        return Err("同名自由关列表不唯一，请核对后重试".into());
+    }
+    let progress = cv.read_cn_free_quest(frame, row.region)?;
+    view.progress = progress.progress;
+    view.total = progress.total;
+    view.reward_claimed = progress.reward_claimed;
+    view.first_clear_crystal = progress.first_clear_crystal;
+    view.evidence = progress.evidence;
+    view.ap = if let Some(area) = ambiguous_ap_digits_region(rows, title) {
+        let digits = cv.ocr_region(Some(frame), area)?.fragments;
+        quest_row_with_numeric_ap(rows, title, &digits).and_then(|(_, ap)| ap)
+    } else {
+        quest_row(rows, title).and_then(|(_, ap)| ap)
+    };
+    Ok(())
+}
+
+fn enter_card(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    card: &LocatedCard,
+    external_cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    cancel.check()?;
+    if external_cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("章节清理已停止".into());
+    }
+    crate::touch::tap_humanized(device, card.size, card.point)?;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        cancel.wait(Duration::from_millis(450));
+        capture_frame(cv, device, frame, cancel)?;
+        if cv.detect(Some(frame))? == crate::screen::Screen::SupportSelect {
+            return cancel.check();
+        }
+    }
+    Err("已点选一次原关卡，未读到助战列表。请核对游戏画面及自然 AP".into())
+}
+
+pub(in crate::commands::automation) async fn enter_probed_card(
+    session: &mut Option<CnMenuSession>,
+    app: crate::ProfileApp,
+    card: LocatedCard,
+    stop: Arc<AtomicBool>,
+) -> Result<ChapterQuestObservation, String> {
+    if session.is_none() {
+        return Err("本次定位会话已结束，请重新核对关卡".into());
+    }
+    let view = with_cn_menu_session(
+        session,
+        app.clone(),
+        Some(stop.clone()),
+        move |cv, frame, device, cancel| {
+            validate_free_entry(&card.view)?;
+            // No intervening device operations are allowed. Animated backgrounds can
+            // change a PNG even when the listing stays put. In that case re-read
+            // only the current card and price, never navigate or tap a stale point.
+            let before = std::fs::read(frame).map_err(|e| e.to_string())?;
+            capture_fresh_frame(cv, device, frame, cancel)?;
+            abort_if_dangerous_resource_screen(cv, frame)?;
+            if std::fs::read(frame).map_err(|e| e.to_string())? != before {
+                let rows = read(cv, frame, [0.602, 0.13, 0.27, 0.70])?;
+                let mut live = card.view.clone();
+                read_free_card(cv, frame, &rows, &mut live)?;
+                validate_free_entry(&live)?;
+                let row = quest_row(&rows, &live.title).map(|(point, _)| (point, live.ap));
+                if input_size_for_frame(device, frame)? != card.size
+                    || !same_zero_ap_card(card.point, row)
+                    || (live.progress, live.total) != (card.view.progress, card.view.total)
+                {
+                    return Err("当前关卡列表或 AP 已变化，请重新核对 0 AP 后继续".into());
+                }
+            }
+            enter_card(cv, frame, device, cancel, &card, Some(&stop))?;
+            Ok(card.view)
+        },
+    )
+    .await?;
+    cn_bond_workflow::remember_route(&app, view.quest_id, 0, &view.title, false)?;
+    Ok(view)
+}
+
+pub(super) fn same_zero_ap_card(point: Point, row: Option<(Point, Option<u32>)>) -> bool {
+    matches!(row, Some((live, Some(0))) if (live.x - point.x).abs() <= 0.01
+        && (live.y - point.y).abs() <= 0.01)
+}
+
 pub(super) async fn chapter_quest_typed(
+    session: &mut Option<CnMenuSession>,
     app: crate::ProfileApp,
     cache: tauri::State<'_, QuestGuideCache>,
     quest_id: u32,
@@ -445,7 +616,7 @@ pub(super) async fn chapter_quest_typed(
     read_free: bool,
     external_cancel: Option<Arc<AtomicBool>>,
     skip_cleared_banner: bool,
-) -> Result<ChapterQuestObservation, NavError> {
+) -> Result<LocatedCard, NavError> {
     let map = chapter_map_for(app.clone(), cache.clone(), quest_id, true).await?;
     let headers = cache.chapter_headers().await;
     let (spot, spot_names, title, target) = map
@@ -480,10 +651,11 @@ pub(super) async fn chapter_quest_typed(
     let remember_app = app.clone();
     let nav_app = app.clone();
     let remember_title = title.clone();
-    let inner = with_cn_menu_linked(
+    let inner = with_cn_menu_session(
+        session,
         app,
         external_cancel.clone(),
-        move |cv, frame, device, cancel| -> Result<Result<ChapterQuestObservation, NavError>, String> {
+        move |cv, frame, device, cancel| -> Result<Result<LocatedCard, NavError>, String> {
             let size = match open_chapter_spot_listing(
                 &nav_app,
                 cv,
@@ -558,67 +730,24 @@ pub(super) async fn chapter_quest_typed(
                 evidence: message,
             };
             if read_free {
-                let mut matched = rows.iter().filter(|r| {
-                    r.ocr_confidence >= 0.90 && canonical(&r.text) == canonical(&title)
-                });
-                let Some(row) = matched.next() else {
-                    return Ok(Err(NavError::Uncertain("未能核对自由关标题".into())));
-                };
-                if matched.next().is_some() {
-                    return Ok(Err(NavError::Uncertain(
-                        "同名自由关列表不唯一，请核对后重试".into(),
-                    )));
-                }
-                let progress = cv.read_cn_free_quest(frame, row.region)?;
-                view.progress = progress.progress;
-                view.total = progress.total;
-                view.reward_claimed = progress.reward_claimed;
-                view.first_clear_crystal = progress.first_clear_crystal;
-                view.evidence = progress.evidence;
-                if let Some(area) = ambiguous_ap_digits_region(&rows, &title) {
-                    let digits = cv.ocr_region(Some(frame), area)?.fragments;
-                    view.ap =
-                        quest_row_with_numeric_ap(&rows, &title, &digits).and_then(|(_, ap)| ap);
-                }
+                read_free_card(cv, frame, &rows, &mut view)?;
             }
+            let Some((point, ap)) = quest_row(&rows, &title) else {
+                return Ok(Err(NavError::Uncertain("关卡列表已变化，请重新定位".into())));
+            };
+            let card = LocatedCard { view, point, size };
             if let Some(expected) = enter_at_ap {
                 if read_free {
-                    if let Err(err) = validate_free_entry(&view) {
-                        return Ok(Err(NavError::Uncertain(err)));
-                    }
+                    validate_free_entry(&card.view)?;
                 }
-                if external_cancel
-                    .as_ref()
-                    .is_some_and(|c| c.load(Ordering::SeqCst))
-                {
-                    return Ok(Err(NavError::Uncertain("章节清理已停止".into())));
-                }
-                let Some((point, ap)) = quest_row(&rows, &title) else {
-                    return Ok(Err(NavError::Uncertain(
-                        "关卡列表已变化，请重新定位".into(),
-                    )));
-                };
-                if (if read_free { view.ap } else { ap }) != Some(expected) {
+                if (if read_free { card.view.ap } else { ap }) != Some(expected) {
                     return Ok(Err(NavError::Uncertain(
                         "游戏中的 AP 与原关卡记录不一致，请重新核对后运行".into(),
                     )));
                 }
-                cancel.check()?;
-                let (x, y) = point.to_physical(size.0, size.1);
-                device.tap(x, y)?;
-                let deadline = Instant::now() + Duration::from_secs(12);
-                while Instant::now() < deadline {
-                    cancel.wait(Duration::from_millis(450));
-                    capture_frame(cv, device, frame, cancel)?;
-                    if cv.detect(Some(frame))? == crate::screen::Screen::SupportSelect {
-                        return Ok(Ok(view));
-                    }
-                }
-                return Ok(Err(NavError::Uncertain(
-                    "已点选一次原关卡，未读到助战列表。请核对游戏画面及自然 AP".into(),
-                )));
+                enter_card(cv, frame, device, cancel, &card, external_cancel.as_deref())?;
             }
-            Ok(Ok(view))
+            Ok(Ok(card))
         },
     )
     .await
@@ -839,7 +968,11 @@ fn abort_if_dangerous_resource_screen(
     cv: &mut SidecarClient,
     frame: &Path,
 ) -> Result<(), String> {
-    match probe_cn_modal(cv, frame, None)? {
+    check_resource_modal(probe_cn_modal(cv, frame, None)?)
+}
+
+pub(super) fn check_resource_modal(modal: CnModalDecision) -> Result<(), String> {
+    match modal {
         CnModalDecision::PauseDanger { reason, .. } => Err(reason),
         _ => Ok(()),
     }

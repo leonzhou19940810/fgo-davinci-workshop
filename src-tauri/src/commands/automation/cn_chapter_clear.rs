@@ -96,6 +96,7 @@ pub(crate) enum ChapterClearSkipReason {
     Locked,
     ChapterNotFound,
     UserStart,
+    UserSkipped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +136,8 @@ impl ChapterClearQuestStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ChapterClearQuestProgress {
+    #[serde(default)]
+    clear_dependencies: Vec<u32>,
     quest_id: u32,
     #[serde(default)]
     chapter_id: u32,
@@ -190,6 +193,10 @@ pub(crate) struct ChapterClearWorkflow {
     pub(crate) ignore_ledger: bool,
     #[serde(default)]
     pub(crate) awaiting_manual_confirmation: bool,
+    #[serde(default)]
+    pub(crate) paused_in_battle: bool,
+    #[serde(default)]
+    pub(crate) can_safe_retreat_zero_ap: bool,
     current_quest_id: Option<u32>,
     completed_quests: usize,
     skipped_quests: usize,
@@ -207,6 +214,8 @@ pub(super) struct RetryResumeSnapshot {
     pub(super) awaiting_verification: bool,
     pub(super) prior: Option<ChapterQuestObservation>,
     pub(super) attempt_id: Option<String>,
+    #[serde(default)]
+    pub(super) counted_attempt: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -241,8 +250,36 @@ struct Saved {
     #[serde(default)]
     retry_resume_snapshot: Option<RetryResumeSnapshot>,
 }
+// Never serialize or clone the capability. Moving it into the retreat worker
+// consumes it even when connecting or reading the first frame fails.
+struct RetreatAuthorization {
+    workflow_id: String,
+    attempt_id: String,
+    quest_id: u32,
+    serial: String,
+    game_generation: u64,
+    selection_revision: u64,
+    fingerprint: runtime::BattleFingerprint,
+}
+
+impl RetreatAuthorization {
+    fn matches_attempt(&self, saved: &Saved) -> bool {
+        self.workflow_id == saved.workflow.id
+            && Some(&self.attempt_id) == saved.attempt_id.as_ref()
+            && Some(self.quest_id) == saved.workflow.current_quest_id
+            && Some(&self.serial) == saved.serial.as_ref()
+            && !saved.awaiting_verification
+            && saved.counted_attempt.as_ref() != Some(&self.attempt_id)
+            && saved
+                .prior
+                .as_ref()
+                .is_some_and(|p| p.quest_id == self.quest_id && p.ap == Some(0))
+    }
+}
+
 #[derive(Default)]
 struct Control {
+    retreat_authorization: Option<RetreatAuthorization>,
     loaded: bool,
     current: Option<Saved>,
     cancel: Arc<AtomicBool>,
@@ -250,6 +287,61 @@ struct Control {
     working: bool,
     generation: u64,
 }
+impl Control {
+    fn validate_retreat(
+        &mut self,
+        serial: Option<&str>,
+        selection_revision: u64,
+        game_generation: u64,
+    ) {
+        let valid = self
+            .retreat_authorization
+            .as_ref()
+            .zip(self.current.as_ref())
+            .is_some_and(|(auth, saved)| {
+                auth.game_generation == game_generation
+                    && auth.selection_revision == selection_revision
+                    && serial == Some(auth.serial.as_str())
+                    && auth.matches_attempt(saved)
+                    && workflow::safe_retreat_target(saved) == Some(auth.quest_id)
+            });
+        if !valid {
+            self.retreat_authorization = None;
+        }
+    }
+
+    fn refresh_authorization(&mut self, app: &crate::ProfileApp) {
+        if self.retreat_authorization.is_none() {
+            return;
+        }
+        let cn = *app.state::<Mutex<Server>>().lock_or_recover() == Server::Cn;
+        let (serial, revision) = {
+            let settings = app.state::<Mutex<AdbDeviceSettings>>();
+            let settings = settings.lock_or_recover();
+            (
+                settings.selected_adb_serial.clone(),
+                settings.selection_revision,
+            )
+        };
+        self.validate_retreat(
+            if cn { serial.as_deref() } else { None },
+            revision,
+            app.state::<DeviceOperationCoordinator>().game_generation(),
+        );
+    }
+
+    fn view(&self) -> Option<ChapterClearWorkflow> {
+        let mut workflow = self.current.as_ref()?.workflow.clone();
+        workflow.can_safe_retreat_zero_ap = self.retreat_authorization.is_some();
+        Some(workflow)
+    }
+
+    fn live_view(&mut self, app: &crate::ProfileApp) -> Option<ChapterClearWorkflow> {
+        self.refresh_authorization(app);
+        self.view()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ChapterClearWorkflowStore(Mutex<Control>);
 impl ChapterClearWorkflowStore {
@@ -296,7 +388,7 @@ pub(crate) fn get_cn_chapter_clear_workflow(
     let store = app.state::<ChapterClearWorkflowStore>();
     let mut state = store.0.lock_or_recover();
     load(&app, &mut state)?;
-    Ok(state.current.as_ref().map(|s| s.workflow.clone()))
+    Ok(state.live_view(&app))
 }
 #[tauri::command]
 pub(crate) async fn start_cn_chapter_clear_workflow(
@@ -342,6 +434,7 @@ pub(crate) async fn start_cn_chapter_clear_workflow(
             return Err("请先继续或停止现有章节清理流程".into());
         }
         write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
+        state.retreat_authorization = None;
         state.current = Some(saved);
         state.cancel = Arc::new(AtomicBool::new(false));
         state.working = true;
@@ -405,6 +498,7 @@ pub(crate) async fn start_cn_chapter_clear_queue_workflow(
             return Err("请先继续或停止现有章节清理流程".into());
         }
         write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
+        state.retreat_authorization = None;
         state.current = Some(saved);
         state.cancel = Arc::new(AtomicBool::new(false));
         state.working = true;
@@ -445,6 +539,7 @@ pub(crate) fn retry_skipped_cn_chapter_clear_workflow(
                 .selected_adb_serial
                 != saved.serial
         {
+            state.retreat_authorization = None;
             return Err("请恢复原区服和设备后继续，或停止后新建清理流程".into());
         }
         let reopened = prepare_retry_skipped(&mut saved)?;
@@ -454,6 +549,7 @@ pub(crate) fn retry_skipped_cn_chapter_clear_workflow(
         sync_workflow_flags(&mut saved);
         write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
         let workflow = saved.workflow.clone();
+        state.retreat_authorization = None;
         state.current = Some(saved);
         state.cancel = Arc::new(AtomicBool::new(false));
         state.working = true;
@@ -512,6 +608,7 @@ pub(crate) async fn start_cn_story_list_workflow(
             return Err("请先继续或停止现有章节清理流程".into());
         }
         write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
+        state.retreat_authorization = None;
         state.current = Some(saved);
         state.cancel = Arc::new(AtomicBool::new(false));
         state.working = true;
@@ -590,6 +687,7 @@ pub(crate) async fn start_cn_story_chapter_workflow(
             return Err("请先继续或停止现有章节清理流程".into());
         }
         write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
+        state.retreat_authorization = None;
         state.current = Some(saved);
         state.cancel = Arc::new(AtomicBool::new(false));
         state.working = true;
@@ -602,10 +700,46 @@ pub(crate) async fn start_cn_story_chapter_workflow(
     Ok(workflow)
 }
 #[tauri::command]
+pub(crate) fn skip_current_cn_chapter_clear_quest(
+    app: crate::ProfileApp,
+    workflow_id: String,
+) -> Result<ChapterClearWorkflow, String> {
+    resume_manual(app, workflow_id, None, ManualAction::Skip)
+}
+
+#[tauri::command]
+pub(crate) fn retreat_and_retry_cn_chapter_clear_quest(
+    app: crate::ProfileApp,
+    workflow_id: String,
+) -> Result<ChapterClearWorkflow, String> {
+    resume_manual(app, workflow_id, None, ManualAction::Retreat)
+}
+
+enum ManualAction {
+    Continue,
+    Skip,
+    Retreat,
+}
+
+#[tauri::command]
 pub(crate) fn resume_cn_chapter_clear_workflow(
     app: crate::ProfileApp,
     workflow_id: String,
     override_project_id: Option<String>,
+) -> Result<ChapterClearWorkflow, String> {
+    resume_manual(
+        app,
+        workflow_id,
+        override_project_id,
+        ManualAction::Continue,
+    )
+}
+
+fn resume_manual(
+    app: crate::ProfileApp,
+    workflow_id: String,
+    override_project_id: Option<String>,
+    action: ManualAction,
 ) -> Result<ChapterClearWorkflow, String> {
     app.state::<DeviceOperationCoordinator>().require_idle()?;
     let override_project = match override_project_id
@@ -624,7 +758,7 @@ pub(crate) fn resume_cn_chapter_clear_workflow(
         }
         None => None,
     };
-    let (workflow, generation) = {
+    let (workflow, generation, retreat) = {
         let store = app.state::<ChapterClearWorkflowStore>();
         let mut state = store.0.lock_or_recover();
         load(&app, &mut state)?;
@@ -636,7 +770,9 @@ pub(crate) fn resume_cn_chapter_clear_workflow(
             .clone()
             .filter(|s| s.workflow.id == workflow_id)
             .ok_or("章节清理已变化")?;
-        if saved.workflow.stage == ChapterClearStage::Completed {
+        if matches!(action, ManualAction::Continue)
+            && saved.workflow.stage == ChapterClearStage::Completed
+        {
             return Ok(saved.workflow);
         }
         if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn
@@ -646,8 +782,24 @@ pub(crate) fn resume_cn_chapter_clear_workflow(
                 .selected_adb_serial
                 != saved.serial
         {
+            state.retreat_authorization = None;
             return Err("请恢复原区服和设备后继续，或停止后新建清理流程".into());
         }
+        // Check and consume under the same lock, before changing the paused stage.
+        state.refresh_authorization(&app);
+        let retreat = match action {
+            ManualAction::Continue => None,
+            ManualAction::Skip => {
+                workflow::skip_current(&mut saved)?;
+                None
+            }
+            ManualAction::Retreat => Some(
+                state
+                    .retreat_authorization
+                    .take()
+                    .ok_or("原暂停的 0 AP 场次授权已失效，请手动处理后再点重新核对并继续")?,
+            ),
+        };
         if let Some(qid) = saved.pending_special_quest_id.take() {
             if !saved.confirmed_special_quests.contains(&qid) {
                 saved.confirmed_special_quests.push(qid);
@@ -710,22 +862,25 @@ pub(crate) fn resume_cn_chapter_clear_workflow(
             }
         }
         saved.workflow.stage = ChapterClearStage::Scanning;
-        saved.workflow.message = match &override_project {
-            Some(proj) => format!("已切换至「{}」，重新读取关卡进度后继续", proj.name),
-            None => "重新读取关卡进度后继续".into(),
+        saved.workflow.message = match (action, &override_project) {
+            (ManualAction::Retreat, _) => "正在核对战斗画面，撤退后重新核对本关 0 AP".into(),
+            (ManualAction::Skip, _) => "已手动跳过本关，继续核对后续关卡".into(),
+            (_, Some(proj)) => format!("已切换至「{}」，重新读取关卡进度后继续", proj.name),
+            (_, None) => "重新读取关卡进度后继续".into(),
         };
         refresh_counts(&mut saved.workflow);
         sync_workflow_flags(&mut saved);
         write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
         let workflow = saved.workflow.clone();
+        state.retreat_authorization = None;
         state.current = Some(saved);
         state.cancel = Arc::new(AtomicBool::new(false));
         state.working = true;
         state.generation += 1;
-        (workflow, state.generation)
+        (workflow, state.generation, retreat)
     };
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
-    launch(app, workflow_id, generation);
+    runtime::launch_manual(app, workflow_id, generation, retreat);
     Ok(workflow)
 }
 
@@ -758,11 +913,13 @@ pub(crate) fn resume_cn_chapter_clear_workflow_auto(
                 .selected_adb_serial
                 != saved.serial
         {
+            state.retreat_authorization = None;
             return Err("请恢复原区服和设备后继续，或停止后新建清理流程".into());
         }
         prepare_auto_resume(&mut saved)?;
         write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
         let workflow = saved.workflow.clone();
+        state.retreat_authorization = None;
         state.current = Some(saved);
         state.cancel = Arc::new(AtomicBool::new(false));
         state.working = true;
@@ -786,6 +943,7 @@ pub(crate) fn stop_cn_chapter_clear_workflow(
         .clone()
         .filter(|s| s.workflow.id == workflow_id)
         .ok_or("章节清理已变化")?;
+    state.retreat_authorization = None;
     state.cancel.store(true, Ordering::Relaxed);
     if let Some(run) = &state.battle {
         run.cancel.store(true, Ordering::Relaxed);

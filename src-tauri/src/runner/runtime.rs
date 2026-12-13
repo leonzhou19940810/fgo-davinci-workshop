@@ -8,6 +8,10 @@
 use crate::sync_util::MutexExt;
 use super::*;
 
+pub(super) fn input_if_active<T>(cancel: &AtomicBool, touch: impl FnOnce() -> T) -> Option<T> {
+    (!cancel.load(Ordering::Acquire)).then(touch)
+}
+
 impl Runner {
     // -- helpers -------------------------------------------------------------
 
@@ -89,16 +93,27 @@ impl Runner {
         );
     }
 
+    /// Record the first result before handling a timeout, cancellation or tap error.
+    pub(crate) fn detect_run_screen(&mut self) -> Result<Screen, crate::screen::CvError> {
+        let screen = self.sidecar().detect(None)?;
+        self.progress
+            .lock_or_recover()
+            .observe_battle_screen(screen);
+        Ok(screen)
+    }
+
     pub(crate) fn emit_run_progress(&self) {
         if let Some(recorder) = &self.run_recorder {
             recorder.checkpoint(self.completed_mission_runs, &self.ap_recovery_usage);
         }
-        let progress = BattleRunProgressEvent {
-            completed_runs: self.completed_mission_runs,
-            max_runs: self.config.max_mission_runs,
-            ap_recovery_usage: self.ap_recovery_usage.clone(),
+        let progress = {
+            let mut progress = self.progress.lock_or_recover();
+            progress.completed_runs = self.completed_mission_runs;
+            progress.reached_settlement |= self.completed_mission_runs > 0;
+            progress.max_runs = self.config.max_mission_runs;
+            progress.ap_recovery_usage = self.ap_recovery_usage.clone();
+            progress.clone()
         };
-        *self.progress.lock_or_recover() = progress.clone();
         let _ = self.app_handle.emit("battle-run-progress", progress);
     }
 
@@ -130,6 +145,9 @@ impl Runner {
     }
 
     pub(crate) fn fail_action(&self, screen: &str, action: &str, err: String) {
+        if self.is_cancelled() {
+            return;
+        }
         let message = format!("{action}失败: {err}");
         self.transition_lifecycle(RunnerLifecycleEvent::Failed {
             message: message.clone(),
@@ -138,6 +156,9 @@ impl Runner {
     }
 
     pub(crate) fn tap_at(&mut self, screen: &str, point: Point) -> bool {
+        if self.is_cancelled() {
+            return false;
+        }
         match self.try_tap_at(point) {
             Ok(()) => true,
             Err(err) => {
@@ -149,7 +170,8 @@ impl Runner {
 
     pub(super) fn try_tap_at(&mut self, point: Point) -> Result<(), String> {
         let (px, py) = point.to_physical(self.screen_w, self.screen_h);
-        self.touch.tap(px, py)
+        input_if_active(&self.cancel, || self.touch.tap(px, py))
+            .unwrap_or_else(|| Err("已取消点击".into()))
     }
 
     /// Hold a stationary touch at `point` for a controlled duration. The
@@ -159,7 +181,12 @@ impl Runner {
     pub(crate) fn press_at(&mut self, screen: &str, point: Point, duration_ms: u32) -> bool {
         let (px, py) = point.to_physical(self.screen_w, self.screen_h);
         let press = (px, py);
-        match self.touch.swipe_with_settle(press, press, 0, duration_ms) {
+        let Some(result) = input_if_active(&self.cancel, || {
+            self.touch.swipe_with_settle(press, press, 0, duration_ms)
+        }) else {
+            return false;
+        };
+        match result {
             Ok(()) => true,
             Err(err) => {
                 self.fail_action(screen, "按压", err);
@@ -271,8 +298,7 @@ impl Runner {
             // A persistent CV error will surface on the main loop's
             // next iteration via the same call path.
             let detected = self
-                .sidecar()
-                .detect(None)
+                .detect_run_screen()
                 .recoverable()?
                 .unwrap_or(from_screen);
             if detected != from_screen {
@@ -338,15 +364,10 @@ impl Runner {
         timeout: Duration,
         status_text: &str,
         timeout_text: &str,
-    ) -> AutomationResult<bool> {
-        Ok(self.wait_for_element_state(
-            screen,
-            element,
-            true,
-            timeout,
-            status_text,
-            timeout_text,
-        )?)
+    ) -> AutomationResult<SkillWait> {
+        let ready =
+            self.wait_for_element_state(screen, element, true, timeout, status_text, timeout_text)?;
+        Ok(SkillWait::after_poll(ready, self.is_cancelled()))
     }
 
     pub(crate) fn wait_for_element_hidden(
@@ -356,15 +377,16 @@ impl Runner {
         timeout: Duration,
         status_text: &str,
         timeout_text: &str,
-    ) -> AutomationResult<bool> {
-        Ok(self.wait_for_element_state(
+    ) -> AutomationResult<SkillWait> {
+        let ready = self.wait_for_element_state(
             screen,
             element,
             false,
             timeout,
             status_text,
             timeout_text,
-        )?)
+        )?;
+        Ok(SkillWait::after_poll(ready, self.is_cancelled()))
     }
 
     pub(crate) fn wait_for_element_state(
@@ -395,6 +417,9 @@ impl Runner {
                     None
                 }
             };
+            if self.is_cancelled() {
+                return Ok(false);
+            }
             if found == Some(expected_found) {
                 return Ok(true);
             }
@@ -429,8 +454,9 @@ impl Runner {
         &mut self,
         screen: &str,
         timeout: Duration,
-    ) -> AutomationResult<bool> {
-        self.wait_for_attack_button_inner(screen, timeout, true)
+    ) -> AutomationResult<SkillWait> {
+        let ready = self.wait_for_attack_button_inner(screen, timeout, true)?;
+        Ok(SkillWait::after_poll(ready, self.is_cancelled()))
     }
 
     fn wait_for_attack_button_inner(
@@ -461,6 +487,9 @@ impl Runner {
                 .recoverable()?
                 .map(|matched| matched.found)
                 .unwrap_or(false);
+            if self.is_cancelled() {
+                return Ok(false);
+            }
             let visibility = (attack_visible, menu_visible);
             if last_visibility != Some(visibility) {
                 self.emit_local_debug(

@@ -362,3 +362,171 @@ fn skill_animation_acceleration_uses_long_press_only_on_streamed_touch() {
     assert!(SKIP_ANIMATION_BUTTON.x > 0.55 && SKIP_ANIMATION_BUTTON.x < 0.76);
     assert!(SKIP_ANIMATION_BUTTON.y > 0.05 && SKIP_ANIMATION_BUTTON.y < 0.16);
 }
+
+#[test]
+fn opening_wave_confirmation_only_precedes_the_first_turn() {
+    use super::engine::needs_opening_confirmation;
+    let mut state = BattleState::new();
+    assert!(needs_opening_confirmation(&state, Some(1), false));
+    assert!(!needs_opening_confirmation(&state, Some(2), false));
+    assert!(!needs_opening_confirmation(&state, Some(1), true));
+    state.executed_turn_key = Some((0, 0));
+    assert!(!needs_opening_confirmation(&state, Some(1), false));
+    state.executed_turn_key = None;
+    state.current_turn_index = 1;
+    assert!(!needs_opening_confirmation(&state, Some(1), false));
+}
+
+#[test]
+fn servant_skill_region_and_cooldown_match_the_hud_without_the_white_counter() {
+    for pos in SERVANT_SKILLS.iter().flatten() {
+        let rect = skill_slot_luma_region(*pos);
+        assert!((rect.x + rect.w / 2. - pos.x).abs() < 1e-10);
+        assert!((rect.y - pos.y + 0.036).abs() < 1e-10);
+        assert_eq!((rect.w, rect.h), (0.044, 0.050));
+        assert!(rect.x > 0. && rect.x + rect.w < 1. && rect.y + rect.h < 1.);
+    }
+    for (pre, post, expected) in [
+        (148., 74., true),
+        (100., 72., true),
+        (100., 72.001, false),
+        (35., 17., true),
+        (34.999, 0., false),
+        (35., 17.001, false),
+        (74., 74., false),
+        (35., 37., false),
+        (0., 0., false),
+    ] {
+        assert_eq!(skill_luma_indicates_cooldown(pre, post), expected);
+    }
+}
+
+#[test]
+fn skill_response_never_retries_cancellation_or_confirms_a_black_screen() {
+    use SkillPostTapOutcome::*;
+    let dark = skill_luma_indicates_cooldown(148., 0.);
+    for menu in [None, Some(false)] {
+        assert_eq!(skill_poll_outcome(false, false, menu, dark, false), None);
+        assert_eq!(
+            skill_poll_outcome(false, false, menu, dark, true),
+            Some(NotObserved)
+        );
+    }
+    assert_eq!(
+        skill_poll_outcome(false, false, Some(true), true, true),
+        Some(AlreadyUsed)
+    );
+    assert_eq!(
+        skill_poll_outcome(false, true, Some(false), false, false),
+        Some(ProceedWithoutDialog)
+    );
+    assert_eq!(
+        skill_poll_outcome(true, false, Some(true), false, true),
+        Some(Cancelled)
+    );
+    assert_eq!(
+        skill_poll_outcome(true, true, Some(true), true, false),
+        Some(Cancelled)
+    );
+}
+
+#[test]
+fn untargeted_skill_requires_two_lit_frames_or_a_visible_hud_with_cooldown() {
+    use SkillPostTapOutcome::*;
+    let mut probe = SkillActivationProbe::default();
+    let mut poll = |luma, menu, post, timeout| {
+        let e = probe.observe(luma, menu, Some((148., post)));
+        skill_poll_outcome(false, e.hidden_twice, e.menu_visible, e.cooldown, timeout)
+    };
+    assert_eq!(poll(Some(0.), Some(false), 0., false), None);
+    assert_eq!(poll(Some(0.), Some(true), 0., false), None);
+    assert_eq!(poll(Some(11.99), Some(false), 0., false), None);
+    assert_eq!(poll(Some(60.), Some(false), 0., false), None);
+    assert_eq!(poll(None, None, 0., false), None);
+    assert_eq!(poll(Some(60.), Some(false), 0., false), None);
+    assert_eq!(poll(Some(0.), Some(false), 0., false), None);
+    assert_eq!(poll(Some(60.), Some(false), 0., false), None);
+    assert_eq!(poll(Some(60.), Some(true), 148., false), None);
+    assert_eq!(poll(Some(60.), Some(false), 0., false), None);
+    assert_eq!(poll(Some(60.), Some(true), 74., false), Some(AlreadyUsed));
+    assert_eq!(poll(Some(12.), Some(false), 0., false), None);
+    assert_eq!(
+        poll(Some(12.), Some(false), 0., false),
+        Some(ProceedWithoutDialog)
+    );
+    for attempt in 0..=1 {
+        assert_eq!(poll(Some(90.), Some(true), 148., true), Some(NotObserved));
+        assert_eq!(
+            decide_unavailable_skill_action(false, attempt, true),
+            if attempt == 0 {
+                SkillUnavailableAction::RetryTap
+            } else {
+                SkillUnavailableAction::FailBattle
+            }
+        );
+    }
+}
+
+#[test]
+fn cancelling_during_skill_animation_never_dispatches_a_timeout_failure() {
+    for ready in [true, false] {
+        let mut state = RunnerState::Running;
+        let wait = SkillWait::after_poll(ready, true);
+        assert_eq!(wait, SkillWait::Cancelled);
+        assert!(!wait.finish(|| {
+            state = runner_lifecycle_transition(
+                state.clone(),
+                RunnerLifecycleEvent::Failed {
+                    message: "等待攻击按钮超时".into(),
+                },
+            )
+            .next;
+        }));
+        assert_eq!(state, RunnerState::Running);
+        assert_eq!(
+            runner_lifecycle_transition(state, RunnerLifecycleEvent::StopRequested).next,
+            RunnerState::Idle
+        );
+    }
+    let mut failed = false;
+    assert!(!SkillWait::after_poll(false, false).finish(|| failed = true));
+    assert!(failed);
+}
+
+#[test]
+fn cancelling_during_master_panel_delay_suppresses_order_change_touch_and_error() {
+    let cancel = AtomicBool::new(false);
+    let mut taps = vec![];
+    let mut state = RunnerState::Running;
+    super::runtime::input_if_active(&cancel, || taps.push("panel"));
+    cancel.store(true, Ordering::Release);
+    let next = super::runtime::input_if_active(&cancel, || {
+        taps.push("order-change");
+        state = runner_lifecycle_transition(
+            state.clone(),
+            RunnerLifecycleEvent::Failed {
+                message: "点击御主技能失败".into(),
+            },
+        )
+        .next;
+    });
+    assert!(next.is_none());
+    assert_eq!(taps, ["panel"]);
+    assert_eq!(state, RunnerState::Running);
+}
+
+proptest::proptest! {
+    #[test]
+    fn prop_skill_cooldown_needs_all_three_bounds(pre in 0u16..=2550, post in 0u16..=2550) {
+        let before = f64::from(pre) / 10.;
+        let after = f64::from(post) / 10.;
+        let observed = skill_luma_indicates_cooldown(before, after);
+        if observed {
+            proptest::prop_assert!(pre >= 350 && post + 180 <= pre && u32::from(post) * 100 <= u32::from(pre) * 72);
+        }
+        if pre >= 350 && post + 180 < pre && u32::from(post) * 100 < u32::from(pre) * 72 {
+            proptest::prop_assert!(observed);
+        }
+        proptest::prop_assert!(!skill_luma_indicates_cooldown(before, before));
+    }
+}

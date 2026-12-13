@@ -3,6 +3,13 @@
 use crate::sync_util::MutexExt;
 use super::*;
 
+pub(super) fn resolve_effective_verify_skill_activation(
+    chapter_clear: bool,
+    settings: &RecognitionSettings,
+) -> bool {
+    chapter_clear || settings.verify_skill_activation
+}
+
 pub(crate) fn start_battle_with_completion(
     app: &crate::ProfileApp,
     start: BattleStart,
@@ -86,7 +93,8 @@ pub(crate) fn start_battle_with_completion(
     config.stop_on_bond_max_level =
         recognition_settings.stop_on_bond_max_level || config.chapter_clear;
     config.auto_capture_bond_level_up = recognition_settings.auto_capture_bond_level_up;
-    config.verify_skill_activation = recognition_settings.verify_skill_activation;
+    config.verify_skill_activation =
+        resolve_effective_verify_skill_activation(config.chapter_clear, &recognition_settings);
     config.enable_extra_class_filter = recognition_settings.enable_extra_class_filter;
     if !config.story_support_only && config.support_class_filter.is_none() {
         config.support_class_filter = project.support_class_filter.clone();

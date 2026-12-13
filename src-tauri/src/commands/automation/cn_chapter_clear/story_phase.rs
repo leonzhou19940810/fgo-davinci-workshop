@@ -528,6 +528,7 @@ fn upsert_story_quest_progress(
     }
     let special_quest = is_special_story_quest(&title, false, false, None);
     saved.workflow.quests.push(ChapterClearQuestProgress {
+        clear_dependencies: Vec::new(),
         quest_id: key,
         chapter_id: saved.workflow.chapter_id,
         chapter_name: saved.workflow.chapter_name.clone(),

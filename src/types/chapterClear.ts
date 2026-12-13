@@ -43,6 +43,7 @@ export interface MainInterludeCatalog {
 }
 
 export interface ChapterClearQuest {
+  clearDependencies?: number[];
   questId: number;
   name: string;
   spot: string;
@@ -93,7 +94,8 @@ export type ChapterClearSkipReason =
   | "notZeroAp"
   | "locked"
   | "chapterNotFound"
-  | "userStart";
+  | "userStart"
+  | "userSkipped";
 export type ChapterClearStage = "scanning" | "entering" | "battling" | "verifying" | "completed" | "paused" | "stopped" | "interrupted";
 export type ChapterClearQuestStatus = "pending" | "running" | "completed" | "skipped" | "paused";
 
@@ -118,6 +120,7 @@ export interface ChapterClearWorkflow {
   projectId: string;
   stage: ChapterClearStage;
   quests: {
+    clearDependencies?: number[];
     questId: number;
     chapterId?: number;
     chapterName?: string;
@@ -137,12 +140,27 @@ export interface ChapterClearWorkflow {
   pausedByActivityEnd?: boolean;
   ignoreLedger?: boolean;
   awaitingManualConfirmation?: boolean;
+  pausedInBattle?: boolean;
+  canSafeRetreatZeroAp?: boolean;
   currentQuestId: number | null;
   completedQuests: number;
   skippedQuests: number;
   totalQuests: number;
   battleRuns: number;
   message: string;
+}
+
+export function chapterPauseActions(workflow: ChapterClearWorkflow) {
+  if (workflow.stage !== "paused" || workflow.awaitingManualConfirmation
+    || (workflow.mode != null && workflow.mode !== "free" && workflow.mode !== "freeQueue")
+    || !workflow.quests.some(q => q.questId === workflow.currentQuestId
+      && q.status !== "completed" && q.status !== "skipped")) return [];
+
+  const actions = [{ command: "skip_current_cn_chapter_clear_quest", label: "跳过本关并继续" }];
+  if (workflow.canSafeRetreatZeroAp === true) {
+    actions.push({ command: "retreat_and_retry_cn_chapter_clear_quest", label: "撤退并重开本关（0 AP）" });
+  }
+  return actions;
 }
 
 export interface ChapterClearStart {

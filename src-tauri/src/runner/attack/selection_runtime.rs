@@ -472,7 +472,7 @@ impl Runner {
             if self.is_cancelled() {
                 return Ok(false);
             }
-            match self.sidecar().detect(None).recoverable()? {
+            match self.detect_run_screen().recoverable()? {
                 Ok(Screen::Attack) => {
                     consecutive_attack_polls += 1;
                     if consecutive_attack_polls >= ATTACK_RETRY_SCREEN_STABLE_POLLS {
@@ -495,7 +495,7 @@ impl Runner {
             if self.is_cancelled() {
                 return Ok(false);
             }
-            match self.sidecar().detect(None).recoverable()? {
+            match self.detect_run_screen().recoverable()? {
                 Ok(Screen::Attack) => consecutive_non_attack_polls = 0,
                 Ok(_) => {
                     consecutive_non_attack_polls += 1;

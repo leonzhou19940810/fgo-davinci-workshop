@@ -15,6 +15,86 @@ pub(super) fn sync_workflow_flags(saved: &mut Saved) {
     saved.workflow.ignore_ledger = saved.ignore_ledger;
     saved.workflow.awaiting_manual_confirmation =
         saved.pending_special_quest_id.is_some() || saved.pending_special_title.is_some();
+    if saved.workflow.stage != ChapterClearStage::Paused {
+        saved.workflow.paused_in_battle = false;
+    }
+    // The UI receives the live capability from Control only. A saved pause is never a token.
+    saved.workflow.can_safe_retreat_zero_ap = false;
+}
+
+fn paused_free_index(saved: &Saved) -> Option<usize> {
+    let w = &saved.workflow;
+    if !matches!(w.mode, ChapterClearMode::Free | ChapterClearMode::FreeQueue)
+        || w.stage != ChapterClearStage::Paused
+        || w.awaiting_manual_confirmation
+        || saved.pending_special_quest_id.is_some()
+        || saved.pending_special_title.is_some()
+    {
+        return None;
+    }
+    let id = w.current_quest_id?;
+    w.quests
+        .iter()
+        .position(|q| q.quest_id == id && !q.status.done())
+}
+
+pub(super) fn safe_retreat_target(saved: &Saved) -> Option<u32> {
+    let index = paused_free_index(saved)?;
+    let id = saved.workflow.quests[index].quest_id;
+    let prior = saved.prior.as_ref()?;
+    (saved.workflow.paused_in_battle
+        && !saved.awaiting_verification
+        && saved.attempt_id.as_ref().is_some_and(|id| !id.is_empty())
+        && saved.attempt_id != saved.counted_attempt
+        && prior.quest_id == id
+        && prior.ap == Some(0))
+    .then_some(id)
+}
+
+pub(super) fn skip_current(saved: &mut Saved) -> Result<(), String> {
+    let index = paused_free_index(saved).ok_or("只能跳过当前暂停且未完成的自由关")?;
+    skip_quest(
+        saved,
+        index,
+        ChapterClearSkipReason::UserSkipped,
+        "已手动跳过本关".into(),
+    );
+    saved.workflow.current_quest_id = None;
+    saved.workflow.paused_by_activity_end = false;
+    reset_not_zero_ap_streak(saved);
+    Ok(())
+}
+
+fn skip_quest(saved: &mut Saved, index: usize, reason: ChapterClearSkipReason, message: String) {
+    let q = &mut saved.workflow.quests[index];
+    q.status = ChapterClearQuestStatus::Skipped;
+    q.skip_reason = Some(reason);
+    q.message = message;
+    saved.awaiting_verification = false;
+    saved.prior = None;
+    saved.attempt_id = None;
+    refresh_counts(&mut saved.workflow);
+}
+
+fn unmet_dependency(w: &ChapterClearWorkflow, index: usize) -> Option<String> {
+    let quest = &w.quests[index];
+    w.quests
+        .iter()
+        .find(|dep| {
+            dep.chapter_id == quest.chapter_id
+                && quest.clear_dependencies.contains(&dep.quest_id)
+                && (!dep.status.done()
+                    || (dep.status == ChapterClearQuestStatus::Skipped
+                        && matches!(
+                            dep.skip_reason,
+                            Some(
+                                ChapterClearSkipReason::NotZeroAp
+                                    | ChapterClearSkipReason::Locked
+                                    | ChapterClearSkipReason::UserSkipped
+                            )
+                        )))
+        })
+        .map(|dep| format!("前置自由关「{}」尚未首通完成，暂未开放", dep.title))
 }
 
 fn reset_not_zero_ap_streak(saved: &mut Saved) {
@@ -107,6 +187,7 @@ pub(super) fn prepare_retry_skipped(saved: &mut Saved) -> Result<usize, String> 
             awaiting_verification: saved.awaiting_verification,
             prior: saved.prior.clone(),
             attempt_id: saved.attempt_id.clone(),
+            counted_attempt: saved.counted_attempt.clone(),
         });
     }
     saved.retry_only_quest_ids = reopened_ids;
@@ -115,6 +196,7 @@ pub(super) fn prepare_retry_skipped(saved: &mut Saved) -> Result<usize, String> 
     saved.awaiting_verification = false;
     saved.prior = None;
     saved.attempt_id = None;
+    saved.counted_attempt = None;
     Ok(saved.retry_only_quest_ids.len())
 }
 
@@ -189,7 +271,9 @@ pub(super) fn refresh_counts(w: &mut ChapterClearWorkflow) {
                             | ChapterClearSkipReason::ClaimedLedger,
                         )
                         | None => skipped_claimed += 1,
-                        Some(ChapterClearSkipReason::UserStart) => {}
+                        Some(
+                            ChapterClearSkipReason::UserStart | ChapterClearSkipReason::UserSkipped,
+                        ) => {}
                     }
                 }
                 ChapterClearQuestStatus::Running => has_running = true,
@@ -274,6 +358,7 @@ pub(super) fn new_saved(
                 .quests
                 .into_iter()
                 .map(|q| ChapterClearQuestProgress {
+                    clear_dependencies: q.clear_dependencies,
                     quest_id: q.quest_id,
                     chapter_id,
                     chapter_name: chapter_name.clone(),
@@ -294,6 +379,8 @@ pub(super) fn new_saved(
             paused_by_activity_end: false,
             ignore_ledger: false,
             awaiting_manual_confirmation: false,
+            paused_in_battle: false,
+            can_safe_retreat_zero_ap: false,
             current_quest_id: None,
             completed_quests: 0,
             skipped_quests: 0,
@@ -341,6 +428,7 @@ pub(super) fn new_free_queue_saved(
         for q in plan.quests {
             let pre_skipped = !ignore_ledger && claimed_ledger.contains(&q.quest_id);
             quests.push(ChapterClearQuestProgress {
+                clear_dependencies: q.clear_dependencies,
                 quest_id: q.quest_id,
                 chapter_id: cid,
                 chapter_name: cname.clone(),
@@ -381,6 +469,8 @@ pub(super) fn new_free_queue_saved(
         paused_by_activity_end: false,
         ignore_ledger,
         awaiting_manual_confirmation: false,
+        paused_in_battle: false,
+        can_safe_retreat_zero_ap: false,
         current_quest_id: None,
         completed_quests: 0,
         skipped_quests: 0,
@@ -432,6 +522,8 @@ pub(super) fn new_story_list_saved(
             paused_by_activity_end: false,
             ignore_ledger: false,
             awaiting_manual_confirmation: false,
+            paused_in_battle: false,
+            can_safe_retreat_zero_ap: false,
             current_quest_id: None,
             completed_quests: 0,
             skipped_quests: 0,
@@ -511,6 +603,7 @@ pub(super) fn new_story_chapter_saved(
                     }
                 });
                 ChapterClearQuestProgress {
+                    clear_dependencies: q.clear_dependencies,
                     quest_id: q.quest_id,
                     chapter_id,
                     chapter_name: chapter_name.clone(),
@@ -544,6 +637,8 @@ pub(super) fn new_story_chapter_saved(
         paused_by_activity_end: false,
         ignore_ledger: false,
         awaiting_manual_confirmation: false,
+        paused_in_battle: false,
+        can_safe_retreat_zero_ap: false,
         current_quest_id: None,
         completed_quests: 0,
         skipped_quests: 0,
@@ -574,7 +669,7 @@ pub(super) fn new_story_chapter_saved(
     })
 }
 
-fn single_battle_config(config: &RunConfig) -> RunConfig {
+pub(super) fn single_battle_config(config: &RunConfig) -> RunConfig {
     let mut config = config.clone();
     config.max_mission_runs = Some(1);
     config.repeat_mission = false;
@@ -589,6 +684,9 @@ fn single_battle_config(config: &RunConfig) -> RunConfig {
     config.chapter_clear = true;
     config.story_clear = false;
     config.story_support_only = false;
+    // Unattended multi-battle chapter clearing must retry once if a Wave-1
+    // intro settle frame or transient emulator touch drops a skill tap.
+    config.verify_skill_activation = true;
     config
 }
 
@@ -620,7 +718,7 @@ pub(super) fn single_story_battle_config(config: &RunConfig, support_only: bool)
     }
     config
 }
-fn remaining(observation: &ChapterQuestObservation) -> Option<u32> {
+pub(super) fn remaining(observation: &ChapterQuestObservation) -> Option<u32> {
     observation
         .progress
         .zip(observation.total)
@@ -660,21 +758,42 @@ pub(super) fn pause(saved: &mut Saved, message: String) {
 pub(super) struct BattleOutcome {
     pub(super) attempt_id: String,
     pub(super) finished: bool,
+    pub(super) returned_to_map: bool,
+    pub(super) reached_settlement: bool,
     pub(super) completed: u32,
     pub(super) cancelled: bool,
     pub(super) stop_after: bool,
     pub(super) error_message: Option<String>,
 }
+impl BattleOutcome {
+    pub(super) fn failed_before_settlement(&self) -> bool {
+        !self.finished && self.completed == 0 && !self.reached_settlement
+    }
+}
+
 pub(super) fn account_battle(saved: &mut Saved, outcome: &BattleOutcome) -> bool {
-    if saved.attempt_id.as_deref() != Some(outcome.attempt_id.as_str())
-        || saved.counted_attempt.as_deref() == Some(outcome.attempt_id.as_str())
+    if saved.attempt_id.as_ref() != Some(&outcome.attempt_id)
+        || saved.attempt_id == saved.counted_attempt
     {
         return false;
     }
-    if !outcome.finished || outcome.completed != 1 || outcome.cancelled {
-        return false;
+    saved.awaiting_verification = !outcome.failed_before_settlement();
+    if outcome.completed > 0 {
+        count_verified_attempt(saved);
     }
-    saved.counted_attempt = Some(outcome.attempt_id.clone());
+    outcome.finished && outcome.completed == 1 && !outcome.cancelled
+}
+
+// A result-page failure can precede the runner's counter. Confirm the same
+// attempt once the live card proves advancement, including after a restart.
+fn count_verified_attempt(saved: &mut Saved) {
+    if !saved.awaiting_verification
+        || saved.attempt_id.is_none()
+        || saved.attempt_id == saved.counted_attempt
+    {
+        return;
+    }
+    saved.counted_attempt = saved.attempt_id.clone();
     saved.workflow.battle_runs += 1;
     if let Some(q) = saved
         .workflow
@@ -684,13 +803,14 @@ pub(super) fn account_battle(saved: &mut Saved, outcome: &BattleOutcome) -> bool
     {
         q.completed_runs += 1;
     }
-    true
 }
 
 pub(super) trait Port {
     fn read(&self) -> Result<Saved, String>;
     fn save(&mut self, saved: Saved) -> Result<(), String>;
     fn record_claimed(&mut self, _quest_id: u32) {}
+    fn release_navigation(&mut self) {}
+    async fn in_battle(&mut self) -> Result<bool, String> { Ok(false) }
     async fn probe(
         &mut self,
         quest_id: u32,
@@ -702,6 +822,7 @@ pub(super) trait Port {
 }
 
 fn format_queue_completion_message(w: &ChapterClearWorkflow) -> String {
+    let mut manual = 0usize;
     let mut claimed = 0usize;
     let mut not_zero_ap = 0usize;
     let mut locked = 0usize;
@@ -714,8 +835,11 @@ fn format_queue_completion_message(w: &ChapterClearWorkflow) -> String {
             Some(ChapterClearSkipReason::NotZeroAp) => not_zero_ap += 1,
             Some(ChapterClearSkipReason::Locked) => locked += 1,
             Some(ChapterClearSkipReason::ChapterNotFound) => not_found += 1,
-            Some(ChapterClearSkipReason::AlreadyClaimed | ChapterClearSkipReason::ClaimedLedger)
+            Some(
+                ChapterClearSkipReason::AlreadyClaimed | ChapterClearSkipReason::ClaimedLedger,
+            )
             | None => claimed += 1,
+            Some(ChapterClearSkipReason::UserSkipped) => manual += 1,
             Some(ChapterClearSkipReason::UserStart) => {}
         }
     }
@@ -724,6 +848,9 @@ fn format_queue_completion_message(w: &ChapterClearWorkflow) -> String {
         w.chapters.len(),
         w.completed_quests
     )];
+    if manual > 0 {
+        parts.push(format!("手动跳过 {manual} 关"));
+    }
     if claimed > 0 {
         parts.push(format!("已领跳过 {claimed} 关"));
     }
@@ -740,6 +867,12 @@ fn format_queue_completion_message(w: &ChapterClearWorkflow) -> String {
 }
 
 pub(super) async fn drive(port: &mut impl Port) -> Result<(), String> {
+    let result = drive_queue(port).await;
+    port.release_navigation();
+    result
+}
+
+async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
     loop {
         let mut saved = port.read()?;
         let is_queue = saved.workflow.mode == ChapterClearMode::FreeQueue;
@@ -771,6 +904,7 @@ pub(super) async fn drive(port: &mut impl Port) -> Result<(), String> {
                         saved.awaiting_verification = snap.awaiting_verification;
                         saved.prior = snap.prior;
                         saved.attempt_id = snap.attempt_id;
+                        saved.counted_attempt = snap.counted_attempt;
                         saved.workflow.current_quest_id = snap.current_quest_id;
                         saved.workflow.paused_by_activity_end = snap.paused_by_activity_end;
                         saved.workflow.stage = match snap.stage {
@@ -805,6 +939,13 @@ pub(super) async fn drive(port: &mut impl Port) -> Result<(), String> {
             sync_workflow_flags(&mut saved);
             saved.workflow.message = if is_queue {
                 format_queue_completion_message(&saved.workflow)
+            } else if saved.workflow.quests.iter().any(|q| {
+                matches!(q.skip_reason, Some(ChapterClearSkipReason::UserSkipped | ChapterClearSkipReason::Locked))
+            }) {
+                format!(
+                    "本章队列已结束，本轮首通 {} 关，跳过 {} 关",
+                    saved.workflow.completed_quests, saved.workflow.skipped_quests
+                )
             } else {
                 "本章首通奖励清理完成，已领取的关卡已跳过".into()
             };
@@ -817,6 +958,15 @@ pub(super) async fn drive(port: &mut impl Port) -> Result<(), String> {
             saved.workflow.chapter_id
         };
         saved.workflow.current_quest_id = Some(quest_id);
+        // Explicit retry probes real availability, even if a skipped prerequisite
+        // was cleared manually and is outside this retry's scope.
+        if !retry_scoped && !saved.awaiting_verification {
+            if let Some(reason) = unmet_dependency(&saved.workflow, index) {
+                skip_quest(&mut saved, index, ChapterClearSkipReason::Locked, reason);
+                port.save(saved)?;
+                continue;
+            }
+        }
         saved.workflow.stage = if saved.awaiting_verification {
             ChapterClearStage::Verifying
         } else {
@@ -836,10 +986,12 @@ pub(super) async fn drive(port: &mut impl Port) -> Result<(), String> {
             format!("核对「{}」的首通状态", saved.workflow.quests[index].title)
         };
         port.save(saved.clone())?;
-        let observation = match port.probe(quest_id, saved.awaiting_verification).await {
+        let settle = saved.awaiting_verification || saved.attempt_id.is_some();
+        let observation = match port.probe(quest_id, settle).await {
             Ok(obs) => obs,
             Err(NavError::ChapterAlreadyCleared(msg)) => {
                 saved = port.read()?;
+                count_verified_attempt(&mut saved);
                 let retry_ids = saved.retry_only_quest_ids.clone();
                 for q in &mut saved.workflow.quests {
                     let qcid = if q.chapter_id != 0 {
@@ -913,6 +1065,12 @@ pub(super) async fn drive(port: &mut impl Port) -> Result<(), String> {
                 port.save(saved)?;
                 continue;
             }
+            Err(NavError::InBattle) => {
+                saved = port.read()?;
+                saved.workflow.paused_in_battle = true;
+                pause(&mut saved, NavError::InBattle.into_message());
+                return port.save(saved);
+            }
             Err(err) => return Err(err.into_message()),
         };
         // Reload after every await; cancellation and stale workflow guards own the result.
@@ -923,6 +1081,7 @@ pub(super) async fn drive(port: &mut impl Port) -> Result<(), String> {
         saved.workflow.quests[index].observed_remaining = remaining(&observation);
         saved.workflow.quests[index].message = observation.evidence.clone();
         if observation.reward_claimed == Some(true) {
+            count_verified_attempt(&mut saved);
             let was_completed =
                 saved.awaiting_verification || saved.workflow.quests[index].completed_runs > 0;
             saved.workflow.quests[index].status = if was_completed {
@@ -945,6 +1104,13 @@ pub(super) async fn drive(port: &mut impl Port) -> Result<(), String> {
             continue;
         }
         if let Err(error) = eligible(&observation) {
+            // A new unknown/paid reading invalidates any stale authorization,
+            // but keep the old progress for a pending successful-battle check.
+            if observation.ap != Some(0) {
+                if let Some(prior) = saved.prior.as_mut() {
+                    prior.ap = observation.ap;
+                }
+            }
             if is_queue {
                 if let Some(ap) = observation.ap.filter(|&v| v > 0) {
                     saved.workflow.quests[index].status = ChapterClearQuestStatus::Skipped;
@@ -998,9 +1164,12 @@ pub(super) async fn drive(port: &mut impl Port) -> Result<(), String> {
                 .and_then(remaining)
                 .zip(remaining(&observation))
                 .is_some_and(|(before, after)| after < before);
+            if advanced {
+                count_verified_attempt(&mut saved);
+            }
             saved.awaiting_verification = false;
-            saved.prior = Some(observation.clone());
             if !advanced {
+                saved.prior = Some(observation.clone());
                 pause(
                     &mut saved,
                     "尚未读到首通进度变化；请核对游戏结果，再重试本关".into(),
@@ -1012,7 +1181,10 @@ pub(super) async fn drive(port: &mut impl Port) -> Result<(), String> {
         saved.workflow.paused_by_activity_end = false;
         saved.workflow.stage = ChapterClearStage::Entering;
         saved.workflow.message = format!("进入「{}」的 0 AP 首通阶段", observation.title);
-        saved.prior = Some(observation);
+        // Only a verified entry can authorize a future retreat. A failed
+        // support-list handoff must not leave an old 0 AP authorization.
+        saved.prior = None;
+        saved.attempt_id = None;
         port.save(saved)?;
         let entered = port.enter(quest_id).await?;
         saved = port.read()?;
@@ -1028,13 +1200,31 @@ pub(super) async fn drive(port: &mut impl Port) -> Result<(), String> {
         let config = single_battle_config(&saved.config);
         let attempt = saved.attempt_id.clone().unwrap();
         port.save(saved)?;
+        port.release_navigation();
         let outcome = port.battle(config, attempt).await?;
         saved = port.read()?;
         if !account_battle(&mut saved, &outcome) {
-            pause(
-                &mut saved,
-                "本场未正常完成或已按要求停止；继续前先核对游戏中的首通进度".into(),
-            );
+            let in_battle = if outcome.finished {
+                false
+            } else {
+                match port.in_battle().await {
+                    Ok(observed) => observed,
+                    Err(error) => {
+                        pause(&mut saved, error.clone());
+                        port.save(saved)?;
+                        return Err(error);
+                    }
+                }
+            };
+            saved.workflow.paused_in_battle = in_battle;
+            let reason = if in_battle {
+                NavError::InBattle.into_message()
+            } else {
+                outcome.error_message.unwrap_or_else(|| {
+                    "本场未正常完成或已按要求停止；继续前先核对游戏中的首通进度".into()
+                })
+            };
+            pause(&mut saved, reason);
             refresh_counts(&mut saved.workflow);
             return port.save(saved);
         }

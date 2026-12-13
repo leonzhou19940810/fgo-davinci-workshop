@@ -3,7 +3,7 @@ import { Badge, Box, Button, Flex, Text } from "@radix-ui/themes";
 import { InlineError } from "../../components/common/InlineError";
 import { invoke, listen } from "../../tauri";
 import type { CnActiveWorkflows } from "../../types/activeWorkflows";
-import type { ChapterClearStage } from "../../types/chapterClear";
+import { chapterPauseActions, type ChapterClearStage } from "../../types/chapterClear";
 import { formatInvokeError } from "../../utils/formatInvokeError";
 
 const EMPTY: CnActiveWorkflows = {
@@ -485,6 +485,21 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                   重新核对并继续
                 </Button>
               )}
+              {chapterPauseActions(chapterClear).map(({ command, label }) => (
+                <Button
+                  key={command}
+                  size="2"
+                  variant="soft"
+                  color="gray"
+                  disabled={busyKey === "chapterClear"}
+                  onClick={() => void runAction("chapterClear", async () => {
+                    const updated = await invoke<CnActiveWorkflows["chapterClear"]>(command, { workflowId: chapterClear.id });
+                    if (alive.current) setWorkflows(current => ({ ...current, chapterClear: updated }));
+                  })}
+                >
+                  {label}
+                </Button>
+              ))}
               {chapterResumable && (
                 <Button
                   size="2"

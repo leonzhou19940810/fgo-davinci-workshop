@@ -1004,6 +1004,32 @@ pub(super) fn spot_point_disambiguated(
     Some(best_p)
 }
 
+/// Bottom-left Master HUD (portrait, SQ/AP bar, gift box, mission clipboard).
+pub(super) fn is_bottom_left_map_hud(p: Point) -> bool {
+    p.y > 0.72 && p.x < 0.45
+}
+
+/// Bottom-right map chrome (blue map-mode toggle circle around x≈0.818 and
+/// the `菜单` button at x>=0.85, y>=0.84).
+pub(super) fn is_bottom_right_map_hud(p: Point) -> bool {
+    p.y > 0.835 && p.x >= 0.80
+}
+
+pub(super) fn is_map_hud_zone(p: Point) -> bool {
+    is_bottom_left_map_hud(p) || is_bottom_right_map_hud(p)
+}
+
+/// Compute safe map-pan swipe `(from, to)` endpoints centered in the open map
+/// interior so neither end touches top headers/buttons, bottom-left Master HUD,
+/// bottom-right `菜单`, or LB7 right-edge layer tabs (`x >= 0.85`).
+pub(super) fn map_pan_swipe_endpoints(dx: f64, dy: f64) -> (Point, Point) {
+    let from_x = (0.50 - dx * 0.40).clamp(0.32, 0.68);
+    let from_y = (0.48 - dy * 0.35).clamp(0.32, 0.64);
+    let to_x = (from_x + dx).clamp(0.14, 0.84);
+    let to_y = (from_y + dy).clamp(0.16, 0.78);
+    (Point::new(from_x, from_y), Point::new(to_x, to_y))
+}
+
 // Use catalog geometry only to pan. A tap still requires an exact on-screen label.
 pub(super) fn map_drag_scaled(
     rows: &[OcrFragment],
@@ -1043,7 +1069,7 @@ pub(super) fn map_drag_scaled(
             continue;
         }
         return Some((
-            (-offset_x.clamp(-0.20, 0.20), -offset_y.clamp(-0.30, 0.30)),
+            (-offset_x.clamp(-0.30, 0.30), -offset_y.clamp(-0.34, 0.34)),
             lbl,
             screen_pt,
         ));

@@ -175,10 +175,17 @@ impl Guide {
         let first = rows
             .first()
             .ok_or("此章节没有当前开放的自由关首通圣晶石任务，请刷新目录")?;
+        let free_ids: std::collections::HashSet<_> = rows.iter().map(|q| q.id).collect();
         let quests: Vec<_> = rows
             .iter()
             .map(|q| ChapterClearQuest {
                 quest_id: q.id,
+                clear_dependencies: q
+                    .clear_dependencies
+                    .iter()
+                    .copied()
+                    .filter(|dep| free_ids.contains(dep))
+                    .collect(),
                 name: q.name.clone(),
                 spot: q.spot.clone(),
                 phase_count: q.phase_count,
@@ -228,6 +235,7 @@ impl Guide {
             .iter()
             .map(|q| ChapterClearQuest {
                 quest_id: q.id,
+                clear_dependencies: Vec::new(),
                 name: q.name.clone(),
                 spot: q.spot.clone(),
                 phase_count: q.phase_count,

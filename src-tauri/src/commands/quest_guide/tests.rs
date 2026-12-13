@@ -38,11 +38,12 @@ fn actual_oc3_catalog_has_fifteen_quartz_quests_and_unlock_order() {
     rows.iter_mut()
         .find(|q| q.id == 93040401)
         .unwrap()
-        .clear_dependencies = vec![93040415];
+        .clear_dependencies = vec![93040415, 123];
     let plan = guide.clear_plan(404).unwrap();
     let index = |id| plan.quests.iter().position(|q| q.quest_id == id).unwrap();
     assert!(index(93040412) < index(93040415));
     assert!(index(93040415) < index(93040401));
+    assert_eq!(plan.quests[index(93040401)].clear_dependencies, vec![93040415]);
     guide
         .quests
         .iter_mut()
@@ -814,6 +815,25 @@ fn part2_to_oc4_queue_preset_and_queue_plans_cover_all_14_chapters_from_bundled_
     assert_eq!(preset.preset_id, "part2_to_oc4");
     assert_eq!(preset.chapter_ids.len(), 14);
     assert_eq!(preset.total_quests, 178);
+    let all = guide.clear_queue_plans(&preset.chapter_ids).unwrap();
+    let mut edges = 0;
+    for plan in &all {
+        for (i, quest) in plan.quests.iter().enumerate() {
+            for dep in &quest.clear_dependencies {
+                assert!(plan.quests[..i].iter().any(|q| q.quest_id == *dep));
+                edges += 1;
+            }
+        }
+    }
+    assert_eq!(edges, 12);
+    let atlantis = &all
+        .iter()
+        .find(|plan| plan.chapter_id == 305)
+        .unwrap()
+        .quests;
+    let hidden = atlantis.iter().find(|q| q.spot == "塔那托斯岛").unwrap();
+    let temple = atlantis.iter().find(|q| q.name == "正义神殿").unwrap();
+    assert_eq!(hidden.clear_dependencies, vec![temple.quest_id]);
     assert_eq!(preset.chapters.len(), 14);
     assert_eq!(
         preset.chapters.iter().filter(|c| c.group == "part2").count(),

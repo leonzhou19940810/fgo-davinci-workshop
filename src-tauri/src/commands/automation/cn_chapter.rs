@@ -11,6 +11,7 @@ mod tests;
 use runtime::{
     chapter_quest, chapter_quest_typed, locate_story_chapter_quest, open_main_interlude_story_list,
 };
+pub(super) use runtime::{enter_probed_card, LocatedCard};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NavError {
@@ -25,11 +26,13 @@ pub(crate) enum NavError {
     SpotLocked(String),
     /// Transient, OCR-ambiguous, or device error — callers must pause rather than skip.
     Uncertain(String),
+    InBattle,
 }
 
 impl NavError {
     pub(crate) fn into_message(self) -> String {
         match self {
+            Self::InBattle => "当前模拟器仍停在战斗局内，请打完或撤退回到地图后再继续".into(),
             Self::ChapterNotFound(m)
             | Self::ChapterAlreadyCleared(m)
             | Self::SpotLocked(m)
@@ -74,15 +77,26 @@ pub(crate) async fn probe_cn_chapter_quest(
     chapter_quest(app, cache, quest_id, None, true, None).await
 }
 
-pub(crate) async fn probe_cn_chapter_quest_typed(
+pub(super) async fn probe_cn_chapter_quest_typed(
+    session: &mut Option<super::cn_enhancement_entry::CnMenuSession>,
     app: crate::ProfileApp,
     quest_id: u32,
     cancel: Option<Arc<AtomicBool>>,
     skip_cleared_banner: bool,
-) -> Result<ChapterQuestObservation, NavError> {
+) -> Result<LocatedCard, NavError> {
     let global = app.global().clone();
     let cache = tauri::Manager::state::<QuestGuideCache>(&global);
-    chapter_quest_typed(app, cache, quest_id, None, true, cancel, skip_cleared_banner).await
+    chapter_quest_typed(
+        session,
+        app,
+        cache,
+        quest_id,
+        None,
+        true,
+        cancel,
+        skip_cleared_banner,
+    )
+    .await
 }
 
 pub(crate) async fn enter_cn_chapter_clear_quest(

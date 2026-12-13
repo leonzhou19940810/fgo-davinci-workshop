@@ -83,3 +83,14 @@ fn bond_level_up_screenshot_path_uses_dedicated_directory_and_sortable_name() {
         "bond-level-up-0000000012345-run0003.jpg"
     );
 }
+
+#[test]
+fn post_result_chapter_clear_unknown_timeout_covers_3d_map_reloads() {
+    assert_eq!(
+        engine::unknown_screen_timeout_for_context(100, true, true),
+        engine::POST_RESULT_UNKNOWN_MIN_TIMEOUT_POLLS
+    );
+    assert_eq!(engine::unknown_screen_timeout_for_context(300, true, true), 300);
+    assert_eq!(engine::unknown_screen_timeout_for_context(100, false, true), 100);
+    assert_eq!(engine::unknown_screen_timeout_for_context(100, true, false), 100);
+}

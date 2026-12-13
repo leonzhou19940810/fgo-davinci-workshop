@@ -1,15 +1,16 @@
 use super::readings::{
     archive_entry, archive_for, archive_number, banner_match, banner_point, chapter_matches,
-    chapter_suffix, evaluate_banner_clear_status, is_main_interlude_archive, map_geometry_trust,
+    chapter_suffix, evaluate_banner_clear_status, is_bottom_right_map_hud,
+    is_main_interlude_archive, is_map_hud_zone, map_geometry_trust, map_pan_swipe_endpoints,
     map_spots_confirm_chapter, pick_uncompleted_main_interlude_banner, resolve_unique_anchor,
-    spot_point, spot_point_disambiguated, unique_label, validate_free_entry, world_header,
-    BannerClearVerdict, ARCHIVE_MAIN_INTERLUDE,
+    spot_point, spot_point_disambiguated, spot_tap_point, unique_label, validate_free_entry,
+    world_header, BannerClearVerdict, ARCHIVE_MAIN_INTERLUDE,
 };
 use super::routing::{
     ChapterRoute, ListingAction, ListingRoute, ListingScroll, ListingScrollAction, MenuObservation,
     PanAction, PanPlanner, RouteAction,
 };
-use super::runtime::{read_chapter_header, verify_map_after_pan};
+use super::runtime::{read_chapter_header, verify_map_after_pan, MAP_BODY_AREA};
 use super::{ChapterQuestObservation, NavError};
 use crate::commands::quest_map::{ChapterMap, MapQuest, MapSpot};
 use crate::screen::{NormRect, OcrFragment, TerminalBannerBadge};
@@ -1929,7 +1930,7 @@ mod prop_tests {
                     }
                     PanAction::Drag(dx, dy) => {
                         prop_assert!(dx.is_finite() && dy.is_finite());
-                        prop_assert!(dx.abs() <= 0.25 && dy.abs() <= 0.35);
+                        prop_assert!(dx.abs() <= 0.35 && dy.abs() <= 0.38);
                         cam_x = (cam_x - dx * 960.0).clamp(200.0, 1848.0);
                         cam_y = (cam_y - dy * 540.0).clamp(300.0, 3140.0);
                     }
@@ -2319,4 +2320,308 @@ fn terminal_cleared_chapter_auto_skip_handles_live_lb1_lb4_lb5_and_recenter_safe
         lb3_route.next_typed(&lb3_only_above_complete, &lb3, &[]),
         Ok(RouteAction::Tap(_))
     ));
+}
+
+#[test]
+fn lb5_bottom_band_spot_hud_filtering_and_sunken_locked_island() {
+    let mk_spot = |id, name: &str, x, y| MapSpot {
+        id,
+        name: name.into(),
+        aliases: vec![],
+        x,
+        y,
+        quests: vec![MapQuest {
+            id: 93030600 + (id % 100),
+            name: format!("{name}自由关"),
+            kind: "free".into(),
+        }],
+    };
+    let frag = |text: &str, conf: f64, cx: f64, cy: f64| OcrFragment {
+        text: text.into(),
+        ocr_confidence: conf,
+        region: NormRect {
+            x: cx - 0.04,
+            y: cy - 0.02,
+            w: 0.08,
+            h: 0.04,
+        },
+    };
+    let lb5_map = ChapterMap {
+        war: "Lostbelt No.5".into(),
+        long_name: "Lostbelt No.5\n神代巨神海洋 亚特兰蒂斯".into(),
+        image: None,
+        width: 2048,
+        height: 1440,
+        spots: vec![
+            mk_spot(30560, "起航点", 1759.0, 816.0),
+            mk_spot(30561, "赫斯提亚岛", 1526.0, 754.0),
+            mk_spot(30562, "赫卡忒岛", 1263.0, 406.0),
+            mk_spot(30564, "阿斯特赖亚岛", 592.0, 484.0),
+            mk_spot(30567, "涅墨西斯岛", 1025.0, 930.0),
+            mk_spot(30570, "塔那托斯岛", 709.0, 724.0),
+        ],
+    };
+
+    // 1. Live LB5 起航点 sits at (0.778, 0.878): MUST be inside MAP_BODY_AREA,
+    // clear of both Master HUD and 菜单, and returned directly as PanAction::Found.
+    let [_, map_y, _, map_h] = MAP_BODY_AREA;
+    assert!(
+        map_y + map_h >= 0.94,
+        "MAP_BODY_AREA must include open bottom-band spots like 起航点 (y≈0.878)"
+    );
+    let qihang_rows = vec![
+        frag("赫卡忒岛", 0.998, 0.294, 0.160),
+        frag("赫斯提亚岛", 0.999, 0.551, 0.765),
+        frag("起航点", 1.000, 0.778, 0.878),
+        frag("802", 1.000, 0.212, 0.811),
+        frag("菜单", 0.997, 0.927, 0.906),
+    ];
+    let mut planner = PanPlanner::new(&lb5_map);
+    let found = planner
+        .next(
+            &qihang_rows,
+            &lb5_map,
+            "起航点",
+            &["起航点".into()],
+            (1759.0, 816.0),
+            "unreachable",
+        )
+        .unwrap();
+    assert!(
+        matches!(found, PanAction::Found(pt) if !is_map_hud_zone(pt) && (pt.y - 0.878).abs() < 0.01),
+        "expected immediate Found for unobstructed bottom-band 起航点, got {found:?}"
+    );
+
+    // 2. Spot behind bottom-right 菜单 (e.g. 涅墨西斯岛 at 0.88, 0.92) MUST recenter
+    // up-left (dx < 0, dy < 0) up to 2 times and NEVER tap 菜单.
+    let br_rows = vec![frag("涅墨西斯岛", 0.99, 0.88, 0.92)];
+    assert!(is_bottom_right_map_hud(crate::screen::Point::new(0.88, 0.92)));
+    let mut br_planner = PanPlanner::new(&lb5_map);
+    for _ in 0..2 {
+        let act = br_planner
+            .next(
+                &br_rows,
+                &lb5_map,
+                "涅墨西斯岛",
+                &["涅墨西斯岛".into()],
+                (1025.0, 930.0),
+                "unreachable",
+            )
+            .unwrap();
+        assert!(
+            matches!(act, PanAction::Drag(dx, dy) if dx < 0.0 && dy < 0.0),
+            "bottom-right HUD spot must recenter up-left, got {act:?}"
+        );
+    }
+    assert!(matches!(
+        br_planner.next(
+            &br_rows,
+            &lb5_map,
+            "涅墨西斯岛",
+            &["涅墨西斯岛".into()],
+            (1025.0, 930.0),
+            "unreachable",
+        ),
+        Err(NavError::Uncertain(_))
+    ));
+
+    // 3. Static Master HUD & 菜单 text over empty ocean MUST NOT falsely trigger
+    // visited-state stall before EXPLORE_DRAGS run.
+    let hud_only_rows = vec![
+        frag("802", 1.000, 0.212, 0.811),
+        frag("111", 1.000, 0.276, 0.811),
+        frag("等级186/190", 0.999, 0.229, 0.872),
+        frag("菜单", 0.998, 0.927, 0.905),
+    ];
+    let mut hud_planner = PanPlanner::new(&lb5_map);
+    for step in 0..3 {
+        let act = hud_planner
+            .next(
+                &hud_only_rows,
+                &lb5_map,
+                "起航点",
+                &["起航点".into()],
+                (1759.0, 816.0),
+                "unreachable",
+            )
+            .unwrap_or_else(|e| panic!("HUD-only frame stalled prematurely at step {step}: {e:?}"));
+        assert!(matches!(act, PanAction::Drag(_, _)));
+    }
+
+    // 4. Stalled pan regression: even when frame 1 has a low-conf fragment near the
+    // projected target and frame 2 drops it while the anchor stays put, PanPlanner
+    // tries ONE bounded boosted drag and then terminates with NavError::Uncertain
+    // (NEVER SpotLocked — map projection absence must never auto-skip a quest).
+    let stall_frame_1 = vec![
+        frag("赫斯提亚岛", 0.999, 0.50, 0.42),
+        frag("起航", 0.72, 0.743, 0.535),
+    ];
+    let stall_frame_2 = vec![frag("赫斯提亚岛", 0.999, 0.50, 0.42)];
+    let mut stall_planner = PanPlanner::new(&lb5_map);
+    let first_drag = stall_planner
+        .next(
+            &stall_frame_1,
+            &lb5_map,
+            "起航点",
+            &["起航点".into()],
+            (1759.0, 816.0),
+            "unreachable",
+        )
+        .unwrap();
+    let boosted_drag = stall_planner
+        .next(
+            &stall_frame_2,
+            &lb5_map,
+            "起航点",
+            &["起航点".into()],
+            (1759.0, 816.0),
+            "unreachable",
+        )
+        .unwrap();
+    match (first_drag, boosted_drag) {
+        (PanAction::Drag(dx1, dy1), PanAction::Drag(dx2, dy2)) => {
+            assert!(dx2.abs() >= dx1.abs() && dx2.abs() <= 0.34);
+            assert!(dy2.abs() >= dy1.abs() && dy2.abs() <= 0.34);
+        }
+        other => panic!("expected normal drag then boosted retry drag, got {other:?}"),
+    }
+    let stall_verdict = stall_planner.next(
+        &stall_frame_2,
+        &lb5_map,
+        "起航点",
+        &["起航点".into()],
+        (1759.0, 816.0),
+        "unreachable",
+    );
+    assert!(
+        matches!(stall_verdict, Err(NavError::Uncertain(_))),
+        "exhausted stall retry must return Uncertain (never SpotLocked), got {stall_verdict:?}"
+    );
+
+    // 5. Unseen/hidden island at map center (e.g. 塔那托斯岛) must remain fail-closed
+    // Uncertain (never infer SpotLocked from map projection alone), AND total drags
+    // issued including stall retries must stay strictly <= max_pans.
+    let centered_empty = vec![frag("涅墨西斯岛", 0.998, 0.829, 0.831)];
+    let mut absent_planner = PanPlanner::new(&lb5_map);
+    let mut issued = 0usize;
+    let final_err = loop {
+        match absent_planner.next(
+            &centered_empty,
+            &lb5_map,
+            "塔那托斯岛",
+            &["塔那托斯岛".into()],
+            (709.0, 724.0),
+            "unreachable",
+        ) {
+            Ok(PanAction::Drag(_, _)) => {
+                issued += 1;
+                assert!(issued <= 18, "LB5 drags_issued exceeded max_pans=18");
+            }
+            Ok(other) => panic!("unexpected action on empty center: {other:?}"),
+            Err(err) => break err,
+        }
+    };
+    assert!(
+        matches!(final_err, NavError::Uncertain(_)),
+        "map-projection absence must fail closed as Uncertain, got {final_err:?}"
+    );
+
+    // 5b. Full-budget enforcement: mixing recenter, normal drags, and a boosted stall
+    // retry across distinct anchor positions MUST cap total drags strictly at max_pans=18.
+    let mut budget_planner = PanPlanner::new(&lb5_map);
+    let mut total_drags = 0usize;
+    let budget_err = loop {
+        let rows = if total_drags == 0 {
+            vec![frag("起航点", 0.999, 0.88, 0.92)] // triggers bottom-right recenter drag
+        } else {
+            // Repeat step 2's exact position on step 3 to exercise boosted stall retry;
+            // keep 赫卡忒岛 (1263,406) far from 起航点 (1759,816) so every step wants a drag.
+            let step = if total_drags == 3 { 2 } else { total_drags };
+            let x = 0.14 + ((step % 6) as f64) * 0.07;
+            let y = 0.20 + ((step / 6) as f64) * 0.14;
+            vec![frag("赫卡忒岛", 0.999, x, y)]
+        };
+        match budget_planner.next(
+            &rows,
+            &lb5_map,
+            "起航点",
+            &["起航点".into()],
+            (1759.0, 816.0),
+            "unreachable",
+        ) {
+            Ok(PanAction::Drag(_, _)) => total_drags += 1,
+            Ok(other) => panic!("expected Drag or budget Uncertain, got {other:?}"),
+            Err(err) => break err,
+        }
+    };
+    assert_eq!(total_drags, 18, "total drags including recenter & stall retry must equal max_pans=18");
+    assert!(matches!(budget_err, NavError::Uncertain(_)));
+
+    // 6. Swipe endpoints & live 起航点 tap stay clear of all HUD zones even under ±6px
+    // humanized touch jitter across 1280×720 and 1920×1080 resolutions.
+    let qihang_plaque = crate::screen::Point::new(0.778, 0.878);
+    let qihang_icon = spot_tap_point(qihang_plaque);
+    for (w, h) in [(1280.0f64, 720.0f64), (1920.0, 1080.0)] {
+        let jx = 6.0 / w;
+        let jy = 6.0 / h;
+        for sx in [-1.0, 0.0, 1.0] {
+            for sy in [-1.0, 0.0, 1.0] {
+                for base in [qihang_plaque, qihang_icon] {
+                    let jittered = crate::screen::Point::new(base.x + sx * jx, base.y + sy * jy);
+                    assert!(
+                        !is_map_hud_zone(jittered),
+                        "jittered 起航点 tap {jittered:?} hit HUD at {w}x{h}"
+                    );
+                }
+            }
+        }
+        for dx in [-0.34, -0.20, 0.0, 0.20, 0.34] {
+            for dy in [-0.34, -0.20, 0.0, 0.20, 0.34] {
+                let (from, to) = map_pan_swipe_endpoints(dx, dy);
+                for base in [from, to] {
+                    for sx in [-1.0, 1.0] {
+                        for sy in [-1.0, 1.0] {
+                            let pt = crate::screen::Point::new(base.x + sx * jx, base.y + sy * jy);
+                            assert!(!is_map_hud_zone(pt), "jittered swipe {pt:?} hit HUD for ({dx},{dy})");
+                            assert!(pt.x >= 0.12 && pt.x < 0.85, "jittered swipe x out of interior: {pt:?}");
+                            assert!(pt.y >= 0.14 && pt.y <= 0.80, "jittered swipe y out of interior: {pt:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fresh_resource_dialog_blocks_even_an_unchanged_zero_ap_card() {
+    use super::runtime::{check_resource_modal, same_zero_ap_card};
+    use crate::commands::automation::cn_nav::arbitrate_cn_modal;
+    use crate::screen::{Point, Screen};
+    let point = Point::new(0.70, 0.31);
+    let unchanged = Some((point, Some(0)));
+    let can_enter = |screen, body: &[OcrFragment]| {
+        check_resource_modal(arbitrate_cn_modal(screen, body, &[], &[], &[]))?;
+        Ok::<_, String>(same_zero_ap_card(point, unchanged))
+    };
+    assert!(can_enter(None, &[]).unwrap());
+    assert!(can_enter(Some(Screen::APRecovery), &[]).is_err());
+    assert!(can_enter(None, &[fragment("使用圣晶石继续战斗")]).is_err());
+}
+
+#[test]
+fn probed_card_reuse_rejects_changed_position_price_and_unknown_price() {
+    use super::runtime::same_zero_ap_card;
+    use crate::screen::Point;
+    let point = Point::new(0.70, 0.31);
+    assert!(same_zero_ap_card(point, Some((point, Some(0)))));
+    for row in [
+        None,
+        Some((point, None)),
+        Some((point, Some(20))),
+        Some((Point::new(0.70, 0.55), Some(0))),
+        Some((Point::new(0.50, 0.31), Some(0))),
+    ] {
+        assert!(!same_zero_ap_card(point, row));
+    }
 }

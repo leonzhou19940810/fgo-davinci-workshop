@@ -13,12 +13,16 @@ fn battle_run_progress_serializes_all_recovery_counts() {
         usage.increment(item);
     }
     let value = serde_json::to_value(BattleRunProgressEvent {
+        returned_to_map: false,
+        reached_settlement: true,
         completed_runs: 15,
         max_runs: Some(30),
         ap_recovery_usage: usage,
     })
     .unwrap();
 
+    assert!(value.get("reachedSettlement").is_none());
+    assert!(value.get("returnedToMap").is_none());
     assert_eq!(value["completedRuns"], 15);
     assert_eq!(value["maxRuns"], 30);
     for key in ["gold", "silver", "bronze", "copper", "rainbow"] {

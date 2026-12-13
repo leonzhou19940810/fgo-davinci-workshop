@@ -155,6 +155,9 @@ pub(crate) struct ProfileApp {
 
 impl ProfileApp {
     pub(crate) fn new(app: AppHandle, runtime: Arc<ProfileRuntime>, label: String) -> Self {
+        runtime.values.device.share_game_generation(
+            &app.state::<crate::device_operation::GameOperationGeneration>(),
+        );
         Self {
             app,
             runtime,

@@ -89,6 +89,10 @@ beforeEach(() => {
       ? { chapterId: 1, chapterName: "第一特异点", quests: [{ ...plan.quests[0], questId: 1, name: "郊外" }] }
       : structuredClone(plan);
     if (command === "get_cn_chapter_clear_workflow") return structuredClone(state);
+    if (command === "skip_current_cn_chapter_clear_quest" || command === "retreat_and_retry_cn_chapter_clear_quest") {
+      state = { ...state!, stage: "scanning", message: "正在继续" };
+      return structuredClone(state);
+    }
     if (command === "resume_cn_chapter_clear_workflow") { state = { ...state!, stage: "scanning", message: "重新核对中" }; return structuredClone(state); }
     if (command === "stop_cn_chapter_clear_workflow") { state = { ...state!, stage: "stopped", message: "已停止，保留已核对进度" }; return structuredClone(state); }
     if (command === "search_cn_quests") return { total: 0, quests: [], items: {}, updated: 1 };
@@ -196,6 +200,27 @@ it("shows clear, already claimed and unknown results separately and resumes the 
   await user.click(screen.getByRole("button", { name: "停止清理" }));
   expect(invoke).toHaveBeenCalledWith("stop_cn_chapter_clear_workflow", { workflowId: "clear-1" });
   expect(await screen.findByText("已停止，保留已核对进度")).toBeVisible();
+});
+
+it.each([
+  ["跳过本关并继续", "skip_current_cn_chapter_clear_quest", false],
+  ["撤退并重开本关（0 AP）", "retreat_and_retry_cn_chapter_clear_quest", true],
+] as const)("only sends the current workflow for %s", async (label, command, safe) => {
+  state = { ...structuredClone(initial), stage: "paused", pausedInBattle: true, canSafeRetreatZeroAp: safe };
+  renderWithTheme(<ChapterClearPanel />);
+  const button = await screen.findByRole("button", { name: label });
+  if (!safe) expect(screen.queryByRole("button", { name: /撤退并重开/ })).not.toBeInTheDocument();
+  expect(invoke).not.toHaveBeenCalledWith(command, expect.anything());
+  await userEvent.setup().click(button);
+  expect(invoke).toHaveBeenCalledWith(command, { workflowId: "clear-1" });
+  await waitFor(() => expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument());
+});
+
+it("hides free quest actions during a special quest confirmation", async () => {
+  state = { ...structuredClone(initial), stage: "paused", awaitingManualConfirmation: true };
+  renderWithTheme(<ChapterClearPanel />);
+  await screen.findByRole("button", { name: "重新核对并继续" });
+  expect(screen.queryByRole("button", { name: /跳过本关|撤退并重开/ })).not.toBeInTheDocument();
 });
 
 it("refreshes authoritative state on events instead of trusting their payload", async () => {

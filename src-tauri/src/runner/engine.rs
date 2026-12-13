@@ -7,6 +7,23 @@
 use crate::sync_util::MutexExt;
 use super::*;
 
+/// Minimum fast-poll budget (~65s at 160ms+CV per poll) after battle result
+/// screens so slow 3D chapter-map reloads (e.g. OC4 / LB7) do not time out at
+/// ~27s when `ACTIVE_SCREEN_POLL_INTERVAL` is active.
+pub(super) const POST_RESULT_UNKNOWN_MIN_TIMEOUT_POLLS: u32 = 240;
+
+pub(super) fn unknown_screen_timeout_for_context(
+    base_timeout: u32,
+    after_battle_result: bool,
+    chapter_clear: bool,
+) -> u32 {
+    if after_battle_result && chapter_clear {
+        base_timeout.max(POST_RESULT_UNKNOWN_MIN_TIMEOUT_POLLS)
+    } else {
+        base_timeout
+    }
+}
+
 pub(super) fn unknown_screen_wait_message(
     server: Server,
     unknown_count: u32,
@@ -27,6 +44,19 @@ pub(super) fn support_select_entry_wait(previous: Screen, current: Screen) -> Op
         .then_some(Duration::from_secs(2))
 }
 
+pub(super) fn needs_opening_confirmation(
+    battle: &BattleState,
+    scene: Option<u32>,
+    attack_returned_after_submit: bool,
+) -> bool {
+    !attack_returned_after_submit
+        && battle.executed_turn_key.is_none()
+        && battle.executed_scene_index.is_none()
+        && battle.current_scene_index == 0
+        && battle.current_turn_index == 0
+        && scene.is_none_or(|wave| wave == 1)
+}
+
 impl Runner {
     // -- main loop -----------------------------------------------------------
 
@@ -37,6 +67,12 @@ impl Runner {
         // remaining battles and already-used AP recovery allowance.
         let checkpoint = self.maintenance_checkpoint();
         let result = result.and(checkpoint);
+        let result = if self.is_cancelled() {
+            self.transition_lifecycle(RunnerLifecycleEvent::StopRequested);
+            Ok(())
+        } else {
+            result
+        };
         if support_trace.is_active() {
             let failed =
                 result.is_err() || matches!(*self.state.lock_or_recover(), RunnerState::Error { .. });
@@ -83,6 +119,7 @@ impl Runner {
 
         let mut unknown_count: u32 = 0;
         let mut last_detected_screen = Screen::Unknown;
+        let mut post_result_latch: Option<Screen> = None;
         let mut saw_battle_in_story_clear = false;
 
         loop {
@@ -95,7 +132,7 @@ impl Runner {
 
             let detection = if support_trace.is_active() {
                 support_trace.in_scope(|| {
-                    support_phase!("support.detect_screen", self.sidecar().detect(None))
+                    support_phase!("support.detect_screen", self.detect_run_screen())
                 })
             } else {
                 #[cfg(dev)]
@@ -103,13 +140,16 @@ impl Runner {
                     battle_span!(self, "battle.detect_screen", screen = tracing::field::Empty);
                 #[cfg(dev)]
                 let _entered = span.enter();
-                let detection = self.sidecar().detect(None);
+                let detection = self.detect_run_screen();
                 #[cfg(dev)]
                 if let Ok(screen) = &detection {
                     span.record("screen", tracing::field::display(screen));
                 }
                 detection
             };
+            if self.is_cancelled() {
+                return Ok(());
+            }
             let screen = match detection.recoverable()? {
                 Ok(s) => s,
                 Err(e) => {
@@ -155,7 +195,7 @@ impl Runner {
                     self.emit("", "自动化已完成");
                     return Ok(());
                 }
-                if matches!(*self.state.lock_or_recover(), RunnerState::Error { .. }) {
+                if self.is_cancelled() || matches!(*self.state.lock_or_recover(), RunnerState::Error { .. }) {
                     return Ok(());
                 }
                 unknown_count = 0;
@@ -168,10 +208,12 @@ impl Runner {
                 continue;
             }
 
+            let effective_post_result = post_result_latch.unwrap_or(last_detected_screen);
+
             if story_clear_post_battle_handoff(
                 self.config.story_clear,
                 self.server,
-                last_detected_screen,
+                effective_post_result,
                 screen,
                 self.completed_mission_runs,
             ) {
@@ -223,7 +265,7 @@ impl Runner {
             if chapter_clear_reward_probe(
                 self.config.chapter_clear && !self.config.story_clear,
                 self.server,
-                last_detected_screen,
+                effective_post_result,
                 screen,
                 self.completed_mission_runs,
             ) && self.handle_chapter_clear_reward()?
@@ -235,7 +277,7 @@ impl Runner {
             if chapter_clear_returned_to_map_probe(
                 self.config.chapter_clear,
                 self.server,
-                last_detected_screen,
+                effective_post_result,
                 screen,
                 self.completed_mission_runs,
             ) && self.probe_chapter_clear_map_return()?
@@ -246,7 +288,7 @@ impl Runner {
             if story_clear_returned_to_list_probe(
                 self.config.story_clear,
                 self.server,
-                last_detected_screen,
+                effective_post_result,
                 screen,
                 self.completed_mission_runs,
             ) && self.probe_story_clear_list_return()?
@@ -298,6 +340,8 @@ impl Runner {
             if screen != Screen::BattleResultBond {
                 self.battle_result_bond_handled = false;
             }
+
+            post_result_latch = update_post_result_latch(post_result_latch, screen);
 
             match screen {
                 Screen::RankUpQuest => {
@@ -454,11 +498,11 @@ impl Runner {
                     if self.config.story_clear
                         && self.server == Server::Cn
                         && (saw_battle_in_story_clear
-                            || is_battle_result_screen(last_detected_screen))
+                            || is_battle_result_screen(effective_post_result))
                         && self.completed_mission_runs == 0
                         && screen == Screen::Unknown
                         && self.probe_story_clear_post_battle_completion(
-                            is_battle_result_screen(last_detected_screen),
+                            is_battle_result_screen(effective_post_result),
                             unknown_count,
                         )?
                     {
@@ -474,7 +518,11 @@ impl Runner {
                     {
                         return Ok(());
                     }
-                    let timeout = self.config.unknown_screen_timeout_count;
+                    let timeout = unknown_screen_timeout_for_context(
+                        self.config.unknown_screen_timeout_count,
+                        is_battle_result_screen(effective_post_result),
+                        self.config.chapter_clear,
+                    );
                     if unknown_count >= timeout {
                         #[cfg(dev)]
                         self.battle_trace
@@ -545,7 +593,7 @@ impl Runner {
                 }
             }
 
-            if matches!(*self.state.lock_or_recover(), RunnerState::Error { .. }) {
+            if self.is_cancelled() || matches!(*self.state.lock_or_recover(), RunnerState::Error { .. }) {
                 return Ok(());
             }
 
@@ -1008,7 +1056,9 @@ impl Runner {
                 .transition_battle_flow(BattleFlowEvent::BattleLoadObserved {
                     screen,
                     at: Instant::now(),
-                    timeout_count: self.config.unknown_screen_timeout_count,
+                    timeout_count: battle_load_timeout_count(
+                        self.config.unknown_screen_timeout_count,
+                    ),
                 })
                 .battle_load_gate
                 .unwrap_or(BattleLoadGate::NotWaiting)
@@ -1162,6 +1212,28 @@ impl Runner {
         // key invariant is that a failed CV read (`scene_m == None`)
         // never advances the index, never re-locks `last_screen_scene`,
         // and never re-fires skills for an already-executed scene.
+        // The first actionable HUD may appear while the wave intro still absorbs input.
+        // Recheck before mutating the turn indices or recording any executed action.
+        if needs_opening_confirmation(&self.battle, scene_m, attack_returned_after_submit) {
+            battle_step!(
+                self,
+                "battle.poll_wait",
+                thread::sleep(Duration::from_millis(180))
+            );
+            if self.is_cancelled()
+                || self.detect_run_screen().recoverable()?.ok() != Some(Screen::Battle)
+                || !self
+                    .sidecar()
+                    .find_element_by_name(None, BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT)
+                    .recoverable()?
+                    .is_ok_and(|m| m.found)
+            {
+                return Ok(());
+            }
+        }
+        if self.is_cancelled() {
+            return Ok(());
+        }
         let tick = tick_scene_state(
             self.battle.last_screen_scene,
             self.battle.current_scene_index,

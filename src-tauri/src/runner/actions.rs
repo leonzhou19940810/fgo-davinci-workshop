@@ -16,6 +16,8 @@ pub(crate) enum SkillUseDialogState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SkillPostTapOutcome {
+    Cancelled,
+    NotObserved,
     Confirmed,
     AlreadyUsed,
     ProceedWithoutDialog,
@@ -91,14 +93,178 @@ pub(crate) fn decide_unavailable_skill_action(
     }
 }
 
+pub(crate) fn skill_slot_luma_region(pos: Point) -> NormRect {
+    NormRect {
+        x: pos.x - 0.022,
+        y: pos.y - 0.036,
+        w: 0.044,
+        h: 0.050,
+    }
+}
+
+pub(crate) fn skill_luma_indicates_cooldown(pre: f64, post: f64) -> bool {
+    pre >= 35.0 && post <= pre * 0.72 && pre - post >= 18.0
+}
+
+pub(crate) fn skill_poll_outcome(
+    cancelled: bool,
+    expectation_reached: bool,
+    menu_visible: Option<bool>,
+    cooldown: bool,
+    timed_out: bool,
+) -> Option<SkillPostTapOutcome> {
+    if cancelled {
+        Some(SkillPostTapOutcome::Cancelled)
+    } else if expectation_reached {
+        Some(SkillPostTapOutcome::ProceedWithoutDialog)
+    } else if menu_visible == Some(true) && cooldown {
+        Some(SkillPostTapOutcome::AlreadyUsed)
+    } else if timed_out {
+        Some(SkillPostTapOutcome::NotObserved)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SkillWait {
+    Ready,
+    TimedOut,
+    Cancelled,
+}
+
+impl SkillWait {
+    pub(crate) fn after_poll(ready: bool, cancelled: bool) -> Self {
+        if cancelled {
+            Self::Cancelled
+        } else if ready {
+            Self::Ready
+        } else {
+            Self::TimedOut
+        }
+    }
+
+    pub(crate) fn finish(self, on_timeout: impl FnOnce()) -> bool {
+        match self {
+            Self::Ready => true,
+            Self::Cancelled => false,
+            Self::TimedOut => {
+                on_timeout();
+                false
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SkillActivationProbe {
+    previous_hidden: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct SkillEvidence {
+    lit: bool,
+    pub(crate) hidden_twice: bool,
+    pub(crate) menu_visible: Option<bool>,
+    pub(crate) cooldown: bool,
+}
+
+impl SkillActivationProbe {
+    pub(crate) fn observe(
+        &mut self,
+        luma: Option<f64>,
+        menu: Option<bool>,
+        slot: Option<(f64, f64)>,
+    ) -> SkillEvidence {
+        let lit = luma.is_some_and(|value| value >= 12.0);
+        let menu_visible = menu.filter(|_| lit);
+        let hidden = menu_visible == Some(false);
+        let hidden_twice = hidden && self.previous_hidden;
+        self.previous_hidden = hidden;
+        SkillEvidence {
+            lit,
+            hidden_twice,
+            menu_visible,
+            cooldown: menu_visible == Some(true)
+                && slot.is_some_and(|(pre, post)| skill_luma_indicates_cooldown(pre, post)),
+        }
+    }
+}
+
 impl Runner {
+    fn skill_slot_luma(&mut self, pos: Point) -> Option<f64> {
+        self.sidecar()
+            .read_region_luma(None, skill_slot_luma_region(pos))
+            .ok()
+    }
+
+    // The core, HUD and skill slot must all describe the same decoded frame.
+    // Never reuse a previous PNG after a stalled stream or failed capture.
+    fn skill_evidence(
+        &mut self,
+        tracker: &mut SkillActivationProbe,
+        frame: &Path,
+        slot: Option<(Point, f64)>,
+    ) -> AutomationResult<SkillEvidence> {
+        let captured = self
+            .sidecar()
+            .save_stream_frame_png_checked(frame, 0.06, true)
+            .recoverable()?;
+        if !matches!(
+            captured,
+            Ok(crate::screen::StreamFrameSaveOutcome::Saved { .. })
+        ) {
+            return Ok(tracker.observe(None, None, None));
+        }
+        let core = NormRect {
+            x: 0.1,
+            y: 0.1,
+            w: 0.8,
+            h: 0.8,
+        };
+        let luma = self
+            .sidecar()
+            .read_region_luma(Some(frame), core)
+            .recoverable()?
+            .ok();
+        if !luma.is_some_and(|value| value >= 12.0) {
+            return Ok(tracker.observe(luma, None, None));
+        }
+        let menu = self
+            .sidecar()
+            .find_element_by_name(Some(frame), BATTLE_SCREEN, BATTLE_ACTION_MENU_ELEMENT)
+            .recoverable()?
+            .ok()
+            .map(|m| m.found);
+        let sample = if let (Some(true), Some((pos, pre))) = (menu, slot) {
+            self.sidecar()
+                .read_region_luma(Some(frame), skill_slot_luma_region(pos))
+                .recoverable()?
+                .ok()
+                .map(|post| (pre, post))
+        } else {
+            None
+        };
+        Ok(tracker.observe(luma, menu, sample))
+    }
+
     fn fail_skill_execution(&self, action_label: &str, reason: &str) -> bool {
+        if self.is_cancelled() {
+            return false;
+        }
         let message = format!("{action_label} 执行失败: {reason}");
         self.transition_lifecycle(RunnerLifecycleEvent::Failed {
             message: message.clone(),
         });
         self.emit_warn("Battle", &message);
         false
+    }
+
+    fn finish_skill_animation(&mut self, label: &str) -> AutomationResult<bool> {
+        let wait = self.wait_for_skill_animation_finish("Battle", SKILL_WAIT_TIMEOUT)?;
+        Ok(wait.finish(|| {
+            self.fail_skill_execution(label, "等待攻击按钮超时");
+        }))
     }
 
     fn emit_skill_tap_debug(&self, label: &str, point: Point) {
@@ -108,38 +274,75 @@ impl Runner {
         );
     }
 
-    fn wait_for_skill_activation_start(&mut self) -> AutomationResult<bool> {
+    fn wait_for_skill_activation_start(
+        &mut self,
+        slot: Option<(Point, f64)>,
+    ) -> AutomationResult<SkillPostTapOutcome> {
         if !self.config.verify_skill_activation {
-            return Ok(true);
+            return Ok(SkillPostTapOutcome::ProceedWithoutDialog);
         }
-        self.emit_debug("Battle", "等待战斗菜单隐藏…");
-        Ok(self.wait_for_element_hidden(
-            "Battle",
-            BATTLE_ACTION_MENU_ELEMENT,
-            SKILL_ACTIVATION_START_TIMEOUT,
-            "等待战斗菜单隐藏…",
-            SKILL_ACTIVATION_NOT_OBSERVED_MESSAGE,
-        )?)
+        let dir = tempfile::tempdir()?;
+        let frame = dir.path().join("activation.png");
+        let mut tracker = SkillActivationProbe::default();
+        let start = Instant::now();
+        while !self.is_cancelled() {
+            let evidence = self.skill_evidence(&mut tracker, &frame, slot)?;
+            if let Some(result) = skill_poll_outcome(
+                self.is_cancelled(),
+                evidence.hidden_twice,
+                evidence.menu_visible,
+                evidence.cooldown,
+                start.elapsed() >= SKILL_ACTIVATION_START_TIMEOUT,
+            ) {
+                return Ok(result);
+            }
+            battle_step!(self, "battle.poll_wait", thread::sleep(SKILL_POLL_INTERVAL));
+        }
+        Ok(SkillPostTapOutcome::Cancelled)
     }
 
     fn handle_skill_post_tap(
         &mut self,
         action_label: &str,
         expectation: SkillPostTapExpectation,
-    ) -> AutomationResult<Option<SkillPostTapOutcome>> {
+        slot: Option<(Point, f64)>,
+    ) -> AutomationResult<SkillPostTapOutcome> {
         #[cfg(dev)]
         let _span = battle_span!(self, "battle.skill_response_wait").entered();
         let start = Instant::now();
         let mut tick: u32 = 0;
         let mut logged_template_error = false;
+        let mut tracker = SkillActivationProbe::default();
+        let activation = matches!(expectation, SkillPostTapExpectation::ActivationStart);
+        let needs_evidence = activation || slot.is_some();
+        let dir = needs_evidence.then(tempfile::tempdir).transpose()?;
+        let frame = dir.as_ref().map(|dir| dir.path().join("activation.png"));
         loop {
             if self.is_cancelled() {
-                return Ok(None);
+                return Ok(SkillPostTapOutcome::Cancelled);
             }
 
             let probe_started = Instant::now();
-            let probe_result = self.probe_skill_use_dialog().recoverable()?;
+            let evidence = match frame.as_deref() {
+                Some(path) => self.skill_evidence(&mut tracker, path, slot)?,
+                None => SkillEvidence::default(),
+            };
+            if self.is_cancelled() {
+                return Ok(SkillPostTapOutcome::Cancelled);
+            }
+            if activation && !evidence.lit {
+                if start.elapsed() >= SKILL_ACTIVATION_START_TIMEOUT {
+                    return Ok(SkillPostTapOutcome::NotObserved);
+                }
+                battle_step!(self, "battle.poll_wait", thread::sleep(SKILL_POLL_INTERVAL));
+                continue;
+            }
+            let snapshot = frame.as_deref().filter(|_| evidence.lit);
+            let probe_result = self.probe_skill_use_dialog(snapshot).recoverable()?;
             let probe_elapsed_ms = probe_started.elapsed().as_millis();
+            if self.is_cancelled() {
+                return Ok(SkillPostTapOutcome::Cancelled);
+            }
             match probe_result {
                 Ok((probe, image_path)) => {
                     if let Some(state) = classify_skill_use_dialog_probe(&probe) {
@@ -163,15 +366,24 @@ impl Runner {
                                 let _ = self
                                     .tap_skip_animation_button("技能确认弹窗已使用，跳过该技能");
                                 battle_step!(self, "battle.poll_wait", thread::sleep(ACTION_DELAY));
-                                return Ok(Some(SkillPostTapOutcome::AlreadyUsed));
+                                if self.is_cancelled() {
+                                    return Ok(SkillPostTapOutcome::Cancelled);
+                                }
+                                return Ok(SkillPostTapOutcome::AlreadyUsed);
                             }
                             SkillUseDialogState::Confirm => {
                                 self.emit_debug("Battle", "检测到技能确认弹窗，已点击确认");
                                 if !self.tap_at("Battle", SKILL_USE_CONFIRM_POINT) {
-                                    return Ok(None);
+                                    if self.is_cancelled() {
+                                        return Ok(SkillPostTapOutcome::Cancelled);
+                                    }
+                                    return Err("点击技能确认按钮失败".into());
                                 }
                                 battle_step!(self, "battle.poll_wait", thread::sleep(ACTION_DELAY));
-                                return Ok(Some(SkillPostTapOutcome::Confirmed));
+                                if self.is_cancelled() {
+                                    return Ok(SkillPostTapOutcome::Cancelled);
+                                }
+                                return Ok(SkillPostTapOutcome::Confirmed);
                             }
                         }
                     } else if let Some(err) = probe.error.as_deref() {
@@ -196,24 +408,28 @@ impl Runner {
             }
 
             let expectation_started = Instant::now();
-            let expectation_reached = self.skill_post_tap_expectation_reached(expectation)?;
+            let expectation_reached =
+                self.skill_post_tap_expectation_reached(expectation, evidence.hidden_twice)?;
             let expectation_elapsed_ms = expectation_started.elapsed().as_millis();
-            if expectation_reached {
-                return Ok(Some(SkillPostTapOutcome::ProceedWithoutDialog));
-            }
-
-            if start.elapsed() >= SKILL_ACTIVATION_START_TIMEOUT {
-                self.emit_local_debug(
-                    "Battle",
-                    &format!(
-                        "技能点击后未观察到状态变化: elapsed={}ms, polls={}, lastProbe={}ms, lastExpectation={}ms",
-                        start.elapsed().as_millis(),
-                        tick + 1,
-                        probe_elapsed_ms,
-                        expectation_elapsed_ms
-                    ),
-                );
-                return Ok(None);
+            if let Some(outcome) = skill_poll_outcome(
+                self.is_cancelled(),
+                expectation_reached,
+                evidence.menu_visible,
+                evidence.cooldown,
+                start.elapsed() >= SKILL_ACTIVATION_START_TIMEOUT,
+            ) {
+                if outcome == SkillPostTapOutcome::AlreadyUsed {
+                    self.emit_debug("Battle", &format!("{action_label} 已进入冷却"));
+                } else if outcome == SkillPostTapOutcome::NotObserved {
+                    self.emit_local_debug(
+                        "Battle",
+                        &format!(
+                            "技能点击后未观察到状态变化: elapsed={}ms, polls={}, lastProbe={}ms, lastExpectation={}ms",
+                            start.elapsed().as_millis(), tick + 1, probe_elapsed_ms, expectation_elapsed_ms
+                        ),
+                    );
+                }
+                return Ok(outcome);
             }
             tick += 1;
             if tick % 4 == 1 {
@@ -225,6 +441,7 @@ impl Runner {
 
     fn probe_skill_use_dialog(
         &mut self,
+        snapshot: Option<&Path>,
     ) -> AutomationResult<(SkillUseDialogProbe, Option<PathBuf>)> {
         if self.config.auto_capture_skill_use_probe {
             let image_path = self.capture_skill_use_probe_frame()?;
@@ -238,7 +455,7 @@ impl Runner {
             Ok((probe, Some(image_path)))
         } else {
             let probe = self.sidecar().probe_skill_use_dialog(
-                None,
+                snapshot,
                 SKILL_USE_DIALOG_TEMPLATE,
                 SKILL_USE_DIALOG_REGION,
                 SKILL_USE_DIALOG_THRESHOLD,
@@ -251,14 +468,10 @@ impl Runner {
     fn skill_post_tap_expectation_reached(
         &mut self,
         expectation: SkillPostTapExpectation,
+        hidden_twice: bool,
     ) -> AutomationResult<bool> {
         Ok(match expectation {
-            SkillPostTapExpectation::ActivationStart => self
-                .sidecar()
-                .find_element_by_name(None, BATTLE_SCREEN, BATTLE_ACTION_MENU_ELEMENT)
-                .recoverable()?
-                .map(|matched| !matched.found)
-                .unwrap_or(false),
+            SkillPostTapExpectation::ActivationStart => hidden_twice,
             SkillPostTapExpectation::TargetPicker => self
                 .sidecar()
                 .find_element_by_name(None, BATTLE_SCREEN, SKILL_TARGET_CLOSE_BUTTON_ELEMENT)
@@ -288,6 +501,9 @@ impl Runner {
     ) -> AutomationResult<bool> {
         #[cfg(dev)]
         let _span = battle_span!(self, "battle.order_change").entered();
+        if self.is_cancelled() {
+            return Ok(false);
+        }
         let Some(front_pos) = order_change_slot_position(change.front.as_deref(), 0..3) else {
             self.emit_action(
                 "Order Change 前排目标无效，已跳过",
@@ -316,13 +532,14 @@ impl Runner {
         };
 
         self.emit_debug("Battle", "等待换人框出现");
-        if !self.wait_for_element_visible(
+        if self.wait_for_element_visible(
             "Battle",
             ORDER_CHANGE_CLOSE_BUTTON_ELEMENT,
             SKILL_WAIT_TIMEOUT,
             "等待换人框出现…",
             "等待换人框出现超时",
-        )? {
+        )? != SkillWait::Ready
+        {
             return Ok(false);
         }
 
@@ -345,13 +562,14 @@ impl Runner {
             return Ok(false);
         }
         self.emit_debug("Battle", "等待换人框关闭");
-        if !self.wait_for_element_hidden(
+        if self.wait_for_element_hidden(
             "Battle",
             ORDER_CHANGE_CLOSE_BUTTON_ELEMENT,
             SKILL_WAIT_TIMEOUT,
             "等待换人框关闭…",
             "等待换人框关闭超时",
-        )? {
+        )? != SkillWait::Ready
+        {
             return Ok(false);
         }
         Ok(true)
@@ -380,6 +598,9 @@ impl Runner {
                 "battle.poll_wait",
                 thread::sleep(ORDER_CHANGE_SELECTION_CONFIRM_DELAY)
             );
+            if self.is_cancelled() {
+                return Ok(false);
+            }
 
             let server = self.server;
             match self
@@ -465,7 +686,7 @@ impl Runner {
             return Ok(false);
         }
 
-        Ok(match self.probe_skill_use_dialog().recoverable()? {
+        Ok(match self.probe_skill_use_dialog(None).recoverable()? {
             Ok((probe, image_path)) => match classify_skill_use_dialog_probe(&probe) {
                 Some(SkillUseDialogState::AlreadyUsed) => {
                     self.emit_local_debug(
@@ -589,7 +810,7 @@ impl Runner {
             return self.fail_skill_execution(action_label, "点击技能二次选择失败");
         }
         battle_step!(self, "battle.poll_wait", thread::sleep(ACTION_DELAY));
-        true
+        !self.is_cancelled()
     }
 
     pub(super) fn recover_story_clear_unavailable_skill(

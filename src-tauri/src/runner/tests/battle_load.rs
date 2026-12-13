@@ -259,3 +259,10 @@ fn battle_load_guard_is_not_active_without_a_successful_start_tap() {
         BattleLoadGate::NotWaiting
     );
 }
+
+#[test]
+fn battle_load_timeout_count_extends_default_to_ninety_second_floor() {
+    assert_eq!(battle_load_timeout_count(100), BATTLE_LOAD_MIN_TIMEOUT_POLLS);
+    assert_eq!(battle_load_timeout_count(60), BATTLE_LOAD_MIN_TIMEOUT_POLLS);
+    assert_eq!(battle_load_timeout_count(240), 240);
+}

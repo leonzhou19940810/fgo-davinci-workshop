@@ -22,6 +22,9 @@ struct SimQuest {
     unknown: bool,
 }
 struct Simulation {
+    coordinator: crate::device_operation::DeviceOperationCoordinator,
+    navigation: Option<crate::device_operation::DeviceOperationLease>,
+    in_battle: bool,
     saved: Saved,
     disk: tempfile::TempDir,
     actual: BTreeMap<u32, SimQuest>,
@@ -34,6 +37,8 @@ struct Simulation {
     cancelled: bool,
     cancel_at_entry: bool,
     fail_battle: bool,
+    failed_settlement: Option<u32>,
+    fatal_diagnosis_after: Option<u32>,
     stop_after: bool,
     no_progress: bool,
     disconnect_after_win: bool,
@@ -55,6 +60,7 @@ impl Simulation {
             chapter_name: "奏章Ⅲ".into(),
             quests: (0..count)
                 .map(|n| ChapterClearQuest {
+                    clear_dependencies: Vec::new(),
                     quest_id: 93040401 + n,
                     name: format!("自由关卡{}", n + 1),
                     spot: format!("地点{}", n + 1),
@@ -84,6 +90,9 @@ impl Simulation {
             .collect();
         let saved = new_saved(config, plan, Some("test-device".into()));
         Self {
+            coordinator: Default::default(),
+            navigation: None,
+            in_battle: false,
             saved,
             disk: tempfile::tempdir().unwrap(),
             actual,
@@ -96,6 +105,8 @@ impl Simulation {
             cancelled: false,
             cancel_at_entry: false,
             fail_battle: false,
+            failed_settlement: None,
+            fatal_diagnosis_after: None,
             stop_after: false,
             no_progress: false,
             disconnect_after_win: false,
@@ -152,6 +163,7 @@ impl Port for Simulation {
             return Err("模拟停止".into());
         }
         refresh_counts(&mut saved.workflow);
+        super::workflow::sync_workflow_flags(&mut saved);
         write_json_atomic(
             &self.disk.path().join("state.json"),
             &Some(&saved),
@@ -160,14 +172,31 @@ impl Port for Simulation {
         self.saved = saved;
         Ok(())
     }
-    async fn probe(
-        &mut self,
-        id: u32,
-        _settle: bool,
-    ) -> Result<ChapterQuestObservation, NavError> {
+    fn release_navigation(&mut self) {
+        self.navigation = None;
+    }
+    async fn in_battle(&mut self) -> Result<bool, String> {
+        if self.fatal_diagnosis_after == Some(self.battle_calls) {
+            super::runtime::diagnostic_screen(Err(crate::screen::CvError::TemplateLoad {
+                message: "unreadable template".into(),
+                key: Some("battle/attack".into()),
+                path: Some("/tmp/attack.png".into()),
+            }))?;
+        }
+        Ok(self.in_battle)
+    }
+    async fn probe(&mut self, id: u32, _settle: bool) -> Result<ChapterQuestObservation, NavError> {
+        if self.navigation.is_none() {
+            if self.in_battle().await? && self.battle_calls > 0 {
+                return Err(NavError::InBattle);
+            }
+            self.navigation = Some(self.coordinator.reserve(
+                crate::device_operation::DeviceOperation::NavigateMenus)?);
+        }
         Ok(self.observation(id))
     }
     async fn enter(&mut self, id: u32) -> Result<ChapterQuestObservation, String> {
+        assert!(self.navigation.is_some(), "probe and entry must share ownership");
         if let Some(ap) = self.entered_ap {
             self.actual.get_mut(&id).unwrap().ap = ap;
         }
@@ -190,6 +219,7 @@ impl Port for Simulation {
         config: RunConfig,
         attempt: String,
     ) -> Result<BattleOutcome, String> {
+        self.coordinator.require_idle().expect("battle cannot start under a navigation lease");
         assert_eq!(config.max_mission_runs, Some(1));
         assert!(!config.repeat_mission);
         assert!(!config.use_teapot);
@@ -215,14 +245,439 @@ impl Port for Simulation {
             return Err("模拟结算返回前断线".into());
         }
         Ok(BattleOutcome {
+            returned_to_map: false,
+            reached_settlement: self.failed_settlement.is_some(),
             attempt_id: attempt,
-            finished: !self.fail_battle,
-            completed: if self.fail_battle { 0 } else { 1 },
+            finished: !self.fail_battle && self.failed_settlement.is_none(),
+            completed: self.failed_settlement.unwrap_or(if self.fail_battle { 0 } else { 1 }),
             cancelled: false,
             stop_after: self.stop_after,
             error_message: None,
         })
     }
+}
+
+#[test]
+fn effective_verification_matrix_includes_real_free_story_and_farming_configs() {
+    use crate::commands::automation::{
+        battle::resolve_effective_verify_skill_activation, effective_recognition_settings,
+    };
+    use crate::commands::settings::RecognitionSettings;
+    use crate::models::ProjectRecognitionSettings;
+    let base = Simulation::new(1).saved.config;
+    for global in [false, true] {
+        for project in [None, Some(false), Some(true)] {
+            let settings = effective_recognition_settings(
+                RecognitionSettings {
+                    verify_skill_activation: global,
+                    ..Default::default()
+                },
+                project.map(|v| ProjectRecognitionSettings {
+                    verify_skill_activation: Some(v),
+                    ..Default::default()
+                }),
+            );
+            for (config, expected) in [
+                (base.clone(), project.unwrap_or(global)),
+                (super::workflow::single_battle_config(&base), true),
+                (
+                    super::workflow::single_story_battle_config(&base, false),
+                    true,
+                ),
+                (
+                    super::workflow::single_story_battle_config(&base, true),
+                    true,
+                ),
+            ] {
+                let verify =
+                    resolve_effective_verify_skill_activation(config.chapter_clear, &settings);
+                assert_eq!(verify, expected);
+                use crate::runner::{decide_unavailable_skill_action, SkillUnavailableAction::*};
+                let action =
+                    |attempt| decide_unavailable_skill_action(config.story_clear, attempt, verify);
+                assert_eq!(
+                    action(0),
+                    if config.story_clear {
+                        SkipAndContinue
+                    } else if verify {
+                        RetryTap
+                    } else {
+                        FailBattle
+                    }
+                );
+                assert_eq!(
+                    action(1),
+                    if config.story_clear {
+                        SkipAndContinue
+                    } else {
+                        FailBattle
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn single_manual_skip_does_not_report_a_claim_or_start_a_battle() {
+    let mut sim = Simulation::new(1);
+    sim.saved.workflow.current_quest_id = Some(sim.saved.workflow.quests[0].quest_id);
+    pause(&mut sim.saved, "未确认".into());
+    super::workflow::skip_current(&mut sim.saved).unwrap();
+    sim.resume();
+    sim.execute().await;
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+    assert_eq!(sim.saved.workflow.completed_quests, 0);
+    assert_eq!(sim.saved.workflow.skipped_quests, 1);
+    assert!(!sim.saved.workflow.message.contains("已领取"));
+    assert_eq!((sim.battle_calls, sim.quartz), (0, 12));
+}
+
+#[tokio::test]
+async fn navigation_lease_is_released_on_success_pause_error_and_cancellation() {
+    use crate::device_operation::DeviceOperation;
+    for mode in 0..4 {
+        let mut sim = Simulation::new(2);
+        match mode {
+            1 => sim.actual.values_mut().next().unwrap().unknown = true,
+            2 => sim.entered_ap = Some(20),
+            3 => sim.cancel_at_entry = true,
+            _ => {}
+        }
+        let result = drive(&mut sim).await;
+        assert_eq!(result.is_err(), mode >= 2);
+        assert_eq!(sim.battle_calls, if mode == 0 { 5 } else { 0 });
+        let _next = sim
+            .coordinator
+            .reserve(DeviceOperation::NavigateMenus)
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn failed_battle_diagnosis_survives_reload_and_resume_requires_live_zero_ap() {
+    let mut sim = Simulation::new(1);
+    sim.fail_battle = true;
+    sim.in_battle = true;
+    sim.execute().await;
+    sim.reload();
+    assert!(sim.saved.workflow.paused_in_battle && !sim.saved.workflow.can_safe_retreat_zero_ap);
+    assert!(sim.saved.workflow.message.contains("战斗局内"));
+    sim.resume();
+    sim.execute().await;
+    assert_eq!(sim.battle_calls, 1);
+    assert!(!sim.saved.workflow.can_safe_retreat_zero_ap);
+    sim.in_battle = false;
+    sim.actual.values_mut().next().unwrap().ap = 21;
+    sim.resume();
+    sim.execute().await;
+    assert_eq!(sim.battle_calls, 1);
+    assert!(!sim.saved.workflow.can_safe_retreat_zero_ap);
+}
+
+#[test]
+fn retreat_requires_matching_persisted_free_zero_ap_and_battle_pause_even_with_a_stale_true_flag() {
+    use super::workflow::{safe_retreat_target, skip_current, sync_workflow_flags};
+    let sim = Simulation::new(1);
+    let id = sim.saved.workflow.quests[0].quest_id;
+    let mut saved = sim.saved.clone();
+    saved.workflow.current_quest_id = Some(id);
+    saved.workflow.paused_in_battle = true;
+    saved.attempt_id = Some("original".into());
+    saved.prior = Some(sim.observation(id));
+    pause(&mut saved, "局内".into());
+    let mut old = serde_json::to_value(&saved).unwrap();
+    let w = old["workflow"].as_object_mut().unwrap();
+    w.remove("pausedInBattle");
+    w.remove("canSafeRetreatZeroAp");
+    w.get_mut("quests").unwrap()[0]
+        .as_object_mut()
+        .unwrap()
+        .remove("clearDependencies");
+    let legacy: Saved = serde_json::from_value(old).unwrap();
+    assert_eq!(safe_retreat_target(&legacy), None);
+    assert!(legacy.workflow.quests[0].clear_dependencies.is_empty());
+    for mode in [
+        ChapterClearMode::Free,
+        ChapterClearMode::FreeQueue,
+        ChapterClearMode::StoryList,
+        ChapterClearMode::StoryChapter,
+    ] {
+        for stage in [
+            ChapterClearStage::Paused,
+            ChapterClearStage::Stopped,
+            ChapterClearStage::Interrupted,
+            ChapterClearStage::Battling,
+        ] {
+            for in_battle in [true, false] {
+                for prior in [
+                    None,
+                    Some((id, None)),
+                    Some((id, Some(21))),
+                    Some((id + 1, Some(0))),
+                    Some((id, Some(0))),
+                ] {
+                    let mut candidate = saved.clone();
+                    candidate.workflow.mode = mode;
+                    candidate.workflow.stage = stage;
+                    candidate.workflow.paused_in_battle = in_battle;
+                    candidate.workflow.can_safe_retreat_zero_ap = true;
+                    candidate.prior = prior.map(|(quest_id, ap)| ChapterQuestObservation {
+                        quest_id,
+                        ap,
+                        ..sim.observation(id)
+                    });
+                    let paused_free = stage == ChapterClearStage::Paused
+                        && matches!(mode, ChapterClearMode::Free | ChapterClearMode::FreeQueue);
+                    let allowed = paused_free && in_battle && prior == Some((id, Some(0)));
+                    assert_eq!(safe_retreat_target(&candidate), allowed.then_some(id));
+                    sync_workflow_flags(&mut candidate);
+                    assert!(!candidate.workflow.can_safe_retreat_zero_ap);
+                    assert_eq!(skip_current(&mut candidate).is_ok(), paused_free);
+                }
+            }
+        }
+    }
+    for status in [
+        ChapterClearQuestStatus::Completed,
+        ChapterClearQuestStatus::Skipped,
+    ] {
+        saved.workflow.quests[0].status = status;
+        assert!(skip_current(&mut saved).is_err());
+        assert_eq!(safe_retreat_target(&saved), None);
+    }
+}
+
+#[test]
+fn retreat_authorization_is_live_single_use_and_bound_to_the_original_battle() {
+    use super::{Control, RetreatAuthorization};
+    use super::runtime::{battle_fingerprint, battle_fingerprint_matches, verify_retreat_screen};
+    use crate::device_operation::{AutomationKind, DeviceOperation};
+    use crate::screen::{NormRect, OcrFragment, Screen};
+    let row = |text: &str, x| OcrFragment {
+        text: text.into(),
+        ocr_confidence: 0.98,
+        region: NormRect {
+            x,
+            y: 0.04,
+            w: 0.08,
+            h: 0.03,
+        },
+    };
+    let fp = |name: &str, wave: &str| {
+        battle_fingerprint(&[
+            row(name, 0.12),
+            row("Lv.50", 0.18),
+            row("12,350", 0.20),
+            row(wave, 0.70),
+        ])
+    };
+    let original = fp("魔 神 柱", "BATTLE 1/3").unwrap();
+    assert!(battle_fingerprint_matches(
+        &original,
+        &fp("魔神柱", "battle1/3").unwrap()
+    ));
+    assert!(fp("HP", "1/3").is_none());
+    assert!(fp("等级52", "1/3").is_none());
+    assert!(fp("充能", "1/3").is_none());
+    assert!(fp("开采巨人", "0/0").is_none());
+    assert!(fp("开采巨人", "1/3").is_some());
+    assert!(fp("魔神柱", "BATTLE").is_none());
+    assert!(battle_fingerprint(&[]).is_none());
+    let sim = Simulation::new(1);
+    let mut saved = sim.saved.clone();
+    let id = saved.workflow.quests[0].quest_id;
+    saved.workflow.current_quest_id = Some(id);
+    saved.attempt_id = Some("a".into());
+    saved.prior = Some(sim.observation(id));
+    saved.workflow.paused_in_battle = true;
+    pause(&mut saved, "局内".into());
+    let serial = saved.serial.as_deref();
+    let generation = sim.coordinator.game_generation();
+    let control = || Control {
+        current: Some(saved.clone()),
+        retreat_authorization: Some(RetreatAuthorization {
+            workflow_id: saved.workflow.id.clone(),
+            attempt_id: "a".into(),
+            serial: serial.unwrap().into(),
+            quest_id: id,
+            game_generation: generation,
+            selection_revision: 5,
+            fingerprint: fp("魔神柱", "BATTLE 1/3").unwrap(),
+        }),
+        ..Control::default()
+    };
+    let view = |state: &mut Control, revision, generation| {
+        state.validate_retreat(serial, revision, generation);
+        state.view().unwrap().can_safe_retreat_zero_ap
+    };
+    assert!(!view(&mut control(), 7, generation));
+    let mut live = control();
+    assert!(view(&mut live, 5, generation));
+    let mut disk = serde_json::to_value(&saved).unwrap();
+    disk["workflow"]["canSafeRetreatZeroAp"] = true.into();
+    let mut restarted = Control {
+        current: Some(serde_json::from_value(disk).unwrap()),
+        ..Control::default()
+    };
+    assert!(!view(&mut restarted, 5, generation));
+    for change in 0..7 {
+        let mut state = control();
+        let s = state.current.as_mut().unwrap();
+        match change {
+            0 => s.workflow.id.push('B'),
+            1 => s.attempt_id = Some("b".into()),
+            2 => s.workflow.current_quest_id = Some(id + 1),
+            3 => s.serial = Some("other".into()),
+            4 => s.awaiting_verification = true,
+            5 => s.counted_attempt = s.attempt_id.clone(),
+            _ => s.workflow.stage = ChapterClearStage::Stopped,
+        }
+        assert!(!view(&mut state, 5, generation));
+        assert!(state.retreat_authorization.is_none());
+    }
+    for operation in [
+        DeviceOperation::NavigateMenus,
+        DeviceOperation::Automation(AutomationKind::Battle),
+    ] {
+        drop(sim.coordinator.reserve(operation).unwrap());
+        assert!(!view(&mut control(), 5, sim.coordinator.game_generation()));
+    }
+    let auth = live.retreat_authorization.take().unwrap();
+    assert!(!view(&mut live, 5, generation));
+    let mut clicks = 0;
+    for (screen, device, epoch, observed) in [
+        (Screen::Attack, serial, generation + 1, Some(&original)),
+        (Screen::Battle, serial, generation + 1, None),
+        (
+            Screen::Battle,
+            Some("other"),
+            generation + 1,
+            Some(&original),
+        ),
+        (Screen::Battle, serial, generation + 2, Some(&original)),
+        (
+            Screen::Battle,
+            serial,
+            generation + 1,
+            fp("奇美拉", "BATTLE 1/3").as_ref(),
+        ),
+        (
+            Screen::Battle,
+            serial,
+            generation + 1,
+            fp("魔神柱", "BATTLE 2/3").as_ref(),
+        ),
+    ] {
+        let refusal = verify_retreat_screen(&auth, device, 5, epoch, screen, observed)
+            .map(|_| clicks += 1)
+            .unwrap_err();
+        assert!(refusal.contains("画面已变化"));
+    }
+    verify_retreat_screen(
+        &auth,
+        serial,
+        7,
+        generation + 1,
+        Screen::Battle,
+        Some(&original),
+    )
+    .map(|_| clicks += 1)
+    .unwrap_err();
+    assert_eq!(clicks, 0);
+    verify_retreat_screen(
+        &auth,
+        serial,
+        5,
+        generation + 1,
+        Screen::Battle,
+        Some(&original),
+    )
+    .unwrap();
+}
+
+#[test]
+fn reward_probe_only_skips_verified_intermediate_phases() {
+    use super::runtime::needs_reward_check;
+    let sim = Simulation::new(1);
+    let id = sim.saved.workflow.quests[0].quest_id;
+    let mut prior = sim.observation(id);
+    assert!(!needs_reward_check(true, id, Some(&prior)));
+    assert!(needs_reward_check(false, id, Some(&prior)));
+    assert!(needs_reward_check(true, id + 1, Some(&prior)));
+    assert!(needs_reward_check(true, id, None));
+    prior.progress = Some(1);
+    assert!(needs_reward_check(true, id, Some(&prior)));
+    prior.progress = None;
+    assert!(needs_reward_check(true, id, Some(&prior)));
+}
+
+#[test]
+fn retreat_only_confirms_an_explicit_unambiguous_non_spending_retreat_dialog() {
+    use super::runtime::{retreat_control, RetreatStep::*};
+    use crate::screen::{NormRect, OcrFragment};
+    let row = |text: &str, x, y| OcrFragment {
+        text: text.into(),
+        ocr_confidence: 0.98,
+        region: NormRect {
+            x,
+            y,
+            w: 0.06,
+            h: 0.04,
+        },
+    };
+    let labels = [row("撤退", 0.4, 0.6)];
+    assert_eq!(
+        retreat_control(Retreat, &labels).unwrap().unwrap().1,
+        Confirm
+    );
+    let mut rows = vec![
+        row("是否撤退？", 0.28, 0.34),
+        row("取消", 0.3, 0.72),
+        row("确定", 0.65, 0.72),
+    ];
+    assert_eq!(retreat_control(Confirm, &rows).unwrap().unwrap().1, Return);
+    rows[2].text = "决定".into();
+    assert_eq!(retreat_control(Confirm, &rows).unwrap().unwrap().1, Return);
+    assert_eq!(retreat_control(Confirm, &rows[1..]).unwrap(), None);
+    let mut unrelated = rows[1..].to_vec();
+    unrelated.push(row("撤退", 0.73, 0.16));
+    unrelated.push(row("是否改变设置？", 0.28, 0.34));
+    assert_eq!(retreat_control(Confirm, &unrelated).unwrap(), None);
+    rows[0].ocr_confidence = 0.45;
+    assert_eq!(retreat_control(Confirm, &rows).unwrap(), None);
+    rows[0].ocr_confidence = 0.98;
+    let yes = [
+        row("要从战斗中撤退吗？", 0.3, 0.3),
+        row("否", 0.32, 0.68),
+        row("是", 0.64, 0.68),
+    ];
+    assert_eq!(retreat_control(Confirm, &yes).unwrap().unwrap().1, Return);
+    assert_eq!(retreat_control(Return, &rows).unwrap(), None);
+    rows.push(row("是", 0.60, 0.72));
+    assert_eq!(retreat_control(Confirm, &rows).unwrap(), None);
+    rows.pop();
+    for danger in [
+        "圣晶石",
+        "使用令咒",
+        "续关",
+        "复活",
+        "战斗失败",
+        "行动力回复",
+        "果实",
+    ] {
+        rows.push(row(danger, 0.22, 0.4));
+        for step in [Retreat, Confirm, Return] {
+            assert!(retreat_control(step, &rows).is_err(), "{danger}");
+        }
+        rows.pop();
+    }
+    let closed = [row("已从任务中撤退", 0.3, 0.3), row("关闭", 0.45, 0.7)];
+    assert_eq!(
+        retreat_control(Return, &closed).unwrap().unwrap().1,
+        WaitMap
+    );
+    assert!(retreat_control(WaitMap, &closed).unwrap().is_none());
 }
 
 #[tokio::test]
@@ -290,17 +745,62 @@ async fn failed_battle_resumes_by_reading_progress_before_any_retry() {
     sim.execute().await;
     assert_eq!(sim.battle_calls, 1);
     assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+    assert!(!sim.saved.awaiting_verification);
     sim.fail_battle = false;
-    sim.resume();
-    sim.execute().await;
-    assert_eq!(sim.battle_calls, 1);
-    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+    sim.reload();
     sim.resume();
     sim.execute().await;
     assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
     assert_eq!(sim.battle_calls, 3);
     assert_eq!(sim.quartz, 13);
 }
+#[tokio::test]
+async fn failed_result_exit_preserves_progress_guard_and_counts_each_attempt_once() {
+    for completed in [0, 1] {
+        for advanced in [false, true] {
+            let mut sim = Simulation::new(1);
+            sim.failed_settlement = Some(completed);
+            sim.no_progress = !advanced;
+            sim.execute().await;
+            sim.reload();
+            assert_eq!(sim.saved.workflow.battle_runs, completed);
+            assert!(sim.saved.awaiting_verification);
+            assert!(super::workflow::safe_retreat_target(&sim.saved).is_none());
+            sim.failed_settlement = None;
+            sim.resume();
+            sim.execute().await;
+            if advanced {
+                assert_eq!(sim.saved.workflow.battle_runs, 2);
+                assert_eq!(sim.saved.workflow.quests[0].completed_runs, 2);
+                assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+            } else {
+                assert_eq!(sim.battle_calls, 1);
+                assert_eq!(sim.saved.workflow.battle_runs, completed);
+                assert!(sim.saved.workflow.message.contains("尚未读到首通进度变化"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn fatal_battle_diagnosis_propagates_without_any_subsequent_navigation() {
+    let mut sim = Simulation::new(1);
+    sim.fatal_diagnosis_after = Some(0);
+    let initial = drive(&mut sim).await.unwrap_err();
+    assert!(initial.contains("unreadable template"), "{initial}");
+    assert_eq!(sim.coordinator.game_generation(), 0);
+    assert_eq!(sim.battle_calls, 0);
+    sim.fatal_diagnosis_after = Some(1);
+    sim.fail_battle = true;
+    let err = drive(&mut sim).await.unwrap_err();
+    assert!(err.contains("unreadable template"), "{err}");
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+    assert_eq!(sim.battle_calls, 1);
+    assert_eq!(sim.coordinator.game_generation(), 1);
+    assert!(!sim.saved.workflow.can_safe_retreat_zero_ap);
+    sim.coordinator.require_idle().unwrap();
+}
+
 #[tokio::test]
 async fn disconnected_reward_and_restart_do_not_replay_the_finished_quest() {
     let mut sim = Simulation::new(1);
@@ -358,6 +858,8 @@ fn duplicate_and_stale_completion_cannot_advance_the_queue() {
     sim.saved.workflow.current_quest_id = Some(93040401);
     sim.saved.attempt_id = Some("attempt-a".into());
     let mut outcome = BattleOutcome {
+        returned_to_map: false,
+        reached_settlement: false,
         attempt_id: "old-attempt".into(),
         finished: true,
         completed: 1,
@@ -698,6 +1200,8 @@ mod story_mode_tests {
             assert!(config.story_clear);
             self.battle_calls += 1;
             Ok(BattleOutcome {
+                returned_to_map: false,
+                reached_settlement: false,
                 attempt_id: attempt,
                 finished: !self.fail_battle,
                 completed: if self.fail_battle { 0 } else { 1 },
@@ -861,6 +1365,7 @@ mod story_mode_tests {
                 quartz_total: 3,
                 quests: vec![
                     crate::commands::quest_guide::ChapterClearQuest {
+                        clear_dependencies: Vec::new(),
                         quest_id: 94071002,
                         name: "第1节 Beyond the walls of the world".into(),
                         spot: "Storm Border".into(),
@@ -872,6 +1377,7 @@ mod story_mode_tests {
                         battle_intel: None,
                     },
                     crate::commands::quest_guide::ChapterClearQuest {
+                        clear_dependencies: Vec::new(),
                         quest_id: 94071003,
                         name: "第2节 大碰撞".into(),
                         spot: "Storm Border".into(),
@@ -883,6 +1389,7 @@ mod story_mode_tests {
                         battle_intel: None,
                     },
                     crate::commands::quest_guide::ChapterClearQuest {
+                        clear_dependencies: Vec::new(),
                         quest_id: 94071004,
                         name: "第3节 追求永恒者".into(),
                         spot: "深邃的森林".into(),
@@ -1094,6 +1601,8 @@ mod story_mode_tests {
             self.battle_project_ids.push(config.project_id.clone());
             self.battle_calls += 1;
             Ok(BattleOutcome {
+                returned_to_map: false,
+                reached_settlement: false,
                 attempt_id: attempt,
                 finished: true,
                 completed: 1,
@@ -2061,6 +2570,8 @@ mod free_queue_tests {
             let qid = self.saved.workflow.current_quest_id.unwrap();
             *self.progress.entry(qid).or_default() += 1;
             Ok(BattleOutcome {
+                returned_to_map: false,
+                reached_settlement: false,
                 attempt_id: attempt,
                 finished: true,
                 completed: 1,
@@ -2078,6 +2589,7 @@ mod free_queue_tests {
             quests: items
                 .iter()
                 .map(|&(id, title, spot)| ChapterClearQuest {
+                    clear_dependencies: Vec::new(),
                     quest_id: id,
                     name: title.into(),
                     spot: spot.into(),
@@ -2089,6 +2601,121 @@ mod free_queue_tests {
                     battle_intel: None,
                 })
                 .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn locked_dependencies_and_manual_skip_never_claim_or_block_other_chapters() {
+        for reason in [
+            ChapterClearSkipReason::NotZeroAp,
+            ChapterClearSkipReason::Locked,
+            ChapterClearSkipReason::UserSkipped,
+        ] {
+            let mut plan = mk_plan(
+                305,
+                "亚特兰蒂斯",
+                &[
+                    (1, "正义神殿", "阿斯特赖亚岛"),
+                    (2, "死之祭坛", "塔那托斯岛"),
+                    (3, "独立关", "地点"),
+                ],
+            );
+            plan.quests[1].clear_dependencies = vec![1];
+            let plans = vec![plan, mk_plan(306, "奥林波斯", &[(4, "跨章", "地点")])];
+            let mut sim = QueueSim::new(plans, Default::default(), &HashSet::new(), false);
+            match reason {
+                ChapterClearSkipReason::UserSkipped => {
+                    sim.saved.workflow.current_quest_id = Some(1);
+                    sim.saved.awaiting_verification = true;
+                    sim.saved.prior = Some(sim.obs_for(1).unwrap());
+                    pause(&mut sim.saved, "人工确认".into());
+                    super::super::workflow::skip_current(&mut sim.saved).unwrap();
+                    assert!(!sim.saved.awaiting_verification && sim.saved.prior.is_none());
+                }
+                ChapterClearSkipReason::NotZeroAp => {
+                    sim.behaviors.insert(1, QuestBehavior::NonZeroAp(21));
+                }
+                _ => {
+                    sim.behaviors.insert(1, QuestBehavior::Locked);
+                }
+            }
+            drive(&mut sim).await.unwrap();
+            let w = &sim.saved.workflow;
+            assert_eq!(w.stage, ChapterClearStage::Completed);
+            assert_eq!(w.quests[0].skip_reason, Some(reason));
+            assert_eq!(
+                w.quests[1].skip_reason,
+                Some(ChapterClearSkipReason::Locked)
+            );
+            assert!(w.quests[1].message.contains("正义神殿"));
+            assert!(!sim.probed_ids.contains(&2));
+            assert_eq!(sim.entered_ids, vec![3, 4]);
+            assert_eq!(sim.recorded_claimed, vec![3, 4]);
+            assert_eq!(w.chapters[0].skipped_claimed, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_reprobes_hidden_quest_after_user_skips_then_manually_clears_prerequisite() {
+        for open in [true, false] {
+            let mut plan = mk_plan(
+                305,
+                "亚特兰蒂斯",
+                &[
+                    (1, "正义神殿", "阿斯特赖亚岛"),
+                    (2, "死之祭坛", "塔那托斯岛"),
+                ],
+            );
+            plan.quests[1].clear_dependencies = vec![1];
+            let mut sim = QueueSim::new(vec![plan], Default::default(), &HashSet::new(), false);
+            sim.saved.workflow.current_quest_id = Some(1);
+            pause(&mut sim.saved, "人工确认".into());
+            super::super::workflow::skip_current(&mut sim.saved).unwrap();
+            drive(&mut sim).await.unwrap();
+            assert!(sim.probed_ids.is_empty());
+            assert_eq!(
+                sim.saved.workflow.quests[1].skip_reason,
+                Some(ChapterClearSkipReason::Locked)
+            );
+            if open {
+                sim.behaviors.insert(1, QuestBehavior::AlreadyClaimed);
+            } else {
+                sim.behaviors.insert(2, QuestBehavior::Locked);
+            }
+            assert_eq!(prepare_retry_skipped(&mut sim.saved).unwrap(), 1);
+            drive(&mut sim).await.unwrap();
+            assert_eq!(sim.probed_ids.first(), Some(&2));
+            assert!(!sim.probed_ids.contains(&1));
+            assert_eq!(
+                sim.saved.workflow.quests[0].skip_reason,
+                Some(ChapterClearSkipReason::UserSkipped)
+            );
+            if open {
+                assert_eq!(sim.entered_ids, vec![2]);
+                assert_eq!(sim.recorded_claimed, vec![2]);
+                assert_eq!(
+                    sim.saved.workflow.quests[1].status,
+                    ChapterClearQuestStatus::Completed
+                );
+            } else {
+                assert!(sim.entered_ids.is_empty() && sim.recorded_claimed.is_empty());
+                assert_eq!(
+                    sim.saved.workflow.quests[1].skip_reason,
+                    Some(ChapterClearSkipReason::Locked)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_and_ledger_dependencies_unlock_but_missing_evidence_is_not_a_lock() {
+        for ledger in [HashSet::new(), HashSet::from([1])] {
+            let mut plan = mk_plan(305, "亚特兰蒂斯", &[(1, "前置", "岛"), (2, "隐藏", "岛")]);
+            plan.quests[1].clear_dependencies = vec![1, 99];
+            let mut sim = QueueSim::new(vec![plan], Default::default(), &ledger, false);
+            drive(&mut sim).await.unwrap();
+            assert!(sim.entered_ids.contains(&2));
+            assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
         }
     }
 
@@ -2328,6 +2955,74 @@ mod free_queue_tests {
     }
 
     #[tokio::test]
+    async fn retry_skipped_preserves_counted_attempt_so_resumed_verification_never_double_counts() {
+        let plans = vec![mk_plan(
+            405,
+            "奏章Ⅳ",
+            &[(40501, "跳过关B", "点B"), (40502, "原关A", "点A")],
+        )];
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert(40501, QuestBehavior::ZeroAp { phases: 1 });
+        // Quest A already finished its final phase on the emulator and now shows reward claimed.
+        behaviors.insert(40502, QuestBehavior::AlreadyClaimed);
+        let mut sim = QueueSim::new(plans, behaviors, &HashSet::new(), false);
+        sim.saved.workflow.quests[0].status = ChapterClearQuestStatus::Skipped;
+        sim.saved.workflow.quests[0].skip_reason = Some(ChapterClearSkipReason::NotZeroAp);
+        sim.saved.workflow.quests[1].status = ChapterClearQuestStatus::Running;
+        sim.saved.workflow.quests[1].completed_runs = 1;
+        sim.saved.workflow.battle_runs = 1;
+        sim.saved.workflow.current_quest_id = Some(40502);
+        sim.saved.awaiting_verification = true;
+        sim.saved.attempt_id = Some("att-A".into());
+        sim.saved.counted_attempt = Some("att-A".into());
+        sim.saved.prior = Some(ChapterQuestObservation {
+            quest_id: 40502,
+            title: "原关A".into(),
+            spot: "点A".into(),
+            ap: Some(0),
+            progress: Some(0),
+            total: Some(1),
+            reward_claimed: Some(false),
+            first_clear_crystal: Some(true),
+            evidence: "AP 0".into(),
+        });
+        pause(&mut sim.saved, "等待核验原关A".into());
+
+        // Step 1: Retry skipped quest B; B runs a battle and overwrites `counted_attempt`.
+        assert_eq!(prepare_retry_skipped(&mut sim.saved).unwrap(), 1);
+        drive(&mut sim).await.unwrap();
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        assert_eq!(sim.saved.workflow.quests[0].status, ChapterClearQuestStatus::Completed);
+        assert_eq!(sim.saved.workflow.quests[0].completed_runs, 1);
+        assert_eq!(sim.saved.workflow.quests[1].completed_runs, 1);
+        assert_eq!(sim.saved.workflow.battle_runs, 2);
+        assert_eq!(sim.saved.attempt_id.as_deref(), Some("att-A"));
+        assert_eq!(sim.saved.counted_attempt.as_deref(), Some("att-A"));
+
+        // Step 2: Resume original quest A verification; `att-A` was ALREADY counted, so
+        // verifying A's claimed reward must NOT double-count A or `battle_runs`.
+        sim.saved.workflow.stage = ChapterClearStage::Scanning;
+        drive(&mut sim).await.unwrap();
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+        assert_eq!(sim.saved.workflow.quests[1].status, ChapterClearQuestStatus::Completed);
+        assert_eq!(sim.saved.workflow.quests[1].completed_runs, 1);
+        assert_eq!(sim.saved.workflow.battle_runs, 2);
+
+        // Legacy snapshots without `countedAttempt` must still deserialize cleanly.
+        let legacy: super::super::RetryResumeSnapshot = serde_json::from_value(serde_json::json!({
+            "stage": "paused",
+            "message": "legacy",
+            "currentQuestId": 40502,
+            "pausedByActivityEnd": false,
+            "awaitingVerification": true,
+            "prior": null,
+            "attemptId": "att-A"
+        }))
+        .unwrap();
+        assert_eq!(legacy.counted_attempt, None);
+    }
+
+    #[tokio::test]
     async fn nested_retry_skipped_preserves_inner_verification_and_stopped_retry_restores_stopped_stage() {
         // Round 2 #3: A & B skipped, C paused awaiting_verification.
         // 1st retry enters [A, B]; A skips again, B completes 1 battle & pauses awaiting_verification.
@@ -2489,6 +3184,7 @@ mod free_queue_tests {
                 quests: list
                     .into_iter()
                     .map(|(id, title, spot)| ChapterClearQuest {
+                        clear_dependencies: Vec::new(),
                         quest_id: id,
                         name: title,
                         spot,
@@ -2680,5 +3376,28 @@ mod free_queue_tests {
         let valid: crate::screen::TerminalBannerBadges =
             serde_json::from_value(serde_json::json!({ "badges": [] })).unwrap();
         assert!(valid.badges.is_empty());
+    }
+
+    #[test]
+    fn single_battle_config_enables_skill_retry_and_zero_spending_for_unattended_clear() {
+        let project =
+            crate::commands::projects::new_project("首通队伍".into(), false, Default::default());
+        let mut base = crate::runner::RunConfig::from_project(&project);
+        base.verify_skill_activation = false;
+        base.use_teapot = true;
+        base.use_storm_pod = true;
+        base.repeat_mission = true;
+        let single = super::super::workflow::single_battle_config(&base);
+        assert!(single.chapter_clear);
+        assert!(!single.story_clear);
+        assert!(
+            single.verify_skill_activation,
+            "unattended chapter clearing must enable single-tap retry on dropped Turn-1 skill taps"
+        );
+        assert!(!single.use_teapot);
+        assert!(!single.use_storm_pod);
+        assert!(!single.repeat_mission);
+        assert!(single.ap_recovery_items.is_empty());
+        assert_eq!(single.max_mission_runs, Some(1));
     }
 }
