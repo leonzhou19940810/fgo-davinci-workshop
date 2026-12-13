@@ -627,3 +627,215 @@ def test_real_ppocrv6_reads_all_zero_ap_rows_on_restricted_list_screenshot():
     view = read_cn_story_list(img, mcv._ocr_region, text_recognizer=text_rec)
     assert len(view["rows"]) == 3
     assert [r["ap"] for r in view["rows"]] == [0, 0, 0]
+
+
+def test_white_pure_story_zero_ap_and_low_conf_detector_and_wei_zero_banner():
+    from mash_cv.cn_story_quest import _recognize_ap_digit
+
+    # 1) Real white AP digits on oc2-claimed.png (AP 21, AP 22) and returned.jpg (AP 3)
+    #    must be isolated by the white fallback mask inside _recognize_ap_digit.
+    oc2 = _load(FREE_DATA / "oc2-claimed.png", (1920, 1080))
+    seen_crops: list[np.ndarray] = []
+
+    def fake_white_rec(crops):
+        seen_crops.extend(crops)
+        return ([("21", 0.99)], 0.01)
+
+    val = _recognize_ap_digit(oc2, {"x": 0.632, "y": 0.285, "w": 0.058, "h": 0.055}, fake_white_rec)
+    assert val == 21
+    assert len(seen_crops) == 1
+
+    # 2) Low-confidence detector digit (0.88 < 0.95) must STILL invoke direct
+    #    _recognize_ap_digit (strict >= 0.95) while STILL blocking text-ribbon override.
+    img = _load(INTERLUDE_CN_DATA / "mixed-list.jpg", (1920, 1080))
+    y0, x0 = round(0.335 * 1080), round(0.640 * 1920)
+    img[y0 : y0 + 36, x0 : x0 + 26] = (245, 245, 245)  # bright white pure-story 0
+
+    rec_low = _row_mock_recognizer(
+        {
+            227: [
+                _frag("奏章I 第1节", 0.607, 0.232),
+                _frag("APO", 0.613, 0.335, 0.037, 0.036, conf=0.80),  # dim gray AP
+                _frag("首次通关前消耗AP为0！举办期间 5日", 0.635, 0.380, 0.26, 0.03, conf=0.98),
+            ],
+            790: [],
+        },
+        digit_reply=[_frag("0", 0.638, 0.335, 0.02, 0.036, conf=0.88)],
+    )
+    # Without direct text_recognizer, low-conf digit blocks ribbon override -> None.
+    assert read_cn_story_list(img, rec_low)["rows"][0]["ap"] is None
+    # With strict >= 0.95 direct text_recognizer on the white digit -> 0.
+    assert (
+        read_cn_story_list(
+            img, rec_low, text_recognizer=lambda crops: ([("0", 0.992)], 0.01)
+        )["rows"][0]["ap"]
+        == 0
+    )
+
+    # 3) Banner with 「消耗AP为0」 corroborates APO when tight-crop detector returns empty.
+    rec_wei_banner = _row_mock_recognizer(
+        {
+            227: [
+                _frag("幻想巡游", 0.607, 0.232),
+                _frag("消耗AP", 0.565, 0.335, 0.055, 0.036, conf=0.82),
+                _frag("首次通关前消耗AP为0！举办期间 5日", 0.635, 0.380, 0.26, 0.03, conf=0.98),
+            ],
+            790: [],
+        },
+        digit_reply=[],
+    )
+    assert read_cn_story_list(img, rec_wei_banner)["rows"][0]["ap"] == 0
+
+    # 4) Whole-row OCR missed gray `AP` completely -> fixed AP pill fallback recovers AP0.
+    def rec_pill_rescue(_image, region):
+        if region["w"] < 0.10:
+            return {"fragments": [_frag("AP0", 0.613, 0.335, 0.04, 0.036, conf=0.96)]}
+        row_top = round(region["y"] * 1080)
+        if abs(row_top - 227) < 30:
+            return {"fragments": [_frag("奏章I 第2节", 0.607, 0.232)]}
+        return {"fragments": []}
+
+    assert read_cn_story_list(img, rec_pill_rescue)["rows"][0]["ap"] == 0
+
+
+def test_ap_fallback_never_overrides_conflicting_low_conf_nonzero_evidence():
+    from mash_cv.cn_story_quest import _parse_ap_result
+
+    img = _load(INTERLUDE_CN_DATA / "mixed-list.jpg", (1920, 1080))
+    y0, x0 = round(0.335 * 1080), round(0.640 * 1920)
+    img[y0 : y0 + 36, x0 : x0 + 26] = (245, 245, 245)
+
+    # 1) Whole-row AP40@0.87 + pill AP0@0.96 -> conflict -> must stay None (never 0).
+    def rec_pill_conflict(_image, region):
+        if region["w"] < 0.10:
+            return {"fragments": [_frag("AP0", 0.613, 0.335, 0.04, 0.036, conf=0.96)]}
+        row_top = round(region["y"] * 1080)
+        if abs(row_top - 227) < 30:
+            return {
+                "fragments": [
+                    _frag("奏章I 第3节", 0.607, 0.232),
+                    _frag("AP40", 0.613, 0.335, 0.045, 0.036, conf=0.87),
+                ]
+            }
+        return {"fragments": []}
+
+    assert read_cn_story_list(img, rec_pill_conflict)["rows"][0]["ap"] is None
+    raw_ap40 = [_frag("AP40", 0.613, 0.335, 0.045, 0.036, conf=0.87)]
+    assert _parse_ap_result(img, [], raw_ap40, 227, rec_pill_conflict) == (None, True)
+
+    # 2) APO + primary tight crop 40@0.88 + wide crop 0@0.98 -> conflict -> must stay None.
+    def rec_primary_wide_conflict(_image, region):
+        if abs(region["x"] - 0.632) < 1e-3 and abs(region["w"] - 0.058) < 1e-3:
+            return {"fragments": [_frag("40", 0.642, 0.335, 0.025, 0.036, conf=0.88)]}
+        if region["w"] < 0.15:
+            return {"fragments": [_frag("0", 0.642, 0.335, 0.020, 0.036, conf=0.98)]}
+        row_top = round(region["y"] * 1080)
+        if abs(row_top - 227) < 30:
+            return {
+                "fragments": [
+                    _frag("奏章I 第4节", 0.607, 0.232),
+                    _frag("APO", 0.600, 0.335, 0.037, 0.036, conf=0.95),
+                ]
+            }
+        return {"fragments": []}
+
+    assert read_cn_story_list(img, rec_primary_wide_conflict)["rows"][0]["ap"] is None
+
+    # 3) Same conflicting APO + 40@0.88 + wide 0@0.98 alongside Ooku 「失败时无消耗」 -> must stay None.
+    def rec_conflict_with_ooku_label(_image, region):
+        if abs(region["x"] - 0.632) < 1e-3 and abs(region["w"] - 0.058) < 1e-3:
+            return {"fragments": [_frag("40", 0.642, 0.335, 0.025, 0.036, conf=0.88)]}
+        if region["w"] < 0.15:
+            return {"fragments": [_frag("0", 0.642, 0.335, 0.020, 0.036, conf=0.98)]}
+        row_top = round(region["y"] * 1080)
+        if abs(row_top - 227) < 30:
+            return {
+                "fragments": [
+                    _frag("大奥 房间", 0.607, 0.232),
+                    _frag("消耗 失败时无消耗", 0.590, 0.300, 0.12, 0.028, conf=0.98),
+                    _frag("APO", 0.600, 0.335, 0.037, 0.036, conf=0.95),
+                ]
+            }
+        return {"fragments": []}
+
+    assert read_cn_story_list(img, rec_conflict_with_ooku_label)["rows"][0]["ap"] is None
+
+    # 4) APO + primary 40@0.88 + direct recognizer 0@0.99 -> conflict -> must stay None.
+    rec_direct_conflict = _row_mock_recognizer(
+        {
+            227: [
+                _frag("奏章I 第5节", 0.607, 0.232),
+                _frag("APO", 0.613, 0.335, 0.037, 0.036, conf=0.95),
+            ],
+            790: [],
+        },
+        digit_reply=[_frag("40", 0.638, 0.335, 0.025, 0.036, conf=0.88)],
+    )
+    assert (
+        read_cn_story_list(
+            img,
+            rec_direct_conflict,
+            text_recognizer=lambda crops: ([("0", 0.995)], 0.01),
+        )["rows"][0]["ap"]
+        is None
+    )
+
+    # 5) Consistent low-conf AP0@0.84 corroborated by pill AP0@0.96 -> recovers 0.
+    def rec_consistent_low_zero(_image, region):
+        if region["w"] < 0.10:
+            return {"fragments": [_frag("AP0", 0.613, 0.335, 0.04, 0.036, conf=0.96)]}
+        row_top = round(region["y"] * 1080)
+        if abs(row_top - 227) < 30:
+            return {
+                "fragments": [
+                    _frag("奏章I 第6节", 0.607, 0.232),
+                    _frag("AP0", 0.613, 0.335, 0.04, 0.036, conf=0.84),
+                ]
+            }
+        return {"fragments": []}
+
+    assert read_cn_story_list(img, rec_consistent_low_zero)["rows"][0]["ap"] == 0
+
+    # 6) High-conf bare `AP@0.99` + low-conf split neighbor `40@0.87` + tight crop `0@0.99`
+    #    must detect the split non-zero conflict and return None.
+    rec_split_conflict = _row_mock_recognizer(
+        {
+            227: [
+                _frag("奏章I 第7节", 0.607, 0.232),
+                _frag("AP", 0.613, 0.335, 0.022, 0.036, conf=0.99),
+                _frag("40", 0.638, 0.335, 0.024, 0.036, conf=0.87),
+            ],
+            790: [],
+        },
+        digit_reply=[_frag("0", 0.638, 0.335, 0.020, 0.036, conf=0.99)],
+    )
+    assert read_cn_story_list(img, rec_split_conflict)["rows"][0]["ap"] is None
+
+    # 7) Direct recognizer yellow mask reads low-conf `40@0.88`, then white mask reads `0@0.99`
+    #    must detect conflict across masks and return None.
+    img_both = img.copy()
+    img_both[y0 : y0 + 36, x0 : x0 + 26] = (0, 220, 255)  # yellow pixels
+    img_both[y0 : y0 + 36, x0 + 30 : x0 + 52] = (245, 245, 245)  # white pixels
+    calls = {"n": 0}
+
+    def fake_two_mask_rec(crops):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return ([("40", 0.88)], 0.01)
+        return ([("0", 0.995)], 0.01)
+
+    rec_apo_empty = _row_mock_recognizer(
+        {
+            227: [
+                _frag("奏章I 第8节", 0.607, 0.232),
+                _frag("APO", 0.613, 0.335, 0.037, 0.036, conf=0.96),
+            ],
+            790: [],
+        },
+        digit_reply=[],
+    )
+    assert (
+        read_cn_story_list(img_both, rec_apo_empty, text_recognizer=fake_two_mask_rec)["rows"][0]["ap"]
+        is None
+    )
+    assert calls["n"] == 2

@@ -27,38 +27,100 @@ fn normalize_ap_digits(text: &str) -> String {
         .collect()
 }
 
-pub(super) fn quest_row(fragments: &[OcrFragment], title: &str) -> Option<(Point, Option<u32>)> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ApReading {
+    Missing,
+    Unconfirmed(Vec<u32>),
+    Unique(u32),
+    Conflict,
+}
+
+impl ApReading {
+    pub(super) fn into_option(self) -> Option<u32> {
+        match self {
+            Self::Unique(v) => Some(v),
+            Self::Missing | Self::Unconfirmed(_) | Self::Conflict => None,
+        }
+    }
+
+    pub(super) fn from_sidecar(ap: Option<u32>, conflict: bool, mut observed: Vec<u32>) -> Self {
+        if conflict {
+            return Self::Conflict;
+        }
+        observed.sort_unstable();
+        observed.dedup();
+        if let Some(v) = ap {
+            if observed.iter().any(|&o| o != v) {
+                Self::Conflict
+            } else {
+                Self::Unique(v)
+            }
+        } else {
+            match observed.len() {
+                0 => Self::Missing,
+                1 => Self::Unconfirmed(observed),
+                _ => Self::Conflict,
+            }
+        }
+    }
+}
+
+pub(super) fn merge_free_quest_ap(ocr_ap: ApReading, sidecar_ap: ApReading) -> Option<u32> {
+    match (ocr_ap, sidecar_ap) {
+        (ApReading::Conflict, _) | (_, ApReading::Conflict) => None,
+        (ApReading::Unique(a), ApReading::Unique(b)) => (a == b).then_some(a),
+        (ApReading::Unique(a), ApReading::Unconfirmed(obs))
+        | (ApReading::Unconfirmed(obs), ApReading::Unique(a)) => {
+            obs.iter().all(|&v| v == a).then_some(a)
+        }
+        (ApReading::Unique(a), ApReading::Missing) | (ApReading::Missing, ApReading::Unique(a)) => {
+            Some(a)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn quest_row_reading(
+    fragments: &[OcrFragment],
+    title: &str,
+) -> Option<(Point, ApReading)> {
     let target = normalized(title);
     let row = fragments
         .iter()
         .find(|f| f.ocr_confidence >= 0.90 && normalized(&f.text) == target)?;
-    let cost_line: Vec<_> = fragments
+    let raw_cost_line: Vec<_> = fragments
         .iter()
         .filter(|f| {
-            f.ocr_confidence >= 0.88
-                && f.region.y > row.region.y
-                && f.region.y < row.region.y + 0.16
-                && f.region.x < 0.72
+            f.region.y > row.region.y && f.region.y < row.region.y + 0.16 && f.region.x < 0.72
         })
         .collect();
     let mut values = Vec::new();
-    for f in &cost_line {
+    let mut low_conf_values = Vec::new();
+    for f in &raw_cost_line {
         let text = normalize_ap_digits(&f.text);
         let stripped = text.strip_prefix("消耗").unwrap_or(&text);
         if let Some(rest) = stripped.strip_prefix("AP") {
             let digits_str = rest.strip_prefix(':').unwrap_or(rest);
             if !digits_str.is_empty() {
                 if let Ok(value) = digits_str.parse::<u32>() {
-                    values.push(value);
+                    if f.ocr_confidence >= 0.88 {
+                        values.push(value);
+                    } else {
+                        low_conf_values.push(value);
+                    }
                 }
             } else {
-                for number in &cost_line {
+                for number in &raw_cost_line {
                     if (number.region.y - f.region.y).abs() < 0.025
                         && number.region.x >= f.region.x + f.region.w * 0.65
                         && number.region.x <= f.region.x + f.region.w + 0.045
                     {
                         if let Ok(value) = normalize_ap_digits(&number.text).parse::<u32>() {
-                            values.push(value);
+                            if f.ocr_confidence >= 0.88 && number.ocr_confidence >= 0.88 {
+                                values.push(value);
+                            } else {
+                                low_conf_values.push(value);
+                            }
                         }
                     }
                 }
@@ -67,7 +129,23 @@ pub(super) fn quest_row(fragments: &[OcrFragment], title: &str) -> Option<(Point
     }
     values.sort_unstable();
     values.dedup();
-    let ap = (values.len() == 1).then(|| values[0]);
+    low_conf_values.sort_unstable();
+    low_conf_values.dedup();
+    let ap = match values.as_slice() {
+        [] => match low_conf_values.len() {
+            0 => ApReading::Missing,
+            1 => ApReading::Unconfirmed(low_conf_values),
+            _ => ApReading::Conflict,
+        },
+        [v] => {
+            if low_conf_values.iter().any(|&lv| lv != *v) {
+                ApReading::Conflict
+            } else {
+                ApReading::Unique(*v)
+            }
+        }
+        _ => ApReading::Conflict,
+    };
     Some((
         Point::new(
             row.region.x + row.region.w / 2.,
@@ -75,6 +153,10 @@ pub(super) fn quest_row(fragments: &[OcrFragment], title: &str) -> Option<(Point
         ),
         ap,
     ))
+}
+
+pub(super) fn quest_row(fragments: &[OcrFragment], title: &str) -> Option<(Point, Option<u32>)> {
+    quest_row_reading(fragments, title).map(|(p, ap)| (p, ap.into_option()))
 }
 
 // A discounted yellow zero is sometimes OCR'd as the letter O in "APO", split into
@@ -105,7 +187,10 @@ pub(super) fn ambiguous_ap_digits_region(
     fragments: &[OcrFragment],
     title: &str,
 ) -> Option<NormRect> {
-    if quest_row(fragments, title)?.1.is_some() {
+    if !matches!(
+        quest_row_reading(fragments, title)?.1,
+        ApReading::Missing | ApReading::Unconfirmed(_)
+    ) {
         return None;
     }
     let ap = ambiguous_ap(fragments, title)?;
@@ -126,36 +211,67 @@ pub(super) fn ambiguous_ap_digits_region(
     })
 }
 
+pub(super) fn quest_row_with_numeric_ap_reading(
+    fragments: &[OcrFragment],
+    title: &str,
+    digits: &[OcrFragment],
+) -> Option<(Point, ApReading)> {
+    let original = quest_row_reading(fragments, title)?;
+    let Some(area) = ambiguous_ap_digits_region(fragments, title) else {
+        return Some(original);
+    };
+    let mut values = Vec::new();
+    let mut low_conf_values = match &original.1 {
+        ApReading::Unconfirmed(obs) => obs.clone(),
+        _ => Vec::new(),
+    };
+    for f in digits {
+        let cx = f.region.x + f.region.w / 2.;
+        let cy = f.region.y + f.region.h / 2.;
+        if !(cx >= area.x && cx <= area.x + area.w && cy >= area.y && cy <= area.y + area.h) {
+            continue;
+        }
+        if let Ok(value) = normalize_ap_digits(&f.text).parse::<u32>() {
+            if f.ocr_confidence >= 0.95 {
+                values.push(value);
+            } else {
+                low_conf_values.push(value);
+            }
+        }
+    }
+    values.sort_unstable();
+    values.dedup();
+    low_conf_values.sort_unstable();
+    low_conf_values.dedup();
+    if values.len() > 1 {
+        return Some((original.0, ApReading::Conflict));
+    }
+    if values.is_empty() {
+        let reading = match low_conf_values.len() {
+            0 => ApReading::Missing,
+            1 => ApReading::Unconfirmed(low_conf_values),
+            _ => ApReading::Conflict,
+        };
+        return Some((original.0, reading));
+    }
+    let candidate = values[0];
+    if low_conf_values.iter().any(|&lv| lv != candidate) {
+        return Some((original.0, ApReading::Conflict));
+    }
+    let mut verified = ambiguous_ap(fragments, title)?.clone();
+    verified.text = format!("AP{candidate}");
+    let mut combined = fragments.to_vec();
+    combined.push(verified);
+    quest_row_reading(&combined, title)
+}
+
 pub(super) fn quest_row_with_numeric_ap(
     fragments: &[OcrFragment],
     title: &str,
     digits: &[OcrFragment],
 ) -> Option<(Point, Option<u32>)> {
-    let original = quest_row(fragments, title)?;
-    let Some(area) = ambiguous_ap_digits_region(fragments, title) else {
-        return Some(original);
-    };
-    let mut values: Vec<_> = digits
-        .iter()
-        .filter(|f| {
-            f.ocr_confidence >= 0.95
-                && f.region.x + f.region.w / 2. >= area.x
-                && f.region.x + f.region.w / 2. <= area.x + area.w
-                && f.region.y + f.region.h / 2. >= area.y
-                && f.region.y + f.region.h / 2. <= area.y + area.h
-        })
-        .filter_map(|f| f.text.trim().parse::<u32>().ok())
-        .collect();
-    values.sort_unstable();
-    values.dedup();
-    if values.len() != 1 {
-        return Some(original);
-    }
-    let mut verified = ambiguous_ap(fragments, title)?.clone();
-    verified.text = format!("AP{}", values[0]);
-    let mut combined = fragments.to_vec();
-    combined.push(verified);
-    quest_row(&combined, title)
+    quest_row_with_numeric_ap_reading(fragments, title, digits)
+        .map(|(p, ap)| (p, ap.into_option()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -579,8 +695,101 @@ mod tests {
             frag("22", 0.64, 0.6, 0.02),
         ];
         assert_eq!(quest_row(&rows, "幻想巡游").unwrap().1, Some(0));
+        assert_eq!(
+            quest_row_reading(&rows, "幻想巡游").unwrap().1,
+            ApReading::Unique(0)
+        );
         rows.push(frag("AP22", 0.61, 0.30, 0.05));
         assert_eq!(quest_row(&rows, "幻想巡游").unwrap().1, None);
+        assert_eq!(
+            quest_row_reading(&rows, "幻想巡游").unwrap().1,
+            ApReading::Conflict
+        );
+        // Conflict on either source MUST NOT be overridden by a fallback `Unique(0)`.
+        assert_eq!(
+            merge_free_quest_ap(ApReading::Conflict, ApReading::Unique(0)),
+            None
+        );
+        assert_eq!(
+            merge_free_quest_ap(ApReading::Unique(0), ApReading::Conflict),
+            None
+        );
+        assert_eq!(
+            merge_free_quest_ap(ApReading::Unique(22), ApReading::Unique(0)),
+            None
+        );
+        assert_eq!(
+            merge_free_quest_ap(ApReading::Missing, ApReading::Unique(0)),
+            Some(0)
+        );
+        assert_eq!(
+            merge_free_quest_ap(ApReading::Unique(0), ApReading::Missing),
+            Some(0)
+        );
+        assert_eq!(
+            merge_free_quest_ap(ApReading::Missing, ApReading::Missing),
+            None
+        );
+        // Unconfirmed sub-threshold nonzero evidence on either side blocks a 0 fallback.
+        assert_eq!(
+            merge_free_quest_ap(ApReading::Unique(0), ApReading::Unconfirmed(vec![40])),
+            None
+        );
+        assert_eq!(
+            merge_free_quest_ap(ApReading::Unconfirmed(vec![40]), ApReading::Unique(0)),
+            None
+        );
+        assert_eq!(
+            merge_free_quest_ap(ApReading::Unique(0), ApReading::Unconfirmed(vec![0])),
+            Some(0)
+        );
+        assert_eq!(
+            ApReading::from_sidecar(None, false, vec![40]),
+            ApReading::Unconfirmed(vec![40])
+        );
+        assert_eq!(
+            ApReading::from_sidecar(None, false, vec![40, 0]),
+            ApReading::Conflict
+        );
+    }
+    #[test]
+    fn numeric_ap_reread_flags_conflict_when_low_conf_nonzero_disagrees_with_zero() {
+        let frag = |text: &str, x, y, w, conf| OcrFragment {
+            text: text.into(),
+            region: NormRect { x, y, w, h: 0.032 },
+            ocr_confidence: conf,
+        };
+        let rows = vec![
+            frag("幻想巡游", 0.61, 0.20, 0.15, 0.99),
+            frag("APO", 0.613, 0.292, 0.037, 0.96),
+        ];
+        let conflicting_digits = vec![
+            frag("40", 0.638, 0.292, 0.020, 0.88),
+            frag("0", 0.638, 0.292, 0.016, 0.98),
+        ];
+        assert_eq!(
+            quest_row_with_numeric_ap_reading(&rows, "幻想巡游", &conflicting_digits)
+                .unwrap()
+                .1,
+            ApReading::Conflict
+        );
+        // Low-conf 40 alone stays Unconfirmed([40]), never Missing, so sidecar Unique(0) cannot override it.
+        let low_only = vec![frag("40", 0.638, 0.292, 0.020, 0.88)];
+        let reading = quest_row_with_numeric_ap_reading(&rows, "幻想巡游", &low_only)
+            .unwrap()
+            .1;
+        assert_eq!(reading, ApReading::Unconfirmed(vec![40]));
+        assert_eq!(merge_free_quest_ap(reading, ApReading::Unique(0)), None);
+        // High-conf AP + low-conf split 40@0.87 on row also produces Unconfirmed([40]).
+        let split_low = vec![
+            frag("幻想巡游", 0.61, 0.20, 0.15, 0.99),
+            frag("AP", 0.613, 0.292, 0.022, 0.99),
+            frag("40", 0.638, 0.292, 0.024, 0.87),
+        ];
+        assert_eq!(
+            quest_row_reading(&split_low, "幻想巡游").unwrap().1,
+            ApReading::Unconfirmed(vec![40])
+        );
     }
     #[test]
     fn split_ap_o_and_bare_ap_trigger_numeric_reread_without_guessing_zero() {
@@ -598,6 +807,8 @@ mod tests {
         assert!(ambiguous_ap_digits_region(&rows, "幻想巡游").is_some());
         let digits = vec![frag("0", 0.638, 0.292, 0.016)];
         assert_eq!(quest_row_with_numeric_ap(&rows, "幻想巡游", &digits).unwrap().1, Some(0));
+        let fullwidth = vec![frag("０", 0.638, 0.292, 0.016)];
+        assert_eq!(quest_row_with_numeric_ap(&rows, "幻想巡游", &fullwidth).unwrap().1, Some(0));
         assert_eq!(quest_row_with_numeric_ap(&rows, "幻想巡游", &[]).unwrap().1, None);
     }
     #[test]

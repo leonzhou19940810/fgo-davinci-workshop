@@ -78,3 +78,37 @@ fn success_requires_restart_and_matching_readback_without_starting_capture() {
         .iter()
         .any(|s| s.contains("/capture/live/on") || s.contains("startservice")));
 }
+
+#[test]
+fn prepare_capture_configuration_distinguishes_confirmed_absent_from_transient_read_error() {
+    let absent_err = prepare_capture_configuration(Server::Cn, PACKAGE, &mut |cmd| {
+        if cmd == "dumpsys package com.reqable.android" {
+            Ok(b"versionName=3.3.5\n".to_vec())
+        } else if cmd.contains("id -u") {
+            Ok(b"0\n".to_vec())
+        } else if cmd.contains("MASH_CONFIG_ABSENT") {
+            Ok(encoded_shell_output(b"MASH_CONFIG_ABSENT\n"))
+        } else {
+            panic!("unexpected command: {cmd}");
+        }
+    })
+    .unwrap_err();
+    assert!(absent_err.contains("请先点击环境配置"), "{absent_err}");
+
+    let transient_err = prepare_capture_configuration(Server::Cn, PACKAGE, &mut |cmd| {
+        if cmd == "dumpsys package com.reqable.android" {
+            Ok(b"versionName=3.3.5\n".to_vec())
+        } else if cmd.contains("id -u") {
+            Ok(b"0\n".to_vec())
+        } else if cmd.contains("MASH_CONFIG_ABSENT") {
+            Err("adb transport disconnected".into())
+        } else {
+            panic!("unexpected command: {cmd}");
+        }
+    })
+    .unwrap_err();
+    assert!(
+        transient_err.contains("读取 Reqable 配置失败") && !transient_err.contains("请先点击环境配置"),
+        "{transient_err}"
+    );
+}

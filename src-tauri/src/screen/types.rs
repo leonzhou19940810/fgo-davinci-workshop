@@ -1010,6 +1010,12 @@ pub struct FreeQuestProgress {
     pub total: Option<u32>,
     pub reward_claimed: Option<bool>,
     pub first_clear_crystal: Option<bool>,
+    #[serde(default)]
+    pub ap: Option<u32>,
+    #[serde(default)]
+    pub ap_conflict: bool,
+    #[serde(default)]
+    pub ap_observed: Vec<u32>,
     pub evidence: String,
 }
 

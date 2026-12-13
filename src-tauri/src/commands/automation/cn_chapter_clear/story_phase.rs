@@ -750,10 +750,14 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                             let attempt = uuid::Uuid::new_v4().to_string();
                             saved.attempt_id = Some(attempt.clone());
                             saved.workflow.stage = ChapterClearStage::Battling;
-                            let support_only = row.support_only || row.restricted || direct_battle;
+                            let support_only = row.support_only || direct_battle;
                             saved.workflow.message = if support_only {
                                 format!(
-                                    "「{label}」进入仅限助战/特殊编成剧情战斗，自动编队并按宝具优先打完后继续跳过战后剧情"
+                                    "「{label}」进入仅限助战剧情战斗，自动编队并按宝具优先打完后继续跳过战后剧情"
+                                )
+                            } else if row.restricted {
+                                format!(
+                                    "「{label}」带有编成限制，优先按已配置队伍与助战出击（若为固定剧情助战或特殊编成将自动切换）"
                                 )
                             } else {
                                 format!(
@@ -1119,8 +1123,7 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
                         let attempt = uuid::Uuid::new_v4().to_string();
                         saved.attempt_id = Some(attempt.clone());
                         saved.workflow.stage = ChapterClearStage::Battling;
-                        let support_only =
-                            active_row.support_only || active_row.restricted || direct_battle;
+                        let support_only = active_row.support_only || direct_battle;
                         let override_pid = saved
                             .quest_team_overrides
                             .get(&quest_id)
@@ -1133,7 +1136,11 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
                         let assigned_label = saved.workflow.quests[idx].assigned_team_name.clone();
                         saved.workflow.message = if support_only {
                             format!(
-                                "「{target_title}」进入仅限助战/特殊编成剧情战斗，自动编队并按宝具优先打完后继续跳过战后剧情"
+                                "「{target_title}」进入仅限助战剧情战斗，自动编队并按宝具优先打完后继续跳过战后剧情"
+                            )
+                        } else if active_row.restricted {
+                            format!(
+                                "「{target_title}」带有编成限制，优先按已配置队伍与助战出击（若为固定剧情助战或特殊编成将自动切换）"
                             )
                         } else if let Some(ref team_name) = assigned_label {
                             format!(

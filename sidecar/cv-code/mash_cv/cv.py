@@ -1652,7 +1652,12 @@ def _dispatch_command_inner(action: Optional[str], cmd: dict) -> dict:
             c,
             lambda img: __import__(
                 "mash_cv.cn_free_quest", fromlist=["read_cn_free_quest"]
-            ).read_cn_free_quest(img, c.get("titleRegion", {}), _ocr_region),
+            ).read_cn_free_quest(
+                img,
+                c.get("titleRegion", {}),
+                _ocr_region,
+                getattr(_get_ocr(), "text_recognizer", None),
+            ),
         ),
         "read_cn_story_list": _handle_cn_story_list,
         "find_cn_map_next_marker": lambda c: _with_frame(

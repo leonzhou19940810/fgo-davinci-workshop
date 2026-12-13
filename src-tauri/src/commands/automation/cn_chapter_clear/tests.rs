@@ -940,6 +940,7 @@ mod story_mode_tests {
         inject_scan_error: Option<String>,
         inject_locate_error: Option<String>,
         after_phase_override: Option<Vec<StoryQuestRow>>,
+        last_battle_config: Option<RunConfig>,
     }
 
     impl StorySim {
@@ -979,6 +980,7 @@ mod story_mode_tests {
                 inject_scan_error: None,
                 inject_locate_error: None,
                 after_phase_override: None,
+                last_battle_config: None,
             }
         }
 
@@ -1198,6 +1200,7 @@ mod story_mode_tests {
             assert!(config.ap_recovery_items.is_empty());
             assert!(config.chapter_clear);
             assert!(config.story_clear);
+            self.last_battle_config = Some(config);
             self.battle_calls += 1;
             Ok(BattleOutcome {
                 returned_to_map: false,
@@ -1277,10 +1280,27 @@ mod story_mode_tests {
             vec![make_row("固定编成0AP关", Some(0), 0, 1, false, true)],
             vec![true],
         );
+        sim_restricted.saved.config.support_servant_id = Some(314);
         drive_story_list(&mut sim_restricted).await.unwrap();
         assert_eq!(sim_restricted.saved.workflow.stage, ChapterClearStage::Completed);
         assert_eq!(sim_restricted.battle_calls, 1);
         assert_eq!(sim_restricted.taps, 1);
+        // Restricted badge (`编制需符合要求`) must preserve the user's pinned support servant
+        // (e.g. Koyanskaya) instead of clearing it and falling back to row 1 (e.g. Ibuki).
+        let restricted_cfg = sim_restricted.last_battle_config.as_ref().unwrap();
+        assert!(!restricted_cfg.story_support_only);
+        assert_eq!(restricted_cfg.support_servant_id, Some(314));
+
+        // Explicit `仅限助战可出击` (`support_only = true`) still enables story_support_only mode.
+        let mut support_only_row = make_row("仅限助战0AP关", Some(0), 0, 1, false, true);
+        support_only_row.support_only = true;
+        let mut sim_support_only = StorySim::new(vec![support_only_row], vec![true]);
+        sim_support_only.saved.config.support_servant_id = Some(314);
+        drive_story_list(&mut sim_support_only).await.unwrap();
+        assert_eq!(sim_support_only.saved.workflow.stage, ChapterClearStage::Completed);
+        let sup_cfg = sim_support_only.last_battle_config.as_ref().unwrap();
+        assert!(sup_cfg.story_support_only);
+        assert_eq!(sup_cfg.support_servant_id, None);
     }
 
     #[tokio::test]

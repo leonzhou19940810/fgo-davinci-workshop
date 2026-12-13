@@ -115,23 +115,55 @@ impl Runner {
         &mut self,
         supports: &[SupportRowMatch],
     ) -> AutomationResult<()> {
+        let ocr_fragments: Vec<crate::screen::OcrFragment> =
+            if !self.config.story_support_only && self.server == Server::Cn {
+                self.sidecar()
+                    .ocr_region(
+                        None,
+                        crate::screen::NormRect {
+                            x: 0.08,
+                            y: 0.16,
+                            w: 0.84,
+                            h: 0.78,
+                        },
+                    )
+                    .map(|r| r.fragments)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
         let has_npc_evidence = if self.config.story_support_only {
             true
         } else if self.server == Server::Cn {
-            self.sidecar()
-                .ocr_region(
-                    None,
-                    crate::screen::NormRect {
-                        x: 0.08,
-                        y: 0.16,
-                        w: 0.84,
-                        h: 0.56,
-                    },
-                )
-                .map(|r| has_cn_story_npc_support_evidence(&r.fragments))
-                .unwrap_or(false)
+            has_cn_story_npc_support_evidence(&ocr_fragments)
         } else {
             false
+        };
+        let fallback_rows: Vec<SupportRowMatch> =
+            if self.config.story_clear && has_npc_evidence && supports.is_empty() {
+                let full_list_fallback = self.config.support_full_list_ocr_fallback;
+                self.sidecar()
+                    .find_supports(
+                        None,
+                        "",
+                        &[],
+                        &[],
+                        &[],
+                        false,
+                        false,
+                        full_list_fallback,
+                        true,
+                    )
+                    .recoverable()?
+                    .map(|r| r.supports)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+        let effective_supports = if supports.is_empty() {
+            fallback_rows.as_slice()
+        } else {
+            supports
         };
         if !self.should_defer_support_ocr_release() {
             self.release_support_ocr()?;
@@ -140,12 +172,13 @@ impl Runner {
             self.config.story_clear,
             self.config.story_support_only,
             has_npc_evidence,
-            supports,
+            effective_supports,
+            &ocr_fragments,
         ) {
             StorySupportRefreshTimeoutAction::SelectFirst(tap) => {
                 self.emit(
                     "SupportSelect",
-                    "剧情关卡助战列表不可刷新（已核实固定 NPC 剧情助战），选择已识别的首位助战",
+                    "剧情关卡助战列表不可刷新（已按行核实固定 NPC 剧情助战），选择已确认的 NPC 助战",
                 );
                 if !support_phase!("support.select", self.tap_at("SupportSelect", tap)) {
                     return Ok(());
@@ -438,23 +471,79 @@ pub(crate) enum StorySupportRefreshTimeoutAction {
     Pause(&'static str),
 }
 
+fn is_cn_player_support_marker(f: &crate::screen::OcrFragment) -> bool {
+    if f.ocr_confidence < 0.75 {
+        return false;
+    }
+    let compact = f.text.replace(' ', "");
+    if compact.contains("最后登录")
+        || compact.contains("好友")
+        || compact.contains("关注")
+        || compact.contains("跟随")
+    {
+        return true;
+    }
+    f.region.x >= 0.68
+        && (compact.contains("分钟前")
+            || compact.contains("小时前")
+            || compact.contains("天前")
+            || compact.contains("日前")
+            || compact.contains("秒前")
+            || compact.contains("个月前")
+            || compact.contains("年前"))
+}
+
+fn is_cn_npc_support_marker(f: &crate::screen::OcrFragment) -> bool {
+    if f.ocr_confidence < 0.88 {
+        return false;
+    }
+    let compact = f.text.replace(' ', "");
+    let upper = compact.to_uppercase();
+    upper == "NPC"
+        || compact.contains("剧情助战")
+        || compact.contains("限定助战")
+        || compact.contains("固定助战")
+}
+
+fn row_card_y_bounds(row: &SupportRowMatch) -> (f64, f64) {
+    let extra_top = (0.24 - row.row_region.h).clamp(0.02, 0.155);
+    let default_top = (row.row_region.y - extra_top).max(0.0);
+    let top = row
+        .score_anchor
+        .map(|anchor| (anchor.y - 0.03).max(0.0).min(row.row_region.y - 0.02))
+        .unwrap_or(default_top)
+        .max(0.0);
+    let bottom = (row.row_region.y + row.row_region.h + 0.025).min(1.0);
+    (top, bottom)
+}
+
+fn row_has_verified_npc_identity(
+    row: &SupportRowMatch,
+    fragments: &[crate::screen::OcrFragment],
+) -> bool {
+    let (top, bottom) = row_card_y_bounds(row);
+    let in_row = |f: &crate::screen::OcrFragment| {
+        let cy = f.region.y + f.region.h / 2.0;
+        cy >= top && cy <= bottom
+    };
+    if fragments.iter().any(|f| in_row(f) && is_cn_player_support_marker(f)) {
+        return false;
+    }
+    fragments
+        .iter()
+        .any(|f| in_row(f) && is_cn_npc_support_marker(f))
+}
+
 /// Positive on-screen evidence that the CN SupportSelect list is locked to
 /// story-only fixed NPC supports (not an ordinary friend-support list whose
-/// refresh button transiently timed out).
+/// refresh button transiently timed out, nor a mixed NPC+player list).
 pub(crate) fn has_cn_story_npc_support_evidence(
     fragments: &[crate::screen::OcrFragment],
 ) -> bool {
-    fragments.iter().any(|f| {
-        if f.ocr_confidence < 0.88 {
-            return false;
-        }
-        let compact = f.text.replace(' ', "");
-        let upper = compact.to_uppercase();
-        upper == "NPC"
-            || compact.contains("剧情助战")
-            || compact.contains("限定助战")
-            || compact.contains("固定助战")
-    })
+    if fragments.iter().any(is_cn_player_support_marker) {
+        return false;
+    }
+    fragments.iter().any(is_cn_npc_support_marker)
 }
 
 pub(crate) fn decide_story_support_refresh_timeout(
@@ -462,16 +551,37 @@ pub(crate) fn decide_story_support_refresh_timeout(
     story_support_only: bool,
     has_npc_evidence: bool,
     supports: &[SupportRowMatch],
+    ocr_fragments: &[crate::screen::OcrFragment],
 ) -> StorySupportRefreshTimeoutAction {
     if !story_clear || (!story_support_only && !has_npc_evidence) {
         return StorySupportRefreshTimeoutAction::Pause(
             "刷新按钮仍不可用且未检测到固定 NPC 剧情助战，已安全暂停",
         );
     }
-    match supports.first() {
-        Some(first) => StorySupportRefreshTimeoutAction::SelectFirst(support_row_tap_point(first)),
+    if story_support_only {
+        return match supports.first() {
+            Some(first) => {
+                StorySupportRefreshTimeoutAction::SelectFirst(support_row_tap_point(first))
+            }
+            None => StorySupportRefreshTimeoutAction::Pause(
+                "助战列表不可刷新且未识别到可选助战行，已安全暂停",
+            ),
+        };
+    }
+    if !has_cn_story_npc_support_evidence(ocr_fragments) {
+        return StorySupportRefreshTimeoutAction::Pause(
+            "刷新按钮仍不可用且助战列表存在玩家标识或缺少纯 NPC 证据，已安全暂停",
+        );
+    }
+    match supports
+        .iter()
+        .find(|row| row_has_verified_npc_identity(row, ocr_fragments))
+    {
+        Some(npc_row) => {
+            StorySupportRefreshTimeoutAction::SelectFirst(support_row_tap_point(npc_row))
+        }
         None => StorySupportRefreshTimeoutAction::Pause(
-            "助战列表不可刷新且未识别到可选助战行，已安全暂停",
+            "助战列表不可刷新且未能按行确认固定 NPC 助战，已安全暂停",
         ),
     }
 }
@@ -525,16 +635,27 @@ mod story_support_timeout_tests {
     }
 
     fn frag(text: &str, conf: f64) -> OcrFragment {
+        frag_at(text, conf, 0.2, 0.3)
+    }
+
+    fn frag_at(text: &str, conf: f64, x: f64, y: f64) -> OcrFragment {
         OcrFragment {
             text: text.into(),
             ocr_confidence: conf,
             region: NormRect {
-                x: 0.2,
-                y: 0.3,
+                x,
+                y,
                 w: 0.1,
                 h: 0.05,
             },
         }
+    }
+
+    fn support_row_at(y: f64, h: f64) -> SupportRowMatch {
+        let mut row = sample_support();
+        row.row_region = NormRect { x: 0.05, y, w: 0.90, h };
+        row.tap = Point::new(0.45, y + h / 2.0);
+        row
     }
 
     #[test]
@@ -545,32 +666,76 @@ mod story_support_timeout_tests {
             frag("Lv.90", 0.99),
             frag("助战编队确认", 0.97),
         ]));
+        // Real CN friend rows show 「最后登录」 + relative time (e.g. 「1小时前」) without 「好友」 text.
+        assert!(!has_cn_story_npc_support_evidence(&[
+            frag_at("NPC", 0.96, 0.22, 0.28),
+            frag_at("最后登录", 0.97, 0.65, 0.56),
+            frag_at("伊吹童子", 0.98, 0.28, 0.65),
+        ]));
+        assert!(!has_cn_story_npc_support_evidence(&[
+            frag_at("NPC", 0.96, 0.22, 0.28),
+            frag_at("1小时前", 0.95, 0.77, 0.56),
+        ]));
+        // Mixed NPC + Friend list must NOT be treated as an NPC-only locked list.
+        assert!(!has_cn_story_npc_support_evidence(&[
+            frag("NPC", 0.96),
+            frag("好友", 0.97),
+            frag("伊吹童子", 0.98),
+        ]));
         assert!(matches!(
-            decide_story_support_refresh_timeout(true, false, false, &supports),
+            decide_story_support_refresh_timeout(true, false, false, &supports, &[]),
             StorySupportRefreshTimeoutAction::Pause(_)
         ));
         assert!(matches!(
-            decide_story_support_refresh_timeout(false, false, true, &supports),
+            decide_story_support_refresh_timeout(false, false, true, &supports, &[frag("NPC", 0.95)]),
+            StorySupportRefreshTimeoutAction::Pause(_)
+        ));
+        // Even if has_npc_evidence were true, mixed 「NPC + 最后登录」 in OCR fragments forces Pause.
+        assert!(matches!(
+            decide_story_support_refresh_timeout(
+                true,
+                false,
+                true,
+                &supports,
+                &[
+                    frag_at("NPC", 0.96, 0.22, 0.28),
+                    frag_at("最后登录", 0.95, 0.65, 0.56),
+                ]
+            ),
+            StorySupportRefreshTimeoutAction::Pause(_)
+        ));
+        // Per-row identity verification: NPC badge on row 1 (y=0.28) must NOT authorize tapping
+        // an unrelated row 2 (y=0.64..0.74) that has no NPC marker in its own band.
+        let row2_only = vec![support_row_at(0.64, 0.10)];
+        assert!(matches!(
+            decide_story_support_refresh_timeout(
+                true,
+                false,
+                true,
+                &row2_only,
+                &[frag_at("NPC", 0.96, 0.22, 0.26)]
+            ),
             StorySupportRefreshTimeoutAction::Pause(_)
         ));
     }
 
     #[test]
     fn fixed_npc_story_support_with_positive_evidence_selects_first_identified_row() {
-        let supports = vec![sample_support()];
-        assert!(has_cn_story_npc_support_evidence(&[frag("NPC", 0.95)]));
+        let supports = vec![support_row_at(0.38, 0.10)];
+        let npc_frags = vec![frag_at("NPC", 0.95, 0.22, 0.27)];
+        assert!(has_cn_story_npc_support_evidence(&npc_frags));
         assert!(has_cn_story_npc_support_evidence(&[frag("剧情助战", 0.96)]));
         assert!(matches!(
-            decide_story_support_refresh_timeout(true, false, true, &supports),
+            decide_story_support_refresh_timeout(true, false, true, &supports, &npc_frags),
             StorySupportRefreshTimeoutAction::SelectFirst(_)
         ));
         assert!(matches!(
-            decide_story_support_refresh_timeout(true, true, false, &supports),
+            decide_story_support_refresh_timeout(true, true, false, &supports, &[]),
             StorySupportRefreshTimeoutAction::SelectFirst(_)
         ));
         // Empty support list MUST still pause with zero taps even when NPC evidence exists.
         assert!(matches!(
-            decide_story_support_refresh_timeout(true, true, true, &[]),
+            decide_story_support_refresh_timeout(true, true, true, &[], &npc_frags),
             StorySupportRefreshTimeoutAction::Pause(_)
         ));
     }

@@ -96,3 +96,83 @@ def test_nonsequential_progress_is_unknown():
     result=read_cn_free_quest(img,TITLE,recognize("首次报酬"))
     assert result["progress"] is None
     assert result["total"] is None
+
+
+def test_free_quest_reads_zero_ap_via_direct_digit_recognizer_when_detector_misses():
+    def rec_apo(_img, region):
+        if region["w"] < 0.10:
+            return {"fragments": []}
+        return {
+            "fragments": [
+                {"text": "首次报酬", "ocrConfidence": 0.99, "region": {"x": 0.86, "y": 0.22, "w": 0.07, "h": 0.03}},
+                {"text": "APO", "ocrConfidence": 0.97, "region": {"x": 0.613, "y": 0.292, "w": 0.037, "h": 0.036}},
+            ]
+        }
+
+    # Without text_recognizer, ambiguous APO stays None.
+    assert read_cn_free_quest(frame((1280, 720)), TITLE, rec_apo)["ap"] is None
+    # With strict >= 0.95 direct digit recognizer, 720p yellow 0 resolves to 0.
+    res = read_cn_free_quest(
+        frame((1280, 720)),
+        TITLE,
+        rec_apo,
+        text_recognizer=lambda crops: ([("0", 0.995)], 0.01),
+    )
+    assert res["ap"] == 0
+    assert res["apConflict"] is False
+
+
+def test_free_quest_flags_ap_conflict_and_blocks_zero_override():
+    def rec_conflict(_img, region):
+        if region["w"] < 0.10:
+            return {
+                "fragments": [
+                    {"text": "AP0", "ocrConfidence": 0.96, "region": {"x": 0.613, "y": 0.292, "w": 0.04, "h": 0.036}}
+                ]
+            }
+        return {
+            "fragments": [
+                {"text": "首次报酬", "ocrConfidence": 0.99, "region": {"x": 0.86, "y": 0.22, "w": 0.07, "h": 0.03}},
+                {"text": "AP40", "ocrConfidence": 0.87, "region": {"x": 0.613, "y": 0.292, "w": 0.045, "h": 0.036}},
+            ]
+        }
+
+    res = read_cn_free_quest(frame((1280, 720)), TITLE, rec_conflict)
+    assert res["ap"] is None
+    assert res["apConflict"] is True
+    assert 40 in res["apObserved"]
+
+    # Low-conf AP40@0.87 + sub-threshold pill AP0@0.74 -> apConflict=True and apObserved=[0, 40].
+    def rec_dual_low_conflict(_img, region):
+        if region["w"] < 0.10:
+            return {
+                "fragments": [
+                    {"text": "AP0", "ocrConfidence": 0.74, "region": {"x": 0.613, "y": 0.292, "w": 0.04, "h": 0.036}}
+                ]
+            }
+        return {
+            "fragments": [
+                {"text": "首次报酬", "ocrConfidence": 0.99, "region": {"x": 0.86, "y": 0.22, "w": 0.07, "h": 0.03}},
+                {"text": "AP40", "ocrConfidence": 0.87, "region": {"x": 0.613, "y": 0.292, "w": 0.045, "h": 0.036}},
+            ]
+        }
+
+    res2 = read_cn_free_quest(frame((1280, 720)), TITLE, rec_dual_low_conflict)
+    assert res2["ap"] is None
+    assert res2["apConflict"] is True
+    assert res2["apObserved"] == [0, 40]
+
+    # Single unconfirmed AP40@0.87 with empty pill -> exposes apObserved=[40] so Rust merge cannot accept 0.
+    def rec_single_low_40(_img, region):
+        if region["w"] < 0.10:
+            return {"fragments": []}
+        return {
+            "fragments": [
+                {"text": "首次报酬", "ocrConfidence": 0.99, "region": {"x": 0.86, "y": 0.22, "w": 0.07, "h": 0.03}},
+                {"text": "AP40", "ocrConfidence": 0.87, "region": {"x": 0.613, "y": 0.292, "w": 0.045, "h": 0.036}},
+            ]
+        }
+
+    res3 = read_cn_free_quest(frame((1280, 720)), TITLE, rec_single_low_40)
+    assert res3["ap"] is None
+    assert res3["apObserved"] == [40]

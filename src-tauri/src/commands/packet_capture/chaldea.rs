@@ -96,6 +96,14 @@ impl ChaldeaSyncStore {
             change(&mut state);
         }
     }
+    fn enter_setup_required(&self, generation: u64, message: impl Into<String>) {
+        self.edit(generation, |s| {
+            s.phase = Phase::SetupRequired;
+            s.owns_capture = false;
+            s.message = message.into();
+            s.cancellation = None;
+        });
+    }
     fn commit_if_current<T>(
         &self,
         generation: u64,
@@ -331,24 +339,24 @@ fn synchronize(
     let needs_setup = report.certificate_installed != Some(true);
     let approved = allow_setup || has_consent(app, &target)?;
     let missing_reqable = !report.reqable_installed;
+    let mut ran_setup = false;
     state.edit(generation, |s| {
         s.warnings = report.warnings.clone();
         s.compatibility = Some(report);
     });
     if missing_reqable || (needs_setup && !approved) {
-        state.edit(generation, |s| {
-            s.phase = Phase::SetupRequired;
-            s.message = if missing_reqable {
+        state.enter_setup_required(
+            generation,
+            if missing_reqable {
                 "模拟器尚未安装 Reqable。请先安装官方 Android 版本，再检测并配置。"
             } else {
                 "首次同步需要配置模拟器的抓包证书与仅 FGO 的 VPN。确认后继续。"
-            }
-            .into();
-            s.cancellation = None;
-        });
+            },
+        );
         return Ok(());
     }
     if needs_setup && approved {
+        ran_setup = true;
         state.claim_capture(generation)?;
         state.edit(generation, |s| {
             s.message = "正在配置此模拟器的 Reqable…".into();
@@ -390,30 +398,84 @@ fn synchronize(
     );
     let jar = crate::resolve_scrcpy_jar(app).unwrap_or_default();
     let authorization = app.state::<packet_capture::AuthorizationStore>();
-    let started = match packet_capture::start_capture_preserving_game(
-        target.server,
-        &target.package,
-        &operation.adb_path,
-        Some(&target.serial),
-        &operation.cancellation,
-        &keys,
-        &jar,
-        &authorization,
-        &mut |message| {
-            state.edit(generation, |s| s.message = message.into());
-            announce(app);
-        },
-        &mut |message| operation_log::emit_debug(app, operation_log::DebugSource::App, message),
-    ) {
+    let start_once = || {
+        packet_capture::start_capture_preserving_game(
+            target.server,
+            &target.package,
+            &operation.adb_path,
+            Some(&target.serial),
+            &operation.cancellation,
+            &keys,
+            &jar,
+            &authorization,
+            &mut |message| {
+                state.edit(generation, |s| s.message = message.into());
+                announce(app);
+            },
+            &mut |message| operation_log::emit_debug(app, operation_log::DebugSource::App, message),
+        )
+    };
+    let started = match start_once() {
         Ok(started) => started,
-        Err(error) => {
-            operation.retain_if_stop_unconfirmed(
-                DeviceOperation::StartPacketCapture,
-                &target.serial,
-                &error,
-            );
-            return Err(error.message);
-        }
+        Err(error) => match decide_chaldea_capture_config_recovery(ran_setup, approved, &error) {
+            ChaldeaConfigRecovery::PromptSetup => {
+                operation.cancellation.check()?;
+                state.enter_setup_required(
+                    generation,
+                    "首次同步需要配置模拟器的 Reqable 仅抓所选 FGO 客户端规则。确认后继续。",
+                );
+                return Ok(());
+            }
+            ChaldeaConfigRecovery::AutoConfigureAndRetry => {
+                operation.cancellation.check()?;
+                state.edit(generation, |s| {
+                    s.message = "正在配置此模拟器的 Reqable 仅抓所选 FGO 客户端…".into();
+                });
+                announce(app);
+                let configured = packet_capture::configure(
+                    target.server,
+                    &target.package,
+                    &operation.adb_path,
+                    Some(&target.serial),
+                    &operation.cancellation,
+                )?;
+                operation.cancellation.check()?;
+                crate::storage::write_json_atomic(
+                    &consent_path(app),
+                    &SetupConsent {
+                        server: target.server,
+                        serial: target.serial.clone(),
+                        package: target.package.clone(),
+                    },
+                    "账号同步环境授权",
+                )?;
+                state.edit(generation, |s| {
+                    s.warnings.extend(configured.warnings.clone());
+                    s.message =
+                        "正在启动 Reqable 采集；首次出现 VPN 提示时，请在模拟器内允许连接。".into();
+                });
+                announce(app);
+                match start_once() {
+                    Ok(started) => started,
+                    Err(retry_error) => {
+                        operation.retain_if_stop_unconfirmed(
+                            DeviceOperation::StartPacketCapture,
+                            &target.serial,
+                            &retry_error,
+                        );
+                        return Err(retry_error.message);
+                    }
+                }
+            }
+            ChaldeaConfigRecovery::PropagateError => {
+                operation.retain_if_stop_unconfirmed(
+                    DeviceOperation::StartPacketCapture,
+                    &target.serial,
+                    &error,
+                );
+                return Err(error.message);
+            }
+        },
     };
     operation.cancellation.check()?;
     let capture_generation = started.begin_response_watch(
@@ -579,9 +641,119 @@ pub(crate) async fn cancel_chaldea_sync(app: ProfileApp) -> Result<ChaldeaWorksp
     workspace(&app)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChaldeaConfigRecovery {
+    PromptSetup,
+    AutoConfigureAndRetry,
+    PropagateError,
+}
+
+fn is_capture_config_setup_error(error: &packet_capture::StartCaptureError) -> bool {
+    !error.stop_unconfirmed
+        && (error.message.contains("请先点击环境配置")
+            || error.message.contains("Reqable 未开启 VPN 模式")
+            || error.message.contains("Reqable 应用筛选未覆盖所选客户端")
+            || error.message.contains("Reqable VPN 未覆盖所选客户端"))
+}
+
+fn decide_chaldea_capture_config_recovery(
+    ran_setup: bool,
+    approved: bool,
+    error: &packet_capture::StartCaptureError,
+) -> ChaldeaConfigRecovery {
+    if ran_setup || !is_capture_config_setup_error(error) {
+        return ChaldeaConfigRecovery::PropagateError;
+    }
+    if approved {
+        ChaldeaConfigRecovery::AutoConfigureAndRetry
+    } else {
+        ChaldeaConfigRecovery::PromptSetup
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_reqable_capture_config_recovers_instead_of_trapping_chaldea_sync() {
+        let missing = packet_capture::StartCaptureError {
+            message: "请先点击环境配置，将 Reqable 设置为仅抓所选国服 FGO 客户端".into(),
+            stop_unconfirmed: false,
+        };
+        assert_eq!(
+            decide_chaldea_capture_config_recovery(false, false, &missing),
+            ChaldeaConfigRecovery::PromptSetup
+        );
+        assert_eq!(
+            decide_chaldea_capture_config_recovery(false, true, &missing),
+            ChaldeaConfigRecovery::AutoConfigureAndRetry
+        );
+        // Bounded to one attempt: if setup already ran, propagate instead of looping.
+        assert_eq!(
+            decide_chaldea_capture_config_recovery(true, true, &missing),
+            ChaldeaConfigRecovery::PropagateError
+        );
+        // Confirmed-stopped VpnScope::ExcludesGame also enters the same bounded recovery path.
+        let excludes_game = packet_capture::StartCaptureError {
+            message: "Reqable VPN 未覆盖所选客户端，请重新进行环境配置后重试；抓包已关闭".into(),
+            stop_unconfirmed: false,
+        };
+        assert_eq!(
+            decide_chaldea_capture_config_recovery(false, false, &excludes_game),
+            ChaldeaConfigRecovery::PromptSetup
+        );
+        assert_eq!(
+            decide_chaldea_capture_config_recovery(false, true, &excludes_game),
+            ChaldeaConfigRecovery::AutoConfigureAndRetry
+        );
+        assert_eq!(
+            decide_chaldea_capture_config_recovery(
+                false,
+                true,
+                &packet_capture::StartCaptureError {
+                    message: excludes_game.message.clone(),
+                    stop_unconfirmed: true,
+                }
+            ),
+            ChaldeaConfigRecovery::PropagateError
+        );
+        // Transient config-read error must NOT trigger Reqable stop/rewrite.
+        let transient_read = packet_capture::StartCaptureError {
+            message: "读取 Reqable 配置失败，请确认模拟器连接正常后重试".into(),
+            stop_unconfirmed: false,
+        };
+        assert_eq!(
+            decide_chaldea_capture_config_recovery(false, true, &transient_read),
+            ChaldeaConfigRecovery::PropagateError
+        );
+        // Never treat unconfirmed stop or unrelated errors as setup prompts.
+        let unconfirmed = packet_capture::StartCaptureError {
+            message: missing.message.clone(),
+            stop_unconfirmed: true,
+        };
+        assert_eq!(
+            decide_chaldea_capture_config_recovery(false, false, &unconfirmed),
+            ChaldeaConfigRecovery::PropagateError
+        );
+        let other = packet_capture::StartCaptureError {
+            message: "未能连接 Reqable 控制接口".into(),
+            stop_unconfirmed: false,
+        };
+        assert_eq!(
+            decide_chaldea_capture_config_recovery(false, true, &other),
+            ChaldeaConfigRecovery::PropagateError
+        );
+        // Production enter_setup_required helper must release owns_capture so confirming setup can begin.
+        let store = ChaldeaSyncStore::default();
+        let generation = store.begin(OperationCancellation::default()).unwrap();
+        store.claim_capture(generation).unwrap();
+        assert!(store.0.lock().unwrap().owns_capture);
+        store.enter_setup_required(generation, "需要重新配置");
+        assert_eq!(store.0.lock().unwrap().phase, Phase::SetupRequired);
+        assert!(!store.0.lock().unwrap().owns_capture);
+        assert!(store.begin(OperationCancellation::default()).is_ok());
+    }
 
     #[test]
     fn cancellation_before_capture_claim_cannot_start_device_setup() {

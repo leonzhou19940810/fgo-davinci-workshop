@@ -14,7 +14,10 @@ use super::{ChapterQuestObservation, NavError};
 use crate::adb;
 use crate::commands::automation::{
     cn_bond_workflow,
-    cn_daily::{ambiguous_ap_digits_region, located, quest_row, quest_row_with_numeric_ap},
+    cn_daily::{
+        ambiguous_ap_digits_region, located, merge_free_quest_ap, quest_row, quest_row_reading,
+        quest_row_with_numeric_ap_reading, ApReading,
+    },
     cn_enhancement_entry::{with_cn_menu_linked, with_cn_menu_session, CnMenuSession},
     cn_nav::{
         capture_frame, capture_fresh_frame, dismiss_safe_cn_modal_if_present,
@@ -526,12 +529,19 @@ fn read_free_card(
     view.reward_claimed = progress.reward_claimed;
     view.first_clear_crystal = progress.first_clear_crystal;
     view.evidence = progress.evidence;
-    view.ap = if let Some(area) = ambiguous_ap_digits_region(rows, title) {
+    let ocr_ap = if let Some(area) = ambiguous_ap_digits_region(rows, title) {
         let digits = cv.ocr_region(Some(frame), area)?.fragments;
-        quest_row_with_numeric_ap(rows, title, &digits).and_then(|(_, ap)| ap)
+        quest_row_with_numeric_ap_reading(rows, title, &digits)
+            .map(|(_, ap)| ap)
+            .unwrap_or(ApReading::Missing)
     } else {
-        quest_row(rows, title).and_then(|(_, ap)| ap)
+        quest_row_reading(rows, title)
+            .map(|(_, ap)| ap)
+            .unwrap_or(ApReading::Missing)
     };
+    let sidecar_ap =
+        ApReading::from_sidecar(progress.ap, progress.ap_conflict, progress.ap_observed);
+    view.ap = merge_free_quest_ap(ocr_ap, sidecar_ap);
     Ok(())
 }
 

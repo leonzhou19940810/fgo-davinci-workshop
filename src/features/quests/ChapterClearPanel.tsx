@@ -614,6 +614,12 @@ export function ChapterClearPanel({
       <Badge size="1" color="teal" variant="soft">禁苹果/茶壶/风暴罐</Badge>
     </Flex>
 
+    {!locked && start?.supportPinned === false && (
+      <Text size="1" color="amber" role="status">
+        提示：当前队伍「{start.teamName}」尚未在助战槽指定从者；未指定助战从者时，将按已配置的礼装筛选，未指定礼装时默认选择首位。如需固定好友助战（如杀狐、奥伯龙），请先点「编队出击」在助战槽选定从者。
+      </Text>
+    )}
+
     <Flex gap="3" align="center" wrap="wrap">
       {selectedWorkflow && <>
         <Badge color={resumable ? "amber" : "gray"}>{stageLabels[selectedWorkflow.stage]}</Badge>

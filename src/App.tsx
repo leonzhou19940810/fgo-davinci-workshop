@@ -593,6 +593,7 @@ function App({
                 projectBar={sharedProjectBarProps}
                 chapterClear={activeProject ? {
                   teamName: activeProject.name,
+                  supportPinned: activeProject.supportServantId != null,
                   start: async (chapterId) => invoke<ChapterClearWorkflow>("start_cn_chapter_clear_workflow", { config: await loadFreshChapterConfig(), chapterId }),
                   startQueue: async (options) => invoke<ChapterClearWorkflow>("start_cn_chapter_clear_queue_workflow", {
                     config: await loadFreshChapterConfig(),

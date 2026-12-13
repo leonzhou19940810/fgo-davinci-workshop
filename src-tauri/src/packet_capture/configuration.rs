@@ -37,17 +37,18 @@ pub(super) fn prepare_capture_configuration(
     let info = shell("dumpsys package com.reqable.android")?;
     let version = reqable_version(&info)?;
     let root = find_root(shell)?;
-    let bytes = read_shell_bytes(
-        root,
-        &format!("head -c {} {CONFIG}", MAX_CONFIG_SIZE + 1),
-        shell,
-    )
-    .map_err(|_| {
-        format!(
+    let read = format!(
+        "if test -f {CONFIG}; then head -c {} {CONFIG}; elif test ! -e {CONFIG}; then echo MASH_CONFIG_ABSENT; else exit 1; fi",
+        MAX_CONFIG_SIZE + 1
+    );
+    let bytes = read_shell_bytes(root, &read, shell)
+        .map_err(|_| "读取 Reqable 配置失败，请确认模拟器连接正常后重试".to_string())?;
+    let Some(bytes) = snapshot(bytes)? else {
+        return Err(format!(
             "请先点击环境配置，将 Reqable 设置为仅抓所选{} FGO 客户端",
             target::label(server)
-        )
-    })?;
+        ));
+    };
     let config = parse_config(&bytes)?;
     let mut warnings = capture_warnings(package, &config)?;
     if let Err(error) = super::picture_in_picture::disable(root, shell) {

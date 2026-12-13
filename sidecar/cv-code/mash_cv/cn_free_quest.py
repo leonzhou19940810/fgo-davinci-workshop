@@ -10,10 +10,12 @@ import re
 import cv2
 import numpy as np
 
+from .host.io import read_image
+
 
 @lru_cache(maxsize=4)
 def _template(name):
-    image = cv2.imread(str(Path(__file__).with_name("assets") / "cn_free_quest" / f"{name}.png"))
+    image = read_image(str(Path(__file__).with_name("assets") / "cn_free_quest" / f"{name}.png"))
     if image is None:
         raise ValueError(f"missing free-quest template: {name}")
     return image
@@ -56,9 +58,10 @@ def _progress(image, row_top):
     return sum(states), 3
 
 
-def read_cn_free_quest(image, title_region, recognize):
+def read_cn_free_quest(image, title_region, recognize, text_recognizer=None):
     result = {"progress": None, "total": None, "rewardClaimed": None,
-              "firstClearCrystal": None, "evidence": "未能确认自由关首通状态"}
+              "firstClearCrystal": None, "ap": None, "apConflict": False,
+              "apObserved": [], "evidence": "未能确认自由关首通状态"}
     try:
         cy = float(title_region["y"]) + float(title_region["h"]) / 2
     except (KeyError, TypeError, ValueError):
@@ -77,7 +80,22 @@ def read_cn_free_quest(image, title_region, recognize):
         rect = f["region"]
         y = (rect["y"] + rect["h"]/2) * 1080
         return row_top <= y <= row_top+245
+    row_raw = [f for f in fragments if in_row(f)]
     confident = [f for f in confident if in_row(f)]
+    ap_confident = [f for f in row_raw if f.get("ocrConfidence", 0) >= .88]
+    from .cn_story_quest import _parse_ap_observation
+    ap, ap_conflict, ap_observed = _parse_ap_observation(
+        img,
+        ap_confident,
+        row_raw,
+        row_top,
+        recognize,
+        text_recognizer,
+        is_free_quest=True,
+    )
+    result["ap"] = ap
+    result["apConflict"] = ap_conflict
+    result["apObserved"] = ap_observed
     pending = any(key(f["text"]) == "首次报酬" and f["region"]["x"] > .83 for f in confident)
     acquired = any(key(f["text"]) == "已获取" and f["region"]["x"] > .83 for f in confident)
     completed = any(key(f["text"]) in ("CLEAR", "完成") and .485 <= f["region"]["x"] < .61

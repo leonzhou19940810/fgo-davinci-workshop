@@ -165,6 +165,7 @@ export function chapterPauseActions(workflow: ChapterClearWorkflow) {
 
 export interface ChapterClearStart {
   teamName: string;
+  supportPinned?: boolean;
   start: (chapterId: number) => Promise<ChapterClearWorkflow>;
   startQueue?: (options: {
     chapterIds: number[];
