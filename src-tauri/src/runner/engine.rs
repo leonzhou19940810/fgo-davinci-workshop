@@ -56,7 +56,7 @@ impl Runner {
         }
     }
 
-    fn run_loop(&mut self, support_trace: &mut SupportSearchTrace) -> AutomationResult<()> {
+    pub(super) fn run_loop(&mut self, support_trace: &mut SupportSearchTrace) -> AutomationResult<()> {
         if let Some(host) = self.io.desktop() {
             let cv = host.cv.as_mut().expect("runner sidecar missing");
             if self.interlude.is_some() || self.config.story_clear {
@@ -305,10 +305,6 @@ impl Runner {
                 return Ok(());
             }
 
-            if !self.observe_rank_up_quest_screen(screen) {
-                return Ok(());
-            }
-
             if matches!(screen, Screen::Battle | Screen::Attack)
                 && self.config.maintenance_id.is_some()
                 && self
@@ -336,6 +332,13 @@ impl Runner {
                     support_trace.wait_for_poll(self.clock.as_ref(), POLL_INTERVAL)
                 );
                 continue;
+            }
+
+            // Update RankUpQuest settlement state AFTER the battle-load guard so a
+            // transient loading frame mis-detected as BattleResult* can never arm
+            // `post_result_settlement_seen` before the battle starts.
+            if !self.observe_rank_up_quest_screen(screen) {
+                return Ok(());
             }
 
             // Battle needs an attack-button probe first; other observations
@@ -423,55 +426,93 @@ impl Runner {
                         .begin(self.completed_mission_runs.saturating_add(1), "resumed");
                     self.handle_battle()?;
                 }
-                Screen::Attack => {
-                    unknown_count = 0;
-                    saw_battle_in_story_clear = true;
-                    last_detected_screen = screen;
-                    #[cfg(dev)]
-                    self.battle_trace
-                        .begin(self.completed_mission_runs.saturating_add(1), "resumed");
-                    if self.battle.awaiting_attack_resolution() {
-                        match attack_submission_wait_gate(
-                            self.battle.attack_submission_started_at(),
-                            self.clock.now(),
-                            ATTACK_SUBMISSION_STUCK_TIMEOUT,
+                Screen::Attack => match self.classify_post_result_rank_up_attack() {
+                    PostResultAttackDecision::IgnoreAndProbeCompletion => {
+                        // A final-phase Rank Up Quest skill/NP power-up animation
+                        // right after BattleResultLoot can briefly false-match
+                        // `Attack`. Never run card selection or stuck-attack
+                        // recovery once settlement has already started; probe
+                        // completion buttons instead (bounded to 8 frames).
+                        self.emit_debug(
+                            "RankUpQuest",
+                            "强化任务战后过渡帧忽略瞬时指令卡误判，等待奖励画面稳定…",
+                        );
+                        if matches!(
+                            self.try_continue_rank_up_quest_completion(
+                                Screen::Unknown,
+                                1,
+                                last_detected_screen,
+                                false,
+                            )?,
+                            RankUpCompletionStep::Stopped
                         ) {
-                            AttackSubmissionWaitGate::TimedOut => {
-                                self.recover_stuck_attack_selection()?;
-                            }
-                            AttackSubmissionWaitGate::Waiting
-                            | AttackSubmissionWaitGate::NotWaiting => {
-                                self.emit("Attack", "已提交本轮选卡，等待攻击动画");
-                            }
+                            return Ok(());
                         }
-                    } else {
-                        self.transition_battle_flow(BattleFlowEvent::AttackScreenDetected);
-                        self.handle_attack()?;
                     }
-                }
+                    PostResultAttackDecision::PauseSafely => {
+                        self.fail_action(
+                            "RankUpQuest",
+                            "强化任务战后画面核对",
+                            "战后结算期间连续识别到指令卡画面，无法确认是否进入新战斗，已安全暂停，请核对游戏画面"
+                                .into(),
+                        );
+                        return Ok(());
+                    }
+                    PostResultAttackDecision::ProceedNormal => {
+                        unknown_count = 0;
+                        saw_battle_in_story_clear = true;
+                        last_detected_screen = screen;
+                        #[cfg(dev)]
+                        self.battle_trace
+                            .begin(self.completed_mission_runs.saturating_add(1), "resumed");
+                        if self.battle.awaiting_attack_resolution() {
+                            match attack_submission_wait_gate(
+                                self.battle.attack_submission_started_at(),
+                                self.clock.now(),
+                                ATTACK_SUBMISSION_STUCK_TIMEOUT,
+                            ) {
+                                AttackSubmissionWaitGate::TimedOut => {
+                                    self.recover_stuck_attack_selection()?;
+                                }
+                                AttackSubmissionWaitGate::Waiting
+                                | AttackSubmissionWaitGate::NotWaiting => {
+                                    self.emit("Attack", "已提交本轮选卡，等待攻击动画");
+                                }
+                            }
+                        } else {
+                            self.transition_battle_flow(BattleFlowEvent::AttackScreenDetected);
+                            self.handle_attack()?;
+                        }
+                    }
+                },
                 Screen::BattleResultBond => {
                     unknown_count = 0;
                     last_detected_screen = screen;
+                    self.transition_battle_flow(BattleFlowEvent::BattleResultObserved);
                     self.handle_battle_result_bond()?;
                 }
                 Screen::BattleResultExp => {
                     unknown_count = 0;
                     last_detected_screen = screen;
+                    self.transition_battle_flow(BattleFlowEvent::BattleResultObserved);
                     self.handle_battle_result_exp()?;
                 }
                 Screen::BattleResultLoot => {
                     unknown_count = 0;
                     last_detected_screen = screen;
+                    self.transition_battle_flow(BattleFlowEvent::BattleResultObserved);
                     self.handle_battle_result_loot()?;
                 }
                 Screen::BattleResultFriendRequest => {
                     unknown_count = 0;
                     last_detected_screen = screen;
+                    self.transition_battle_flow(BattleFlowEvent::BattleResultObserved);
                     self.handle_battle_result_friend_request()?;
                 }
                 Screen::BattleResultContinue => {
                     unknown_count = 0;
                     last_detected_screen = screen;
+                    self.transition_battle_flow(BattleFlowEvent::BattleResultObserved);
                     self.handle_battle_result_continue()?;
                 }
                 Screen::APRecovery => {
@@ -584,20 +625,42 @@ impl Runner {
                         self.save_recognition_failure(&message);
                         return Ok(());
                     }
+                    // Single unified post-result exit for RankUpQuest (covers both
+                    // `InQuest` direct rewards and `AwaitingReturn` post-continue
+                    // transitions). Always runs BEFORE `rank_up_quest_transition_message`
+                    // so every tap passes CN dialog-body safety OCR and the unified cap.
+                    match self.try_continue_rank_up_quest_completion(
+                        screen,
+                        unknown_count,
+                        last_detected_screen,
+                        true,
+                    )? {
+                        RankUpCompletionStep::Stopped => return Ok(()),
+                        RankUpCompletionStep::HandledConfirmed => {
+                            unknown_count = 0;
+                            unknown_since = None;
+                            battle_step!(
+                                self,
+                                "battle.poll_wait",
+                                support_trace.wait_for_poll(self.clock.as_ref(), POLL_INTERVAL)
+                            );
+                            continue;
+                        }
+                        RankUpCompletionStep::HandledFallback => {
+                            battle_step!(
+                                self,
+                                "battle.poll_wait",
+                                support_trace.wait_for_poll(self.clock.as_ref(), POLL_INTERVAL)
+                            );
+                            continue;
+                        }
+                        RankUpCompletionStep::NotHandled => {}
+                    }
                     if let Some(message) = self.rank_up_quest_transition_message() {
                         self.emit(
                             "RankUpQuest",
                             &format!("{message} ({seconds}/{timeout} 秒)"),
                         );
-                        if is_battle_result_screen(last_detected_screen) {
-                            self.emit_debug(
-                                "RankUpQuest",
-                                "返回任务列表时可能被结算弹窗遮挡，尝试点击跳过区域",
-                            );
-                            if self.tap_at("RankUpQuest", BATTLE_RESULT_POPUP_SKIP) {
-                                self.clock.sleep(ACTION_DELAY);
-                            }
-                        }
                         battle_step!(
                             self,
                             "battle.poll_wait",
@@ -614,6 +677,7 @@ impl Runner {
                         &unknown_screen_wait_message(self.server, seconds, timeout),
                     );
                     if self.interlude.is_none()
+                        && !self.rank_up_quest_active()
                         && !self.config.chapter_clear
                         && is_battle_result_screen(last_detected_screen)
                     {

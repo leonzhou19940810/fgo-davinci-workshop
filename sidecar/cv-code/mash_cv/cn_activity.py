@@ -82,43 +82,214 @@ def complete_cost_rows(image, result, read_ocr):
     return result
 
 
-def _verify_high_tier(image, row, match, read_ocr, suffix_pattern=r"VI{0,3}", extend_right=0.0):
+_ROMAN_TIER_RE = re.compile(r"I{1,3}|IV|VI{0,3}")
+_SUFFIX_TOKEN_RE = re.compile(r"[0-9A-Za-z|丨!]{1,6}")
+_GRAND_TITLE_ANY_RE = re.compile(
+    r"^(冠位(钻研战|认定战)[〔\[【]([^〕\]】]+)[〕\]】]([地火水风]?))(.*)$"
+)
+_BRACKET_CLASS_RE = re.compile(r"[〔\[【]([^〕\]】]+)[〕\]】]([地火水风]?)")
+_BRACKET_SEAM_NOISE = {"1", "]", "〕", "】", "|", "丨", "l"}
+_KNOWN_GRAND_CLASSES = {
+    "剑士", "弓兵", "枪兵", "骑兵", "魔术师", "暗匿者", "狂战士",
+    "裁定者", "复仇者", "他人格", "月癌", "降临者", "伪装者", "兽",
+    "EX1", "EX2", "EXTRA", "EXI", "EXII",
+}
+
+
+def _same_row_right_siblings(rows, row_index):
+    row = rows[row_index]
+    r = row["region"]
+    cy = r["y"] + r["h"] / 2
+    siblings = []
+    for index, other in enumerate(rows):
+        if index == row_index or other.get("ocrConfidence", 0) < .85:
+            continue
+        q = other["region"]
+        ocy = q["y"] + q["h"] / 2
+        if abs(ocy - cy) > max(r["h"], q["h"], .02) * .9:
+            continue
+        if not (q["x"] >= r["x"] + .70 * r["w"] and q["x"] <= r["x"] + r["w"] + .08):
+            continue
+        sib_text = unicodedata.normalize("NFKC", other["text"]).replace(" ", "")
+        if _ROMAN_TIER_RE.fullmatch(sib_text) or _SUFFIX_TOKEN_RE.fullmatch(sib_text):
+            siblings.append(index)
+    return siblings
+
+
+def _verify_high_tier(
+    image,
+    row,
+    match,
+    read_ocr,
+    extend_right=0.0,
+    zero_on_empty=True,
+):
     # The wide list recognizer can lose a thin I (VII -> VI) or drop a short
-    # Roman suffix completely (V -> blank). A tighter title crop separates its
-    # suffix into an independent, high-confidence OCR box.
-    # Do not retain an unverified broad suffix: it could select the wrong difficulty.
+    # Roman suffix completely (V/VI -> blank). A tighter title crop separates its
+    # suffix into an independent, high-confidence OCR box (or reads the full
+    # bracketed title + suffix cleanly at 4x).
+    # Always inspect ALL Roman tiers I..VIII plus quest-kind / wrong-class /
+    # merged-bracket tails / malformed tokens so conflicting local evidence is
+    # never ignored.
+    # Returns ("verified", suffix), ("conflict", None), or ("empty", None).
     h, w = image.shape[:2]
     r = row["region"]
+    expected_kind = "钻研战" if "钻研战" in match.group(1) else "认定战"
+    expected_class = match.group(2)
+    expected_elem = match.group(1)[-1] if match.group(1)[-1] in "地火水风" else ""
     candidates = []
+    conflict = False
     # Two small padding variants tolerate detection-box rounding at 720/1080/
-    # 1440p. Any conflicting confident suffix rejects the row instead of guessing.
+    # 1440p. Any conflicting confident suffix, wrong kind/class/element, or
+    # malformed tail token rejects the row instead of guessing.
     for padding in (.3, .25):
         pad = r["h"] * padding
         extra_w = extend_right
-        region = {"x": max(0, r["x"] - pad*h/w), "y": max(0, r["y"] - pad),
-                  "w": min(1.0 - max(0, r["x"] - pad*h/w), r["w"] + 2*pad*h/w + extra_w),
-                  "h": r["h"] + 2*pad}
-        focused = read_ocr(image, region, scale=4*1920/w)
-        matches = []
+        x0 = max(0, r["x"] - pad * h / w)
+        region = {
+            "x": x0,
+            "y": max(0, r["y"] - pad),
+            "w": min(1.0 - x0, r["w"] + 2 * pad * h / w + extra_w),
+            "h": r["h"] + 2 * pad,
+        }
+        right_limit = r["x"] + r["w"] + 2 * pad * h / w + extra_w + .01
+        focused = read_ocr(image, region, scale=4 * 1920 / w)
+        band_parts = []
+        weak_band_parts = []
+        class_right = None
         for part in focused.get("fragments", []):
             text = unicodedata.normalize("NFKC", part["text"]).replace(" ", "")
+            if not text:
+                continue
             box = part["region"]
-            if (re.fullmatch(suffix_pattern, text) and part.get("ocrConfidence", 0) >= .85
-                    and box["x"] >= r["x"] + .75*r["w"]
-                    and box["x"] + box["w"] <= r["x"] + r["w"] + 2*pad*h/w + extra_w
-                    and r["y"] - pad <= box["y"] + box["h"]/2 <= r["y"] + r["h"] + pad):
-                matches.append((text, part["ocrConfidence"]))
-        if len(matches) > 1:
+            cy = box["y"] + box["h"] / 2
+            if not (r["y"] - pad <= cy <= r["y"] + r["h"] + pad):
+                continue
+            conf = part.get("ocrConfidence", 0)
+            if conf >= .50:
+                weak_band_parts.append((text, box, conf))
+            if conf < .85:
+                continue
+            band_parts.append((text, box, conf))
+            if text == expected_class:
+                right_edge = box["x"] + box["w"]
+                class_right = right_edge if class_right is None else max(class_right, right_edge)
+
+        crop_matches = []
+        for text, box, conf in band_parts:
+            full_m = _GRAND_TITLE_ANY_RE.fullmatch(text)
+            if full_m is not None:
+                kind, cls, elem, tail = (
+                    full_m.group(2),
+                    full_m.group(3),
+                    full_m.group(4),
+                    full_m.group(5),
+                )
+                if kind != expected_kind or cls != expected_class or elem != expected_elem:
+                    conflict = True
+                    break
+                if tail:
+                    if _ROMAN_TIER_RE.fullmatch(tail):
+                        crop_matches.append((tail, conf))
+                    else:
+                        conflict = True
+                        break
+                continue
+            # Catch split quest-kind tokens (`认定战`, `认定`, `钻研战`, `钻研`) anywhere on
+            # the same row before accepting any suffix.
+            if ("认定" in text and expected_kind != "认定战") or (
+                "钻研" in text and expected_kind != "钻研战"
+            ):
+                conflict = True
+                break
+            bracket_m = _BRACKET_CLASS_RE.search(text)
+            if bracket_m is not None:
+                cls, elem = bracket_m.group(1), bracket_m.group(2)
+                if cls != expected_class or (elem and elem != expected_elem):
+                    conflict = True
+                    break
+                tail = text[bracket_m.end():]
+                if tail:
+                    if _ROMAN_TIER_RE.fullmatch(tail):
+                        crop_matches.append((tail, conf))
+                    else:
+                        conflict = True
+                        break
+                continue
+            if text in ("冠位", "冠位钻研战", "冠位认定战", "钻研战", "认定战"):
+                continue
+            if text in _KNOWN_GRAND_CLASSES:
+                if text != expected_class:
+                    conflict = True
+                    break
+                continue
+            if text in ("地", "火", "水", "风"):
+                if text != expected_elem:
+                    conflict = True
+                    break
+                continue
+            if text in ("〕", "]", "】", "〔", "[", "【"):
+                continue
+            # On 1080p/1296p crops, the closing bracket `〕` overlapping the right
+            # edge of the split class box (`魔术师`) can be read as a 1-char vertical
+            # glyph (`1` / `|`). Ignore it ONLY when it sits directly on that
+            # closing-bracket seam (`box.x <= class_right + 0.005`) and a Roman
+            # suffix glyph (even slightly below 0.85 on this padding pass) appears
+            # strictly further right in the same crop.
+            if (
+                class_right is not None
+                and text in _BRACKET_SEAM_NOISE
+                and box["x"] <= class_right + .005
+                and box["w"] <= .025
+                and any(
+                    _ROMAN_TIER_RE.fullmatch(other_text) and other_box["x"] > box["x"] + box["w"]
+                    for other_text, other_box, _ in weak_band_parts
+                )
+            ):
+                continue
+            if box["x"] >= r["x"] + .75 * r["w"] and box["x"] + box["w"] <= right_limit:
+                if _ROMAN_TIER_RE.fullmatch(text):
+                    crop_matches.append((text, conf))
+                else:
+                    conflict = True
+                    break
+        if conflict or len(crop_matches) > 1:
             row["ocrConfidence"] = 0
-            return
-        candidates.extend(matches)
+            return "conflict", None
+        candidates.extend(crop_matches)
     if candidates and len({text for text, _ in candidates}) == 1:
         suffix = candidates[0][0]
         confidence = min(conf for _, conf in candidates)
         row["text"] = match.group(1) + suffix
         row["ocrConfidence"] = min(row.get("ocrConfidence", 0), confidence)
-    else:
+        return "verified", suffix
+    if candidates:
         row["ocrConfidence"] = 0
+        return "conflict", None
+    if zero_on_empty:
+        row["ocrConfidence"] = 0
+    return "empty", None
+
+
+def _reconcile_same_row_siblings(rows, row_index, verified_suffix, remove_indices):
+    """Deduplicate identical same-row detached Roman suffixes; reject conflicts."""
+    row = rows[row_index]
+    siblings = _same_row_right_siblings(rows, row_index)
+    if not siblings:
+        return True
+    matching = []
+    for idx in siblings:
+        sib_text = unicodedata.normalize("NFKC", rows[idx]["text"]).replace(" ", "")
+        if verified_suffix is not None and sib_text == verified_suffix:
+            matching.append(idx)
+        else:
+            row["ocrConfidence"] = 0
+            rows[idx]["ocrConfidence"] = 0
+            return False
+    for idx in matching:
+        row["ocrConfidence"] = min(row.get("ocrConfidence", 0), rows[idx].get("ocrConfidence", 0))
+        remove_indices.add(idx)
+    return True
 
 
 def complete_titles(image, result, read_ocr=None, target_title=None):
@@ -129,20 +300,25 @@ def complete_titles(image, result, read_ocr=None, target_title=None):
         else None
     )
     target_high = (
-        re.fullmatch(r"(冠位钻研战[〔\[【]([^〕\]】]+)[〕\]】])(VI{0,3})", target_norm)
+        re.fullmatch(r"(冠位钻研战[〔\[【]([^〕\]】]+)[〕\]】][地火水风]?)(VI{0,3})", target_norm)
         if target_norm
         else None
     )
     target_mid = (
-        re.fullmatch(r"(冠位钻研战[〔\[【]([^〕\]】]+)[〕\]】])(II|III|IV|V)", target_norm)
+        re.fullmatch(r"(冠位钻研战[〔\[【]([^〕\]】]+)[〕\]】][地火水风]?)(II|III|IV|V)", target_norm)
         if target_norm
         else None
     )
+    target_roman = target_mid or target_high
     target_canonical = _canonical(target_norm) if target_norm else None
     verified_target = False
-    for row in result.get("fragments", []):
+    rows = result.get("fragments", [])
+    remove_indices = set()
+    for row_index, row in enumerate(rows):
+        if row_index in remove_indices:
+            continue
         normalized = unicodedata.normalize("NFKC", row["text"]).replace(" ", "")
-        high_tier = re.fullmatch(r"(冠位钻研战[〔\[【]([^〕\]】]+)[〕\]】])VI{0,3}", normalized)
+        high_tier = re.fullmatch(r"(冠位钻研战[〔\[【]([^〕\]】]+)[〕\]】][地火水风]?)VI{0,3}", normalized)
         if high_tier and read_ocr is not None:
             if target_norm is not None and (
                 target_high is None
@@ -150,41 +326,75 @@ def complete_titles(image, result, read_ocr=None, target_title=None):
                 or (verified_target and _canonical(normalized) != target_canonical)
             ):
                 continue
-            _verify_high_tier(image, row, high_tier, read_ocr)
-            if (
-                target_canonical is not None
-                and row.get("ocrConfidence", 0) >= .85
-                and _canonical(row["text"]) == target_canonical
-            ):
-                verified_target = True
+            status, suffix = _verify_high_tier(image, row, high_tier, read_ocr)
+            if status == "verified":
+                if not _reconcile_same_row_siblings(rows, row_index, suffix, remove_indices):
+                    continue
+                if (
+                    target_canonical is not None
+                    and row.get("ocrConfidence", 0) >= .85
+                    and _canonical(row["text"]) == target_canonical
+                ):
+                    verified_target = True
+            elif status == "conflict":
+                for idx in _same_row_right_siblings(rows, row_index):
+                    rows[idx]["ocrConfidence"] = 0
             continue
-        bare_tier = re.fullmatch(r"(冠位钻研战[〔\[【]([^〕\]】]+)[〕\]】])", normalized)
+        bare_tier = re.fullmatch(r"(冠位钻研战[〔\[【]([^〕\]】]+)[〕\]】][地火水风]?)", normalized)
         if not bare_tier:
             continue
-        # When specifically seeking II/III/IV/V and broad OCR dropped the short
-        # Roman suffix after the closing bracket, recheck the right edge at 4x.
-        if (
+        r = row["region"]
+        targeted_bare = (
             read_ocr is not None
-            and target_mid is not None
-            and bare_tier.group(2) == target_mid.group(2)
+            and target_roman is not None
+            and bare_tier.group(2) == target_roman.group(2)
             and not verified_target
-        ):
-            _verify_high_tier(
+        )
+        untargeted_dialog_bare = (
+            read_ocr is not None
+            and target_norm is None
+            and 0.20 <= r["x"] <= 0.65
+            and 0.10 <= r["y"] <= 0.23
+        )
+        # When seeking II..VIII (including VI/VII/VIII!) or checking an untargeted
+        # confirmation-dialog header, recheck the right edge at 4x. Keep
+        # zero_on_empty=False so a genuine Roman I (which OCR drops at 4x too) can
+        # still fall through to the single-stroke pixel detector when no conflict exists.
+        if targeted_bare or untargeted_dialog_bare:
+            status, suffix = _verify_high_tier(
                 image,
                 row,
                 bare_tier,
                 read_ocr,
-                suffix_pattern=r"I{1,3}|IV|VI{0,3}",
-                extend_right=0.06,
+                extend_right=0.08,
+                zero_on_empty=False,
             )
-            if (
-                target_canonical is not None
-                and row.get("ocrConfidence", 0) >= .85
-                and _canonical(row["text"]) == target_canonical
-            ):
-                verified_target = True
+            if status == "verified":
+                if not _reconcile_same_row_siblings(rows, row_index, suffix, remove_indices):
+                    continue
+                if (
+                    target_canonical is not None
+                    and row.get("ocrConfidence", 0) >= .85
+                    and _canonical(row["text"]) == target_canonical
+                ):
+                    verified_target = True
+                continue
+            if status == "conflict":
+                for idx in _same_row_right_siblings(rows, row_index):
+                    rows[idx]["ocrConfidence"] = 0
+                continue
+        # Do not guess a single-stroke `Ⅰ` if a same-row right sibling already
+        # carries another high-confidence token.
+        siblings = _same_row_right_siblings(rows, row_index)
+        if siblings:
+            if targeted_bare:
+                sib_texts = [
+                    unicodedata.normalize("NFKC", rows[idx]["text"]).replace(" ", "")
+                    for idx in siblings
+                ]
+                if not (len(sib_texts) == 1 and _ROMAN_TIER_RE.fullmatch(sib_texts[0])):
+                    row["ocrConfidence"] = 0
             continue
-        r = row["region"]
         right, y = round((r["x"] + r["w"]) * w), round(r["y"] * h)
         rh = round(r["h"] * h)
         # DB detection sometimes includes the I even when recognition omits it.
@@ -192,6 +402,8 @@ def complete_titles(image, result, read_ocr=None, target_title=None):
         x = max(0, right - round(1.8 * rh))
         roi = image[y:y+rh, x:right+round(.06*w)]
         if roi.size == 0:
+            if targeted_bare:
+                row["ocrConfidence"] = 0
             continue
         # Downsampling a one-pixel white glyph lowers its peak luminance.
         mask = ((roi.min(axis=2) > 165) &
@@ -202,6 +414,8 @@ def complete_titles(image, result, read_ocr=None, target_title=None):
                    .45*rh < s[3] < 1.05*rh and
                    s[2] <= max(2, .12*s[3]) and s[4] >= .75*s[2]*s[3]]
         if len(strokes) != 1:
+            if targeted_bare:
+                row["ocrConfidence"] = 0
             continue
         px, _, pw, _, _ = strokes[0]
         # I is the last glyph. II/III yield multiple strokes; IV/IX have ink
@@ -209,5 +423,9 @@ def complete_titles(image, result, read_ocr=None, target_title=None):
         if (right-rh <= x+px <= right+rh and
                 not any(s[0] > px+pw and s[3] > .4*rh for s in parts)):
             row["text"] += " Ⅰ"
+        elif targeted_bare:
+            row["ocrConfidence"] = 0
+    if remove_indices:
+        result["fragments"] = [r for i, r in enumerate(rows) if i not in remove_indices]
     result["fullText"] = " ".join(row["text"] for row in result.get("fragments", []))
     return result

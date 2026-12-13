@@ -6,7 +6,9 @@ use super::{
     ResourceDownloadCancelState, RuntimeDownloadInstallResult, RuntimeDownloadProgress,
     RuntimeInstallResult, RuntimeManifest, RUNTIME_DOWNLOAD_PROGRESS_EVENT,
 };
-use crate::commands::download_util::{download_archive_streaming, remove_installed_archive};
+use crate::commands::download_util::{
+    download_archive_from_candidates, remove_installed_archive,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -38,14 +40,14 @@ pub(crate) fn emit_runtime_download_progress(
     .ok();
 }
 
-pub(crate) fn download_runtime_artifact(
+pub(crate) fn download_runtime_artifact_candidates(
     app: &crate::ProfileApp,
     kind: &str,
-    url: &str,
+    urls: &[String],
     destination: &Path,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    download_archive_streaming("runtime", url, destination, cancel, |sample| {
+    download_archive_from_candidates("runtime", urls, destination, cancel, |sample| {
         emit_runtime_download_progress(
             app,
             kind,
@@ -70,29 +72,55 @@ impl RuntimeDownloadContext<'_> {
     fn download_and_install(
         &self,
         kind: &str,
-        url: &str,
+        urls: &[String],
         zip_path: &Path,
     ) -> Result<RuntimeInstallResult, String> {
-        download_runtime_artifact(self.app, kind, url, zip_path, self.cancel)?;
-        ensure_download_not_cancelled(self.cancel)?;
-        emit_runtime_download_progress(self.app, kind, "installing", 0, None, None, None);
-        let installed = match import_runtime_bundle_from_zip_path(
-            zip_path,
-            self.manifest,
-            self.runtime_root,
-            self.platform,
-        ) {
-            Ok(installed) => installed,
-            Err(err) => {
-                if err.contains("sha256 不匹配") {
+        if urls.is_empty() {
+            return Err("缺少 runtime 下载地址".to_string());
+        }
+        let mut last_error = None;
+        for (idx, url) in urls.iter().enumerate() {
+            ensure_download_not_cancelled(self.cancel)?;
+            let single = [url.clone()];
+            if let Err(err) =
+                download_runtime_artifact_candidates(self.app, kind, &single, zip_path, self.cancel)
+            {
+                if self.cancel.load(std::sync::atomic::Ordering::Relaxed) || err == "已取消下载"
+                {
+                    return Err(err);
+                }
+                last_error = Some(err);
+                if idx + 1 < urls.len() {
                     remove_installed_archive(zip_path);
                 }
-                return Err(err);
+                continue;
             }
-        };
-        remove_installed_archive(zip_path);
-        emit_runtime_download_progress(self.app, kind, "installed", 0, None, None, None);
-        Ok(installed)
+            ensure_download_not_cancelled(self.cancel)?;
+            emit_runtime_download_progress(self.app, kind, "installing", 0, None, None, None);
+            match import_runtime_bundle_from_zip_path(
+                zip_path,
+                self.manifest,
+                self.runtime_root,
+                self.platform,
+            ) {
+                Ok(installed) => {
+                    remove_installed_archive(zip_path);
+                    emit_runtime_download_progress(
+                        self.app, kind, "installed", 0, None, None, None,
+                    );
+                    return Ok(installed);
+                }
+                Err(err) => {
+                    if err.contains("sha256 不匹配") {
+                        remove_installed_archive(zip_path);
+                        last_error = Some(err);
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| "下载 runtime 失败".to_string()))
     }
 }
 
@@ -125,9 +153,10 @@ pub(crate) fn download_and_install_runtime_bundles_inner(
             artifact.runtime_version
         );
         let zip_path = downloads_dir.join(filename);
+        let candidate_urls = artifact.candidate_urls();
         installed.push(download.download_and_install(
             "runtime",
-            &artifact.runtime_url,
+            &candidate_urls,
             &zip_path,
         )?);
     }

@@ -38,7 +38,26 @@ pub(crate) struct RuntimeManifest {
 pub(crate) struct RuntimePlatformArtifact {
     pub(crate) runtime_version: String,
     pub(crate) runtime_url: String,
+    #[serde(default)]
+    pub(crate) mirror_urls: Vec<String>,
     pub(crate) runtime_sha256: String,
+}
+
+impl RuntimePlatformArtifact {
+    pub(crate) fn candidate_urls(&self) -> Vec<String> {
+        let mut urls: Vec<String> = self
+            .mirror_urls
+            .iter()
+            .map(|u| u.trim())
+            .filter(|u| !u.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let primary = self.runtime_url.trim();
+        if !primary.is_empty() && !urls.iter().any(|u| u == primary) {
+            urls.push(primary.to_string());
+        }
+        urls
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]

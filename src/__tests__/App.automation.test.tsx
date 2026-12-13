@@ -1,5 +1,5 @@
 
-import { act, screen, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 
 import userEvent from "@testing-library/user-event";
 
@@ -95,7 +95,7 @@ describe("App active project restore", () => {
     const runSettings = await screen.findByRole("button", { name: "运行设置" });
     expect(invoke).toHaveBeenCalledWith("load_command_editor", { projectId: "project-1", advanced: false });
     const home = screen.getByRole("button", { name: "工坊总览" });
-    expect(home).toBeDisabled();
+    await waitFor(() => expect(home).toBeDisabled());
     expect(screen.getByRole("button", { name: "达·芬奇工房" })).toBeDisabled();
     await user.click(home);
     expect(runSettings).toBeDisabled();

@@ -1674,4 +1674,128 @@ mod prop_tests {
             t0 + Duration::from_secs(4)
         ));
     }
+
+    #[test]
+    fn grand_dialog_header_split_into_prefix_and_roman_tier_matches_or_rejects_strictly() {
+        let mut q = quest("grand");
+        q.title = "冠位钻研战〔弓兵〕 Ⅵ".into();
+        q.war = "冠位戴冠战\n弓兵".into();
+        let make_split = |suffix: &str| {
+            vec![
+                OcrFragment {
+                    text: "冠位钻研战〔弓兵]".into(),
+                    region: area(0.356, 0.134, 0.244, 0.059),
+                    ocr_confidence: 0.93,
+                },
+                OcrFragment {
+                    text: suffix.into(),
+                    region: area(0.620, 0.136, 0.025, 0.055),
+                    ocr_confidence: 0.96,
+                },
+                OcrFragment {
+                    text: "AP消耗".into(),
+                    region: area(0.39, 0.36, 0.10, 0.045),
+                    ocr_confidence: 0.98,
+                },
+                OcrFragment {
+                    text: "40".into(),
+                    region: area(0.57, 0.36, 0.04, 0.045),
+                    ocr_confidence: 0.99,
+                },
+                OcrFragment {
+                    text: "风暴罐消耗".into(),
+                    region: area(0.46, 0.49, 0.12, 0.045),
+                    ocr_confidence: 0.98,
+                },
+                OcrFragment {
+                    text: "1".into(),
+                    region: area(0.62, 0.49, 0.02, 0.045),
+                    ocr_confidence: 0.99,
+                },
+                OcrFragment {
+                    text: "风暴罐持有".into(),
+                    region: area(0.46, 0.54, 0.12, 0.045),
+                    ocr_confidence: 0.98,
+                },
+                OcrFragment {
+                    text: "9".into(),
+                    region: area(0.62, 0.54, 0.02, 0.045),
+                    ocr_confidence: 0.99,
+                },
+                OcrFragment {
+                    text: "任务开始".into(),
+                    region: area(0.56, 0.74, 0.18, 0.06),
+                    ocr_confidence: 0.99,
+                },
+            ]
+        };
+
+        // Matching split header (`冠位钻研战〔弓兵]` + `Ⅵ` or `VI`) confirms cleanly.
+        assert!(matches!(cost_checked(&make_split("Ⅵ"), &q, true), Ok(Some(_))));
+        assert!(matches!(cost_checked(&make_split("VI"), &q, true), Ok(Some(_))));
+        // Different valid tier (`Ⅶ`) fails immediately as ConfirmedMismatch.
+        assert!(matches!(
+            cost_checked(&make_split("Ⅶ"), &q, true),
+            Err(CostReadError::ConfirmedMismatch(_))
+        ));
+        // Corrupted suffix (`V1`) stays Unreadable (never mis-confirmed).
+        assert!(matches!(
+            cost_checked(&make_split("V1"), &q, true),
+            Err(CostReadError::Unreadable(_))
+        ));
+
+        // Contradictory full title (`VI`) + detached different suffix (`Ⅶ`) in title_bounds
+        // MUST fail closed as Unreadable and never accept the single `VI` box.
+        let mut contradictory = make_split("Ⅶ");
+        contradictory[0].text = "冠位钻研战〔弓兵〕VI".into();
+        assert!(matches!(
+            cost_checked(&contradictory, &q, true),
+            Err(CostReadError::Unreadable(_))
+        ));
+
+        // Non-adjacent far-apart fragments (`gap > 0.14`) must NOT be glued into a valid title.
+        let mut far_apart = make_split("Ⅵ");
+        far_apart[0].region = area(0.20, 0.134, 0.20, 0.058);
+        far_apart[1].region = area(0.70, 0.134, 0.03, 0.058);
+        assert!(matches!(
+            cost_checked(&far_apart, &q, true),
+            Err(CostReadError::Unreadable(_))
+        ));
+
+        // Detached punctuation/broken-stroke noise (`|` or `!`) next to a complete or
+        // split Grand title MUST NOT be stripped by `canonical()` into a valid VI match.
+        for bad_tail in ["|", "!"] {
+            let mut full_plus_noise = make_split(bad_tail);
+            full_plus_noise[0].text = "冠位钻研战〔弓兵〕VI".into();
+            assert!(
+                matches!(
+                    cost_checked(&full_plus_noise, &q, true),
+                    Err(CostReadError::Unreadable(_))
+                ),
+                "complete title + {bad_tail:?} must be Unreadable"
+            );
+
+            let mut split_plus_noise = make_split(bad_tail);
+            split_plus_noise[0] = OcrFragment {
+                text: "冠位钻研战".into(),
+                region: area(0.35, 0.134, 0.14, 0.058),
+                ocr_confidence: 0.99,
+            };
+            split_plus_noise.insert(
+                1,
+                OcrFragment {
+                    text: "〔弓兵〕VI".into(),
+                    region: area(0.495, 0.134, 0.115, 0.058),
+                    ocr_confidence: 0.99,
+                },
+            );
+            assert!(
+                matches!(
+                    cost_checked(&split_plus_noise, &q, true),
+                    Err(CostReadError::Unreadable(_))
+                ),
+                "split title + {bad_tail:?} must be Unreadable"
+            );
+        }
+    }
 }

@@ -30,16 +30,16 @@ pub(crate) fn emit_asset_download_progress(
     .ok();
 }
 
-pub(crate) fn download_asset_artifact(
+pub(crate) fn download_asset_artifact_candidates(
     app: &crate::ProfileApp,
     kind: &str,
-    url: &str,
+    urls: &[String],
     destination: &Path,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    crate::commands::download_util::download_archive_streaming(
+    crate::commands::download_util::download_archive_from_candidates(
         "素材包",
-        url,
+        urls,
         destination,
         cancel,
         |sample| {
@@ -148,33 +148,58 @@ pub(crate) fn verify_asset_artifact(
 fn download_verified_asset_zip(
     app: &crate::ProfileApp,
     kind: &str,
-    latest_base_url: &str,
+    base_urls: &[String],
     file: &str,
     sha256: &str,
     size: u64,
     downloads_dir: &Path,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
-    let url = join_remote_url(latest_base_url, file);
     let filename = file
         .rsplit('/')
         .next()
         .filter(|value| !value.is_empty())
         .unwrap_or(kind);
     let zip_path = downloads_dir.join(filename);
-    download_asset_artifact(app, kind, &url, &zip_path, cancel)?;
-    if let Err(err) = verify_asset_artifact(&zip_path, sha256, size) {
-        crate::commands::download_util::remove_installed_archive(&zip_path);
-        return Err(err);
+    let candidate_urls: Vec<String> = base_urls
+        .iter()
+        .map(|base| join_remote_url(base, file))
+        .collect();
+    if candidate_urls.is_empty() {
+        return Err("缺少素材包下载地址".to_string());
     }
-    ensure_download_not_cancelled(cancel)?;
-    Ok(zip_path)
+    let mut last_error = None;
+    for (idx, url) in candidate_urls.iter().enumerate() {
+        ensure_download_not_cancelled(cancel)?;
+        let single = [url.clone()];
+        if let Err(err) = download_asset_artifact_candidates(app, kind, &single, &zip_path, cancel) {
+            if cancel.load(Ordering::Relaxed) || err == "已取消下载" {
+                return Err(err);
+            }
+            last_error = Some(err);
+            if idx + 1 < candidate_urls.len() {
+                crate::commands::download_util::remove_installed_archive(&zip_path);
+            }
+            continue;
+        }
+        match verify_asset_artifact(&zip_path, sha256, size) {
+            Ok(()) => {
+                ensure_download_not_cancelled(cancel)?;
+                return Ok(zip_path);
+            }
+            Err(err) => {
+                crate::commands::download_util::remove_installed_archive(&zip_path);
+                last_error = Some(err);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "下载素材包失败".to_string()))
 }
 
 fn apply_asset_patches(
     app: &crate::ProfileApp,
     patches: &[AssetsPatchRelease],
-    latest_base_url: &str,
+    base_urls: &[String],
     downloads_dir: &Path,
     assets_root: &Path,
     cancel: &AtomicBool,
@@ -184,7 +209,7 @@ fn apply_asset_patches(
         let zip_path = download_verified_asset_zip(
             app,
             &kind,
-            latest_base_url,
+            base_urls,
             &patch.file,
             &patch.sha256,
             patch.size,
@@ -209,8 +234,9 @@ pub(crate) fn download_and_install_asset_bundles_inner(
     let assets_root = app_assets_dir(&app);
     cleanup_replaced_asset_trees(&assets_root);
     let local_status = asset_bundle_status_from_root(&assets_root, &app_manifest);
-    let (_latest, remote, latest_base_url, _manifest_url) =
-        fetch_assets_remote_manifest(&app_manifest.latest_url)?;
+    let candidate_latest = app_manifest.candidate_latest_urls();
+    let (_latest, remote, base_urls, _manifest_url) =
+        fetch_assets_remote_manifest_with_mirrors_cancelable(&candidate_latest, &cancel.assets)?;
     let plan = asset_update_plan(
         local_status.current_version,
         local_status.imported_servants && local_status.imported_craft_essences,
@@ -229,7 +255,7 @@ pub(crate) fn download_and_install_asset_bundles_inner(
                 let zip_path = download_verified_asset_zip(
                     &app,
                     &pack.name,
-                    &latest_base_url,
+                    &base_urls,
                     &pack.file,
                     &pack.sha256,
                     pack.size,
@@ -244,7 +270,7 @@ pub(crate) fn download_and_install_asset_bundles_inner(
             apply_asset_patches(
                 &app,
                 patches,
-                &latest_base_url,
+                &base_urls,
                 &downloads_dir,
                 &assets_root,
                 &cancel.assets,
@@ -256,7 +282,7 @@ pub(crate) fn download_and_install_asset_bundles_inner(
                 let zip_path = download_verified_asset_zip(
                     &app,
                     &pack.name,
-                    &latest_base_url,
+                    &base_urls,
                     &pack.file,
                     &pack.sha256,
                     pack.size,
@@ -274,7 +300,7 @@ pub(crate) fn download_and_install_asset_bundles_inner(
             apply_asset_patches(
                 &app,
                 patches,
-                &latest_base_url,
+                &base_urls,
                 &downloads_dir,
                 &assets_root,
                 &cancel.assets,
@@ -284,7 +310,7 @@ pub(crate) fn download_and_install_asset_bundles_inner(
             apply_asset_patches(
                 &app,
                 patches,
-                &latest_base_url,
+                &base_urls,
                 &downloads_dir,
                 &assets_root,
                 &cancel.assets,

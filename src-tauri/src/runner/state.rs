@@ -132,7 +132,8 @@ impl BattleState {
                     self.first_attack_tap.get_or_insert(at);
                 }
                 BattleFlowEvent::AttackScreenDetected
-                | BattleFlowEvent::AttackCardsSubmitted { .. } => {
+                | BattleFlowEvent::AttackCardsSubmitted { .. }
+                | BattleFlowEvent::BattleResultObserved => {
                     self.first_attack_tap = None;
                 }
                 _ => {}
@@ -324,6 +325,10 @@ pub(crate) enum BattleFlowEvent {
         at: Instant,
     },
     PostAttackHudResolved,
+    /// Battle settlement (`BattleResult*`) has begun; clears any lingering
+    /// `AwaitingAttackResolution` / `AwaitingPostAttackHud` state so flashy
+    /// post-loot reward transitions can never trigger stuck-attack recovery.
+    BattleResultObserved,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -417,6 +422,7 @@ pub(crate) fn battle_flow_transition(
         (BattleFlowState::AttackScreen, BattleFlowEvent::AttackScreenDetected) => {
             Some(BattleFlowState::AttackScreen)
         }
+        (_, BattleFlowEvent::BattleResultObserved) => Some(BattleFlowState::PreBattle),
         _ => None,
     };
 

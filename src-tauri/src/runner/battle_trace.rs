@@ -170,7 +170,8 @@ impl BattleTrace {
                 self.begin_turn();
             }
             BattleFlowEvent::PostAttackHudWaitStarted { .. }
-            | BattleFlowEvent::BattleLoadRetryDeferred => {}
+            | BattleFlowEvent::BattleLoadRetryDeferred
+            | BattleFlowEvent::BattleResultObserved => {}
         }
     }
 

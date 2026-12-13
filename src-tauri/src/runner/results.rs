@@ -167,11 +167,32 @@ impl Runner {
         self.battle_result_continue_handled = true;
 
         if self.rank_up_quest_active() {
-            self.record_quest_battle_completion();
+            let already_returning = self
+                .rank_up_quest
+                .as_ref()
+                .is_some_and(|r| r.phase == RankUpQuestPhase::AwaitingReturn);
+            if already_returning {
+                // Repeated BattleResultContinue in AwaitingReturn shares the exact same
+                // CN dialog-body safety OCR check and unified 20-tap post-result budget.
+                // If safety OCR transiently fails (`NotHandled`), clear
+                // `battle_result_continue_handled` so the next Continue frame re-checks
+                // instead of stalling indefinitely on "等待结算页切换…".
+                let step = self.checked_rank_up_post_result_tap(
+                    "BattleResultContinue",
+                    BATTLE_RESULT_CONTINUE_STOP,
+                    "重试结束当前强化关卡，返回任务列表",
+                    true,
+                )?;
+                if matches!(step, RankUpCompletionStep::NotHandled) {
+                    self.battle_result_continue_handled = false;
+                }
+                return Ok(());
+            }
             self.emit("BattleResultContinue", "结束当前强化关卡，返回任务列表");
             if !self.tap_at("BattleResultContinue", BATTLE_RESULT_CONTINUE_STOP) {
                 return Ok(());
             }
+            self.record_quest_battle_completion();
             self.mark_rank_up_quest_return_pending();
             self.clock.sleep(ACTION_DELAY);
             return Ok(());

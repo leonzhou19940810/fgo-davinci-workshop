@@ -23,7 +23,26 @@ pub(crate) struct AssetsAppManifest {
     pub(crate) assets_version: u32,
     pub(crate) latest_url: String,
     #[serde(default)]
+    pub(crate) mirror_latest_urls: Vec<String>,
+    #[serde(default)]
     pub(crate) manual_import: ManualAssetImportManifest,
+}
+
+impl AssetsAppManifest {
+    pub(crate) fn candidate_latest_urls(&self) -> Vec<String> {
+        let mut urls: Vec<String> = self
+            .mirror_latest_urls
+            .iter()
+            .map(|u| u.trim())
+            .filter(|u| !u.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let primary = self.latest_url.trim();
+        if !primary.is_empty() && !urls.iter().any(|u| u == primary) {
+            urls.push(primary.to_string());
+        }
+        urls
+    }
 }
 
 #[derive(serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -225,20 +244,6 @@ pub(crate) fn local_asset_version(
         .or_else(|| (imported_servants || imported_craft_essences).then_some(1))
 }
 
-pub(crate) fn http_text(url: &str) -> Result<String, String> {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("创建下载客户端失败: {e}"))?
-        .get(url)
-        .send()
-        .map_err(|e| format!("读取远端素材包配置失败: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("读取远端素材包配置失败: {e}"))?
-        .text()
-        .map_err(|e| format!("读取远端素材包配置失败: {e}"))
-}
-
 pub(crate) fn parse_assets_latest_manifest(contents: &str) -> Result<AssetsLatestManifest, String> {
     serde_json::from_str(contents).map_err(|e| format!("解析远端素材 latest.json 失败: {e}"))
 }
@@ -261,16 +266,69 @@ pub(crate) fn join_remote_url(base: &str, path: &str) -> String {
     }
 }
 
-pub(crate) fn fetch_assets_remote_manifest(
+pub(crate) fn fetch_assets_remote_manifest_cancelable(
     latest_url: &str,
+    cancel: &AtomicBool,
 ) -> Result<(AssetsLatestManifest, AssetsRemoteManifest, String, String), String> {
-    let latest_contents = http_text(latest_url)?;
+    let latest_contents = crate::commands::download_util::fetch_text_cancelable(
+        "远端素材包配置",
+        latest_url,
+        Duration::from_secs(10),
+        cancel,
+    )?;
     let latest = parse_assets_latest_manifest(&latest_contents)?;
     let latest_base_url = url_dir(latest_url);
     let manifest_url = join_remote_url(&latest_base_url, &latest.manifest);
-    let manifest_contents = http_text(&manifest_url)?;
+    let manifest_contents = crate::commands::download_util::fetch_text_cancelable(
+        "远端素材包配置",
+        &manifest_url,
+        Duration::from_secs(10),
+        cancel,
+    )?;
     let manifest = parse_assets_remote_manifest(&manifest_contents)?;
     Ok((latest, manifest, latest_base_url, manifest_url))
+}
+
+/// Try each candidate `latest.json` URL in order (domestic mirrors first, then
+/// upstream R2 fallback), checking `cancel` before every request and mirror switch.
+pub(crate) fn fetch_assets_remote_manifest_with_mirrors_cancelable(
+    candidate_latest_urls: &[String],
+    cancel: &AtomicBool,
+) -> Result<(AssetsLatestManifest, AssetsRemoteManifest, Vec<String>, String), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消下载".to_string());
+    }
+    if candidate_latest_urls.is_empty() {
+        return Err("缺少素材包远端配置地址".to_string());
+    }
+    let mut last_error = None;
+    for (idx, latest_url) in candidate_latest_urls.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消下载".to_string());
+        }
+        match fetch_assets_remote_manifest_cancelable(latest_url, cancel) {
+            Ok((latest, remote, winning_base, manifest_url)) => {
+                let mut base_urls = vec![winning_base];
+                for (other_idx, other_url) in candidate_latest_urls.iter().enumerate() {
+                    if other_idx == idx {
+                        continue;
+                    }
+                    let base = url_dir(other_url);
+                    if !base.is_empty() && !base_urls.iter().any(|b| b == &base) {
+                        base_urls.push(base);
+                    }
+                }
+                return Ok((latest, remote, base_urls, manifest_url));
+            }
+            Err(err) => {
+                if cancel.load(Ordering::Relaxed) || err == "已取消下载" {
+                    return Err("已取消下载".to_string());
+                }
+                last_error = Some(err);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "读取远端素材包配置失败".to_string()))
 }
 
 pub(crate) fn asset_update_plan(

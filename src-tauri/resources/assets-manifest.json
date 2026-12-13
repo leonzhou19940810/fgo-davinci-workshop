@@ -10,6 +10,10 @@
       {
         "version": 19,
         "sha256": "325ef5687cc75b4347e061487834930fc1e97916eb2549bcce641119f343d5a7"
+      },
+      {
+        "version": 24,
+        "sha256": "10f5f8d81fcec724743fbf4da27ed01fab24fd4c3321b678db2b4673f454081e"
       }
     ],
     "patches": [

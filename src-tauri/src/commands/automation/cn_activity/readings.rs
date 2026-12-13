@@ -256,6 +256,64 @@ fn parse_grand_quest_title(text: &str) -> Option<GrandQuestTitle> {
     })
 }
 
+/// Parse the Grand quest confirmation-dialog title from ALL high-confidence
+/// header fragments inside `title_bounds`.
+///
+/// - A single box must parse cleanly as a complete `GrandQuestTitle`.
+/// - Multiple boxes are accepted ONLY when they form one vertically aligned,
+///   horizontally adjacent split title (e.g. `冠位钻研战〔弓兵〕` + `Ⅵ`) with
+///   no contradictory trailing or competing tokens. If a complete title box
+///   coexists with another token in `title_bounds` (e.g. `冠位钻研战〔术阶〕VI`
+///   plus detached `VII`), this returns `None` (`Unreadable`) rather than
+///   blindly accepting the single box.
+fn parse_grand_dialog_header(candidates: &[&OcrFragment]) -> Option<GrandQuestTitle> {
+    match candidates {
+        [] => None,
+        [only] => parse_grand_quest_title(&only.text),
+        many => {
+            let mut sorted = many.to_vec();
+            sorted.sort_by(|a, b| {
+                a.region
+                    .x
+                    .partial_cmp(&b.region.x)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let min_cy = sorted
+                .iter()
+                .map(|r| r.region.y + r.region.h / 2.0)
+                .fold(f64::INFINITY, f64::min);
+            let max_cy = sorted
+                .iter()
+                .map(|r| r.region.y + r.region.h / 2.0)
+                .fold(f64::NEG_INFINITY, f64::max);
+            if max_cy - min_cy > 0.035 {
+                return None;
+            }
+            for pair in sorted.windows(2) {
+                let prev_right = pair[0].region.x + pair[0].region.w;
+                let gap = pair[1].region.x - prev_right;
+                if !(-0.02..=0.14).contains(&gap) {
+                    return None;
+                }
+            }
+            // Reject if any individual fragment already contains a complete Grand title
+            // alongside extra header fragments (prevents contradictory `[VI, VII]` bypasses).
+            if sorted
+                .iter()
+                .any(|r| parse_grand_quest_title(&r.text).is_some())
+            {
+                return None;
+            }
+            let joined = sorted
+                .iter()
+                .map(|r| r.text.trim())
+                .collect::<Vec<_>>()
+                .join(" ");
+            parse_grand_quest_title(&joined)
+        }
+    }
+}
+
 pub(super) fn cost_checked(
     rows: &[OcrFragment],
     quest: &ActivityQuest,
@@ -269,48 +327,50 @@ pub(super) fn cost_checked(
     let expected_grand = (quest.kind == "grand")
         .then(|| parse_grand_quest_title(&quest.title))
         .flatten();
-    let title_matched = if let Some(ref expected) = expected_grand {
-        let mut hits = rows.iter().filter(|r| {
+    let title_candidates: Vec<&OcrFragment> = rows
+        .iter()
+        .filter(|r| {
+            let non_empty = if expected_grand.is_some() {
+                // Keep punctuation/pipe noise like `|` or `!` for Grand quests so a
+                // detached broken stroke cannot be stripped into a false clean match.
+                !r.text.trim().is_empty()
+            } else {
+                !canonical(&r.text).is_empty()
+            };
             r.ocr_confidence >= 0.85
+                && non_empty
                 && r.region.x >= title_bounds.x
                 && r.region.y >= title_bounds.y
                 && r.region.x < title_bounds.x + title_bounds.w
                 && r.region.y < title_bounds.y + title_bounds.h
-                && parse_grand_quest_title(&r.text).as_ref() == Some(expected)
-        });
-        hits.next().is_some() && hits.next().is_none()
-    } else {
-        unique(rows, &quest.title, title_bounds).is_some()
-    };
-    if !title_matched {
+        })
+        .collect();
+    if let Some(ref expected) = expected_grand {
+        // For Grand quests, inspect ALL fragments inside `title_bounds` together
+        // so contradictory siblings (e.g. `[VI, VII]`) or corrupted tiers (`V1`)
+        // fail closed as Unreadable while distinct valid tiers (`VI` vs `VII`)
+        // fail immediately on frame 1 as ConfirmedMismatch.
+        match parse_grand_dialog_header(&title_candidates) {
+            Some(actual) if &actual == expected => {}
+            Some(_) => {
+                return Err(CostReadError::ConfirmedMismatch(
+                    "任务开始弹窗的关卡与所选活动不一致".to_string(),
+                ));
+            }
+            None => {
+                return Err(CostReadError::Unreadable(
+                    "任务开始弹窗的关卡与所选活动不一致".to_string(),
+                ));
+            }
+        }
+    } else if unique(rows, &quest.title, title_bounds).is_none() {
         let expected_title = canonical(&quest.title);
-        let title_candidates: Vec<&OcrFragment> = rows
-            .iter()
-            .filter(|r| {
-                r.ocr_confidence >= 0.85
-                    && !canonical(&r.text).is_empty()
-                    && r.region.x >= title_bounds.x
-                    && r.region.y >= title_bounds.y
-                    && r.region.x < title_bounds.x + title_bounds.w
-                    && r.region.y < title_bounds.y + title_bounds.h
-            })
-            .collect();
-        // Only treat a missing title match as a confirmed mismatch when the header
-        // uniquely and completely names a DIFFERENT valid quest. For Grand quests,
-        // compare structured (kind, class, difficulty suffix) so corrupted tiers like
-        // `V1` or `VI|` wait as Unreadable (and never falsely match `VI`) while
-        // distinct valid tiers like `VI` vs `VII` fail immediately on frame 1.
         let confirmed_different_quest = match title_candidates.as_slice() {
             [only] => {
-                if let Some(ref expected) = expected_grand {
-                    parse_grand_quest_title(&only.text)
-                        .is_some_and(|actual| &actual != expected)
-                } else {
-                    let cand = canonical(&only.text);
-                    only.region.x >= 0.25
-                        && only.region.w >= 0.12
-                        && !expected_title.contains(&cand)
-                }
+                let cand = canonical(&only.text);
+                only.region.x >= 0.25
+                    && only.region.w >= 0.12
+                    && !expected_title.contains(&cand)
             }
             _ => false,
         };
