@@ -805,7 +805,13 @@ def _get_ocr() -> Optional[Any]:
     return _ocr_engine
 
 
-def _ocr_region(img: np.ndarray, region: dict, *, scale: float = 1.0) -> dict:
+def _ocr_region(
+    img: np.ndarray,
+    region: dict,
+    *,
+    scale: float = 1.0,
+    min_score: Optional[float] = None,
+) -> dict:
     """Run OCR inside ``region`` and return raw fragments + joined text."""
     h, w = img.shape[:2]
     if h == 0 or w == 0:
@@ -833,7 +839,7 @@ def _ocr_region(img: np.ndarray, region: dict, *, scale: float = 1.0) -> dict:
         if scale > 1.0
         else crop
     )
-    raw, _ = ocr(ocr_crop)
+    raw, _ = ocr(ocr_crop) if min_score is None else ocr(ocr_crop, text_score=min_score)
     if not raw:
         return {"fragments": [], "fullText": ""}
 
@@ -1431,7 +1437,14 @@ def _handle_find_supports(cmd: dict) -> dict:
 
 def _handle_ocr_region(cmd: dict) -> dict:
     def _run(img):
-        result = _ocr_region(img, cmd.get("region", DEFAULT_REGION), scale=float(cmd.get("scale", 1.0)))
+        raw_min_score = cmd.get("minScore")
+        min_score = float(raw_min_score) if raw_min_score is not None else None
+        result = _ocr_region(
+            img,
+            cmd.get("region", DEFAULT_REGION),
+            scale=float(cmd.get("scale", 1.0)),
+            min_score=min_score,
+        )
         if cmd.get("completeActivityTitles", False):
             from .cn_activity import complete_cost_rows, complete_titles
             result = complete_titles(img, result, _ocr_region, target_title=cmd.get("targetTitle"))

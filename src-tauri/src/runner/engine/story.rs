@@ -384,51 +384,36 @@ impl Runner {
                         .ok()
                         .filter(|m| m.found);
                     if let Some(yes) = yes {
-                        let prompt = self
+                        let ocr_frags = self
                             .observations()
-                            .ocr(STORY_SKIP_CONFIRM_BODY_AREA)
+                            .ocr_with_min_score(
+                                STORY_SKIP_CONFIRM_BODY_AREA,
+                                SUPPORT_MODAL_SAFETY_OCR_MIN_SCORE,
+                            )
                             .recoverable()?
-                            .map(|r| r.full_text.replace(' ', ""))
+                            .map(|r| r.fragments)
                             .unwrap_or_default();
-                        let upper = prompt.to_uppercase();
-                        let has_forbidden_resource_or_danger = [
-                            "圣晶石",
-                            "令咒",
-                            "苹果",
-                            "果实",
-                            "行动力",
-                            "体力",
-                            "AP",
-                            "消耗",
-                            "消费",
-                            "购买",
-                            "撤退",
-                            "续关",
-                            "败北",
-                        ]
-                        .iter()
-                        .any(|w| upper.contains(w));
-                        let safe_skip_confirm =
-                            !has_forbidden_resource_or_danger && prompt.contains("跳过");
-                        let safe_support_confirm = !has_forbidden_resource_or_danger
-                            && (prompt.contains("援护")
-                                || prompt.contains("支援")
-                                || prompt.contains("强化"));
-                        if safe_skip_confirm || safe_support_confirm {
-                            self.battle.story_in_run_skip_stalls = 0;
-                            self.battle.story_in_run_choice_taps = 0;
-                            self.emit(
-                                "StoryClear",
-                                if safe_skip_confirm {
-                                    "确认跳过战斗前/中段剧情"
-                                } else {
-                                    "确认战前无消耗支援/援护选项"
-                                },
-                            );
-                            let _ = self.tap_at("StoryClear", Point::new(yes.x, yes.y));
-                            self.clock.sleep(ACTION_DELAY);
-                        } else {
-                            self.emit("StoryClear", "剧情中出现未识别的确认框，等待画面稳定…");
+                        match classify_in_run_story_skip_yes_prompt(
+                            &ocr_frags,
+                            self.config.story_free_prebattle_support,
+                        ) {
+                            InRunStoryYesPrompt::SkipCutscene => {
+                                self.battle.story_in_run_skip_stalls = 0;
+                                self.battle.story_in_run_choice_taps = 0;
+                                self.emit("StoryClear", "确认跳过战斗前/中段剧情");
+                                let _ = self.tap_at("StoryClear", Point::new(yes.x, yes.y));
+                                self.clock.sleep(ACTION_DELAY);
+                            }
+                            InRunStoryYesPrompt::ZeroCostSupportConfirm => {
+                                self.battle.story_in_run_skip_stalls = 0;
+                                self.battle.story_in_run_choice_taps = 0;
+                                self.emit("StoryClear", "确认战前无消耗支援/援护选项");
+                                let _ = self.tap_at("StoryClear", Point::new(yes.x, yes.y));
+                                self.clock.sleep(ACTION_DELAY);
+                            }
+                            InRunStoryYesPrompt::Blocked => {
+                                self.emit("StoryClear", "剧情中出现未确认免费的确认框，等待画面稳定…");
+                            }
                         }
                         return Ok(false);
                     }
@@ -536,6 +521,92 @@ impl Runner {
         self.battle.story_in_run_dialogue_taps += 1;
         self.emit("StoryClear", "推进无跳过按钮的剧情对话");
         let _ = self.tap_at("StoryClear", STORY_DIALOGUE_ADVANCE);
+        self.clock.sleep(ACTION_DELAY);
+        Ok(true)
+    }
+
+    /// Handle zero-cost CN Main Interlude pre-battle support-buff modals
+    /// (such as 虚数大海战 「支援请求」) that appear on `Screen::Unknown` after
+    /// tapping Start Quest on `TeamConfirm` and before `Battle` loads.
+    pub(in crate::runner) fn handle_story_clear_prebattle_support_modal(
+        &mut self,
+    ) -> AutomationResult<bool> {
+        const MAX_IN_RUN_SUPPORT_MODAL_TAPS: u32 = 4;
+        const MODAL_SCAN_AREA: crate::screen::NormRect = crate::screen::NormRect {
+            x: 0.14,
+            y: 0.06,
+            w: 0.72,
+            h: 0.86,
+        };
+
+        let Ok(ocr) = self
+            .observations()
+            .ocr_with_min_score(MODAL_SCAN_AREA, SUPPORT_MODAL_SAFETY_OCR_MIN_SCORE)
+            .recoverable()?
+        else {
+            return Ok(false);
+        };
+        let button_frags: Vec<crate::screen::OcrFragment> = ocr
+            .fragments
+            .iter()
+            .filter(|f| {
+                let cx = f.region.x + f.region.w / 2.0;
+                let cy = f.region.y + f.region.h / 2.0;
+                cx >= STORY_INFO_MODAL_BUTTON_AREA.x
+                    && cx <= STORY_INFO_MODAL_BUTTON_AREA.x + STORY_INFO_MODAL_BUTTON_AREA.w
+                    && cy >= STORY_INFO_MODAL_BUTTON_AREA.y
+                    && cy <= STORY_INFO_MODAL_BUTTON_AREA.y + STORY_INFO_MODAL_BUTTON_AREA.h
+            })
+            .cloned()
+            .collect();
+        match classify_cn_story_modal(&ocr.fragments, &ocr.fragments, &button_frags) {
+            CnStoryModalVerdict::DangerousPrompt => {
+                let message = if contains_ap_recovery_prompt(&ocr.fragments) {
+                    "检测到 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石"
+                } else {
+                    "检测到战斗败北或续关提示，已安全暂停，绝不消耗圣晶石或令咒"
+                };
+                self.fail_action("StoryClear", "战前支援请求检查", message.into());
+                return Ok(true);
+            }
+            CnStoryModalVerdict::SafeStrategyTipClose(_)
+            | CnStoryModalVerdict::SafeInfoClose(_) => {
+                // Safe single-`关闭` gimmick/info notice (which may mention `视为败北`
+                // in rule text) is not a defeat or pre-battle support modal.
+                return Ok(false);
+            }
+            CnStoryModalVerdict::None => {}
+        }
+        let Some(decision) = story_prebattle_support_modal_decision(
+            &ocr.fragments,
+            PrebattleSupportModalContext {
+                verified_free_support_context: self.config.story_free_prebattle_support,
+                selection_state: self.battle.story_in_run_support_modal_state,
+            },
+        ) else {
+            return Ok(false);
+        };
+        if let PrebattleSupportModalDecision::Pause(reason) = decision {
+            self.fail_action("StoryClear", "处理战前支援请求弹窗", reason.into());
+            return Ok(true);
+        }
+        if self.battle.story_in_run_support_modal_taps >= MAX_IN_RUN_SUPPORT_MODAL_TAPS {
+            self.fail_action(
+                "StoryClear",
+                "处理战前支援请求弹窗",
+                "战前「支援请求」弹窗自动选择后仍未进入战斗，已安全暂停，请手动确认".into(),
+            );
+            return Ok(true);
+        }
+        let Some(point) = decision.point() else {
+            return Ok(false);
+        };
+        self.battle.story_in_run_support_modal_taps += 1;
+        self.battle
+            .story_in_run_support_modal_state
+            .record_decision(&decision);
+        self.emit("StoryClear", decision.message());
+        let _ = self.tap_at("StoryClear", point);
         self.clock.sleep(ACTION_DELAY);
         Ok(true)
     }

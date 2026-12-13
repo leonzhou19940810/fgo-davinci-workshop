@@ -22,7 +22,7 @@ export function ChaldeaSyncPage({ onBack, onNavigationLockChange }: { onBack: ()
     <div className="chaldea-body">
       <Flex className="chaldea-intro" justify="between" align="center" gap="3" wrap="wrap">
         <div><Text as="div" size="3" weight="medium">本地账号资料</Text><Text as="div" size="1" color="gray" mt="1">同步优先读取已有采集记录；更新资料请先开始采集，再按提示重新登录。</Text></div>
-        <Badge variant="soft" color="gray">仅保存在此 Mac</Badge>
+        <Badge variant="soft" color="gray">仅保存在本机</Badge>
       </Flex>
       <ChaldeaSyncHelp />
       {sync.initialLoading && <Flex gap="2" align="center" role="status"><Spinner size="1" /><Text size="2">正在读取本地账号资料…</Text></Flex>}

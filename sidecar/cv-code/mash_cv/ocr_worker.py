@@ -72,13 +72,29 @@ class RapidOcrEngine:
             "EngineConfig.onnxruntime.intra_op_num_threads": OCR_INTRA_OP_THREADS,
             "EngineConfig.onnxruntime.inter_op_num_threads": 1,
         })
-        # RapidOCR 3.10 loads sessions lazily. Keep the version-pinned private
-        # batch entry inside this adapter; worker IPC remains unchanged.
+        # RapidOCR 3.10 loads sessions lazily and mutates self.text_score inside
+        # __call__ whenever text_score is provided; remember the default threshold
+        # so per-call safety overrides (e.g. 0.30) never leak to later OCR calls.
+        self._default_text_score = float(getattr(self._engine, "text_score", 0.5))
+        self._text_score_overridden = False
         self._recognizer = self._engine._load_rec_model()
         print("[mash-cv-ocr] PP-OCRv6 small recognizer ready", file=sys.stderr, flush=True)
 
-    def detect(self, image: np.ndarray) -> list[list]:
-        result = self._engine(image)
+    def detect(
+        self,
+        image: np.ndarray,
+        *,
+        text_score: Optional[float] = None,
+    ) -> list[list]:
+        if text_score is not None:
+            effective_score = max(0.0, min(1.0, float(text_score)))
+            self._text_score_overridden = True
+            result = self._engine(image, text_score=effective_score)
+        elif self._text_score_overridden:
+            self._text_score_overridden = False
+            result = self._engine(image, text_score=self._default_text_score)
+        else:
+            result = self._engine(image)
         if result.boxes is None or result.txts is None:
             return []
         return [
@@ -154,7 +170,11 @@ def serve(
             if action == "detect":
                 if len(images) != 1:
                     raise OcrProtocolError("detect expects exactly one image")
-                result = engine.detect(images[0])
+                raw_text_score = request.get("textScore")
+                if raw_text_score is None:
+                    result = engine.detect(images[0])
+                else:
+                    result = engine.detect(images[0], text_score=float(raw_text_score))
             elif action == "recognize_batch":
                 result = engine.recognize_batch(images)
             else:

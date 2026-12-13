@@ -641,3 +641,449 @@ fn tutorial_forward_no_skip_and_summon_classifiers_reject_negative_cases() {
     assert!(check_cn_dangerous_resource_screen(Some(Screen::APRecovery), &ap_row_ocr).is_err());
     assert!(check_cn_dangerous_resource_screen(None, &ap_row_ocr).is_err());
 }
+
+#[test]
+fn seraph_event_item_unlock_info_modal_closes_while_exchange_action_dialogs_are_rejected() {
+    let mk = |text: &str, x: f64, y: f64, conf: f64| crate::screen::OcrFragment {
+        text: text.into(),
+        ocr_confidence: conf,
+        region: crate::screen::NormRect {
+            x,
+            y,
+            w: 0.16,
+            h: 0.06,
+        },
+    };
+    // Exact PP-OCRv6 fragments captured from real MuMu screenshot (`MuMu-20261213-201935-098.png`).
+    let titles = vec![
+        mk("活动道具兌换中", 0.393, 0.295, 0.930),
+        mk("「大门钥匙」", 0.417, 0.397, 0.998),
+        mk("已可进行兑换。", 0.394, 0.504, 0.996),
+    ];
+    let close_only = vec![mk("关闭", 0.466, 0.747, 1.000)];
+    assert!(story_info_modal_close_button(&titles, &close_only).is_some());
+
+    // Negative: any dialog carrying an actual `兑换` / `兌换` action button — even at
+    // moderate OCR confidence — MUST be rejected.
+    for (label, conf) in [("兑换", 0.99), ("兌换", 0.98), ("兑换", 0.55), ("决定", 0.60)] {
+        let two_btn = vec![
+            mk("关闭", 0.35, 0.75, 0.99),
+            mk(label, 0.56, 0.75, conf),
+        ];
+        assert!(
+            story_info_modal_close_button(&titles, &two_btn).is_none(),
+            "two-button dialog with {label:?}@{conf} must be rejected"
+        );
+    }
+
+    // Negative: generic `"已追加"` alone without an explicit safe marker is rejected.
+    let broad_added = vec![mk("已追加新的道具", 0.40, 0.40, 0.99)];
+    assert!(story_info_modal_close_button(&broad_added, &close_only).is_none());
+}
+
+#[test]
+fn prebattle_support_modal_requires_zero_cost_proof_and_selection_receipt() {
+    let mk = |text: &str, x: f64, y: f64, conf: f64| crate::screen::OcrFragment {
+        text: text.into(),
+        ocr_confidence: conf,
+        region: crate::screen::NormRect {
+            x,
+            y,
+            w: 0.10,
+            h: 0.05,
+        },
+    };
+    let idle_unverified = PrebattleSupportModalContext::default();
+    let idle_verified = PrebattleSupportModalContext {
+        verified_free_support_context: true,
+        selection_state: PrebattleSupportSelectionState::Idle,
+    };
+
+    // B1 negative 1: Without zero-cost proof AND outside verified free chapter,
+    // `支援请求 + 推荐 + 决定` MUST NOT select or confirm.
+    let list_unproven_no_skip = vec![
+        mk("支援请求", 0.44, 0.12, 0.98),
+        mk("推荐", 0.28, 0.42, 0.95),
+        mk("决定", 0.64, 0.80, 0.98),
+    ];
+    assert!(
+        story_prebattle_support_modal_decision(&list_unproven_no_skip, idle_unverified).is_none(),
+        "unproven cost without `不使用` must not select or confirm"
+    );
+
+    // B1 negative 2: Without zero-cost proof, if `不使用` is present, ONLY `SkipUnused` is allowed.
+    let mut list_unproven_with_skip = list_unproven_no_skip.clone();
+    list_unproven_with_skip.push(mk("不使用", 0.30, 0.80, 0.97));
+    assert!(matches!(
+        story_prebattle_support_modal_decision(&list_unproven_with_skip, idle_unverified),
+        Some(PrebattleSupportModalDecision::SkipUnused(_))
+    ));
+
+    // B1 negative 3: Uninitiated confirm popup without explicit zero-cost proof MUST NOT confirm,
+    // even in verified chapter when state is Idle.
+    let confirm_popup = vec![
+        mk("是否发动支援请求？", 0.35, 0.40, 0.97),
+        mk("取消", 0.30, 0.78, 0.98),
+        mk("是", 0.65, 0.78, 0.98),
+    ];
+    assert!(story_prebattle_support_modal_decision(&confirm_popup, idle_unverified).is_none());
+    assert!(story_prebattle_support_modal_decision(&confirm_popup, idle_verified).is_none());
+
+    // B1 positive: Explicit zero-cost text on list screen proves zero cost even in unverified mode.
+    let list_explicit_free = vec![
+        mk("支援请求", 0.44, 0.12, 0.98),
+        mk("无消耗", 0.64, 0.18, 0.96),
+        mk("回避×2次", 0.44, 0.46, 0.95),
+        mk("推荐", 0.28, 0.42, 0.95),
+        mk("不使用", 0.30, 0.80, 0.97),
+        mk("决定", 0.64, 0.80, 0.98),
+    ];
+    let first = story_prebattle_support_modal_decision(&list_explicit_free, idle_unverified);
+    assert!(matches!(
+        first,
+        Some(PrebattleSupportModalDecision::SelectRecommended {
+            confirm_candidate_visible_now: true,
+            ..
+        })
+    ));
+
+    // B2: Identical list screen after `SelectRecommended` MUST NOT escalate to `Confirm`!
+    // Retries selection once, then pauses safely.
+    let mut state = PrebattleSupportSelectionState::Idle;
+    state.record_decision(&first.unwrap());
+    let second = story_prebattle_support_modal_decision(
+        &list_explicit_free,
+        PrebattleSupportModalContext {
+            verified_free_support_context: false,
+            selection_state: state,
+        },
+    );
+    assert!(matches!(
+        second,
+        Some(PrebattleSupportModalDecision::SelectRecommended { .. })
+    ));
+    state.record_decision(&second.unwrap());
+    let third = story_prebattle_support_modal_decision(
+        &list_explicit_free,
+        PrebattleSupportModalContext {
+            verified_free_support_context: false,
+            selection_state: state,
+        },
+    );
+    assert!(matches!(
+        third,
+        Some(PrebattleSupportModalDecision::Pause(_))
+    ));
+
+    // B2-1: Confidence jitter on an already-present `决定` button (e.g. 0.887 -> 0.929)
+    // MUST NEVER forge a "newly appeared confirm button" receipt!
+    let list_jitter_before = vec![
+        mk("支援请求", 0.44, 0.12, 0.98),
+        mk("无消耗", 0.64, 0.18, 0.96),
+        mk("推荐", 0.28, 0.42, 0.95),
+        mk("决定", 0.64, 0.80, 0.887),
+    ];
+    let jitter_pick =
+        story_prebattle_support_modal_decision(&list_jitter_before, idle_unverified).unwrap();
+    assert!(matches!(
+        jitter_pick,
+        PrebattleSupportModalDecision::SelectRecommended {
+            confirm_candidate_visible_now: true,
+            ..
+        }
+    ));
+    let mut jitter_state = PrebattleSupportSelectionState::Idle;
+    jitter_state.record_decision(&jitter_pick);
+    let list_jitter_after = vec![
+        mk("支援请求", 0.44, 0.12, 0.98),
+        mk("无消耗", 0.64, 0.18, 0.96),
+        mk("推荐", 0.28, 0.42, 0.95),
+        mk("决定", 0.64, 0.80, 0.929),
+    ];
+    let jitter_second = story_prebattle_support_modal_decision(
+        &list_jitter_after,
+        PrebattleSupportModalContext {
+            verified_free_support_context: false,
+            selection_state: jitter_state,
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            jitter_second,
+            PrebattleSupportModalDecision::SelectRecommended { .. }
+        ),
+        "0.887 -> 0.929 jitter must NOT confirm, got {jitter_second:?}"
+    );
+    jitter_state.record_decision(&jitter_second);
+    assert!(matches!(
+        story_prebattle_support_modal_decision(
+            &list_jitter_after,
+            PrebattleSupportModalContext {
+                verified_free_support_context: false,
+                selection_state: jitter_state,
+            }
+        ),
+        Some(PrebattleSupportModalDecision::Pause(_))
+    ));
+
+    // B2-1 multi-candidate before tap (e.g. 2 confirm-like fragments) must also prevent forged receipt.
+    let list_multi_before = vec![
+        mk("支援请求", 0.44, 0.12, 0.98),
+        mk("推荐", 0.28, 0.42, 0.95),
+        mk("决定", 0.64, 0.80, 0.95),
+        mk("使用", 0.52, 0.80, 0.95),
+    ];
+    let multi_pick =
+        story_prebattle_support_modal_decision(&list_multi_before, idle_verified).unwrap();
+    assert!(matches!(
+        multi_pick,
+        PrebattleSupportModalDecision::SelectRecommended {
+            confirm_candidate_visible_now: true,
+            ..
+        }
+    ));
+
+    // Suggestion #2 negative: negated or zero-count selection text (`未选中`, `未选择`, `请选择`,
+    // `已选择0`, `已选0`, `0/1`) MUST NOT unlock `Confirm`.
+    let mut one_tap_state = PrebattleSupportSelectionState::Idle;
+    one_tap_state.record_decision(&first.unwrap());
+    for neg_marker in ["未选中", "未选择", "请选择支援", "已选择0", "已选0个", "选择中 0/1"] {
+        let mut neg_list = list_explicit_free.clone();
+        neg_list.push(mk(neg_marker, 0.50, 0.42, 0.96));
+        let dec = story_prebattle_support_modal_decision(
+            &neg_list,
+            PrebattleSupportModalContext {
+                verified_free_support_context: false,
+                selection_state: one_tap_state,
+            },
+        );
+        assert!(
+            !matches!(dec, Some(PrebattleSupportModalDecision::Confirm(_))),
+            "negative/zero selection text {neg_marker:?} must NOT unlock Confirm, got {dec:?}"
+        );
+    }
+
+    // B2 positive 1: Observable positive selection marker (`已选择`) unlocks `Confirm`.
+    let mut list_selected = list_explicit_free.clone();
+    list_selected.push(mk("已选择", 0.50, 0.42, 0.94));
+    assert!(matches!(
+        story_prebattle_support_modal_decision(
+            &list_selected,
+            PrebattleSupportModalContext {
+                verified_free_support_context: false,
+                selection_state: one_tap_state,
+            }
+        ),
+        Some(PrebattleSupportModalDecision::Confirm(_))
+    ));
+
+    // B2 positive 2: Truly newly revealed `决定` button after `SelectRecommended` (ZERO confirm
+    // candidates down to 0.30 before tap) unlocks `Confirm`.
+    let list_before_confirm = vec![
+        mk("支援请求", 0.44, 0.12, 0.98),
+        mk("推荐", 0.28, 0.42, 0.95),
+    ];
+    let pick_verified =
+        story_prebattle_support_modal_decision(&list_before_confirm, idle_verified).unwrap();
+    assert!(matches!(
+        pick_verified,
+        PrebattleSupportModalDecision::SelectRecommended {
+            confirm_candidate_visible_now: false,
+            ..
+        }
+    ));
+    let mut verified_state = PrebattleSupportSelectionState::Idle;
+    verified_state.record_decision(&pick_verified);
+    let list_after_confirm_revealed = vec![
+        mk("支援请求", 0.44, 0.12, 0.98),
+        mk("推荐", 0.28, 0.42, 0.95),
+        mk("决定", 0.64, 0.80, 0.98),
+    ];
+    assert!(matches!(
+        story_prebattle_support_modal_decision(
+            &list_after_confirm_revealed,
+            PrebattleSupportModalContext {
+                verified_free_support_context: true,
+                selection_state: verified_state,
+            }
+        ),
+        Some(PrebattleSupportModalDecision::Confirm(_))
+    ));
+
+    // B2 positive 3: Separate confirm popup after verified `SelectionSent` unlocks `Confirm`.
+    assert!(matches!(
+        story_prebattle_support_modal_decision(
+            &confirm_popup,
+            PrebattleSupportModalContext {
+                verified_free_support_context: true,
+                selection_state: verified_state,
+            }
+        ),
+        Some(PrebattleSupportModalDecision::Confirm(_))
+    ));
+    // And in unverified mode, separate confirm popup requires explicit zero-cost text on screen.
+    let mut confirm_explicit_free = confirm_popup.clone();
+    confirm_explicit_free.push(mk("无消耗", 0.45, 0.50, 0.95));
+    assert!(matches!(
+        story_prebattle_support_modal_decision(&confirm_explicit_free, idle_unverified),
+        Some(PrebattleSupportModalDecision::Confirm(_))
+    ));
+
+    // B2 negative: `SelectionVerified` returning to an unselected list pauses safely.
+    assert!(matches!(
+        story_prebattle_support_modal_decision(
+            &list_explicit_free,
+            PrebattleSupportModalContext {
+                verified_free_support_context: true,
+                selection_state: PrebattleSupportSelectionState::SelectionVerified,
+            }
+        ),
+        Some(PrebattleSupportModalDecision::Pause(_))
+    ));
+
+    // B1 negative 4 + Suggestion #1: Item quantities, positive consumption, `持有10 消耗5`,
+    // `10消耗`, `消耗05`, standalone `复活`, split fragments, and low-confidence (0.30..0.49)
+    // danger words strictly reject even in verified free-support context!
+    for (text, conf) in [
+        ("炫彩鱼鳞×10", 0.96),
+        ("炫目鱼鳍 x 20", 0.92),
+        ("道具10个", 0.90),
+        ("消耗10个炫彩鱼鳞", 0.60),
+        ("消耗道具", 0.35),
+        ("购买", 0.30),
+        ("持有10 消耗5", 0.95),
+        ("10消耗", 0.95),
+        ("消耗05", 0.85),
+        ("所需10", 0.60),
+        ("圣晶石", 0.40),
+        ("令咒", 0.40),
+        ("复活", 0.40),
+        ("復活", 0.40),
+        ("黄金果实", 0.40),
+        ("AP恢复", 0.60),
+        ("道具自动使用设定", 0.60),
+    ] {
+        let mut paid = list_explicit_free.clone();
+        paid.push(mk(text, 0.50, 0.55, conf));
+        assert!(
+            story_prebattle_support_modal_decision(&paid, idle_verified).is_none(),
+            "forbidden/cost fragment {text:?}@{conf} must block support modal tap"
+        );
+    }
+
+    // Standalone `0消耗` / `消耗0` (not adjacent to another digit) prove zero cost cleanly.
+    for free_word in ["0消耗", "消耗0"] {
+        let list_zero = vec![
+            mk("支援请求", 0.44, 0.12, 0.98),
+            mk(free_word, 0.64, 0.18, 0.95),
+            mk("推荐", 0.28, 0.42, 0.95),
+        ];
+        assert!(matches!(
+            story_prebattle_support_modal_decision(&list_zero, idle_unverified),
+            Some(PrebattleSupportModalDecision::SelectRecommended { .. })
+        ));
+    }
+
+    // B1 negative 5: Split fragments across adjacent boxes (`["消", "耗"]`, `["炫彩鱼鳞", "×10"]`, `["复", "活"]`).
+    for (a, b) in [("消", "耗"), ("炫彩鱼鳞", "×10"), ("复", "活"), ("圣", "晶石")] {
+        let mut split = list_explicit_free.clone();
+        split.push(mk(a, 0.40, 0.56, 0.45));
+        split.push(mk(b, 0.48, 0.56, 0.45));
+        assert!(
+            story_prebattle_support_modal_decision(&split, idle_verified).is_none(),
+            "split forbidden pair ({a:?}, {b:?}) must block support modal tap"
+        );
+    }
+
+    // B1-1: On-screen StoryList verification for 9145 (Imaginary Scramble) + cross-chapter revocation.
+    assert!(story_list_verifies_free_prebattle_support(
+        9145,
+        false,
+        "凹型虚数怪理 幻想海沟",
+        "第一幕 不可知的暗礁(1/2)",
+        &["第一幕 不可知的暗礁(1/2)"],
+    ));
+    assert!(story_list_verifies_free_prebattle_support(
+        0,
+        false,
+        "",
+        "【强敌】攻击敌舰(虚数属性：γ)",
+        &["【强敌】攻击敌舰(虚数属性：γ)"],
+    ));
+    // Contradicting header overrides saved_chapter_id == 9145.
+    assert!(!story_list_verifies_free_prebattle_support(
+        9145,
+        false,
+        "德川回天迷宫 大奥",
+        "温暖的走廊",
+        &["温暖的走廊"],
+    ));
+    // Generic `攻击？？？` allowed ONLY before cross-chapter relocation when started on 9145.
+    assert!(story_list_verifies_free_prebattle_support(
+        9145,
+        false,
+        "",
+        "攻击？？？",
+        &["攻击？？？"],
+    ));
+    assert!(!story_list_verifies_free_prebattle_support(
+        9145,
+        true,
+        "",
+        "攻击？？？",
+        &["攻击？？？"],
+    ));
+    // After relocating INTO 9145, positive on-screen header/title re-authorizes cleanly.
+    assert!(story_list_verifies_free_prebattle_support(
+        0,
+        true,
+        "凹型虚数怪理 幻想海沟",
+        "【强敌】攻击敌舰(虚数属性：α)",
+        &["【强敌】攻击敌舰(虚数属性：α)"],
+    ));
+
+    // B1-3: Shared `classify_in_run_story_skip_yes_prompt` enforces zero-cost proof and 0.30 danger guards.
+    assert_eq!(
+        classify_in_run_story_skip_yes_prompt(&[mk("是否跳过剧情？", 0.35, 0.40, 0.98)], false),
+        InRunStoryYesPrompt::SkipCutscene
+    );
+    assert_eq!(
+        classify_in_run_story_skip_yes_prompt(&[mk("是否发动援护效果？", 0.35, 0.40, 0.98)], false),
+        InRunStoryYesPrompt::Blocked
+    );
+    assert_eq!(
+        classify_in_run_story_skip_yes_prompt(
+            &[
+                mk("是否发动援护效果？", 0.35, 0.40, 0.98),
+                mk("无消耗", 0.45, 0.50, 0.95),
+            ],
+            false,
+        ),
+        InRunStoryYesPrompt::ZeroCostSupportConfirm
+    );
+    assert_eq!(
+        classify_in_run_story_skip_yes_prompt(&[mk("是否发动援护效果？", 0.35, 0.40, 0.98)], true),
+        InRunStoryYesPrompt::ZeroCostSupportConfirm
+    );
+    assert_eq!(
+        classify_in_run_story_skip_yes_prompt(
+            &[
+                mk("是否发动援护效果？", 0.35, 0.40, 0.98),
+                mk("消耗道具", 0.45, 0.50, 0.35),
+            ],
+            true,
+        ),
+        InRunStoryYesPrompt::Blocked
+    );
+    assert_eq!(
+        classify_in_run_story_skip_yes_prompt(
+            &[
+                mk("是否发动援护效果？", 0.35, 0.40, 0.98),
+                mk("炫彩鱼鳞×10", 0.45, 0.50, 0.95),
+            ],
+            true,
+        ),
+        InRunStoryYesPrompt::Blocked
+    );
+}

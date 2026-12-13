@@ -83,6 +83,9 @@ pub(crate) struct BattleState {
     pub(crate) story_in_run_choice_taps: u32,
     /// Lines advanced on dialogue boxes that have no top-right `跳过`.
     pub(crate) story_in_run_dialogue_taps: u32,
+    /// Bounded taps on zero-cost pre-battle support-buff modals (e.g. 虚数大海战 「支援请求」).
+    pub(crate) story_in_run_support_modal_taps: u32,
+    pub(crate) story_in_run_support_modal_state: PrebattleSupportSelectionState,
 }
 
 impl BattleState {
@@ -115,6 +118,8 @@ impl BattleState {
             story_in_run_skip_stalls: 0,
             story_in_run_choice_taps: 0,
             story_in_run_dialogue_taps: 0,
+            story_in_run_support_modal_taps: 0,
+            story_in_run_support_modal_state: PrebattleSupportSelectionState::Idle,
         }
     }
 

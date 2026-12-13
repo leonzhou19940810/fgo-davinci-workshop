@@ -341,10 +341,10 @@ fn drive(
             .filter(|node| node.clickable)
         {
             settings.rect.tap()
-        } else if ui.title(&["Traffic", "流量"]).is_some() {
+        } else if ui.title(&["Traffic", "流量", "Debug", "调试"]).is_some() {
             ui.header_button(false)?.tap()
         } else {
-            return Err("Reqable 当前页面无法自动配置，请返回流量页后重试".into());
+            return Err("Reqable 当前页面无法自动配置，请返回流量或调试页后重试".into());
         };
         cancellation.check()?;
         run(&["-s", serial, "shell", &command]).map_err(|_| "Reqable API 界面操作失败，请重试")?;
@@ -487,6 +487,52 @@ mod tests {
         let cancellation = OperationCancellation::default();
         cancellation.cancel();
         let (result, commands) = replay(&[], &cancellation);
+        assert!(result.is_err());
+        assert!(commands.is_empty());
+    }
+
+    #[test]
+    fn debug_home_title_is_recognized_as_reqable_home_screen() {
+        for title in ["调试", "Debug"] {
+            let home_xml = String::from_utf8(fixture("home.xml"))
+                .unwrap()
+                .replace("Traffic", title)
+                .into_bytes();
+            let pages = vec![
+                home_xml,
+                fixture("drawer.xml"),
+                fixture("settings-top.xml"),
+                fixture("api-enabled.xml"),
+                fixture("tokens-existing.xml"),
+            ];
+            let (result, commands) = replay_xml(pages, &OperationCancellation::default());
+            assert!(
+                result.is_ok(),
+                "Reqable home title {title:?} must enter drawer and complete setup: {result:?}"
+            );
+            assert!(
+                commands.len() >= 4,
+                "expected navigation taps from {title:?} home screen, got {commands:?}"
+            );
+            assert!(
+                commands[0].starts_with("input tap"),
+                "first action on {title:?} home screen must tap header drawer button, got {commands:?}"
+            );
+        }
+
+        // Negative: a screen with `调试`/`Debug` header that lacks a unique left header
+        // navigation button (or carries an unknown/non-home layout) must error without tapping.
+        let non_home_xml = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.reqable.android" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,0][1080,1920]">
+    <node index="0" text="调试" resource-id="" class="android.widget.TextView" package="com.reqable.android" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[180,80][320,150]" />
+    <node index="1" text="" resource-id="" class="android.widget.ImageButton" package="com.reqable.android" content-desc="返回" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[20,70][120,170]" />
+  </node>
+</hierarchy>"#;
+        let (result, commands) = replay_xml(
+            vec![non_home_xml.as_bytes().to_vec()],
+            &OperationCancellation::default(),
+        );
         assert!(result.is_err());
         assert!(commands.is_empty());
     }

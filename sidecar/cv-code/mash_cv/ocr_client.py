@@ -277,6 +277,7 @@ class OcrWorkerClient:
         images: list[np.ndarray],
         *,
         recycle_after: bool = False,
+        text_score: Optional[float] = None,
     ) -> dict:
         prepared = _prepare_images(images)
         last_error: Optional[BaseException] = None
@@ -311,6 +312,8 @@ class OcrWorkerClient:
                     "server": self.server,
                     "images": prepared.descriptors,
                 }
+                if text_score is not None:
+                    header["textScore"] = max(0.0, min(1.0, float(text_score)))
                 try:
                     worker = self._ensure_worker(ping_timeout=ping_timeout)
                     remaining_for_req = deadline - time.monotonic()
@@ -352,11 +355,22 @@ class OcrWorkerClient:
                 if self._worker is not None:
                     self._schedule_idle_reap_locked()
 
-    def __call__(self, image: np.ndarray):
-        return self.detect(image)
+    def __call__(self, image: np.ndarray, *, text_score: Optional[float] = None):
+        return self.detect(image, text_score=text_score)
 
-    def detect(self, image: np.ndarray, *, recycle_after: bool = False):
-        response = self._request("detect", [image], recycle_after=recycle_after)
+    def detect(
+        self,
+        image: np.ndarray,
+        *,
+        recycle_after: bool = False,
+        text_score: Optional[float] = None,
+    ):
+        response = self._request(
+            "detect",
+            [image],
+            recycle_after=recycle_after,
+            text_score=text_score,
+        )
         result = [tuple(item) for item in response.get("result", [])]
         return result, float(response.get("elapsed", 0.0))
 

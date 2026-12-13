@@ -1046,6 +1046,8 @@ pub struct StoryQuestListView {
     #[allow(dead_code)]
     pub at_top: bool,
     pub at_bottom: bool,
+    #[serde(default)]
+    pub chapter_header: String,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

@@ -878,11 +878,26 @@ def read_cn_story_list(
             }
         )
 
+    chapter_header = ""
+    if rows:
+        header_frags = recognize(
+            img,
+            {"x": 0.47, "y": 0.0, "w": 0.53, "h": 0.12},
+        ).get("fragments", [])
+        chapter_header = " ".join(
+            str(f.get("text", "")).strip()
+            for f in header_frags
+            if f.get("ocrConfidence", 0) >= 0.85
+            and (f["region"]["y"] + f["region"]["h"] / 2) <= 0.12
+            and str(f.get("text", "")).strip()
+        )
+
     at_top, at_bottom = _scroll_edges(img)
     return {
         "rows": rows,
         "atTop": at_top,
         "atBottom": at_bottom,
+        "chapterHeader": chapter_header,
     }
 
 

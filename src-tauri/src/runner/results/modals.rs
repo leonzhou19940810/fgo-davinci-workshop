@@ -166,7 +166,7 @@ pub(crate) fn story_info_modal_close_button(
             return None;
         }
     }
-    const SAFE_INFO_TITLE_MARKERS: [&str; 30] = [
+    const SAFE_INFO_TITLE_MARKERS: [&str; 36] = [
         "编成限制",
         "编成条件",
         "编制限制",
@@ -197,6 +197,12 @@ pub(crate) fn story_info_modal_close_button(
         "限定加入",
         "领取结果",
         "统一领取",
+        "活动道具兑换中",
+        "活动道具兌换中",
+        "已可进行兑换",
+        "已可进行兌换",
+        "已可兑换",
+        "已可兌换",
     ];
     if !SAFE_INFO_TITLE_MARKERS
         .iter()
@@ -205,7 +211,7 @@ pub(crate) fn story_info_modal_close_button(
         return None;
     }
     let has_other_action = button_rows.iter().any(|f| {
-        if f.ocr_confidence < 0.85 {
+        if f.ocr_confidence < 0.50 {
             return false;
         }
         let canon: String = f.text.chars().filter(|c| c.is_alphanumeric()).collect();
@@ -218,6 +224,8 @@ pub(crate) fn story_info_modal_close_button(
                 | "开启"
                 | "购买"
                 | "交换"
+                | "兑换"
+                | "兌换"
                 | "是"
                 | "否"
                 | "取消"
@@ -543,4 +551,802 @@ pub(crate) fn story_abort_quest_confirm_yes_button(
         yes.region.x + yes.region.w / 2.0,
         yes.region.y + yes.region.h / 2.0,
     ))
+}
+
+/// Official permanent CN Main Interlude chapter ID for 虚数大海战, where
+/// pre-battle 「支援请求」 buffs are permanently zero-cost.
+pub(crate) const CN_IMAGINARY_SCRAMBLE_MAIN_INTERLUDE_CHAPTER_ID: u32 = 9145;
+
+/// Minimum OCR confidence requested from RapidOCR when scanning safety-critical
+/// pre-battle support/confirm modals so 0.30..0.49 danger/cost words are never
+/// silently dropped before Rust guards see them.
+pub(crate) const SUPPORT_MODAL_SAFETY_OCR_MIN_SCORE: f64 = 0.30;
+
+pub(crate) fn chapter_has_verified_free_prebattle_support(chapter_id: u32) -> bool {
+    chapter_id == CN_IMAGINARY_SCRAMBLE_MAIN_INTERLUDE_CHAPTER_ID
+}
+
+/// Verify on-screen whether a `StoryList` (`ListOnly`) quest screen genuinely
+/// belongs to permanent Main Interlude 9145 (虚数大海战), including re-verification
+/// after cross-chapter auto-relocation so stale chapter authorization never leaks.
+pub(crate) fn story_list_verifies_free_prebattle_support(
+    saved_chapter_id: u32,
+    relocated_cross_chapter: bool,
+    chapter_header: &str,
+    active_row_title: &str,
+    visible_row_titles: &[&str],
+) -> bool {
+    let norm_header: String = chapter_header
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>()
+        .to_uppercase();
+
+    const CONTRADICTING_CHAPTER_MARKERS: [&str; 25] = [
+        "大奥",
+        "通古斯卡",
+        "深海电脑乐土",
+        "SERAPH",
+        "圣诞",
+        "迪拜",
+        "奥林波斯",
+        "亚特兰蒂斯",
+        "平安京",
+        "死想显现",
+        "TRAUM",
+        "奏章",
+        "永久冻土",
+        "无间冰焰",
+        "人智统合",
+        "创世灭亡",
+        "妖精圆桌",
+        "阿瓦隆",
+        "黄金树海",
+        "米克特兰",
+        "戴冠",
+        "冠位",
+        "迦勒底之门",
+        "强化任务",
+        "幕间物语",
+    ];
+    if CONTRADICTING_CHAPTER_MARKERS
+        .iter()
+        .any(|m| norm_header.contains(m))
+    {
+        return false;
+    }
+
+    const IMAGINARY_HEADER_MARKERS: [&str; 6] = [
+        "凹型虚数怪理",
+        "幻想海沟",
+        "虚数大海战",
+        "鹦鹉螺号",
+        "海域探查",
+        "海域探査",
+    ];
+    if IMAGINARY_HEADER_MARKERS
+        .iter()
+        .any(|m| norm_header.contains(m))
+    {
+        return true;
+    }
+
+    let matches_imaginary_title = |title: &str| -> bool {
+        let norm: String = title.chars().filter(|c| c.is_alphanumeric()).collect();
+        const IMAGINARY_TITLE_MARKERS: [&str; 14] = [
+            "虚数属性",
+            "不可知的暗礁",
+            "鱼雷手的渔场",
+            "极静域的鲸波",
+            "潮解的怪理",
+            "盛然绽放的水底",
+            "献给深渊的礼炮",
+            "异神们的海域",
+            "混沌兼善",
+            "潜航深邃而悠远",
+            "回收漂流物",
+            "攻击大型鱼影",
+            "攻击巨大鱼影",
+            "攻击令人食指大动的敌人",
+        ];
+        IMAGINARY_TITLE_MARKERS.iter().any(|m| norm.contains(m))
+    };
+    if matches_imaginary_title(active_row_title)
+        || visible_row_titles.iter().any(|t| matches_imaginary_title(t))
+    {
+        return true;
+    }
+
+    // Generic 9145 exploration rows (`攻击？？？`) only inherit authorization when
+    // the workflow explicitly started on 9145 and has NOT relocated across chapters.
+    if !relocated_cross_chapter && chapter_has_verified_free_prebattle_support(saved_chapter_id) {
+        let compact = active_row_title.replace(' ', "");
+        if compact.contains("攻击？？？") || compact.contains("攻击???") {
+            return true;
+        }
+    }
+
+    false
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PrebattleSupportSelectionState {
+    #[default]
+    Idle,
+    /// A recommendation tap was sent; waiting for an observable receipt
+    /// (explicit positive selection marker, separate confirmation popup, or a
+    /// confirm button that had ZERO candidate matches—even at 0.30—before the tap)
+    /// before any confirm tap is permitted.
+    SelectionSent {
+        confirm_candidate_seen_before_tap: bool,
+        select_attempts: u32,
+    },
+    /// Selection receipt was positively observed and confirmation started.
+    SelectionVerified,
+}
+
+impl PrebattleSupportSelectionState {
+    pub(crate) fn record_decision(&mut self, decision: &PrebattleSupportModalDecision) {
+        match *decision {
+            PrebattleSupportModalDecision::SelectRecommended {
+                confirm_candidate_visible_now,
+                ..
+            } => {
+                let (prev_confirm, prev_attempts) = match *self {
+                    Self::SelectionSent {
+                        confirm_candidate_seen_before_tap,
+                        select_attempts,
+                    } => (confirm_candidate_seen_before_tap, select_attempts),
+                    Self::Idle | Self::SelectionVerified => (false, 0),
+                };
+                *self = Self::SelectionSent {
+                    confirm_candidate_seen_before_tap: prev_confirm
+                        || confirm_candidate_visible_now,
+                    select_attempts: prev_attempts.saturating_add(1),
+                };
+            }
+            PrebattleSupportModalDecision::Confirm(_) => {
+                *self = Self::SelectionVerified;
+            }
+            PrebattleSupportModalDecision::SkipUnused(_)
+            | PrebattleSupportModalDecision::Pause(_) => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PrebattleSupportModalContext {
+    pub(crate) verified_free_support_context: bool,
+    pub(crate) selection_state: PrebattleSupportSelectionState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum PrebattleSupportModalDecision {
+    SelectRecommended {
+        point: Point,
+        confirm_candidate_visible_now: bool,
+    },
+    Confirm(Point),
+    SkipUnused(Point),
+    Pause(&'static str),
+}
+
+impl PrebattleSupportModalDecision {
+    pub(crate) fn point(self) -> Option<Point> {
+        match self {
+            Self::SelectRecommended { point, .. }
+            | Self::Confirm(point)
+            | Self::SkipUnused(point) => Some(point),
+            Self::Pause(_) => None,
+        }
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::SelectRecommended { .. } => "检测到战前无消耗支援请求弹窗，点选「推荐」支援",
+            Self::Confirm(_) => "已确认战前无消耗支援选中状态，确认发动支援请求",
+            Self::SkipUnused(_) => "战前支援请求弹窗未见可确认免费的推荐项，选择不使用支援继续",
+            Self::Pause(reason) => reason,
+        }
+    }
+}
+
+/// Detect item-quantity cost notations like `×10`, `x 20`, `10个`, `20個`
+/// while ignoring zero quantities (`×0`, `0个`) and battle-effect durations/counts
+/// (`×2次`, `×3回合`, `×50%`).
+fn contains_nonzero_item_quantity(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if matches!(ch, '×' | '✕' | '✖' | 'x' | 'X') {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let num_start = j;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > num_start {
+                let digits: String = chars[num_start..j].iter().collect();
+                let nonzero = digits.chars().any(|d| d != '0');
+                let unit = chars.get(j).copied();
+                let is_battle_effect_unit = matches!(
+                    unit,
+                    Some('次' | '回' | 'T' | 't' | '%' | '％' | '倍')
+                );
+                if nonzero && !is_battle_effect_unit {
+                    return true;
+                }
+            }
+        }
+        if ch.is_ascii_digit() {
+            let num_start = i;
+            let mut j = i;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            let digits: String = chars[num_start..j].iter().collect();
+            let nonzero = digits.chars().any(|d| d != '0');
+            if nonzero && matches!(chars.get(j), Some('个' | '個')) {
+                return true;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Strip standalone `"0消耗"` (NOT preceded by an ASCII digit, so `"持有10消耗5"`
+/// stays untouched) and standalone `"消耗0"` (NOT followed by an ASCII digit, so
+/// `"消耗05"` stays untouched).
+fn strip_standalone_zero_consumption(compact: &str) -> String {
+    let base = compact
+        .replace("无消耗", "")
+        .replace("無消耗", "")
+        .replace("不消耗", "");
+
+    // Strip `0消耗` only when NOT preceded by an ASCII digit (`10消耗` stays blocked).
+    let mut after_prefix = String::with_capacity(base.len());
+    let mut rest = base.as_str();
+    while let Some(pos) = rest.find("0消耗") {
+        let before = &rest[..pos];
+        let prev_is_digit = before
+            .chars()
+            .next_back()
+            .or_else(|| after_prefix.chars().next_back())
+            .is_some_and(|c| c.is_ascii_digit());
+        after_prefix.push_str(before);
+        if prev_is_digit {
+            after_prefix.push_str("0消耗");
+        }
+        rest = &rest[pos + "0消耗".len()..];
+    }
+    after_prefix.push_str(rest);
+
+    // Strip `消耗0` only when NOT followed by an ASCII digit (`消耗05` stays blocked).
+    let mut final_out = String::with_capacity(after_prefix.len());
+    let mut rest2 = after_prefix.as_str();
+    while let Some(pos) = rest2.find("消耗0") {
+        final_out.push_str(&rest2[..pos]);
+        let after = &rest2[pos + "消耗0".len()..];
+        if after.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            final_out.push_str("消耗0");
+        }
+        rest2 = after;
+    }
+    final_out.push_str(rest2);
+    final_out
+}
+
+/// Returns true if `"消耗"` appears anywhere except as a standalone zero-cost
+/// marker (`无消耗`, `無消耗`, `不消耗`, standalone `0消耗`, or standalone `消耗0`).
+fn contains_positive_consumption_word(compact: &str) -> bool {
+    strip_standalone_zero_consumption(compact).contains("消耗")
+}
+
+fn has_explicit_zero_cost_in_text(compact: &str) -> bool {
+    if compact.contains("无消耗")
+        || compact.contains("無消耗")
+        || compact.contains("不消耗")
+        || compact.contains("免费")
+        || compact.contains("免費")
+    {
+        return true;
+    }
+    // Check standalone `0消耗` (not preceded by an ASCII digit, e.g. `10消耗` is false).
+    let mut offset = 0;
+    while let Some(rel) = compact[offset..].find("0消耗") {
+        let pos = offset + rel;
+        let prev_is_digit = compact[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_digit());
+        if !prev_is_digit {
+            return true;
+        }
+        offset = pos + "0消耗".len();
+    }
+    // Check standalone `消耗0` (not followed by an ASCII digit, e.g. `消耗05` is false).
+    let mut rest = compact;
+    while let Some(pos) = rest.find("消耗0") {
+        let after = &rest[pos + "消耗0".len()..];
+        if !after.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn reading_order_joined(fragments: &[crate::screen::OcrFragment], min_conf: f64) -> String {
+    let mut ordered: Vec<&crate::screen::OcrFragment> = fragments
+        .iter()
+        .filter(|f| f.ocr_confidence >= min_conf)
+        .collect();
+    ordered.sort_by(|a, b| {
+        let ay = (a.region.y * 25.0).round() as i32;
+        let by = (b.region.y * 25.0).round() as i32;
+        ay.cmp(&by).then_with(|| {
+            a.region
+                .x
+                .partial_cmp(&b.region.x)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+    ordered
+        .into_iter()
+        .map(|f| f.text.replace(' ', ""))
+        .collect()
+}
+
+fn has_forbidden_support_modal_text(fragments: &[crate::screen::OcrFragment]) -> bool {
+    if contains_ap_recovery_prompt(fragments)
+        || contains_explicit_revive_prompt(fragments)
+        || contains_defeat_revive_prompt(fragments)
+    {
+        return true;
+    }
+
+    const FORBIDDEN_UNCONDITIONAL: [&str; 28] = [
+        "圣晶石",
+        "令咒",
+        "苹果",
+        "果实",
+        "行动力",
+        "体力",
+        "AP",
+        "KP",
+        "风暴",
+        "消费",
+        "购买",
+        "交换",
+        "兑换",
+        "兌换",
+        "撤退",
+        "续关",
+        "复活",
+        "復活",
+        "败北",
+        "全灭",
+        "道具自动使用设定",
+        "自动使用设定",
+        "所需",
+        "不足",
+        "所持数",
+        "持有数",
+        "费用",
+        "花费",
+    ];
+    let check_text = |compact: &str| -> bool {
+        let upper = compact.to_uppercase();
+        if FORBIDDEN_UNCONDITIONAL.iter().any(|w| upper.contains(w)) {
+            return true;
+        }
+        if contains_positive_consumption_word(compact) {
+            return true;
+        }
+        contains_nonzero_item_quantity(compact)
+    };
+
+    for f in fragments {
+        if f.ocr_confidence < SUPPORT_MODAL_SAFETY_OCR_MIN_SCORE {
+            continue;
+        }
+        let compact = f.text.replace(' ', "");
+        if check_text(&compact) {
+            return true;
+        }
+    }
+    let joined = reading_order_joined(fragments, SUPPORT_MODAL_SAFETY_OCR_MIN_SCORE);
+    if !joined.is_empty() && check_text(&joined) {
+        return true;
+    }
+    false
+}
+
+fn has_explicit_zero_cost_proof(fragments: &[crate::screen::OcrFragment]) -> bool {
+    if fragments.iter().any(|f| {
+        f.ocr_confidence >= 0.85 && has_explicit_zero_cost_in_text(&f.text.replace(' ', ""))
+    }) {
+        return true;
+    }
+    // Also check fragments on the same horizontal row joined left-to-right (all >= 0.85)
+    // in case OCR split `无` and `消耗` across adjacent boxes.
+    let mut high: Vec<&crate::screen::OcrFragment> = fragments
+        .iter()
+        .filter(|f| f.ocr_confidence >= 0.85)
+        .collect();
+    high.sort_by(|a, b| {
+        let ay = (a.region.y * 25.0).round() as i32;
+        let by = (b.region.y * 25.0).round() as i32;
+        ay.cmp(&by).then_with(|| {
+            a.region
+                .x
+                .partial_cmp(&b.region.x)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+    let mut idx = 0;
+    while idx < high.len() {
+        let row_y = high[idx].region.y;
+        let mut row_text = String::new();
+        while idx < high.len() && (high[idx].region.y - row_y).abs() <= 0.04 {
+            row_text.push_str(&high[idx].text.replace(' ', ""));
+            idx += 1;
+        }
+        if has_explicit_zero_cost_in_text(&row_text) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InRunStoryYesPrompt {
+    SkipCutscene,
+    ZeroCostSupportConfirm,
+    Blocked,
+}
+
+/// Shared classifier for the `InterludeStory` skip-stall `yes` confirmation prompt
+/// (`STORY_SKIP_CONFIRM_BODY_AREA`). Always enforces the full low-confidence danger/cost
+/// guard first, and requires positive zero-cost proof before confirming any support/buff
+/// dialog (`援护`/`支援`/`强化`).
+pub(crate) fn classify_in_run_story_skip_yes_prompt(
+    fragments: &[crate::screen::OcrFragment],
+    verified_free_support_context: bool,
+) -> InRunStoryYesPrompt {
+    if has_forbidden_support_modal_text(fragments) {
+        return InRunStoryYesPrompt::Blocked;
+    }
+    let confident_joined = reading_order_joined(fragments, 0.85);
+    if confident_joined.is_empty() {
+        return InRunStoryYesPrompt::Blocked;
+    }
+    if confident_joined.contains("跳过") {
+        return InRunStoryYesPrompt::SkipCutscene;
+    }
+    let mentions_support = confident_joined.contains("援护")
+        || confident_joined.contains("援護")
+        || confident_joined.contains("支援")
+        || confident_joined.contains("强化")
+        || confident_joined.contains("強化");
+    if mentions_support
+        && (verified_free_support_context || has_explicit_zero_cost_proof(fragments))
+    {
+        return InRunStoryYesPrompt::ZeroCostSupportConfirm;
+    }
+    InRunStoryYesPrompt::Blocked
+}
+
+fn is_support_modal_list_header(fragments: &[crate::screen::OcrFragment]) -> bool {
+    fragments.iter().any(|f| {
+        if f.ocr_confidence < 0.88 || f.region.y >= 0.25 {
+            return false;
+        }
+        let compact = f.text.replace(' ', "");
+        [
+            "支援请求",
+            "支援請求",
+            "援护请求",
+            "援護請求",
+            "选择支援",
+            "支援选择",
+            "支援要请",
+            "援护要请",
+        ]
+        .iter()
+        .any(|k| compact.contains(k))
+    })
+}
+
+fn is_support_modal_confirm_body(fragments: &[crate::screen::OcrFragment]) -> bool {
+    !is_support_modal_list_header(fragments)
+        && fragments.iter().any(|f| {
+            let cy = f.region.y + f.region.h / 2.0;
+            if f.ocr_confidence < 0.88 || !(0.16..=0.68).contains(&cy) {
+                return false;
+            }
+            let compact = f.text.replace(' ', "");
+            [
+                "支援请求",
+                "支援請求",
+                "援护请求",
+                "援護請求",
+                "请求支援",
+                "发动支援",
+                "发动援护",
+                "使用支援",
+                "使用该支援",
+            ]
+            .iter()
+            .any(|k| compact.contains(k))
+        })
+}
+
+/// Fast pre-filter on default-threshold OCR fragments to decide whether a
+/// dedicated `0.30`-threshold safety re-scan is warranted for pre-battle support
+/// modals (zero extra OCR cost on ordinary non-support frames).
+pub(crate) fn has_prebattle_support_modal_candidate(
+    fragments: &[crate::screen::OcrFragment],
+) -> bool {
+    is_support_modal_list_header(fragments) || is_support_modal_confirm_body(fragments)
+}
+
+fn is_confirm_button_label(canon: &str) -> bool {
+    matches!(
+        canon,
+        "决定" | "确定" | "确认" | "开始任务" | "是" | "发动" | "使用"
+    )
+}
+
+/// Existence check for whether ANY confirm-button candidate (including low-conf
+/// `0.30..0.89` or multi-candidate buttons) is already present on screen before
+/// tapping `推荐`. Strictly separated from the high-confidence unique click target
+/// so OCR jitter (e.g. `0.887 -> 0.929`) can NEVER forge a "newly appeared button"
+/// selection receipt.
+fn any_confirm_candidate_present(fragments: &[crate::screen::OcrFragment]) -> bool {
+    fragments.iter().any(|f| {
+        let cx = f.region.x + f.region.w / 2.0;
+        let cy = f.region.y + f.region.h / 2.0;
+        if f.ocr_confidence < SUPPORT_MODAL_SAFETY_OCR_MIN_SCORE || cx < 0.40 || cy < 0.60 {
+            return false;
+        }
+        let canon: String = f.text.chars().filter(|c| c.is_alphanumeric()).collect();
+        is_confirm_button_label(canon.as_str())
+            || ["决定", "确定", "确认", "开始任务", "发动"]
+                .iter()
+                .any(|k| canon.contains(k))
+    })
+}
+
+fn is_positive_selection_marker_text(compact: &str) -> bool {
+    const NEGATIVE_OR_ZERO_MARKERS: [&str; 22] = [
+        "未选择",
+        "未選擇",
+        "未选",
+        "未選",
+        "没有选择",
+        "沒有選擇",
+        "尚未选择",
+        "尚未選擇",
+        "请选择",
+        "請選擇",
+        "无选择",
+        "無選擇",
+        "选择0",
+        "選擇0",
+        "已选择0",
+        "已選擇0",
+        "已选0",
+        "已選0",
+        "选中0",
+        "選中0",
+        "0个",
+        "0项",
+    ];
+    if NEGATIVE_OR_ZERO_MARKERS
+        .iter()
+        .any(|neg| compact.contains(neg))
+        || compact.contains("0/1")
+        || compact.contains("0/2")
+        || compact.contains("0/3")
+    {
+        return false;
+    }
+    const POSITIVE_SELECTION_MARKERS: [&str; 12] = [
+        "已选择",
+        "已選擇",
+        "已选",
+        "已選",
+        "选择中",
+        "選擇中",
+        "选中",
+        "選中",
+        "当前选择",
+        "已设定",
+        "已設定",
+        "生效中",
+    ];
+    POSITIVE_SELECTION_MARKERS
+        .iter()
+        .any(|m| compact.contains(m))
+}
+
+/// Detect CN Main Interlude zero-cost pre-battle support-buff modals (such as
+/// 虚数大海战 「支援请求」 / 「援护请求」) purely from OCR fragments.
+///
+/// Safety invariants:
+/// 1. Strictly rejects ANY spendable resource, item quantity (`×10`, `10个`),
+///    positive consumption word, AP recovery, revive (`复活`), retreat, defeat,
+///    or `道具自动使用设定` — including low-confidence (`>= 0.30`) and split fragments.
+/// 2. Selecting `推荐` or tapping `Confirm` requires positive zero-cost proof:
+///    either explicit OCR zero-cost text (`无消耗`/`不消耗`/`免费`/standalone `0消耗`/`消耗0`)
+///    OR a verified permanent free-support Main Interlude chapter context (`9145`).
+///    When cost is unproven, only an explicit non-spending `不使用` button may be tapped.
+/// 3. Never escalates from `SelectRecommended` to `Confirm` on an unchanged or
+///    confidence-jittered list frame: an observable selection receipt (positive
+///    non-negated selection marker, separate confirm dialog, or confirm button that
+///    had ZERO candidates down to `0.30` before tapping) is required first; otherwise
+///    retries selection once and safely pauses.
+pub(crate) fn story_prebattle_support_modal_decision(
+    fragments: &[crate::screen::OcrFragment],
+    ctx: PrebattleSupportModalContext,
+) -> Option<PrebattleSupportModalDecision> {
+    const MAX_SELECT_ATTEMPTS_WITHOUT_RECEIPT: u32 = 2;
+
+    if has_forbidden_support_modal_text(fragments) {
+        return None;
+    }
+
+    let is_list_header = is_support_modal_list_header(fragments);
+    let is_confirm_body = is_support_modal_confirm_body(fragments);
+
+    if !is_list_header && !is_confirm_body {
+        return None;
+    }
+
+    let explicit_zero_cost = has_explicit_zero_cost_proof(fragments);
+    let zero_cost_proven = ctx.verified_free_support_context || explicit_zero_cost;
+
+    let unique_confirm_btn = {
+        let mut confirms = fragments.iter().filter(|f| {
+            let cx = f.region.x + f.region.w / 2.0;
+            let cy = f.region.y + f.region.h / 2.0;
+            if f.ocr_confidence < 0.90 || cx < 0.45 || !(0.68..=0.94).contains(&cy) {
+                return false;
+            }
+            let canon: String = f.text.chars().filter(|c| c.is_alphanumeric()).collect();
+            is_confirm_button_label(canon.as_str())
+        });
+        confirms.next().and_then(|btn| {
+            confirms.next().is_none().then_some(Point::new(
+                btn.region.x + btn.region.w / 2.0,
+                btn.region.y + btn.region.h / 2.0,
+            ))
+        })
+    };
+    let confirm_candidate_visible_now = any_confirm_candidate_present(fragments);
+
+    let unique_skip_btn = {
+        let mut skips = fragments.iter().filter(|f| {
+            let cy = f.region.y + f.region.h / 2.0;
+            if f.ocr_confidence < 0.90 || !(0.68..=0.94).contains(&cy) {
+                return false;
+            }
+            let canon: String = f.text.chars().filter(|c| c.is_alphanumeric()).collect();
+            matches!(
+                canon.as_str(),
+                "不使用" | "不请求" | "不使用支援" | "不需要支援" | "不发动"
+            )
+        });
+        skips.next().and_then(|btn| {
+            skips.next().is_none().then_some(Point::new(
+                btn.region.x + btn.region.w / 2.0,
+                btn.region.y + btn.region.h / 2.0,
+            ))
+        })
+    };
+
+    // Case 1: Separate confirmation dialog (`是否发动支援请求？` + `取消` / `是`).
+    // Never tap confirm unless either:
+    // - explicit zero-cost text is visible on this confirm screen, OR
+    // - we are inside a verified free-support chapter AND we already sent a selection
+    //   from the list screen (transitioning into this confirm dialog is our receipt).
+    if is_confirm_body {
+        let confirm_allowed = explicit_zero_cost
+            || (ctx.verified_free_support_context
+                && ctx.selection_state != PrebattleSupportSelectionState::Idle);
+        if confirm_allowed {
+            return unique_confirm_btn.map(PrebattleSupportModalDecision::Confirm);
+        }
+        return None;
+    }
+
+    // Case 2: Support list screen (`支援请求` / `选择支援`).
+    if !zero_cost_proven {
+        // Without positive zero-cost proof, NEVER select a buff or confirm;
+        // only an unambiguous non-spending `不使用` button is safe to tap.
+        return unique_skip_btn.map(PrebattleSupportModalDecision::SkipUnused);
+    }
+
+    let has_selection_marker = fragments.iter().any(|f| {
+        let cy = f.region.y + f.region.h / 2.0;
+        if f.ocr_confidence < 0.85 || !(0.14..=0.82).contains(&cy) {
+            return false;
+        }
+        let compact = f.text.replace(' ', "");
+        is_positive_selection_marker_text(&compact)
+    });
+
+    let recommended_point = fragments
+        .iter()
+        .find(|f| {
+            let cy = f.region.y + f.region.h / 2.0;
+            if f.ocr_confidence < 0.85 || !(0.18..=0.78).contains(&cy) {
+                return false;
+            }
+            let compact = f.text.replace(' ', "");
+            compact.contains("推荐") || compact.contains("推奨")
+        })
+        .map(|rec| {
+            let cx = (rec.region.x + rec.region.w / 2.0).clamp(0.22, 0.78);
+            let cy = (rec.region.y + rec.region.h / 2.0).clamp(0.20, 0.76);
+            Point::new(cx, cy)
+        });
+
+    match ctx.selection_state {
+        PrebattleSupportSelectionState::Idle => {
+            if has_selection_marker {
+                if let Some(btn) = unique_confirm_btn {
+                    return Some(PrebattleSupportModalDecision::Confirm(btn));
+                }
+            }
+            if let Some(point) = recommended_point {
+                return Some(PrebattleSupportModalDecision::SelectRecommended {
+                    point,
+                    confirm_candidate_visible_now,
+                });
+            }
+            unique_skip_btn.map(PrebattleSupportModalDecision::SkipUnused)
+        }
+        PrebattleSupportSelectionState::SelectionSent {
+            confirm_candidate_seen_before_tap,
+            select_attempts,
+        } => {
+            let selection_receipt_observed = has_selection_marker
+                || (!confirm_candidate_seen_before_tap && unique_confirm_btn.is_some());
+            if selection_receipt_observed {
+                if let Some(btn) = unique_confirm_btn {
+                    return Some(PrebattleSupportModalDecision::Confirm(btn));
+                }
+            }
+            if select_attempts < MAX_SELECT_ATTEMPTS_WITHOUT_RECEIPT {
+                if let Some(point) = recommended_point {
+                    return Some(PrebattleSupportModalDecision::SelectRecommended {
+                        point,
+                        confirm_candidate_visible_now: confirm_candidate_seen_before_tap
+                            || confirm_candidate_visible_now,
+                    });
+                }
+            }
+            Some(PrebattleSupportModalDecision::Pause(
+                "战前「支援请求」点选推荐后未检测到选中回执，已安全暂停，请手动确认",
+            ))
+        }
+        PrebattleSupportSelectionState::SelectionVerified => {
+            if has_selection_marker {
+                if let Some(btn) = unique_confirm_btn {
+                    return Some(PrebattleSupportModalDecision::Confirm(btn));
+                }
+            }
+            Some(PrebattleSupportModalDecision::Pause(
+                "战前「支援请求」确认后仍停留在未选中状态，已安全暂停，请手动确认",
+            ))
+        }
+    }
 }

@@ -581,17 +581,39 @@ impl SidecarClient {
         image_path: Option<&Path>,
         region: NormRect,
     ) -> Result<OcrRegionResult, CvError> {
-        let mut req = request(
-            SidecarCommand::OcrRegion,
-            serde_json::json!({
-                "region": {
-                    "x": region.x,
-                    "y": region.y,
-                    "w": region.w,
-                    "h": region.h,
-                },
-            }),
-        )?;
+        self.ocr_region_inner(image_path, region, None)
+    }
+
+    /// Run OCR inside the given normalized region with an explicit per-call
+    /// RapidOCR `minScore` threshold (e.g. `0.30` for safety-critical danger/cost
+    /// scans without lowering thresholds for unrelated recognition calls).
+    pub fn ocr_region_with_min_score(
+        &mut self,
+        image_path: Option<&Path>,
+        region: NormRect,
+        min_score: f64,
+    ) -> Result<OcrRegionResult, CvError> {
+        self.ocr_region_inner(image_path, region, Some(min_score.clamp(0.0, 1.0)))
+    }
+
+    fn ocr_region_inner(
+        &mut self,
+        image_path: Option<&Path>,
+        region: NormRect,
+        min_score: Option<f64>,
+    ) -> Result<OcrRegionResult, CvError> {
+        let mut payload = serde_json::json!({
+            "region": {
+                "x": region.x,
+                "y": region.y,
+                "w": region.w,
+                "h": region.h,
+            },
+        });
+        if let Some(score) = min_score {
+            payload["minScore"] = serde_json::json!(score);
+        }
+        let mut req = request(SidecarCommand::OcrRegion, payload)?;
         Self::add_image_path(&mut req, image_path);
         let resp = self.send_recv_with_timeout(&req, RECOVERABLE_OCR_COMMAND_TIMEOUT)?;
         if let Some(err) = resp.get("error").and_then(|v| v.as_str()) {

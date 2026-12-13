@@ -144,22 +144,34 @@ impl StoryPort for DevicePort {
 
                 loop {
                     cancel.check()?;
-                    let (size, obs) = crate::commands::automation::cn_nav::observe_with_recovery(
-                        &app_for_loop,
-                        cv,
-                        device,
-                        cancel,
-                        frame,
-                        need_fresh,
-                        |cv, frame, size| {
-                            Ok((
-                                size,
-                                observe_story_frame(cv, frame, route_state.activity_seen())?,
-                            ))
-                        },
-                    )?;
+                    let (size, (obs, support_modal)) =
+                        crate::commands::automation::cn_nav::observe_with_recovery(
+                            &app_for_loop,
+                            cv,
+                            device,
+                            cancel,
+                            frame,
+                            need_fresh,
+                            |cv, frame, size| {
+                                Ok((
+                                    size,
+                                    observe_story_frame(
+                                        cv,
+                                        frame,
+                                        route_state.activity_seen(),
+                                        route_state.allow_prebattle_support_modal(),
+                                        route_state.support_modal_context(),
+                                    )?,
+                                ))
+                            },
+                        )?;
                     need_fresh = false;
-                    match route_state.next(&obs) {
+                    let action = if let Some(modal_action) = support_modal {
+                        route_state.advance_support_modal(modal_action)
+                    } else {
+                        route_state.next(&obs)
+                    };
+                    match action {
                         StoryPhaseAction::Tap { point, .. } => {
                             cancel.check()?;
                             crate::touch::tap_humanized(device, size, point)?;

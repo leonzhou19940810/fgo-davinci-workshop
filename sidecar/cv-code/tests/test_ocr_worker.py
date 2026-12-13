@@ -618,3 +618,78 @@ def test_bounded_lru_cache_evicts_oldest_and_refreshes_on_get():
     cache["c"] = 3
     assert list(cache.keys()) == ["a", "c"]
     assert "b" not in cache
+
+
+def test_worker_text_score_override_preserves_low_conf_danger_fragments_without_leaking(
+    monkeypatch,
+) -> None:
+    """B1-2 cross-layer regression: RapidOCR's default 0.50 text_score must be
+    overridable down to 0.30 for safety scans, and the very next default call
+    must restore 0.50 so low-confidence noise never leaks to unrelated callers.
+    """
+    from mash_cv.ocr_worker import RapidOcrEngine
+
+    raw_items = [
+        ([[0, 0], [10, 0], [10, 10], [0, 10]], "购买", 0.30),
+        ([[12, 0], [22, 0], [22, 10], [12, 10]], "消耗道具", 0.35),
+        ([[24, 0], [34, 0], [34, 10], [24, 10]], "复活", 0.40),
+        ([[36, 0], [46, 0], [46, 10], [36, 10]], "圣晶石", 0.49),
+        ([[48, 0], [58, 0], [58, 10], [48, 10]], "令咒", 0.50),
+    ]
+
+    class _StatefulRapidOcrStub:
+        def __init__(self) -> None:
+            self.text_score = 0.50
+
+        def __call__(self, _image, text_score=None):
+            # Mirror RapidOCR 3.10.0 update_params: mutate self.text_score when provided.
+            if text_score is not None:
+                self.text_score = text_score
+            kept = [item for item in raw_items if item[2] >= self.text_score]
+            return SimpleNamespace(
+                boxes=np.asarray([item[0] for item in kept], dtype=np.float32) if kept else None,
+                txts=tuple(item[1] for item in kept) if kept else None,
+                scores=tuple(item[2] for item in kept) if kept else None,
+            )
+
+    def _make_engine(_server: str) -> RapidOcrEngine:
+        engine = RapidOcrEngine.__new__(RapidOcrEngine)
+        engine._engine = _StatefulRapidOcrStub()
+        engine._default_text_score = 0.50
+        engine._text_score_overridden = False
+        return engine
+
+    img = np.zeros((16, 64, 3), dtype=np.uint8)
+    reader = _request_bytes(
+        [
+            ({"id": 1, "action": "detect", "server": "CN", "textScore": 0.30}, [img]),
+            ({"id": 2, "action": "detect", "server": "CN"}, [img]),
+            ({"id": 3, "action": "quit"}, []),
+        ]
+    )
+    writer = io.BytesIO()
+    serve(reader, writer, engine_factory=_make_engine)
+    writer.seek(0)
+
+    low_resp, _ = read_message(writer)
+    assert low_resp["ok"] is True
+    assert [row[1] for row in low_resp["result"]] == ["购买", "消耗道具", "复活", "圣晶石", "令咒"]
+
+    default_resp, _ = read_message(writer)
+    assert default_resp["ok"] is True
+    assert [row[1] for row in default_resp["result"]] == ["令咒"]
+
+    # Also verify _ocr_region forwards min_score via cv._handle_ocr_region cleanly.
+    seen_scores: list[object] = []
+
+    class _CapturingOcr:
+        def __call__(self, _crop, *, text_score=None):
+            seen_scores.append(text_score)
+            return ([([[0, 0], [10, 0], [10, 10], [0, 10]], "消耗道具", 0.35)], 0.0)
+
+    monkeypatch.setattr(cv, "_get_ocr", lambda: _CapturingOcr())
+    out_low = cv._ocr_region(img, {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}, min_score=0.30)
+    out_default = cv._ocr_region(img, {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0})
+    assert out_low["fragments"][0]["text"] == "消耗道具"
+    assert out_default["fragments"][0]["text"] == "消耗道具"
+    assert seen_scores == [0.30, None]

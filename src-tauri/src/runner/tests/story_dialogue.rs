@@ -328,19 +328,82 @@ fn zero_cost_support_confirm_answers_while_cost_confirm_stays_blocked() {
         assert!(blocked_taps.iter().all(|&tap| near(tap, Point::new(0.93, 0.05))));
     }
 
-    // 2) Zero-cost support/buff confirmation (`是否发动援护效果？`) taps `yes`.
-    let mut ok_rig = story_clear_runner(Frame {
-        skip: true,
-        skip_yes_only: true,
-        body: "是否发动援护效果？",
-        ..Frame::default()
-    });
-    for _ in 0..4 {
-        assert!(!ok_rig.runner.handle_story_clear_in_run_story().unwrap());
+    // 2) Unproven support/buff confirmation (`是否发动援护效果？` without zero-cost proof or verified
+    //    free-support chapter) MUST NOT tap `yes` (B1-3).
+    {
+        let mut unproven_rig = story_clear_runner(Frame {
+            skip: true,
+            skip_yes_only: true,
+            body: "是否发动援护效果？",
+            ..Frame::default()
+        });
+        for _ in 0..4 {
+            assert!(!unproven_rig.runner.handle_story_clear_in_run_story().unwrap());
+        }
+        let unproven_taps = unproven_rig.taps();
+        assert_eq!(
+            unproven_taps.len(),
+            3,
+            "unproven support confirmation must not tap yes"
+        );
+        assert!(unproven_taps
+            .iter()
+            .all(|&tap| near(tap, Point::new(0.93, 0.05))));
     }
-    let ok_taps = ok_rig.taps();
-    assert_eq!(ok_taps.len(), 4);
-    assert!(near(ok_taps[3], Point::new(0.655, 0.785)));
+
+    // 3) Explicitly zero-cost support/buff confirmation (`是否发动援护效果？|无消耗`) taps `yes`.
+    {
+        let mut ok_rig = story_clear_runner(Frame {
+            skip: true,
+            skip_yes_only: true,
+            body: "是否发动援护效果？|无消耗",
+            ..Frame::default()
+        });
+        for _ in 0..4 {
+            assert!(!ok_rig.runner.handle_story_clear_in_run_story().unwrap());
+        }
+        let ok_taps = ok_rig.taps();
+        assert_eq!(ok_taps.len(), 4);
+        assert!(near(ok_taps[3], Point::new(0.655, 0.785)));
+    }
+
+    // 4) Verified free-support chapter (9145) taps `yes` when clean, but STILL blocks item cost (`×10`).
+    {
+        let mut verified_rig = story_clear_runner(Frame {
+            skip: true,
+            skip_yes_only: true,
+            body: "是否发动援护效果？",
+            ..Frame::default()
+        });
+        verified_rig.runner.config.story_free_prebattle_support = true;
+        for _ in 0..4 {
+            assert!(!verified_rig.runner.handle_story_clear_in_run_story().unwrap());
+        }
+        let taps = verified_rig.taps();
+        assert_eq!(taps.len(), 4);
+        assert!(near(taps[3], Point::new(0.655, 0.785)));
+    }
+    {
+        let mut paid_verified_rig = story_clear_runner(Frame {
+            skip: true,
+            skip_yes_only: true,
+            body: "是否发动援护效果？|炫彩鱼鳞×10",
+            ..Frame::default()
+        });
+        paid_verified_rig.runner.config.story_free_prebattle_support = true;
+        for _ in 0..4 {
+            assert!(!paid_verified_rig
+                .runner
+                .handle_story_clear_in_run_story()
+                .unwrap());
+        }
+        let taps = paid_verified_rig.taps();
+        assert_eq!(
+            taps.len(),
+            3,
+            "item-cost confirmation must be blocked even in verified 9145 context"
+        );
+    }
 }
 
 #[test]
@@ -463,4 +526,255 @@ fn battle_load_wait_triggers_ocr_dialogue_fallback_through_runner_loop() {
         !matches!(*run.state.lock_or_recover(), RunnerState::Error { .. }),
         "must advance dialogue instead of timing out battle load"
     );
+}
+
+#[test]
+fn prebattle_support_modal_selects_recommended_confirms_and_caps_retries() {
+    struct SupportModalPort {
+        fragments: Arc<Mutex<Vec<OcrFragment>>>,
+    }
+    impl ObservationPort for SupportModalPort {
+        fn element(&mut self, _: &str, _: &str) -> Reading<ElementMatch> {
+            Ok(element(false, 0.0, 0.0))
+        }
+        fn ocr(&mut self, _: NormRect) -> Reading<OcrRegionResult> {
+            let frags = self.fragments.lock().unwrap().clone();
+            Ok(OcrRegionResult {
+                full_text: frags.iter().map(|f| f.text.as_str()).collect::<Vec<_>>().join(" "),
+                fragments: frags,
+            })
+        }
+        fn screen(&mut self) -> Reading<Screen> {
+            Ok(Screen::Unknown)
+        }
+        fn battle_frame(&mut self, _: &[Point]) -> Reading<checkpoint::BattleFrame> {
+            unreachable!()
+        }
+        fn label(&mut self) -> Reading<(String, f64)> {
+            unreachable!()
+        }
+        fn scene(&mut self) -> Reading<Option<(u32, u32)>> {
+            unreachable!()
+        }
+        fn slot_luma(&mut self, _: Point) -> Reading<f64> {
+            unreachable!()
+        }
+        fn skill_sample(
+            &mut self,
+            _: Option<Point>,
+            _: &mut Option<tempfile::TempDir>,
+        ) -> AutomationResult<SkillSample> {
+            unreachable!()
+        }
+        fn skill_dialog(&mut self, _: Option<&Path>) -> Reading<SkillUseDialogProbe> {
+            unreachable!()
+        }
+        fn cards(
+            &mut self,
+            _: &[u32],
+            _: Option<&Path>,
+            _: bool,
+            _: bool,
+        ) -> Reading<Vec<CommandCardMatch>> {
+            unreachable!()
+        }
+    }
+
+    let mk = |text: &str, x: f64, y: f64| OcrFragment {
+        text: text.into(),
+        ocr_confidence: 0.98,
+        region: NormRect {
+            x,
+            y,
+            w: 0.10,
+            h: 0.05,
+        },
+    };
+    let list_screen = vec![
+        mk("支援请求", 0.44, 0.12),
+        mk("推荐", 0.28, 0.42),
+        mk("决定", 0.64, 0.80),
+    ];
+    let confirm_screen = vec![
+        mk("是否发动支援请求？", 0.35, 0.40),
+        mk("取消", 0.30, 0.78),
+        mk("是", 0.65, 0.78),
+    ];
+
+    // 1) Unverified chapter without explicit zero-cost text MUST NOT tap anything.
+    {
+        let frags = Arc::new(Mutex::new(list_screen.clone()));
+        let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+        config.chapter_clear = true;
+        config.story_clear = true;
+        config.story_free_prebattle_support = false;
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let taps = Arc::new(Mutex::new(Vec::new()));
+        let mut runner = Runner::offline(
+            config,
+            vec![],
+            &run,
+            Arc::new(clock::VirtualClock::default()),
+            Box::new(SupportModalPort { fragments: frags }),
+            Box::new(Taps(taps.clone())),
+        );
+        assert!(!runner.handle_story_clear_prebattle_support_modal().unwrap());
+        assert!(taps.lock().unwrap().is_empty());
+    }
+
+    // 2) Dropped selection tap (screen stays identical): retries selection once, NEVER taps
+    // `决定`, and safely pauses on the third poll.
+    {
+        let frags = Arc::new(Mutex::new(list_screen.clone()));
+        let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+        config.chapter_clear = true;
+        config.story_clear = true;
+        config.story_free_prebattle_support = true;
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let taps = Arc::new(Mutex::new(Vec::new()));
+        let mut runner = Runner::offline(
+            config,
+            vec![],
+            &run,
+            Arc::new(clock::VirtualClock::default()),
+            Box::new(SupportModalPort { fragments: frags }),
+            Box::new(Taps(taps.clone())),
+        );
+        assert!(runner.handle_story_clear_prebattle_support_modal().unwrap());
+        assert!(matches!(
+            runner.battle.story_in_run_support_modal_state,
+            PrebattleSupportSelectionState::SelectionSent {
+                select_attempts: 1,
+                ..
+            }
+        ));
+        assert!(runner.handle_story_clear_prebattle_support_modal().unwrap());
+        assert!(matches!(
+            runner.battle.story_in_run_support_modal_state,
+            PrebattleSupportSelectionState::SelectionSent {
+                select_attempts: 2,
+                ..
+            }
+        ));
+        assert!(runner.handle_story_clear_prebattle_support_modal().unwrap());
+        assert!(matches!(*run.state.lock_or_recover(), RunnerState::Error { .. }));
+        let recorded = taps.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(
+            recorded.iter().all(|p| p.0 < 864),
+            "identical list screen must never tap the right-side Confirm button: {recorded:?}"
+        );
+    }
+
+    // 3) Verified chapter: select `推荐` -> confirm popup appears -> taps `是`, then caps at 4
+    // total taps if the confirm popup remains stuck.
+    {
+        let frags = Arc::new(Mutex::new(list_screen));
+        let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+        config.chapter_clear = true;
+        config.story_clear = true;
+        config.story_free_prebattle_support = true;
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let taps = Arc::new(Mutex::new(Vec::new()));
+        let mut runner = Runner::offline(
+            config,
+            vec![],
+            &run,
+            Arc::new(clock::VirtualClock::default()),
+            Box::new(SupportModalPort {
+                fragments: frags.clone(),
+            }),
+            Box::new(Taps(taps.clone())),
+        );
+        assert!(runner.handle_story_clear_prebattle_support_modal().unwrap());
+        *frags.lock().unwrap() = confirm_screen;
+        assert!(runner.handle_story_clear_prebattle_support_modal().unwrap());
+        assert_eq!(
+            runner.battle.story_in_run_support_modal_state,
+            PrebattleSupportSelectionState::SelectionVerified
+        );
+        assert!(runner.handle_story_clear_prebattle_support_modal().unwrap());
+        assert!(runner.handle_story_clear_prebattle_support_modal().unwrap());
+        assert!(runner.handle_story_clear_prebattle_support_modal().unwrap());
+        assert!(matches!(*run.state.lock_or_recover(), RunnerState::Error { .. }));
+        assert_eq!(taps.lock().unwrap().len(), 4);
+    }
+
+    // 4) Safe `攻略提示` mentioning `"视为败北"` must NOT false-pause inside support modal probe.
+    {
+        let gimmick_tip = vec![
+            mk("攻略提示", 0.44, 0.14),
+            mk("如果不在8回合内击败所有敌人就视为败北", 0.32, 0.45),
+            mk("关闭", 0.46, 0.78),
+        ];
+        let frags = Arc::new(Mutex::new(gimmick_tip));
+        let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+        config.chapter_clear = true;
+        config.story_clear = true;
+        config.story_free_prebattle_support = true;
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let taps = Arc::new(Mutex::new(Vec::new()));
+        let mut runner = Runner::offline(
+            config,
+            vec![],
+            &run,
+            Arc::new(clock::VirtualClock::default()),
+            Box::new(SupportModalPort { fragments: frags }),
+            Box::new(Taps(taps.clone())),
+        );
+        assert!(!runner.handle_story_clear_prebattle_support_modal().unwrap());
+        assert!(matches!(*run.state.lock_or_recover(), RunnerState::Running));
+        assert!(taps.lock().unwrap().is_empty());
+    }
+
+    // 5) B2-1 Runner path: confirm button confidence jitter (0.887 -> 0.929) on an unselected
+    //    list MUST NOT forge a selection receipt; retries selection once then pauses cleanly.
+    {
+        let mk_conf = |text: &str, x: f64, y: f64, conf: f64| OcrFragment {
+            text: text.into(),
+            ocr_confidence: conf,
+            region: NormRect {
+                x,
+                y,
+                w: 0.10,
+                h: 0.05,
+            },
+        };
+        let frags = Arc::new(Mutex::new(vec![
+            mk_conf("支援请求", 0.44, 0.12, 0.98),
+            mk_conf("推荐", 0.28, 0.42, 0.96),
+            mk_conf("决定", 0.64, 0.80, 0.887),
+        ]));
+        let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+        config.chapter_clear = true;
+        config.story_clear = true;
+        config.story_free_prebattle_support = true;
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let taps = Arc::new(Mutex::new(Vec::new()));
+        let mut runner = Runner::offline(
+            config,
+            vec![],
+            &run,
+            Arc::new(clock::VirtualClock::default()),
+            Box::new(SupportModalPort {
+                fragments: frags.clone(),
+            }),
+            Box::new(Taps(taps.clone())),
+        );
+        assert!(runner.handle_story_clear_prebattle_support_modal().unwrap());
+        *frags.lock().unwrap() = vec![
+            mk_conf("支援请求", 0.44, 0.12, 0.98),
+            mk_conf("推荐", 0.28, 0.42, 0.96),
+            mk_conf("决定", 0.64, 0.80, 0.929),
+        ];
+        assert!(runner.handle_story_clear_prebattle_support_modal().unwrap());
+        assert!(runner.handle_story_clear_prebattle_support_modal().unwrap());
+        assert!(matches!(*run.state.lock_or_recover(), RunnerState::Error { .. }));
+        let recorded = taps.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(
+            recorded.iter().all(|p| p.0 < 864),
+            "confidence jitter 0.887 -> 0.929 must never tap right-side Confirm button: {recorded:?}"
+        );
+    }
 }

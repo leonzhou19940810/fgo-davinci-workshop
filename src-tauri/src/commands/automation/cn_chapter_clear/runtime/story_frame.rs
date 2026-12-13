@@ -170,7 +170,9 @@ pub(super) fn observe_story_frame(
     cv: &mut SidecarClient,
     frame: &Path,
     activity_seen: bool,
-) -> Result<StoryPhaseObservation, String> {
+    allow_prebattle_support_modal: bool,
+    support_modal_ctx: crate::runner::PrebattleSupportModalContext,
+) -> Result<(StoryPhaseObservation, Option<crate::runner::PrebattleSupportModalDecision>), String> {
     let mut screen = cv.detect(Some(frame)).map_err(|e| e.to_string())?;
     let (modal, unified_frags) = probe_cn_modal_with_fragments(cv, frame, Some(screen))?;
     let defeat_prompt = match modal {
@@ -193,16 +195,19 @@ pub(super) fn observe_story_frame(
     };
 
     if defeat_prompt || screen == Screen::APRecovery {
-        return Ok(StoryPhaseObservation {
-            screen,
-            defeat_prompt,
-            start_confirm: None,
-            story_skip: None,
-            story_skip_yes: None,
-            completion_tap: None,
-            reward_continue_only: None,
-            list_visible: false,
-        });
+        return Ok((
+            StoryPhaseObservation {
+                screen,
+                defeat_prompt,
+                start_confirm: None,
+                story_skip: None,
+                story_skip_yes: None,
+                completion_tap: None,
+                reward_continue_only: None,
+                list_visible: false,
+            },
+            None,
+        ));
     }
 
     let start_confirm = if let Some(btn) = find_point(cv, frame, "InterludeList", "start_button")? {
@@ -473,7 +478,35 @@ pub(super) fn observe_story_frame(
             None
         };
 
+    let support_modal = if screen == Screen::Unknown
+        && matches!(
+            modal,
+            crate::commands::automation::cn_nav::CnModalDecision::None
+        )
+        && start_confirm.is_none()
+        && completion_tap.is_none()
+        && reward_continue_only.is_none()
+        && allow_prebattle_support_modal
+        && crate::runner::has_prebattle_support_modal_candidate(&unified_frags)
+    {
+        // Re-scan the modal region at min_score = 0.30 so RapidOCR's default 0.50
+        // filter can never silently drop 0.30..0.49 cost/danger fragments or low-conf
+        // confirm button candidates before Rust safety guards evaluate them.
+        let safety_frags = cv
+            .ocr_region_with_min_score(
+                Some(frame),
+                crate::commands::automation::cn_nav::STORY_MODAL_UNIFIED_AREA,
+                crate::runner::SUPPORT_MODAL_SAFETY_OCR_MIN_SCORE,
+            )
+            .map_err(|e| e.to_string())?
+            .fragments;
+        crate::runner::story_prebattle_support_modal_decision(&safety_frags, support_modal_ctx)
+    } else {
+        None
+    };
+
     let list_visible = if start_confirm.is_none()
+        && support_modal.is_none()
         && completion_tap.is_none()
         && reward_continue_only.is_none()
         && matches!(
@@ -504,16 +537,19 @@ pub(super) fn observe_story_frame(
         false
     };
 
-    Ok(StoryPhaseObservation {
-        screen,
-        defeat_prompt: false,
-        start_confirm,
-        story_skip,
-        story_skip_yes,
-        completion_tap,
-        reward_continue_only,
-        list_visible,
-    })
+    Ok((
+        StoryPhaseObservation {
+            screen,
+            defeat_prompt: false,
+            start_confirm,
+            story_skip,
+            story_skip_yes,
+            completion_tap,
+            reward_continue_only,
+            list_visible,
+        },
+        support_modal,
+    ))
 }
 
 /// Unified startup/resume modal & battle classifier used by `inspect_startup_screen`.

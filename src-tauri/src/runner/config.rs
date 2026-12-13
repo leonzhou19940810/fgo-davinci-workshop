@@ -188,6 +188,11 @@ pub struct RunConfig {
     /// skip own-party TeamVerification, and fight with safe NP-first card auto.
     #[serde(skip)]
     pub(crate) story_support_only: bool,
+    /// Internal marker enabled ONLY for verified permanent zero-cost pre-battle
+    /// support Main Interludes (currently CN chapter 9145 虚数大海战); cannot be
+    /// enabled by incoming IPC.
+    #[serde(skip)]
+    pub(crate) story_free_prebattle_support: bool,
     #[serde(skip)]
     pub interlude: Option<InterludeWorkflowConfig>,
     /// Mystic Code selected for this team. When present, TeamConfirm checks
@@ -396,6 +401,7 @@ impl RunConfig {
             chapter_clear: false,
             story_clear: false,
             story_support_only: false,
+            story_free_prebattle_support: false,
             interlude: None,
             mystic_code_id: project.mystic_code_id,
             party_order: None,

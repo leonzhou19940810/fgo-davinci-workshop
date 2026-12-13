@@ -236,9 +236,13 @@ impl Runner {
                 if screen == Screen::Unknown {
                     story_dialogue_unknown_probes =
                         story_dialogue_unknown_probes.saturating_add(1);
-                    if self.advance_story_clear_dialogue_with_ocr_fallback(
-                        story_dialogue_unknown_probes % 3 == 0,
-                    )? {
+                    let run_ocr_fallback = story_dialogue_unknown_probes % 3 == 0;
+                    let handled = self
+                        .advance_story_clear_dialogue_with_ocr_fallback(run_ocr_fallback)?
+                        || (run_ocr_fallback
+                            && !saw_battle_in_story_clear
+                            && self.handle_story_clear_prebattle_support_modal()?);
+                    if handled {
                         if self.is_cancelled()
                             || matches!(*self.state.lock_or_recover(), RunnerState::Error { .. })
                         {
@@ -263,6 +267,8 @@ impl Runner {
                 self.battle.story_in_run_skip_stalls = 0;
                 self.battle.story_in_run_choice_taps = 0;
                 self.battle.story_in_run_dialogue_taps = 0;
+                self.battle.story_in_run_support_modal_taps = 0;
+                self.battle.story_in_run_support_modal_state = PrebattleSupportSelectionState::Idle;
             }
 
             if chapter_clear_reward_probe(

@@ -941,6 +941,10 @@ mod story_mode_tests {
         inject_locate_error: Option<String>,
         after_phase_override: Option<Vec<StoryQuestRow>>,
         last_battle_config: Option<RunConfig>,
+        chapter_header: String,
+        relocated_headers: Vec<String>,
+        observed_route_free_support: Vec<bool>,
+        observed_battle_free_support: Vec<bool>,
     }
 
     impl StorySim {
@@ -981,6 +985,10 @@ mod story_mode_tests {
                 inject_locate_error: None,
                 after_phase_override: None,
                 last_battle_config: None,
+                chapter_header: String::new(),
+                relocated_headers: Vec::new(),
+                observed_route_free_support: Vec::new(),
+                observed_battle_free_support: Vec::new(),
             }
         }
 
@@ -989,6 +997,7 @@ mod story_mode_tests {
                 rows: self.rows.clone(),
                 at_top: true,
                 at_bottom: true,
+                chapter_header: self.chapter_header.clone(),
             }
         }
     }
@@ -1022,6 +1031,11 @@ mod story_mode_tests {
             }
             if !self.relocated_batches.is_empty() {
                 self.rows = self.relocated_batches.remove(0);
+                if !self.relocated_headers.is_empty() {
+                    self.chapter_header = self.relocated_headers.remove(0);
+                } else {
+                    self.chapter_header.clear();
+                }
                 return Ok(Some(self.view()));
             }
             Ok(None)
@@ -1039,6 +1053,8 @@ mod story_mode_tests {
                 assert_eq!(target.ap, Some(0), "must never tap non-0 AP row");
                 assert!(!target.is_free_quest, "must never tap Free Quest row");
                 self.taps += 1;
+                self.observed_route_free_support
+                    .push(route.support_modal_context().verified_free_support_context);
             }
             if self.inject_defeat {
                 let obs = StoryPhaseObservation {
@@ -1200,6 +1216,8 @@ mod story_mode_tests {
             assert!(config.ap_recovery_items.is_empty());
             assert!(config.chapter_clear);
             assert!(config.story_clear);
+            self.observed_battle_free_support
+                .push(config.story_free_prebattle_support);
             self.last_battle_config = Some(config);
             self.battle_calls += 1;
             Ok(BattleOutcome {
@@ -1213,6 +1231,78 @@ mod story_mode_tests {
                 error_message: None,
             })
         }
+    }
+
+    #[tokio::test]
+    async fn story_list_workflow_authorizes_9145_imaginary_scramble_and_revokes_after_cross_chapter_relocation() {
+        // Real B1-1 production entry (`drive_story_list` for ListOnly 9145):
+        // Phase 1 runs inside verified 9145 (虚数大海战), then auto-relocates to 大奥,
+        // which MUST revoke free-support authorization on BOTH StoryPhaseRoute and Battle RunConfig.
+        let mut sim = StorySim::new(
+            vec![make_row(
+                "【强敌】攻击敌舰(虚数属性：γ)",
+                Some(0),
+                0,
+                1,
+                false,
+                false,
+            )],
+            vec![true, true],
+        );
+        sim.saved.workflow.chapter_id = 9145;
+        sim.saved.workflow.chapter_name = "凹型虚数怪理 幻想海沟（虚数大海战）".into();
+        sim.chapter_header = "凹型虚数怪理 幻想海沟".into();
+        sim.relocated_batches = vec![vec![make_row("温暖的走廊", Some(0), 0, 1, false, false)]];
+        sim.relocated_headers = vec!["德川回天迷宫 大奥".into()];
+
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+        assert_eq!(sim.observed_route_free_support, vec![true, false]);
+        assert_eq!(sim.observed_battle_free_support, vec![true, false]);
+        assert_eq!(
+            sim.saved.workflow.chapter_id, 0,
+            "cross-chapter relocation must clear stale persisted chapter_id"
+        );
+
+        // Contradicting live screen header MUST override even positive 9145 title evidence
+        // and saved_chapter_id == 9145.
+        let mut mismatch = StorySim::new(
+            vec![make_row(
+                "【强敌】攻击敌舰(虚数属性：γ)",
+                Some(0),
+                0,
+                1,
+                false,
+                false,
+            )],
+            vec![true],
+        );
+        mismatch.saved.workflow.chapter_id = 9145;
+        mismatch.chapter_header = "德川回天迷宫 大奥".into();
+        drive_story_list(&mut mismatch).await.unwrap();
+        assert_eq!(mismatch.observed_route_free_support, vec![false]);
+        assert_eq!(mismatch.observed_battle_free_support, vec![false]);
+
+        // B1-1 error-recovery path: if `auto_locate_story_list` fails AFTER leaving 9145
+        // (e.g. opened another chapter map but could not find a spot), persisted `chapter_id`
+        // MUST already be cleared to 0 BEFORE `.await?` returns Err, so resuming on a generic
+        // row (`攻击？？？`) NEVER resurrects stale 9145 free-support authorization.
+        let mut err_sim = StorySim::new(vec![], vec![true]);
+        err_sim.saved.workflow.chapter_id = 9145;
+        err_sim.inject_locate_error = Some("已进入大奥地图但未找到可推进地点".into());
+        assert!(drive_story_list(&mut err_sim).await.is_err());
+        assert_eq!(
+            err_sim.saved.workflow.chapter_id, 0,
+            "stale 9145 chapter_id must be revoked and persisted BEFORE auto_locate_story_list can fail"
+        );
+        // Simulate pause -> user resume in a new drive_story_list invocation (fresh relocated_cross_chapter=false).
+        err_sim.inject_locate_error = None;
+        err_sim.rows = vec![make_row("攻击？？？", Some(0), 0, 1, false, false)];
+        err_sim.chapter_header.clear();
+        drive_story_list(&mut err_sim).await.unwrap();
+        assert_eq!(err_sim.observed_route_free_support, vec![false]);
+        assert_eq!(err_sim.observed_battle_free_support, vec![false]);
+        assert_eq!(err_sim.saved.workflow.quests[0].chapter_id, 0);
     }
 
     #[tokio::test]
@@ -1349,6 +1439,7 @@ mod story_mode_tests {
             rows: vec![],
             at_top: true,
             at_bottom: true,
+            chapter_header: String::new(),
         };
         assert!(matches!(
             select_next_story_row(&empty, None, &[]),
@@ -1492,6 +1583,7 @@ mod story_mode_tests {
                 rows,
                 at_top: true,
                 at_bottom: true,
+                chapter_header: String::new(),
             }
         }
     }
@@ -1602,6 +1694,7 @@ mod story_mode_tests {
                     rows: vec![],
                     at_top: true,
                     at_bottom: true,
+                    chapter_header: String::new(),
                 }));
             }
             Ok(PhaseSegmentOutcome::Settled(self.current_view()))
@@ -2114,6 +2207,7 @@ mod story_mode_tests {
             rows: vec![cand_a.clone(), cand_b.clone()],
             at_top: true,
             at_bottom: true,
+            chapter_header: String::new(),
         };
         assert!(verify_story_progress_advanced(&base, &ambig_view).is_err());
 
@@ -3419,6 +3513,189 @@ mod free_queue_tests {
         assert!(!single.repeat_mission);
         assert!(single.ap_recovery_items.is_empty());
         assert_eq!(single.max_mission_runs, Some(1));
+        assert!(!single.story_free_prebattle_support);
+    }
+
+    #[test]
+    fn story_phase_route_support_modal_survives_prebattle_story_verifies_receipt_and_resets_after_battle() {
+        use super::super::story_phase::{StoryPhaseAction, StoryPhaseObservation, StoryPhaseRoute};
+        use crate::runner::{
+            chapter_has_verified_free_prebattle_support, story_prebattle_support_modal_decision,
+            PrebattleSupportSelectionState,
+        };
+        use crate::screen::{Point, Screen};
+        assert!(chapter_has_verified_free_prebattle_support(9145));
+        assert!(!chapter_has_verified_free_prebattle_support(9136));
+        assert!(!chapter_has_verified_free_prebattle_support(0));
+
+        let mk = |text: &str, x: f64, y: f64| crate::screen::OcrFragment {
+            text: text.into(),
+            ocr_confidence: 0.98,
+            region: crate::screen::NormRect {
+                x,
+                y,
+                w: 0.10,
+                h: 0.05,
+            },
+        };
+        let list_frags = vec![
+            mk("支援请求", 0.44, 0.12),
+            mk("推荐", 0.28, 0.42),
+            mk("决定", 0.64, 0.80),
+        ];
+        let confirm_frags = vec![
+            mk("是否发动支援请求？", 0.35, 0.40),
+            mk("取消", 0.30, 0.78),
+            mk("是", 0.65, 0.78),
+        ];
+
+        // 1) Pre-battle story skip -> support modal -> confirm -> battle -> post-battle lock.
+        let mut route = StoryPhaseRoute::for_chapter(true);
+        let story_obs = StoryPhaseObservation {
+            screen: Screen::InterludeStory,
+            defeat_prompt: false,
+            start_confirm: None,
+            story_skip: Some(Point::new(0.92, 0.08)),
+            story_skip_yes: None,
+            completion_tap: None,
+            reward_continue_only: None,
+            list_visible: false,
+        };
+        assert!(matches!(route.next(&story_obs), StoryPhaseAction::Tap { .. }));
+        assert!(
+            route.allow_prebattle_support_modal(),
+            "pre-battle cutscene must still allow pre-battle support modal before battle"
+        );
+        let d1 = story_prebattle_support_modal_decision(&list_frags, route.support_modal_context())
+            .unwrap();
+        assert!(matches!(
+            route.advance_support_modal(d1),
+            StoryPhaseAction::Tap { .. }
+        ));
+        assert!(matches!(
+            route.support_modal_context().selection_state,
+            PrebattleSupportSelectionState::SelectionSent {
+                select_attempts: 1,
+                ..
+            }
+        ));
+        let d2 =
+            story_prebattle_support_modal_decision(&confirm_frags, route.support_modal_context())
+                .unwrap();
+        assert!(matches!(
+            route.advance_support_modal(d2),
+            StoryPhaseAction::Tap { .. }
+        ));
+        assert_eq!(
+            route.support_modal_context().selection_state,
+            PrebattleSupportSelectionState::SelectionVerified
+        );
+        // Once battle completes, support modal is locked out and state is reset.
+        route.mark_battle_completed();
+        assert!(!route.allow_prebattle_support_modal());
+        assert_eq!(
+            route.support_modal_context().selection_state,
+            PrebattleSupportSelectionState::Idle
+        );
+
+        // 2) Dropped selection tap in StoryPhaseRoute retries once then pauses (zero confirm taps,
+        // and never marks activity_seen/completion_seen).
+        let mut dropped = StoryPhaseRoute::for_chapter(true);
+        let s1 =
+            story_prebattle_support_modal_decision(&list_frags, dropped.support_modal_context())
+                .unwrap();
+        assert!(matches!(
+            dropped.advance_support_modal(s1),
+            StoryPhaseAction::Tap { point, .. } if point.x < 0.45
+        ));
+        let s2 =
+            story_prebattle_support_modal_decision(&list_frags, dropped.support_modal_context())
+                .unwrap();
+        assert!(matches!(
+            dropped.advance_support_modal(s2),
+            StoryPhaseAction::Tap { point, .. } if point.x < 0.45
+        ));
+        let s3 =
+            story_prebattle_support_modal_decision(&list_frags, dropped.support_modal_context())
+                .unwrap();
+        assert!(matches!(
+            dropped.advance_support_modal(s3),
+            StoryPhaseAction::Pause(_)
+        ));
+        assert!(!dropped.activity_seen());
+
+        // 3) Stuck confirm popup caps at 4 taps and pauses cleanly.
+        let mut stuck = StoryPhaseRoute::for_chapter(true);
+        let p1 = story_prebattle_support_modal_decision(&list_frags, stuck.support_modal_context())
+            .unwrap();
+        assert!(matches!(
+            stuck.advance_support_modal(p1),
+            StoryPhaseAction::Tap { .. }
+        ));
+        for _ in 0..3 {
+            let dc = story_prebattle_support_modal_decision(
+                &confirm_frags,
+                stuck.support_modal_context(),
+            )
+            .unwrap();
+            assert!(matches!(
+                stuck.advance_support_modal(dc),
+                StoryPhaseAction::Tap { .. }
+            ));
+        }
+        let dc_cap =
+            story_prebattle_support_modal_decision(&confirm_frags, stuck.support_modal_context())
+                .unwrap();
+        assert!(matches!(
+            stuck.advance_support_modal(dc_cap),
+            StoryPhaseAction::Pause(_)
+        ));
+        assert!(!stuck.activity_seen());
+
+        // 4) B2-1 StoryPhaseRoute path: confirm button confidence jitter (0.887 -> 0.929)
+        //    must NEVER forge a selection receipt or tap right-side `决定`.
+        let mk_conf = |text: &str, x: f64, y: f64, conf: f64| crate::screen::OcrFragment {
+            text: text.into(),
+            ocr_confidence: conf,
+            region: crate::screen::NormRect {
+                x,
+                y,
+                w: 0.10,
+                h: 0.05,
+            },
+        };
+        let jitter_before = vec![
+            mk_conf("支援请求", 0.44, 0.12, 0.98),
+            mk_conf("推荐", 0.28, 0.42, 0.96),
+            mk_conf("决定", 0.64, 0.80, 0.887),
+        ];
+        let jitter_after = vec![
+            mk_conf("支援请求", 0.44, 0.12, 0.98),
+            mk_conf("推荐", 0.28, 0.42, 0.96),
+            mk_conf("决定", 0.64, 0.80, 0.929),
+        ];
+        let mut jitter_route = StoryPhaseRoute::for_chapter(true);
+        let j1 =
+            story_prebattle_support_modal_decision(&jitter_before, jitter_route.support_modal_context())
+                .unwrap();
+        assert!(matches!(
+            jitter_route.advance_support_modal(j1),
+            StoryPhaseAction::Tap { point, .. } if point.x < 0.45
+        ));
+        let j2 =
+            story_prebattle_support_modal_decision(&jitter_after, jitter_route.support_modal_context())
+                .unwrap();
+        assert!(matches!(
+            jitter_route.advance_support_modal(j2),
+            StoryPhaseAction::Tap { point, .. } if point.x < 0.45
+        ));
+        let j3 =
+            story_prebattle_support_modal_decision(&jitter_after, jitter_route.support_modal_context())
+                .unwrap();
+        assert!(matches!(
+            jitter_route.advance_support_modal(j3),
+            StoryPhaseAction::Pause(_)
+        ));
     }
 }
 

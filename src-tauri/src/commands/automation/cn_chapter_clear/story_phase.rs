@@ -302,14 +302,62 @@ pub(super) struct StoryPhaseRoute {
     skip_confirm_sent: bool,
     story_skip_taps_without_confirm: u32,
     story_choice_taps: u32,
+    verified_free_support_context: bool,
+    support_modal_taps: u32,
+    support_modal_state: crate::runner::PrebattleSupportSelectionState,
     unknown_waits: u32,
     list_settle_waits: u32,
     total_steps: u32,
 }
 
 impl StoryPhaseRoute {
+    pub(super) fn for_chapter(verified_free_support_context: bool) -> Self {
+        Self {
+            verified_free_support_context,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn activity_seen(&self) -> bool {
         self.story_seen || self.battle_completed || self.completion_seen
+    }
+
+    pub(super) fn allow_prebattle_support_modal(&self) -> bool {
+        !self.battle_completed && !self.completion_seen
+    }
+
+    pub(super) fn support_modal_context(&self) -> crate::runner::PrebattleSupportModalContext {
+        crate::runner::PrebattleSupportModalContext {
+            verified_free_support_context: self.verified_free_support_context,
+            selection_state: self.support_modal_state,
+        }
+    }
+
+    pub(super) fn advance_support_modal(
+        &mut self,
+        decision: crate::runner::PrebattleSupportModalDecision,
+    ) -> StoryPhaseAction {
+        const MAX_SUPPORT_MODAL_TAPS: u32 = 4;
+        if let crate::runner::PrebattleSupportModalDecision::Pause(reason) = decision {
+            return StoryPhaseAction::Pause(reason.into());
+        }
+        self.total_steps += 1;
+        if self.total_steps > 160 || self.support_modal_taps >= MAX_SUPPORT_MODAL_TAPS {
+            return StoryPhaseAction::Pause(
+                "战前「支援请求」弹窗自动选择后仍未继续，已安全暂停，请手动确认".into(),
+            );
+        }
+        let Some(point) = decision.point() else {
+            return StoryPhaseAction::Wait("等待战前支援请求弹窗响应");
+        };
+        self.support_modal_taps += 1;
+        self.support_modal_state.record_decision(&decision);
+        self.unknown_waits = 0;
+        self.list_settle_waits = 0;
+        StoryPhaseAction::Tap {
+            point,
+            message: decision.message(),
+        }
     }
 
     pub(super) fn mark_battle_completed(&mut self) {
@@ -319,6 +367,8 @@ impl StoryPhaseRoute {
         self.skip_confirm_sent = false;
         self.story_skip_taps_without_confirm = 0;
         self.story_choice_taps = 0;
+        self.support_modal_taps = 0;
+        self.support_modal_state = crate::runner::PrebattleSupportSelectionState::Idle;
     }
 
     pub(super) fn next(&mut self, obs: &StoryPhaseObservation) -> StoryPhaseAction {
@@ -550,6 +600,7 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
     let mut visited_scrolls: Vec<Vec<(String, i32)>> = Vec::new();
     let mut first_scan = true;
     let mut relocations_since_progress: usize = 0;
+    let mut relocated_cross_chapter = false;
     let mut prefetched_view: Option<StoryQuestListView> = None;
 
     // Inspect the startup/resume screen through the unified safety classifier.
@@ -600,8 +651,10 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
         if is_non_story_activity_screen(&view) {
             if relocations_since_progress == 0 {
                 relocations_since_progress += 1;
+                relocated_cross_chapter = true;
                 visited_scrolls.clear();
                 active_title = None;
+                saved.workflow.chapter_id = 0;
                 saved.workflow.stage = ChapterClearStage::Scanning;
                 saved.workflow.message =
                     "当前位于戴冠战/日常等非主线物语页面，正在自动返回终端并进入「主线物语」…"
@@ -625,8 +678,10 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
             StoryListDecision::Done => {
                 if relocations_since_progress == 0 {
                     relocations_since_progress += 1;
+                    relocated_cross_chapter = true;
                     visited_scrolls.clear();
                     active_title = None;
+                    saved.workflow.chapter_id = 0;
                     saved.workflow.stage = ChapterClearStage::Scanning;
                     saved.workflow.message =
                         "当前列表已无待推剧情关，正在自动寻找地图「下一个」指引或下一章主线物语…"
@@ -657,8 +712,10 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
             StoryListDecision::Pause(reason) => {
                 if view.rows.is_empty() && relocations_since_progress == 0 {
                     relocations_since_progress += 1;
+                    relocated_cross_chapter = true;
                     visited_scrolls.clear();
                     active_title = None;
+                    saved.workflow.chapter_id = 0;
                     saved.workflow.stage = ChapterClearStage::Scanning;
                     saved.workflow.message =
                         "当前处于地图或非列表页，正在自动点「下一个」指引或进入「主线物语」…"
@@ -728,9 +785,18 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                 saved.workflow.current_quest_id = Some(saved.workflow.quests[idx].quest_id);
                 saved.workflow.stage = ChapterClearStage::Entering;
                 saved.workflow.message = format!("进入「{label}」的 0 AP 剧情阶段");
+                let visible_titles: Vec<&str> = view.rows.iter().map(|r| r.title.as_str()).collect();
+                let allow_verified_free_support =
+                    crate::runner::story_list_verifies_free_prebattle_support(
+                        saved.workflow.chapter_id,
+                        relocated_cross_chapter,
+                        &view.chapter_header,
+                        &row.title,
+                        &visible_titles,
+                    );
                 port.save(saved)?;
 
-                let mut route = StoryPhaseRoute::default();
+                let mut route = StoryPhaseRoute::for_chapter(allow_verified_free_support);
                 let mut phase_battles: u32 = 0;
                 let mut pending_tap = Some(&row);
 
@@ -765,7 +831,8 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                                 )
                             };
                             saved.workflow.quests[idx].message = "本阶段战斗中".into();
-                            let config = single_story_battle_config(&saved.config, support_only);
+                            let mut config = single_story_battle_config(&saved.config, support_only);
+                            config.story_free_prebattle_support = allow_verified_free_support;
                             port.save(saved)?;
 
                             let outcome = match port.battle(config, attempt).await {
@@ -1102,9 +1169,13 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
             saved.workflow.quests[idx].observed_remaining = remaining;
             saved.workflow.quests[idx].message = format!("核对 0 AP 后进入（{}）", active_row.evidence);
             saved.workflow.message = format!("进入「{target_title}」的 0 AP 剧情阶段");
+            let allow_verified_free_support =
+                crate::runner::chapter_has_verified_free_prebattle_support(
+                    saved.workflow.chapter_id,
+                );
             port.save(saved)?;
 
-            let mut route = StoryPhaseRoute::default();
+            let mut route = StoryPhaseRoute::for_chapter(allow_verified_free_support);
             let mut pending_tap = Some(&active_row);
 
             let mut after = loop {
@@ -1152,7 +1223,8 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
                             )
                         };
                         saved.workflow.quests[idx].message = "本阶段战斗中".into();
-                        let config = single_story_battle_config(&base_config, support_only);
+                        let mut config = single_story_battle_config(&base_config, support_only);
+                        config.story_free_prebattle_support = allow_verified_free_support;
                         port.save(saved)?;
 
                         let outcome = match port.battle(config, attempt).await {

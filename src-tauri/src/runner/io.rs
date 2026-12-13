@@ -20,6 +20,9 @@ pub(crate) trait ObservationPort: Send {
     fn element(&mut self, screen: &str, name: &str) -> Reading<ElementMatch>;
     fn scene(&mut self) -> Reading<Option<(u32, u32)>>;
     fn ocr(&mut self, area: NormRect) -> Reading<OcrRegionResult>;
+    fn ocr_with_min_score(&mut self, area: NormRect, _min_score: f64) -> Reading<OcrRegionResult> {
+        self.ocr(area)
+    }
     fn slot_luma(&mut self, point: Point) -> Reading<f64>;
     fn skill_sample(
         &mut self,
@@ -54,6 +57,9 @@ impl ObservationPort for SidecarClient {
     }
     fn ocr(&mut self, area: NormRect) -> Reading<OcrRegionResult> {
         self.ocr_region(None, area)
+    }
+    fn ocr_with_min_score(&mut self, area: NormRect, min_score: f64) -> Reading<OcrRegionResult> {
+        self.ocr_region_with_min_score(None, area, min_score)
     }
     fn slot_luma(&mut self, point: Point) -> Reading<f64> {
         self.read_region_luma(None, skill_slot_luma_region(point))

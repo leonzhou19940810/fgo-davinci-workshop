@@ -839,3 +839,29 @@ def test_ap_fallback_never_overrides_conflicting_low_conf_nonzero_evidence():
         is None
     )
     assert calls["n"] == 2
+
+
+def test_read_cn_story_list_captures_confident_top_chapter_header():
+    img = _load(INTERLUDE_CN_DATA / "restricted-list.jpg", (1920, 1080))
+    base_rec = _row_mock_recognizer(
+        {
+            167: [
+                _frag("第一幕 不可知的暗礁(1/2)", 0.608, 0.176),
+                _frag("APO", 0.613, 0.277, 0.037, 0.035, conf=0.982),
+            ],
+        },
+        digit_reply=[_frag("0", 0.638, 0.277, 0.02, 0.035, conf=0.981)],
+    )
+
+    def rec_with_header(image, region):
+        if region["y"] == 0.0 and region["h"] <= 0.13:
+            return {
+                "fragments": [
+                    _frag("凹型虚数怪理 幻想海沟", 0.62, 0.03, 0.25, 0.05, conf=0.96),
+                    _frag("噪点", 0.50, 0.03, 0.05, 0.03, conf=0.60),
+                ]
+            }
+        return base_rec(image, region)
+
+    view = read_cn_story_list(img, rec_with_header)
+    assert view["chapterHeader"] == "凹型虚数怪理 幻想海沟"
