@@ -371,14 +371,11 @@ impl StoryPhaseRoute {
             if let Some(point) = obs.story_skip {
                 if self.story_skip_taps_without_confirm >= 3 {
                     self.story_skip_taps_without_confirm = 0;
-                    let y = if self.story_choice_taps % 2 == 0 {
-                        0.30
-                    } else {
-                        0.46
-                    };
+                    let point = crate::runner::STORY_CHOICE_POINTS
+                        [self.story_choice_taps as usize % crate::runner::STORY_CHOICE_POINTS.len()];
                     self.story_choice_taps += 1;
                     return StoryPhaseAction::Tap {
-                        point: Point::new(0.50, y),
+                        point,
                         message: "检测到剧情分支选项，自动选择后继续跳过",
                     };
                 }

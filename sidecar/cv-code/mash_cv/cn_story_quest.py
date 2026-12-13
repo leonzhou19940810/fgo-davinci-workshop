@@ -214,6 +214,14 @@ def _recognize_yellow_ap_digit(
     return None
 
 
+_FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
+_AMBIGUOUS_ZERO_GLYPHS = {"O", "Q", "D"}
+
+
+def _normalize_ap_token(text: str) -> str:
+    return text.translate(_FULLWIDTH_DIGITS).replace(" ", "").upper()
+
+
 def _parse_ap(
     image: np.ndarray,
     fragments: list[dict],
@@ -227,7 +235,7 @@ def _parse_ap(
         f
         for f in fragments
         if f.get("ocrConfidence", 0) >= 0.88
-        and 0.59 <= f["region"]["x"] < 0.72
+        and 0.58 <= f["region"]["x"] < 0.72
         and row_top + 95
         <= (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT
         <= row_top + 185
@@ -237,23 +245,36 @@ def _parse_ap(
 
     values: list[int] = []
     ambiguous_apo: list[dict] = []
+    bare_ap_frags: list[dict] = []
     for f in cost_line:
-        text = f["text"].replace(" ", "").upper()
-        if text == "APO" and f.get("ocrConfidence", 0) >= 0.94 and 0.60 <= f["region"]["x"] < 0.68:
+        text = _normalize_ap_token(f["text"])
+        direct_match = re.fullmatch(r"(?:消耗)?AP[:：]?(\d+)", text)
+        if direct_match:
+            values.append(int(direct_match.group(1)))
+            continue
+        if (
+            text in ("APO", "APQ", "APD", "消耗APO")
+            and 0.58 <= f["region"]["x"] < 0.72
+        ):
             ambiguous_apo.append(f)
             continue
-        if text.startswith("AP") and text[2:].isdigit():
-            values.append(int(text[2:]))
-        elif text == "AP":
+        if text in ("AP", "消耗AP"):
+            matched_neighbor = False
             for number in cost_line:
                 if (
                     abs(number["region"]["y"] - f["region"]["y"]) < 0.025
                     and number["region"]["x"] >= f["region"]["x"] + f["region"]["w"] * 0.65
-                    and number["region"]["x"] <= f["region"]["x"] + f["region"]["w"] + 0.035
+                    and number["region"]["x"] <= f["region"]["x"] + f["region"]["w"] + 0.045
                 ):
-                    raw = number["text"].strip()
+                    raw = _normalize_ap_token(number["text"])
                     if raw.isdigit():
                         values.append(int(raw))
+                        matched_neighbor = True
+                    elif raw in _AMBIGUOUS_ZERO_GLYPHS:
+                        ambiguous_apo.append(f)
+                        matched_neighbor = True
+            if not matched_neighbor:
+                bare_ap_frags.append(f)
 
     unique = sorted(set(values))
     if len(unique) == 1:
@@ -261,47 +282,84 @@ def _parse_ap(
     if len(unique) > 1:
         return None
 
-    # Discounted yellow zero is frequently OCR'd as "APO". Re-read only the tight
-    # digit area; never blindly treat "APO" as 0 without an explicit numeric read.
-    if len(ambiguous_apo) == 1:
-        ap_frag = ambiguous_apo[0]
-        area = {
+    # Discounted yellow zero is frequently OCR'd as "APO", split into "AP"+"O",
+    # or dropped entirely next to bare "AP". Always try the original tight crop
+    # first (preserving calibrated PP-OCRv6 confidence), and only consult a
+    # shifted supplemental crop when the tight crop yields no numeric digit.
+    # Never guess 0 without an explicit numeric read or same-card `消耗AP0` ribbon.
+    retry_candidates = ambiguous_apo if ambiguous_apo else bare_ap_frags
+    if len(retry_candidates) == 1:
+        ap_frag = retry_candidates[0]
+        primary_area = {
             "x": 0.632,
             "y": max(0.0, ap_frag["region"]["y"] - 0.01),
             "w": 0.058,
             "h": min(1.0, ap_frag["region"]["h"] + 0.02),
         }
-        digits = recognize(image, area).get("fragments", [])
-        digit_vals: list[int] = []
-        for d in digits:
-            if d.get("ocrConfidence", 0) < 0.95:
-                continue
-            cx = d["region"]["x"] + d["region"]["w"] / 2
-            cy = d["region"]["y"] + d["region"]["h"] / 2
-            if not (
-                area["x"] <= cx <= area["x"] + area["w"]
-                and area["y"] <= cy <= area["y"] + area["h"]
-            ):
-                continue
-            raw = d["text"].strip()
-            if raw.isdigit():
-                digit_vals.append(int(raw))
-        unique_digits = sorted(set(digit_vals))
-        if len(unique_digits) == 1:
-            return unique_digits[0]
-        if not digits:
-            direct = _recognize_yellow_ap_digit(image, area, text_recognizer)
+        x0 = min(0.632, max(0.58, ap_frag["region"]["x"] + ap_frag["region"]["w"] * 0.45))
+        x1 = min(0.74, max(0.690, ap_frag["region"]["x"] + ap_frag["region"]["w"] + 0.055))
+        wide_area = {
+            "x": x0,
+            "y": primary_area["y"],
+            "w": max(0.058, x1 - x0),
+            "h": primary_area["h"],
+        }
+
+        def _extract_confident_digits(area: dict) -> tuple[list[int], bool]:
+            raw_digits = recognize(image, area).get("fragments", [])
+            vals: list[int] = []
+            low_conf = False
+            for d in raw_digits:
+                cx = d["region"]["x"] + d["region"]["w"] / 2
+                cy = d["region"]["y"] + d["region"]["h"] / 2
+                if not (
+                    area["x"] <= cx <= area["x"] + area["w"]
+                    and area["y"] <= cy <= area["y"] + area["h"]
+                ):
+                    continue
+                raw = _normalize_ap_token(d["text"])
+                if raw.isdigit():
+                    if d.get("ocrConfidence", 0) >= 0.95:
+                        vals.append(int(raw))
+                    else:
+                        low_conf = True
+            return sorted(set(vals)), low_conf
+
+        primary_digits, primary_low_conf = _extract_confident_digits(primary_area)
+        if len(primary_digits) == 1:
+            return primary_digits[0]
+        if len(primary_digits) > 1:
+            return None
+
+        wide_digits: list[int] = []
+        wide_low_conf = False
+        wide_differs = (
+            abs(wide_area["x"] - primary_area["x"]) > 1e-4
+            or abs(wide_area["w"] - primary_area["w"]) > 1e-4
+        )
+        if wide_differs and not primary_low_conf:
+            wide_digits, wide_low_conf = _extract_confident_digits(wide_area)
+            if len(wide_digits) == 1:
+                return wide_digits[0]
+            if len(wide_digits) > 1:
+                return None
+
+        if not primary_low_conf and not wide_low_conf:
+            direct = _recognize_yellow_ap_digit(image, primary_area, text_recognizer)
+            if direct is None and wide_differs:
+                direct = _recognize_yellow_ap_digit(image, wide_area, text_recognizer)
             if direct is not None:
                 return direct
             # Same-card discount banner (e.g. `消耗AP0！举办期间11日`) corroborates
-            # an already-observed high-confidence `APO` cost fragment.
+            # an already-observed `APO` / `AP` cost fragment when digit detection misses
+            # or misreads yellow `0` as `O`.
             for f in fragments:
                 if f.get("ocrConfidence", 0) < 0.92:
                     continue
                 cy = (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT
                 if not (row_top + 150 <= cy <= row_top + 245 and f["region"]["x"] >= 0.65):
                     continue
-                if re.search(r"消耗\s*AP\s*0(?![0-9])", f["text"].upper()):
+                if re.search(r"消耗\s*AP\s*0(?![0-9])", _normalize_ap_token(f["text"])):
                     return 0
 
     # Zero-AP Tokugawa Ooku lantern rooms (`御铃行灯 × 1`) omit `AP` completely

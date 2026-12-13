@@ -88,6 +88,7 @@ impl Runner {
             self.config.chapter_clear,
         );
         let mut saw_battle_in_story_clear = false;
+        let mut story_dialogue_unknown_probes: u32 = 0;
 
         loop {
             self.checkpoint_run_statistics_if_due();
@@ -228,9 +229,40 @@ impl Runner {
                 );
                 continue;
             }
+            // Some story lines (e.g. the 大奥 maze monologues) show only the bottom
+            // dialogue box, without the top-right `跳过`. They classify as Unknown,
+            // so the battle-load wait would sit on them until it timed out.
+            if self.config.story_clear && self.server == Server::Cn {
+                if screen == Screen::Unknown {
+                    story_dialogue_unknown_probes =
+                        story_dialogue_unknown_probes.saturating_add(1);
+                    if self.advance_story_clear_dialogue_with_ocr_fallback(
+                        story_dialogue_unknown_probes % 3 == 0,
+                    )? {
+                        if self.is_cancelled()
+                            || matches!(*self.state.lock_or_recover(), RunnerState::Error { .. })
+                        {
+                            return Ok(());
+                        }
+                        self.battle.resume_after_team_verification(self.clock.now());
+                        unknown_count = 0;
+                        story_dialogue_unknown_probes = 0;
+                        battle_step!(
+                            self,
+                            "battle.poll_wait",
+                            support_trace.wait_for_poll(self.clock.as_ref(), POLL_INTERVAL)
+                        );
+                        continue;
+                    }
+                } else {
+                    story_dialogue_unknown_probes = 0;
+                }
+            }
             if matches!(screen, Screen::Battle | Screen::Attack) {
                 self.battle.story_in_run_steps = 0;
                 self.battle.story_in_run_skip_stalls = 0;
+                self.battle.story_in_run_choice_taps = 0;
+                self.battle.story_in_run_dialogue_taps = 0;
             }
 
             if chapter_clear_reward_probe(

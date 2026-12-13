@@ -988,10 +988,36 @@ def _reply(req_id, obj: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
+_last_image_path_cache: Optional[tuple[str, int, int, np.ndarray]] = None
+
+
+def _read_cached_image(image_path: str) -> Optional[np.ndarray]:
+    global _last_image_path_cache
+    try:
+        st = os.stat(image_path)
+    except OSError:
+        _last_image_path_cache = None
+        return read_image(image_path)
+    cached = _last_image_path_cache
+    if (
+        cached is not None
+        and cached[0] == image_path
+        and cached[1] == st.st_mtime_ns
+        and cached[2] == st.st_size
+    ):
+        return cached[3].copy()
+    img = read_image(image_path)
+    if img is None:
+        _last_image_path_cache = None
+        return None
+    _last_image_path_cache = (image_path, st.st_mtime_ns, st.st_size, img)
+    return img.copy()
+
+
 def _load_frame(cmd: dict) -> tuple[Optional[np.ndarray], Optional[str]]:
     image_path = cmd.get("imagePath")
     if image_path:
-        img = read_image(image_path)
+        img = _read_cached_image(image_path)
         if img is None:
             return None, f"failed to read image: {image_path}"
         return img, None
@@ -1486,6 +1512,8 @@ def _handle_grid_command(action: str, cmd: dict) -> dict:
 
 
 def _handle_cn_story_list(cmd: dict) -> dict:
+    from .ocr_client import ocr_command_budget
+
     def _run(img):
         from functools import partial
         from .cn_story_quest import read_cn_story_list
@@ -1493,12 +1521,20 @@ def _handle_cn_story_list(cmd: dict) -> dict:
         find_el = partial(_find_element, template_reference_width=INTERLUDE_REFERENCE_WIDTH)
         ocr = _get_ocr()
         text_rec = getattr(ocr, "text_recognizer", None) if ocr is not None else None
-        return read_cn_story_list(img, _ocr_region, find_el, text_rec)
+        with ocr_command_budget():
+            return read_cn_story_list(img, _ocr_region, find_el, text_rec)
 
     return _with_frame(cmd, _run)
 
 
 def _dispatch_command(action: Optional[str], cmd: dict) -> dict:
+    from .ocr_client import ocr_command_budget
+
+    with ocr_command_budget():
+        return _dispatch_command_inner(action, cmd)
+
+
+def _dispatch_command_inner(action: Optional[str], cmd: dict) -> dict:
     if action in ("find_item_grid", "find_enhancement_servant_grid", "read_craft_essence_grid"):
         return _handle_grid_command(action, cmd)
     handlers = {

@@ -33,3 +33,5 @@ mod clock_boundary;
 mod screen_debouncer;
 
 mod firewall;
+
+mod story_dialogue;

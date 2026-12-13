@@ -470,6 +470,18 @@
               },
               "threshold": 0.8,
               "templateReferenceWidth": 1920
+            },
+            "dialogue": {
+              "template": "interlude/story-dialogue",
+              "region": {
+                "x": 0.91,
+                "y": 0.7,
+                "w": 0.09,
+                "h": 0.24
+              },
+              "threshold": 0.8,
+              "templateReferenceWidth": 1920,
+              "masked": true
             }
           }
         }

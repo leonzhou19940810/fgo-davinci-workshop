@@ -1,8 +1,11 @@
 import io
+import os
+import queue
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from mash_cv import cv
 from mash_cv import ocr_client as ocr_client_module
@@ -191,6 +194,198 @@ def test_client_retries_once_with_a_fresh_worker(monkeypatch) -> None:
     client.close()
 
 
+def test_worker_timeout_names_the_wait_instead_of_a_blank_error(monkeypatch) -> None:
+    """A slow worker used to surface as "OCR worker failed after retry: " with nothing after it."""
+    worker = object.__new__(ocr_client_module._WorkerProcess)
+    worker.process = SimpleNamespace(poll=lambda: None, stdin=object())
+    worker.responses = queue.Queue()
+    monkeypatch.setattr(ocr_client_module, "write_message", lambda *_args: None)
+    with pytest.raises(TimeoutError, match="did not answer within 0.01s"):
+        worker.request({"id": 1, "action": "detect"}, [], 0.01)
+
+    class Slow:
+        def __init__(self, generation: int) -> None:
+            self.generation = generation
+            self.process = SimpleNamespace(pid=2000 + generation)
+
+        def request(self, header, _payload_parts, timeout):
+            if header["action"] in ("ping", "quit"):
+                return {"id": header["id"], "ok": True}
+            raise TimeoutError(f"OCR worker did not answer within {timeout:g}s")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(ocr_client_module, "_WorkerProcess", Slow)
+    client = OcrWorkerClient("CN")
+    timeout = ocr_client_module.OCR_WORKER_REQUEST_TIMEOUT_SECONDS
+    with pytest.raises(
+        RuntimeError,
+        match=f"failed after retry: OCR worker did not answer within {timeout:g}s",
+    ):
+        client(np.zeros((2, 2, 3), dtype=np.uint8))
+    client.close()
+
+
+def test_client_retries_once_when_worker_spawn_ping_times_out(monkeypatch) -> None:
+    attempts = []
+
+    class FlakySpawnWorker:
+        def __init__(self, generation: int) -> None:
+            self.generation = generation
+            self.process = SimpleNamespace(pid=3000 + generation)
+            self.closed = False
+            attempts.append(generation)
+
+        def request(self, header, _payload_parts, timeout):
+            if header["action"] == "ping" and self.generation == 1:
+                raise TimeoutError(f"OCR worker did not answer within {timeout:g}s")
+            return {"id": header["id"], "ok": True, "result": [], "elapsed": 0.0}
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(ocr_client_module, "_WorkerProcess", FlakySpawnWorker)
+    client = OcrWorkerClient("CN")
+    result, _elapsed = client(np.zeros((2, 2, 3), dtype=np.uint8))
+    assert result == []
+    assert attempts == [1, 2]
+    client.close()
+
+
+def test_small_crop_detects_do_not_thrash_worker_while_full_frames_still_recycle(monkeypatch) -> None:
+    workers = []
+
+    class Worker:
+        def __init__(self, generation: int) -> None:
+            self.generation = generation
+            self.process = SimpleNamespace(pid=4000 + generation)
+            self.closed = False
+            workers.append(self)
+
+        def request(self, header, _payload_parts, _timeout):
+            return {"id": header["id"], "ok": True, "result": [], "elapsed": 0.0}
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(ocr_client_module, "_WorkerProcess", Worker)
+    client = OcrWorkerClient("CN")
+    small_crop = np.zeros((120, 240, 3), dtype=np.uint8)
+    for _ in range(40):
+        client.detect(small_crop)
+    assert len(workers) == 1, "40 small OCR region crops should not kill and respawn the worker"
+
+    full_frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    for _ in range(ocr_client_module.OCR_WORKER_MAX_DETECT_REQUESTS):
+        client.detect(full_frame)
+    assert workers[0].closed is True, "full-frame detects must still honor recycle cap"
+    client.close()
+
+
+def test_two_slow_attempts_share_total_budget_inside_rust_timeout(monkeypatch) -> None:
+    now = [100.0]
+    seen_timeouts: list[tuple[int, str, float]] = []
+
+    monkeypatch.setattr(ocr_client_module.time, "monotonic", lambda: now[0])
+
+    class SlowBudgetWorker:
+        def __init__(self, generation: int) -> None:
+            self.generation = generation
+            self.process = SimpleNamespace(pid=5000 + generation)
+
+        def request(self, header, _payload_parts, timeout):
+            action = header["action"]
+            seen_timeouts.append((self.generation, action, timeout))
+            if action == "ping":
+                cost = 9.0 if self.generation == 1 else 6.0
+                if cost > timeout:
+                    now[0] += timeout
+                    raise TimeoutError(f"OCR worker did not answer within {timeout:g}s")
+                now[0] += cost
+                return {"id": header["id"], "ok": True}
+            if self.generation == 1:
+                now[0] += timeout
+                raise TimeoutError(f"OCR worker did not answer within {timeout:g}s")
+            # Second attempt must strictly fit inside the remaining shared budget.
+            cost = 12.0
+            if cost > timeout:
+                now[0] += timeout
+                raise TimeoutError(f"OCR worker did not answer within {timeout:g}s")
+            now[0] += cost
+            return {"id": header["id"], "ok": True, "result": [], "elapsed": cost}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(ocr_client_module, "_WorkerProcess", SlowBudgetWorker)
+    client = OcrWorkerClient("CN")
+    result, _ = client(np.zeros((2, 2, 3), dtype=np.uint8))
+    assert result == []
+    assert now[0] - 100.0 <= ocr_client_module.OCR_WORKER_TOTAL_BUDGET_SECONDS
+    assert seen_timeouts[0][1] == "ping" and seen_timeouts[0][2] == 10.0
+    assert seen_timeouts[1][1] == "detect" and seen_timeouts[1][2] == 22.0
+    assert seen_timeouts[2][1] == "ping" and seen_timeouts[2][2] == pytest.approx(19.0 * 0.35)
+    assert seen_timeouts[3][1] == "detect" and seen_timeouts[3][2] == pytest.approx(13.0)
+    client.close()
+
+
+def test_command_budget_bounds_cumulative_multi_row_ocr_calls(monkeypatch) -> None:
+    now = [300.0]
+    monkeypatch.setattr(ocr_client_module.time, "monotonic", lambda: now[0])
+
+    # Exercise 6 sequential row OCR calls (like restricted-list.jpg) each taking 12s
+    # under one shared 50s command budget: cumulative elapsed stays strictly <= 50s (<60s Rust cap).
+    class SixRowSlowWorker:
+        def __init__(self, generation: int) -> None:
+            self.generation = generation
+            self.process = SimpleNamespace(pid=7000 + generation)
+
+        def request(self, header, _payload_parts, timeout):
+            cost = 1.0 if header["action"] == "ping" else 12.0
+            if cost > timeout:
+                now[0] += timeout
+                raise TimeoutError(f"OCR worker did not answer within {timeout:g}s")
+            now[0] += cost
+            return {"id": header["id"], "ok": True, "result": [], "elapsed": cost}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(ocr_client_module, "_WorkerProcess", SixRowSlowWorker)
+    client = OcrWorkerClient("CN")
+    with pytest.raises(RuntimeError, match="OCR worker failed after retry"):
+        with ocr_client_module.ocr_command_budget():
+            for _ in range(6):
+                client(np.zeros((2, 2, 3), dtype=np.uint8))
+    assert now[0] - 300.0 <= ocr_client_module.OCR_WORKER_TOTAL_BUDGET_SECONDS + 0.01
+    client.close()
+
+
+def test_cv_image_path_cache_returns_copy_and_invalidates_on_overwrite_or_delete(tmp_path) -> None:
+    import cv2
+
+    img_path = tmp_path / "frame.png"
+    first = np.full((16, 16, 3), 42, dtype=np.uint8)
+    cv2.imwrite(str(img_path), first)
+
+    a = cv._read_cached_image(str(img_path))
+    assert a is not None and int(a[0, 0, 0]) == 42
+    a[:] = 0  # mutating caller buffer must never corrupt cached frame
+    b = cv._read_cached_image(str(img_path))
+    assert b is not None and int(b[0, 0, 0]) == 42
+
+    # Overwriting with different size/mtime invalidates cache immediately.
+    second = np.full((24, 24, 3), 180, dtype=np.uint8)
+    cv2.imwrite(str(img_path), second)
+    c = cv._read_cached_image(str(img_path))
+    assert c is not None and c.shape[:2] == (24, 24) and int(c[0, 0, 0]) == 180
+
+    # Deleting the file clears cache and returns None cleanly.
+    img_path.unlink()
+    assert cv._read_cached_image(str(img_path)) is None
+
+
 def test_client_recycles_immediately_after_large_detector_request(monkeypatch) -> None:
     workers = []
 
@@ -260,7 +455,10 @@ def test_v6_adapter_uses_shared_local_models_and_preserves_wire_results(monkeypa
     cn, jp = RapidOcrEngine("CN"), RapidOcrEngine("JP")
     assert calls[0] == calls[1]
     assert Path(calls[0]["Rec.model_path"]).name == "PP-OCRv6_rec_small.onnx"
-    assert calls[0]["EngineConfig.onnxruntime.intra_op_num_threads"] == 1
+    from mash_cv.ocr_worker import OCR_INTRA_OP_THREADS
+    assert OCR_INTRA_OP_THREADS == min(2, os.cpu_count() or 1)
+    assert calls[0]["EngineConfig.onnxruntime.intra_op_num_threads"] == OCR_INTRA_OP_THREADS
+    assert calls[0]["EngineConfig.onnxruntime.inter_op_num_threads"] == 1
     images = [np.zeros((8, 16, 3), dtype=np.uint8)] * 2
     assert cn.recognize_batch(images) == [["中文", 0.8], ["日本語", 0.9]]
     assert jp.recognize_batch([]) == []

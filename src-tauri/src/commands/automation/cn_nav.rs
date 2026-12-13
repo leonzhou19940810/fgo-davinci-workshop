@@ -54,6 +54,32 @@ pub(crate) const STORY_OPTIONAL_LEFT_BUTTON_AREA: NormRect = NormRect {
     h: 0.16,
 };
 
+/// Single bounding box covering `STORY_MODAL_BODY_AREA`, `STORY_INFO_MODAL_TITLE_AREA`,
+/// `STORY_INFO_MODAL_BUTTON_AREA`, `STORY_OPTIONAL_LEFT_BUTTON_AREA`,
+/// `STORY_AUTO_FORMATION_BUTTON_AREA`, `STORY_DIALOGUE_BODY_AREA`, and the start-confirm
+/// button region so modal arbitration runs ONE PP-OCRv6 pass per frame instead of 4+.
+pub(crate) const STORY_MODAL_UNIFIED_AREA: NormRect = NormRect {
+    x: 0.16,
+    y: 0.08,
+    w: 0.70,
+    h: 0.84,
+};
+
+pub(crate) fn fragments_in_rect(fragments: &[OcrFragment], area: NormRect) -> Vec<OcrFragment> {
+    fragments
+        .iter()
+        .filter(|f| {
+            let cx = f.region.x + f.region.w * 0.5;
+            let cy = f.region.y + f.region.h * 0.5;
+            cx >= area.x
+                && cx <= area.x + area.w
+                && cy >= area.y
+                && cy <= area.y + area.h
+        })
+        .cloned()
+        .collect()
+}
+
 /// RAII lease borrowing the profile's shared `DebugSidecar` for CN menu/chapter
 /// navigation, starting a cancelable best-effort live scrcpy video stream for
 /// fast lossless frame capture, and returning healthy clients to the cache with
@@ -438,47 +464,59 @@ pub(crate) fn arbitrate_cn_modal(
     CnModalDecision::None
 }
 
+/// Arbitrate `frame` modals from a single unified OCR pass (`STORY_MODAL_UNIFIED_AREA`),
+/// partitioning fragments by center into the exact body, title, center-button, and
+/// left-button sub-regions. Returns both the decision and the full unified fragments
+/// so callers like `observe_story_frame` can reuse them without extra OCR round-trips.
+pub(crate) fn arbitrate_cn_modal_from_unified(
+    screen: Option<Screen>,
+    unified_fragments: &[OcrFragment],
+) -> CnModalDecision {
+    let body_rows = fragments_in_rect(unified_fragments, STORY_MODAL_BODY_AREA);
+    let title_rows = fragments_in_rect(unified_fragments, STORY_INFO_MODAL_TITLE_AREA);
+    let center_btn = fragments_in_rect(unified_fragments, STORY_INFO_MODAL_BUTTON_AREA);
+    let left_btn = fragments_in_rect(unified_fragments, STORY_OPTIONAL_LEFT_BUTTON_AREA);
+    arbitrate_cn_modal(screen, &body_rows, &title_rows, &center_btn, &left_btn)
+}
+
+/// Probe `frame` with the unified `ModalArbiter` using a single OCR pass over
+/// `STORY_MODAL_UNIFIED_AREA` and return both the arbitration decision and the
+/// captured fragments for downstream reuse on the same snapshot.
+pub(crate) fn probe_cn_modal_with_fragments(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    screen_hint: Option<Screen>,
+) -> Result<(CnModalDecision, Vec<OcrFragment>), String> {
+    let screen = match screen_hint {
+        Some(screen) => Some(screen),
+        None => cv.detect(Some(frame)).ok(),
+    };
+    if screen == Some(Screen::APRecovery) {
+        return Ok((
+            CnModalDecision::PauseDanger {
+                kind: CnDangerKind::ApRecovery,
+                reason: "出现 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石".into(),
+            },
+            Vec::new(),
+        ));
+    }
+    let unified = cv
+        .ocr_region(Some(frame), STORY_MODAL_UNIFIED_AREA)
+        .map_err(|e| e.to_string())?
+        .fragments;
+    let decision = arbitrate_cn_modal_from_unified(screen, &unified);
+    Ok((decision, unified))
+}
+
 /// Probe `frame` with the unified `ModalArbiter` using distinct body, title,
-/// center-button, and left-button OCR regions from the exact same snapshot.
+/// center-button, and left-button OCR sub-regions partitioned from one snapshot pass.
 /// Never bypasses dangerous AP/revive arbitration when `关闭`/`取消` is absent.
 pub(crate) fn probe_cn_modal(
     cv: &mut SidecarClient,
     frame: &Path,
     screen_hint: Option<Screen>,
 ) -> Result<CnModalDecision, String> {
-    let screen = match screen_hint {
-        Some(screen) => Some(screen),
-        None => cv.detect(Some(frame)).ok(),
-    };
-    if screen == Some(Screen::APRecovery) {
-        return Ok(CnModalDecision::PauseDanger {
-            kind: CnDangerKind::ApRecovery,
-            reason: "出现 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石".into(),
-        });
-    }
-    let body_rows = cv
-        .ocr_region(Some(frame), STORY_MODAL_BODY_AREA)
-        .map_err(|e| e.to_string())?
-        .fragments;
-    let title_rows = cv
-        .ocr_region(Some(frame), STORY_INFO_MODAL_TITLE_AREA)
-        .map_err(|e| e.to_string())?
-        .fragments;
-    let center_btn = cv
-        .ocr_region(Some(frame), STORY_INFO_MODAL_BUTTON_AREA)
-        .map_err(|e| e.to_string())?
-        .fragments;
-    let left_btn = cv
-        .ocr_region(Some(frame), STORY_OPTIONAL_LEFT_BUTTON_AREA)
-        .map_err(|e| e.to_string())?
-        .fragments;
-    Ok(arbitrate_cn_modal(
-        screen,
-        &body_rows,
-        &title_rows,
-        &center_btn,
-        &left_btn,
-    ))
+    probe_cn_modal_with_fragments(cv, frame, screen_hint).map(|(decision, _)| decision)
 }
 
 /// Probe `frame` with `ModalArbiter`: returns `Err` on any dangerous AP/revive
@@ -559,6 +597,37 @@ mod tests {
         let calendar = vec![frag("日历提醒订阅功能已实装", 0.30, 0.16)];
         assert!(matches!(
             arbitrate_cn_modal(Some(Screen::Unknown), &calendar, &calendar, &[], &cancel),
+            CnModalDecision::DismissOptionalCancel(_)
+        ));
+
+        // Single-pass unified modal partitioning matches multi-region arbitration identically.
+        let unified_tip = vec![
+            frag("攻略提示", 0.42, 0.12),
+            frag("8回合未击败视为败北", 0.28, 0.42),
+            frag("关闭", 0.46, 0.80),
+        ];
+        assert!(matches!(
+            arbitrate_cn_modal_from_unified(Some(Screen::Unknown), &unified_tip),
+            CnModalDecision::DismissStrategyTip(_)
+        ));
+        let unified_ap = vec![
+            frag("攻略提示", 0.42, 0.12),
+            frag("行动力回复", 0.35, 0.42),
+            frag("关闭", 0.46, 0.80),
+        ];
+        assert!(matches!(
+            arbitrate_cn_modal_from_unified(Some(Screen::Unknown), &unified_ap),
+            CnModalDecision::PauseDanger {
+                kind: CnDangerKind::ApRecovery,
+                ..
+            }
+        ));
+        let unified_calendar = vec![
+            frag("日历提醒订阅功能已实装", 0.30, 0.16),
+            frag("取消", 0.26, 0.76),
+        ];
+        assert!(matches!(
+            arbitrate_cn_modal_from_unified(Some(Screen::Unknown), &unified_calendar),
             CnModalDecision::DismissOptionalCancel(_)
         ));
     }

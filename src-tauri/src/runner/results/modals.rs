@@ -33,6 +33,31 @@ pub(crate) const STORY_AUTO_FORMATION_APPLY_AREA: crate::screen::NormRect =
         w: 0.20,
         h: 0.16,
     };
+/// Screen body above the bottom story dialogue box, read to rule out modals.
+pub(crate) const STORY_DIALOGUE_BODY_AREA: crate::screen::NormRect = crate::screen::NormRect {
+    x: 0.18,
+    y: 0.16,
+    w: 0.64,
+    h: 0.68,
+};
+/// Inside the bottom dialogue text box, clear of the `记录` / `自动` controls
+/// on the right, so advancing a line never toggles auto-play or opens the log.
+pub(crate) const STORY_DIALOGUE_ADVANCE: Point = Point::new(0.40, 0.87);
+/// Title band of the centred `是否跳过该段剧情？` confirmation.
+pub(crate) const STORY_SKIP_CONFIRM_BODY_AREA: crate::screen::NormRect =
+    crate::screen::NormRect {
+        x: 0.22,
+        y: 0.34,
+        w: 0.56,
+        h: 0.18,
+    };
+/// First, second, and third option coordinates of an in-story branch choice
+/// (covering both 2-option and 3-option pre-battle buff/story prompts).
+pub(crate) const STORY_CHOICE_POINTS: [Point; 3] = [
+    Point::new(0.50, 0.30),
+    Point::new(0.50, 0.46),
+    Point::new(0.50, 0.60),
+];
 
 /// Detect a safe informational story/map modal (such as `编成限制`, `新地点开放`,
 /// or body-only notices like `在「市中心」出现了特别观光关卡。`) that has a

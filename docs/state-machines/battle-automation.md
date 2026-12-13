@@ -284,7 +284,8 @@ ALL 与最右侧全部助战 MIX 不同；ALL 点击位置按相邻职阶页签�
 主线物语 0 AP 剧情模式复用单场战斗 Runner（内部字段 `story_clear` 与 `story_support_only` 均不可由普通 IPC 配置直接设置），并额外施加以下运行期守卫：
 
 - **零资源与战败优先**：强制禁用苹果、茶壶、风暴罐，硬跳过任何 `Action::CommandSpell`；在 `Unknown` 画面与出卡后动画跳过点击（`skip_attack_animation_if_due`）之前均先执行 `check_chapter_clear_defeat_guard`，通过 `classify_cn_story_modal` 区分安全战前「攻略提示」弹窗与真实战败/续关/AP 恢复弹窗，命中危险弹窗即零输入停止。其中 `contains_explicit_revive_prompt` 将独立出现的「是否续关」「是否继续战斗」视为显式续关提示并严格优先于「攻略提示」放行；`story_info_modal_close_button` 拒绝任何携带第二交互按钮（如「决定／确定／确认／开始／开启／购买／交换／是／否／取消／任务开始」）的双按钮弹窗；`story_optional_feature_prompt_cancel_button` 同样拒绝对包含「行动力回复」「道具自动使用设定」「自动使用设定」的界面误点取消。
-- **战前/中段剧情有界处理**：`handle_story_clear_in_run_story` 对 `InterludeStory` 设置总步数上限（24 步）与无确认框停滞上限（连续 4 次点跳过未弹确认框即停），防止分支对话造成无限循环。
+- **战前/中段剧情有界处理**：`handle_story_clear_in_run_story` 对 `InterludeStory` 设置总步数上限（32 步）。连续 3 次点跳过仍未弹确认框，视为分支选项（如虚数大海战战前选 buff），按剧情阶段相同顺序轮流尝试 3 个选项位（`STORY_CHOICE_POINTS`：`y = 0.30 / 0.46 / 0.60`）后继续跳过；三项各试两次仍未继续才暂停。若出现无消耗战前援护/支援确认框（含「援护/支援/强化」且零消耗/危险关键词），自动点「是」确认；含任何消耗或圣晶石/令咒/AP 字样则绝不误点。
+- **无跳过按钮的剧情对话**：大奥迷宫独白等对话只有底部对话框、没有右上角「跳过」，画面识别为 `Unknown`，此前进战斗等待会一直等到「等待进入战斗超时」。现在 `story_clear` 国服与 `story_frame` 均先用 `InterludeStory.dialogue` 模板（对话框右侧「记录/自动」图标，仅国服）粗筛，模板未命中时按节流节奏回退右侧「记录/自动」OCR，随后核对屏幕主体排除独立弹窗按钮、AP 回复、续关提示与终端菜单（且不因底部对话正文出现「决定」等词误拦），才点击对话框内部（`STORY_DIALOGUE_ADVANCE`）推进一句并重置进战斗等待；同一场最多推进 40 句，超过即暂停。
 - **特殊编成正向证据与换人失败回退**：仅在 `TeamConfirm` 具备正向特殊编成证据（`战斗开始`、`自动编成` 步骤、顶部或后排限定出击标记）时才启用 `story_support_only` 通用宝具优先打法；普通无限制剧情关仍执行编队/礼装与正常助战校验。战斗中若 `OrderChange` 未触发或执行未完成，立即恢复弹窗、调用 `enable_story_support_only_mode()` 清空原脚本场景并中止本回合剩余指令，避免后续回合或回放按“换人已成功”继续。
 - **卡面归属回退隔离**：非暴击且非 `story_clear` 的普通周回与戴冠战保持严格从者归属核对（`allow_missing_card_owner_fallback` 恒为 `false`）；仅 `story_clear` 在全队六人候选仍连续 3 次未识别归属后才允许按原卡位出卡。
 

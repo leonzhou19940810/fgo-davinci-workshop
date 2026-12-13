@@ -79,6 +79,10 @@ pub(crate) struct BattleState {
     /// handled inside Runner (prevents infinite retries on branching choices).
     pub(crate) story_in_run_steps: u32,
     pub(crate) story_in_run_skip_stalls: u32,
+    /// Branch options picked inside Runner after skip stopped responding.
+    pub(crate) story_in_run_choice_taps: u32,
+    /// Lines advanced on dialogue boxes that have no top-right `跳过`.
+    pub(crate) story_in_run_dialogue_taps: u32,
 }
 
 impl BattleState {
@@ -109,6 +113,8 @@ impl BattleState {
             story_overtime_target_turn_key: None,
             story_in_run_steps: 0,
             story_in_run_skip_stalls: 0,
+            story_in_run_choice_taps: 0,
+            story_in_run_dialogue_taps: 0,
         }
     }
 

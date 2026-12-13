@@ -539,3 +539,91 @@ def test_ooku_zero_ap_item_room_and_strict_ap_guards():
     free_row = read_cn_story_list(img, rec_free)["rows"][0]
     assert free_row["isFreeQuest"] is True
     assert free_row["ap"] is None
+
+
+def test_split_ap_o_bare_ap_and_non_numeric_tight_crop_recover_zero_ap_safely():
+    img = _load(INTERLUDE_CN_DATA / "mixed-list.jpg", (1920, 1080))
+    y0, x0 = round(0.335 * 1080), round(0.640 * 1920)
+    img[y0 : y0 + 36, x0 : x0 + 26] = (40, 225, 250)
+
+    # 1) Tight crop returns non-digit "O" instead of empty list -> must still fall through
+    #    to direct yellow-digit recognizer and same-card `消耗AP0` banner corroboration.
+    rec_o_reply = _row_mock_recognizer(
+        {
+            227: [
+                _frag("虚数属性：ε", 0.607, 0.232),
+                _frag("APO", 0.613, 0.335, 0.037, 0.036, conf=0.91),
+            ],
+            790: [],
+        },
+        digit_reply=[_frag("O", 0.638, 0.335, 0.02, 0.036, conf=0.97)],
+    )
+    assert read_cn_story_list(img, rec_o_reply)["rows"][0]["ap"] is None
+    assert (
+        read_cn_story_list(
+            img, rec_o_reply, text_recognizer=lambda crops: ([("0", 0.99)], 0.01)
+        )["rows"][0]["ap"]
+        == 0
+    )
+
+    # 2) Split "AP" + "O" across two fragments recovers via numeric tight-crop read.
+    rec_split = _row_mock_recognizer(
+        {
+            227: [
+                _frag("虚数属性：ε", 0.607, 0.232),
+                _frag("AP", 0.613, 0.335, 0.022, 0.036, conf=0.99),
+                _frag("O", 0.638, 0.335, 0.016, 0.036, conf=0.96),
+            ],
+            790: [],
+        },
+        digit_reply=[_frag("0", 0.638, 0.335, 0.02, 0.036, conf=0.99)],
+    )
+    assert read_cn_story_list(img, rec_split)["rows"][0]["ap"] == 0
+
+    # 3) Bare "AP" (detector dropped bright yellow zero) recovers via direct recognizer or banner,
+    #    and stays None if neither provides explicit confirmation.
+    rec_bare = _row_mock_recognizer(
+        {
+            227: [
+                _frag("虚数属性：ε", 0.607, 0.232),
+                _frag("AP", 0.613, 0.335, 0.022, 0.036, conf=0.99),
+            ],
+            790: [],
+        },
+        digit_reply=[],
+    )
+    assert read_cn_story_list(img, rec_bare)["rows"][0]["ap"] is None
+    assert (
+        read_cn_story_list(
+            img, rec_bare, text_recognizer=lambda crops: ([("0", 0.995)], 0.01)
+        )["rows"][0]["ap"]
+        == 0
+    )
+
+    # 4) Full-width digit "AP０" and "消耗AP:0" parse directly.
+    rec_fw = _row_mock_recognizer(
+        {
+            227: [
+                _frag("虚数属性：ε", 0.607, 0.232),
+                _frag("AP０", 0.613, 0.335, 0.037, 0.036, conf=0.99),
+            ],
+            790: [
+                _frag("第4节", 0.607, 0.752),
+                _frag("消耗AP:5", 0.613, 0.855, 0.060, 0.036, conf=0.99),
+            ],
+        }
+    )
+    rows = read_cn_story_list(img, rec_fw)["rows"]
+    assert [r["ap"] for r in rows] == [0, 5]
+
+
+def test_real_ppocrv6_reads_all_zero_ap_rows_on_restricted_list_screenshot():
+    from mash_cv import cv as mcv
+
+    img = _load(INTERLUDE_CN_DATA / "restricted-list.jpg", (1920, 1080))
+    mcv._current_server = "CN"
+    ocr = mcv._get_ocr()
+    text_rec = getattr(ocr, "text_recognizer", None) if ocr is not None else None
+    view = read_cn_story_list(img, mcv._ocr_region, text_recognizer=text_rec)
+    assert len(view["rows"]) == 3
+    assert [r["ap"] for r in view["rows"]] == [0, 0, 0]

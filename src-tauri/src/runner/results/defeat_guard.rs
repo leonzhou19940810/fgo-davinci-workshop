@@ -37,10 +37,13 @@ pub(crate) fn detect_cn_tutorial_forward_button(
     ))
 }
 
-/// Pure classifier for no-skip story narration overlays (`记录` + `自动` in the
-/// right-hand control column) — rejects when any modal/menu/resource text is present.
-pub(crate) fn is_cn_no_skip_dialogue_overlay(
-    control_fragments: &[crate::screen::OcrFragment],
+/// Whether the screen body above a story dialogue box is free of any modal,
+/// menu or resource prompt, so a tap on the dialogue cannot confirm anything.
+/// Short modal button labels (`取消`/`决定`/`确定`/`关闭`) reject standalone button
+/// fragments anywhere in the body or any fragment above the bottom dialogue text
+/// band (`cy < 0.74`), without false-rejecting spoken story sentences inside the
+/// bottom box (e.g. `"我决定先去前方看看。"`).
+pub(crate) fn is_cn_dialogue_body_clear_to_advance(
     center_fragments: &[crate::screen::OcrFragment],
     terminal_menu_visible: bool,
 ) -> bool {
@@ -50,15 +53,36 @@ pub(crate) fn is_cn_no_skip_dialogue_overlay(
     {
         return false;
     }
-    let center_joined: String = center_fragments
+    let confident: Vec<(&crate::screen::OcrFragment, String)> = center_fragments
         .iter()
         .filter(|f| f.ocr_confidence >= 0.85)
-        .map(|f| f.text.replace(' ', ""))
+        .map(|f| (f, f.text.replace(' ', "")))
         .collect();
-    if ["取消", "决定", "确定", "关闭", "撤退", "续关", "是否执行"]
+    let center_joined: String = confident.iter().map(|(_, t)| t.as_str()).collect();
+    if ["撤退", "续关", "是否执行"]
         .iter()
         .any(|w| center_joined.contains(w))
     {
+        return false;
+    }
+    const MODAL_BUTTON_WORDS: [&str; 4] = ["取消", "决定", "确定", "关闭"];
+    !confident.iter().any(|(frag, text)| {
+        let cy = frag.region.y + frag.region.h * 0.5;
+        let is_button_like = text.chars().count() <= 4;
+        MODAL_BUTTON_WORDS
+            .iter()
+            .any(|w| text.contains(w) && (is_button_like || cy < 0.74))
+    })
+}
+
+/// Pure classifier for no-skip story narration overlays (`记录` + `自动` in the
+/// right-hand control column) — rejects when any modal/menu/resource text is present.
+pub(crate) fn is_cn_no_skip_dialogue_overlay(
+    control_fragments: &[crate::screen::OcrFragment],
+    center_fragments: &[crate::screen::OcrFragment],
+    terminal_menu_visible: bool,
+) -> bool {
+    if !is_cn_dialogue_body_clear_to_advance(center_fragments, terminal_menu_visible) {
         return false;
     }
     let controls: String = control_fragments

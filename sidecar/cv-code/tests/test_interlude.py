@@ -254,6 +254,31 @@ def test_cn_story_skip_is_recognized_against_bright_clouds(size):
 
 
 @pytest.mark.parametrize("interlude_assets", ["cn"], indirect=True)
+@pytest.mark.parametrize("size", [(1920, 1080), (1280, 720), (2560, 1440)])
+def test_cn_dialogue_box_is_found_without_the_skip_button(size):
+    """The 大奥 maze monologue has only the bottom dialogue box, no top-right 跳过.
+
+    The capture is a small emulator window, so it also pins the low-resolution path.
+    """
+    screen = "InterludeStory"
+    monologue = screenshot("ooku-no-skip-dialogue", size, CN_DATA)
+    story = screenshot("story", size, CN_DATA)
+    assert not cv._find_element_by_name(monologue, screen, "skip")["found"]
+    # Screen classification is unchanged; the runner probes this element itself.
+    assert cv._detect_screen(monologue)["screen"] == "Unknown"
+    for frame in (monologue, story):
+        dialogue = cv._find_element_by_name(frame, screen, "dialogue")
+        assert dialogue["found"]
+        assert 0.93 < dialogue["x"] < 0.98
+        assert 0.78 < dialogue["y"] < 0.86
+
+    for name in ("map", "list", "battle-ready", "loot", "quest-reward", "start-confirm",
+                 "profile-update", "np-power-up", "rank-up-unlock"):
+        other = screenshot(name, size, CN_DATA)
+        assert not cv._find_element_by_name(other, screen, "dialogue")["found"], name
+
+
+@pytest.mark.parametrize("interlude_assets", ["cn"], indirect=True)
 @pytest.mark.parametrize("name, expected", [("battle-ready", "Battle"), ("loot", "BattleResultLoot")])
 def test_cn_interlude_reuses_normal_battle_and_results(name, expected):
     assert cv._detect_screen(screenshot(name, (1920, 1080), CN_DATA))["screen"] == expected

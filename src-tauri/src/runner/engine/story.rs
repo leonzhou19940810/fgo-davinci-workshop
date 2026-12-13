@@ -324,9 +324,12 @@ impl Runner {
         Ok(())
     }
 
-    pub(super) fn handle_story_clear_in_run_story(&mut self) -> AutomationResult<bool> {
-        const MAX_IN_RUN_STORY_STEPS: u32 = 24;
-        const MAX_IN_RUN_SKIP_STALLS: u32 = 4;
+    pub(in crate::runner) fn handle_story_clear_in_run_story(&mut self) -> AutomationResult<bool> {
+        const MAX_IN_RUN_STORY_STEPS: u32 = 32;
+        // Same threshold as the chapter-clear story phase before it picks an option.
+        const IN_RUN_SKIPS_BEFORE_CHOICE: u32 = 3;
+        // Try all 3 option positions (2-option and 3-option prompts) twice within cap.
+        const MAX_IN_RUN_CHOICE_TAPS: u32 = 6;
 
         self.battle.story_in_run_steps = self.battle.story_in_run_steps.saturating_add(1);
         if self.battle.story_in_run_steps > MAX_IN_RUN_STORY_STEPS {
@@ -339,15 +342,16 @@ impl Runner {
         }
 
         if let Ok(confirm) = self
-            .sidecar()
-            .find_element_by_name(None, "InterludeStory", "skip_confirm")
+            .observations()
+            .element("InterludeStory", "skip_confirm")
             .recoverable()?
         {
             if confirm.found {
                 self.battle.story_in_run_skip_stalls = 0;
+                self.battle.story_in_run_choice_taps = 0;
                 if let Ok(yes) = self
-                    .sidecar()
-                    .find_element_by_name(None, "InterludeStory", "skip_yes")
+                    .observations()
+                    .element("InterludeStory", "skip_yes")
                     .recoverable()?
                 {
                     if yes.found {
@@ -360,21 +364,93 @@ impl Runner {
             }
         }
         if let Ok(skip) = self
-            .sidecar()
-            .find_element_by_name(None, "InterludeStory", "skip")
+            .observations()
+            .element("InterludeStory", "skip")
             .recoverable()?
         {
             if skip.found {
+                // Skip stops responding while a branch choice (such as a pre-battle
+                // buff pick) waits for an answer. Pick an option the way the
+                // story phase does, and pause only if picking does not help either.
+                if self.battle.story_in_run_skip_stalls >= IN_RUN_SKIPS_BEFORE_CHOICE {
+                    // At some resolutions the confirm title is missed while its
+                    // `是` button still matches. Never mistake that dialog for a
+                    // choice: answer it once its text proves it is the skip prompt
+                    // or a zero-cost pre-battle support/buff confirmation.
+                    let yes = self
+                        .observations()
+                        .element("InterludeStory", "skip_yes")
+                        .recoverable()?
+                        .ok()
+                        .filter(|m| m.found);
+                    if let Some(yes) = yes {
+                        let prompt = self
+                            .observations()
+                            .ocr(STORY_SKIP_CONFIRM_BODY_AREA)
+                            .recoverable()?
+                            .map(|r| r.full_text.replace(' ', ""))
+                            .unwrap_or_default();
+                        let upper = prompt.to_uppercase();
+                        let has_forbidden_resource_or_danger = [
+                            "圣晶石",
+                            "令咒",
+                            "苹果",
+                            "果实",
+                            "行动力",
+                            "体力",
+                            "AP",
+                            "消耗",
+                            "消费",
+                            "购买",
+                            "撤退",
+                            "续关",
+                            "败北",
+                        ]
+                        .iter()
+                        .any(|w| upper.contains(w));
+                        let safe_skip_confirm =
+                            !has_forbidden_resource_or_danger && prompt.contains("跳过");
+                        let safe_support_confirm = !has_forbidden_resource_or_danger
+                            && (prompt.contains("援护")
+                                || prompt.contains("支援")
+                                || prompt.contains("强化"));
+                        if safe_skip_confirm || safe_support_confirm {
+                            self.battle.story_in_run_skip_stalls = 0;
+                            self.battle.story_in_run_choice_taps = 0;
+                            self.emit(
+                                "StoryClear",
+                                if safe_skip_confirm {
+                                    "确认跳过战斗前/中段剧情"
+                                } else {
+                                    "确认战前无消耗支援/援护选项"
+                                },
+                            );
+                            let _ = self.tap_at("StoryClear", Point::new(yes.x, yes.y));
+                            self.clock.sleep(ACTION_DELAY);
+                        } else {
+                            self.emit("StoryClear", "剧情中出现未识别的确认框，等待画面稳定…");
+                        }
+                        return Ok(false);
+                    }
+                    if self.battle.story_in_run_choice_taps >= MAX_IN_RUN_CHOICE_TAPS {
+                        self.fail_action(
+                            "StoryClear",
+                            "跳过战前剧情",
+                            "战前剧情的分支选项自动选择后仍未继续，已安全暂停".into(),
+                        );
+                        return Ok(true);
+                    }
+                    let option = STORY_CHOICE_POINTS[self.battle.story_in_run_choice_taps as usize
+                        % STORY_CHOICE_POINTS.len()];
+                    self.battle.story_in_run_choice_taps += 1;
+                    self.battle.story_in_run_skip_stalls = 0;
+                    self.emit("StoryClear", "检测到战前剧情分支选项，自动选择后继续跳过");
+                    let _ = self.tap_at("StoryClear", option);
+                    self.clock.sleep(ACTION_DELAY);
+                    return Ok(false);
+                }
                 self.battle.story_in_run_skip_stalls =
                     self.battle.story_in_run_skip_stalls.saturating_add(1);
-                if self.battle.story_in_run_skip_stalls > MAX_IN_RUN_SKIP_STALLS {
-                    self.fail_action(
-                        "StoryClear",
-                        "跳过战前剧情",
-                        "战前剧情跳过按钮连续点击未弹出确认框（可能为分支选项），已安全暂停".into(),
-                    );
-                    return Ok(true);
-                }
                 self.emit("StoryClear", "跳过战斗前/中段剧情");
                 let _ = self.tap_at("StoryClear", Point::new(skip.x, skip.y));
                 self.clock.sleep(ACTION_DELAY);
@@ -383,5 +459,84 @@ impl Runner {
         }
         self.emit("StoryClear", "等待剧情跳过按钮就绪…");
         Ok(false)
+    }
+
+    /// Advance one line of a story dialogue box that has no top-right `跳过`.
+    /// Checks the cheap control-column template first (`InterludeStory/dialogue`),
+    /// with an optional right-column OCR fallback (`记录`+`自动`) when non-standard
+    /// emulator scaling lowers template score, and always rules out modals/prompts.
+    pub(in crate::runner) fn advance_story_clear_dialogue(&mut self) -> AutomationResult<bool> {
+        self.advance_story_clear_dialogue_inner(true)
+    }
+
+    pub(in crate::runner) fn advance_story_clear_dialogue_with_ocr_fallback(
+        &mut self,
+        allow_ocr_fallback: bool,
+    ) -> AutomationResult<bool> {
+        self.advance_story_clear_dialogue_inner(allow_ocr_fallback)
+    }
+
+    fn advance_story_clear_dialogue_inner(
+        &mut self,
+        allow_ocr_fallback: bool,
+    ) -> AutomationResult<bool> {
+        const MAX_IN_RUN_DIALOGUE_TAPS: u32 = 40;
+        const RIGHT_CONTROLS_AREA: crate::screen::NormRect = crate::screen::NormRect {
+            x: 0.91,
+            y: 0.74,
+            w: 0.08,
+            h: 0.19,
+        };
+
+        let dialogue = self
+            .observations()
+            .element("InterludeStory", "dialogue")
+            .recoverable()?;
+        let template_found = dialogue.is_ok_and(|m| m.found);
+        if !template_found && !allow_ocr_fallback {
+            return Ok(false);
+        }
+        let terminal_menu = self
+            .observations()
+            .element("Enhancement", "terminalMenu")
+            .recoverable()?;
+        let Ok(terminal_menu) = terminal_menu else {
+            return Ok(false);
+        };
+        if !template_found {
+            let Ok(controls) = self
+                .observations()
+                .ocr(RIGHT_CONTROLS_AREA)
+                .recoverable()?
+            else {
+                return Ok(false);
+            };
+            if !is_cn_no_skip_dialogue_overlay(&controls.fragments, &[], terminal_menu.found) {
+                return Ok(false);
+            }
+        }
+        let Ok(body) = self
+            .observations()
+            .ocr(STORY_DIALOGUE_BODY_AREA)
+            .recoverable()?
+        else {
+            return Ok(false);
+        };
+        if !is_cn_dialogue_body_clear_to_advance(&body.fragments, terminal_menu.found) {
+            return Ok(false);
+        }
+        if self.battle.story_in_run_dialogue_taps >= MAX_IN_RUN_DIALOGUE_TAPS {
+            self.fail_action(
+                "StoryClear",
+                "推进剧情对话",
+                "无跳过按钮的剧情对话连续推进后仍未结束（可能存在分支选项），已安全暂停".into(),
+            );
+            return Ok(true);
+        }
+        self.battle.story_in_run_dialogue_taps += 1;
+        self.emit("StoryClear", "推进无跳过按钮的剧情对话");
+        let _ = self.tap_at("StoryClear", STORY_DIALOGUE_ADVANCE);
+        self.clock.sleep(ACTION_DELAY);
+        Ok(true)
     }
 }

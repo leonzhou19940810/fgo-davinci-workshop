@@ -8,8 +8,9 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Optional
+from typing import Iterator, Optional
 
 import numpy as np
 
@@ -19,12 +20,35 @@ from mash_cv.host.process import hidden_process_options
 
 OCR_WORKER_MAX_REQUESTS = 200
 OCR_WORKER_MAX_DETECT_REQUESTS = 25
+OCR_WORKER_FULL_FRAME_PIXELS = 1920.0 * 1080.0
+OCR_WORKER_MIN_DETECT_WEIGHT = 0.15
 OCR_WORKER_MAX_LIFETIME_SECONDS = 30 * 60
 OCR_WORKER_IDLE_TIMEOUT_SECONDS = 60.0
-# Two attempts, including process startup and forced cleanup, must fit inside
-# the Rust client's 60-second recoverable OCR command timeout.
-OCR_WORKER_PING_TIMEOUT_SECONDS = 5.0
-OCR_WORKER_REQUEST_TIMEOUT_SECONDS = 15.0
+# Shared end-to-end budget across an entire sidecar command (covering cold
+# spawn, ping, multiple region OCR calls, retry, and cleanup) stays inside
+# Rust's 60-second recoverable OCR command timeout.
+OCR_WORKER_TOTAL_BUDGET_SECONDS = 50.0
+OCR_WORKER_PING_TIMEOUT_SECONDS = 10.0
+OCR_WORKER_REQUEST_TIMEOUT_SECONDS = 22.0
+
+_command_budget_state = threading.local()
+
+
+@contextmanager
+def ocr_command_budget(seconds: float = OCR_WORKER_TOTAL_BUDGET_SECONDS) -> Iterator[float]:
+    """Bind a shared monotonic deadline across all OCR calls inside one sidecar command."""
+    prev = getattr(_command_budget_state, "deadline", None)
+    new_deadline = time.monotonic() + max(0.5, float(seconds))
+    effective = min(prev, new_deadline) if prev is not None else new_deadline
+    _command_budget_state.deadline = effective
+    try:
+        yield effective
+    finally:
+        _command_budget_state.deadline = prev
+
+
+def _active_command_deadline() -> Optional[float]:
+    return getattr(_command_budget_state, "deadline", None)
 
 
 @dataclass
@@ -110,7 +134,11 @@ class _WorkerProcess:
             raise RuntimeError(f"OCR worker exited with code {self.process.returncode}")
         assert self.process.stdin is not None
         write_message(self.process.stdin, header, payload_parts)
-        response = self.responses.get(timeout=timeout)
+        try:
+            response = self.responses.get(timeout=timeout)
+        except queue.Empty:
+            # queue.Empty has no message, which left the reported error blank.
+            raise TimeoutError(f"OCR worker did not answer within {timeout:g}s") from None
         if isinstance(response, BaseException):
             raise RuntimeError(f"OCR worker response failed: {response}") from response
         response_header, response_payload = response
@@ -155,7 +183,7 @@ class OcrWorkerClient:
         self._next_id = 1
         self._generation = 0
         self._request_count = 0
-        self._detect_request_count = 0
+        self._detect_request_count = 0.0
         self._started_at = 0.0
         self._idle_timeout_seconds = max(0.0, float(idle_timeout_seconds))
         self._idle_lock = threading.Lock()
@@ -197,14 +225,14 @@ class OcrWorkerClient:
         if worker is not None:
             worker.close()
 
-    def _spawn(self) -> _WorkerProcess:
+    def _spawn(self, *, ping_timeout: float = OCR_WORKER_PING_TIMEOUT_SECONDS) -> _WorkerProcess:
         self._generation += 1
         worker = _WorkerProcess(self._generation)
         try:
             response = worker.request(
                 {"id": 0, "action": "ping"},
                 [],
-                OCR_WORKER_PING_TIMEOUT_SECONDS,
+                ping_timeout,
             )
             if not response.get("ok"):
                 raise RuntimeError(str(response.get("error", "OCR worker ping failed")))
@@ -213,7 +241,7 @@ class OcrWorkerClient:
             raise
         self._worker = worker
         self._request_count = 0
-        self._detect_request_count = 0
+        self._detect_request_count = 0.0
         self._started_at = time.monotonic()
         print(
             f"[mash-cv-ocr] spawned pid={worker.process.pid} generation={self._generation} "
@@ -223,14 +251,25 @@ class OcrWorkerClient:
         )
         return worker
 
-    def _ensure_worker(self) -> _WorkerProcess:
+    def _ensure_worker(
+        self,
+        *,
+        ping_timeout: float = OCR_WORKER_PING_TIMEOUT_SECONDS,
+    ) -> _WorkerProcess:
         if self._worker is not None and (
             self._request_count >= OCR_WORKER_MAX_REQUESTS
             or self._detect_request_count >= OCR_WORKER_MAX_DETECT_REQUESTS
             or time.monotonic() - self._started_at >= OCR_WORKER_MAX_LIFETIME_SECONDS
         ):
             self.close("limit")
-        return self._worker or self._spawn()
+        return self._worker or self._spawn(ping_timeout=ping_timeout)
+
+    def _detect_weight(self, images: list[np.ndarray]) -> float:
+        pixels = sum(int(img.shape[0]) * int(img.shape[1]) for img in images if img.ndim >= 2)
+        return max(
+            OCR_WORKER_MIN_DETECT_WEIGHT,
+            min(1.0, pixels / OCR_WORKER_FULL_FRAME_PIXELS),
+        )
 
     def _request(
         self,
@@ -241,12 +280,29 @@ class OcrWorkerClient:
     ) -> dict:
         prepared = _prepare_images(images)
         last_error: Optional[BaseException] = None
+        local_deadline = time.monotonic() + OCR_WORKER_TOTAL_BUDGET_SECONDS
+        active_deadline = _active_command_deadline()
+        deadline = (
+            min(local_deadline, active_deadline)
+            if active_deadline is not None
+            else local_deadline
+        )
         with self._idle_lock:
             self._busy = True
             self._cancel_idle_timer_locked()
         try:
             for attempt in range(2):
-                worker = self._ensure_worker()
+                remaining = deadline - time.monotonic()
+                if remaining <= (1.0 if attempt > 0 else 0.25):
+                    if last_error is None:
+                        last_error = TimeoutError(
+                            f"OCR worker exceeded {OCR_WORKER_TOTAL_BUDGET_SECONDS:g}s total budget"
+                        )
+                    break
+                ping_timeout = min(
+                    OCR_WORKER_PING_TIMEOUT_SECONDS,
+                    max(0.5, remaining * 0.35),
+                )
                 request_id = self._next_id
                 self._next_id += 1
                 header = {
@@ -256,16 +312,26 @@ class OcrWorkerClient:
                     "images": prepared.descriptors,
                 }
                 try:
+                    worker = self._ensure_worker(ping_timeout=ping_timeout)
+                    remaining_for_req = deadline - time.monotonic()
+                    if remaining_for_req <= 0.25:
+                        raise TimeoutError(
+                            f"OCR worker exceeded {OCR_WORKER_TOTAL_BUDGET_SECONDS:g}s total budget"
+                        )
+                    req_timeout = min(
+                        OCR_WORKER_REQUEST_TIMEOUT_SECONDS,
+                        remaining_for_req,
+                    )
                     response = worker.request(
                         header,
                         prepared.payload_parts,
-                        OCR_WORKER_REQUEST_TIMEOUT_SECONDS,
+                        req_timeout,
                     )
                     if not response.get("ok"):
                         raise RuntimeError(str(response.get("error", "OCR worker request failed")))
                     self._request_count += 1
                     if action == "detect":
-                        self._detect_request_count += 1
+                        self._detect_request_count += self._detect_weight(images)
                     if recycle_after:
                         self.close("large-detect")
                     elif self._request_count >= OCR_WORKER_MAX_REQUESTS:
@@ -278,7 +344,8 @@ class OcrWorkerClient:
                 except Exception as exc:  # noqa: BLE001 - retry once with a fresh worker
                     last_error = exc
                     self.close(f"request-failed-attempt-{attempt + 1}")
-            raise RuntimeError(f"OCR worker failed after retry: {last_error}") from last_error
+            detail = str(last_error) or type(last_error).__name__
+            raise RuntimeError(f"OCR worker failed after retry: {detail}") from last_error
         finally:
             with self._idle_lock:
                 self._busy = False
@@ -308,12 +375,12 @@ class OcrWorkerClient:
         print(
             f"[mash-cv-ocr] recycling pid={worker.process.pid} generation={worker.generation} "
             f"reason={reason} requests={self._request_count} "
-            f"detects={self._detect_request_count} lifetime={lifetime:.1f}s",
+            f"detects={self._detect_request_count:.2f} lifetime={lifetime:.1f}s",
             file=sys.stderr,
             flush=True,
         )
         self._request_count = 0
-        self._detect_request_count = 0
+        self._detect_request_count = 0.0
         self._started_at = 0.0
         return worker
 

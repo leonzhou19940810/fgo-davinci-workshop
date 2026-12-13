@@ -11,6 +11,11 @@ import numpy as np
 
 from mash_cv.ocr_protocol import OcrProtocolError, read_message, write_message
 
+# Two intra-op threads cut full-screen OCR from about 1.3 s to 0.74 s for
+# roughly 14% more CPU time. Beyond that the gain shrinks while the game
+# emulator, which often shares the machine, loses more CPU.
+OCR_INTRA_OP_THREADS = min(2, os.cpu_count() or 1)
+
 
 def _models_dir() -> Optional[str]:
     candidates: list[str] = []
@@ -53,7 +58,7 @@ class RapidOcrEngine:
             )
         print(
             f"[mash-cv-ocr] initializing unified PP-OCRv6 small "
-            f"server={server} backend=onnxruntime threads=1 models={models_dir}",
+            f"server={server} backend=onnxruntime threads={OCR_INTRA_OP_THREADS} models={models_dir}",
             file=sys.stderr, flush=True,
         )
         self._engine = RapidOCR(params={
@@ -64,7 +69,7 @@ class RapidOcrEngine:
             "Det.engine_type": EngineType.ONNXRUNTIME,
             "Rec.engine_type": EngineType.ONNXRUNTIME,
             "Cls.engine_type": EngineType.ONNXRUNTIME,
-            "EngineConfig.onnxruntime.intra_op_num_threads": 1,
+            "EngineConfig.onnxruntime.intra_op_num_threads": OCR_INTRA_OP_THREADS,
             "EngineConfig.onnxruntime.inter_op_num_threads": 1,
         })
         # RapidOCR 3.10 loads sessions lazily. Keep the version-pinned private

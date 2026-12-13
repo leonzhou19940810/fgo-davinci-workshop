@@ -1,20 +1,26 @@
 use super::*;
+use crate::commands::automation::cn_nav::{
+    fragments_in_rect, probe_cn_modal_with_fragments,
+};
+use crate::screen::OcrFragment;
 
-fn detect_card_reveal_tap(cv: &mut SidecarClient, frame: &Path) -> Result<Option<Point>, String> {
-    let bottom = cv
-        .ocr_region(
-            Some(frame),
-            NormRect {
-                x: 0.30,
-                y: 0.82,
-                w: 0.40,
-                h: 0.18,
-            },
-        )
-        .map_err(|e| e.to_string())?
-        .fragments;
-    if contains_ap_recovery_prompt(&bottom) || contains_defeat_revive_prompt(&bottom) {
-        return Ok(None);
+const SHARED_BOTTOM_PROMPT_AREA: NormRect = NormRect {
+    x: 0.28,
+    y: 0.82,
+    w: 0.44,
+    h: 0.18,
+};
+
+const SHARED_TOP_LEFT_CHROME_AREA: NormRect = NormRect {
+    x: 0.00,
+    y: 0.00,
+    w: 0.136,
+    h: 0.12,
+};
+
+fn detect_card_reveal_tap_from_bottom(bottom: &[OcrFragment]) -> Option<Point> {
+    if contains_ap_recovery_prompt(bottom) || contains_defeat_revive_prompt(bottom) {
+        return None;
     }
     let prompt_visible = bottom.iter().any(|f| {
         if f.ocr_confidence < 0.88 {
@@ -23,14 +29,14 @@ fn detect_card_reveal_tap(cv: &mut SidecarClient, frame: &Path) -> Result<Option
         let t = f.text.replace(' ', "");
         t.contains("请点击游戏界面") || t.contains("请点击画面") || t.contains("点击游戏界面")
     });
-    Ok(prompt_visible.then_some(Point::new(0.50, 0.50)))
+    prompt_visible.then_some(Point::new(0.50, 0.50))
 }
 
 fn detect_summon_dialogue_tap(
     cv: &mut SidecarClient,
     frame: &Path,
+    terminal_menu_visible: bool,
 ) -> Result<Option<Point>, String> {
-    let terminal_menu_visible = find_point(cv, frame, "Enhancement", "terminalMenu")?.is_some();
     if terminal_menu_visible {
         return Ok(None);
     }
@@ -55,8 +61,19 @@ fn detect_summon_dialogue_tap(
 fn detect_no_skip_dialogue_tap(
     cv: &mut SidecarClient,
     frame: &Path,
+    unified_frags: &[OcrFragment],
+    terminal_menu_visible: bool,
 ) -> Result<Option<Point>, String> {
-    let terminal_menu_visible = find_point(cv, frame, "Enhancement", "terminalMenu")?.is_some();
+    let center = fragments_in_rect(unified_frags, crate::runner::STORY_DIALOGUE_BODY_AREA);
+    if !crate::runner::is_cn_dialogue_body_clear_to_advance(&center, terminal_menu_visible) {
+        return Ok(None);
+    }
+    // Prefer the fast 2ms CN control-column template (`InterludeStory/dialogue`),
+    // which stays reliable even when PP-OCRv6 misses small `记录`/`自动` glyphs
+    // on compressed or low-res frames (e.g. 大奥 corridor monologues).
+    if find_point(cv, frame, "InterludeStory", "dialogue")?.is_some() {
+        return Ok(Some(crate::runner::STORY_DIALOGUE_ADVANCE));
+    }
     let controls = cv
         .ocr_region(
             Some(frame),
@@ -69,50 +86,26 @@ fn detect_no_skip_dialogue_tap(
         )
         .map_err(|e| e.to_string())?
         .fragments;
-    if !crate::runner::is_cn_no_skip_dialogue_overlay(&controls, &[], terminal_menu_visible) {
-        return Ok(None);
-    }
-    let center = cv
-        .ocr_region(
-            Some(frame),
-            NormRect {
-                x: 0.18,
-                y: 0.16,
-                w: 0.64,
-                h: 0.68,
-            },
-        )
-        .map_err(|e| e.to_string())?
-        .fragments;
     Ok(
         crate::runner::is_cn_no_skip_dialogue_overlay(&controls, &center, terminal_menu_visible)
-            .then_some(Point::new(0.50, 0.50)),
+            .then_some(crate::runner::STORY_DIALOGUE_ADVANCE),
     )
 }
 
-pub(super) fn detect_servant_detail_close_button(
+fn detect_servant_detail_close_button_with_top_left(
     cv: &mut SidecarClient,
     frame: &Path,
+    top_left: &[OcrFragment],
+    terminal_menu_visible: bool,
 ) -> Result<Option<Point>, String> {
-    if find_point(cv, frame, "Enhancement", "terminalMenu")?.is_some() {
+    if terminal_menu_visible {
         return Ok(None);
     }
-    let top_left = cv
-        .ocr_region(
-            Some(frame),
-            NormRect {
-                x: 0.00,
-                y: 0.00,
-                w: 0.08,
-                h: 0.12,
-            },
-        )
-        .map_err(|e| e.to_string())?
-        .fragments;
-    let Some(close_frag) = top_left
-        .iter()
-        .find(|f| f.ocr_confidence >= 0.85 && f.text.replace(' ', "").contains("关闭"))
-    else {
+    let Some(close_frag) = top_left.iter().find(|f| {
+        f.ocr_confidence >= 0.85
+            && f.region.x < 0.08
+            && f.text.replace(' ', "").contains("关闭")
+    }) else {
         return Ok(None);
     };
     let tabs = cv
@@ -146,25 +139,31 @@ pub(super) fn detect_servant_detail_close_button(
     }
 }
 
-fn has_quest_list_chrome(cv: &mut SidecarClient, frame: &Path) -> Result<bool, String> {
-    if find_point(cv, frame, "Enhancement", "terminalMenu")?.is_some() {
-        return Ok(true);
+pub(super) fn detect_servant_detail_close_button(
+    cv: &mut SidecarClient,
+    frame: &Path,
+) -> Result<Option<Point>, String> {
+    let terminal_menu_visible = find_point(cv, frame, "Enhancement", "terminalMenu")?.is_some();
+    if terminal_menu_visible {
+        return Ok(None);
     }
-    let buttons = cv
-        .ocr_region(
-            Some(frame),
-            NormRect {
-                x: 0.01,
-                y: 0.006,
-                w: 0.126,
-                h: 0.106,
-            },
-        )
+    let top_left = cv
+        .ocr_region(Some(frame), SHARED_TOP_LEFT_CHROME_AREA)
         .map_err(|e| e.to_string())?
         .fragments;
-    Ok(buttons.iter().any(|f| {
+    detect_servant_detail_close_button_with_top_left(cv, frame, &top_left, terminal_menu_visible)
+}
+
+fn has_quest_list_chrome_with_top_left(
+    top_left: &[OcrFragment],
+    terminal_menu_visible: bool,
+) -> bool {
+    if terminal_menu_visible {
+        return true;
+    }
+    top_left.iter().any(|f| {
         f.ocr_confidence >= 0.90 && matches!(f.text.replace(' ', "").as_str(), "关闭" | "返回")
-    }))
+    })
 }
 
 pub(super) fn observe_story_frame(
@@ -173,7 +172,7 @@ pub(super) fn observe_story_frame(
     activity_seen: bool,
 ) -> Result<StoryPhaseObservation, String> {
     let mut screen = cv.detect(Some(frame)).map_err(|e| e.to_string())?;
-    let modal = crate::commands::automation::cn_nav::probe_cn_modal(cv, frame, Some(screen))?;
+    let (modal, unified_frags) = probe_cn_modal_with_fragments(cv, frame, Some(screen))?;
     let defeat_prompt = match modal {
         crate::commands::automation::cn_nav::CnModalDecision::PauseDanger {
             kind: crate::commands::automation::cn_nav::CnDangerKind::ApRecovery,
@@ -210,51 +209,52 @@ pub(super) fn observe_story_frame(
         if find_point(cv, frame, "InterludeList", "start_confirm")?.is_some() {
             Some(btn)
         } else {
-            let body = cv
-                .ocr_region(
-                    Some(frame),
-                    NormRect {
-                        x: 0.20,
-                        y: 0.24,
-                        w: 0.60,
-                        h: 0.48,
-                    },
-                )
-                .map_err(|e| e.to_string())?
-                .fragments;
+            let body = fragments_in_rect(
+                &unified_frags,
+                NormRect {
+                    x: 0.20,
+                    y: 0.24,
+                    w: 0.60,
+                    h: 0.48,
+                },
+            );
             (crate::runner::is_cn_story_start_confirm_body(&body)
                 || crate::runner::is_cn_story_reward_replacement_body(&body))
             .then_some(btn)
         }
+    } else if matches!(
+        screen,
+        Screen::InterludeStory
+            | Screen::SupportSelect
+            | Screen::TeamConfirm
+            | Screen::Battle
+            | Screen::Attack
+            | Screen::BattleResultFriendRequest
+    ) {
+        None
     } else {
-        let start_btns = cv
-            .ocr_region(
-                Some(frame),
-                NormRect {
-                    x: 0.52,
-                    y: 0.70,
-                    w: 0.28,
-                    h: 0.16,
-                },
-            )
-            .map_err(|e| e.to_string())?
-            .fragments;
+        let start_btns = fragments_in_rect(
+            &unified_frags,
+            NormRect {
+                x: 0.52,
+                y: 0.70,
+                w: 0.28,
+                h: 0.16,
+            },
+        );
         if start_btns
             .iter()
             .any(|f| f.ocr_confidence >= 0.90 && f.text.replace(' ', "").contains("开始"))
         {
-            let body = cv
-                .ocr_region(
-                    Some(frame),
-                    NormRect {
-                        x: 0.20,
-                        y: 0.24,
-                        w: 0.60,
-                        h: 0.40,
-                    },
-                )
-                .map_err(|e| e.to_string())?
-                .fragments;
+            let body = fragments_in_rect(
+                &unified_frags,
+                NormRect {
+                    x: 0.20,
+                    y: 0.24,
+                    w: 0.60,
+                    h: 0.40,
+                },
+            );
             crate::runner::story_reward_replacement_start_button(&body, &start_btns)
         } else {
             None
@@ -270,6 +270,10 @@ pub(super) fn observe_story_frame(
     } else {
         (None, None)
     };
+
+    let mut cached_terminal_menu: Option<bool> = None;
+    let mut cached_bottom: Option<Vec<OcrFragment>> = None;
+    let mut cached_top_left: Option<Vec<OcrFragment>> = None;
 
     let mut completion_tap: Option<(Point, &'static str)> = None;
     if screen == Screen::BattleResultFriendRequest {
@@ -304,43 +308,107 @@ pub(super) fn observe_story_frame(
             }
         }
         if completion_tap.is_none() {
-            let forward = cv
-                .ocr_region(
-                    Some(frame),
-                    NormRect {
-                        x: 0.78,
-                        y: 0.88,
-                        w: 0.21,
-                        h: 0.11,
-                    },
-                )
-                .map_err(|e| e.to_string())?
-                .fragments;
-            let terminal_menu_visible =
-                find_point(cv, frame, "Enhancement", "terminalMenu")?.is_some();
-            if let Some(pt) =
-                crate::runner::detect_cn_tutorial_forward_button(&forward, terminal_menu_visible)
-            {
-                completion_tap = Some((pt, "翻页关闭多页教学说明"));
+            let terminal_menu_visible = match cached_terminal_menu {
+                Some(v) => v,
+                None => {
+                    let v = find_point(cv, frame, "Enhancement", "terminalMenu")?.is_some();
+                    cached_terminal_menu = Some(v);
+                    v
+                }
+            };
+            if !terminal_menu_visible {
+                let forward = cv
+                    .ocr_region(
+                        Some(frame),
+                        NormRect {
+                            x: 0.78,
+                            y: 0.88,
+                            w: 0.21,
+                            h: 0.11,
+                        },
+                    )
+                    .map_err(|e| e.to_string())?
+                    .fragments;
+                if let Some(pt) = crate::runner::detect_cn_tutorial_forward_button(
+                    &forward,
+                    terminal_menu_visible,
+                ) {
+                    completion_tap = Some((pt, "翻页关闭多页教学说明"));
+                }
             }
         }
         if completion_tap.is_none() {
-            if let Some(pt) = detect_card_reveal_tap(cv, frame)? {
+            let bottom = match cached_bottom.as_ref() {
+                Some(rows) => rows.as_slice(),
+                None => {
+                    let rows = cv
+                        .ocr_region(Some(frame), SHARED_BOTTOM_PROMPT_AREA)
+                        .map_err(|e| e.to_string())?
+                        .fragments;
+                    cached_bottom = Some(rows);
+                    cached_bottom.as_deref().unwrap_or(&[])
+                }
+            };
+            if let Some(pt) = detect_card_reveal_tap_from_bottom(bottom) {
                 completion_tap = Some((pt, "点击推进从者/奖励展示画面"));
             }
         }
         if completion_tap.is_none() {
-            if let Some(pt) = detect_no_skip_dialogue_tap(cv, frame)? {
+            let terminal_menu_visible = match cached_terminal_menu {
+                Some(v) => v,
+                None => {
+                    let v = find_point(cv, frame, "Enhancement", "terminalMenu")?.is_some();
+                    cached_terminal_menu = Some(v);
+                    v
+                }
+            };
+            if let Some(pt) =
+                detect_no_skip_dialogue_tap(cv, frame, &unified_frags, terminal_menu_visible)?
+            {
                 completion_tap = Some((pt, "点击推进无跳过剧情对话"));
             }
         }
         if completion_tap.is_none() {
-            if let Some(pt) = detect_servant_detail_close_button(cv, frame)? {
-                completion_tap = Some((pt, "关闭新加入从者详情页"));
+            let terminal_menu_visible = match cached_terminal_menu {
+                Some(v) => v,
+                None => {
+                    let v = find_point(cv, frame, "Enhancement", "terminalMenu")?.is_some();
+                    cached_terminal_menu = Some(v);
+                    v
+                }
+            };
+            if !terminal_menu_visible {
+                let top_left = match cached_top_left.as_ref() {
+                    Some(rows) => rows.as_slice(),
+                    None => {
+                        let rows = cv
+                            .ocr_region(Some(frame), SHARED_TOP_LEFT_CHROME_AREA)
+                            .map_err(|e| e.to_string())?
+                            .fragments;
+                        cached_top_left = Some(rows);
+                        cached_top_left.as_deref().unwrap_or(&[])
+                    }
+                };
+                if let Some(pt) = detect_servant_detail_close_button_with_top_left(
+                    cv,
+                    frame,
+                    top_left,
+                    terminal_menu_visible,
+                )? {
+                    completion_tap = Some((pt, "关闭新加入从者详情页"));
+                }
             }
         }
         if completion_tap.is_none() && activity_seen && screen == Screen::Unknown {
-            if let Some(pt) = detect_summon_dialogue_tap(cv, frame)? {
+            let terminal_menu_visible = match cached_terminal_menu {
+                Some(v) => v,
+                None => {
+                    let v = find_point(cv, frame, "Enhancement", "terminalMenu")?.is_some();
+                    cached_terminal_menu = Some(v);
+                    v
+                }
+            };
+            if let Some(pt) = detect_summon_dialogue_tap(cv, frame, terminal_menu_visible)? {
                 completion_tap = Some((pt, "点击推进从者召唤语音"));
             }
         }
@@ -352,10 +420,13 @@ pub(super) fn observe_story_frame(
             if let Some(pt) = continue_btn {
                 Some(pt)
             } else {
-                let bot_ocr = cv
-                    .ocr_region(Some(frame), crate::runner::CN_REWARD_CONTINUE_OCR_AREA)
-                    .map(|r| r.fragments)
-                    .unwrap_or_default();
+                let bot_ocr = match cached_bottom.as_ref() {
+                    Some(rows) => fragments_in_rect(rows, crate::runner::CN_REWARD_CONTINUE_OCR_AREA),
+                    None => cv
+                        .ocr_region(Some(frame), crate::runner::CN_REWARD_CONTINUE_OCR_AREA)
+                        .map(|r| r.fragments)
+                        .unwrap_or_default(),
+                };
                 if let Some(pt) = crate::runner::cn_reward_continue_ocr_point(&bot_ocr) {
                     Some(pt)
                 } else {
@@ -375,21 +446,18 @@ pub(super) fn observe_story_frame(
                         point,
                     ) => Some(point),
                     _ => {
-                        let auto_btn = cv
-                            .ocr_region(
-                                Some(frame),
-                                crate::runner::STORY_AUTO_FORMATION_BUTTON_AREA,
-                            )
-                            .map_err(|e| e.to_string())?
-                            .fragments;
+                        let auto_btn = fragments_in_rect(
+                            &unified_frags,
+                            crate::runner::STORY_AUTO_FORMATION_BUTTON_AREA,
+                        );
                         if auto_btn
                             .iter()
                             .any(|f| f.ocr_confidence >= 0.90 && f.text.contains("自动编"))
                         {
-                            let title = cv
-                                .ocr_region(Some(frame), crate::runner::STORY_INFO_MODAL_TITLE_AREA)
-                                .map_err(|e| e.to_string())?
-                                .fragments;
+                            let title = fragments_in_rect(
+                                &unified_frags,
+                                crate::runner::STORY_INFO_MODAL_TITLE_AREA,
+                            );
                             if crate::runner::story_auto_formation_confirm_button(&title, &auto_btn)
                                 .is_some()
                             {
@@ -405,14 +473,36 @@ pub(super) fn observe_story_frame(
             None
         };
 
-    let list_visible = start_confirm.is_none()
+    let list_visible = if start_confirm.is_none()
         && completion_tap.is_none()
         && reward_continue_only.is_none()
         && matches!(
             screen,
             Screen::Unknown | Screen::InterludeList | Screen::InterludeMap
-        )
-        && has_quest_list_chrome(cv, frame)?;
+        ) {
+        let terminal_menu_visible = match cached_terminal_menu {
+            Some(v) => v,
+            None => find_point(cv, frame, "Enhancement", "terminalMenu")?.is_some(),
+        };
+        if terminal_menu_visible {
+            true
+        } else {
+            let top_left = match cached_top_left.as_ref() {
+                Some(rows) => rows.as_slice(),
+                None => {
+                    let rows = cv
+                        .ocr_region(Some(frame), SHARED_TOP_LEFT_CHROME_AREA)
+                        .map_err(|e| e.to_string())?
+                        .fragments;
+                    cached_top_left = Some(rows);
+                    cached_top_left.as_deref().unwrap_or(&[])
+                }
+            };
+            has_quest_list_chrome_with_top_left(top_left, terminal_menu_visible)
+        }
+    } else {
+        false
+    };
 
     Ok(StoryPhaseObservation {
         screen,

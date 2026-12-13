@@ -16,6 +16,17 @@ fn normalized(text: &str) -> String {
         .collect()
 }
 
+fn normalize_ap_digits(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '０'..='９' => char::from_u32('0' as u32 + (c as u32 - '０' as u32)).unwrap_or(c),
+            '：' => ':',
+            other => other.to_ascii_uppercase(),
+        })
+        .collect()
+}
+
 pub(super) fn quest_row(fragments: &[OcrFragment], title: &str) -> Option<(Point, Option<u32>)> {
     let target = normalized(title);
     let row = fragments
@@ -32,17 +43,23 @@ pub(super) fn quest_row(fragments: &[OcrFragment], title: &str) -> Option<(Point
         .collect();
     let mut values = Vec::new();
     for f in &cost_line {
-        let text = f.text.replace(' ', "");
-        if let Some(value) = text.strip_prefix("AP").and_then(|v| v.parse::<u32>().ok()) {
-            values.push(value);
-        } else if text == "AP" {
-            for number in &cost_line {
-                if (number.region.y - f.region.y).abs() < 0.025
-                    && number.region.x >= f.region.x + f.region.w * 0.65
-                    && number.region.x <= f.region.x + f.region.w + 0.035
-                {
-                    if let Ok(value) = number.text.trim().parse::<u32>() {
-                        values.push(value);
+        let text = normalize_ap_digits(&f.text);
+        let stripped = text.strip_prefix("消耗").unwrap_or(&text);
+        if let Some(rest) = stripped.strip_prefix("AP") {
+            let digits_str = rest.strip_prefix(':').unwrap_or(rest);
+            if !digits_str.is_empty() {
+                if let Ok(value) = digits_str.parse::<u32>() {
+                    values.push(value);
+                }
+            } else {
+                for number in &cost_line {
+                    if (number.region.y - f.region.y).abs() < 0.025
+                        && number.region.x >= f.region.x + f.region.w * 0.65
+                        && number.region.x <= f.region.x + f.region.w + 0.045
+                    {
+                        if let Ok(value) = normalize_ap_digits(&number.text).parse::<u32>() {
+                            values.push(value);
+                        }
                     }
                 }
             }
@@ -60,20 +77,25 @@ pub(super) fn quest_row(fragments: &[OcrFragment], title: &str) -> Option<(Point
     ))
 }
 
-// A discounted yellow zero is sometimes OCR'd as the letter O in "APO".
-// Request a separate numeric read instead of treating that letter as zero.
+// A discounted yellow zero is sometimes OCR'd as the letter O in "APO", split into
+// "AP" + "O", or dropped beside bare "AP". Request a separate numeric read instead
+// of treating non-numeric glyphs as zero.
 fn ambiguous_ap<'a>(fragments: &'a [OcrFragment], title: &str) -> Option<&'a OcrFragment> {
     let target = normalized(title);
     let row = fragments
         .iter()
         .find(|f| f.ocr_confidence >= 0.90 && normalized(&f.text) == target)?;
     let mut matches = fragments.iter().filter(|f| {
-        f.ocr_confidence >= 0.95
-            && f.text.replace(' ', "") == "APO"
-            && f.region.x > 0.60
-            && f.region.x < 0.68
-            && f.region.y > row.region.y
-            && f.region.y < row.region.y + 0.16
+        if f.ocr_confidence < 0.88
+            || !(0.58..0.72).contains(&f.region.x)
+            || f.region.y <= row.region.y
+            || f.region.y >= row.region.y + 0.16
+        {
+            return false;
+        }
+        let text = normalize_ap_digits(&f.text);
+        let stripped = text.strip_prefix("消耗").unwrap_or(&text);
+        matches!(stripped, "APO" | "APQ" | "APD" | "AP")
     });
     let value = matches.next()?;
     matches.next().is_none().then_some(value)
@@ -87,11 +109,20 @@ pub(super) fn ambiguous_ap_digits_region(
         return None;
     }
     let ap = ambiguous_ap(fragments, title)?;
+    // Preserve the original calibrated [0.632, 0.690] tight digit crop whenever
+    // the AP fragment sits in its normal column; only shift for atypical layouts.
+    let (x, w) = if (0.60..=0.68).contains(&ap.region.x) {
+        (0.632, 0.058)
+    } else {
+        let x0 = (ap.region.x + ap.region.w * 0.45).clamp(0.58, 0.632);
+        let x1 = (ap.region.x + ap.region.w + 0.055).clamp(0.690, 0.74);
+        (x0, (x1 - x0).max(0.058))
+    };
     Some(NormRect {
-        x: 0.632,
-        y: ap.region.y - 0.01,
-        w: 0.058,
-        h: ap.region.h + 0.02,
+        x,
+        y: (ap.region.y - 0.01).max(0.0),
+        w,
+        h: (ap.region.h + 0.02).min(1.0),
     })
 }
 
@@ -550,6 +581,24 @@ mod tests {
         assert_eq!(quest_row(&rows, "幻想巡游").unwrap().1, Some(0));
         rows.push(frag("AP22", 0.61, 0.30, 0.05));
         assert_eq!(quest_row(&rows, "幻想巡游").unwrap().1, None);
+    }
+    #[test]
+    fn split_ap_o_and_bare_ap_trigger_numeric_reread_without_guessing_zero() {
+        let frag = |text: &str, x, y, w| OcrFragment {
+            text: text.into(),
+            region: NormRect { x, y, w, h: 0.032 },
+            ocr_confidence: 0.96,
+        };
+        let rows = vec![
+            frag("幻想巡游", 0.61, 0.20, 0.15),
+            frag("AP", 0.613, 0.292, 0.022),
+            frag("O", 0.638, 0.292, 0.016),
+        ];
+        assert_eq!(quest_row(&rows, "幻想巡游").unwrap().1, None);
+        assert!(ambiguous_ap_digits_region(&rows, "幻想巡游").is_some());
+        let digits = vec![frag("0", 0.638, 0.292, 0.016)];
+        assert_eq!(quest_row_with_numeric_ap(&rows, "幻想巡游", &digits).unwrap().1, Some(0));
+        assert_eq!(quest_row_with_numeric_ap(&rows, "幻想巡游", &[]).unwrap().1, None);
     }
     #[test]
     fn matches_both_class_orders_at_extreme_difficulty() {
