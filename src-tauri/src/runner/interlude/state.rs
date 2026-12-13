@@ -83,6 +83,7 @@ impl InterludeRuntime {
             empty_map_checked: false,
             last_row: None,
             waited: 0,
+            waiting_since: None,
             scroll_page: Vec::new(),
             unchanged_swipes: 0,
             skip_confirm_sent: false,

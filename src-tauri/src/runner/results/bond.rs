@@ -146,7 +146,7 @@ impl Runner {
                         if let Some(read) = read.as_ref() {
                             if let Err(error) =
                                 crate::commands::automation::cn_bond_workflow::capture_bond_stop(
-                                    &self.app_handle,
+                                    self.app(),
                                     &self.config,
                                     self.completed_mission_runs.saturating_add(1),
                                     read,
@@ -197,7 +197,7 @@ impl Runner {
     }
 
     pub(super) fn capture_bond_level_up_screenshot(&mut self) -> AutomationResult<PathBuf> {
-        let dir = bond_level_up_screenshot_dir(&self.app_handle);
+        let dir = bond_level_up_screenshot_dir(self.app());
         std::fs::create_dir_all(&dir).context("创建牵绊升级截图目录失败")?;
         let path = dir.join(bond_level_up_screenshot_filename(
             std::time::SystemTime::now(),

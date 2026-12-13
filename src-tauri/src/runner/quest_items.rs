@@ -123,14 +123,14 @@ impl Runner {
     ) -> AutomationResult<bool> {
         let names = ["茶壶", "风暴罐"];
         let mut checks: [ItemCheck; 2] = Default::default();
-        let dialog_start = Instant::now();
+        let dialog_start = self.clock.now();
         let mut last_tap = dialog_start;
         self.emit("TeamConfirm", "已打开道具自动使用设定弹窗，核对开关状态…");
         while !self.is_cancelled() {
             // The settings modal lays out storm pod and teapot side-by-side in the
             // exact same center band used by the BattleResultContinue dialog.
             let controls = self.sidecar().read_quest_items(None, true)?;
-            let now = Instant::now();
+            let now = self.clock.now();
             let mut change = None;
             let mut ready = [false; 2];
             for (i, state) in [controls.teapot, controls.storm_pod]
@@ -157,7 +157,7 @@ impl Runner {
                     "TeamConfirm",
                     &format!("道具设定弹窗：已切换{}开关，等待确认", names[i]),
                 );
-                thread::sleep(Duration::from_millis(220));
+                self.clock.sleep(Duration::from_millis(220));
                 continue;
             }
             if ready.into_iter().all(|v| v) {
@@ -166,10 +166,10 @@ impl Runner {
                     self.release_support_ocr()?;
                     return Ok(false);
                 }
-                thread::sleep(Duration::from_millis(220));
-                let close_deadline = Instant::now() + DIALOG_CLOSE_TIMEOUT;
-                while !self.is_cancelled() && Instant::now() < close_deadline {
-                    thread::sleep(POLL);
+                self.clock.sleep(Duration::from_millis(220));
+                let close_deadline = self.clock.now() + DIALOG_CLOSE_TIMEOUT;
+                while !self.is_cancelled() && self.clock.now() < close_deadline {
+                    self.clock.sleep(POLL);
                     if self.sidecar().detect(None)? == Screen::TeamConfirm
                         && self.probe_cn_quest_items_dialog()?.is_none()
                     {
@@ -201,7 +201,7 @@ impl Runner {
                 );
                 return Ok(false);
             }
-            thread::sleep(POLL);
+            self.clock.sleep(POLL);
         }
         self.release_support_ocr()?;
         Ok(false)
@@ -221,7 +221,7 @@ impl Runner {
         let wanted = [self.config.use_teapot, self.config.use_storm_pod];
         let names = ["茶壶", "风暴罐"];
         let mut checks: [ItemCheck; 2] = Default::default();
-        let mut start = Instant::now();
+        let mut start = self.clock.now();
         let mut last_tap = start;
         let mut last_dialog_probe = start;
         let mut last_story_modal_probe = start;
@@ -247,8 +247,8 @@ impl Runner {
                     if let Some(close_point) = self.probe_cn_quest_items_dialog()? {
                         return self.sync_cn_quest_items_dialog(close_point, wanted);
                     }
-                    if tapped_any && Instant::now().duration_since(last_tap) < DIALOG_APPEAR_GRACE {
-                        thread::sleep(POLL);
+                    if tapped_any && self.clock.now().duration_since(last_tap) < DIALOG_APPEAR_GRACE {
+                        self.clock.sleep(POLL);
                         continue;
                     }
                 }
@@ -259,7 +259,7 @@ impl Runner {
                 return Ok(false);
             }
             let controls = self.sidecar().read_quest_items(None, repeat)?;
-            let now = Instant::now();
+            let now = self.clock.now();
             // On TeamConfirm, tapping the rotating item button can open the translucent
             // `道具自动使用设定` modal while `战斗开始` still matches `Screen::TeamConfirm`,
             // darkening the bottom bar so `read_quest_items` sees `Unknown`. Probe the
@@ -303,17 +303,17 @@ impl Runner {
                         if probed_dialog_ocr {
                             self.release_support_ocr()?;
                         }
-                        thread::sleep(Duration::from_millis(900));
+                        self.clock.sleep(Duration::from_millis(900));
                         return Ok(false);
                     }
                     checks = Default::default();
-                    start = Instant::now();
+                    start = self.clock.now();
                     last_tap = start;
                     last_dialog_probe = start;
                     last_story_modal_probe = start;
                     unknown_since = None;
                     tapped_any = false;
-                    thread::sleep(Duration::from_millis(350));
+                    self.clock.sleep(Duration::from_millis(350));
                     continue;
                 }
             }
@@ -375,7 +375,7 @@ impl Runner {
                 );
                 return Ok(false);
             }
-            thread::sleep(POLL);
+            self.clock.sleep(POLL);
         }
         if probed_dialog_ocr {
             self.release_support_ocr()?;

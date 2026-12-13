@@ -156,7 +156,7 @@ impl Runner {
         let (Some(attempt), Some(identity)) = (runtime.attempt.as_mut(), runtime.active) else {
             return Ok(());
         };
-        if !attempt.entry_retry_due(screen, Instant::now()) {
+        if !attempt.entry_retry_due(screen, self.clock.now()) {
             return Ok(());
         }
         let label = screen.to_string();
@@ -172,7 +172,7 @@ impl Runner {
             }
             Err(error) => self.emit_debug(&label, &format!("暂时无法确认幕间关卡位置: {error}")),
         }
-        attempt.schedule_entry_retry(screen, Instant::now());
+        attempt.schedule_entry_retry(screen, self.clock.now());
         Ok(())
     }
 
@@ -325,7 +325,7 @@ impl Runner {
         }
         if self.tap_interlude_row(&label, row) {
             let mut attempt = Attempt::new(progress);
-            attempt.schedule_entry_retry(screen, Instant::now());
+            attempt.schedule_entry_retry(screen, self.clock.now());
             runtime.active = Some(row.identity);
             runtime.attempt = Some(attempt);
             runtime.unlock_samples = UnlockSamples::default();

@@ -8,7 +8,7 @@ use super::*;
 impl Runner {
     pub(crate) fn handle_support_select(&mut self) -> AutomationResult<()> {
         if self.support_selected {
-            if support_selection_transition_pending(self.support_selected_at, Instant::now()) {
+            if support_selection_transition_pending(self.support_selected_at, self.clock.now()) {
                 self.emit_debug("SupportSelect", "已选择助战，等待进入队伍确认页…");
                 return Ok(());
             }
@@ -32,7 +32,7 @@ impl Runner {
         // runner avoids even hashing it at every poll.
         if self.support_meta.is_none() {
             match load_servant_metadata_for_variant(
-                &self.app_handle,
+                self.app(),
                 servant_id,
                 self.server,
                 self.config.support_servant_variant_key.as_deref(),
@@ -175,8 +175,8 @@ impl Runner {
                 return Ok(());
             }
             self.support_selected = true;
-            self.support_selected_at = Some(Instant::now());
-            thread::sleep(ACTION_DELAY);
+            self.support_selected_at = Some(self.clock.now());
+            self.clock.sleep(ACTION_DELAY);
             return Ok(());
         }
 
@@ -222,7 +222,7 @@ impl Runner {
             }
             support_phase!(
                 "support.skill_panel_wait",
-                thread::sleep(SUPPORT_SKILL_PANEL_TOGGLE_SETTLE)
+                self.clock.sleep(SUPPORT_SKILL_PANEL_TOGGLE_SETTLE)
             );
             return Ok(());
         }
@@ -260,7 +260,7 @@ impl Runner {
                 self.support_level_progress = SupportLevelPanelProgress::default();
                 support_phase!(
                     "support.scroll_redraw_wait",
-                    thread::sleep(support_scroll_redraw_wait(self.touch.timing()))
+                    self.clock.sleep(support_scroll_redraw_wait(self.touch.timing()))
                 );
             } else if self
                 .support_class_search
@@ -354,7 +354,7 @@ impl Runner {
                 self.support_class_search.tab_done = true;
                 support_phase!(
                     "support.class_filter_wait",
-                    thread::sleep(SUPPORT_CLASS_TAB_SETTLE)
+                    self.clock.sleep(SUPPORT_CLASS_TAB_SETTLE)
                 );
                 Ok(true)
             }
@@ -374,7 +374,7 @@ impl Runner {
                 self.support_class_search.tab_done = true;
                 support_phase!(
                     "support.class_filter_wait",
-                    thread::sleep(SUPPORT_EXTRA_FILTER_RESULT_SETTLE)
+                    self.clock.sleep(SUPPORT_EXTRA_FILTER_RESULT_SETTLE)
                 );
                 Ok(true)
             }
@@ -495,8 +495,8 @@ impl Runner {
                 return Ok(());
             }
             self.support_selected = true;
-            self.support_selected_at = Some(Instant::now());
-            thread::sleep(ACTION_DELAY);
+            self.support_selected_at = Some(self.clock.now());
+            self.clock.sleep(ACTION_DELAY);
             return Ok(());
         }
 
@@ -538,7 +538,7 @@ impl Runner {
                 self.support_scroll_count += 1;
                 support_phase!(
                     "support.scroll_redraw_wait",
-                    thread::sleep(support_scroll_redraw_wait(self.touch.timing()))
+                    self.clock.sleep(support_scroll_redraw_wait(self.touch.timing()))
                 );
             } else if class_filter.as_ref().is_some_and(|(class_name, filter_mode)| {
                 class_name != "all"

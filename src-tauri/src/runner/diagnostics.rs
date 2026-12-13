@@ -91,9 +91,10 @@ pub(crate) fn battle_before_attack_screenshot_filename(
 
 impl Runner {
     pub(crate) fn save_recognition_failure(&mut self, message: &str) {
-        let app = self.app_handle.clone();
-        let serial = self.diagnostic_adb.serial().map(str::to_string);
-        let device = self.diagnostic_adb.diagnostic_device_info();
+        let Some(host) = self.io.desktop() else { return; };
+        let app = host.app.clone();
+        let serial = host.adb.serial().map(str::to_string);
+        let device = host.adb.diagnostic_device_info();
         self.sidecar().recognition_device = device;
         if let Err(error) = crate::recognition_diagnostics::save_failure(
             &app,
@@ -135,7 +136,7 @@ impl Runner {
 
     fn capture_battle_before_attack_screenshot(&mut self) -> AutomationResult<PathBuf> {
         let dir = battle_before_attack_screenshot_dir_in_root(
-            &crate::profile_data_dir(&self.app_handle),
+            &crate::profile_data_dir(self.app()),
             self.server,
         );
         std::fs::create_dir_all(&dir).context("创建点击攻击前截图目录失败")?;

@@ -138,8 +138,8 @@ impl Runner {
         // rewards page counts as a real transition, while a missed tap on
         // the current page gets retried instead of leaving the runner idle.
         let detected_label = self
-            .sidecar()
-            .detect_label_full(None)
+            .observations()
+            .label()
             .recoverable()?
             .map(|(label, _score)| label)
             .unwrap_or_else(|_| Screen::BattleResultLoot.to_string());
@@ -154,7 +154,7 @@ impl Runner {
     }
 
     pub(super) fn count_visible_five_star_ce_drops(&mut self) -> AutomationResult<u32> {
-        let path = resolve_resource_image_path(&self.app_handle, FIVE_STAR_CE_TEMPLATE_FILE_NAME)
+        let path = resolve_resource_image_path(self.app(), FIVE_STAR_CE_TEMPLATE_FILE_NAME)
             .ok_or_else(|| {
             format!("未找到五星礼装星级模板: {FIVE_STAR_CE_TEMPLATE_FILE_NAME}")
         })?;
@@ -181,7 +181,7 @@ impl Runner {
     }
 
     pub(super) fn capture_battle_result_loot_screenshot(&mut self) -> AutomationResult<PathBuf> {
-        let dir = battle_result_loot_screenshot_dir(&self.app_handle);
+        let dir = battle_result_loot_screenshot_dir(self.app());
         std::fs::create_dir_all(&dir).context("创建战利品截图目录失败")?;
         let path = dir.join(battle_result_loot_screenshot_filename(
             std::time::SystemTime::now(),

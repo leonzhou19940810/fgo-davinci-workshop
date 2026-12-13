@@ -5,8 +5,9 @@
 //! makes the domain modules depend on one small runtime surface instead of each
 //! owning its own ADB or sidecar plumbing.
 
-use crate::sync_util::MutexExt;
+use super::click_firewall::{Gesture, Intent};
 use super::*;
+use crate::sync_util::MutexExt;
 
 pub(super) fn input_if_active<T>(cancel: &AtomicBool, touch: impl FnOnce() -> T) -> Option<T> {
     (!cancel.load(Ordering::Acquire)).then(touch)
@@ -74,12 +75,15 @@ impl Runner {
         attack: Option<AttackLogMeta>,
         action: Option<ActionLogMeta>,
     ) {
+        let Some(app) = self.io.app() else {
+            return;
+        };
         let (state_str, status) = {
             let s = self.state.lock_or_recover();
             (format!("{:?}", *s), s.status())
         };
-        crate::recognition_diagnostics::logs::record(&self.app_handle, screen, message);
-        let _ = self.app_handle.emit(
+        crate::recognition_diagnostics::logs::record(app, screen, message);
+        let _ = app.emit(
             "automation-status",
             AutomationEvent {
                 state: state_str,
@@ -95,7 +99,11 @@ impl Runner {
 
     /// Record the first result before handling a timeout, cancellation or tap error.
     pub(crate) fn detect_run_screen(&mut self) -> Result<Screen, crate::screen::CvError> {
-        let screen = self.sidecar().detect(None)?;
+        let screen = self.observations().screen()?;
+        self.touch.observe(screen);
+        if self.resume_pending() && screen != Screen::Battle {
+            return Err(crate::screen::CvError::Other(checkpoint::UNPROVEN.into()));
+        }
         self.progress
             .lock_or_recover()
             .observe_battle_screen(screen);
@@ -114,26 +122,24 @@ impl Runner {
             progress.ap_recovery_usage = self.ap_recovery_usage.clone();
             progress.clone()
         };
-        let _ = self.app_handle.emit("battle-run-progress", progress);
+        if let Some(app) = self.io.app() {
+            let _ = app.emit("battle-run-progress", progress);
+        }
     }
 
-    pub(crate) fn record_ap_recovery_usage(&mut self, item: ApRecoveryItem) {
-        self.ap_recovery_usage.increment(item);
+    pub(crate) fn record_ap_recovery_usage(&mut self, spend: RecoverySpend) {
+        spend.record(&mut self.ap_recovery_usage);
         self.emit_run_progress();
     }
 
     pub(crate) fn checkpoint_run_statistics_if_due(&mut self) {
-        if self.last_run_statistics_checkpoint.elapsed() < Duration::from_secs(30) {
+        if self.clock.elapsed(self.last_run_statistics_checkpoint) < Duration::from_secs(30) {
             return;
         }
         if let Some(recorder) = &self.run_recorder {
             recorder.checkpoint(self.completed_mission_runs, &self.ap_recovery_usage);
         }
-        self.last_run_statistics_checkpoint = Instant::now();
-    }
-
-    pub(crate) fn sidecar(&mut self) -> &mut SidecarClient {
-        self.sidecar.as_mut().expect("runner sidecar missing")
+        self.last_run_statistics_checkpoint = self.clock.now();
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -156,22 +162,40 @@ impl Runner {
     }
 
     pub(crate) fn tap_at(&mut self, screen: &str, point: Point) -> bool {
-        if self.is_cancelled() {
-            return false;
-        }
-        match self.try_tap_at(point) {
-            Ok(()) => true,
-            Err(err) => {
-                self.fail_action(screen, "点击", err);
-                false
-            }
-        }
+        self.send_gesture(screen, "点击", Gesture::Tap(point), Intent::Ordinary)
     }
 
     pub(super) fn try_tap_at(&mut self, point: Point) -> Result<(), String> {
-        let (px, py) = point.to_physical(self.screen_w, self.screen_h);
-        input_if_active(&self.cancel, || self.touch.tap(px, py))
-            .unwrap_or_else(|| Err("已取消点击".into()))
+        self.try_gesture(Gesture::Tap(point), Intent::Ordinary)
+            .map(|_| ())
+    }
+
+    pub(super) fn try_gesture(
+        &mut self,
+        gesture: Gesture,
+        intent: Intent,
+    ) -> Result<Option<RecoverySpend>, String> {
+        if self.resume_pending() {
+            return Err(checkpoint::UNPROVEN.into());
+        }
+        self.touch
+            .dispatch(self.io.port(), &self.cancel, gesture, intent)
+    }
+
+    pub(super) fn send_gesture(
+        &mut self,
+        screen: &str,
+        action: &str,
+        gesture: Gesture,
+        intent: Intent,
+    ) -> bool {
+        match self.try_gesture(gesture, intent) {
+            Ok(_) => true,
+            Err(err) => {
+                self.fail_action(screen, action, err);
+                false
+            }
+        }
     }
 
     /// Hold a stationary touch at `point` for a controlled duration. The
@@ -179,20 +203,22 @@ impl Runner {
     /// both long presses and short human-like presses that must not use
     /// Android's instantaneous `input tap`.
     pub(crate) fn press_at(&mut self, screen: &str, point: Point, duration_ms: u32) -> bool {
-        let (px, py) = point.to_physical(self.screen_w, self.screen_h);
-        let press = (px, py);
-        let Some(result) = input_if_active(&self.cancel, || {
-            self.touch.swipe_with_settle(press, press, 0, duration_ms)
-        }) else {
-            return false;
-        };
-        match result {
-            Ok(()) => true,
-            Err(err) => {
-                self.fail_action(screen, "按压", err);
-                false
-            }
-        }
+        self.send_gesture(
+            screen,
+            "按压",
+            Gesture::Swipe(point, point, 0, Some(duration_ms)),
+            Intent::Ordinary,
+        )
+    }
+
+    pub(super) fn battle_input_expired(&self, start: Instant) -> bool {
+        let budget = engine::unknown_screen_budget(
+            self.config.unknown_screen_timeout_count,
+            false,
+            self.config.chapter_clear,
+        )
+        .max(SKILL_WAIT_TIMEOUT);
+        self.clock.elapsed(start) >= budget
     }
 
     pub(crate) fn tap_attack_button(&mut self) -> AutomationResult<bool> {
@@ -207,7 +233,9 @@ impl Runner {
         ) {
             return Ok(false);
         }
-        self.transition_battle_flow(BattleFlowEvent::AttackButtonTapped { at: Instant::now() });
+        self.transition_battle_flow(BattleFlowEvent::AttackButtonTapped {
+            at: self.clock.now(),
+        });
         Ok(true)
     }
 
@@ -218,15 +246,12 @@ impl Runner {
         to: Point,
         duration_ms: u32,
     ) -> bool {
-        let from_px = from.to_physical(self.screen_w, self.screen_h);
-        let to_px = to.to_physical(self.screen_w, self.screen_h);
-        match self.touch.swipe(from_px, to_px, duration_ms) {
-            Ok(()) => true,
-            Err(err) => {
-                self.fail_action(screen, "滑动", err);
-                false
-            }
-        }
+        self.send_gesture(
+            screen,
+            "滑动",
+            Gesture::Swipe(from, to, duration_ms, None),
+            Intent::Ordinary,
+        )
     }
 
     /// "Press, drag, hold, release" swipe via the active `TouchBackend`.
@@ -241,18 +266,12 @@ impl Runner {
         swipe_ms: u32,
         settle_ms: u32,
     ) -> bool {
-        let from_px = from.to_physical(self.screen_w, self.screen_h);
-        let to_px = to.to_physical(self.screen_w, self.screen_h);
-        match self
-            .touch
-            .swipe_with_settle(from_px, to_px, swipe_ms, settle_ms)
-        {
-            Ok(()) => true,
-            Err(err) => {
-                self.fail_action(screen, "滑动", err);
-                false
-            }
-        }
+        self.send_gesture(
+            screen,
+            "滑动",
+            Gesture::Swipe(from, to, swipe_ms, Some(settle_ms)),
+            Intent::Ordinary,
+        )
     }
 
     /// Tap `point` repeatedly, every `interval`, until either
@@ -282,7 +301,7 @@ impl Runner {
     ) -> AutomationResult<bool> {
         #[cfg(dev)]
         let _span = battle_span!(self, "battle.element_wait").entered();
-        let start = std::time::Instant::now();
+        let start = self.clock.now();
         let mut taps: u32 = 0;
         loop {
             if self.is_cancelled() {
@@ -292,7 +311,7 @@ impl Runner {
                 return Ok(false);
             }
             taps += 1;
-            thread::sleep(interval);
+            self.clock.sleep(interval);
             // detect() failures are best-effort here — treat them as
             // "screen unchanged" so we keep tapping rather than bailing.
             // A persistent CV error will surface on the main loop's
@@ -304,7 +323,7 @@ impl Runner {
             if detected != from_screen {
                 return Ok(true);
             }
-            if start.elapsed() >= timeout {
+            if self.clock.elapsed(start) >= timeout {
                 self.emit(
                     screen_label,
                     &format!("等待画面切换超时 (已点击 {taps} 次)"),
@@ -327,7 +346,7 @@ impl Runner {
         interval: Duration,
         timeout: Duration,
     ) -> AutomationResult<bool> {
-        let start = std::time::Instant::now();
+        let start = self.clock.now();
         let mut taps: u32 = 0;
         loop {
             if self.is_cancelled() {
@@ -337,17 +356,17 @@ impl Runner {
                 return Ok(false);
             }
             taps += 1;
-            thread::sleep(interval);
+            self.clock.sleep(interval);
             let detected = self
-                .sidecar()
-                .detect_label_full(None)
+                .observations()
+                .label()
                 .recoverable()?
                 .map(|(label, _)| label)
                 .unwrap_or_else(|_| from_label.to_string());
             if detected != from_label {
                 return Ok(true);
             }
-            if start.elapsed() >= timeout {
+            if self.clock.elapsed(start) >= timeout {
                 self.emit(
                     screen_label,
                     &format!("等待画面切换超时 (已点击 {taps} 次)"),
@@ -398,15 +417,15 @@ impl Runner {
         status_text: &str,
         timeout_text: &str,
     ) -> AutomationResult<bool> {
-        let start = std::time::Instant::now();
+        let start = self.clock.now();
         let mut tick: u32 = 0;
         loop {
             if self.is_cancelled() {
                 return Ok(false);
             }
             let found = match self
-                .sidecar()
-                .find_element_by_name(None, BATTLE_SCREEN, element)
+                .observations()
+                .element(BATTLE_SCREEN, element)
                 .recoverable()?
             {
                 Ok(matched) => Some(matched.found),
@@ -423,7 +442,7 @@ impl Runner {
             if found == Some(expected_found) {
                 return Ok(true);
             }
-            if start.elapsed() >= timeout {
+            if self.clock.elapsed(start) >= timeout {
                 self.emit_warn(screen, timeout_text);
                 return Ok(false);
             }
@@ -431,7 +450,11 @@ impl Runner {
             if tick % 4 == 1 {
                 self.emit_debug(screen, status_text);
             }
-            battle_step!(self, "battle.poll_wait", thread::sleep(SKILL_POLL_INTERVAL));
+            battle_step!(
+                self,
+                "battle.poll_wait",
+                self.clock.sleep(SKILL_POLL_INTERVAL)
+            );
         }
     }
 
@@ -467,7 +490,7 @@ impl Runner {
     ) -> AutomationResult<bool> {
         #[cfg(dev)]
         let _span = battle_span!(self, "battle.actionable_wait").entered();
-        let start = Instant::now();
+        let start = self.clock.now();
         let mut last_skip_tap = start;
         let mut tick: u32 = 0;
         let mut last_visibility: Option<(bool, bool)> = None;
@@ -476,14 +499,14 @@ impl Runner {
                 return Ok(false);
             }
             let attack_visible = self
-                .sidecar()
-                .find_element_by_name(None, BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT)
+                .observations()
+                .element(BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT)
                 .recoverable()?
                 .map(|matched| matched.found)
                 .unwrap_or(false);
             let menu_visible = self
-                .sidecar()
-                .find_element_by_name(None, BATTLE_SCREEN, BATTLE_ACTION_MENU_ELEMENT)
+                .observations()
+                .element(BATTLE_SCREEN, BATTLE_ACTION_MENU_ELEMENT)
                 .recoverable()?
                 .map(|matched| matched.found)
                 .unwrap_or(false);
@@ -503,7 +526,7 @@ impl Runner {
             if attack_visible && menu_visible {
                 return Ok(true);
             }
-            if start.elapsed() >= timeout {
+            if self.clock.elapsed(start) >= timeout {
                 self.emit_local_debug(
                     screen,
                     &format!(
@@ -528,19 +551,19 @@ impl Runner {
                             ) {
                                 return Ok(false);
                             }
-                            last_skip_tap = Instant::now();
+                            last_skip_tap = self.clock.now();
                             held_to_accelerate = true;
                         }
                         SkillSkipGesture::Tap => {
-                            if last_skip_tap.elapsed() >= Duration::from_millis(450) {
+                            if self.clock.elapsed(last_skip_tap) >= Duration::from_millis(450) {
                                 let _ = self.tap_skip_animation_button("等待技能动画结束时快进");
-                                last_skip_tap = Instant::now();
+                                last_skip_tap = self.clock.now();
                             }
                         }
                     }
-                } else if last_skip_tap.elapsed() >= Duration::from_millis(450) {
+                } else if self.clock.elapsed(last_skip_tap) >= Duration::from_millis(450) {
                     let _ = self.tap_skip_animation_button("等待技能动画结束时快进");
-                    last_skip_tap = Instant::now();
+                    last_skip_tap = self.clock.now();
                 }
             }
             tick += 1;
@@ -548,7 +571,11 @@ impl Runner {
                 self.emit_debug(screen, "等待技能动画结束…");
             }
             if !held_to_accelerate {
-                battle_step!(self, "battle.poll_wait", thread::sleep(SKILL_POLL_INTERVAL));
+                battle_step!(
+                    self,
+                    "battle.poll_wait",
+                    self.clock.sleep(SKILL_POLL_INTERVAL)
+                );
             }
         }
     }

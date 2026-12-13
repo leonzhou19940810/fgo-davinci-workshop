@@ -111,6 +111,7 @@ pub(crate) struct InterludeRuntime {
     empty_map_checked: bool,
     last_row: Option<InterludeRow>,
     waited: u32,
+    waiting_since: Option<Instant>,
     scroll_page: Vec<(InterludeIdentity, i32)>,
     unchanged_swipes: u32,
     skip_confirm_sent: bool,

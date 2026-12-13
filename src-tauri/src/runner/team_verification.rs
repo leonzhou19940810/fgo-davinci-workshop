@@ -403,7 +403,7 @@ impl Runner {
         image_path: &Path,
         evidence: &serde_json::Value,
     ) {
-        let directory = crate::profile_data_dir(&self.app_handle)
+        let directory = crate::profile_data_dir(self.app())
             .join("debug")
             .join("team-verification");
         match save_team_check_evidence(&directory, image_path, evidence) {
@@ -424,14 +424,14 @@ impl Runner {
         let report = self.team_verification.lock_or_recover().block(issues);
         self.transition_lifecycle(RunnerLifecycleEvent::VerificationBlocked);
         self.emit_warn("TeamConfirm", "编队检查未通过，已暂停，等待处理");
-        let _ = self.app_handle.emit(TEAM_VERIFICATION_EVENT, Some(&report));
+        let _ = self.app().emit(TEAM_VERIFICATION_EVENT, Some(&report));
         loop {
             if self.is_cancelled() {
                 break;
             }
             let decision = self.team_verification.lock_or_recover().take_decision();
             if let Some(decision) = decision {
-                self.battle.resume_after_team_verification(Instant::now());
+                self.battle.resume_after_team_verification(self.clock.now());
                 self.transition_lifecycle(RunnerLifecycleEvent::VerificationResolved);
                 self.emit(
                     "TeamConfirm",
@@ -443,14 +443,15 @@ impl Runner {
                 break;
             }
             self.checkpoint_run_statistics_if_due();
-            thread::sleep(Duration::from_millis(100));
+            self.clock.sleep(Duration::from_millis(100));
         }
         self.clear_team_verification_report();
     }
 
     pub(super) fn clear_team_verification_report(&self) {
         self.team_verification.lock_or_recover().report = None;
-        let _ = self.app_handle.emit(
+        let Some(app) = self.io.app() else { return; };
+        let _ = app.emit(
             TEAM_VERIFICATION_EVENT,
             Option::<TeamVerificationReport>::None,
         );

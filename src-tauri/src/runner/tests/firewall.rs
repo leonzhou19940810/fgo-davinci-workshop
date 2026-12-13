@@ -1,0 +1,335 @@
+use super::*;
+use crate::runner::click_firewall::{ClickFirewall, Gesture, Intent};
+use crate::runner::io::{ObservationPort, Reading, SkillSample};
+use crate::screen::{CvError, ElementMatch, OcrFragment, OcrRegionResult};
+use std::sync::atomic::AtomicUsize;
+
+struct Counter(Arc<AtomicUsize>);
+impl TouchBackend for Counter {
+    fn name(&self) -> &'static str {
+        "count-only"
+    }
+    fn tap(&mut self, _: u32, _: u32) -> Result<(), String> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn swipe(&mut self, _: (u32, u32), _: (u32, u32), _: u32) -> Result<(), String> {
+        self.tap(0, 0)
+    }
+    fn swipe_with_settle(
+        &mut self,
+        _: (u32, u32),
+        _: (u32, u32),
+        _: u32,
+        _: u32,
+    ) -> Result<(), String> {
+        self.tap(0, 0)
+    }
+}
+
+struct Words(&'static str);
+impl ObservationPort for Words {
+    fn ocr(&mut self, area: NormRect) -> Reading<OcrRegionResult> {
+        if self.0 == "unavailable" {
+            return Err(CvError::Other("offline".into()));
+        }
+        Ok(OcrRegionResult {
+            fragments: self
+                .0
+                .split('|')
+                .map(|s| OcrFragment {
+                    text: s.into(),
+                    region: area,
+                    ocr_confidence: 0.99,
+                })
+                .collect(),
+            full_text: self.0.into(),
+        })
+    }
+    fn screen(&mut self) -> Reading<Screen> {
+        unreachable!()
+    }
+    fn battle_frame(&mut self, _: &[Point]) -> Reading<checkpoint::BattleFrame> {
+        unreachable!()
+    }
+    fn label(&mut self) -> Reading<(String, f64)> {
+        unreachable!()
+    }
+    fn element(&mut self, _: &str, _: &str) -> Reading<ElementMatch> {
+        unreachable!()
+    }
+    fn scene(&mut self) -> Reading<Option<(u32, u32)>> {
+        unreachable!()
+    }
+    fn slot_luma(&mut self, _: Point) -> Reading<f64> {
+        unreachable!()
+    }
+    fn skill_sample(
+        &mut self,
+        _: Option<Point>,
+        _: &mut Option<tempfile::TempDir>,
+    ) -> AutomationResult<SkillSample> {
+        unreachable!()
+    }
+    fn skill_dialog(&mut self, _: Option<&Path>) -> Reading<SkillUseDialogProbe> {
+        unreachable!()
+    }
+    fn cards(
+        &mut self,
+        _: &[u32],
+        _: Option<&Path>,
+        _: bool,
+        _: bool,
+    ) -> Reading<Vec<CommandCardMatch>> {
+        unreachable!()
+    }
+}
+
+fn guard(protected: bool) -> (ClickFirewall, Arc<AtomicUsize>) {
+    let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+    config.chapter_clear = protected;
+    config.ap_recovery_items = vec![ApRecoveryItem::Gold, ApRecoveryItem::Rainbow];
+    let count = Arc::new(AtomicUsize::new(0));
+    (
+        ClickFirewall::new(
+            Box::new(Counter(count.clone())),
+            (1920, 1080),
+            Server::Cn,
+            &config,
+        ),
+        count,
+    )
+}
+
+#[test]
+fn firewall_covers_taps_holds_swipes_and_drags_before_the_transport() {
+    let p = Point::new(0.66, 0.78);
+    let a = Point::new(0.04, 0.46);
+    let b = Point::new(0.98, 0.46);
+    let cancel = AtomicBool::new(false);
+    let (mut firewall, calls) = guard(true);
+    firewall.observe(Screen::Battle);
+    for words in [
+        "使用|圣晶石|继续战斗",
+        "行动力|回复",
+        "战斗失败",
+        "unavailable",
+    ] {
+        for gesture in [
+            Gesture::Tap(p),
+            Gesture::Swipe(p, p, 420, None),
+            Gesture::Swipe(a, b, 140, None),
+            Gesture::Swipe(b, a, 340, Some(60)),
+        ] {
+            assert!(firewall
+                .dispatch(&mut Words(words), &cancel, gesture, Intent::Ordinary)
+                .is_err());
+        }
+    }
+    for intent in [Intent::Spell, Intent::Recovery(Some(ApRecoveryItem::Gold))] {
+        assert!(firewall
+            .dispatch(&mut Words(""), &cancel, Gesture::Tap(p), intent)
+            .is_err());
+    }
+    firewall.observe(Screen::APRecovery);
+    assert!(firewall
+        .dispatch(&mut Words(""), &cancel, Gesture::Tap(p), Intent::Ordinary)
+        .is_err());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn firewall_normal_farming_requires_matching_intent_and_rejects_revive() {
+    use ApRecoveryItem::*;
+    use Intent::*;
+    let (mut firewall, calls) = guard(false);
+    let cancel = AtomicBool::new(false);
+    let mut attempt = |screen, text, intent| {
+        firewall.observe(screen);
+        firewall.dispatch(
+            &mut Words(text),
+            &cancel,
+            Gesture::Tap(match intent {
+                Recovery(_) => Point::new(0.29, 0.45),
+                _ => Point::new(0.66, 0.78),
+            }),
+            intent,
+        )
+    };
+    assert!(attempt(Screen::Battle, "使用令咒", Spell).is_ok());
+    assert!(attempt(Screen::Battle, "使用令咒|继续战斗", Spell).is_err());
+    assert!(attempt(Screen::Battle, "使用令咒|全体复活", Ordinary).is_err());
+    assert!(attempt(Screen::Battle, "行动力回复", Recovery(Some(Gold))).is_err());
+    assert!(attempt(
+        Screen::APRecovery,
+        "使用黄金果实回复行动力",
+        Recovery(Some(Gold))
+    )
+    .is_ok());
+    assert!(attempt(Screen::APRecovery, "行动力回复", Recovery(Some(Bronze))).is_err());
+    assert!(attempt(
+        Screen::APRecovery,
+        "使用圣晶石回复行动力",
+        Recovery(Some(Gold))
+    )
+    .is_err());
+    assert!(attempt(
+        Screen::APRecovery,
+        "使用圣晶石回复行动力",
+        Recovery(Some(Rainbow))
+    )
+    .is_ok());
+    assert!(attempt(
+        Screen::APRecovery,
+        "使用圣晶石|继续战斗",
+        Recovery(Some(Rainbow))
+    )
+    .is_err());
+    cancel.store(true, Ordering::Release);
+    assert!(attempt(Screen::Battle, "", Ordinary).is_err());
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+// Foreground strings from the shipped ap_recovery_cn_*_dialog.png captures,
+// including inventory labels visible behind a translucent confirmation.
+const GOLD_DIALOG: &str =
+    "圣晶石|消耗1个黄金果实|回复行动力100%(+140)|黄金果是否执行？|白银果实|取消|决定";
+const QUARTZ_DIALOG: &str = "消耗1个圣晶石|回复行动力100%(+140)|是否执行？|确认后，将立刻回复行动力并消耗圣晶石。|确认后将无法取消。|取消|决定";
+const SILVER_DIALOG: &str = "自银果实|消耗1个，回复行动力50%(+70)|白银果实的消耗数：1个|是否执行消耗白银果实来回复行动力？|取消|决定";
+const BRONZE_DIALOG: &str = "青铜果实|消耗1个，回复行动力+40|青铜果实的消耗数：1个|是否执行消耗青铜果实来回复行动力？|取消|决定";
+const COPPER_DIALOG: &str = "赤铜果实|消耗1个，回复行动力+10|赤铜果实的消耗数：2个|是否执行消耗赤铜果实来回复行动力？|取消|決定";
+
+fn recovery_guard() -> (ClickFirewall, Arc<AtomicUsize>) {
+    use ApRecoveryItem::*;
+    let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+    config.ap_recovery_items = vec![Rainbow, Gold, Silver, Bronze, Copper];
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut firewall = ClickFirewall::new(
+        Box::new(Counter(count.clone())),
+        (1920, 1080),
+        Server::Cn,
+        &config,
+    );
+    firewall.observe(Screen::APRecovery);
+    (firewall, count)
+}
+
+#[test]
+fn firewall_recovery_verifies_each_cn_dialog_and_accounts_quoted_units_once() {
+    use ApRecoveryItem::*;
+    let (mut firewall, calls) = recovery_guard();
+    let cancel = AtomicBool::new(false);
+    let mut usage = BattleRunApRecoveryUsage::default();
+    for (wanted, text, count) in [
+        (Gold, GOLD_DIALOG, 1),
+        (Rainbow, QUARTZ_DIALOG, 1),
+        (Silver, SILVER_DIALOG, 1),
+        (Bronze, BRONZE_DIALOG, 1),
+        (Copper, COPPER_DIALOG, 2),
+    ] {
+        for requested in [Rainbow, Gold, Silver, Bronze, Copper] {
+            let response = firewall.dispatch(
+                &mut Words(text),
+                &cancel,
+                Gesture::Tap(ap_recovery_confirm_point(requested)),
+                Intent::ConfirmRecovery(requested, Some(count)),
+            );
+            if wanted != requested {
+                assert!(
+                    response.is_err(),
+                    "wrong confirmation {requested:?} on {wanted:?}"
+                );
+                continue;
+            }
+            let spend = response.unwrap().unwrap();
+            assert_eq!(spend.item, wanted);
+            assert_eq!(u32::from(spend.quantity), count);
+            let (pending, closed) = resolve_pending_ap_recovery_item(Some(spend), Screen::Unknown);
+            assert_eq!(pending, Some(spend));
+            assert_eq!(closed, None);
+            let (pending, closed) = resolve_pending_ap_recovery_item(pending, Screen::TeamConfirm);
+            assert_eq!(pending, None);
+            closed.unwrap().record(&mut usage);
+            assert_eq!(usage.get(wanted), count);
+        }
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 5);
+}
+
+#[test]
+fn firewall_recovery_requires_a_unique_affordable_quote_at_the_confirm_button() {
+    use ApRecoveryItem::*;
+    let (mut firewall, calls) = recovery_guard();
+    let cancel = AtomicBool::new(false);
+    for (item, text, budget) in [
+        (Copper, COPPER_DIALOG, Some(1)),
+        (Rainbow, QUARTZ_DIALOG, Some(0)),
+        (Gold, "", None),
+        (Gold, "行动力回复|圣晶石|黄金果实|白银果实|关闭", None),
+        (
+            Gold,
+            "消耗1个圣晶石|消耗1个黄金果实|回复行动力|是否执行|决定",
+            None,
+        ),
+        (
+            Gold,
+            "消耗1个黄金果实|回复行动力|是否执行|决定|使用令咒",
+            None,
+        ),
+        (Gold, "消耗1个黄金果实|回复行动力|是否执行|决定|战败", None),
+        (Gold, "消耗1个黄金果实|回复行动力|是否执行", None),
+        (Gold, "消耗2个黄金果实|回复行动力|是否执行|决定", None),
+        (
+            Copper,
+            "赤铜果实的消耗数：0个|是否执行消耗赤铜果实来回复行动力？|决定",
+            None,
+        ),
+        (
+            Copper,
+            "赤铜果实的消耗数：1个|是否执行消耗白银果实来回复行动力？|决定",
+            None,
+        ),
+    ] {
+        assert!(
+            firewall
+                .dispatch(
+                    &mut Words(text),
+                    &cancel,
+                    Gesture::Tap(ap_recovery_confirm_point(item)),
+                    Intent::ConfirmRecovery(item, budget)
+                )
+                .is_err(),
+            "{text}"
+        );
+    }
+    assert!(firewall
+        .dispatch(
+            &mut Words(GOLD_DIALOG),
+            &cancel,
+            Gesture::Tap(AP_RECOVERY_CONFIRM_LOWER),
+            Intent::ConfirmRecovery(Gold, None)
+        )
+        .is_err());
+    assert!(firewall
+        .dispatch(
+            &mut Words(QUARTZ_DIALOG),
+            &cancel,
+            Gesture::Tap(AP_RECOVERY_CONFIRM_UPPER),
+            Intent::Recovery(Some(Rainbow))
+        )
+        .is_err());
+    assert!(firewall
+        .dispatch(
+            &mut Words(GOLD_DIALOG),
+            &cancel,
+            Gesture::Swipe(
+                AP_RECOVERY_CONFIRM_UPPER,
+                AP_RECOVERY_CONFIRM_LOWER,
+                100,
+                None
+            ),
+            Intent::Recovery(None)
+        )
+        .is_err());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}

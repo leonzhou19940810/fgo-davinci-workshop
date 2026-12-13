@@ -37,7 +37,8 @@ fn loading(screen: Screen, at: Instant, timeout_count: u32) -> BattleFlowEvent {
     BattleFlowEvent::BattleLoadObserved {
         screen,
         at,
-        timeout_count,
+        elapsed: crate::runner::POLL_INTERVAL,
+        timeout: crate::runner::POLL_INTERVAL * timeout_count,
     }
 }
 

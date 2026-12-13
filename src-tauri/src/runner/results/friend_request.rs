@@ -98,7 +98,7 @@ impl Runner {
             return Ok(());
         }
         let previous_phase = self.friend_request.phase;
-        let action = self.friend_request.next_action(observation, Instant::now());
+        let action = self.friend_request.next_action(observation, self.clock.now());
         let point = match action {
             NextAction::Request => {
                 self.emit(SCREEN, "自动申请好友");
@@ -131,10 +131,10 @@ impl Runner {
         };
         if let Some(point) = point {
             if self.tap_at(SCREEN, point) {
-                thread::sleep(ACTION_DELAY);
+                self.clock.sleep(ACTION_DELAY);
             }
         } else {
-            thread::sleep(BATTLE_RESULT_TAP_INTERVAL);
+            self.clock.sleep(BATTLE_RESULT_TAP_INTERVAL);
         }
         Ok(())
     }

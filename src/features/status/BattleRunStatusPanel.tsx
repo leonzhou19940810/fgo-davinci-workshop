@@ -181,7 +181,9 @@ export function BattleRunStatusPanel({
                 </div>
                 {reliability != null && reliabilityText != null && (
                   <div className="operation-log-entry">
-                    <span className="operation-log-time">近 {reliability.windowDays} 日已结束：</span>
+                    <span className="operation-log-time" style={{ minWidth: "max-content", whiteSpace: "nowrap" }}>
+                      近 {reliability.windowDays} 日已结束：
+                    </span>
                     <span className="operation-log-msg">{reliabilityText}</span>
                   </div>
                 )}

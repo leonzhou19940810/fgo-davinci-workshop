@@ -10,7 +10,7 @@ impl Runner {
     }
 
     pub(super) fn save_interlude_unlock_sample(&self, path: &Path, sample: UnlockSample) {
-        let saved = sample.save(&crate::paths::profile_data_dir(&self.app_handle), path);
+        let saved = sample.save(&crate::paths::profile_data_dir(self.app()), path);
         match saved {
             Ok(path) => self.emit(
                 "InterludeCompletion",
@@ -91,8 +91,12 @@ impl Runner {
         screen: &str,
         message: &str,
     ) -> bool {
-        runtime.waited += 1;
-        if runtime.waited >= self.config.unknown_screen_timeout_count {
+        if runtime.waited == 0 {
+            runtime.waiting_since = Some(self.clock.now());
+        }
+        runtime.waited = runtime.waited.saturating_add(1);
+        let timeout = POLL_INTERVAL.saturating_mul(self.config.unknown_screen_timeout_count);
+        if self.clock.elapsed(runtime.waiting_since.expect("interlude wait started")) >= timeout {
             self.fail_action(screen, message, "等待画面切换超时".into());
             false
         } else {

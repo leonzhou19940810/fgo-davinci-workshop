@@ -1,0 +1,309 @@
+use super::*;
+
+#[cfg(test)]
+pub(crate) fn check_cn_dangerous_resource_screen(
+    screen: Option<Screen>,
+    body_fragments: &[crate::screen::OcrFragment],
+) -> Result<(), String> {
+    if screen == Some(Screen::APRecovery) || contains_ap_recovery_prompt(body_fragments) {
+        return Err("出现 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石".into());
+    }
+    if contains_explicit_revive_prompt(body_fragments) {
+        return Err("检测到战斗败北或续关提示，已安全暂停，绝不消耗圣晶石或令咒".into());
+    }
+    Ok(())
+}
+
+/// Shared pure classifier for bottom-right multi-page tutorial `[前进]` button.
+/// Requires `terminalMenu` to be absent, a unique exact `"前进"` fragment at
+/// `>= 0.90` confidence, and zero dangerous resource/action keywords nearby.
+pub(crate) fn detect_cn_tutorial_forward_button(
+    fragments: &[crate::screen::OcrFragment],
+    terminal_menu_visible: bool,
+) -> Option<Point> {
+    if terminal_menu_visible {
+        return None;
+    }
+    if contains_ap_recovery_prompt(fragments) || contains_explicit_revive_prompt(fragments) {
+        return None;
+    }
+    let mut hits = fragments
+        .iter()
+        .filter(|f| f.ocr_confidence >= 0.90 && f.text.replace(' ', "") == "前进");
+    let first = hits.next()?;
+    hits.next().is_none().then_some(Point::new(
+        first.region.x + first.region.w * 0.5,
+        first.region.y + first.region.h * 0.5,
+    ))
+}
+
+/// Pure classifier for no-skip story narration overlays (`记录` + `自动` in the
+/// right-hand control column) — rejects when any modal/menu/resource text is present.
+pub(crate) fn is_cn_no_skip_dialogue_overlay(
+    control_fragments: &[crate::screen::OcrFragment],
+    center_fragments: &[crate::screen::OcrFragment],
+    terminal_menu_visible: bool,
+) -> bool {
+    if terminal_menu_visible
+        || contains_ap_recovery_prompt(center_fragments)
+        || contains_explicit_revive_prompt(center_fragments)
+    {
+        return false;
+    }
+    let center_joined: String = center_fragments
+        .iter()
+        .filter(|f| f.ocr_confidence >= 0.85)
+        .map(|f| f.text.replace(' ', ""))
+        .collect();
+    if ["取消", "决定", "确定", "关闭", "撤退", "续关", "是否执行"]
+        .iter()
+        .any(|w| center_joined.contains(w))
+    {
+        return false;
+    }
+    let controls: String = control_fragments
+        .iter()
+        .filter(|f| f.ocr_confidence >= 0.85)
+        .map(|f| f.text.replace(' ', ""))
+        .collect();
+    controls.contains("记录") && controls.contains("自动")
+}
+
+/// Pure classifier for welfare-servant summon voice dialogue overlays shown
+/// immediately after the gold card reveal. Requires `terminalMenu` absent,
+/// zero modal/menu/resource keywords, AND explicit servant summon greeting cues
+/// (not an arbitrary 4-character sentence with punctuation).
+pub(crate) fn is_cn_summon_dialogue_overlay(
+    lower_fragments: &[crate::screen::OcrFragment],
+    terminal_menu_visible: bool,
+) -> bool {
+    if terminal_menu_visible
+        || lower_fragments.is_empty()
+        || contains_ap_recovery_prompt(lower_fragments)
+        || contains_defeat_revive_prompt(lower_fragments)
+    {
+        return false;
+    }
+    let joined: String = lower_fragments
+        .iter()
+        .filter(|f| f.ocr_confidence >= 0.85)
+        .map(|f| f.text.replace(' ', ""))
+        .collect();
+    const FORBIDDEN_DIALOG_WORDS: [&str; 15] = [
+        "取消",
+        "决定",
+        "确定",
+        "关闭",
+        "返回",
+        "使用",
+        "撤退",
+        "续关",
+        "圣晶石",
+        "令咒",
+        "果实",
+        "苹果",
+        "AP",
+        "进行度",
+        "任务",
+    ];
+    let upper = joined.to_uppercase();
+    if FORBIDDEN_DIALOG_WORDS.iter().any(|w| upper.contains(w)) {
+        return false;
+    }
+    const SUMMON_CUES: [&str; 12] = [
+        "从者",
+        "Servant",
+        "SERVANT",
+        "职阶",
+        "响应召唤",
+        "应召唤",
+        "御主",
+        "Master",
+        "MASTER",
+        "请多关照",
+        "多多指教",
+        "真名",
+    ];
+    let has_summon_cue = SUMMON_CUES
+        .iter()
+        .any(|cue| joined.contains(cue) || upper.contains(cue));
+    let has_punctuation = joined.contains('。')
+        || joined.contains('！')
+        || joined.contains('？')
+        || joined.contains("……");
+    joined.chars().count() >= 6 && has_summon_cue && has_punctuation
+}
+
+pub(crate) fn contains_ap_recovery_prompt(fragments: &[crate::screen::OcrFragment]) -> bool {
+    let joined: String = fragments
+        .iter()
+        .filter(|f| f.ocr_confidence >= 0.70)
+        .map(|f| f.text.replace(' ', ""))
+        .collect();
+    if joined.is_empty() {
+        return false;
+    }
+    let upper = joined.to_uppercase();
+    upper.contains("行动力回复")
+        || upper.contains("回复行动力")
+        || upper.contains("恢复行动力")
+        || upper.contains("行动力恢复")
+        || upper.contains("AP恢复")
+        || upper.contains("恢复AP")
+        || upper.contains("黄金果实")
+        || upper.contains("白银果实")
+        || upper.contains("赤铜果实")
+        || upper.contains("青铜果实")
+        || upper.contains("青铜树苗")
+        || upper.contains("使用果实")
+        || ((upper.contains("果实") || upper.contains("圣晶石") || upper.contains("行动力"))
+            && (upper.contains("回复") || upper.contains("恢复")))
+}
+
+pub(crate) fn contains_explicit_revive_prompt(fragments: &[crate::screen::OcrFragment]) -> bool {
+    let joined: String = fragments
+        .iter()
+        .filter(|f| f.ocr_confidence >= 0.75)
+        .map(|f| f.text.replace(' ', ""))
+        .collect();
+    if joined.is_empty() {
+        return false;
+    }
+    let has_revive_cost = joined.contains("使用圣晶石")
+        || joined.contains("消耗1个圣晶石")
+        || joined.contains("使用1个圣晶石")
+        || joined.contains("消耗3划令咒")
+        || joined.contains("消耗三划令咒")
+        || joined.contains("使用令咒")
+        || joined.contains("消耗圣晶石")
+        || joined.contains("消耗令咒")
+        || ((joined.contains("圣晶石") || joined.contains("令咒"))
+            && (joined.contains("继续") || joined.contains("复活") || joined.contains("撤退")));
+    let has_continue_retreat = joined.contains("是否续关")
+        || joined.contains("是否继续战斗")
+        || ((joined.contains("继续战斗") || joined.contains("续关")) && joined.contains("撤退"));
+    has_revive_cost || has_continue_retreat
+}
+
+pub(crate) fn contains_defeat_revive_prompt(fragments: &[crate::screen::OcrFragment]) -> bool {
+    let joined: String = fragments
+        .iter()
+        .filter(|f| f.ocr_confidence >= 0.75)
+        .map(|f| f.text.replace(' ', ""))
+        .collect();
+    if joined.is_empty() {
+        return false;
+    }
+    let has_defeat = joined.contains("败北")
+        || joined.contains("战斗失败")
+        || joined.contains("全灭")
+        || joined.contains("战败");
+    has_defeat || contains_explicit_revive_prompt(fragments)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum CnStoryModalVerdict {
+    DangerousPrompt,
+    SafeStrategyTipClose(Point),
+    SafeInfoClose(Point),
+    None,
+}
+
+/// Unified priority classifier for CN Unknown-screen overlays:
+/// 1. Explicit revive (`续关`/`使用令咒`/`使用圣晶石`) or AP recovery (`行动力回复`/`果实`)
+///    ALWAYS pauses immediately with zero taps.
+/// 2. Verified pre-battle strategy tips (`攻略提示`/`战斗提示`/`关卡提示`/`关卡情报` header
+///    at y < 0.22 + single centered `关闭` button, zero resource words) are allowed even if
+///    their gimmick body mentions `"视为败北"`.
+/// 3. Any other defeat wording (`败北`/`战斗失败`/`全灭`/`战败`) pauses immediately.
+/// 4. Safe informational modals (`编成限制`/`编成条件`/`新地点开放` etc.) return their close button.
+pub(crate) fn classify_cn_story_modal(
+    body_fragments: &[crate::screen::OcrFragment],
+    title_fragments: &[crate::screen::OcrFragment],
+    button_fragments: &[crate::screen::OcrFragment],
+) -> CnStoryModalVerdict {
+    if contains_explicit_revive_prompt(body_fragments)
+        || contains_ap_recovery_prompt(body_fragments)
+        || contains_explicit_revive_prompt(title_fragments)
+        || contains_ap_recovery_prompt(title_fragments)
+    {
+        return CnStoryModalVerdict::DangerousPrompt;
+    }
+
+    let is_strategy_tip_header = title_fragments.iter().any(|f| {
+        if f.ocr_confidence < 0.90 || f.region.y >= 0.22 {
+            return false;
+        }
+        let canon: String = f.text.chars().filter(|c| c.is_alphanumeric()).collect();
+        matches!(
+            canon.as_str(),
+            "攻略提示" | "战斗提示" | "关卡提示" | "关卡情报" | "特攻情报" | "活动加成"
+        )
+    });
+    if is_strategy_tip_header {
+        if let Some(close_pt) = story_info_modal_close_button(title_fragments, button_fragments) {
+            return CnStoryModalVerdict::SafeStrategyTipClose(close_pt);
+        }
+    }
+
+    if contains_defeat_revive_prompt(body_fragments)
+        || contains_defeat_revive_prompt(title_fragments)
+    {
+        return CnStoryModalVerdict::DangerousPrompt;
+    }
+
+    if let Some(close_pt) = story_info_modal_close_button(title_fragments, button_fragments) {
+        return CnStoryModalVerdict::SafeInfoClose(close_pt);
+    }
+
+    CnStoryModalVerdict::None
+}
+
+impl Runner {
+    pub(crate) fn check_chapter_clear_defeat_guard(&mut self) -> AutomationResult<bool> {
+        let ocr = self.observations().ocr(crate::screen::NormRect {
+            x: 0.16,
+            y: 0.12,
+            w: 0.68,
+            h: 0.76,
+        })?;
+        if contains_ap_recovery_prompt(&ocr.fragments) {
+            let message = "检测到 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石";
+            self.transition_lifecycle(RunnerLifecycleEvent::Failed {
+                message: message.into(),
+            });
+            self.emit("Unknown", message);
+            return Ok(true);
+        }
+        if contains_explicit_revive_prompt(&ocr.fragments) {
+            let message = "检测到战斗败北或续关提示，已安全暂停，绝不消耗圣晶石或令咒";
+            self.transition_lifecycle(RunnerLifecycleEvent::Failed {
+                message: message.into(),
+            });
+            self.emit("Unknown", message);
+            return Ok(true);
+        }
+        if !contains_defeat_revive_prompt(&ocr.fragments) {
+            return Ok(false);
+        }
+        // Only `"败北"`-style text appeared without explicit revive/AP buttons:
+        // verify it is not a safe pre-battle `攻略提示` gimmick tip modal before pausing.
+        let button_frags = self
+            .observations()
+            .ocr(STORY_INFO_MODAL_BUTTON_AREA)
+            .map(|r| r.fragments)
+            .unwrap_or_default();
+        if matches!(
+            classify_cn_story_modal(&ocr.fragments, &ocr.fragments, &button_frags),
+            CnStoryModalVerdict::SafeStrategyTipClose(_)
+        ) {
+            return Ok(false);
+        }
+        let message = "检测到战斗败北或续关提示，已安全暂停，绝不消耗圣晶石或令咒";
+        self.transition_lifecycle(RunnerLifecycleEvent::Failed {
+            message: message.into(),
+        });
+        self.emit("Unknown", message);
+        Ok(true)
+    }
+}

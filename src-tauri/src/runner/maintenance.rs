@@ -48,8 +48,9 @@ impl Runner {
     }
 
     pub(crate) fn maintenance_checkpoint(&mut self) -> AutomationResult<()> {
+        let Some(app) = self.io.app() else { return Ok(()); };
         maintenance::checkpoint(
-            &self.app_handle,
+            app,
             &self.config,
             self.completed_mission_runs,
             &self.ap_recovery_usage,
@@ -70,7 +71,7 @@ impl Runner {
         let Some(level) = read.bond_level_after else {
             return false;
         };
-        maintenance::runtime_project(&self.app_handle, id)
+        maintenance::runtime_project(self.app(), id)
             .ok()
             .is_some_and(|project| {
                 rotation::eligible_slot_for_observation(&project, settings, name, level)
@@ -91,7 +92,7 @@ impl Runner {
         let Some(id) = self.config.maintenance_id.clone() else {
             return Ok(true);
         };
-        let app = self.app_handle.clone();
+        let app = self.app().clone();
         let cancel = self.cancel.clone();
         let stop_after_current = self.stop_after_current.clone();
         let result = (|| -> Result<(), String> {
@@ -112,12 +113,13 @@ impl Runner {
                     }
                 };
                 check()?;
+                let host = self.io.desktop().ok_or("图像识别尚未就绪")?;
                 let outcome = rotation::game::rotate_on_team_confirm(
                     &app,
                     &project,
                     &self.config,
-                    self.sidecar.as_mut().ok_or("图像识别尚未就绪")?,
-                    &self.diagnostic_adb,
+                    host.cv.as_mut().ok_or("图像识别尚未就绪")?,
+                    &host.adb,
                     &check,
                     record.as_ref(),
                     &mut |record| {
@@ -160,7 +162,7 @@ impl Runner {
             return Ok(false);
         }
         if let Err(error) = maintenance::request_rotation(
-            &self.app_handle,
+            self.app(),
             &self.config,
             self.completed_mission_runs,
             &self.ap_recovery_usage,
@@ -209,7 +211,7 @@ impl Runner {
             }
             return Ok(false);
         }
-        let started = Instant::now();
+        let started = self.clock.now();
         loop {
             if self.is_cancelled() {
                 if !repeat {
@@ -267,7 +269,7 @@ impl Runner {
                 }
                 shop::StockDecision::ReadAgain => {}
             }
-            if started.elapsed() > Duration::from_secs(10) {
+            if self.clock.elapsed(started) > Duration::from_secs(10) {
                 if !repeat {
                     self.release_support_ocr()?;
                 }
@@ -278,10 +280,10 @@ impl Runner {
                 );
                 return Ok(true);
             }
-            thread::sleep(Duration::from_millis(250));
+            self.clock.sleep(Duration::from_millis(250));
         }
         if let Err(error) = maintenance::request_restock(
-            &self.app_handle,
+            self.app(),
             &self.config,
             self.completed_mission_runs,
             &self.ap_recovery_usage,

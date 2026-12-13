@@ -1,5 +1,6 @@
 //! AP recovery item mapping and page candidate ordering.
 
+use super::click_firewall::{Gesture, Intent};
 use super::*;
 
 const AP_RECOVERY_CLOSE_POLL: Duration = Duration::from_millis(300);
@@ -55,15 +56,15 @@ pub(crate) enum ApRecoveryCloseObservation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ApRecoveryUseOutcome {
-    Confirmed,
-    Pending,
+    Confirmed(RecoverySpend),
+    Pending(RecoverySpend),
     Failed,
 }
 
-pub(crate) fn resolve_pending_ap_recovery_item(
-    pending: Option<ApRecoveryItem>,
+pub(crate) fn resolve_pending_ap_recovery_item<T>(
+    pending: Option<T>,
     screen: Screen,
-) -> (Option<ApRecoveryItem>, Option<ApRecoveryItem>) {
+) -> (Option<T>, Option<T>) {
     let Some(item) = pending else {
         return (None, None);
     };
@@ -216,35 +217,51 @@ impl Runner {
         point: Point,
     ) -> AutomationResult<ApRecoveryUseOutcome> {
         self.emit("APRecovery", &format!("行动力不足，使用{}", item.label));
-        if !self.tap_at("APRecovery", point) {
+        if !self.send_gesture(
+            "APRecovery",
+            "点击",
+            Gesture::Tap(point),
+            Intent::Recovery(Some(item.item)),
+        ) {
             return Ok(ApRecoveryUseOutcome::Failed);
         }
         // The quantity dialog is not a separately recognized base screen.
-        // Wait for its animation and tap directly without running CV in between.
-        let deadline = Instant::now()
+        // Wait for its animation. The firewall still checks for a conflicting prompt.
+        let deadline = self.clock.now()
             + ap_recovery_confirm_wait_duration(self.config.ap_recovery_confirm_wait_ms);
-        while Instant::now() < deadline {
+        while self.clock.now() < deadline {
             if self.is_cancelled() {
                 return Ok(ApRecoveryUseOutcome::Failed);
             }
-            thread::sleep(
+            self.clock.sleep(
                 deadline
-                    .saturating_duration_since(Instant::now())
+                    .saturating_duration_since(self.clock.now())
                     .min(Duration::from_millis(50)),
             );
         }
         if self.is_cancelled() {
             return Ok(ApRecoveryUseOutcome::Failed);
         }
-        if !self.tap_at("APRecovery", ap_recovery_confirm_point(item.item)) {
-            return Ok(ApRecoveryUseOutcome::Failed);
-        }
-        thread::sleep(AP_RECOVERY_TAP_SETTLE);
-        Ok(self.wait_for_ap_recovery_to_close()?)
+        let remaining = self
+            .config
+            .ap_recovery_limits
+            .get(item.item)
+            .map(|limit| limit.saturating_sub(self.ap_recovery_usage.get(item.item)));
+        let spend = self
+            .try_gesture(
+                Gesture::Tap(ap_recovery_confirm_point(item.item)),
+                Intent::ConfirmRecovery(item.item, remaining),
+            )?
+            .ok_or("未能核对回复道具确认信息")?;
+        self.clock.sleep(AP_RECOVERY_TAP_SETTLE);
+        self.wait_for_ap_recovery_to_close(spend)
     }
 
-    fn wait_for_ap_recovery_to_close(&mut self) -> AutomationResult<ApRecoveryUseOutcome> {
-        let start = Instant::now();
+    fn wait_for_ap_recovery_to_close(
+        &mut self,
+        spend: RecoverySpend,
+    ) -> AutomationResult<ApRecoveryUseOutcome> {
+        let start = self.clock.now();
         loop {
             if self.is_cancelled() {
                 return Ok(ApRecoveryUseOutcome::Failed);
@@ -253,22 +270,22 @@ impl Runner {
                 Ok(screen) => match classify_ap_recovery_close_observation(screen) {
                     ApRecoveryCloseObservation::StillOpen => {}
                     ApRecoveryCloseObservation::Closed => {
-                        return Ok(ApRecoveryUseOutcome::Confirmed)
+                        return Ok(ApRecoveryUseOutcome::Confirmed(spend))
                     }
                     ApRecoveryCloseObservation::Obscured => {
                         self.emit_debug("APRecovery", "确认后画面暂时无法识别，交回主循环处理");
-                        return Ok(ApRecoveryUseOutcome::Pending);
+                        return Ok(ApRecoveryUseOutcome::Pending(spend));
                     }
                 },
                 Err(err) => {
                     eprintln!("[runner] APRecovery close wait detect failed: {err}");
                 }
             }
-            if start.elapsed() >= AP_RECOVERY_CLOSE_TIMEOUT {
+            if self.clock.elapsed(start) >= AP_RECOVERY_CLOSE_TIMEOUT {
                 self.emit_warn("APRecovery", "等待行动力回复页面关闭超时，返回主循环重试");
                 return Ok(ApRecoveryUseOutcome::Failed);
             }
-            thread::sleep(AP_RECOVERY_CLOSE_POLL);
+            self.clock.sleep(AP_RECOVERY_CLOSE_POLL);
         }
     }
 
@@ -281,10 +298,10 @@ impl Runner {
         }
     }
 
-    fn finish_ap_recovery_attempt(&mut self, item: ApRecoveryItem, outcome: ApRecoveryUseOutcome) {
+    fn finish_ap_recovery_attempt(&mut self, outcome: ApRecoveryUseOutcome) {
         match outcome {
-            ApRecoveryUseOutcome::Confirmed => self.record_ap_recovery_usage(item),
-            ApRecoveryUseOutcome::Pending => self.pending_ap_recovery_item = Some(item),
+            ApRecoveryUseOutcome::Confirmed(spend) => self.record_ap_recovery_usage(spend),
+            ApRecoveryUseOutcome::Pending(spend) => self.pending_ap_recovery_item = Some(spend),
             ApRecoveryUseOutcome::Failed => {}
         }
     }
@@ -306,7 +323,7 @@ impl Runner {
             Ok(true) => {}
             Ok(false) => {
                 self.emit("APRecovery", "未定位到道具列表，等待重试…");
-                thread::sleep(ACTION_DELAY);
+                self.clock.sleep(ACTION_DELAY);
                 return Ok(());
             }
             Err(err) => {
@@ -319,7 +336,7 @@ impl Runner {
             match self.find_ap_recovery_item(item).recoverable()? {
                 Ok(Some(point)) => {
                     let outcome = self.tap_ap_recovery_item(item, point)?;
-                    self.finish_ap_recovery_attempt(item.item, outcome);
+                    self.finish_ap_recovery_attempt(outcome);
                     return Ok(());
                 }
                 Ok(None) => {}
@@ -342,21 +359,21 @@ impl Runner {
         }
 
         self.emit("APRecovery", "上半页未找到可用道具，滚动到底部继续查找");
-        if !self.swipe_at(
+        if !self.send_gesture(
             "APRecovery",
-            AP_RECOVERY_SCROLL_FROM,
-            AP_RECOVERY_SCROLL_TO,
-            350,
+            "滑动",
+            Gesture::Swipe(AP_RECOVERY_SCROLL_FROM, AP_RECOVERY_SCROLL_TO, 350, None),
+            Intent::Recovery(None),
         ) {
             return Ok(());
         }
-        thread::sleep(AP_RECOVERY_SCROLL_SETTLE);
+        self.clock.sleep(AP_RECOVERY_SCROLL_SETTLE);
 
         for item in bottom_items {
             match self.find_ap_recovery_item(item).recoverable()? {
                 Ok(Some(point)) => {
                     let outcome = self.tap_ap_recovery_item(item, point)?;
-                    self.finish_ap_recovery_attempt(item.item, outcome);
+                    self.finish_ap_recovery_attempt(outcome);
                     return Ok(());
                 }
                 Ok(None) => {}

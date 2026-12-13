@@ -6,7 +6,8 @@ impl Runner {
     pub(crate) fn execute_turn_skills(&mut self, turn: &BattleTurn) -> AutomationResult<bool> {
         #[cfg(dev)]
         let _span = battle_span!(self, "battle.skills").entered();
-        for action in turn_preparation_actions(turn) {
+        let start = self.begin_skill_sequence(turn)?;
+        for (index, action) in turn_preparation_actions(turn).enumerate().skip(start) {
             if self.is_cancelled() {
                 return Ok(false);
             }
@@ -46,24 +47,40 @@ impl Runner {
                     );
                     let mut triggered = false;
                     let mut skipped = false;
+                    let slot = self.skill_slot_luma(pos).map(|pre| (pos, pre));
                     for attempt in 0..=1 {
                         if attempt > 0 {
                             self.emit_warn("Battle", "技能点击未确认生效，重试一次");
                         }
-                        let slot = self.skill_slot_luma(pos).map(|pre| (pos, pre));
                         if self.is_cancelled() {
                             return Ok(false);
+                        }
+                        if attempt == 0 {
+                            self.arm_skill(turn, index, slot)?;
                         }
                         self.emit_skill_tap_debug("点击从者技能", pos);
-                        if !self.tap_at("Battle", pos) {
+                        if attempt > 0 {
+                            if !self.retry_servant_skill(slot)? {
+                                skipped = true;
+                                triggered = true;
+                                break;
+                            }
+                        } else if !self.tap_at("Battle", pos) {
                             return Ok(self.fail_skill_execution(&action_label, "点击技能按钮失败"));
                         }
-                        battle_step!(self, "battle.poll_wait", thread::sleep(SKILL_TAP_DELAY));
+                        battle_step!(self, "battle.poll_wait", self.clock.sleep(SKILL_TAP_DELAY));
                         if self.is_cancelled() {
                             return Ok(false);
                         }
-                        let outcome =
+                        let mut outcome =
                             self.handle_skill_post_tap(&action_label, expectation, slot)?;
+                        if outcome == SkillPostTapOutcome::NotObserved
+                            && self.config.verify_skill_activation
+                            && !self.config.story_clear
+                            && matches!(expectation, SkillPostTapExpectation::ActivationStart)
+                        {
+                            outcome = self.settle_skill_receipt(slot)?;
+                        }
                         if outcome == SkillPostTapOutcome::Cancelled || self.is_cancelled() {
                             return Ok(false);
                         }
@@ -84,6 +101,14 @@ impl Runner {
                                 }
                                 SkillUnavailableAction::RetryTap => continue,
                                 SkillUnavailableAction::FailBattle => {
+                                    if attempt == 1
+                                        && matches!(
+                                            expectation,
+                                            SkillPostTapExpectation::ActivationStart
+                                        )
+                                    {
+                                        self.record_skill_miss(turn, index)?;
+                                    }
                                     return Ok(self.fail_skill_execution(
                                         &action_label,
                                         SKILL_ACTIVATION_NOT_OBSERVED_MESSAGE,
@@ -221,6 +246,7 @@ impl Runner {
                         ));
                     }
                     if skipped {
+                        self.confirm_skill(index)?;
                         continue;
                     }
 
@@ -235,6 +261,7 @@ impl Runner {
                     if !self.finish_skill_animation(&action_label)? {
                         return Ok(false);
                     }
+                    self.confirm_skill(index)?;
                 }
                 Action::Equipment {
                     skill,
@@ -261,7 +288,7 @@ impl Runner {
                     if !self.tap_at("Battle", EQUIPMENT_BUTTON) {
                         return Ok(self.fail_skill_execution(&action_label, "打开御主技能面板失败"));
                     }
-                    battle_step!(self, "battle.poll_wait", thread::sleep(ACTION_DELAY));
+                    battle_step!(self, "battle.poll_wait", self.clock.sleep(ACTION_DELAY));
                     if self.is_cancelled() {
                         return Ok(false);
                     }
@@ -278,7 +305,7 @@ impl Runner {
                         if !self.tap_at("Battle", pos) {
                             return Ok(self.fail_skill_execution(&action_label, "点击御主技能失败"));
                         }
-                        battle_step!(self, "battle.poll_wait", thread::sleep(SKILL_TAP_DELAY));
+                        battle_step!(self, "battle.poll_wait", self.clock.sleep(SKILL_TAP_DELAY));
                         if self.is_cancelled() {
                             return Ok(false);
                         }
@@ -342,7 +369,7 @@ impl Runner {
                         battle_step!(
                             self,
                             "battle.poll_wait",
-                            thread::sleep(ORDER_CHANGE_EXTRA_SETTLE)
+                            self.clock.sleep(ORDER_CHANGE_EXTRA_SETTLE)
                         );
                     } else {
                         let target_pos = skill_target_position(target.as_deref());
@@ -362,7 +389,11 @@ impl Runner {
                                     self.fail_skill_execution(&action_label, "点击御主技能失败")
                                 );
                             }
-                            battle_step!(self, "battle.poll_wait", thread::sleep(SKILL_TAP_DELAY));
+                            battle_step!(
+                                self,
+                                "battle.poll_wait",
+                                self.clock.sleep(SKILL_TAP_DELAY)
+                            );
                             if self.is_cancelled() {
                                 return Ok(false);
                             }
@@ -510,109 +541,17 @@ impl Runner {
                         }
                     }
                 }
-                // Command Spell (令咒) walks four full-screen modals:
-                // button → spell row → 决定 confirm → ally target picker,
-                // settling between each step because each tap pops or
-                // pushes a modal.
                 Action::CommandSpell {
                     spell,
                     target,
                     target_servant_id,
                     ..
                 } => {
-                    if !command_spell_allowed(&self.config) {
-                        self.emit_warn(
-                            "Battle",
-                            "0 AP 章节/剧情首通模式禁止使用令咒，已跳过该令咒指令",
-                        );
-                        continue;
-                    }
-                    let Some(option_idx) = command_spell_index(spell.as_deref()) else {
-                        continue;
-                    };
-                    let Some(target_pos) = skill_target_position(target.as_deref()) else {
-                        continue;
-                    };
-                    let action_label =
-                        command_spell_failure_label(spell.as_deref().unwrap_or_default());
-
-                    self.emit_action(
-                        "使用令咒",
-                        ActionLogMeta::CommandSpell {
-                            spell: spell.clone().unwrap_or_default(),
-                            target_servant_id: *target_servant_id,
-                        },
-                    );
-                    if !self.tap_at("Battle", COMMAND_SPELL_BUTTON) {
-                        return Ok(self.fail_skill_execution(&action_label, "点击令咒按钮失败"));
-                    }
-                    battle_step!(
-                        self,
-                        "battle.poll_wait",
-                        thread::sleep(COMMAND_SPELL_DIALOG_SETTLE)
-                    );
-
-                    if !self.tap_at("Battle", COMMAND_SPELL_OPTIONS[option_idx]) {
-                        return Ok(self.fail_skill_execution(&action_label, "选择令咒行动失败"));
-                    }
-                    battle_step!(
-                        self,
-                        "battle.poll_wait",
-                        thread::sleep(COMMAND_SPELL_DIALOG_SETTLE)
-                    );
-
-                    self.emit("Battle", "确认令咒");
-                    if !self.tap_at("Battle", COMMAND_SPELL_CONFIRM) {
-                        return Ok(self.fail_skill_execution(&action_label, "确认令咒失败"));
-                    }
-                    battle_step!(
-                        self,
-                        "battle.poll_wait",
-                        thread::sleep(COMMAND_SPELL_DIALOG_SETTLE)
-                    );
-
-                    self.emit_debug("Battle", "等待令咒目标选择框出现");
-                    match self.wait_for_element_visible(
-                        "Battle",
-                        COMMAND_SPELL_CLOSE_BUTTON_ELEMENT,
-                        SKILL_WAIT_TIMEOUT,
-                        "等待令咒目标选择框出现…",
-                        "等待令咒目标选择框出现超时",
+                    if !self.execute_command_spell(
+                        spell.as_deref(),
+                        target.as_deref(),
+                        *target_servant_id,
                     )? {
-                        SkillWait::Cancelled => return Ok(false),
-                        SkillWait::Ready => {}
-                        SkillWait::TimedOut => {
-                            return Ok(self.fail_skill_execution(
-                                &action_label,
-                                "等待令咒目标选择框出现超时",
-                            ));
-                        }
-                    }
-
-                    if !self.tap_at("Battle", target_pos) {
-                        return Ok(self.fail_skill_execution(&action_label, "点击令咒目标失败"));
-                    }
-                    self.emit_debug("Battle", "等待令咒目标选择框关闭");
-                    match self.wait_for_element_hidden(
-                        "Battle",
-                        COMMAND_SPELL_CLOSE_BUTTON_ELEMENT,
-                        SKILL_WAIT_TIMEOUT,
-                        "等待令咒目标选择框关闭…",
-                        "等待令咒目标选择框关闭超时",
-                    )? {
-                        SkillWait::Cancelled => return Ok(false),
-                        SkillWait::Ready => {}
-                        SkillWait::TimedOut => {
-                            return Ok(self.fail_skill_execution(
-                                &action_label,
-                                "等待令咒目标选择框关闭超时",
-                            ));
-                        }
-                    }
-
-                    self.skip_after_skill()?;
-
-                    if !self.finish_skill_animation(&action_label)? {
                         return Ok(false);
                     }
                 }

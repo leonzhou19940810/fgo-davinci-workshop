@@ -151,8 +151,8 @@ impl Runner {
                     return Ok(());
                 }
                 self.support_selected = true;
-                self.support_selected_at = Some(Instant::now());
-                thread::sleep(ACTION_DELAY);
+                self.support_selected_at = Some(self.clock.now());
+                self.clock.sleep(ACTION_DELAY);
                 Ok(())
             }
             StorySupportRefreshTimeoutAction::Pause(reason) => {
@@ -171,7 +171,7 @@ impl Runner {
         )
     )]
     pub(crate) fn wait_for_support_refresh_available(&mut self) -> AutomationResult<bool> {
-        let deadline = Instant::now() + SUPPORT_REFRESH_AVAILABLE_TIMEOUT;
+        let deadline = self.clock.now() + SUPPORT_REFRESH_AVAILABLE_TIMEOUT;
         let mut emitted_wait = false;
         loop {
             if self.is_cancelled() {
@@ -217,7 +217,7 @@ impl Runner {
                     }
                 }
             }
-            if Instant::now() >= deadline {
+            if self.clock.now() >= deadline {
                 if self.config.story_clear {
                     return Ok(false);
                 }
@@ -226,7 +226,7 @@ impl Runner {
             }
             support_phase!(
                 "support.refresh_wait",
-                thread::sleep(SUPPORT_REFRESH_AVAILABLE_POLL)
+                self.clock.sleep(SUPPORT_REFRESH_AVAILABLE_POLL)
             );
         }
     }
@@ -245,7 +245,7 @@ impl Runner {
         tracing::instrument(target = "mash::support", name = "support.refresh_confirm", skip_all)
     )]
     pub(crate) fn confirm_support_refresh_dialog_if_needed(&mut self) -> AutomationResult<bool> {
-        let appear_deadline = std::time::Instant::now() + SUPPORT_REFRESH_DIALOG_APPEAR_TIMEOUT;
+        let appear_deadline = self.clock.now() + SUPPORT_REFRESH_DIALOG_APPEAR_TIMEOUT;
         loop {
             if self.is_cancelled() {
                 return Ok(false);
@@ -266,7 +266,7 @@ impl Runner {
                 {
                     support_phase!(
                         "support.refresh_wait",
-                        thread::sleep(SUPPORT_REFRESH_SETTLE)
+                        self.clock.sleep(SUPPORT_REFRESH_SETTLE)
                     );
                     return Ok(true);
                 }
@@ -275,22 +275,22 @@ impl Runner {
                     break;
                 }
             }
-            if std::time::Instant::now() >= appear_deadline {
+            if self.clock.now() >= appear_deadline {
                 support_phase!(
                     "support.refresh_wait",
-                    thread::sleep(SUPPORT_REFRESH_SETTLE)
+                    self.clock.sleep(SUPPORT_REFRESH_SETTLE)
                 );
                 return Ok(true);
             }
             support_phase!(
                 "support.refresh_wait",
-                thread::sleep(SUPPORT_REFRESH_DIALOG_POLL)
+                self.clock.sleep(SUPPORT_REFRESH_DIALOG_POLL)
             );
         }
 
         support_phase!(
             "support.refresh_wait",
-            thread::sleep(SUPPORT_REFRESH_DIALOG_CONFIRM_SETTLE)
+            self.clock.sleep(SUPPORT_REFRESH_DIALOG_CONFIRM_SETTLE)
         );
         if self.is_cancelled() {
             return Ok(false);
@@ -301,7 +301,7 @@ impl Runner {
             return Ok(false);
         }
 
-        let dismiss_deadline = std::time::Instant::now() + SUPPORT_REFRESH_DIALOG_DISMISS_TIMEOUT;
+        let dismiss_deadline = self.clock.now() + SUPPORT_REFRESH_DIALOG_DISMISS_TIMEOUT;
         loop {
             if self.is_cancelled() {
                 return Ok(false);
@@ -314,7 +314,7 @@ impl Runner {
                 Ok(m) if !m.found => {
                     support_phase!(
                         "support.refresh_wait",
-                        thread::sleep(SUPPORT_REFRESH_DIALOG_POLL)
+                        self.clock.sleep(SUPPORT_REFRESH_DIALOG_POLL)
                     );
                     return Ok(true);
                 }
@@ -328,7 +328,7 @@ impl Runner {
                 {
                     support_phase!(
                         "support.refresh_wait",
-                        thread::sleep(SUPPORT_REFRESH_SETTLE)
+                        self.clock.sleep(SUPPORT_REFRESH_SETTLE)
                     );
                     return Ok(true);
                 }
@@ -336,18 +336,18 @@ impl Runner {
                     eprintln!("[runner] refresh dialog disappearance probe failed: {e}");
                     support_phase!(
                         "support.refresh_wait",
-                        thread::sleep(SUPPORT_REFRESH_SETTLE)
+                        self.clock.sleep(SUPPORT_REFRESH_SETTLE)
                     );
                     return Ok(true);
                 }
             }
-            if std::time::Instant::now() >= dismiss_deadline {
+            if self.clock.now() >= dismiss_deadline {
                 self.emit("SupportSelect", "等待助战刷新确认关闭超时");
                 return Ok(false);
             }
             support_phase!(
                 "support.refresh_wait",
-                thread::sleep(SUPPORT_REFRESH_DIALOG_POLL)
+                self.clock.sleep(SUPPORT_REFRESH_DIALOG_POLL)
             );
         }
     }
@@ -383,8 +383,8 @@ impl Runner {
                     return Ok(());
                 }
                 self.support_selected = true;
-                self.support_selected_at = Some(Instant::now());
-                support_phase!("support.legacy_wait", thread::sleep(ACTION_DELAY));
+                self.support_selected_at = Some(self.clock.now());
+                support_phase!("support.legacy_wait", self.clock.sleep(ACTION_DELAY));
                 return Ok(());
             }
             // Template miss → fall through to scroll/refresh below.
@@ -401,7 +401,7 @@ impl Runner {
                     return Ok(());
                 }
                 self.support_scroll_count += 1;
-                support_phase!("support.scroll_redraw_wait", thread::sleep(ACTION_DELAY));
+                support_phase!("support.scroll_redraw_wait", self.clock.sleep(ACTION_DELAY));
             } else {
                 #[cfg(dev)]
                 let _span =
@@ -412,7 +412,7 @@ impl Runner {
                 self.support_scroll_count = 0;
                 support_phase!(
                     "support.refresh_wait",
-                    thread::sleep(Duration::from_secs(2))
+                    self.clock.sleep(Duration::from_secs(2))
                 );
             }
             return Ok(());
@@ -426,8 +426,8 @@ impl Runner {
             return Ok(());
         }
         self.support_selected = true;
-        self.support_selected_at = Some(Instant::now());
-        support_phase!("support.legacy_wait", thread::sleep(ACTION_DELAY));
+        self.support_selected_at = Some(self.clock.now());
+        support_phase!("support.legacy_wait", self.clock.sleep(ACTION_DELAY));
         Ok(())
     }
 }

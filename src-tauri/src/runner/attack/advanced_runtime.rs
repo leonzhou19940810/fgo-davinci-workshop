@@ -193,7 +193,7 @@ impl Runner {
                         if !self.tap_at("Attack", ATTACK_SCREEN_RETURN) {
                             return Ok(());
                         }
-                        thread::sleep(ACTION_DELAY);
+                        self.clock.sleep(ACTION_DELAY);
                         if !self.wait_for_attack_button("Battle", SKILL_WAIT_TIMEOUT)? {
                             self.fail_action(
                                 "Battle",
@@ -222,7 +222,7 @@ impl Runner {
                         if !self.tap_attack_button()? {
                             return Ok(());
                         }
-                        thread::sleep(ACTION_DELAY);
+                        self.clock.sleep(ACTION_DELAY);
                         let Some((next_cards, next_nps)) =
                             self.read_attack_state(&startup_party_ids, true, false)?
                         else {
@@ -277,7 +277,7 @@ impl Runner {
                         if !self.tap_at("Attack", ATTACK_SCREEN_RETURN) {
                             return Ok(());
                         }
-                        thread::sleep(ACTION_DELAY);
+                        self.clock.sleep(ACTION_DELAY);
                         if !self.wait_for_attack_button("Battle", SKILL_WAIT_TIMEOUT)? {
                             self.fail_action(
                                 "Battle",
@@ -309,7 +309,7 @@ impl Runner {
                         if !self.tap_attack_button()? {
                             return Ok(());
                         }
-                        thread::sleep(ACTION_DELAY);
+                        self.clock.sleep(ACTION_DELAY);
                         let control_party_ids =
                             self.advanced_party_ids_after_control(&scene, control_index + 1);
                         let control_party_supports =
@@ -401,7 +401,7 @@ impl Runner {
                     if !self.tap_at("Attack", ATTACK_SCREEN_RETURN) {
                         return Ok(());
                     }
-                    thread::sleep(ACTION_DELAY);
+                    self.clock.sleep(ACTION_DELAY);
                     if !self.wait_for_attack_button("Battle", SKILL_WAIT_TIMEOUT)? {
                         self.fail_action(
                             "Battle",
@@ -430,7 +430,7 @@ impl Runner {
                     if !self.tap_attack_button()? {
                         return Ok(());
                     }
-                    thread::sleep(ACTION_DELAY);
+                    self.clock.sleep(ACTION_DELAY);
                     let Some((next_cards, next_nps)) =
                         self.read_attack_state(&startup_party_ids, true, false)?
                     else {
@@ -523,7 +523,7 @@ impl Runner {
                     if !self.tap_at("Attack", ATTACK_SCREEN_RETURN) {
                         return Ok(());
                     }
-                    thread::sleep(ACTION_DELAY);
+                    self.clock.sleep(ACTION_DELAY);
                     if !self.wait_for_attack_button("Battle", SKILL_WAIT_TIMEOUT)? {
                         self.fail_action(
                             "Battle",
@@ -552,7 +552,7 @@ impl Runner {
                     if !self.tap_attack_button()? {
                         return Ok(());
                     }
-                    thread::sleep(ACTION_DELAY);
+                    self.clock.sleep(ACTION_DELAY);
                     let Some((next_cards, next_nps)) =
                         self.read_attack_state(&control_party_ids, true, false)?
                     else {
@@ -662,7 +662,7 @@ impl Runner {
                 if !self.tap_at("Attack", ATTACK_SCREEN_RETURN) {
                     return Ok(());
                 }
-                thread::sleep(ACTION_DELAY);
+                self.clock.sleep(ACTION_DELAY);
                 if !self.wait_for_attack_button("Battle", SKILL_WAIT_TIMEOUT)? {
                     self.fail_action(
                         "Battle",
@@ -691,7 +691,7 @@ impl Runner {
                 if !self.tap_attack_button()? {
                     return Ok(());
                 }
-                thread::sleep(ACTION_DELAY);
+                self.clock.sleep(ACTION_DELAY);
                 let Some((next_cards, next_nps)) =
                     self.read_attack_state(&party_ids, true, false)?
                 else {

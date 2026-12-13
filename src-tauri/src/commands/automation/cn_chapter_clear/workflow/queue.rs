@@ -1,0 +1,456 @@
+use super::*;
+
+fn format_queue_completion_message(w: &ChapterClearWorkflow) -> String {
+    let mut manual = 0usize;
+    let mut claimed = 0usize;
+    let mut not_zero_ap = 0usize;
+    let mut locked = 0usize;
+    let mut not_found = 0usize;
+    for q in &w.quests {
+        if q.status != ChapterClearQuestStatus::Skipped {
+            continue;
+        }
+        match q.skip_reason {
+            Some(ChapterClearSkipReason::NotZeroAp) => not_zero_ap += 1,
+            Some(ChapterClearSkipReason::Locked) => locked += 1,
+            Some(ChapterClearSkipReason::ChapterNotFound) => not_found += 1,
+            Some(
+                ChapterClearSkipReason::AlreadyClaimed | ChapterClearSkipReason::ClaimedLedger,
+            )
+            | None => claimed += 1,
+            Some(ChapterClearSkipReason::UserSkipped) => manual += 1,
+            Some(ChapterClearSkipReason::UserStart) => {}
+        }
+    }
+    let mut parts = vec![format!(
+        "多章 0 AP 首通完成（{} 章）：本轮首通 {} 关",
+        w.chapters.len(),
+        w.completed_quests
+    )];
+    if manual > 0 {
+        parts.push(format!("手动跳过 {manual} 关"));
+    }
+    if claimed > 0 {
+        parts.push(format!("已领跳过 {claimed} 关"));
+    }
+    if not_zero_ap > 0 {
+        parts.push(format!("非 0 AP 跳过 {not_zero_ap} 关"));
+    }
+    if locked > 0 {
+        parts.push(format!("未开放跳过 {locked} 关"));
+    }
+    if not_found > 0 {
+        parts.push(format!("终端未找到章节跳过 {not_found} 关"));
+    }
+    parts.join("，")
+}
+
+pub(in crate::commands::automation::cn_chapter_clear) async fn drive(
+    port: &mut impl Port,
+) -> Result<(), String> {
+    let result = drive_queue(port).await;
+    port.release_navigation();
+    result
+}
+
+async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
+    loop {
+        let mut saved = port.read()?;
+        let is_queue = saved.workflow.mode == ChapterClearMode::FreeQueue;
+        let retry_scoped = !saved.retry_only_quest_ids.is_empty();
+        let in_scope = |q: &ChapterClearQuestProgress| {
+            !q.status.done() && (!retry_scoped || saved.retry_only_quest_ids.contains(&q.quest_id))
+        };
+        let next_index = if saved.awaiting_verification {
+            saved
+                .workflow
+                .current_quest_id
+                .and_then(|qid| {
+                    saved
+                        .workflow
+                        .quests
+                        .iter()
+                        .position(|q| q.quest_id == qid && in_scope(q))
+                })
+                .or_else(|| saved.workflow.quests.iter().position(&in_scope))
+        } else {
+            saved.workflow.quests.iter().position(&in_scope)
+        };
+        let Some(index) = next_index else {
+            if retry_scoped {
+                saved.retry_only_quest_ids.clear();
+                let has_other_unfinished = saved.workflow.quests.iter().any(|q| !q.status.done());
+                if let Some(snap) = saved.retry_resume_snapshot.take() {
+                    if snap.awaiting_verification || has_other_unfinished {
+                        saved.awaiting_verification = snap.awaiting_verification;
+                        saved.prior = snap.prior;
+                        saved.attempt_id = snap.attempt_id;
+                        saved.counted_attempt = snap.counted_attempt;
+                        saved.workflow.current_quest_id = snap.current_quest_id;
+                        saved.workflow.paused_by_activity_end = snap.paused_by_activity_end;
+                        saved.workflow.stage = match snap.stage {
+                            ChapterClearStage::Stopped => ChapterClearStage::Stopped,
+                            ChapterClearStage::Interrupted => ChapterClearStage::Interrupted,
+                            _ => ChapterClearStage::Paused,
+                        };
+                        saved.workflow.message =
+                            format!("已完成跳过关卡重试，已恢复原状态：{}", snap.message);
+                        refresh_counts(&mut saved.workflow);
+                        sync_workflow_flags(&mut saved);
+                        return port.save(saved);
+                    }
+                } else if has_other_unfinished {
+                    saved.workflow.stage = ChapterClearStage::Paused;
+                    saved.workflow.current_quest_id = saved
+                        .workflow
+                        .quests
+                        .iter()
+                        .find(|q| !q.status.done())
+                        .map(|q| q.quest_id);
+                    saved.workflow.message = "已完成跳过关卡重试，其余待清理关卡保持暂停".into();
+                    refresh_counts(&mut saved.workflow);
+                    sync_workflow_flags(&mut saved);
+                    return port.save(saved);
+                }
+            }
+            saved.workflow.stage = ChapterClearStage::Completed;
+            saved.workflow.current_quest_id = None;
+            saved.workflow.paused_by_activity_end = false;
+            refresh_counts(&mut saved.workflow);
+            sync_workflow_flags(&mut saved);
+            saved.workflow.message = if is_queue {
+                format_queue_completion_message(&saved.workflow)
+            } else if saved.workflow.quests.iter().any(|q| {
+                matches!(
+                    q.skip_reason,
+                    Some(ChapterClearSkipReason::UserSkipped | ChapterClearSkipReason::Locked)
+                )
+            }) {
+                format!(
+                    "本章队列已结束，本轮首通 {} 关，跳过 {} 关",
+                    saved.workflow.completed_quests, saved.workflow.skipped_quests
+                )
+            } else {
+                "本章首通奖励清理完成，已领取的关卡已跳过".into()
+            };
+            return port.save(saved);
+        };
+        let quest_id = saved.workflow.quests[index].quest_id;
+        let quest_chapter_id = if saved.workflow.quests[index].chapter_id != 0 {
+            saved.workflow.quests[index].chapter_id
+        } else {
+            saved.workflow.chapter_id
+        };
+        saved.workflow.current_quest_id = Some(quest_id);
+        // Explicit retry probes real availability, even if a skipped prerequisite
+        // was cleared manually and is outside this retry's scope.
+        if !retry_scoped && !saved.awaiting_verification {
+            if let Some(reason) = unmet_dependency(&saved.workflow, index) {
+                skip_quest(&mut saved, index, ChapterClearSkipReason::Locked, reason);
+                port.save(saved)?;
+                continue;
+            }
+        }
+        saved.workflow.stage = if saved.awaiting_verification {
+            ChapterClearStage::Verifying
+        } else {
+            ChapterClearStage::Scanning
+        };
+        saved.workflow.quests[index].status = ChapterClearQuestStatus::Running;
+        refresh_counts(&mut saved.workflow);
+        saved.workflow.message = if is_queue {
+            format!(
+                "第 {}/{} 章 {} · 核对「{}」的首通状态",
+                saved.workflow.current_chapter_index + 1,
+                saved.workflow.chapters.len().max(1),
+                saved.workflow.chapter_name,
+                saved.workflow.quests[index].title
+            )
+        } else {
+            format!("核对「{}」的首通状态", saved.workflow.quests[index].title)
+        };
+        port.save(saved.clone())?;
+        let settle = saved.awaiting_verification || saved.attempt_id.is_some();
+        let observation = match port.probe(quest_id, settle).await {
+            Ok(obs) => obs,
+            Err(NavError::ChapterAlreadyCleared(msg)) => {
+                saved = port.read()?;
+                count_verified_attempt(&mut saved);
+                let retry_ids = saved.retry_only_quest_ids.clone();
+                for q in &mut saved.workflow.quests {
+                    let qcid = if q.chapter_id != 0 {
+                        q.chapter_id
+                    } else {
+                        saved.workflow.chapter_id
+                    };
+                    let in_scope = retry_ids.is_empty() || retry_ids.contains(&q.quest_id);
+                    if qcid == quest_chapter_id && !q.status.done() && in_scope {
+                        let was_completed = (Some(q.quest_id) == saved.workflow.current_quest_id
+                            && saved.awaiting_verification)
+                            || q.completed_runs > 0;
+                        q.status = if was_completed {
+                            ChapterClearQuestStatus::Completed
+                        } else {
+                            ChapterClearQuestStatus::Skipped
+                        };
+                        q.skip_reason =
+                            (!was_completed).then_some(ChapterClearSkipReason::AlreadyClaimed);
+                        q.observed_remaining = Some(0);
+                        q.message = msg.clone();
+                        // Never write Terminal-banner fast-skips to the permanent
+                        // first-clear ledger: only per-quest verified
+                        // `reward_claimed == Some(true)` persists to `first-clear-ledger.json`.
+                    }
+                }
+                reset_not_zero_ap_streak(&mut saved);
+                saved.workflow.paused_by_activity_end = false;
+                saved.awaiting_verification = false;
+                saved.prior = None;
+                saved.attempt_id = None;
+                refresh_counts(&mut saved.workflow);
+                port.save(saved)?;
+                continue;
+            }
+            Err(NavError::ChapterNotFound(msg)) if is_queue => {
+                saved = port.read()?;
+                let retry_ids = saved.retry_only_quest_ids.clone();
+                for q in &mut saved.workflow.quests {
+                    let qcid = if q.chapter_id != 0 {
+                        q.chapter_id
+                    } else {
+                        saved.workflow.chapter_id
+                    };
+                    let in_scope = retry_ids.is_empty() || retry_ids.contains(&q.quest_id);
+                    if qcid == quest_chapter_id && !q.status.done() && in_scope {
+                        q.status = ChapterClearQuestStatus::Skipped;
+                        q.skip_reason = Some(ChapterClearSkipReason::ChapterNotFound);
+                        q.message = msg.clone();
+                    }
+                }
+                reset_not_zero_ap_streak(&mut saved);
+                saved.awaiting_verification = false;
+                saved.prior = None;
+                saved.attempt_id = None;
+                refresh_counts(&mut saved.workflow);
+                port.save(saved)?;
+                continue;
+            }
+            Err(NavError::SpotLocked(msg)) if is_queue => {
+                saved = port.read()?;
+                saved.workflow.quests[index].status = ChapterClearQuestStatus::Skipped;
+                saved.workflow.quests[index].skip_reason = Some(ChapterClearSkipReason::Locked);
+                saved.workflow.quests[index].message = msg;
+                reset_not_zero_ap_streak(&mut saved);
+                saved.awaiting_verification = false;
+                saved.prior = None;
+                saved.attempt_id = None;
+                refresh_counts(&mut saved.workflow);
+                port.save(saved)?;
+                continue;
+            }
+            Err(NavError::InBattle) => {
+                saved = port.read()?;
+                let check = if !saved.awaiting_verification && saved.attempt_id.is_some() {
+                    port.confirm_resume(&saved).await
+                } else {
+                    Ok(false)
+                };
+                saved = port.read()?;
+                if matches!(check, Ok(true)) {
+                    saved.awaiting_verification = true;
+                    saved.workflow.stage = ChapterClearStage::Battling;
+                    saved.workflow.message = "已核对原战斗，继续未完成的技能".into();
+                    if run_attempt(port, saved).await? {
+                        continue;
+                    }
+                    return Ok(());
+                }
+                saved.workflow.paused_in_battle = true;
+                pause(
+                    &mut saved,
+                    check
+                        .err()
+                        .unwrap_or_else(|| NavError::InBattle.into_message()),
+                );
+                return port.save(saved);
+            }
+            Err(err) => return Err(err.into_message()),
+        };
+        // Reload after every await; cancellation and stale workflow guards own the result.
+        saved = port.read()?;
+        if observation.quest_id != quest_id {
+            return Err("返回的关卡身份与清理队列不一致".into());
+        }
+        saved.workflow.quests[index].observed_remaining = remaining(&observation);
+        saved.workflow.quests[index].message = observation.evidence.clone();
+        if observation.reward_claimed == Some(true) {
+            count_verified_attempt(&mut saved);
+            let was_completed =
+                saved.awaiting_verification || saved.workflow.quests[index].completed_runs > 0;
+            saved.workflow.quests[index].status = if was_completed {
+                ChapterClearQuestStatus::Completed
+            } else {
+                ChapterClearQuestStatus::Skipped
+            };
+            saved.workflow.quests[index].skip_reason =
+                (!was_completed).then_some(ChapterClearSkipReason::AlreadyClaimed);
+            saved.workflow.quests[index].observed_remaining = Some(0);
+            saved.workflow.quests[index].message = "已确认首通奖励领取状态".into();
+            saved.awaiting_verification = false;
+            saved.prior = None;
+            saved.attempt_id = None;
+            reset_not_zero_ap_streak(&mut saved);
+            saved.workflow.paused_by_activity_end = false;
+            port.record_claimed(quest_id);
+            refresh_counts(&mut saved.workflow);
+            port.save(saved)?;
+            continue;
+        }
+        if let Err(error) = eligible(&observation) {
+            // A new unknown/paid reading invalidates any stale authorization,
+            // but keep the old progress for a pending successful-battle check.
+            if observation.ap != Some(0) {
+                if let Some(prior) = saved.prior.as_mut() {
+                    prior.ap = observation.ap;
+                }
+            }
+            if is_queue {
+                if let Some(ap) = observation.ap.filter(|&v| v > 0) {
+                    saved.workflow.quests[index].status = ChapterClearQuestStatus::Skipped;
+                    saved.workflow.quests[index].skip_reason =
+                        Some(ChapterClearSkipReason::NotZeroAp);
+                    saved.workflow.quests[index].message =
+                        format!("当前消耗 {ap} AP（非 0 AP），已跳过");
+                    saved.awaiting_verification = false;
+                    saved.prior = None;
+                    saved.attempt_id = None;
+                    saved.consecutive_not_zero_ap = saved.consecutive_not_zero_ap.saturating_add(1);
+                    let spot_key = format!("{quest_chapter_id}:{}", observation.spot);
+                    if !saved.consecutive_not_zero_ap_spots.contains(&spot_key) {
+                        saved.consecutive_not_zero_ap_spots.push(spot_key);
+                    }
+                    refresh_counts(&mut saved.workflow);
+                    if saved.consecutive_not_zero_ap >= CONSECUTIVE_NOT_ZERO_AP_LIMIT
+                        && saved.consecutive_not_zero_ap_spots.len() >= 2
+                    {
+                        saved.workflow.paused_by_activity_end = true;
+                        saved.workflow.current_quest_id = saved
+                            .workflow
+                            .quests
+                            .iter()
+                            .find(|q| {
+                                !q.status.done()
+                                    && (saved.retry_only_quest_ids.is_empty()
+                                        || saved.retry_only_quest_ids.contains(&q.quest_id))
+                            })
+                            .map(|q| q.quest_id)
+                            .or(Some(quest_id));
+                        saved.workflow.stage = ChapterClearStage::Paused;
+                        saved.workflow.message =
+                            "连续 3 关确认非 0 AP，疑似 0 AP 活动已结束或尚未开启，已暂停以防误跳"
+                                .into();
+                        refresh_counts(&mut saved.workflow);
+                        sync_workflow_flags(&mut saved);
+                        return port.save(saved);
+                    }
+                    port.save(saved)?;
+                    continue;
+                }
+            }
+            pause(&mut saved, error);
+            return port.save(saved);
+        }
+        if saved.awaiting_verification {
+            let advanced = saved
+                .prior
+                .as_ref()
+                .and_then(remaining)
+                .zip(remaining(&observation))
+                .is_some_and(|(before, after)| after < before);
+            if advanced {
+                count_verified_attempt(&mut saved);
+            }
+            saved.awaiting_verification = false;
+            if !advanced {
+                saved.prior = Some(observation.clone());
+                pause(
+                    &mut saved,
+                    "尚未读到首通进度变化；请核对游戏结果，再重试本关".into(),
+                );
+                return port.save(saved);
+            }
+        }
+        reset_not_zero_ap_streak(&mut saved);
+        saved.workflow.paused_by_activity_end = false;
+        saved.workflow.stage = ChapterClearStage::Entering;
+        saved.workflow.message = format!("进入「{}」的 0 AP 首通阶段", observation.title);
+        // Only a verified entry can authorize a future retreat. A failed
+        // support-list handoff must not leave an old 0 AP authorization.
+        saved.prior = None;
+        saved.attempt_id = None;
+        port.save(saved)?;
+        let entered = port.enter(quest_id).await?;
+        saved = port.read()?;
+        eligible(&entered)?;
+        if entered.quest_id != quest_id {
+            return Err("进入的关卡身份与清理队列不一致".into());
+        }
+        saved.prior = Some(entered);
+        saved.awaiting_verification = true;
+        saved.attempt_id = Some(uuid::Uuid::new_v4().to_string());
+        saved.workflow.stage = ChapterClearStage::Battling;
+        saved.workflow.message = "按已配置队伍完成当前一场，结束后重新核对首通奖励".into();
+        if !run_attempt(port, saved).await? {
+            return Ok(());
+        }
+    }
+}
+
+// Fresh entries and verified local continuations share exactly the same
+// accounting, cancellation, error and post-battle verification path.
+async fn run_attempt(port: &mut impl Port, saved: Saved) -> Result<bool, String> {
+    let config = single_battle_config(&saved.config);
+    let attempt = saved.attempt_id.clone().ok_or("本场战斗身份缺失")?;
+    port.save(saved)?;
+    port.release_navigation();
+    let outcome = port.battle(config, attempt).await?;
+    let mut saved = port.read()?;
+    if !account_battle(&mut saved, &outcome) {
+        let in_battle = if outcome.finished {
+            false
+        } else {
+            match port.in_battle().await {
+                Ok(observed) => observed,
+                Err(error) => {
+                    pause(&mut saved, error.clone());
+                    port.save(saved)?;
+                    return Err(error);
+                }
+            }
+        };
+        saved.workflow.paused_in_battle = in_battle;
+        let reason = if in_battle {
+            NavError::InBattle.into_message()
+        } else {
+            outcome.error_message.unwrap_or_else(|| {
+                "本场未正常完成或已按要求停止；继续前先核对游戏中的首通进度".into()
+            })
+        };
+        pause(&mut saved, reason);
+        refresh_counts(&mut saved.workflow);
+        port.save(saved)?;
+        return Ok(false);
+    }
+    if outcome.stop_after {
+        pause(
+            &mut saved,
+            "已完成本场并按要求暂停；继续时先核对首通进度".into(),
+        );
+        refresh_counts(&mut saved.workflow);
+        port.save(saved)?;
+        return Ok(false);
+    }
+    saved.workflow.stage = ChapterClearStage::Verifying;
+    port.save(saved)?;
+    Ok(true)
+}

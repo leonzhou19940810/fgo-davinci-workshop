@@ -3401,3 +3401,9 @@ mod free_queue_tests {
         assert_eq!(single.max_mission_runs, Some(1));
     }
 }
+
+mod chaos_l1;
+
+#[cfg(test)]
+#[path = "../../../automation_sim/mod.rs"]
+mod automation_sim;

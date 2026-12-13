@@ -90,13 +90,13 @@ impl SupportSearchTrace {
         return false;
     }
 
-    pub(in crate::runner) fn wait_for_poll(&self, duration: Duration) {
+    pub(in crate::runner) fn wait_for_poll(&self, clock: &dyn crate::runner::clock::Clock, duration: Duration) {
         #[cfg(dev)]
         if self.is_active() {
-            self.in_scope(|| support_phase!("support.poll_wait", thread::sleep(duration)));
+            self.in_scope(|| support_phase!("support.poll_wait", clock.sleep(duration)));
             return;
         }
-        thread::sleep(duration);
+        clock.sleep(duration);
     }
 
     pub(in crate::runner) fn finish(&mut self, outcome: SearchOutcome) {
@@ -140,11 +140,11 @@ mod tests {
         tracing::subscriber::with_default(telemetry::trace_subscriber(&provider), || {
             let detect = serde_json::json!({ "cmd": "detect" });
             let mut search = SupportSearchTrace::default();
-            search.wait_for_poll(Duration::ZERO);
+            search.wait_for_poll(&crate::runner::clock::SystemClock, Duration::ZERO);
             assert!(telemetry::sidecar_span(&detect).is_disabled());
 
             search.begin();
-            search.wait_for_poll(Duration::ZERO);
+            search.wait_for_poll(&crate::runner::clock::SystemClock, Duration::ZERO);
             search.in_scope(|| {
                 support_phase!(
                     "support.detect_screen",
@@ -162,7 +162,7 @@ mod tests {
                 Screen::TeamConfirm
             ));
             search.finish(SearchOutcome::on_screen_exit(Screen::TeamConfirm, true));
-            search.wait_for_poll(Duration::ZERO);
+            search.wait_for_poll(&crate::runner::clock::SystemClock, Duration::ZERO);
         });
 
         let spans = completed.0.lock_or_recover();

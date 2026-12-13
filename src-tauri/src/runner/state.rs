@@ -67,6 +67,10 @@ pub(crate) struct BattleState {
     /// Drives periodic CN defeat/continue (`续关`) OCR guards because FGO keeps
     /// the top-right `战斗场次 m/n` HUD bright behind the black defeat overlay.
     pub(crate) battle_not_actionable_polls: u32,
+    pub(crate) inactive_since: Option<Instant>,
+    /// The per-tap three-second gate can retry. This timestamp survives all
+    /// of those retries until an actual card screen acknowledges the handoff.
+    pub(crate) first_attack_tap: Option<Instant>,
     /// Last `(scene_index, turn_index)` where story support-only auto-skills ran.
     pub(crate) story_auto_skill_turn_key: Option<(usize, usize)>,
     /// Last `(scene_index, turn_index)` where story overtime target rotation ran.
@@ -99,6 +103,8 @@ impl BattleState {
             advanced_auto_order_changes: HashMap::new(),
             advanced_turn_indices: HashMap::new(),
             battle_not_actionable_polls: 0,
+            inactive_since: None,
+            first_attack_tap: None,
             story_auto_skill_turn_key: None,
             story_overtime_target_turn_key: None,
             story_in_run_steps: 0,
@@ -110,6 +116,16 @@ impl BattleState {
         let transition = battle_flow_transition(self.flow, event);
         if transition.accepted {
             self.flow = transition.next;
+            match event {
+                BattleFlowEvent::AttackButtonTapped { at } => {
+                    self.first_attack_tap.get_or_insert(at);
+                }
+                BattleFlowEvent::AttackScreenDetected
+                | BattleFlowEvent::AttackCardsSubmitted { .. } => {
+                    self.first_attack_tap = None;
+                }
+                _ => {}
+            }
             if let BattleFlowEvent::AttackCardsSubmitted { at } = event {
                 self.attack_animation_skip_at = Some(at);
             } else if !matches!(self.flow, BattleFlowState::AwaitingAttackResolution { .. }) {
@@ -151,18 +167,46 @@ impl BattleState {
         at: Instant,
         timeout_count: u32,
     ) -> BattleLoadGate {
+        // Existing trace fixtures are expressed in nominal poll ticks. The
+        // timestamps they pass separately exercise the start-button debounce.
+        let tick = match self.flow {
+            BattleFlowState::AwaitingBattleLoad { wait, .. } => wait.polls.saturating_add(1),
+            _ => 1,
+        };
         self.transition(BattleFlowEvent::BattleLoadObserved {
             screen,
             at,
-            timeout_count,
+            elapsed: POLL_INTERVAL * tick,
+            timeout: POLL_INTERVAL * timeout_count,
         })
         .battle_load_gate
         .unwrap_or(BattleLoadGate::NotWaiting)
     }
 
+    pub(crate) fn battle_load_observation(
+        &self,
+        screen: Screen,
+        at: Instant,
+        units: u32,
+    ) -> BattleFlowEvent {
+        let elapsed = match self.flow {
+            BattleFlowState::AwaitingBattleLoad { wait, .. } => {
+                at.saturating_duration_since(wait.started_at)
+            }
+            _ => Duration::ZERO,
+        };
+        BattleFlowEvent::BattleLoadObserved {
+            screen,
+            at,
+            elapsed,
+            timeout: POLL_INTERVAL.saturating_mul(battle_load_timeout_count(units)),
+        }
+    }
+
     pub(crate) fn resume_after_team_verification(&mut self, at: Instant) {
         if let BattleFlowState::AwaitingBattleLoad { ref mut wait, .. } = self.flow {
             wait.last_tap_at = at;
+            wait.started_at = at;
             wait.polls = 0;
             wait.team_confirm_polls = 0;
         }
@@ -252,7 +296,8 @@ pub(crate) enum BattleFlowEvent {
     BattleLoadObserved {
         screen: Screen,
         at: Instant,
-        timeout_count: u32,
+        elapsed: Duration,
+        timeout: Duration,
     },
     BattleLoadRetryDeferred,
     BattleActionable,
@@ -305,10 +350,11 @@ pub(crate) fn battle_flow_transition(
             BattleFlowEvent::BattleLoadObserved {
                 screen,
                 at,
-                timeout_count,
+                elapsed,
+                timeout,
             },
         ) => {
-            let (next, gate) = observe_battle_load_wait(source, wait, screen, at, timeout_count);
+            let (next, gate) = observe_battle_load_wait(source, wait, screen, at, elapsed, timeout);
             battle_load_gate = Some(gate);
             Some(next)
         }
@@ -378,6 +424,7 @@ const QUEST_START_MAX_TAP_ATTEMPTS: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BattleLoadWait {
+    started_at: Instant,
     last_tap_at: Instant,
     tap_attempts: u32,
     polls: u32,
@@ -387,6 +434,7 @@ pub(crate) struct BattleLoadWait {
 impl BattleLoadWait {
     pub(crate) fn new(at: Instant) -> Self {
         Self {
+            started_at: at,
             last_tap_at: at,
             tap_attempts: 1,
             polls: 0,
@@ -417,7 +465,8 @@ fn observe_battle_load_wait(
     mut wait: BattleLoadWait,
     screen: Screen,
     at: Instant,
-    timeout_count: u32,
+    elapsed: Duration,
+    timeout: Duration,
 ) -> (BattleFlowState, BattleLoadGate) {
     // Only an actual destination or the AP dialog releases the start guard.
     // Other screen labels can be transient misclassifications while loading.
@@ -436,7 +485,7 @@ fn observe_battle_load_wait(
     } else {
         0
     };
-    let gate = if wait.polls >= timeout_count {
+    let gate = if elapsed >= timeout {
         BattleLoadGate::TimedOut
     } else if wait.team_confirm_polls >= QUEST_START_STABLE_POLLS {
         if wait.tap_attempts >= QUEST_START_MAX_TAP_ATTEMPTS {

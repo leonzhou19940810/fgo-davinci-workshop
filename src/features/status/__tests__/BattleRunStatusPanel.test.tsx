@@ -26,6 +26,9 @@ describe("BattleRunStatusPanel local reliability summary", () => {
       <BattleRunStatusPanel status={null} dailyStatistics={daily} onClose={vi.fn()} />,
     );
     expect(screen.getByText("近 7 日已结束：")).toBeInTheDocument();
+    expect(screen.getByText("近 7 日已结束：")).toHaveStyle({
+      minWidth: "max-content", whiteSpace: "nowrap",
+    });
     expect(screen.getByText("累计 42 场 · 4/5 次完结 · 零报错")).toBeInTheDocument();
   });
 

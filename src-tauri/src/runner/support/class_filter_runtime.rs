@@ -32,7 +32,7 @@ impl Runner {
         }
         support_phase!(
             "support.class_filter_wait",
-            thread::sleep(SUPPORT_EXTRA_FILTER_ACTION_SETTLE)
+            self.clock.sleep(SUPPORT_EXTRA_FILTER_ACTION_SETTLE)
         );
 
         if !self.tap_at("SupportSelect", SUPPORT_EXTRA_FILTER_RESET_BUTTON) {
@@ -40,14 +40,14 @@ impl Runner {
         }
         support_phase!(
             "support.class_filter_wait",
-            thread::sleep(SUPPORT_EXTRA_FILTER_ACTION_SETTLE)
+            self.clock.sleep(SUPPORT_EXTRA_FILTER_ACTION_SETTLE)
         );
         if !self.tap_at("SupportSelect", extra.point) {
             return Ok(false);
         }
         support_phase!(
             "support.class_filter_wait",
-            thread::sleep(SUPPORT_EXTRA_FILTER_ACTION_SETTLE)
+            self.clock.sleep(SUPPORT_EXTRA_FILTER_ACTION_SETTLE)
         );
         // `adb input tap` is effectively a zero-duration press. On this
         // modal it can dismiss on DOWN and leak the UP into the support row
@@ -88,7 +88,7 @@ impl Runner {
         &mut self,
         expected_visible: bool,
     ) -> AutomationResult<SupportExtraFilterDialogWait> {
-        let deadline = Instant::now() + SUPPORT_EXTRA_FILTER_DIALOG_TIMEOUT;
+        let deadline = self.clock.now() + SUPPORT_EXTRA_FILTER_DIALOG_TIMEOUT;
         loop {
             if self.is_cancelled() {
                 return Ok(SupportExtraFilterDialogWait::Aborted);
@@ -111,12 +111,12 @@ impl Runner {
                     return Ok(SupportExtraFilterDialogWait::Aborted);
                 }
             }
-            if Instant::now() >= deadline {
+            if self.clock.now() >= deadline {
                 return Ok(SupportExtraFilterDialogWait::TimedOut);
             }
             support_phase!(
                 "support.class_filter_wait",
-                thread::sleep(SUPPORT_EXTRA_FILTER_DIALOG_POLL)
+                self.clock.sleep(SUPPORT_EXTRA_FILTER_DIALOG_POLL)
             );
         }
     }

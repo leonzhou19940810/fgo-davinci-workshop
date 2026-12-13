@@ -46,7 +46,7 @@ impl Runner {
             if !self.tap_at("TeamConfirm", Point::new(0.83, 0.90)) {
                 return Ok(());
             }
-            thread::sleep(ACTION_DELAY);
+            self.clock.sleep(ACTION_DELAY);
             return Ok(());
         }
 
@@ -59,7 +59,7 @@ impl Runner {
             if !self.tap_at("TeamConfirm", Point::new(slot_x, 0.45)) {
                 return Ok(());
             }
-            thread::sleep(ACTION_DELAY);
+            self.clock.sleep(ACTION_DELAY);
             return Ok(());
         }
 
@@ -125,15 +125,15 @@ impl Runner {
                     }
                     drop(snapshot);
                     if self.story_auto_formation_steps > prev_auto_steps {
-                        thread::sleep(Duration::from_millis(900));
+                        self.clock.sleep(Duration::from_millis(900));
                         return Ok(());
                     }
-                    thread::sleep(Duration::from_millis(350));
+                    self.clock.sleep(Duration::from_millis(350));
                     continue;
                 }
             }
             let mut result = self.check_team(&image_path);
-            if artwork_wait.observe(!result.issues.is_empty(), Instant::now())
+            if artwork_wait.observe(!result.issues.is_empty(), self.clock.now())
                 == TeamArtworkLoadGate::Waiting
             {
                 if !loading_message_emitted {
@@ -141,7 +141,7 @@ impl Runner {
                     loading_message_emitted = true;
                 }
                 drop(snapshot);
-                thread::sleep(TEAM_ARTWORK_LOAD_POLL);
+                self.clock.sleep(TEAM_ARTWORK_LOAD_POLL);
                 continue;
             }
             if self.config.story_clear
@@ -248,7 +248,7 @@ impl Runner {
                         if teapot_rechecks < 3 && (teapot_tapped || decision.is_err()) =>
                     {
                         teapot_rechecks += 1;
-                        thread::sleep(ACTION_DELAY);
+                        self.clock.sleep(ACTION_DELAY);
                         continue;
                     }
                     Ok(Some(_)) if teapot_tapped => {
@@ -266,7 +266,7 @@ impl Runner {
                         teapot_tapped = true;
                         teapot_rechecks = 0;
                         self.emit("TeamConfirm", "切换茶壶，等待确认");
-                        thread::sleep(ACTION_DELAY);
+                        self.clock.sleep(ACTION_DELAY);
                         continue;
                     }
                     Err(reason) => {
@@ -285,10 +285,10 @@ impl Runner {
             }
             self.transition_battle_flow(BattleFlowEvent::QuestStartTapped {
                 source: BattleLoadSource::TeamConfirm,
-                at: Instant::now(),
+                at: self.clock.now(),
             });
             self.emit("TeamConfirm", "已点击开始任务，等待进入战斗页面");
-            battle_step!(self, "battle.poll_wait", thread::sleep(ACTION_DELAY));
+            battle_step!(self, "battle.poll_wait", self.clock.sleep(ACTION_DELAY));
             return Ok(());
         }
     }
@@ -318,7 +318,7 @@ impl Runner {
                 return;
             }
             self.team_changed = true;
-            thread::sleep(ACTION_DELAY);
+            self.clock.sleep(ACTION_DELAY);
         } else if self.config.story_clear && self.story_auto_formation_steps > 0 {
             self.emit(
                 "TeamChange",
@@ -328,12 +328,12 @@ impl Runner {
                 return;
             }
             self.story_auto_formation_steps += 1;
-            thread::sleep(Duration::from_millis(900));
+            self.clock.sleep(Duration::from_millis(900));
         } else {
             if !self.tap_at("TeamChange", Point::new(0.05, 0.05)) {
                 return;
             }
-            thread::sleep(ACTION_DELAY);
+            self.clock.sleep(ACTION_DELAY);
         }
     }
 
@@ -360,7 +360,7 @@ impl Runner {
                     return Ok(());
                 }
                 self.servants_placed.push(slot_cfg.slot_index);
-                thread::sleep(ACTION_DELAY);
+                self.clock.sleep(ACTION_DELAY);
             } else {
                 self.emit(
                     "ServantSelect",
@@ -374,14 +374,14 @@ impl Runner {
                 ) {
                     return Ok(());
                 }
-                thread::sleep(ACTION_DELAY);
+                self.clock.sleep(ACTION_DELAY);
             }
         } else {
             self.emit("ServantSelect", "所有从者已选择，返回");
             if !self.tap_at("ServantSelect", Point::new(0.05, 0.05)) {
                 return Ok(());
             }
-            thread::sleep(ACTION_DELAY);
+            self.clock.sleep(ACTION_DELAY);
         })
     }
 

@@ -213,7 +213,7 @@ impl Runner {
                     250,
                 );
                 self.rank_up_quest = Some(runtime);
-                thread::sleep(ACTION_DELAY);
+                self.clock.sleep(ACTION_DELAY);
                 return Ok(());
             }
         }
@@ -372,7 +372,7 @@ impl Runner {
             500,
             250,
         );
-        thread::sleep(ACTION_DELAY);
+        self.clock.sleep(ACTION_DELAY);
         Ok(())
     }
 
@@ -389,7 +389,7 @@ impl Runner {
         if self.tap_at("RankUpQuest", point) {
             runtime.phase = RankUpQuestPhase::AwaitingDeparture;
             runtime.reset_stability();
-            thread::sleep(ACTION_DELAY);
+            self.clock.sleep(ACTION_DELAY);
         }
     }
 }

@@ -15,8 +15,8 @@ impl Runner {
         point: Point,
         selected_count: usize,
     ) -> bool {
-        if should_consume_stuck_selection_test(screen, selected_count) {
-            match consume_simulate_stuck_attack_selection(&self.app_handle) {
+        if self.io.app().is_some() && should_consume_stuck_selection_test(screen, selected_count) {
+            match consume_simulate_stuck_attack_selection(self.app()) {
                 Ok(true) => {
                     self.emit_warn(
                         screen,

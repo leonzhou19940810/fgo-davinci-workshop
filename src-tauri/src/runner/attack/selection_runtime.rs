@@ -11,8 +11,12 @@ impl Runner {
         screen: &str,
         use_digit_readiness: bool,
     ) -> AutomationResult<Option<Vec<NoblePhantasmMatch>>> {
+        let gauge_started = self.clock.now();
         loop {
-            let started = Instant::now();
+            if self.attack_read_expired(gauge_started, "读取宝具数字") {
+                return Ok(None);
+            }
+            let started = self.clock.now();
             let mut samples: Vec<Vec<NoblePhantasmMatch>> = Vec::new();
 
             loop {
@@ -43,13 +47,13 @@ impl Runner {
                 if self.is_cancelled() {
                     return Ok(None);
                 }
-                if np_gauge_sample_window_complete(started.elapsed(), samples.len()) {
+                if np_gauge_sample_window_complete(self.clock.elapsed(started), samples.len()) {
                     break;
                 }
                 battle_step!(
                     self,
                     "battle.poll_wait",
-                    thread::sleep(NP_GAUGE_SAMPLE_INTERVAL)
+                    self.clock.sleep(NP_GAUGE_SAMPLE_INTERVAL)
                 );
             }
 
@@ -71,7 +75,7 @@ impl Runner {
                 return Ok(None);
             }
             self.emit(screen, "宝具数字未识别完整，等待遮挡消失后重试");
-            battle_step!(self, "battle.poll_wait", thread::sleep(ACTION_DELAY));
+            battle_step!(self, "battle.poll_wait", self.clock.sleep(ACTION_DELAY));
         }
     }
 
@@ -286,12 +290,12 @@ impl Runner {
             if !self.tap_pick_with_stuck_selection_test(screen, point, selected_count) {
                 return Ok(());
             }
-            battle_step!(self, "battle.poll_wait", thread::sleep(ACTION_DELAY));
+            battle_step!(self, "battle.poll_wait", self.clock.sleep(ACTION_DELAY));
 
             if is_np {
                 let cannot_use_np = match self
-                    .sidecar()
-                    .find_element_by_name(None, ATTACK_SCREEN, CANNOT_USE_NP_CLOSE_BUTTON_ELEMENT)
+                    .observations()
+                    .element(ATTACK_SCREEN, CANNOT_USE_NP_CLOSE_BUTTON_ELEMENT)
                     .recoverable()?
                 {
                     Ok(matched) => matched.found,
@@ -305,7 +309,7 @@ impl Runner {
                     if !self.tap_at(screen, CANNOT_USE_NP_CLOSE_POINT) {
                         return Ok(());
                     }
-                    battle_step!(self, "battle.poll_wait", thread::sleep(ACTION_DELAY));
+                    battle_step!(self, "battle.poll_wait", self.clock.sleep(ACTION_DELAY));
                     let Some(replacement) = replacements.pop_front() else {
                         self.fail_action(screen, "替换无法使用的宝具", "没有其他可用指令卡".into());
                         return Ok(());
@@ -326,8 +330,9 @@ impl Runner {
         });
         #[cfg(dev)]
         drop(submission);
-        let transition = self
-            .transition_battle_flow(BattleFlowEvent::AttackCardsSubmitted { at: Instant::now() });
+        let transition = self.transition_battle_flow(BattleFlowEvent::AttackCardsSubmitted {
+            at: self.clock.now(),
+        });
         #[cfg(dev)]
         if transition.accepted {
             if let Some(plan) = &self.last_attack_plan {
@@ -369,7 +374,7 @@ impl Runner {
                     return Ok(None);
                 }
                 self.emit("Attack", "重试时宝具卡尚未识别完整，等待卡面稳定后重试");
-                battle_step!(self, "battle.poll_wait", thread::sleep(ACTION_DELAY));
+                battle_step!(self, "battle.poll_wait", self.clock.sleep(ACTION_DELAY));
             },
             NoblePhantasmDetectionMode::Gauge => {
                 self.read_noble_phantasm_gauges("Attack", false)?
@@ -408,7 +413,7 @@ impl Runner {
         if !self.tap_at("Attack", ATTACK_SCREEN_RETURN) {
             return Ok(());
         }
-        battle_step!(self, "battle.poll_wait", thread::sleep(ACTION_DELAY));
+        battle_step!(self, "battle.poll_wait", self.clock.sleep(ACTION_DELAY));
         if !self.wait_for_attack_button("Battle", ATTACK_RETRY_NAVIGATION_TIMEOUT)? {
             self.emit_warn("Attack", "选卡重试返回 Battle 超时，稍后继续恢复");
             return Ok(());
@@ -426,7 +431,7 @@ impl Runner {
         battle_step!(
             self,
             "battle.poll_wait",
-            thread::sleep(ATTACK_RETRY_SCREEN_SETTLE)
+            self.clock.sleep(ATTACK_RETRY_SCREEN_SETTLE)
         );
 
         let Some(nps) = self.read_noble_phantasms_for_retry()? else {
@@ -466,7 +471,7 @@ impl Runner {
     }
 
     fn wait_for_retry_attack_screen_stable(&mut self, timeout: Duration) -> AutomationResult<bool> {
-        let started_at = Instant::now();
+        let started_at = self.clock.now();
         let mut consecutive_attack_polls = 0u32;
         loop {
             if self.is_cancelled() {
@@ -481,15 +486,19 @@ impl Runner {
                 }
                 Ok(_) | Err(_) => consecutive_attack_polls = 0,
             }
-            if started_at.elapsed() >= timeout {
+            if self.clock.elapsed(started_at) >= timeout {
                 return Ok(false);
             }
-            battle_step!(self, "battle.poll_wait", thread::sleep(SKILL_POLL_INTERVAL));
+            battle_step!(
+                self,
+                "battle.poll_wait",
+                self.clock.sleep(SKILL_POLL_INTERVAL)
+            );
         }
     }
 
     fn confirm_retried_attack_submission(&mut self, timeout: Duration) -> AutomationResult<bool> {
-        let started_at = Instant::now();
+        let started_at = self.clock.now();
         let mut consecutive_non_attack_polls = 0u32;
         loop {
             if self.is_cancelled() {
@@ -505,10 +514,14 @@ impl Runner {
                 }
                 Err(_) => consecutive_non_attack_polls = 0,
             }
-            if started_at.elapsed() >= timeout {
+            if self.clock.elapsed(started_at) >= timeout {
                 return Ok(false);
             }
-            battle_step!(self, "battle.poll_wait", thread::sleep(SKILL_POLL_INTERVAL));
+            battle_step!(
+                self,
+                "battle.poll_wait",
+                self.clock.sleep(SKILL_POLL_INTERVAL)
+            );
         }
     }
 }

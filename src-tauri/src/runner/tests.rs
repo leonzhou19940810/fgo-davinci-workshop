@@ -26,3 +26,10 @@ include!("tests/grand_class_strategies.rs");
 include!("tests/grand_rules.rs");
 include!("tests/support_filters.rs");
 include!("tests/support_scrolling.rs");
+
+mod clock_boundary;
+
+#[path = "tests/debouncer.rs"]
+mod screen_debouncer;
+
+mod firewall;

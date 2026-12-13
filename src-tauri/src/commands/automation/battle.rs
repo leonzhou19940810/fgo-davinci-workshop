@@ -16,6 +16,16 @@ pub(crate) fn start_battle_with_completion(
     completion: Option<BattleCompletion>,
     route_token: Option<String>,
 ) -> Result<String, String> {
+    start_battle_with_attempt(app, start, completion, route_token, None)
+}
+
+pub(super) fn start_battle_with_attempt(
+    app: &crate::ProfileApp,
+    start: BattleStart,
+    completion: Option<BattleCompletion>,
+    route_token: Option<String>,
+    attempt: Option<crate::runner::checkpoint::AttemptSession>,
+) -> Result<String, String> {
     let automation_lease = app
         .state::<DeviceOperationCoordinator>()
         .reserve(DeviceOperation::Automation(AutomationKind::Battle))?;
@@ -63,7 +73,22 @@ pub(crate) fn start_battle_with_completion(
     let maintenance_resume = config.maintenance_id.is_some();
     let server = *app.state::<Mutex<Server>>().lock_or_recover();
     let selected_activity = cn_activity_start::selected(&config, route_token.as_deref(), server)?;
-    let mut bond_route = cn_bond_workflow::take_route(app, route_token.as_deref())?;
+    let mut bond_route = if attempt.as_ref().is_some_and(|a| a.is_resume()) {
+        // Never consume a pending route or run a new entry during a takeover.
+        if route_token.is_some()
+            || selected_activity.is_some()
+            || maintenance_resume
+            || !config.chapter_clear
+            || config.story_clear
+            || project.advanced_mode
+            || cn_bond_workflow::get_pending_bond_route(app.clone())?.is_some()
+        {
+            return Err(crate::runner::checkpoint::UNPROVEN.into());
+        }
+        None
+    } else {
+        cn_bond_workflow::take_route(app, route_token.as_deref())?
+    };
     if bond_route.is_none() {
         if let Some(id) = config.maintenance_id.as_deref() {
             bond_route = cn_battle_maintenance::stored_route(app, id)?;
@@ -364,6 +389,7 @@ pub(crate) fn start_battle_with_completion(
             let frame_size = Some(frame_size);
             let assets_dir = resolve_servant_assets_dir(&app);
             let ce_assets_dir = resolve_ce_assets_dir(&app);
+            let live_serial = adb_dev.serial().map(str::to_owned);
             let mut runner = Runner::new(
                 adb_dev,
                 sidecar,
@@ -390,6 +416,33 @@ pub(crate) fn start_battle_with_completion(
                 #[cfg(dev)]
                 run_id,
             );
+            if let Some(session) = attempt {
+                let selection = app
+                    .state::<Mutex<AdbDeviceSettings>>()
+                    .lock_or_recover()
+                    .clone();
+                let generation =
+                    app.state::<DeviceOperationCoordinator>().game_generation();
+                if selection.selection_closing
+                    || selection.selected_adb_serial != live_serial
+                {
+                    fail_automation_start(
+                        &app,
+                        &run.state,
+                        crate::runner::checkpoint::UNPROVEN.into(),
+                    );
+                    return;
+                }
+                if let Err(message) = runner.attach_attempt(
+                    session,
+                    live_serial.as_deref(),
+                    selection.selection_revision,
+                    generation,
+                ) {
+                    fail_automation_start(&app, &run.state, message);
+                    return;
+                }
+            }
             runner.set_bond_route(bond_route);
             runner.require_maintenance_start_page(maintenance_resume);
             runner.run();

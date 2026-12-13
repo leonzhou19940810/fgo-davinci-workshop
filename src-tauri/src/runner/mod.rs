@@ -7,18 +7,27 @@ mod ap_recovery;
 mod attack;
 #[cfg(dev)]
 mod battle_trace;
+pub(crate) mod checkpoint;
+mod click_firewall;
+pub(crate) mod clock;
 mod config;
 mod coords;
+mod debouncer;
 mod diagnostics;
 mod engine;
 mod fault_injection;
 mod grand;
 mod interlude;
+pub(crate) mod io;
 mod maintenance;
+#[cfg(test)]
+mod offline;
 mod party;
 mod prebattle;
 mod quest_items;
 mod rank_up_quest;
+mod recovery_spend;
+use recovery_spend::RecoverySpend;
 mod results;
 mod runtime;
 mod state;
@@ -29,8 +38,6 @@ mod team_verification_grand;
 pub(crate) use actions::*;
 #[cfg(test)]
 pub(crate) use ap_recovery::*;
-#[cfg(test)]
-pub(crate) use prebattle::has_cn_special_story_formation_evidence;
 pub(crate) use attack::*;
 use config::GrandServantRuntimeConfig;
 pub use config::*;
@@ -38,12 +45,14 @@ pub(crate) use coords::*;
 pub(crate) use grand::*;
 use interlude::InterludeRuntime;
 pub(crate) use party::*;
+#[cfg(test)]
+pub(crate) use prebattle::has_cn_special_story_formation_evidence;
 pub(crate) use rank_up_quest::*;
 pub(crate) use results::*;
 pub(crate) use state::*;
 pub(crate) use support::*;
-pub(crate) use team_verification::{build_team_check_targets, GrandCeExpectation, TeamCheckTarget};
 use team_verification::TeamCheckPlan;
+pub(crate) use team_verification::{build_team_check_targets, GrandCeExpectation, TeamCheckTarget};
 pub use team_verification::{
     TeamCheckIssue, TeamVerificationControl, TeamVerificationDecision, TeamVerificationReport,
 };
@@ -70,7 +79,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(dev)]
@@ -142,8 +150,10 @@ const DEFAULT_FRAME_W: u32 = 1920;
 const DEFAULT_FRAME_H: u32 = 1080;
 
 pub struct Runner {
+    attempt: Option<checkpoint::AttemptSession>,
+    clock: Arc<dyn clock::Clock>,
     bond_route: Option<crate::commands::automation::cn_bond_workflow::BondRoute>,
-    sidecar: Option<SidecarClient>,
+    io: io::RunnerIo,
     sidecar_cache: Option<Arc<Mutex<Option<SidecarClient>>>>,
     config: RunConfig,
     rank_up_quest: Option<RankUpQuestRuntime>,
@@ -154,7 +164,6 @@ pub struct Runner {
     state: Arc<Mutex<RunnerState>>,
     cancel: Arc<AtomicBool>,
     stop_after_current: Arc<AtomicBool>,
-    app_handle: crate::ProfileApp,
     screen_w: u32,
     screen_h: u32,
     frame_w: u32,
@@ -225,7 +234,7 @@ pub struct Runner {
     completed_mission_runs: u32,
     ap_recovery_usage: BattleRunApRecoveryUsage,
     progress: Arc<Mutex<BattleRunProgressEvent>>,
-    pending_ap_recovery_item: Option<ApRecoveryItem>,
+    pending_ap_recovery_item: Option<RecoverySpend>,
     run_recorder: Option<BattleRunRecorder>,
     last_run_statistics_checkpoint: Instant,
     five_star_ce_drop_count: u32,
@@ -241,12 +250,16 @@ pub struct Runner {
     /// Chooses scrcpy when available, otherwise ADB Input.
     /// The runner just calls `tap` / `swipe` /
     /// `swipe_with_settle` against the trait.
-    touch: Box<dyn TouchBackend>,
-    diagnostic_adb: Adb,
+    touch: click_firewall::ClickFirewall,
 }
 
 impl Runner {
-    pub(crate) fn set_bond_route(&mut self, route: Option<crate::commands::automation::cn_bond_workflow::BondRoute>) { self.bond_route=route; }
+    pub(crate) fn set_bond_route(
+        &mut self,
+        route: Option<crate::commands::automation::cn_bond_workflow::BondRoute>,
+    ) {
+        self.bond_route = route;
+    }
     pub(crate) fn new(
         adb: Adb,
         sidecar: SidecarClient,
@@ -275,13 +288,72 @@ impl Runner {
         let (screen_w, screen_h) = screen_size.unwrap_or((DEFAULT_W, DEFAULT_H));
         let (frame_w, frame_h) = frame_size.unwrap_or((DEFAULT_FRAME_W, DEFAULT_FRAME_H));
         let touch = touch::build(&adb, &sidecar, &app_handle, (screen_w, screen_h));
+        Self::from_io(
+            io::RunnerIo::Device(Box::new(io::Desktop {
+                app: app_handle,
+                adb,
+                cv: Some(sidecar),
+            })),
+            Arc::new(clock::SystemClock),
+            touch,
+            config,
+            scenes,
+            advanced_mode,
+            advanced_scenes,
+            state,
+            cancel,
+            stop_after_current,
+            (screen_w, screen_h),
+            (frame_w, frame_h),
+            assets_dir,
+            ce_assets_dir,
+            mystic_code_item_templates,
+            server,
+            sidecar_cache,
+            run_recorder,
+            progress,
+            team_verification,
+            team_check_targets,
+            mystic_code_name,
+            #[cfg(dev)]
+            run_id,
+        )
+    }
+
+    fn from_io(
+        io: io::RunnerIo,
+        clock: Arc<dyn clock::Clock>,
+        touch: Box<dyn TouchBackend>,
+        config: RunConfig,
+        scenes: Vec<BattleScene>,
+        advanced_mode: bool,
+        advanced_scenes: Vec<AdvancedBattleScene>,
+        state: Arc<Mutex<RunnerState>>,
+        cancel: Arc<AtomicBool>,
+        stop_after_current: Arc<AtomicBool>,
+        (screen_w, screen_h): (u32, u32),
+        (frame_w, frame_h): (u32, u32),
+        assets_dir: Option<PathBuf>,
+        ce_assets_dir: Option<PathBuf>,
+        mystic_code_item_templates: Vec<PathBuf>,
+        server: Server,
+        sidecar_cache: Option<Arc<Mutex<Option<SidecarClient>>>>,
+        run_recorder: Option<BattleRunRecorder>,
+        progress: Arc<Mutex<BattleRunProgressEvent>>,
+        team_verification: Arc<Mutex<TeamVerificationControl>>,
+        team_check_targets: TeamCheckPlan,
+        mystic_code_name: Option<String>,
+        #[cfg(dev)] run_id: uuid::Uuid,
+    ) -> Self {
         let rank_up_quest = config.rank_up_quest.clone().map(RankUpQuestRuntime::new);
         let interlude = config.interlude.map(InterludeRuntime::new);
         Self {
-            diagnostic_adb: adb,
-            touch,
+            attempt: None,
+            last_run_statistics_checkpoint: clock.now(),
+            clock,
+            io,
+            touch: click_firewall::ClickFirewall::new(touch, (screen_w, screen_h), server, &config),
             bond_route: None,
-            sidecar: Some(sidecar),
             sidecar_cache,
             config,
             rank_up_quest,
@@ -292,7 +364,6 @@ impl Runner {
             state,
             cancel,
             stop_after_current,
-            app_handle,
             screen_w,
             screen_h,
             frame_w,
@@ -326,7 +397,6 @@ impl Runner {
             progress,
             pending_ap_recovery_item: None,
             run_recorder,
-            last_run_statistics_checkpoint: Instant::now(),
             five_star_ce_drop_count: 0,
             battle_result_bond_handled: false,
             battle_result_loot_handled: false,
@@ -349,7 +419,7 @@ impl Drop for Runner {
         // contract still lets a future backend (e.g. minitouch /
         // sendevent / native helper) release resources here.
 
-        if let Some(sidecar) = self.sidecar.take() {
+        if let Some(sidecar) = self.io.desktop().and_then(|host| host.cv.take()) {
             sidecar.return_to_cache_arc(self.sidecar_cache.as_ref());
         }
     }

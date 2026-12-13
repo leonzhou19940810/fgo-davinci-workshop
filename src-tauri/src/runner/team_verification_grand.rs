@@ -251,11 +251,11 @@ impl Runner {
         member: &OwnedGrandCheckTarget,
         image_path: &Path,
     ) -> Result<[GrandCeObservation; 3], String> {
-        let deadline = Instant::now() + PAGE_WAIT;
+        let deadline = self.clock.now() + PAGE_WAIT;
         let mut last_slots = None;
         let mut last_error = None;
-        while !self.is_cancelled() && Instant::now() < deadline {
-            thread::sleep(FRAME_POLL);
+        while !self.is_cancelled() && self.clock.now() < deadline {
+            self.clock.sleep(FRAME_POLL);
             if self.is_cancelled() {
                 break;
             }
@@ -279,9 +279,9 @@ impl Runner {
 
     fn restore_grand_ce_confirmation(&mut self, image_path: &Path) -> bool {
         let mut progress = GrandCeReturn::default();
-        let mut deadline = Instant::now() + PAGE_WAIT;
-        while !self.is_cancelled() && Instant::now() < deadline {
-            thread::sleep(FRAME_POLL);
+        let mut deadline = self.clock.now() + PAGE_WAIT;
+        while !self.is_cancelled() && self.clock.now() < deadline {
+            self.clock.sleep(FRAME_POLL);
             if self.is_cancelled() {
                 break;
             }
@@ -295,7 +295,7 @@ impl Runner {
                     if let Err(error) = self.try_tap_at(point) {
                         self.emit_debug(SCREEN, &format!("关闭冠位礼装弹窗：{error}"));
                     }
-                    deadline = Instant::now() + PAGE_WAIT;
+                    deadline = self.clock.now() + PAGE_WAIT;
                 }
                 ReturnAction::Wait => {}
             }
