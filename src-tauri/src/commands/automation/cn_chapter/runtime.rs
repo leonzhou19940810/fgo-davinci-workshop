@@ -266,7 +266,7 @@ impl ChapterNavigation<'_> {
                 RouteAction::Tap(point) => {
                     eprintln!("[chapter route] tap {:.3},{:.3}", point.x, point.y);
                     self.cancel.check()?;
-                    crate::touch::tap_humanized(self.device, self.size, point)?;
+                    crate::touch::tap_humanized_with_cv(self.device, self.cv, self.size, point)?;
                     need_fresh = true;
                 }
                 RouteAction::Scroll { upward } => {
@@ -275,7 +275,15 @@ impl ChapterNavigation<'_> {
                     let bottom = Point::new(0.72, 0.74).to_physical(self.size.0, self.size.1);
                     let (from, to) = if upward { (top, bottom) } else { (bottom, top) };
                     self.cancel.check()?;
-                    crate::touch::swipe_settled(self.device, self.size, from, to, 420, 240)?;
+                    crate::touch::swipe_settled_with_cv(
+                        self.device,
+                        self.cv,
+                        self.size,
+                        from,
+                        to,
+                        420,
+                        240,
+                    )?;
                     need_fresh = true;
                 }
             }
@@ -422,7 +430,7 @@ fn open_chapter_spot_listing(
                     let from = from_pt.to_physical(w, h);
                     let to = to_pt.to_physical(w, h);
                     cancel.check()?;
-                    crate::touch::swipe_settled(device, (w, h), from, to, 450, 240)?;
+                    crate::touch::swipe_settled_with_cv(device, cv, (w, h), from, to, 450, 240)?;
                     cancel.wait(Duration::from_millis(900));
                     capture_fresh_frame(cv, device, frame, cancel)?;
                     let cv_cell = std::cell::RefCell::new(&mut *cv);
@@ -557,7 +565,7 @@ fn enter_card(
     if external_cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err("章节清理已停止".into());
     }
-    crate::touch::tap_humanized(device, card.size, card.point)?;
+    crate::touch::tap_humanized_with_cv(device, cv, card.size, card.point)?;
     let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline {
         cancel.wait(Duration::from_millis(450));
@@ -716,7 +724,7 @@ pub(super) async fn chapter_quest_typed(
                         let bottom = Point::new(0.74, 0.74).to_physical(size.0, size.1);
                         let (from, to) = if upward { (top, bottom) } else { (bottom, top) };
                         cancel.check()?;
-                        crate::touch::swipe_settled(device, size, from, to, 380, 220)?;
+                        crate::touch::swipe_settled_with_cv(device, cv, size, from, to, 380, 220)?;
                         cancel.wait(Duration::from_millis(450));
                         capture_fresh_frame(cv, device, frame, cancel)?;
                     }
@@ -1151,7 +1159,7 @@ fn try_open_next_map_spot(
         if let Some(((fx, fy), (tx, ty))) = pan {
             let from = Point::new(*fx, *fy).to_physical(size.0, size.1);
             let to = Point::new(*tx, *ty).to_physical(size.0, size.1);
-            crate::touch::swipe_settled(device, size, from, to, 420, 220)?;
+            crate::touch::swipe_settled_with_cv(device, cv, size, from, to, 420, 220)?;
             cancel.wait(Duration::from_millis(650));
             capture_frame(cv, device, frame, cancel)?;
             abort_if_dangerous_resource_screen(cv, frame)?;
@@ -1549,7 +1557,7 @@ pub(super) async fn open_main_interlude_story_list(
                     let bottom = Point::new(0.72, 0.74).to_physical(size.0, size.1);
                     let (from, to) = if upward { (top, bottom) } else { (bottom, top) };
                     cancel.check()?;
-                    crate::touch::swipe_settled(device, size, from, to, 420, 240)?;
+                    crate::touch::swipe_settled_with_cv(device, cv, size, from, to, 420, 240)?;
                     cancel.wait(Duration::from_millis(650));
                     capture_frame(cv, device, frame, cancel)?;
                     continue;
@@ -1648,7 +1656,7 @@ pub(super) async fn open_main_interlude_story_list(
                     (bottom, top)
                 };
                 cancel.check()?;
-                crate::touch::swipe_settled(device, size, from, to, 420, 240)?;
+                crate::touch::swipe_settled_with_cv(device, cv, size, from, to, 420, 240)?;
                 cancel.wait(Duration::from_millis(650));
                 capture_frame(cv, device, frame, cancel)?;
             }

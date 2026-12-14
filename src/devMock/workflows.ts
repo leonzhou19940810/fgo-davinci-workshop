@@ -1,3 +1,4 @@
+import { preview } from "./bondCalculator";
 import type { ChaldeaWorkspace } from "../types/chaldeaAccount";
 import type { SchedulerPolicyPatch, SchedulerState, SchedulerTaskPatch } from "../types/scheduler";
 import type { InvokeArgs } from "./shared";
@@ -128,7 +129,7 @@ const devSchedulerState: SchedulerState = {
 export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Promise<T> {
   switch (cmd) {
     case "get_chaldea_workspace":
-      return { active: false, phase: "idle", message: "", warnings: [], compatibility: null, snapshot: null } satisfies ChaldeaWorkspace as T;
+      return { active: false, phase: "idle", message: "", warnings: [], compatibility: null, snapshot: preview.snapshot } satisfies ChaldeaWorkspace as T;
     case "sync_chaldea":
     case "cancel_chaldea_sync":
       throw new Error("请在达·芬奇工房桌面端连接模拟器后同步迦勒底");
@@ -351,6 +352,11 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
       return {
         restock: project.stormPodRestock ?? { enabled: false, maxPurchases: 9, maxManaPrisms: 90 },
         rotation: project.bondRotation ?? { enabled: false, slots: [] },
+        autoDreamfire: project.autoDreamfire ?? {
+          enabled: false, whitelistServantIds: [], maxPerServant: 1, maxPerTask: 1,
+          minLanternsReserve: 5, minQpReserve: 50_000_000,
+        },
+        recommendationBaseBond: 855,
         rotationOptions: {
           slots: project.slots.map((slot, slotIndex) => ({
             slotId: slot.id, slotIndex, servantId: slot.servantId ?? null,
@@ -358,7 +364,7 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
             lockedReason: slot.type === "support" ? "助战不参与轮换" : !slot.servantId ? "先选择从者" : slot.ownedGrandMode ? "自有冠位保持不变" : null
           })),
           candidates: devState.servants.map(s => ({ servantId: s.id, name: s.name_cn, className: s.class, bondLevel: null, bondCap: null, owned: null })),
-          snapshotCapturedAt: null,
+          snapshotCapturedAt: preview.snapshot?.source.capturedAt ?? null,
           warning: "预览使用模拟名单，实际持有与羁绊状态将在游戏内核对。",
         },
       } as T;

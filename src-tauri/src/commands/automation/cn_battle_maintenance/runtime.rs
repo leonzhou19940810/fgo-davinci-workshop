@@ -77,6 +77,9 @@ pub(super) fn claim_activity(
     Ok(MaintenanceActivityGuard(run.clone()))
 }
 pub(super) fn resumable_phase(task: &MaintenanceTask, current_run_id: &str) -> bool {
+    if task.pending_auto_dreamfire_workflow_id.is_some() {
+        return false;
+    }
     matches!(
         task.summary.phase,
         MaintenancePhase::RestockPending
@@ -130,7 +133,8 @@ pub(super) fn current_run(app: &crate::ProfileApp, run: &Arc<BattleRunHandle>) -
 }
 fn check_run(app: &crate::ProfileApp, run: &Arc<BattleRunHandle>) -> Result<(), String> {
     if !current_run(app, run)
-        || run.cancel.load(Ordering::Relaxed)
+        || !run.maintenance_active.load(Ordering::Acquire)
+        || run.cancel.load(Ordering::Acquire)
         || run.stop_after_current.load(Ordering::Relaxed)
     {
         Err("刷本任务已停止，未继续补购".into())
@@ -246,6 +250,14 @@ fn native_transaction(app: &crate::ProfileApp, run: &Arc<BattleRunHandle>) -> Re
 
 fn mark_failure(app: &crate::ProfileApp, run: &Arc<BattleRunHandle>, error: String) {
     let _ = locked(app, |state| {
+        if state.run_id != run.team_verification.lock_or_recover().run_id()
+            || matches!(
+                state.summary.phase,
+                MaintenancePhase::Cancelled | MaintenancePhase::Finished
+            )
+        {
+            return Ok(());
+        }
         // Never clear a submitted receipt or selecting record after an error.
         if state.purchase.is_none() && state.summary.phase != MaintenancePhase::Returning {
             state.summary.phase = MaintenancePhase::Paused;
@@ -434,6 +446,22 @@ pub(super) fn resume_task(
     }
 }
 
+pub(super) fn ready_for_auto_dreamfire(
+    task: &MaintenanceTask,
+    run: &BattleRunHandle,
+    current: bool,
+    managed_externally: bool,
+) -> bool {
+    current
+        && !managed_externally
+        && task.summary.phase == MaintenancePhase::Running
+        && task.pending_auto_dreamfire_workflow_id.is_some()
+        && run.team_verification.lock_or_recover().run_id() == task.run_id
+        && matches!(*run.state.lock_or_recover(), RunnerState::Finished)
+        && !run.cancel.load(Ordering::Acquire)
+        && !run.stop_after_current.load(Ordering::Acquire)
+}
+
 /// Called after the runner and its battle lease have dropped. The original
 /// completion callback follows the whole task, rather than each detour.
 pub(crate) fn complete_run(
@@ -446,6 +474,46 @@ pub(crate) fn complete_run(
     if let Some(id) = maintenance_id {
         let state = read(&app).ok().flatten().filter(|s| s.summary.id == id);
         if let Some(state) = state {
+            if let Some(ticket) = &state.pending_auto_dreamfire_workflow_id {
+                let ready = {
+                    let handle = app.state::<Mutex<RunnerHandle>>();
+                    let handle = handle.lock_or_recover();
+                    let mcp = handle
+                        .latest_mcp
+                        .as_ref()
+                        .is_some_and(|r| Arc::ptr_eq(r, &run));
+                    ready_for_auto_dreamfire(
+                        &state,
+                        &run,
+                        Arc::ptr_eq(&handle.current, &run),
+                        completion.is_some() || mcp,
+                    )
+                };
+                if ready {
+                    let (cancel, _watch) = watch_route(app.clone(), run.clone());
+                    if let Err(error) =
+                        cn_bond_workflow::execute_auto_dreamfire(&app, ticket, cancel)
+                    {
+                        mark_failure(&app, &run, error);
+                    }
+                } else {
+                    let _ = locked(&app, |task| {
+                        if task.run_id == run.team_verification.lock_or_recover().run_id()
+                            && task.pending_auto_dreamfire_workflow_id.as_ref() == Some(ticket)
+                        {
+                            task.summary.phase = MaintenancePhase::Paused;
+                            task.summary.message =
+                                "本段已停止或由其他流程接管，未自动使用梦火，请手动核对".into();
+                            save(&app, task)?;
+                        }
+                        Ok(())
+                    });
+                }
+                if let Some(done) = completion {
+                    done(app, run);
+                }
+                return;
+            }
             if state.summary.phase == MaintenancePhase::RestockPending
                 && matches!(*run.state.lock_or_recover(), RunnerState::Finished)
                 && check_run(&app, &run).is_ok()

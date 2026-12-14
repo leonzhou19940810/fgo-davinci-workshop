@@ -26,6 +26,32 @@ fn client_without_process() -> SidecarClient {
 }
 
 #[test]
+fn cn_touch_prefers_matching_scrcpy_control_and_falls_back_without_it() {
+    let mut client = client_without_process();
+    let size = (1920, 1080);
+    let adb = crate::adb::Adb::test_device("device");
+    let response = serde_json::json!({
+        "width": 1920, "height": 1080, "control": {"version": 1, "streamId": "session"}
+    });
+    client.stream = Some(StreamSession {
+        size,
+        device: Some(("device".into(), 0)),
+        control_mode: TouchControlMode::Scrcpy,
+        control: ScrcpyControl::from_stream_response(client.transport.clone(), &response),
+        last_frame_id: None,
+    });
+    assert_eq!(
+        crate::touch::build_with_cv(&adb, &client, size).timing(),
+        crate::touch::TouchTiming::Streamed
+    );
+    client.stream.as_mut().unwrap().control = None;
+    assert_eq!(
+        crate::touch::build_with_cv(&adb, &client, size).name(),
+        "adb-input"
+    );
+}
+
+#[test]
 fn secondary_display_requires_acknowledgement_from_cv_code() {
     assert!(validate_stream_display(&serde_json::json!({"displayId": 2}), 2).is_ok());
     assert!(validate_stream_display(&serde_json::json!({"displayId": 0}), 2).is_err());
@@ -156,10 +182,14 @@ fn fatal_transport_error_and_repeated_timeouts_mark_client_unhealthy() {
     assert!(client.is_healthy());
 
     // A single timeout keeps the client alive for one retry.
-    client.record_transport_error(&CvError::from("sidecar response timeout (waiting for id=1)"));
+    client.record_transport_error(&CvError::from(
+        "sidecar response timeout (waiting for id=1)",
+    ));
     assert!(client.is_healthy());
     // A second consecutive timeout poisons the client so recovery kicks in.
-    client.record_transport_error(&CvError::from("sidecar response timeout (waiting for id=2)"));
+    client.record_transport_error(&CvError::from(
+        "sidecar response timeout (waiting for id=2)",
+    ));
     assert!(!client.is_healthy());
 
     // Fatal transport errors poison immediately on first occurrence.
@@ -251,4 +281,44 @@ fn idle_hibernation_reschedules_after_in_place_activity_and_rearms_after_stream_
         IdleReapStep::Evicted
     );
     assert!(cache.lock().unwrap().is_none());
+}
+
+#[test]
+fn static_skill_sample_keeps_same_frame_evidence_and_discards_dead_stream() {
+    use crate::runner::{classify_skill_use_dialog_probe, SkillUseDialogState};
+    for (luma, expected) in [
+        (224.0, SkillUseDialogState::Confirm),
+        (140.0, SkillUseDialogState::AlreadyUsed),
+    ] {
+        let mut client = client_without_process();
+        client.stream = Some(StreamSession {
+            size: (1920, 1080),
+            device: Some(("device".into(), 0)),
+            control_mode: TouchControlMode::Scrcpy,
+            control: None,
+            last_frame_id: Some(42),
+        });
+        let mut response = serde_json::json!({
+            "ok": true, "streamAlive": true, "frameId": 42, "staticFrame": true,
+            "coreLuma": 78.0, "menuFound": true, "slotLuma": 103.0,
+            "dialogProbe": { "found": true, "score": 0.92, "meanLuma": luma }
+        });
+        let first = client.read_skill_state(response.clone()).unwrap().unwrap();
+        assert_eq!((first.frame_id, first.static_frame), (42, true));
+        assert_eq!(
+            (first.core_luma, first.menu_found, first.slot_luma),
+            (78.0, true, Some(103.0))
+        );
+        assert_eq!(
+            classify_skill_use_dialog_probe(&first.dialog_probe),
+            Some(expected)
+        );
+        assert_eq!(client.stream.as_ref().unwrap().last_frame_id, Some(42));
+        let warming = serde_json::json!({"streamAlive": true, "ok": false, "error": "no frame available yet"});
+        assert!(client.read_skill_state(warming).unwrap().is_none());
+        assert!(client.stream.is_some());
+        response["streamAlive"] = false.into();
+        assert!(client.read_skill_state(response).is_err());
+        assert!(client.stream.is_none());
+    }
 }

@@ -92,6 +92,19 @@ pub(crate) fn resolve_adb_path(app: &tauri::AppHandle) -> PathBuf {
 }
 
 impl Adb {
+    #[cfg(test)]
+    pub(crate) fn test_device(serial: &str) -> Self {
+        Self {
+            adb_path: PathBuf::new(),
+            device: Some(serial.into()),
+            selected_serial: None,
+            display_id: 0,
+            is_mumu: false,
+            mumu_lookup: Default::default(),
+            emulator_selection: Default::default(),
+        }
+    }
+
     /// Keep the enumerated transport even if it disconnects during preview.
     pub(crate) fn from_ready_serial(
         app: &crate::ProfileApp,
@@ -584,7 +597,9 @@ fn is_motionevent_unsupported(error: &str) -> bool {
     {
         return false;
     }
-    lower.contains("unknown command")
+    lower.contains("inject_events")
+        || lower.contains("securityexception")
+        || lower.contains("unknown command")
         || lower.contains("error: invalid")
         || lower.contains("invalid argument")
         || lower.contains("usage: input")

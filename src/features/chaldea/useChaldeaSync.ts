@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke, listen } from "../../tauri";
 import type { ChaldeaWorkspace } from "../../types/chaldeaAccount";
-import type { CaptureAppList, CaptureAuthorizationPrompt, CaptureClientContext } from "../../types/packetCapture";
+import type { ManualImportOutcome, CaptureAppList, CaptureAuthorizationPrompt, CaptureClientContext } from "../../types/packetCapture";
 import { getPacketCaptureApps, getPacketCaptureAuthorization, selectPacketCaptureApp, submitPacketCaptureApiKey } from "../packet-capture/packetCaptureApi";
 
 function isAuthorizationPrompt(value: unknown): value is CaptureAuthorizationPrompt {
@@ -224,6 +224,13 @@ export function useChaldeaSync() {
     authorization, submitApiKey: (requestId: string, key: string) => submitPacketCaptureApiKey(requestId, key),
     clients, clientOperation, clientError, clientBusy: clientOperation !== null,
     loadClients: () => clientRequest("load"), chooseClient: (packageName: string) => clientRequest("select", packageName),
+    acceptImport: (result: ManualImportOutcome) => {
+      setError("");
+      setReadError("");
+      request.current++;
+      setWorkspace(value => value && { ...value, snapshot: result.snapshot, message: result.message, warnings: result.warnings });
+      void refresh();
+    },
     sync, confirmSetup: () => sync(refreshCapture.current, true), stop, refresh,
   };
 }

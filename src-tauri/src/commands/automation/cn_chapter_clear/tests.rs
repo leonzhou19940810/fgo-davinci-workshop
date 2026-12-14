@@ -2719,6 +2719,153 @@ mod free_queue_tests {
     }
 
     #[tokio::test]
+    async fn snapshot_locked_queue_is_not_probed_until_an_explicit_retry() {
+        use crate::chaldea_account::{AccountCatalog, AccountStore, ImportMetadata};
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = AccountStore::new(dir.path().into()).import_snapshot(
+            r#"{"cache":{"replaced":{"userGame":[{"userId":1}],"userQuest":[{"questId":101,"clearNum":1}]}}}"#,
+            crate::Server::Cn,
+            ImportMetadata { capture_id: "local".into(), captured_at: 1 },
+            &AccountCatalog::default(),
+        ).unwrap();
+        let mut plan = mk_plan(1, "甲", &[(1, "未解锁", "城"), (2, "已领", "村")]);
+        for q in &mut plan.quests {
+            q.clear_dependencies = vec![102];
+        }
+        let mut sim = QueueSim::new(vec![plan], Default::default(), &HashSet::from([2]), false);
+        super::super::predict_locked(&mut sim.saved.workflow, &snapshot, &HashSet::from([101, 102]), 2);
+        drive(&mut sim).await.unwrap();
+        assert!(sim.probed_ids.is_empty());
+        assert_eq!(sim.saved.workflow.chapters[0].skipped_locked, 1);
+        assert_eq!(sim.saved.workflow.chapters[0].skipped_claimed, 1);
+        assert_eq!(prepare_retry_skipped(&mut sim.saved).unwrap(), 1);
+        drive(&mut sim).await.unwrap();
+        assert_eq!(sim.entered_ids, [1]);
+        assert_eq!(sim.saved.workflow.completed_quests, 1);
+        assert_eq!(sim.saved.workflow.quests[1].skip_reason, Some(ChapterClearSkipReason::ClaimedLedger));
+    }
+
+    #[tokio::test]
+    async fn single_free_retry_reopens_locked_quests_and_preserves_claimed_rewards() {
+        let plan = mk_plan(1, "甲", &[(1, "未开放", "城"), (2, "已领", "村")]);
+        let mut sim = QueueSim::new(
+            vec![plan],
+            [(1, QuestBehavior::Locked), (2, QuestBehavior::AlreadyClaimed)].into(),
+            &HashSet::new(),
+            false,
+        );
+        sim.saved.workflow.mode = ChapterClearMode::Free;
+        drive(&mut sim).await.unwrap();
+        assert_eq!(sim.saved.workflow.skipped_quests, 2);
+        sim.behaviors.clear();
+        sim.probed_ids.clear();
+        assert_eq!(prepare_retry_skipped(&mut sim.saved).unwrap(), 1);
+        drive(&mut sim).await.unwrap();
+        assert_eq!(sim.entered_ids, [1]);
+        assert!(!sim.probed_ids.contains(&2));
+        assert_eq!(sim.saved.workflow.quests[1].skip_reason, Some(ChapterClearSkipReason::AlreadyClaimed));
+    }
+
+    #[tokio::test]
+    async fn locked_spot_skips_only_its_own_chapter_and_preserves_retry_scope() {
+        let mut sim = QueueSim::new(
+            vec![
+                mk_plan(1, "甲", &[(1, "一", "城"), (2, "二", "城")]),
+                mk_plan(2, "乙", &[(3, "三", "城")]),
+            ],
+            BTreeMap::from([(1, QuestBehavior::Locked)]),
+            &HashSet::new(),
+            false,
+        );
+        drive(&mut sim).await.unwrap();
+        assert_eq!(sim.entered_ids, vec![3]);
+        assert!(!sim.probed_ids.contains(&2));
+        assert_eq!(sim.saved.workflow.skipped_quests, 2);
+        assert_eq!(
+            sim.saved.workflow.quests[1].skip_reason,
+            Some(ChapterClearSkipReason::Locked)
+        );
+        sim.behaviors.clear();
+        assert_eq!(prepare_retry_skipped(&mut sim.saved).unwrap(), 2);
+        drive(&mut sim).await.unwrap();
+        assert_eq!(sim.entered_ids, vec![3, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn three_distinct_locked_spots_finish_single_chapter_or_advance_queue() {
+        for queue in [false, true] {
+            let mut plans = vec![mk_plan(
+                1,
+                "Traum",
+                &[
+                    (1, "一", "A"),
+                    (2, "二", "A"),
+                    (3, "三", "B"),
+                    (4, "四", "C"),
+                    (5, "五", "D"),
+                ],
+            )];
+            if queue {
+                plans.push(mk_plan(2, "下一章", &[(6, "六", "D")]));
+            }
+            let mut sim = QueueSim::new(
+                plans,
+                [1, 3, 4].map(|i| (i, QuestBehavior::Locked)).into(),
+                &HashSet::new(),
+                false,
+            );
+            if !queue {
+                sim.saved.workflow.mode = ChapterClearMode::Free;
+            }
+            drive(&mut sim).await.unwrap();
+            let w = &sim.saved.workflow;
+            assert_eq!(w.stage, ChapterClearStage::Completed);
+            assert_eq!(w.skipped_quests, 5);
+            assert!(w.quests[..5]
+                .iter()
+                .all(|q| q.skip_reason == Some(ChapterClearSkipReason::Locked)));
+            assert_eq!(&sim.probed_ids[..3], &[1, 3, 4]);
+            assert!(!sim.probed_ids.contains(&5));
+            if queue {
+                assert_eq!(sim.entered_ids, vec![6]);
+                assert!(w.quests[4].message.contains("已跳过本章剩余自由关"));
+            } else {
+                assert!(w
+                    .message
+                    .contains("请先在「主线物语 0 AP 剧情」推进主线后再重试"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn available_quest_prevents_chapter_skip_even_after_more_locks() {
+        for available in [
+            QuestBehavior::ZeroAp { phases: 1 },
+            QuestBehavior::AlreadyClaimed,
+            QuestBehavior::NonZeroAp(20),
+        ] {
+            let plan = mk_plan(
+                1,
+                "Traum",
+                &[
+                    (1, "一", "A"),
+                    (2, "二", "B"),
+                    (3, "三", "C"),
+                    (4, "四", "D"),
+                    (5, "五", "E"),
+                    (6, "六", "F"),
+                    (7, "七", "G"),
+                ],
+            );
+            let mut behaviors = BTreeMap::from([1, 2, 4, 5, 6].map(|i| (i, QuestBehavior::Locked)));
+            behaviors.insert(3, available);
+            let mut sim = QueueSim::new(vec![plan], behaviors, &HashSet::new(), false);
+            drive(&mut sim).await.unwrap();
+            assert!(sim.entered_ids.contains(&7));
+        }
+    }
+
+    #[tokio::test]
     async fn locked_dependencies_and_manual_skip_never_claim_or_block_other_chapters() {
         for reason in [
             ChapterClearSkipReason::NotZeroAp,
@@ -3704,3 +3851,199 @@ mod chaos_l1;
 #[cfg(test)]
 #[path = "../../../automation_sim/mod.rs"]
 mod automation_sim;
+
+#[test]
+fn undated_quest_delta_invalidates_preflight_until_the_next_trusted_replacement() {
+    use crate::chaldea_account::{AccountCatalog, AccountStore, ImportMetadata};
+    let dir = tempfile::tempdir().unwrap();
+    let store = AccountStore::new(dir.path().into());
+    let catalog = AccountCatalog::default();
+    let full = r#"{"cache":{"replaced":{"userGame":[{"userId":1}],"userQuest":[{"questId":101,"clearNum":1}]}}}"#;
+    let delta = r#"{"cache":{"updated":{"userGame":[{"userId":1}],"userQuest":[{"questId":102,"clearNum":0}]}}}"#;
+    let other = r#"{"cache":{"updated":{"userGame":[{"userId":1}]}}}"#;
+    let import = |raw, time: u64, trusted| {
+        let metadata = ImportMetadata {
+            capture_id: time.to_string(),
+            captured_at: time,
+        };
+        store
+            .import_with_source(raw, crate::Server::Cn, &catalog, |_, _| {
+                Ok(Some((metadata, trusted)))
+            })
+            .unwrap()
+            .unwrap();
+        store.snapshot().unwrap().unwrap()
+    };
+    let main = HashSet::from([101, 102]);
+    for (raw, time, trusted, complete_at) in [
+        (full, 10, true, Some(10)),
+        (delta, 11, false, None),
+        (other, 12, true, None),
+        (delta, 13, true, None),
+        (full, 14, true, Some(14)),
+    ] {
+        let snapshot = import(raw, time, trusted);
+        let quests = snapshot
+            .sections
+            .iter()
+            .find(|s| s.name == "userQuest")
+            .unwrap();
+        assert!(quests.complete);
+        assert_eq!(quests.complete_captured_at, complete_at);
+        assert_eq!(quests.trusted_timestamp, complete_at.is_some());
+        let disk: serde_json::Value =
+            read_json_or_default(&dir.path().join("chaldea-account.json"), "快照").unwrap();
+        let table = &disk["tables"]["userQuest"];
+        assert_eq!(table["completeTrusted"], complete_at.is_some());
+        assert_eq!(table["lastCompleteAt"].as_u64(), complete_at);
+        assert_eq!(
+            table["lastCompleteRevision"].as_u64(),
+            complete_at.map(|_| snapshot.revision)
+        );
+        let mut workflow = Simulation::new(1).saved.workflow;
+        workflow.quests[0].clear_dependencies = vec![102];
+        super::predict_locked(&mut workflow, &snapshot, &main, 15);
+        assert_eq!(
+            workflow.quests[0].status,
+            if complete_at.is_some() {
+                ChapterClearQuestStatus::Skipped
+            } else {
+                ChapterClearQuestStatus::Pending
+            }
+        );
+    }
+}
+
+#[test]
+fn legacy_quest_delta_time_never_skips_live_verification() {
+    use crate::chaldea_account::{AccountCatalog, AccountStore, ImportMetadata};
+    let dir = tempfile::tempdir().unwrap();
+    let store = AccountStore::new(dir.path().into());
+    store.import_snapshot(
+        r#"{"cache":{"replaced":{"userGame":[{"userId":1}],"userQuest":[{"questId":101,"clearNum":1}]}}}"#,
+        crate::Server::Cn,
+        ImportMetadata { capture_id: "legacy".into(), captured_at: 100 },
+        &AccountCatalog::default(),
+    ).unwrap();
+    let file = dir.path().join("chaldea-account.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let table = saved["tables"]["userQuest"].as_object_mut().unwrap();
+    for field in ["lastCompleteAt", "completeTrusted", "lastCompleteRevision"] {
+        table.remove(field);
+    }
+    std::fs::write(file, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let snapshot = store.snapshot().unwrap().unwrap();
+    let mut workflow = Simulation::new(1).saved.workflow;
+    workflow.quests[0].clear_dependencies = vec![102];
+    super::predict_locked(&mut workflow, &snapshot, &HashSet::from([101, 102]), 101);
+    assert_eq!(workflow.quests[0].status, ChapterClearQuestStatus::Pending);
+    assert_eq!(workflow.skipped_quests, 0);
+}
+
+#[test]
+fn fresh_complete_story_evidence_predicts_only_locked_free_quests_and_retry_reopens() {
+    use crate::chaldea_account::{AccountCatalog, AccountStore, ImportMetadata};
+    let dir = tempfile::tempdir().unwrap();
+    let now = 200_000_000;
+    let snapshot = AccountStore::new(dir.path().into()).import_snapshot(
+        r#"{"cache":{"replaced":{"userGame":[{"userId":1}],"userQuest":[{"questId":101,"clearNum":1},{"questId":102,"clearNum":0}]}}}"#,
+        crate::Server::Cn,
+        ImportMetadata { capture_id: "test".into(), captured_at: now - 86_400_000 },
+        &AccountCatalog::default(),
+    ).unwrap();
+    let main = HashSet::from([101, 102]);
+    let mut saved = Simulation::new(3).saved;
+    saved.workflow.quests[0].clear_dependencies = vec![101];
+    saved.workflow.quests[1].clear_dependencies = vec![102];
+    saved.workflow.quests[2].clear_dependencies = vec![93040402];
+    for case in 0..5 {
+        let mut sample = snapshot.clone();
+        match case {
+            0 => sample.server = crate::Server::Jp,
+            1 => {
+                sample
+                    .sections
+                    .iter_mut()
+                    .find(|s| s.name == "userQuest")
+                    .unwrap()
+                    .complete = false
+            }
+            2 => sample.quests[0].quest_id = 999,
+            3 => {
+                sample
+                    .sections
+                    .iter_mut()
+                    .find(|s| s.name == "userQuest")
+                    .unwrap()
+                    .complete_captured_at = Some(1)
+            }
+            _ => {}
+        }
+        super::predict_locked(
+            &mut saved.workflow,
+            &sample,
+            &main,
+            now + u64::from(case == 4),
+        );
+        assert_eq!(saved.workflow.skipped_quests, 0);
+    }
+    let store = AccountStore::new(dir.path().into());
+    let delta = store.import_snapshot(
+        r#"{"cache":{"updated":{"userGame":[{"userId":1}],"userQuest":[{"questId":102,"clearNum":0}]}}}"#,
+        crate::Server::Cn,
+        ImportMetadata { capture_id: "delta".into(), captured_at: now },
+        &AccountCatalog::default(),
+    ).unwrap();
+    assert_eq!(
+        delta
+            .sections
+            .iter()
+            .find(|s| s.name == "userQuest")
+            .unwrap()
+            .complete_captured_at,
+        Some(now - 86_400_000)
+    );
+    super::predict_locked(&mut saved.workflow, &delta, &main, now + 1);
+    assert_eq!(saved.workflow.skipped_quests, 0);
+    let manual_dir = tempfile::tempdir().unwrap();
+    let manual_store = AccountStore::new(manual_dir.path().into());
+    let manual = crate::packet_capture::manual_import::parse(
+        r#"{"cache":{"replaced":{"userGame":[{"userId":1}],"userQuest":[{"questId":101,"clearNum":1},{"questId":102,"clearNum":0}]}}}"#,
+        crate::Server::Cn,
+    ).unwrap().commit(&manual_store, &crate::packet_capture::HistoryStore::new(manual_dir.path().join("history")), &AccountCatalog::default(), None, now).unwrap().snapshot.unwrap();
+    assert!(!manual.source.captured_at_trusted);
+    super::predict_locked(&mut saved.workflow, &manual, &main, now);
+    assert_eq!(saved.workflow.skipped_quests, 0);
+    let after_delta = manual_store.import_snapshot(
+        r#"{"cache":{"updated":{"userGame":[{"userId":1}],"userQuest":[{"questId":102,"clearNum":0}]}}}"#,
+        crate::Server::Cn,
+        ImportMetadata { capture_id: "new".into(), captured_at: now + 1 },
+        &AccountCatalog::default(),
+    ).unwrap();
+    assert!(after_delta.source.captured_at_trusted);
+    let reloaded = manual_store.snapshot().unwrap().unwrap();
+    assert!(reloaded
+        .sections
+        .iter()
+        .find(|s| s.name == "userQuest")
+        .unwrap()
+        .complete_captured_at
+        .is_none());
+    super::predict_locked(&mut saved.workflow, &reloaded, &main, now + 1);
+    assert_eq!(saved.workflow.skipped_quests, 0);
+    super::predict_locked(&mut saved.workflow, &snapshot, &main, now);
+    assert_eq!(saved.workflow.skipped_quests, 1);
+    assert_eq!(
+        saved.workflow.quests[1].skip_reason,
+        Some(ChapterClearSkipReason::Locked)
+    );
+    assert!(saved.workflow.quests[1].message.contains("本地账号快照"));
+    saved.workflow.stage = ChapterClearStage::Completed;
+    assert_eq!(prepare_retry_skipped(&mut saved).unwrap(), 1);
+    assert_eq!(
+        saved.workflow.quests[1].status,
+        ChapterClearQuestStatus::Pending
+    );
+    assert_eq!(saved.workflow.quests[1].skip_reason, None);
+}

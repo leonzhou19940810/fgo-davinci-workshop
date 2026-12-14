@@ -11,6 +11,7 @@ export interface BondQuote {
   portrait: number[];
 }
 export interface BondWorkflow {
+  executing?: boolean;
   id: string;
   phase: BondPhase;
   servant: string;

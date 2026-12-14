@@ -309,6 +309,18 @@ class ScrcpyStream:
             return None, None
         return image, meta
 
+    def get_probe_snapshot(self, after_frame_id: Optional[int], wait: float):
+        """Read one live BGR snapshot, accepting a static display after the wait."""
+        if not self.is_stream_live():
+            return None, None, False
+        # Frame ids start at one. Waiting for id > 0 also covers stream warmup.
+        image, meta = self.wait_for_new_snapshot(after_frame_id or 0, max(0.0, wait))
+        if image is None and after_frame_id is not None and self.is_stream_live():
+            image, meta = self.get_latest_snapshot()
+        if not self.is_stream_live():
+            return None, None, False
+        return image, meta, True
+
     def wait_for_frame(self, timeout: float = 5.0, *, check_server: bool = False) -> Optional[np.ndarray]:
         """Block until at least one frame has been decoded or ``timeout`` s pass."""
         deadline = time.monotonic() + timeout

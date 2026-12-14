@@ -539,19 +539,55 @@ pub(crate) struct ZeroApQueuePreset {
     pub chapters: Vec<ZeroApQueuePresetChapter>,
 }
 
+impl Guide {
+    fn main_quest_ids(&self) -> std::collections::HashSet<u32> {
+        self.quests
+            .iter()
+            .filter(|q| q.kind == "main")
+            .map(|q| q.id)
+            .collect()
+    }
+
+    // The topological sort only needs edges within each chapter. Restore known
+    // story edges from the same pack for the public plan and initial preflight.
+    fn retain_story_dependencies(&self, plans: &mut [ChapterClearPlan]) {
+        let main = self.main_quest_ids();
+        let rows: HashMap<_, _> = self.quests.iter().map(|q| (q.id, q)).collect();
+        for quest in plans.iter_mut().flat_map(|p| &mut p.quests) {
+            if let Some(row) = rows.get(&quest.quest_id) {
+                quest.clear_dependencies.extend(
+                    row.clear_dependencies
+                        .iter()
+                        .filter(|id| main.contains(id))
+                        .copied(),
+                );
+            }
+        }
+    }
+}
+
+impl QuestGuideCache {
+    pub(crate) async fn main_quest_ids(&self) -> std::collections::HashSet<u32> {
+        self.inner
+            .lock()
+            .await
+            .as_ref()
+            .map(Guide::main_quest_ids)
+            .unwrap_or_default()
+    }
+}
+
 pub(crate) async fn load_cn_chapter_clear_plan(
     app: &crate::ProfileApp,
     cache: &QuestGuideCache,
     chapter_id: u32,
 ) -> Result<ChapterClearPlan, String> {
     ensure_clear_catalog(app, cache, false).await?;
-    cache
-        .inner
-        .lock()
-        .await
-        .as_ref()
-        .ok_or("关卡目录未加载")?
-        .clear_plan(chapter_id)
+    let guard = cache.inner.lock().await;
+    let guide = guard.as_ref().ok_or("关卡目录未加载")?;
+    let mut plan = guide.clear_plan(chapter_id)?;
+    guide.retain_story_dependencies(std::slice::from_mut(&mut plan));
+    Ok(plan)
 }
 
 pub(crate) async fn load_cn_chapter_clear_queue_plans(
@@ -560,13 +596,11 @@ pub(crate) async fn load_cn_chapter_clear_queue_plans(
     chapter_ids: &[u32],
 ) -> Result<Vec<ChapterClearPlan>, String> {
     ensure_clear_catalog(app, cache, false).await?;
-    cache
-        .inner
-        .lock()
-        .await
-        .as_ref()
-        .ok_or("关卡目录未加载")?
-        .clear_queue_plans(chapter_ids)
+    let guard = cache.inner.lock().await;
+    let guide = guard.as_ref().ok_or("关卡目录未加载")?;
+    let mut plan = guide.clear_queue_plans(chapter_ids)?;
+    guide.retain_story_dependencies(&mut plan);
+    Ok(plan)
 }
 
 #[tauri::command]
@@ -670,3 +704,44 @@ mod search;
 use search::*;
 mod chapters;
 use chapters::*;
+
+pub(crate) async fn bond_quest_labels(
+    app: &crate::ProfileApp,
+    cache: &QuestGuideCache,
+    keyword: &str,
+) -> Result<Vec<(u32, String)>, String> {
+    pack::ensure_loaded_guide(app, cache, false, 1).await?;
+    let guard = cache.inner.lock().await;
+    let guide = guard.as_ref().ok_or("关卡目录未加载")?;
+    Ok(guide
+        .quests
+        .iter()
+        .filter_map(|q| {
+            crate::bond_team_autofill::bond_tables::quest_bond(q.id)?;
+            let label = format!("{} · {} · {}", q.war.replace('\n', " "), q.spot, q.name);
+            (label.contains(keyword) || q.id.to_string().contains(keyword)).then_some((q.id, label))
+        })
+        .collect())
+}
+
+#[cfg(test)]
+#[test]
+fn bundled_free_plan_keeps_confirmed_story_dependencies_and_legacy_json() {
+    let data = include_bytes!("../../resources/data-pack/cn-v1.json.gz");
+    let guide: Guide = serde_json::from_reader(flate2::read::GzDecoder::new(&data[..])).unwrap();
+    let mut plans = guide.clear_queue_plans(&[100, 301]).unwrap();
+    guide.retain_story_dependencies(&mut plans);
+    let q = plans
+        .iter()
+        .flat_map(|plan| &plan.quests)
+        .find(|q| q.quest_id == 93000001)
+        .unwrap();
+    assert_eq!(q.clear_dependencies, [1000001]);
+    let mut legacy = serde_json::to_value(q).unwrap();
+    assert_eq!(legacy["clearDependencies"], serde_json::json!([1000001]));
+    legacy.as_object_mut().unwrap().remove("clearDependencies");
+    assert!(serde_json::from_value::<ChapterClearQuest>(legacy)
+        .unwrap()
+        .clear_dependencies
+        .is_empty());
+}

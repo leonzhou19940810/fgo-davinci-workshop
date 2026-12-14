@@ -380,7 +380,7 @@ pub(crate) fn tap_and_refresh(
     wait_ms: u64,
 ) -> Result<(), String> {
     cancel.check()?;
-    crate::touch::tap_humanized(device, size, point)?;
+    crate::touch::tap_humanized_with_cv(device, cv, size, point)?;
     if wait_ms > 0 {
         cancel.wait(Duration::from_millis(wait_ms));
     }

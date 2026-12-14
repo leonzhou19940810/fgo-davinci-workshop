@@ -395,7 +395,22 @@ fn settle_swipe_script_propagates_mid_move_failure_and_still_releases_touch() {
 }
 
 #[test]
-fn motionevent_unsupported_classifier_only_matches_missing_command_errors() {
+fn motionevent_unavailable_falls_back_unless_transport_failed() {
+    for denial in [
+        "java.lang.SecurityException",
+        "requires INJECT_EVENTS permission",
+    ] {
+        assert!(is_motionevent_unsupported(denial));
+        for error in [
+            "device offline",
+            "not found",
+            "unauthorized",
+            "protocol fault",
+            "closed",
+        ] {
+            assert!(!is_motionevent_unsupported(&format!("{denial}: {error}")));
+        }
+    }
     assert!(is_motionevent_unsupported(
         "adb swipe_with_settle exited with: exit status: 1 (Error: Unknown command 'motionevent')"
     ));

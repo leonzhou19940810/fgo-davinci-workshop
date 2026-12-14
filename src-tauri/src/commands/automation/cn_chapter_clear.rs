@@ -390,6 +390,68 @@ pub(crate) fn get_cn_chapter_clear_workflow(
     load(&app, &mut state)?;
     Ok(state.live_view(&app))
 }
+async fn preflight_free_queue(app: &crate::ProfileApp, cache: &QuestGuideCache, saved: &mut Saved) {
+    let Ok(Some(snapshot)) = app
+        .state::<crate::chaldea_account::AccountStore>()
+        .snapshot()
+    else {
+        return;
+    };
+    predict_locked(
+        &mut saved.workflow,
+        &snapshot,
+        &cache.main_quest_ids().await,
+        chrono::Utc::now().timestamp_millis() as u64,
+    );
+}
+
+fn predict_locked(
+    workflow: &mut ChapterClearWorkflow,
+    snapshot: &crate::chaldea_account::AccountSnapshot,
+    main: &std::collections::HashSet<u32>,
+    now: u64,
+) {
+    use std::collections::HashSet;
+    let fresh = |time| now.checked_sub(time).is_some_and(|age| age <= 86_400_000);
+    if snapshot.server != Server::Cn
+        || !snapshot.source.captured_at_trusted
+        || !snapshot.sections.iter().any(|s| {
+            s.name == "userQuest"
+                && s.complete
+                && s.trusted_timestamp
+                && s.complete_captured_at.is_some_and(fresh)
+        })
+    {
+        return;
+    }
+    let cleared: HashSet<_> = snapshot
+        .quests
+        .iter()
+        .filter(|q| q.clear_count.is_some_and(|n| n > 0))
+        .map(|q| q.quest_id)
+        .collect();
+    if cleared.is_disjoint(main) {
+        return;
+    }
+    let queued: HashSet<_> = workflow.quests.iter().map(|q| q.quest_id).collect();
+    for quest in &mut workflow.quests {
+        if quest.status == ChapterClearQuestStatus::Pending
+            && !cleared.contains(&quest.quest_id)
+            && quest
+                .clear_dependencies
+                .iter()
+                .any(|id| !queued.contains(id) && main.contains(id) && !cleared.contains(id))
+        {
+            quest.status = ChapterClearQuestStatus::Skipped;
+            quest.skip_reason = Some(ChapterClearSkipReason::Locked);
+            quest.message =
+                "本地账号快照显示前置主线尚未通关，已预判跳过；推进主线后可点重试已跳过关卡核对"
+                    .into();
+        }
+    }
+    refresh_counts(workflow);
+}
+
 #[tauri::command]
 pub(crate) async fn start_cn_chapter_clear_workflow(
     app: crate::ProfileApp,
@@ -417,7 +479,8 @@ pub(crate) async fn start_cn_chapter_clear_workflow(
             .await
             .ok_or("未确定目标 ADB 设备（可能未连接或存在多台未选定设备），请先在右上角选择设备后再开始")?,
     );
-    let saved = new_saved(config, plan, serial);
+    let mut saved = new_saved(config, plan, serial);
+    preflight_free_queue(&app, &cache, &mut saved).await;
     let workflow = saved.workflow.clone();
     let generation = {
         let store = app.state::<ChapterClearWorkflowStore>();
@@ -481,7 +544,8 @@ pub(crate) async fn start_cn_chapter_clear_queue_workflow(
     } else {
         ledger::load_claimed_for_app(&app, serial.as_deref())
     };
-    let saved = new_free_queue_saved(config, plans, serial, &claimed, ignore)?;
+    let mut saved = new_free_queue_saved(config, plans, serial, &claimed, ignore)?;
+    preflight_free_queue(&app, &cache, &mut saved).await;
     let workflow = saved.workflow.clone();
     let generation = {
         let store = app.state::<ChapterClearWorkflowStore>();
@@ -529,8 +593,11 @@ pub(crate) fn retry_skipped_cn_chapter_clear_workflow(
             .clone()
             .filter(|s| s.workflow.id == workflow_id)
             .ok_or("章节清理已变化")?;
-        if saved.workflow.mode != ChapterClearMode::FreeQueue {
-            return Err("仅多章首通队列支持重试跳过关卡".into());
+        if !matches!(
+            saved.workflow.mode,
+            ChapterClearMode::Free | ChapterClearMode::FreeQueue
+        ) {
+            return Err("仅自由关首通清理支持重试跳过关卡".into());
         }
         if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn
             || app

@@ -1365,6 +1365,52 @@ def _with_frame(cmd: dict, fn, error_payload=None) -> dict:
     return fn(img)
 
 
+def _sample_skill_state(cmd: dict) -> dict:
+    if stream is None:
+        return {"ok": False, "streamAlive": False, "error": "stream not started"}
+    after = cmd.get("afterFrameId")
+    after = int(after) if after is not None else None
+    img, meta, alive = stream.get_probe_snapshot(after, float(cmd.get("waitSeconds", 0.06)))
+    if not alive:
+        return {"ok": False, "streamAlive": False, "error": "scrcpy stream is dead"}
+    if img is None or meta is None:
+        return {"ok": False, "streamAlive": True, "error": "no frame available yet"}
+
+    menu = _find_element_by_name(img, cmd["menuScreen"], cmd["menuElement"])
+    if menu.get("error"):
+        return {"ok": False, "streamAlive": True, "error": menu["error"]}
+    core = _read_region_luma(img, {"x": 0.1, "y": 0.1, "w": 0.8, "h": 0.8})
+    slot = _read_region_luma(img, cmd["slotRegion"]) if cmd.get("slotRegion") else None
+    dialog = _probe_skill_use_dialog(
+        img, cmd["dialogTemplate"], cmd["dialogRegion"],
+        float(cmd["dialogThreshold"]), cmd["confirmRegion"],
+    )
+    if not stream.is_stream_live():
+        return {"ok": False, "streamAlive": False, "error": "scrcpy stream is dead"}
+    return {
+        "ok": True, "streamAlive": True, "frameId": meta["frameId"],
+        "staticFrame": after is not None and meta["frameId"] <= after,
+        "coreLuma": core["meanLuma"], "menuFound": menu["found"],
+        "slotLuma": slot["meanLuma"] if slot and slot["ok"] else None,
+        "dialogProbe": dialog,
+    }
+
+
+def _probe_battle_ready(cmd: dict) -> dict:
+    if not cmd.get("imagePath") and (stream is None or not stream.is_stream_live()):
+        return {"ok": False, "streamAlive": False, "error": "scrcpy stream is dead"}
+
+    def probe(img):
+        attack = _find_element_by_name(img, "Battle", "attack_button")
+        menu = _find_element_by_name(img, "Battle", "battle_action_menu")
+        error = attack.get("error") or menu.get("error")
+        if error:
+            return {"ok": False, "error": error}
+        return {"ok": True, "attackFound": attack["found"], "menuFound": menu["found"]}
+
+    return _with_frame(cmd, probe, {"ok": False})
+
+
 def _handle_detect(cmd: dict) -> dict:
     img, err = _load_frame(cmd)
     metadata = None
@@ -1630,6 +1676,8 @@ def _dispatch_command_inner(action: Optional[str], cmd: dict) -> dict:
             ),
             {"ok": False, "selected": False, "brightCount": 0, "sampleLumas": []},
         ),
+        "sample_skill_state": _sample_skill_state,
+        "probe_battle_ready": _probe_battle_ready,
         "probe_skill_use_dialog": lambda c: _with_frame(
             c,
             lambda img: _probe_skill_use_dialog(

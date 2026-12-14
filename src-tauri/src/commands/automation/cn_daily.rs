@@ -406,7 +406,7 @@ fn navigate(
             }
             .ok_or("未识别返回强化菜单的按钮")?;
             cancel.check()?;
-            crate::touch::tap_humanized(&device, (w, h), point)?;
+            crate::touch::tap_humanized_with_cv(&device, &cv, (w, h), point)?;
             tapped = Some(menu);
             need_fresh = true;
             cancel.wait(Duration::from_millis(900));
@@ -432,7 +432,7 @@ fn navigate(
                             return Err("游戏中的 AP 与定位结果不一致，请重新定位关卡".into());
                         }
                         cancel.check()?;
-                        crate::touch::tap_humanized(&device, (w, h), point)?;
+                        crate::touch::tap_humanized_with_cv(&device, &cv, (w, h), point)?;
                         let deadline = std::time::Instant::now() + Duration::from_secs(10);
                         while std::time::Instant::now() < deadline {
                             cancel.wait(Duration::from_millis(400));
@@ -483,7 +483,7 @@ fn navigate(
             };
             if let Some(point) = find(&mut cv, "DailyQuestMenu", key)? {
                 cancel.check()?;
-                crate::touch::tap_humanized(&device, (w, h), point)?;
+                crate::touch::tap_humanized_with_cv(&device, &cv, (w, h), point)?;
                 tapped = Some(menu);
                 need_fresh = true;
                 cancel.wait(Duration::from_millis(900));
@@ -504,7 +504,7 @@ fn navigate(
         } else {
             (bottom, top)
         };
-        crate::touch::swipe_settled(&device, (w, h), from, to, 380, 240)?;
+        crate::touch::swipe_settled_with_cv(&device, &cv, (w, h), from, to, 380, 240)?;
         need_fresh = true;
         cancel.wait(Duration::from_millis(700));
     }

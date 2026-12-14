@@ -85,13 +85,7 @@ pub fn build(
     app: &crate::ProfileApp,
     screen_size: (u32, u32),
 ) -> Box<dyn TouchBackend> {
-    let backend = match sidecar.scrcpy_control(adb) {
-        Some(control) => {
-            let inner = Box::new(scrcpy::ScrcpyTouchBackend::new(control, screen_size));
-            Box::new(HumanizedTouch::new(inner, screen_size)) as Box<dyn TouchBackend>
-        }
-        None => build_adb_input(adb, screen_size),
-    };
+    let backend = build_with_cv(adb, sidecar, screen_size);
     let message = format!("[touch] backend selected: {}", backend.name());
     eprintln!("{message}");
     crate::operation_log::emit_debug(app, crate::operation_log::DebugSource::App, message);
@@ -103,28 +97,40 @@ pub(crate) fn build_adb_input(adb: &Adb, screen_size: (u32, u32)) -> Box<dyn Tou
     Box::new(HumanizedTouch::new(inner, screen_size))
 }
 
-/// Perform a humanized tap with jitter and edge clamping routed through the
-/// unified `HumanizedTouch<AdbInputBackend>` touch wrapper.
-pub(crate) fn tap_humanized(
+pub(crate) fn build_with_cv(
     adb: &Adb,
+    sidecar: &crate::screen::SidecarClient,
+    screen_size: (u32, u32),
+) -> Box<dyn TouchBackend> {
+    match sidecar.scrcpy_control(adb) {
+        Some(control) => {
+            let inner = Box::new(scrcpy::ScrcpyTouchBackend::new(control, screen_size));
+            Box::new(HumanizedTouch::new(inner, screen_size)) as Box<dyn TouchBackend>
+        }
+        None => build_adb_input(adb, screen_size),
+    }
+}
+
+pub(crate) fn tap_humanized_with_cv(
+    adb: &Adb,
+    cv: &crate::screen::SidecarClient,
     screen_size: (u32, u32),
     point: crate::screen::Point,
 ) -> Result<(), String> {
     let (x, y) = point.to_physical(screen_size.0, screen_size.1);
-    build_adb_input(adb, screen_size).tap(x, y)
+    build_with_cv(adb, cv, screen_size).tap(x, y)
 }
 
-/// Perform a humanized, zero-inertia settle swipe routed through the unified
-/// `HumanizedTouch<AdbInputBackend>` touch wrapper.
-pub(crate) fn swipe_settled(
+pub(crate) fn swipe_settled_with_cv(
     adb: &Adb,
+    cv: &crate::screen::SidecarClient,
     screen_size: (u32, u32),
     from: (u32, u32),
     to: (u32, u32),
     swipe_ms: u32,
     settle_ms: u32,
 ) -> Result<(), String> {
-    build_adb_input(adb, screen_size).swipe_with_settle(from, to, swipe_ms, settle_ms)
+    build_with_cv(adb, cv, screen_size).swipe_with_settle(from, to, swipe_ms, settle_ms)
 }
 
 /// Applies the product-wide touch policy once, at the lowest shared layer.

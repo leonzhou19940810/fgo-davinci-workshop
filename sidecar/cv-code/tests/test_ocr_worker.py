@@ -354,7 +354,7 @@ def test_command_budget_bounds_cumulative_multi_row_ocr_calls(monkeypatch) -> No
 
     monkeypatch.setattr(ocr_client_module, "_WorkerProcess", SixRowSlowWorker)
     client = OcrWorkerClient("CN")
-    with pytest.raises(RuntimeError, match="OCR worker failed after retry"):
+    with pytest.raises(RuntimeError, match=r"OCR worker failed after retry: .*50s total budget .*50.000s elapsed"):
         with ocr_client_module.ocr_command_budget():
             for _ in range(6):
                 client(np.zeros((2, 2, 3), dtype=np.uint8))

@@ -84,7 +84,11 @@ export function useDebugSupportRecognition({
           craftEssenceId: supportCraftEssenceId,
           grandCraftEssenceIds: supportGrandCraftEssenceIds,
           craftEssenceMlbRequired: supportCraftEssenceMlbRequired,
-          grandCraftEssenceMlbRequired: supportGrandCraftEssenceMlbRequired,
+          grandCraftEssenceMlbRequired: [
+            supportGrandCraftEssenceMlbRequired[0],
+            false,
+            supportGrandCraftEssenceMlbRequired[2],
+          ],
           grandBondCeMode: supportGrandBondCeMode,
           supportGrandMode: supportScoreGrandMode,
           supportStarMapScoreMin,

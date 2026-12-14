@@ -22,6 +22,7 @@ import numpy as np
 
 from .cn_free_quest import _template
 from .host.io import read_image
+from .ocr_client import ocr_budget_remaining
 from .interlude import (
     _FORMATION_RESTRICTION,
     _FORMATION_MATCH_THRESHOLD,
@@ -271,15 +272,48 @@ def _parse_ap(
     text_recognizer: Callable[[list[np.ndarray]], tuple] | None = None,
     is_free_quest: bool = False,
 ) -> int | None:
-    return _parse_ap_result(
-        image,
-        fragments,
-        raw_fragments,
-        row_top,
-        recognize,
-        text_recognizer,
-        is_free_quest=is_free_quest,
-    )[0]
+    # A retry skipped for lack of time is unknown evidence, not an empty
+    # digit crop that can be corroborated by the discount ribbon.
+    budget_exhausted = False
+
+    def check_budget():
+        nonlocal budget_exhausted
+        remaining = ocr_budget_remaining()
+        if budget_exhausted or (remaining is not None and remaining < 4.0):
+            budget_exhausted = True
+            raise TimeoutError("insufficient OCR command budget for AP verification")
+
+    def retry(img, area):
+        check_budget()
+        return recognize(img, area)
+
+    def recognize_digit(crops):
+        nonlocal budget_exhausted
+        check_budget()
+        try:
+            return text_recognizer(crops)
+        except (TimeoutError, RuntimeError) as exc:
+            budget_exhausted = isinstance(exc, TimeoutError) or isinstance(exc.__cause__, TimeoutError)
+            raise
+
+    try:
+        ap, _ = _parse_ap_result(
+            image,
+            fragments,
+            raw_fragments,
+            row_top,
+            retry,
+            recognize_digit if text_recognizer is not None else None,
+            is_free_quest=is_free_quest,
+        )
+        # The direct digit reader catches recognizer errors internally.
+        return None if budget_exhausted else ap
+    except TimeoutError:
+        return None
+    except RuntimeError as exc:
+        if isinstance(exc.__cause__, TimeoutError):
+            return None
+        raise
 
 
 def _parse_ap_result(
@@ -755,24 +789,36 @@ def read_cn_story_list(
     anchors = _discover_arrow_rows(img)
     rows: list[dict] = []
 
+    all_fragments = []
+    row_only = False
+    if anchors:
+        all_fragments = recognize(
+            img, {"x": 0.47, "y": 0.0, "w": 0.53, "h": 1.0}
+        ).get("fragments", [])
+        # Standalone callers may supply a row-only recognizer. The live
+        # command always has a shared budget and never re-scans empty pages.
+        row_only = not all_fragments and ocr_budget_remaining() is None
+        if row_only:
+            all_fragments = []
+            for _, arrow_y in anchors:
+                top = arrow_y - 120
+                all_fragments.extend(recognize(img, {
+                    "x": 0.485, "y": top / _REF_HEIGHT, "w": 0.48,
+                    "h": min(245, _REF_HEIGHT - top) / _REF_HEIGHT,
+                }).get("fragments", []))
+            all_fragments.extend(recognize(
+                img, {"x": 0.47, "y": 0.0, "w": 0.53, "h": 0.12}
+            ).get("fragments", []))
+
     for base_x, arrow_y in anchors:
         row_top = arrow_y - 120
         progress, total, has_infinity = _read_progress_strip(img, base_x, arrow_y)
-        region = {
-            "x": 0.485,
-            "y": row_top / _REF_HEIGHT,
-            "w": 0.48,
-            "h": min(245, _REF_HEIGHT - row_top) / _REF_HEIGHT,
-        }
-        raw_fragments = recognize(img, region).get("fragments", [])
-        confident = [
-            f
-            for f in raw_fragments
-            if f.get("ocrConfidence", 0) >= 0.88
-            and row_top
-            <= (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT
+        raw_fragments = [
+            f for f in all_fragments
+            if row_top <= (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT
             <= row_top + 245
         ]
+        confident = [f for f in raw_fragments if f.get("ocrConfidence", 0) >= 0.88]
 
         title = _extract_title(confident, row_top)
         is_free_quest = _detect_free_quest(confident, row_top, has_infinity)
@@ -826,15 +872,25 @@ def read_cn_story_list(
         else:
             cleared = None
 
-        ap = _parse_ap(
-            img,
-            confident,
-            raw_fragments,
-            row_top,
-            recognize,
-            text_recognizer,
-            is_free_quest=is_free_quest,
+        # A title alone is not cost evidence. Do not run a detector again
+        # on each row whose cost box was absent from the full-page result.
+        has_cost_hint = any(
+            row_top + 60 <= (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT
+            <= row_top + 185
+            and ("AP" in _normalize_ap_token(f["text"]) or "失败时无消耗" in _key(f["text"]))
+            for f in raw_fragments
         )
+        ap = None
+        if has_cost_hint or (row_only and raw_fragments):
+            ap = _parse_ap(
+                img,
+                confident,
+                raw_fragments,
+                row_top,
+                recognize,
+                text_recognizer,
+                is_free_quest=is_free_quest,
+            )
 
         evidence_parts: list[str] = []
         if is_free_quest:
@@ -880,13 +936,9 @@ def read_cn_story_list(
 
     chapter_header = ""
     if rows:
-        header_frags = recognize(
-            img,
-            {"x": 0.47, "y": 0.0, "w": 0.53, "h": 0.12},
-        ).get("fragments", [])
         chapter_header = " ".join(
             str(f.get("text", "")).strip()
-            for f in header_frags
+            for f in all_fragments
             if f.get("ocrConfidence", 0) >= 0.85
             and (f["region"]["y"] + f["region"]["h"] / 2) <= 0.12
             and str(f.get("text", "")).strip()

@@ -281,7 +281,7 @@ export function ChapterClearPanel({
     return sum + (ch?.questCount ?? 0);
   }, 0);
   const hasQueueSelection = selectedQueueIds.length > 0;
-  const retryableSkippedCount = selectedWorkflowMode === "freeQueue" && selectedWorkflow
+  const retryableSkippedCount = (selectedWorkflowMode === "free" || selectedWorkflowMode === "freeQueue") && selectedWorkflow
     ? selectedWorkflow.quests.filter(
       q => q.status === "skipped"
         && (q.skipReason === "notZeroAp" || q.skipReason === "locked" || q.skipReason === "chapterNotFound"),

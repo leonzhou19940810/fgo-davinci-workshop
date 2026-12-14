@@ -1,5 +1,6 @@
+import { BondCalculatorView, type CalculatorProps } from "./BondCalculatorView";
 import { useMemo, useState } from "react";
-import { Badge, Flex, Switch, Tabs, Text, TextField } from "@radix-ui/themes";
+import { Badge, Flex, SegmentedControl, Switch, Tabs, Text, TextField } from "@radix-ui/themes";
 import { MagnifyingGlassIcon } from "@radix-ui/react-icons";
 import type { ChaldeaAccountSnapshot, ChaldeaOwnedCard } from "../../types/chaldeaAccount";
 import { accountTime } from "./format";
@@ -73,8 +74,9 @@ function groupMaterialCards(cards: ChaldeaOwnedCard[], kind: "ember" | "statusUp
   return Array.from(byId.values()).sort((a, b) => (b.held + b.storage) - (a.held + a.storage) || b.svtId - a.svtId);
 }
 
-export function ChaldeaAccountView({ snapshot }: { snapshot: ChaldeaAccountSnapshot }) {
-  const [tab, setTab] = useState("servants");
+export function ChaldeaAccountView({ snapshot, initialCalculator, ...calculatorProps }: CalculatorProps & { snapshot: ChaldeaAccountSnapshot; initialCalculator?: boolean }) {
+  const [tab, setTab] = useState(initialCalculator ? "bond" : "servants");
+  const [bondTab, setBondTab] = useState(initialCalculator ? "calculator" : "overview");
   const [query, setQuery] = useState("");
   const [onlyDreamfireCandidates, setOnlyDreamfireCandidates] = useState(false);
 
@@ -133,6 +135,11 @@ export function ChaldeaAccountView({ snapshot }: { snapshot: ChaldeaAccountSnaps
     <Tabs.Root value={tab} onValueChange={setTab} className="chaldea-domains">
       <Tabs.List aria-label="账号数据分类">{visibleTabs.map(([key, label]) => <Tabs.Trigger key={key} value={key} aria-label={label}>{label}</Tabs.Trigger>)}</Tabs.List>
       <Tabs.Content value={tab}>
+      {tab === "bond" && <SegmentedControl.Root mt="3" value={bondTab} onValueChange={setBondTab} aria-label="羁绊工具">
+        <SegmentedControl.Item value="overview">羁绊总览</SegmentedControl.Item>
+        <SegmentedControl.Item value="calculator">羁绊计算器</SegmentedControl.Item>
+      </SegmentedControl.Root>}
+      {tab === "bond" && bondTab === "calculator" ? <BondCalculatorView key={snapshot.revision} {...calculatorProps} /> : <>
       <Flex gap="3" align="center" my="3" wrap="wrap" className="chaldea-list-toolbar">
         <TextField.Root aria-label="搜索账号数据" placeholder="搜索名称、标准 ID 或持有实例" value={query} onChange={event => setQuery(event.target.value)}><TextField.Slot><MagnifyingGlassIcon /></TextField.Slot></TextField.Root>
         {tab === "bond" && (
@@ -171,6 +178,7 @@ export function ChaldeaAccountView({ snapshot }: { snapshot: ChaldeaAccountSnaps
           : tab === "grand" ? <table className="chaldea-table"><thead><tr><th>冠位从者</th><th>等级 / 宝具</th><th>技能</th><th>礼装</th></tr></thead><tbody>{grand.map(item => <tr key={item.graphId}><td>{nameOf(item.svtId)}<small>冠位 ID {item.graphId}</small></td><td>{amount(item.level)} / {amount(item.npLevel)}</td><td>{item.skillLevels.map(amount).join(" / ")}</td><td>{item.equipment.map((ce, index) => <small key={index}>{index + 1} · {ce?.svtId == null ? "未知" : nameOf(ce.svtId)}{ce && ` · Lv. ${amount(ce.level)}`}</small>)}</td></tr>)}</tbody></table>
           : <Cards cards={cards} snapshot={snapshot} essence={tab === "essences"} unknown={tab === "unknown"} />}
       </div>
+      </>}
       </Tabs.Content>
     </Tabs.Root>
     <details className="chaldea-coverage"><summary>数据覆盖与未知项</summary><Text as="p" size="1" color="gray">未出现在本次响应中的分域保留原记录；未知字段不当作 0。</Text>

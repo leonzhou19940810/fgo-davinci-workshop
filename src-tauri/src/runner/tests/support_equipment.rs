@@ -122,6 +122,24 @@ fn mismatch_from_ce_result_plain_mismatch_no_score_details_in_reason() {
 }
 
 #[test]
+fn grand_ce_artwork_failure_takes_precedence_over_mlb_icon() {
+    for (score, expected) in [
+        (-0.07, "冠位礼装 1 不匹配"),
+        (0.88, "冠位礼装 1 满破图标不匹配"),
+    ] {
+        let mut result = ce_result();
+        result.score = score;
+        result.full_gate_passed = score >= 0.70;
+        result.icon_checks = vec![icon_check("mlb", 0.54, 0.70, false)];
+        assert_reason_and_debug(
+            &mismatch("冠位礼装 1", 0.70, result),
+            expected,
+            &["满破图标"],
+        );
+    }
+}
+
+#[test]
 fn mismatch_from_ce_result_icon_mismatch_names_icon_kind() {
     let mut result = ce_result();
     result.score = 0.85;

@@ -166,6 +166,7 @@ pub(super) fn portable_entry(input: &Value) -> Result<Value, String> {
         "activityQuest",
         "stormPodRestock",
         "bondRotation",
+        "autoDreamfire",
         "ownedGrand",
         "apRecoveryItems",
         "apRecoveryLimits",
@@ -435,6 +436,15 @@ impl<'de> Deserialize<'de> for StrictValue {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn auto_dreamfire_is_never_portable_or_accepted_from_the_wire() {
+        let entry = json!({"project":{"name":"测试","slots":[],
+            "autoDreamfire":{"enabled":true,"whitelistServantIds":[7]}}});
+        let clean = portable_entry(&entry).unwrap();
+        assert!(clean["project"].get("autoDreamfire").is_none());
+        assert!(unpack(json!({"p":{"n":"测试","autoDreamfire":{"enabled":true}}})).is_err());
+    }
 
     #[test]
     fn v1_dictionary_and_defaults_match_protocol_fixtures() {

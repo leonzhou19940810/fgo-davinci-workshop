@@ -1,53 +1,127 @@
 import { useEffect, useState } from "react";
-import { Box, Button, Flex, Select, Switch, Text, TextField } from "@radix-ui/themes";
+import { Box, Button, Checkbox, Flex, Select, Switch, Text, TextField } from "@radix-ui/themes";
 import { ArrowDownIcon, ArrowUpIcon, Cross2Icon } from "@radix-ui/react-icons";
 import { invoke } from "../../tauri";
 import { SectionHeading } from "../../components/common/SectionHeading";
-import type { Project } from "../../types/project";
+import type { AutoDreamfireSettings, Project } from "../../types/project";
 import type { BattleMaintenanceSettings as Settings } from "../../types/battleMaintenance";
 
-export function BattleMaintenanceSettings({ project, disabled, onUpdate, onSavingChange }: {
+export function BattleMaintenanceSettings({ project, disabled, onUpdate, onProjectSaved, onSavingChange }: {
   project: Project;
   disabled: boolean;
   onUpdate: (project: Project) => Promise<void>;
+  onProjectSaved?: (project: Project) => void;
   onSavingChange?: (saving: boolean) => void;
 }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [search, setSearch] = useState("");
+  const [custom, setCustom] = useState(false);
+  const [notice, setNotice] = useState("");
   useEffect(() => {
     let live = true;
-    setSettings(null); setError("");
+    setSettings(null); setError(""); setCustom(false); setNotice("");
     void invoke<Settings>("get_battle_maintenance_settings", { projectId: project.id })
       .then(value => { if (live) setSettings(value); })
       .catch(e => { if (live) setError(String(e)); });
     return () => { live = false; };
   }, [project.id]);
   const blocked = disabled || saving;
-  async function save(next: Settings) {
-    setSaving(true); onSavingChange?.(true); setError("");
+  async function save(update: () => Promise<Partial<Project>>) {
+    setSaving(true); onSavingChange?.(true); setError(""); setNotice("");
     try {
-      await onUpdate({ ...project, bondRotation: next.rotation });
+      const changes = await update();
+      if (!Object.keys(changes).length) return;
+      await onUpdate({ ...project, ...changes });
       setSettings(await invoke<Settings>("get_battle_maintenance_settings", { projectId: project.id }));
     } catch (e) { setError(String(e)); }
     finally { setSaving(false); onSavingChange?.(false); }
   }
-  function setCandidates(slotId: string, candidates: number[]) {
-    if (!settings) return;
-    const slots = settings.rotation.slots.filter(slot => slot.slotId !== slotId);
-    if (candidates.length) slots.push({ slotId, candidates });
-    void save({ ...settings, rotation: { ...settings.rotation, slots } });
+  async function changeCandidates(slotId: string, intent:
+    { strategy: "efficiency"; limit: number } | { candidateIds: number[] } |
+    { edit: { moveUp: number } | { moveDown: number } | { remove: number } }
+  ) {
+    setSaving(true); onSavingChange?.(true); setError(""); setNotice("");
+    try {
+      const saved = await invoke<Project>("apply_suggested_bond_rotation_candidates", {
+        projectId: project.id, slotId, ...intent,
+      });
+      onProjectSaved?.(saved);
+      if ("strategy" in intent) {
+        const count = saved.bondRotation?.slots.find(s => s.slotId === slotId)?.candidates.length ?? 0;
+        setNotice("推荐后共 " + count + " 名候补。");
+      }
+      setSettings(await invoke<Settings>("get_battle_maintenance_settings", { projectId: project.id }));
+    } catch (e) { setError(String(e)); }
+    finally { setSaving(false); onSavingChange?.(false); }
+  }
+  const policy = settings?.autoDreamfire;
+  const target = settings?.rotation.targetBondLevel;
+  const owned = settings?.rotationOptions.slots.filter(slot =>
+    slot.servantId != null && slot.servantId > 1 &&
+    project.slots.some(s => s.id === slot.slotId && s.type === "servant" && s.servantId === slot.servantId)
+  ) ?? [];
+  function updatePolicy(change: Partial<AutoDreamfireSettings>) {
+    if (!policy) return;
+    const whitelistServantIds = (change.whitelistServantIds ?? policy.whitelistServantIds)
+      .filter(id => owned.some(slot => slot.servantId === id));
+    void save(async () => ({ autoDreamfire: { ...policy, ...change, whitelistServantIds } }));
+  }
+  function changeTarget(targetBondLevel: number | null) {
+    if (settings) void save(async () => ({ bondRotation: { ...settings.rotation, targetBondLevel } }));
+  }
+  function quota(field: "maxPerServant" | "maxPerTask" | "minLanternsReserve" | "minQpReserve",
+    label: string, min: number, max: number) {
+    if (!policy) return null;
+    return <Text as="label" size="2" key={field}>
+      {label}
+      <TextField.Root key={policy[field]} size="2" aria-label={label} type="number" min={min} max={max} step={1}
+        defaultValue={policy[field]} disabled={blocked}
+        onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }}
+        onBlur={e => {
+          const value = e.currentTarget.valueAsNumber;
+          if (!Number.isSafeInteger(value) || value < min || value > max) {
+            e.currentTarget.value = String(policy[field]);
+            setError(label + "请输入范围内的整数");
+          } else if (value !== policy[field]) {
+            e.currentTarget.value = String(policy[field]);
+            updatePolicy({ [field]: value });
+          }
+        }} />
+    </Text>;
   }
   return <Box className="battle-panel battle-maintenance-panel" aria-label="自动续刷设置">
     <SectionHeading rail stacked english="CONTINUATION">自动续刷</SectionHeading>
     {error && <Text as="p" color="red" size="2" role="alert">{error}</Text>}
+    {notice && <Text as="p" size="2" role="status">{notice}</Text>}
     {!settings ? <Text size="2" color="gray">{error ? "设置未加载，请切换队伍后重试。" : "读取续刷设置…"}</Text> : <Flex direction="column" gap="4">
       <Box>
         <Text as="label" size="2"><Flex align="center" gap="2"><Switch checked={settings.rotation.enabled} disabled={blocked}
-          onCheckedChange={enabled => void save({ ...settings, rotation: { ...settings.rotation, enabled } })} />满羁绊时换用候补</Flex></Text>
+          onCheckedChange={enabled => void save(async () => ({ bondRotation: { ...settings.rotation, enabled } }))} />满羁绊时换用候补</Flex></Text>
         {settings.rotation.enabled && <Flex direction="column" gap="3" mt="3">
-          <Text size="1" color="gray">按候补顺序选择仍可积累羁绊的从者，保留礼装；不使用梦火。</Text>
+          <Flex align="center" gap="2" wrap="wrap">
+            <Text size="2">换人时机</Text>
+            <Select.Root disabled={blocked} value={custom || (target != null && target !== 9) ? "custom" : target === 9 ? "nine" : "cap"}
+              onValueChange={value => {
+                setCustom(value === "custom");
+                if (value !== "custom") changeTarget(value === "nine" ? 9 : null);
+              }}>
+              <Select.Trigger aria-label="换人时机" />
+              <Select.Content position="popper">
+                <Select.Item value="cap">满绊（达到当前上限）</Select.Item>
+                <Select.Item value="nine">达到 9 绊（留 10 绊防溢出）</Select.Item>
+                <Select.Item value="custom">自定义（5~14 绊）</Select.Item>
+              </Select.Content>
+            </Select.Root>
+            {(custom || (target != null && target !== 9)) && <Select.Root disabled={blocked}
+              value={target == null ? "" : String(target)} onValueChange={value => changeTarget(Number(value))}>
+              <Select.Trigger aria-label="自定义羁绊等级" placeholder="选择等级" />
+              <Select.Content position="popper">{Array.from({ length: 10 }, (_, i) =>
+                <Select.Item key={i} value={String(i + 5)}>{i + 5} 绊</Select.Item>)}</Select.Content>
+            </Select.Root>}
+          </Flex>
+          <Text size="1" color="gray">保留礼装，按顺序换入未达目标且未满绊的候补。推荐按每场基础羁绊 {settings.recommendationBaseBond} 点估算收益，一键推荐合并后最多保留 5 名合格候补。</Text>
           {settings.rotationOptions.warning && <Text size="1" color="gray">{settings.rotationOptions.warning}</Text>}
           <TextField.Root aria-label="搜索轮换候补" placeholder="搜索候补从者" value={search} disabled={blocked} onChange={e => setSearch(e.target.value)} />
           {settings.rotationOptions.slots.map(slot => {
@@ -56,7 +130,7 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onSavin
               <Flex align="center" justify="between" gap="3" wrap="wrap">
                 <Text size="2" weight="medium">{String(slot.slotIndex + 1).padStart(2, "0")} · {slot.name}</Text>
                 {slot.lockedReason ? <Text size="1" color="gray">{slot.lockedReason}</Text> : <Select.Root value="" disabled={blocked}
-                  onValueChange={value => setCandidates(slot.slotId, [...candidates, Number(value)])}>
+                  onValueChange={value => void changeCandidates(slot.slotId, { candidateIds: [Number(value)] })}>
                   <Select.Trigger placeholder="添加候补" aria-label={`为${slot.slotIndex + 1}号位添加候补`} />
                   <Select.Content position="popper">
                     {settings.rotationOptions.candidates.filter(c => !candidates.includes(c.servantId) && (!search || `${c.name} ${c.className} ${c.servantId}`.toLowerCase().includes(search.toLowerCase())))
@@ -64,16 +138,47 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onSavin
                   </Select.Content>
                 </Select.Root>}
               </Flex>
+              {!slot.lockedReason && <Box><Button size="1" variant="soft" disabled={blocked}
+                onClick={() => void changeCandidates(slot.slotId, { strategy: "efficiency", limit: 5 })}>一键按收益推荐候补</Button></Box>}
               {candidates.map((id, index) => <Flex key={id} align="center" gap="2" wrap="wrap">
                 <Text size="2" style={{ flex: "1 1 140px" }}>{index + 1}. {settings.rotationOptions.candidates.find(c => c.servantId === id)?.name ?? `从者 ${id}`}</Text>
-                <Button size="1" variant="ghost" aria-label={`上移${id}`} disabled={blocked || index === 0 || !!slot.lockedReason} onClick={() => { const next = [...candidates]; [next[index - 1], next[index]] = [next[index], next[index - 1]]; setCandidates(slot.slotId, next); }}><ArrowUpIcon /></Button>
-                <Button size="1" variant="ghost" aria-label={`下移${id}`} disabled={blocked || index === candidates.length - 1 || !!slot.lockedReason} onClick={() => { const next = [...candidates]; [next[index], next[index + 1]] = [next[index + 1], next[index]]; setCandidates(slot.slotId, next); }}><ArrowDownIcon /></Button>
-                <Button size="1" variant="ghost" color="gray" aria-label={`移除候补${id}`} disabled={blocked} onClick={() => setCandidates(slot.slotId, candidates.filter(c => c !== id))}><Cross2Icon /></Button>
+                <Button size="1" variant="ghost" aria-label={`上移${id}`} disabled={blocked || index === 0 || !!slot.lockedReason} onClick={() => void changeCandidates(slot.slotId, { edit: { moveUp: id } })}><ArrowUpIcon /></Button>
+                <Button size="1" variant="ghost" aria-label={`下移${id}`} disabled={blocked || index === candidates.length - 1 || !!slot.lockedReason} onClick={() => void changeCandidates(slot.slotId, { edit: { moveDown: id } })}><ArrowDownIcon /></Button>
+                <Button size="1" variant="ghost" color="gray" aria-label={`移除候补${id}`} disabled={blocked} onClick={() => void changeCandidates(slot.slotId, { edit: { remove: id } })}><Cross2Icon /></Button>
               </Flex>)}
             </Flex>;
           })}
         </Flex>}
       </Box>
+      {policy && <Box>
+        <Text as="label" size="2"><Flex align="center" gap="2">
+          <Switch checked={policy.enabled} disabled={blocked} onCheckedChange={enabled => updatePolicy({ enabled })} />
+          自动喂梦火（本次任务预授权）
+        </Flex></Text>
+        <Text as="p" size="1" color="gray" mt="2" mb="0">仅限逐个勾选的自有从者。每次消耗 1 个梦火和游戏显示的 QP，双读不一致或低于保留量时暂停。</Text>
+        {policy.enabled && <Flex direction="column" gap="3" mt="3">
+          <Text size="1" color="amber">同时在白名单与换人槽位时优先喂梦火，配额用尽再换人。</Text>
+          <Flex gap="3" wrap="wrap">
+            {owned.map(slot => {
+              const id = slot.servantId!;
+              const ids = policy.whitelistServantIds;
+              return <Text as="label" size="2" key={slot.slotId}><Flex align="center" gap="1">
+                <Checkbox checked={ids.includes(id)} disabled={blocked} onCheckedChange={checked =>
+                  updatePolicy({ whitelistServantIds: checked === true ? [...ids, id] : ids.filter(n => n !== id) })} />
+                {slot.name}（#{id}）
+              </Flex></Text>;
+            })}
+          </Flex>
+          {!owned.some(slot => policy.whitelistServantIds.includes(slot.servantId!)) &&
+            <Text size="1" color="gray">尚未勾选从者，不会自动使用梦火。玛修与助战不可选。</Text>}
+          <Flex gap="3" wrap="wrap">
+            {quota("maxPerServant", "单从者上限（1～5）", 1, 5)}
+            {quota("maxPerTask", "本任务上限（1～10）", 1, 10)}
+            {quota("minLanternsReserve", "梦火最低保留（个）", 0, 4_294_967_295)}
+            {quota("minQpReserve", "QP 最低保留（点）", 0, Number.MAX_SAFE_INTEGER)}
+          </Flex>
+        </Flex>}
+      </Box>}
       {saving && <Text size="1" color="gray" role="status">保存设置…</Text>}
     </Flex>}
   </Box>;

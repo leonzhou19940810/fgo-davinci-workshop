@@ -54,6 +54,7 @@ interface HomePageProps {
   onOpenScheduler?: () => void;
   onOpenInterlude?: () => void;
   onOpenChaldea?: () => void;
+  onOpenBondCalculator?: () => void;
   accountSnapshot?: ChaldeaAccountSnapshot | null;
 }
 
@@ -85,6 +86,7 @@ export function HomePage({
   onOpenScheduler,
   onOpenInterlude,
   onOpenChaldea,
+  onOpenBondCalculator,
   accountSnapshot = null,
 }: HomePageProps) {
   const [emberPlanOpen, setEmberPlanOpen] = useState(false);
@@ -302,6 +304,7 @@ export function HomePage({
                   <MagicWandIcon />梦火
                 </button>
               )}
+              {onOpenBondCalculator && <button type="button" onClick={onOpenBondCalculator}><BarChartIcon />羁绊计算</button>}
               <button type="button" onClick={onOpenPacketCapture}><GlobeIcon />数据抓取</button>
             </div>
             {guideError && <InlineError message={guideError} />}

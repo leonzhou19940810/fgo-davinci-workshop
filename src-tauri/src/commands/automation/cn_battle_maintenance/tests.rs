@@ -56,6 +56,8 @@ fn task() -> MaintenanceTask {
             purchase_limit: 40,
             mana_prism_limit: 400,
             rotations: 0,
+            dreamfires_used: 0,
+            dreamfire_limit: 0,
             needs_verification: false,
             can_retry: false,
         },
@@ -69,6 +71,10 @@ fn task() -> MaintenanceTask {
         restock_requested: true,
         purchase: None,
         rotation_record: None,
+        dreamfire_usage_by_servant: BTreeMap::new(),
+        pending_auto_dreamfire_workflow_id: None,
+        active_bond_workflow_id: None,
+        resumed_run_id: None,
     }
 }
 fn quote() -> ShopQuote {
@@ -457,4 +463,185 @@ fn resume_status_message_reflects_returning_and_shop_phases() {
         runtime::resume_status_message(&s),
         "正在返回已绑定关卡继续剩余场数"
     );
+}
+
+#[test]
+fn dreamfire_precedes_rotation_only_for_authorized_servants_with_both_budgets() {
+    use BondHandling::*;
+    let mut t = task();
+    assert_eq!(t.bond_handling(Some(7), 10, true), Rotate);
+    t.config.auto_dreamfire = Some(crate::models::AutoDreamfireSettings {
+        enabled: true,
+        whitelist_servant_ids: vec![7, 1],
+        ..Default::default()
+    });
+    assert!(enabled(&t.config));
+    assert_eq!(t.bond_handling(Some(7), 10, true), Dreamfire(7));
+    assert_eq!(t.bond_handling(Some(7), 14, false), Dreamfire(7));
+    assert_eq!(t.bond_handling(Some(7), 9, true), Rotate);
+    assert_eq!(t.bond_handling(Some(7), 15, true), Rotate);
+    assert_eq!(t.bond_handling(Some(1), 10, true), Rotate);
+    assert_eq!(t.bond_handling(Some(8), 10, true), Rotate);
+    assert_eq!(t.bond_handling(Some(8), 10, false), Ordinary);
+    t.dreamfire_usage_by_servant.insert(7, 1);
+    assert_eq!(t.bond_handling(Some(7), 10, true), Rotate);
+    t.dreamfire_usage_by_servant.clear();
+    t.summary.dreamfires_used = 1;
+    assert_eq!(t.bond_handling(Some(7), 10, true), Rotate);
+    assert_eq!(t.bond_handling(Some(7), 10, false), Ordinary);
+}
+
+#[test]
+fn opened_receipt_accounts_exactly_once_across_both_crash_windows() {
+    let mut t = task();
+    t.summary.phase = MaintenancePhase::Paused;
+    t.summary.dreamfire_limit = 3;
+    t.summary.dreamfires_used = 1;
+    t.dreamfire_usage_by_servant.insert(7, 1);
+    t.pending_auto_dreamfire_workflow_id = Some("ticket".into());
+    t.summary.needs_verification = true;
+    let mut receipt: BondWorkflow = serde_json::from_value(serde_json::json!({
+        "id":"ticket","phase":"submitted","runId":"run","maintenanceId":"task",
+        "servant":"从者甲","servantId":7,"level":11,"autoSubmitted":true,
+        "autoPolicy":{"enabled":true,"whitelistServantIds":[7],"maxPerTask":3,"maxPerServant":2},
+        "priorUsedInTask":1,"priorUsedForServant":1,"completedRuns":3,"message":"",
+        "config":t.config,
+        "quote":{"servant":"从者甲","level":11,"previousCap":11,"nextCap":12,"lanterns":1,
+        "ownedLanterns":10,"qp":10000000,"ownedQp":100000000,"portrait":[123]}
+    }))
+    .unwrap();
+    let restore = |task: &MaintenanceTask| -> MaintenanceTask {
+        serde_json::from_slice(&serde_json::to_vec(task).unwrap()).unwrap()
+    };
+    let mut t = restore(&t);
+    assert!(!resumable_phase(&t, "restarted"));
+    assert!(t.record_opened(&receipt).is_err());
+    assert_eq!(t.dreamfire_counts(7), (1, 1));
+    receipt.phase = BondPhase::Opened;
+    assert!(t.record_opened(&receipt).unwrap());
+    let mut restored = restore(&t);
+    assert!(!restored.record_opened(&receipt).unwrap());
+    assert_eq!(restored.dreamfire_counts(7), (2, 2));
+    assert_eq!(restored.dreamfire_counts(8), (0, 2));
+    assert!(restored.pending_auto_dreamfire_workflow_id.is_none());
+    assert!(restored.summary.message.contains("10000000 QP"));
+    receipt.phase = BondPhase::Resuming;
+    assert!(!restored.resumed_after(&receipt, None));
+    assert!(!restored.resumed_after(&receipt, Some("unrelated")));
+    assert!(!restored.record_opened(&receipt).unwrap());
+    assert_eq!(restored.dreamfire_counts(7), (2, 2));
+    restored.summary.phase = MaintenancePhase::Running;
+    assert!(!restored.resumed_after(&receipt, None));
+    restored.summary.phase = MaintenancePhase::Paused;
+    restored.run_id = "next".into();
+    assert!(!restored.resumed_after(&receipt, Some("next")));
+    assert!(!restored.record_opened(&receipt).unwrap());
+    assert_eq!(restored.dreamfire_counts(7), (2, 2));
+    restored.active_bond_workflow_id = Some(receipt.id.clone());
+    restored.resumed_run_id = Some("next".into());
+    assert!(restored.resumed_after(&receipt, Some("next")));
+    assert!(restored.resumed_after(&receipt, None));
+    assert!(!restored.resumed_after(&receipt, Some("unrelated")));
+    restored.summary.dreamfires_used = 1;
+    assert!(restored.record_opened(&receipt).is_err());
+    assert!(!restored.resumed_after(&receipt, None));
+    assert!(!restored.resumed_after(&receipt, Some("next")));
+    let mut legacy = serde_json::to_value(task()).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("dreamfireUsageByServant");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("pendingAutoDreamfireWorkflowId");
+    legacy["summary"]
+        .as_object_mut()
+        .unwrap()
+        .remove("dreamfiresUsed");
+    legacy["summary"]
+        .as_object_mut()
+        .unwrap()
+        .remove("dreamfireLimit");
+    let old: MaintenanceTask = serde_json::from_value(legacy).unwrap();
+    assert_eq!(old.dreamfire_counts(7), (0, 0));
+    assert_eq!(old.summary.dreamfire_limit, 0);
+}
+
+#[test]
+fn only_current_finished_uncancelled_battle_segment_can_start_auto_dreamfire() {
+    use super::runtime::ready_for_auto_dreamfire;
+    let run = BattleRunHandle::new(uuid::Uuid::new_v4(), RunnerState::Finished, Some(5));
+    let mut t = task();
+    t.summary.phase = MaintenancePhase::Running;
+    t.pending_auto_dreamfire_workflow_id = Some("auto".into());
+    assert!(!ready_for_auto_dreamfire(&t, &run, true, false));
+    t.run_id = run.team_verification.lock_or_recover().run_id().to_string();
+    assert!(ready_for_auto_dreamfire(&t, &run, true, false));
+    assert!(!ready_for_auto_dreamfire(&t, &run, true, true));
+    assert!(!ready_for_auto_dreamfire(&t, &run, false, false));
+    run.stop_after_current.store(true, Ordering::Release);
+    assert!(!ready_for_auto_dreamfire(&t, &run, true, false));
+    run.stop_after_current.store(false, Ordering::Release);
+    run.cancel.store(true, Ordering::Release);
+    assert!(!ready_for_auto_dreamfire(&t, &run, true, false));
+    run.cancel.store(false, Ordering::Release);
+    *run.state.lock_or_recover() = RunnerState::Error {
+        message: "识别失败".into(),
+    };
+    assert!(!ready_for_auto_dreamfire(&t, &run, true, false));
+}
+
+#[test]
+fn both_dreamfire_inputs_require_the_same_active_uncancelled_segment() {
+    let run = BattleRunHandle::new(uuid::Uuid::new_v4(), RunnerState::Finished, Some(2));
+    let id = run.team_verification.lock_or_recover().run_id().to_string();
+    assert!(!active_dreamfire_run(&run, &id));
+    run.maintenance_active.store(true, Ordering::Release);
+    assert!(active_dreamfire_run(&run, &id));
+    assert!(!active_dreamfire_run(&run, "replaced"));
+    run.cancel.store(true, Ordering::Release);
+    assert!(!active_dreamfire_run(&run, &id));
+    run.cancel.store(false, Ordering::Release);
+    run.stop_after_current.store(true, Ordering::Release);
+    assert!(!active_dreamfire_run(&run, &id));
+}
+
+#[test]
+fn target_twelve_routes_ten_cap_when_unauthorized_or_out_of_budget() {
+    let mut t = task();
+    let catalog = crate::commands::catalog::servants_data().unwrap();
+    let servant = catalog.iter().find(|s| s.id > 1).unwrap();
+    t.project.slots = serde_json::from_value(
+        serde_json::json!([{"id":"own","type":"servant","servantId":servant.id}]),
+    )
+    .unwrap();
+    let mut rotation = crate::models::BondRotationSettings {
+        enabled: true,
+        target_bond_level: Some(12),
+        slots: vec![crate::models::BondRotationSlot {
+            slot_id: "own".into(),
+            candidates: vec![6],
+        }],
+    };
+    let name = &servant.name_cn;
+    for (whitelist, used) in [(vec![servant.id + 1], 0), (vec![servant.id], 1)] {
+        t.summary.dreamfires_used = used;
+        t.config.auto_dreamfire = Some(crate::models::AutoDreamfireSettings {
+            enabled: true,
+            whitelist_servant_ids: whitelist,
+            ..Default::default()
+        });
+        for (target, level, expected) in [
+            (12, 10, BondHandling::Rotate),
+            (12, 9, BondHandling::Ordinary),
+            (9, 9, BondHandling::Rotate),
+        ] {
+            rotation.target_bond_level = Some(target);
+            let rotate = super::super::cn_bond_rotation::eligible_slot_for_observation(
+                &t.project, &rotation, name, level,
+            );
+            assert_eq!(t.bond_handling(Some(servant.id), level, rotate), expected);
+        }
+    }
 }

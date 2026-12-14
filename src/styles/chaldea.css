@@ -81,3 +81,15 @@
   .chaldea-status { flex-basis: 100%; }
   .workspace-page > .chaldea-footer { padding-block: 10px; }
 }
+
+.bond-calculator { display: grid; gap: 14px; margin-top: 16px; grid-template-columns: minmax(0, 1fr); }
+.bond-settings { padding: 16px; display: grid; gap: 14px; }
+.bond-fields { display: grid; gap: 12px; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 1.4fr); }
+.bond-fields .rt-SelectTrigger { max-width: 100%; }
+.bond-fields .rt-SelectTriggerInner { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bond-choices { display: grid; gap: 12px; justify-items: start; max-height: 160px; overflow: auto; padding: 6px; }
+.bond-results td { white-space: nowrap; }
+.bond-calculator section { padding-top: 16px; border-top: 1px solid var(--gray-5); }
+@media (max-width: 850px) {
+  .bond-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

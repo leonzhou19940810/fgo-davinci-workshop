@@ -86,8 +86,8 @@ export interface ChaldeaAccountSnapshot {
   server: Server;
   accountId: string;
   master: ChaldeaMaster;
-  source: { captureId: string; capturedAt: number; syncedAt: number };
-  sections: { name: string; complete: boolean; presentInLastSync: boolean; rows: number; capturedAt: number | null }[];
+  source: { captureId: string; capturedAt: number; capturedAtTrusted?: boolean; syncedAt: number };
+  sections: { name: string; complete: boolean; presentInLastSync: boolean; rows: number; capturedAt: number | null; completeCapturedAt?: number | null; trustedTimestamp?: boolean }[];
   cards: ChaldeaOwnedCard[];
   collections: ChaldeaCollection[];
   appendUnlocks: { svtId: number; unlockedSlots: number[] | null }[];

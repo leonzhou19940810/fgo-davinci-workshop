@@ -352,7 +352,7 @@ describe("SettingsPage", () => {
   });
 
 
-  it("blocks leaving resource management until an imported old bundle is updated", async () => {
+  it("blocks exit during import and allows leaving with an update pending", async () => {
     const onOpenChange = vi.fn();
     const onSectionChange = vi.fn();
     let installedVersion = 2;
@@ -411,8 +411,8 @@ describe("SettingsPage", () => {
 
     finishImport();
     expect(await assets.findByText(/v1 → v2/)).toBeInTheDocument();
-    expect(close).toBeDisabled();
-    expect(screen.getByRole("button", { name: "基础设置" })).toBeDisabled();
+    await waitFor(() => expect(close).toBeEnabled());
+    expect(screen.getByRole("button", { name: "基础设置" })).toBeEnabled();
 
     await user.click(screen.getByRole("button", { name: "在线更新" }));
     await waitFor(() => expect(close).toBeEnabled());

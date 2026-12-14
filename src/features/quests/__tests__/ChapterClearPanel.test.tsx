@@ -93,6 +93,10 @@ beforeEach(() => {
       state = { ...state!, stage: "scanning", message: "正在继续" };
       return structuredClone(state);
     }
+    if (command === "retry_skipped_cn_chapter_clear_workflow") {
+      state = { ...state!, stage: "scanning", message: "仅核对锁定关卡" };
+      return structuredClone(state);
+    }
     if (command === "resume_cn_chapter_clear_workflow") { state = { ...state!, stage: "scanning", message: "重新核对中" }; return structuredClone(state); }
     if (command === "stop_cn_chapter_clear_workflow") { state = { ...state!, stage: "stopped", message: "已停止，保留已核对进度" }; return structuredClone(state); }
     if (command === "search_cn_quests") return { total: 0, quests: [], items: {}, updated: 1 };
@@ -711,4 +715,17 @@ it("uses startQueue even when only 1 chapter is checked in the custom multi-chap
 
   expect(startQueue).toHaveBeenCalledWith({ chapterIds: [301], ignoreLedger: false });
   expect(startSingle).not.toHaveBeenCalled();
+});
+
+it("retries only eligible single-chapter skips, excluding previously claimed rewards", async () => {
+  state = { ...structuredClone(initial), mode: "free", stage: "completed", skippedQuests: 2, quests: [
+    { ...initial.quests[0], status: "skipped", skipReason: "locked" },
+    { ...initial.quests[1], status: "skipped", skipReason: "alreadyClaimed" },
+    { ...initial.quests[2], status: "completed" },
+  ] };
+  renderWithTheme(<ChapterClearPanel />);
+  await userEvent.setup().click(await screen.findByRole("button", { name: "仅重试跳过关卡（1）" }));
+  expect(invoke).toHaveBeenCalledWith("retry_skipped_cn_chapter_clear_workflow", { workflowId: "clear-1" });
+  expect(await screen.findByText("仅核对锁定关卡")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /仅重试跳过关卡/ })).toBeNull();
 });

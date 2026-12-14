@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 import { Button, Flex, Popover, Separator, Text } from "@radix-ui/themes";
 import { CheckIcon, ChevronRightIcon, GearIcon, PersonIcon } from "@radix-ui/react-icons";
 import { invoke, listen } from "../../tauri";
 import type { Profile } from "../../types/profile";
+
+import { SettingsLockedReasonContext } from "../app/useAppMenuEvents";
 
 interface ProfileMenuProps {
   onOpenSettings?: () => void;
@@ -10,6 +12,7 @@ interface ProfileMenuProps {
 }
 
 export function ProfileMenu({ onOpenSettings, settingsDisabled }: ProfileMenuProps) {
+  const settingsLockedReason = useContext(SettingsLockedReasonContext);
   const [current, setCurrent] = useState<Profile | null>(null);
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [open, setOpen] = useState(false);
@@ -114,7 +117,8 @@ export function ProfileMenu({ onOpenSettings, settingsDisabled }: ProfileMenuPro
             <Flex direction="column" gap="2" flexShrink="0">
               <Separator size="4" />
               <Popover.Close>
-                <Button type="button" size="2" variant="ghost" color="gray" className="profile-menu-item" disabled={settingsDisabled} onClick={onOpenSettings}>
+                <Button type="button" size="2" variant="ghost" color="gray" className="profile-menu-item" disabled={settingsDisabled}
+                  title={settingsLockedReason} aria-description={settingsLockedReason} onClick={onOpenSettings}>
                   <Flex width="100%" align="center" justify="between" gap="2">
                     <Flex align="center" gap="2"><GearIcon />设置</Flex>
                     <ChevronRightIcon />

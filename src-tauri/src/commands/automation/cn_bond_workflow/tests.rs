@@ -3,6 +3,10 @@ use super::*;
 struct Game {
     quote: BondQuote,
     confirmations: usize,
+    previews: usize,
+    disconnect_after_send: bool,
+    stop_at_decision: Option<bool>,
+    change_balance: bool,
     resumes: Vec<(u32, Option<u32>)>,
     resumed_maintenance_ids: Vec<Option<String>>,
     outcome_visible: bool,
@@ -12,18 +16,38 @@ struct Game {
 }
 impl BondGame for Game {
     fn preview(&mut self, _: &str, _: u32) -> Result<BondQuote, String> {
+        self.previews += 1;
         let mut quote = self.quote.clone();
+        if self.change_balance && self.previews > 1 {
+            quote.owned_qp += 1;
+        }
         if self.changed_after_preview {
             quote.servant = "另一个从者".into();
         }
         Ok(quote)
     }
     fn confirm_once(&mut self, quote: &BondQuote) -> Result<(), SubmitFailure> {
+        let submission = transaction::Submission::default();
+        let cancel = crate::device_operation::OperationCancellation::default();
+        submission.before_input(false, || cancel.check()).unwrap();
+        if self.stop_at_decision == Some(false) {
+            cancel.cancel();
+        }
+        submission
+            .before_input(true, || cancel.check())
+            .map_err(|e| submission.failure(cancel.is_cancelled(), e))?;
         self.confirmations += 1;
         self.quote.owned_lanterns -= quote.lanterns;
         self.quote.owned_qp -= quote.qp;
         self.quote.previous_cap = quote.next_cap;
         self.opened = true;
+        if self.stop_at_decision == Some(true) {
+            cancel.cancel();
+            return Err(submission.failure(cancel.is_cancelled(), "已停止".into()));
+        }
+        if self.disconnect_after_send {
+            return Err(SubmitFailure::AfterSend("发送后断连".into()));
+        }
         Ok(())
     }
     fn opened(&mut self, quote: &BondQuote) -> Result<bool, String> {
@@ -71,6 +95,13 @@ fn fixture() -> (BondWorkflow, Game) {
     };
     (
         BondWorkflow {
+            executing: false,
+            resume_started: false,
+            auto_policy: None,
+            servant_id: None,
+            prior_used_for_servant: 0,
+            prior_used_in_task: 0,
+            auto_submitted: false,
             id: "run-1".into(),
             run_id: "battle-1".into(),
             ember_workflow_id: None,
@@ -98,6 +129,10 @@ fn fixture() -> (BondWorkflow, Game) {
         Game {
             quote,
             confirmations: 0,
+            previews: 0,
+            disconnect_after_send: false,
+            stop_at_decision: None,
+            change_balance: false,
             resumes: vec![],
             resumed_maintenance_ids: vec![],
             outcome_visible: true,
@@ -321,4 +356,369 @@ fn final_completed_run_does_not_add_an_extra_battle() {
     apply(&mut state, &mut game, &mut |_| Ok(())).unwrap();
     resume(&mut state, &mut game, &mut |_| Ok(()), false).unwrap();
     assert!(game.resumes.is_empty());
+}
+
+fn auto_fixture() -> (BondWorkflow, Game) {
+    let (mut state, mut game) = fixture();
+    state.auto_policy = Some(AutoDreamfireSettings {
+        enabled: true,
+        whitelist_servant_ids: vec![7],
+        ..Default::default()
+    });
+    state.servant_id = Some(7);
+    state.maintenance_id = Some("task".into());
+    game.quote.owned_qp = 60_000_000;
+    game.quote.owned_lanterns = 6;
+    (state, game)
+}
+
+fn rejected(mut state: BondWorkflow, mut game: Game) -> String {
+    let error = transaction::auto_apply(&mut state, &mut game, &mut |_| Ok(())).unwrap_err();
+    assert_eq!(game.confirmations, 0);
+    assert!(game.resumes.is_empty());
+    assert!(matches!(
+        state.phase,
+        BondPhase::AwaitingPreview | BondPhase::AwaitingApproval
+    ));
+    error
+}
+
+#[test]
+fn auto_requires_explicit_nonempty_whitelist_and_enabled_policy() {
+    for (enabled, ids) in [(true, vec![]), (false, vec![7]), (true, vec![8])] {
+        let (mut s, game) = auto_fixture();
+        let policy = s.auto_policy.as_mut().unwrap();
+        policy.enabled = enabled;
+        policy.whitelist_servant_ids = ids;
+        rejected(s, game);
+    }
+}
+
+#[test]
+fn auto_forbids_mash_even_when_injected_in_whitelist() {
+    let (mut s, game) = auto_fixture();
+    s.auto_policy
+        .as_mut()
+        .unwrap()
+        .whitelist_servant_ids
+        .push(1);
+    s.servant_id = Some(1);
+    assert!(rejected(s, game).contains("玛修"));
+}
+
+#[test]
+fn auto_rejects_exhausted_or_malformed_limits() {
+    for (one, total, used_one, used_total) in [
+        (1, 10, 1, 1),
+        (5, 1, 0, 1),
+        (0, 1, 0, 0),
+        (6, 10, 0, 0),
+        (5, 11, 0, 0),
+        (1, 0, 0, 0),
+    ] {
+        let (mut s, game) = auto_fixture();
+        let policy = s.auto_policy.as_mut().unwrap();
+        policy.max_per_servant = one;
+        policy.max_per_task = total;
+        s.prior_used_for_servant = used_one;
+        s.prior_used_in_task = used_total;
+        rejected(s, game);
+    }
+}
+
+#[test]
+fn auto_checks_lantern_reserve_after_exactly_one_lantern() {
+    for (cost, owned, reserve) in [(1, 5, 5), (0, 10, 5), (2, 10, 5), (1, 0, 0)] {
+        let (mut s, mut game) = auto_fixture();
+        game.quote.lanterns = cost;
+        game.quote.owned_lanterns = owned;
+        s.auto_policy.as_mut().unwrap().min_lanterns_reserve = reserve;
+        rejected(s, game);
+    }
+}
+
+#[test]
+fn auto_checks_positive_qp_cost_affordability_and_balance_after_debit() {
+    for (cost, balance) in [(10_000_000, 59_999_999), (0, 60_000_000), (u64::MAX, 1)] {
+        let (s, mut game) = auto_fixture();
+        game.quote.qp = cost;
+        game.quote.owned_qp = balance;
+        rejected(s, game);
+    }
+}
+
+#[test]
+fn auto_requires_matching_servant_and_current_cap_plus_one_at_ten_through_fourteen() {
+    for (level, cap, next) in [(9, 9, 10), (15, 15, 16), (10, 11, 12), (10, 10, 12)] {
+        let (mut s, mut game) = auto_fixture();
+        s.level = level;
+        game.quote.level = level;
+        game.quote.previous_cap = cap;
+        game.quote.next_cap = next;
+        rejected(s, game);
+    }
+    let (s, mut game) = auto_fixture();
+    game.changed_after_preview = true;
+    rejected(s, game);
+}
+
+#[test]
+fn auto_rejects_a_second_read_change_even_when_both_balances_are_sufficient() {
+    let (s, mut game) = auto_fixture();
+    game.change_balance = true;
+    assert!(rejected(s, game).contains("已变化"));
+}
+
+#[test]
+fn auto_submission_requires_a_successful_write_ahead_receipt() {
+    let (mut s, mut game) = auto_fixture();
+    let error = transaction::auto_apply(&mut s, &mut game, &mut |s| {
+        if s.phase == BondPhase::Submitted {
+            Err("磁盘已满".into())
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err();
+    assert_eq!(error, "磁盘已满");
+    assert_eq!((game.previews, game.confirmations), (2, 0));
+}
+
+#[test]
+fn auto_after_send_disconnect_survives_restart_and_can_only_verify() {
+    let (mut s, mut game) = auto_fixture();
+    game.disconnect_after_send = true;
+    let mut disk = Vec::new();
+    let error = transaction::auto_apply(&mut s, &mut game, &mut |s| {
+        disk = serde_json::to_vec(s).unwrap();
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(error.contains("断连"));
+    let mut s: BondWorkflow = serde_json::from_slice(&disk).unwrap();
+    assert_eq!(s.phase, BondPhase::Submitted);
+    assert!(s.auto_submitted);
+    assert!(transaction::auto_apply(&mut s, &mut game, &mut |_| Ok(())).is_err());
+    assert!(prepare(&mut s, &mut game, &mut |_| Ok(())).is_err());
+    game.outcome_visible = false;
+    assert!(apply(&mut s, &mut game, &mut |_| Ok(())).is_err());
+    game.outcome_visible = true;
+    apply(&mut s, &mut game, &mut |_| Ok(())).unwrap();
+    assert_eq!(s.phase, BondPhase::Opened);
+    assert_eq!((game.previews, game.confirmations), (2, 1));
+    assert_eq!(
+        (game.quote.owned_lanterns, game.quote.owned_qp),
+        (5, 50_000_000)
+    );
+}
+
+#[test]
+fn auto_at_both_reserve_boundaries_opens_once_and_resumes_remaining_runs() {
+    let (mut s, mut game) = auto_fixture();
+    let mut phases = Vec::new();
+    transaction::auto_apply(&mut s, &mut game, &mut |s| {
+        phases.push(s.phase.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        phases,
+        [
+            BondPhase::AwaitingApproval,
+            BondPhase::Submitted,
+            BondPhase::Opened
+        ]
+    );
+    resume(&mut s, &mut game, &mut |_| Ok(()), false).unwrap();
+    assert_eq!(game.resumes, [(93040504, Some(5))]);
+    assert_eq!(game.resumed_maintenance_ids, [Some("task".into())]);
+    assert_eq!((game.previews, game.confirmations), (2, 1));
+}
+
+#[test]
+fn cancellation_before_and_after_decision_never_continues_the_run() {
+    for sent in [false, true] {
+        let (mut state, mut game) = auto_fixture();
+        game.stop_at_decision = Some(sent);
+        let mut disk = Vec::new();
+        let error = transaction::auto_apply(&mut state, &mut game, &mut |s| {
+            disk = serde_json::to_vec(s).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        let mut saved: BondWorkflow = serde_json::from_slice(&disk).unwrap();
+        assert_eq!(game.previews, 2);
+        assert_eq!(game.confirmations, usize::from(sent));
+        assert_eq!(saved.auto_submitted, sent);
+        if sent {
+            assert_eq!(saved.phase, BondPhase::Submitted);
+            assert!(transaction::close(&mut saved, |_| panic!("unverified receipt")).is_err());
+        } else {
+            assert_eq!(error, transaction::STOPPED);
+            assert_eq!(saved.phase, BondPhase::AwaitingApproval);
+        }
+        assert!(resume(&mut saved, &mut game, &mut |_| Ok(()), false).is_err());
+        assert!(game.resumes.is_empty());
+    }
+}
+
+fn interrupted_return(file: &Path) -> (BondWorkflow, Game) {
+    let (mut state, mut game) = auto_fixture();
+    transaction::auto_apply(&mut state, &mut game, &mut |s| save(file, s)).unwrap();
+    resume(
+        &mut state,
+        &mut game,
+        &mut |s| {
+            save(file, s)?;
+            Err("interrupted before navigation".into())
+        },
+        false,
+    )
+    .unwrap_err();
+    let saved = read_json_or_default::<Option<BondWorkflow>>(file, "梦火续刷")
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.phase, BondPhase::Resuming);
+    (saved, game)
+}
+
+fn maintenance_journal(file: &Path, state: &BondWorkflow, run_id: &str) -> serde_json::Value {
+    let task = serde_json::json!({
+        "summary": { "id":"task", "phase":"running", "message":"继续原任务",
+            "completedRuns":3, "remainingRuns":5, "purchased":0, "manaPrismsSpent":0,
+            "purchaseLimit":0, "manaPrismLimit":0, "rotations":0, "needsVerification":false,
+            "dreamfiresUsed":1 },
+        "serial":"test-device", "runId":run_id, "segmentBase":3, "config":state.config,
+        "project":{"id":"team","name":"测试","slots":[]}, "perRunPods":0,
+        "dreamfireUsageByServant":{"7":1}
+    });
+    write_json_atomic(
+        &file.with_file_name("battle-maintenance.json"),
+        &task,
+        "维护任务",
+    )
+    .unwrap();
+    task
+}
+
+#[test]
+fn unrelated_battle_or_its_result_cannot_finish_a_resuming_dreamfire() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bond.json");
+    let (mut saved, mut game) = interrupted_return(&file);
+    let other_id = uuid::Uuid::new_v4();
+    let other = BattleRunHandle::new(other_id, RunnerState::Running, None);
+    assert!(!reconcile_return(&file, &mut saved, &other, false).unwrap());
+    let maintenance = dir.path().join("battle-maintenance.json");
+    let close = |s: &BondWorkflow| {
+        super::super::cn_battle_maintenance::cancel_dreamfire_at(&maintenance, s)
+    };
+    let mut orphan = saved.clone();
+    transaction::close(&mut orphan, close).unwrap();
+    assert_eq!(orphan.phase, BondPhase::Cancelled);
+    assert!(!maintenance.exists());
+    let mut task = maintenance_journal(&file, &saved, &other_id.to_string());
+    task["activeBondWorkflowId"] = "another-ticket".into();
+    task["resumedRunId"] = other_id.to_string().into();
+    write_json_atomic(
+        &dir.path().join("battle-maintenance.json"),
+        &task,
+        "维护任务",
+    )
+    .unwrap();
+    for capture in [false, true] {
+        assert!(!reconcile_return(&file, &mut saved, &other, capture).unwrap());
+        assert_eq!(saved.phase, BondPhase::Resuming);
+        assert!(saved.auto_submitted && saved.quote.is_some());
+    }
+    assert!(apply(&mut saved, &mut game, &mut |_| Ok(())).is_err());
+    assert!(transaction::auto_apply(&mut saved, &mut game, &mut |_| Ok(())).is_err());
+    transaction::close(&mut saved, close).unwrap();
+    assert_eq!(saved.phase, BondPhase::Cancelled);
+    assert_eq!(
+        read_json_or_default::<serde_json::Value>(&maintenance, "维护任务").unwrap(),
+        task
+    );
+    assert_eq!(game.confirmations, 1);
+}
+
+#[test]
+fn successful_bound_segment_receipt_recovers_if_final_bond_write_is_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bond.json");
+    let (mut saved, mut game) = interrupted_return(&file);
+    let next_id = uuid::Uuid::new_v4();
+    let next = BattleRunHandle::new(next_id, RunnerState::Running, None);
+    let before = std::fs::read(&file).unwrap();
+    maintenance_journal(&file, &saved, &next_id.to_string());
+    // Even a new bound ID is not evidence that this ticket started it.
+    assert!(!reconcile_return(&file, &mut saved, &next, false).unwrap());
+    resume(&mut saved, &mut game, &mut |s| save(&file, s), true).unwrap();
+    assert_eq!(saved.phase, BondPhase::Finished);
+    for run in [&next, &*RunnerHandle::new_idle().current] {
+        std::fs::write(&file, &before).unwrap();
+        let mut restored = serde_json::from_slice(&before).unwrap();
+        assert!(reconcile_return(&file, &mut restored, run, false).unwrap());
+        assert_eq!(restored.phase, BondPhase::Finished);
+        assert!(resume(&mut restored, &mut game, &mut |_| Ok(()), true).is_err());
+    }
+    assert_eq!(game.confirmations, 1);
+    assert_eq!(game.resumes, [(0, Some(5))]);
+}
+
+#[test]
+fn crash_before_binding_retries_or_closes_without_replaying_a_spend() {
+    for manual in [None, Some(false), Some(true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bond.json");
+        let (mut saved, mut game) = interrupted_return(&file);
+        let task = maintenance_journal(&file, &saved, &saved.run_id);
+        assert!(
+            !reconcile_return(&file, &mut saved, &RunnerHandle::new_idle().current, false).unwrap()
+        );
+        assert_eq!(saved.phase, BondPhase::Resuming);
+        assert!(prepare(&mut saved, &mut game, &mut |_| Ok(())).is_err());
+        assert!(apply(&mut saved, &mut game, &mut |_| Ok(())).is_err());
+        assert!(transaction::auto_apply(&mut saved, &mut game, &mut |_| Ok(())).is_err());
+        if let Some(manual) = manual {
+            resume(&mut saved, &mut game, &mut |_| Ok(()), manual).unwrap();
+            assert_eq!(game.resumes, [(if manual { 0 } else { 93040504 }, Some(5))]);
+            assert_eq!(saved.phase, BondPhase::Finished);
+        } else {
+            transaction::close(&mut saved, |s| {
+                assert_eq!(s.phase, BondPhase::Resuming);
+                assert!(s.auto_submitted);
+                super::super::cn_battle_maintenance::cancel_dreamfire_at(
+                    &dir.path().join("battle-maintenance.json"),
+                    s,
+                )
+            })
+            .unwrap();
+            assert_eq!(saved.phase, BondPhase::Cancelled);
+            assert!(game.resumes.is_empty());
+        }
+        assert!(saved.auto_submitted && saved.quote.is_some());
+        assert_eq!(game.confirmations, 1);
+        assert_eq!(game.quote.owned_lanterns, 5);
+        let current: serde_json::Value =
+            read_json_or_default(&dir.path().join("battle-maintenance.json"), "维护任务").unwrap();
+        assert_eq!(
+            current["dreamfireUsageByServant"],
+            task["dreamfireUsageByServant"]
+        );
+        assert_eq!(current["summary"]["dreamfiresUsed"], 1);
+    }
+}
+
+#[test]
+fn stopped_before_opening_does_not_send_either_input() {
+    let submission = transaction::Submission::default();
+    let cancel = crate::device_operation::OperationCancellation::default();
+    cancel.cancel();
+    let error = submission
+        .before_input(false, || cancel.check())
+        .unwrap_err();
+    assert!(
+        matches!(submission.failure(true, error), SubmitFailure::BeforeSend(e) if e == transaction::STOPPED)
+    );
 }

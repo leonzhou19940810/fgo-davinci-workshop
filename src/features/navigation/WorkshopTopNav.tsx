@@ -18,12 +18,12 @@ interface WorkshopTopNavProps {
   view: View;
   server: Server | null;
   navigationLocked: boolean;
-  settingsLocked: boolean;
+  settingsLockedReason?: string;
   onNavigate: (destination: Destination) => void;
   onOpenSettings: () => void;
 }
 
-export function WorkshopTopNav({ view, server, navigationLocked, settingsLocked, onNavigate, onOpenSettings }: WorkshopTopNavProps) {
+export function WorkshopTopNav({ view, server, navigationLocked, settingsLockedReason, onNavigate, onOpenSettings }: WorkshopTopNavProps) {
   const current = view === "command" || view === "battle" ? "team" : view;
   return (
     <header className="workshop-topbar">
@@ -44,8 +44,8 @@ export function WorkshopTopNav({ view, server, navigationLocked, settingsLocked,
           </button>
         ))}
       </nav>
-      <IconButton aria-label="打开设置" title="打开设置" variant="ghost" color="gray"
-        disabled={settingsLocked} onClick={onOpenSettings}>
+      <IconButton aria-label="打开设置" title={settingsLockedReason ?? "打开设置"} aria-description={settingsLockedReason} variant="ghost" color="gray"
+        disabled={!!settingsLockedReason} onClick={onOpenSettings}>
         <GearIcon width={19} height={19} />
       </IconButton>
     </header>

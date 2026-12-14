@@ -203,7 +203,7 @@ describe("SetupPage", () => {
     expect(onBack).toHaveBeenCalledTimes(1);
   });
 
-  it("disables management exit while assets need an update", async () => {
+  it("allows management exit when an update is available but idle", async () => {
     vi.mocked(invoke).mockImplementation((cmd: string) => {
       if (cmd === "get_runtime_status") return Promise.resolve(runtimeStatus(true));
       if (cmd === "get_asset_bundle_status") return Promise.resolve(staleAssetStatus());
@@ -213,8 +213,8 @@ describe("SetupPage", () => {
     renderWithTheme(<SetupPage mode="manage" onBack={vi.fn()} />);
 
     const done = await screen.findByRole("button", { name: "完成" });
-    expect(done).toBeDisabled();
-    expect(screen.getByRole("button", { name: "取消" })).toBeDisabled();
+    await waitFor(() => expect(done).toBeEnabled());
+    expect(screen.getByRole("button", { name: "取消" })).toBeEnabled();
   });
 
   it("disables management exit while a resource download is running", async () => {

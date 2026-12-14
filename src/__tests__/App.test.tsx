@@ -1,5 +1,5 @@
 
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 
 import userEvent from "@testing-library/user-event";
 
@@ -11,6 +11,7 @@ import { listen } from "@tauri-apps/api/event";
 import { beforeEach,describe,expect,it,vi } from "vitest";
 
 import App from "../App";
+import { useNavigationLocks } from "../features/app/useAppMenuEvents";
 import { AppThemeRoot } from "../AppThemeRoot";
 
 import { renderWithTheme } from "../test/renderWithTheme";
@@ -46,6 +47,36 @@ describe("App active project restore", () => {
     vi.mocked(checkApplicationUpdate).mockResolvedValue(null);
   });
 
+
+  it("keeps independent resource locks when the other panel releases its lock", () => {
+    const { result } = renderHook(useNavigationLocks);
+    const { handleSetupNavigationLockChange: setup, handleSettingsNavigationLockChange: settings } = result.current;
+    for (const [first, second] of [[setup, settings], [settings, setup]]) {
+      act(() => { first(true); second(true); first(false); });
+      expect(result.current.isNavigationLocked()).toBe(true);
+      expect(result.current.settingsLockedReason).toContain("资源");
+      act(() => second(false));
+      expect(result.current.isNavigationLocked()).toBe(false);
+    }
+  });
+
+  it.each(["profile", "titlebar"])("opens basic settings from %s before resources are ready", async source => {
+    installAppMock(null, { resourcesInstalled: false, runtimeInstalled: false, assetVersion: 18 });
+    let openSettings: (() => void) | undefined;
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      if (event === "settings-requested") openSettings = () => handler({ event, id: 0, payload: null } as Parameters<typeof handler>[0]);
+      return () => {};
+    });
+    const user = userEvent.setup();
+    renderWithTheme(<App theme="dark" themePreference="dark" onThemeChange={vi.fn()} />);
+    await screen.findByText("需要更新素材包 v18 → v19");
+    if (source === "profile") await user.click(await revealSettings(user));
+    else await act(async () => openSettings?.());
+    expect(await screen.findByRole("main", { name: "设置" })).toBeVisible();
+    expect(await screen.findByRole("switch", { name: "升级自动停止" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "关闭设置" }));
+    expect(await screen.findByText("需要更新素材包 v18 → v19")).toBeVisible();
+  });
 
   it("waits for resource installation before requesting catalogs", async () => {
     installAppMock(null, { resourcesInstalled: false });
@@ -293,12 +324,20 @@ describe("App active project restore", () => {
     const nav = within(screen.getByRole("navigation", { name: "工坊导航" }));
     for (const button of nav.getAllByRole("button")) expect(button).toBeDisabled();
     expect(screen.getByRole("button", { name: "达·芬奇工房" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "打开设置" })).toBeDisabled();
+    const gear = screen.getByRole("button", { name: "打开设置" });
+    expect(gear).toBeDisabled();
+    expect(gear).toHaveAttribute("title", "正在同步或抓包，停止后可打开设置");
+    expect(gear).toHaveAttribute("aria-description", gear.title);
+    await act(async () => menu.get("settings-requested")?.());
+    expect(screen.queryByRole("main", { name: "设置" })).not.toBeInTheDocument();
     for (const name of ["返回", "CV 调试"]) {
       expect(screen.getByRole("button", { name })).toBeDisabled();
       await user.click(screen.getByRole("button", { name }));
     }
-    expect(await revealSettings(user)).toBeDisabled();
+    const profileSettings = await revealSettings(user);
+    expect(profileSettings).toBeDisabled();
+    expect(profileSettings).toHaveAttribute("aria-description", gear.title);
+    expect(profileSettings).toHaveAttribute("title", gear.title);
     await user.keyboard("{Escape}");
     await act(async () => menu.get("resource-manager-requested")?.());
     expect(screen.getByRole("main", { name: "抓包" })).toBeVisible();
@@ -446,7 +485,7 @@ describe("App active project restore", () => {
     } else {
       await screen.findByText("需要更新素材包 v18 → v19");
     }
-    expect(await revealSettings(user)).toBeDisabled();
+    expect(await revealSettings(user)).toBeEnabled();
     await user.keyboard("{Escape}");
     expect(screen.getByRole("button", { name: "操作日志" })).toBeVisible();
     await user.click(screen.getByRole("button", { name: "在线更新" }));

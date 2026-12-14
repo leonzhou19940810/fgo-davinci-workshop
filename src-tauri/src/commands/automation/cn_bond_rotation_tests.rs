@@ -13,6 +13,7 @@ fn project() -> Project {
 }
 fn settings() -> BondRotationSettings {
     BondRotationSettings {
+        target_bond_level: None,
         enabled: true,
         slots: vec![BondRotationSlot {
             slot_id: "a".into(),
@@ -403,4 +404,70 @@ fn partial_snapshot_positive_rows_are_hints_but_absence_is_unknown() {
         snapshot_candidate_hint(Some(&s), crate::Server::Cn, 100100).0,
         Some(true)
     );
+}
+
+#[test]
+fn nine_bond_rotates_early_and_never_selects_an_already_nine_bond_candidate() {
+    let p = project();
+    let mut s = settings();
+    s.target_bond_level = Some(9);
+    let live = gauges(&[(1, 9, 10), (6, 9, 12), (7, 8, 10)]);
+    let mut plan = plan_rotations(&p, &s, &BTreeSet::new(), &live)
+        .unwrap()
+        .remove(0);
+    assert_eq!(plan.new_servant_id, 7);
+    assert_eq!(apply_plan(&p, &plan).unwrap().slots[0].servant_id, Some(7));
+    plan = serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+    plan.candidate_bond.level = 9;
+    assert!(apply_plan(&p, &plan).is_err());
+    s.slots[0].candidates = vec![6];
+    assert!(plan_rotations(&p, &s, &BTreeSet::new(), &live).is_err());
+}
+
+#[test]
+fn custom_levels_keep_live_caps_and_reject_invalid_targets() {
+    for level in [4, 5, 9, 14, 15] {
+        let mut s = settings();
+        s.target_bond_level = Some(level);
+        assert_eq!(
+            validate_settings(&project(), &s, &BTreeSet::new()).is_ok(),
+            (5..=14).contains(&level)
+        );
+    }
+    let capped = BondGauge { level: 10, cap: 10 };
+    assert!(capped.needs_rotation(Some(14)).unwrap());
+    assert!(!capped.candidate_eligible(Some(14)).unwrap());
+    let invalid = BondGauge { level: 10, cap: 0 };
+    assert!(invalid.needs_rotation(Some(9)).is_err());
+    assert!(invalid.candidate_eligible(Some(9)).is_err());
+    let mut legacy = serde_json::to_value(plan()).unwrap();
+    legacy.as_object_mut().unwrap().remove("targetBondLevel");
+    assert!(serde_json::from_value::<RotationPlan>(legacy)
+        .unwrap()
+        .target_bond_level
+        .is_none());
+}
+
+#[test]
+fn observation_routes_ten_to_live_cap_check_even_with_a_higher_target() {
+    let p = project();
+    let mut s = settings();
+    let catalog = servants_data().unwrap();
+    let name = &catalog.iter().find(|v| v.id == 1).unwrap().name_cn;
+    for target in 11..=14 {
+        s.target_bond_level = Some(target);
+        assert!(!eligible_slot_for_observation(&p, &s, name, 9));
+        assert!(eligible_slot_for_observation(&p, &s, name, 10));
+        for (cap, expected) in [(10, 1), (11, 0)] {
+            let live = gauges(&[(1, 10, cap), (6, 8, 10)]);
+            assert_eq!(
+                plan_rotations(&p, &s, &BTreeSet::new(), &live)
+                    .unwrap()
+                    .len(),
+                expected
+            );
+        }
+    }
+    s.target_bond_level = Some(9);
+    assert!(eligible_slot_for_observation(&p, &s, name, 9));
 }

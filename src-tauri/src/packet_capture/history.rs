@@ -313,6 +313,11 @@ impl HistoryStore {
         self.sync_source(capture, Some(package))
     }
 
+    pub(super) fn import_manual(&self, response: LoginResponse) -> Result<(), String> {
+        let capture = ResponseState { response: Some(response), ..Default::default() };
+        self.sync_source(&capture, Some("manual-import")).map(|_| ())
+    }
+
     fn sync_source(
         &self,
         capture: &ResponseState,
@@ -321,7 +326,12 @@ impl HistoryStore {
         let mut inner = self.inner.lock_or_recover();
         self.load(&mut inner)?;
         if let Some(response) = &capture.response {
-            if !inner.seen.contains(&response.capture_id) {
+            let manual = package == Some("manual-import") && capture.serial.is_none();
+            if manual && inner.index.records.iter().any(|r| r.id == response.capture_id) {
+                return Ok(self.view(&inner));
+            }
+            // An explicit reimport may restore a deleted file. Device polls may not.
+            if manual || !inner.seen.contains(&response.capture_id) {
                 let record = Arc::new(CaptureRecord {
                     entry: CaptureHistoryEntry {
                         id: response.capture_id.clone(),

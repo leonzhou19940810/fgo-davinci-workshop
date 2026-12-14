@@ -87,7 +87,7 @@ pub(super) async fn close_clear_reward_in_session(
                 match step {
                     RewardStep::Tap(size, pt) => {
                         cancel.check()?;
-                        crate::touch::tap_humanized(device, size, pt)?;
+                        crate::touch::tap_humanized_with_cv(device, cv, size, pt)?;
                         need_fresh = true;
                         cancel.wait(Duration::from_millis(600));
                     }

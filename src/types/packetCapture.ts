@@ -41,6 +41,7 @@ export interface CaptureHistoryEntry {
 }
 
 export interface CaptureRecord {
+  sourcePackage?: string;
   entry: CaptureHistoryEntry;
   response: {
     captureId: string;
@@ -86,4 +87,15 @@ export interface CaptureAuthorizationPrompt {
   serial: string;
   message: string;
   acceptingInput: boolean;
+}
+
+export interface ManualImportOutcome {
+  status: "imported" | "needsConfirmation";
+  needsConfirmation: boolean;
+  confirmationToken: string | null;
+  message: string;
+  warnings: string[];
+  recordId: string;
+  capturedAt: number | null;
+  snapshot: import("./chaldeaAccount").ChaldeaAccountSnapshot | null;
 }

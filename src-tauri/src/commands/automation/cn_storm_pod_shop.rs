@@ -134,6 +134,7 @@ fn tap(
     device.tap(x, y)
 }
 fn drag_vertical(
+    cv: &SidecarClient,
     size: (u32, u32),
     device: &adb::Adb,
     cancel: &OperationCancellation,
@@ -144,7 +145,7 @@ fn drag_vertical(
     let from = physical_with_size(size, Point::new(0.76, from_y));
     let to = physical_with_size(size, Point::new(0.76, to_y));
     cancel.check()?;
-    crate::touch::swipe_settled(device, size, from, to, duration_ms.min(500), 240)
+    crate::touch::swipe_settled_with_cv(device, cv, size, from, to, duration_ms.min(500), 240)
 }
 fn pause(cancel: &OperationCancellation) -> Result<(), String> {
     cancel.wait(Duration::from_millis(380));
@@ -320,7 +321,7 @@ fn reach_product(
                     return Ok(());
                 }
                 let (from_y, to_y, duration_ms) = center_product_gesture();
-                drag_vertical(size, device, cancel, from_y, to_y, duration_ms)?;
+                drag_vertical(cv, size, device, cancel, from_y, to_y, duration_ms)?;
                 scroll_pause(cancel)?;
                 continue;
             } else {
@@ -352,7 +353,7 @@ fn reach_product(
                     repeats = 0;
                 }
                 let (from_y, to_y, duration_ms) = list_scroll_gesture(upward);
-                drag_vertical(size, device, cancel, from_y, to_y, duration_ms)?;
+                drag_vertical(cv, size, device, cancel, from_y, to_y, duration_ms)?;
                 scrolls += 1;
                 scroll_pause(cancel)?;
                 continue;
@@ -496,7 +497,7 @@ pub(crate) fn confirm_once_with(
     // ADB may report an error after the input reached Android. Never classify
     // this failure as safe to replay; the caller must preserve Submitted.
     submit_verified_once(quote, &actual, || {
-        crate::touch::tap_humanized(device, size, point)
+        crate::touch::tap_humanized_with_cv(device, cv, size, point)
     })
 }
 fn submit_verified_once(
@@ -551,7 +552,7 @@ pub(crate) fn verify_purchase_with(
             VerifyObs::SuccessClose(size, close) => {
                 if !dismissed_success {
                     cancel.check()?;
-                    crate::touch::tap_humanized(device, size, close)?;
+                    crate::touch::tap_humanized_with_cv(device, cv, size, close)?;
                     dismissed_success = true;
                 }
                 pause(cancel)?;

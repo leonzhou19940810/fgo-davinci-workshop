@@ -865,3 +865,90 @@ def test_read_cn_story_list_captures_confident_top_chapter_header():
 
     view = read_cn_story_list(img, rec_with_header)
     assert view["chapterHeader"] == "凹型虚数怪理 幻想海沟"
+
+
+@pytest.mark.parametrize("cost,token,expected,retries", [
+    (12, "AP0", 0, 0),
+    (12, "APO", 0, 1),
+    (47, "APO", None, 0),
+    (47, "AP", None, 0),
+])
+def test_slow_four_row_ocr_uses_one_shared_pass(monkeypatch, cost, token, expected, retries):
+    from mash_cv import cn_story_quest as story, ocr_client
+
+    now = [100.0]
+    monkeypatch.setattr(ocr_client.time, "monotonic", lambda: now[0])
+    tops = [110, 360, 610, 860]
+    monkeypatch.setattr(story, "_discover_arrow_rows", lambda _: [(1400, t + 120) for t in tops])
+    monkeypatch.setattr(story, "_read_progress_strip", lambda *_: (0, 1, False))
+    calls = []
+    fragments = [_frag("主线", 0.62, 0.03), _frag("噪音", 0.55, 0.04, conf=0.80)]
+    for i, top in enumerate(tops):
+        fragments.extend([
+            _frag(f"第{i + 1}节", 0.61, (top + 20) / 1080),
+            _frag(token if not i else f"AP{i}", 0.61, (top + 120) / 1080),
+        ])
+    fragments.append(_frag("消耗AP为0", 0.65, (tops[0] + 180) / 1080))
+
+    def slow_ocr(_, area):
+        calls.append(area)
+        now[0] += cost
+        if len(calls) == 1:
+            return {"fragments": fragments}
+        return {"fragments": [_frag("0", 0.64, (tops[0] + 120) / 1080, w=0.02)]}
+
+    with ocr_client.ocr_command_budget():
+        view = read_cn_story_list(np.zeros((1080, 1920, 3), np.uint8), slow_ocr)
+        assert ocr_client.ocr_budget_remaining() == 50 - cost * (1 + retries)
+    assert ocr_client.ocr_budget_remaining() is None
+    assert calls[0] == {"x": 0.47, "y": 0.0, "w": 0.53, "h": 1.0}
+    assert len(calls) == 1 + retries
+    assert view["chapterHeader"] == "主线"
+    assert [r["ap"] for r in view["rows"]] == [expected, 1, 2, 3]
+    assert [r["title"] for r in view["rows"]] == ["第1节", "第2节", "第3节", "第4节"]
+
+
+@pytest.mark.parametrize("tops,expected_calls", [([], 0), ([160, 440, 720], 1)])
+def test_unreadable_costs_do_not_trigger_unbounded_row_scans(monkeypatch, tops, expected_calls):
+    from mash_cv import cn_story_quest as story, ocr_client
+
+    monkeypatch.setattr(story, "_discover_arrow_rows", lambda _: [(1420, t + 120) for t in tops])
+    monkeypatch.setattr(story, "_read_progress_strip", lambda *_: (0, 1, False))
+    calls = []
+
+    def recognize(_, area):
+        calls.append(area)
+        return {"fragments": [_frag("剧情", 0.62, (t + 20) / 1080) for t in tops]}
+
+    with ocr_client.ocr_command_budget():
+        view = read_cn_story_list(np.zeros((1080, 1920, 3), np.uint8), recognize)
+    assert len(calls) == expected_calls
+    assert [r["ap"] for r in view["rows"]] == [None] * len(tops)
+
+
+def test_digit_worker_timeout_cannot_turn_discount_banner_into_zero(monkeypatch):
+    from mash_cv import cn_story_quest as story, ocr_client
+
+    monkeypatch.setattr(story, "_discover_arrow_rows", lambda _: [(1420, 280)])
+    monkeypatch.setattr(story, "_read_progress_strip", lambda *_: (0, 1, False))
+    image = np.zeros((1080, 1920, 3), np.uint8)
+    image[286:312, 1225:1245] = (0, 220, 255)
+    calls = []
+
+    def recognize(_, area):
+        if area["h"] < 1.0:
+            return {"fragments": []}
+        return {"fragments": [
+            _frag("第一节", 0.61, 0.17),
+            _frag("APO", 0.61, 0.26),
+            _frag("首次通关前消耗AP为0", 0.66, 0.32),
+        ]}
+
+    def timed_out(crops):
+        calls.append(len(crops))
+        raise RuntimeError("OCR worker failed after retry") from TimeoutError()
+
+    with ocr_client.ocr_command_budget():
+        view = read_cn_story_list(image, recognize, text_recognizer=timed_out)
+    assert view["rows"][0]["ap"] is None
+    assert calls == [1]

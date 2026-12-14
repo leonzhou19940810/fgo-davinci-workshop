@@ -52,7 +52,8 @@ fn commit_config_import_with(
             name
         };
         entry.project.id = uuid::Uuid::new_v4().to_string();
-        let project = normalize_project(entry.project);
+        let mut project = normalize_project(entry.project);
+        project.auto_dreamfire = None;
         write_battle_scenes_to_root(staging.path(), &project.id, &entry.battle_scenes)?;
         write_advanced_battle_scenes_to_root(
             staging.path(),

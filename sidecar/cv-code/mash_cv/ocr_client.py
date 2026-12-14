@@ -38,17 +38,27 @@ _command_budget_state = threading.local()
 def ocr_command_budget(seconds: float = OCR_WORKER_TOTAL_BUDGET_SECONDS) -> Iterator[float]:
     """Bind a shared monotonic deadline across all OCR calls inside one sidecar command."""
     prev = getattr(_command_budget_state, "deadline", None)
-    new_deadline = time.monotonic() + max(0.5, float(seconds))
+    prev_start = getattr(_command_budget_state, "start", None)
+    start = time.monotonic()
+    new_deadline = start + max(0.5, float(seconds))
     effective = min(prev, new_deadline) if prev is not None else new_deadline
     _command_budget_state.deadline = effective
+    _command_budget_state.start = prev_start if effective == prev else start
     try:
         yield effective
     finally:
         _command_budget_state.deadline = prev
+        _command_budget_state.start = prev_start
 
 
 def _active_command_deadline() -> Optional[float]:
     return getattr(_command_budget_state, "deadline", None)
+
+
+def ocr_budget_remaining() -> Optional[float]:
+    """Seconds left in the current command, or None outside a shared budget."""
+    deadline = _active_command_deadline()
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
 
 
 @dataclass
@@ -281,13 +291,21 @@ class OcrWorkerClient:
     ) -> dict:
         prepared = _prepare_images(images)
         last_error: Optional[BaseException] = None
-        local_deadline = time.monotonic() + OCR_WORKER_TOTAL_BUDGET_SECONDS
+        started = time.monotonic()
+        local_deadline = started + OCR_WORKER_TOTAL_BUDGET_SECONDS
         active_deadline = _active_command_deadline()
         deadline = (
             min(local_deadline, active_deadline)
             if active_deadline is not None
             else local_deadline
         )
+        if active_deadline == deadline:
+            started = _command_budget_state.start
+
+        def budget_error() -> str:
+            return (f"OCR worker exhausted {deadline - started:g}s total budget "
+                    f"({time.monotonic() - started:.3f}s elapsed across requests and retries)")
+
         with self._idle_lock:
             self._busy = True
             self._cancel_idle_timer_locked()
@@ -296,9 +314,7 @@ class OcrWorkerClient:
                 remaining = deadline - time.monotonic()
                 if remaining <= (1.0 if attempt > 0 else 0.25):
                     if last_error is None:
-                        last_error = TimeoutError(
-                            f"OCR worker exceeded {OCR_WORKER_TOTAL_BUDGET_SECONDS:g}s total budget"
-                        )
+                        last_error = TimeoutError(budget_error())
                     break
                 ping_timeout = min(
                     OCR_WORKER_PING_TIMEOUT_SECONDS,
@@ -318,9 +334,7 @@ class OcrWorkerClient:
                     worker = self._ensure_worker(ping_timeout=ping_timeout)
                     remaining_for_req = deadline - time.monotonic()
                     if remaining_for_req <= 0.25:
-                        raise TimeoutError(
-                            f"OCR worker exceeded {OCR_WORKER_TOTAL_BUDGET_SECONDS:g}s total budget"
-                        )
+                        raise TimeoutError(budget_error())
                     req_timeout = min(
                         OCR_WORKER_REQUEST_TIMEOUT_SECONDS,
                         remaining_for_req,
@@ -348,6 +362,8 @@ class OcrWorkerClient:
                     last_error = exc
                     self.close(f"request-failed-attempt-{attempt + 1}")
             detail = str(last_error) or type(last_error).__name__
+            if isinstance(last_error, TimeoutError) and deadline - time.monotonic() <= 1.0:
+                detail = budget_error()
             raise RuntimeError(f"OCR worker failed after retry: {detail}") from last_error
         finally:
             with self._idle_lock:

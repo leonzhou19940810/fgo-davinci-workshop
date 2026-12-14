@@ -16,6 +16,12 @@ struct TableState {
     complete: bool,
     present_in_last_sync: bool,
     captured_at: Option<u64>,
+    #[serde(default)]
+    last_complete_at: Option<u64>,
+    #[serde(default)]
+    complete_trusted: bool,
+    #[serde(default)]
+    last_complete_revision: Option<u64>,
     rows: BTreeMap<String, Value>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -92,16 +98,36 @@ impl AccountStore {
         metadata: ImportMetadata,
         catalog: &AccountCatalog,
     ) -> Result<AccountSnapshot, String> {
+        self.import_with_source(raw, server, catalog, |_, _| Ok(Some((metadata, true))))?
+            .ok_or_else(|| "未提交抓包".into())
+    }
+
+    /// Decide whether to commit against the revision protected by the same
+    /// cross-process lock as the actual merge. None means confirmation pending.
+    pub(crate) fn import_with_source(
+        &self,
+        raw: &str,
+        server: Server,
+        catalog: &AccountCatalog,
+        source: impl FnOnce(Option<&SyncSource>, u64) -> Result<Option<(ImportMetadata, bool)>, String>,
+    ) -> Result<Option<AccountSnapshot>, String> {
         let parsed = parse::parse(raw)?;
-        if metadata.capture_id.is_empty() || metadata.captured_at == 0 {
-            return Err("抓包来源或时间缺失；未更新本地资料".into());
-        }
         // A file lock covers read/merge/write across independent store instances.
         // Atomic rename also lets readers observe either complete version.
         let lock = open_lock_file(&self.root.join("chaldea-account.lock"))
             .map_err(|_| "无法打开本地迦勒底存储锁")?;
         lock.lock().map_err(|_| "无法取得本地迦勒底存储锁")?;
         let current = self.load()?;
+        let Some((metadata, captured_at_trusted)) = source(
+            current.as_ref().map(|s| &s.source),
+            current.as_ref().map_or(0, |s| s.revision),
+        )?
+        else {
+            return Ok(None);
+        };
+        if metadata.capture_id.is_empty() || metadata.captured_at == 0 {
+            return Err("抓包来源或时间缺失；未更新本地资料".into());
+        }
         if let Some(previous) = &current {
             if previous.server != server || previous.account_id != parsed.account_id {
                 return Err(
@@ -109,7 +135,7 @@ impl AccountStore {
                 );
             }
             if previous.source.capture_id == metadata.capture_id {
-                return snapshot(previous);
+                return snapshot(previous).map(Some);
             }
             if metadata.captured_at < previous.source.captured_at {
                 return Err("这份抓包早于已保存资料；未用旧快照覆盖新数据".into());
@@ -128,10 +154,15 @@ impl AccountStore {
                 capture_id: String::new(),
                 captured_at: 0,
                 synced_at: 0,
+                captured_at_trusted,
             },
             tables: BTreeMap::new(),
             warnings: vec![],
         });
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or("本地资料版本号超出范围")?;
         next.warnings = parsed.warnings;
         for state in next.tables.values_mut() {
             state.present_in_last_sync = false;
@@ -178,26 +209,27 @@ impl AccountStore {
             table.rows = rows;
             table.present_in_last_sync = true;
             table.captured_at = Some(metadata.captured_at);
-            if patch.mode == Mode::Replace {
-                table.complete = true;
+            table.complete |= patch.mode == Mode::Replace;
+            // Only a dated replacement can restore trust after an undated patch.
+            if patch.mode == Mode::Replace || !captured_at_trusted {
+                table.complete_trusted = captured_at_trusted;
+                table.last_complete_at = captured_at_trusted.then_some(metadata.captured_at);
+                table.last_complete_revision = captured_at_trusted.then_some(next.revision);
             }
         }
         next.source = SyncSource {
             capture_id: metadata.capture_id,
             captured_at: metadata.captured_at,
             synced_at,
+            captured_at_trusted,
         };
-        next.revision = next
-            .revision
-            .checked_add(1)
-            .ok_or("本地资料版本号超出范围")?;
         let result = snapshot(&next)?;
         write_json_atomic(
             &self.root.join("chaldea-account.json"),
             &Some(next),
             "本地迦勒底",
         )?;
-        Ok(result)
+        Ok(Some(result))
     }
 }
 
@@ -284,12 +316,17 @@ fn snapshot(saved: &Saved) -> Result<AccountSnapshot, String> {
         .iter()
         .map(|name| {
             let state = saved.tables.get(*name);
+            let complete_captured_at = state
+                .filter(|s| s.complete && s.complete_trusted)
+                .and_then(|s| s.last_complete_at);
             SectionStatus {
                 name: (*name).into(),
                 complete: state.is_some_and(|s| s.complete),
                 present_in_last_sync: state.is_some_and(|s| s.present_in_last_sync),
                 rows: state.map_or(0, |s| s.rows.len()),
                 captured_at: state.and_then(|s| s.captured_at),
+                complete_captured_at,
+                trusted_timestamp: complete_captured_at.is_some(),
             }
         })
         .collect();
@@ -312,4 +349,67 @@ fn snapshot(saved: &Saved) -> Result<AccountSnapshot, String> {
         quests: rows(saved, "userQuest")?,
         warnings: saved.warnings.clone(),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_complete_table_needs_a_trusted_replacement_even_after_a_dated_delta() {
+    let root = tempfile::tempdir().unwrap();
+    let store = AccountStore::new(root.path().into());
+    let metadata = |time: u64| ImportMetadata {
+        capture_id: time.to_string(),
+        captured_at: time,
+    };
+    let catalog = AccountCatalog::default();
+    store.import_snapshot(
+        r#"{"cache":{"replaced":{"userGame":[{"userId":1}],"userQuest":[{"questId":101,"clearNum":1}]}}}"#,
+        Server::Cn, metadata(10), &catalog,
+    ).unwrap();
+    let file = root.path().join("chaldea-account.json");
+    let mut legacy: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    legacy["source"]
+        .as_object_mut()
+        .unwrap()
+        .remove("capturedAtTrusted");
+    for table in legacy["tables"].as_object_mut().unwrap().values_mut() {
+        table.as_object_mut().unwrap().remove("lastCompleteAt");
+        table.as_object_mut().unwrap().remove("completeTrusted");
+        table
+            .as_object_mut()
+            .unwrap()
+            .remove("lastCompleteRevision");
+    }
+    std::fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(
+        store
+            .snapshot()
+            .unwrap()
+            .unwrap()
+            .source
+            .captured_at_trusted
+    );
+    store.import_snapshot(
+        r#"{"cache":{"updated":{"userGame":[{"userId":1}],"userQuest":[{"questId":101,"clearNum":2}]}}}"#,
+        Server::Cn, metadata(30), &catalog,
+    ).unwrap();
+    let snapshot = store.snapshot().unwrap().unwrap();
+    let quests = snapshot
+        .sections
+        .iter()
+        .find(|s| s.name == "userQuest")
+        .unwrap();
+    assert!(quests.complete && !quests.trusted_timestamp);
+    assert_eq!(
+        (quests.captured_at, quests.complete_captured_at),
+        (Some(30), None)
+    );
+    store.import_snapshot(
+        r#"{"cache":{"replaced":{"userGame":[{"userId":1}],"userQuest":[{"questId":101,"clearNum":2}]}}}"#,
+        Server::Cn, metadata(40), &catalog,
+    ).unwrap();
+    let saved = store.load().unwrap().unwrap();
+    let table = &saved.tables["userQuest"];
+    assert!(table.complete_trusted);
+    assert_eq!(table.last_complete_at, Some(40));
+    assert_eq!(table.last_complete_revision, Some(3));
 }

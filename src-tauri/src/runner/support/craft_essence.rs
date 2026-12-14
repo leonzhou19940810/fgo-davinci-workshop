@@ -20,6 +20,11 @@ pub(crate) fn ordinary_support_ce_ids(config: &RunConfig) -> Vec<u32> {
     ids
 }
 
+pub(crate) fn grand_ce_mlb_required(flags: [bool; 3], slot: usize) -> bool {
+    // Bond CEs only exist at max limit break, including legacy all-true profiles.
+    slot != 1 && flags[slot]
+}
+
 pub(crate) fn grand_support_ce_ids(config: &RunConfig, index: usize) -> Vec<u32> {
     let limit = if index == 1 { 1 } else { 10 };
     let mut ids = Vec::new();
@@ -169,20 +174,22 @@ pub(crate) fn mismatch_from_ce_result(
     result: &SupportCeVerificationResult,
     effective_threshold: f64,
 ) -> Option<SupportCeMismatch> {
+    if result.passed {
+        return None;
+    }
     let summary = format_ce_verification_summary(&result.artwork_checks, &result.icon_checks);
     let debug_summary = (!summary.is_empty()).then(|| format!("{label}：{summary}"));
-    if result.passed {
-        None
-    } else if !result.full_gate_passed && result.score >= effective_threshold {
+    let reason = if result.score < effective_threshold {
+        format!("{label} 不匹配")
+    } else if !result.full_gate_passed {
         let hint = format!(
             "当完整匹配不满足且中间匹配或右上匹配满足时，要求完整匹配至少为 {:.2}，可在设置调整",
             result.full_gate_threshold
         );
-        let reason = format!(
+        format!(
             "{label} 完整匹配不足（{:.2}/{:.2}）：{hint}",
             result.full_gate_score, result.full_gate_threshold
-        );
-        Some(SupportCeMismatch::new(reason, debug_summary))
+        )
     } else if let Some(check) = result.icon_checks.iter().find(|check| !check.passed) {
         let kind = match check.kind.as_str() {
             "mlb" => "满破图标",
@@ -190,16 +197,11 @@ pub(crate) fn mismatch_from_ce_result(
             "grandBondNp" => "冠位连接牵绊图标",
             other => other,
         };
-        Some(SupportCeMismatch::new(
-            format!("{label} {kind}不匹配"),
-            debug_summary,
-        ))
+        format!("{label} {kind}不匹配")
     } else {
-        Some(SupportCeMismatch::new(
-            format!("{label} 不匹配"),
-            debug_summary,
-        ))
-    }
+        format!("{label} 不匹配")
+    };
+    Some(SupportCeMismatch::new(reason, debug_summary))
 }
 
 /// Project the ordinary CE strip from the row's right-side confirm-button
@@ -267,6 +269,15 @@ pub(crate) fn grand_ce_search_region(row: &SupportRowMatch, slot: usize) -> Opti
 #[cfg(test)]
 mod grand_bond_wire_tests {
     use super::*;
+
+    #[test]
+    fn legacy_all_true_mlb_flags_only_apply_to_non_bond_slots() {
+        assert_eq!(
+            [0, 1, 2].map(|i| grand_ce_mlb_required([true; 3], i)),
+            [true, false, true]
+        );
+        assert!(!grand_ce_mlb_required([false; 3], 0));
+    }
 
     #[test]
     fn grand_bond_slot_always_sends_bond_mode_including_any() {

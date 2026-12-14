@@ -147,6 +147,7 @@ pub(crate) fn new_project(name: String, advanced_mode: bool, grand_class: GrandC
         activity_quest: None,
         storm_pod_restock: None,
         bond_rotation: None,
+        auto_dreamfire: None,
         support_grand_mode: advanced_mode,
         support_grand_craft_essence_ids: default_support_grand_craft_essence_ids(),
         support_grand_craft_essence_id_lists: default_support_grand_craft_essence_id_lists(),
@@ -417,6 +418,7 @@ pub(crate) fn load_advanced_battle_scenes(
 }
 
 pub(crate) mod autofill;
+pub(crate) mod bond_calculator;
 mod catalog;
 pub(crate) use catalog::*;
 

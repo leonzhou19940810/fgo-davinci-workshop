@@ -129,7 +129,7 @@ pub(in crate::packet_capture) fn decoded_json(text: &str) -> Option<serde_json::
     })
 }
 
-pub(super) fn percent_decode(text: &str) -> Option<Vec<u8>> {
+pub(in crate::packet_capture) fn percent_decode(text: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(text.len());
     let mut input = text.trim().as_bytes().iter().copied();
     while let Some(byte) = input.next() {

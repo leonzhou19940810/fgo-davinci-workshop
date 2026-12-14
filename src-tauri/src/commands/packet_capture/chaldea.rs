@@ -8,6 +8,7 @@ use crate::device_operation::{DeviceOperation, OperationCancellation};
 use crate::packet_capture::{
     self, CaptureClientContext, CapturePreflight, HistoryStore, ResponseStore,
 };
+use crate::packet_capture::manual_import::{self, ManualImportOutcome};
 use crate::profiles::shared_resources::ProfileWork;
 use crate::{operation_log, runner::LogLevel, ProfileApp, Server};
 use serde::{Deserialize, Serialize};
@@ -853,4 +854,93 @@ mod tests {
         });
         assert!(done.load(Ordering::Acquire));
     }
+}
+
+#[tauri::command]
+pub(crate) async fn pick_manual_capture_file(app: ProfileApp) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.file_dialog()
+            .set_title("选择登录抓包")
+            .add_filter("登录响应", &["json", "har", "txt"])
+            .blocking_pick_file()
+            .map(|file| {
+                file.into_path()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .map_err(|_| "无法读取所选文件路径".to_owned())
+            })
+            .transpose()
+    })
+    .await
+    .map_err(|_| "打开文件对话框失败")?
+}
+
+async fn import_manual(
+    app: ProfileApp,
+    read: impl FnOnce() -> Result<String, String> + Send + 'static,
+    expected_confirmation_token: Option<String>,
+) -> Result<ManualImportOutcome, String> {
+    let work = app.state::<ProfileWork>().reserve_io()?;
+    let server = *app.state::<Mutex<Server>>().lock_or_recover();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _work = work;
+        let input = manual_import::parse(&read()?, server)?;
+        // The live metadata enrichment can fetch and write a cache. A manual
+        // import (including the confirmation preview) stays entirely local.
+        let catalog = crate::commands::catalog::account_catalog(server).unwrap_or_default();
+        let result = {
+            // Share the live sync's commit lock so two simultaneous first imports
+            // cannot both bypass the missing-time confirmation.
+            let sync = app.state::<ChaldeaSyncStore>();
+            let mut state = sync.0.lock_or_recover();
+            if server != *app.state::<Mutex<Server>>().lock_or_recover() {
+                return Err("服区已切换，请重新导入".into());
+            }
+            let outcome = input.commit(
+                &app.state::<AccountStore>(),
+                &app.state::<Arc<HistoryStore>>(),
+                &catalog,
+                expected_confirmation_token.as_deref(),
+                chrono::Utc::now().timestamp_millis() as u64,
+            )?;
+            if outcome.snapshot.is_some() && !state.phase.active() && !state.owns_capture {
+                state.phase = Phase::Synced;
+                state.message.clone_from(&outcome.message);
+                state.warnings.clone_from(&outcome.warnings);
+                state.compatibility = None;
+            }
+            outcome
+        };
+        if result.snapshot.is_some() {
+            for warning in &result.warnings {
+                operation_log::emit(&app, LogLevel::Warn, warning.clone());
+            }
+            announce(&app);
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|_| "本地导入任务失败")?
+}
+
+#[tauri::command]
+pub(crate) async fn import_manual_capture_file(
+    app: ProfileApp,
+    path: String,
+    expected_confirmation_token: Option<String>,
+) -> Result<ManualImportOutcome, String> {
+    import_manual(
+        app,
+        move || manual_import::read_file(path),
+        expected_confirmation_token,
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn import_manual_capture_text(
+    app: ProfileApp,
+    text: String,
+    expected_confirmation_token: Option<String>,
+) -> Result<ManualImportOutcome, String> {
+    import_manual(app, move || Ok(text), expected_confirmation_token).await
 }

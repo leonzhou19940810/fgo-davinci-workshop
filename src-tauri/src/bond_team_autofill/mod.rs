@@ -1,4 +1,6 @@
 //! Pure formation planning. No Tauri handles, catalog I/O or project persistence.
+pub(crate) mod bond_tables;
+pub(crate) mod calculator;
 pub(crate) mod rules;
 mod solver;
 

@@ -2,9 +2,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Box, Button, Flex, Text } from "@radix-ui/themes";
 import { InlineError } from "../../components/common/InlineError";
 import { invoke, listen } from "../../tauri";
-import type { CnActiveWorkflows } from "../../types/activeWorkflows";
+import type { CnActiveWorkflows as ActiveWorkflows } from "../../types/activeWorkflows";
+import type { DreamfireReceipt } from "../../types/battleMaintenance";
 import { chapterPauseActions, type ChapterClearStage } from "../../types/chapterClear";
 import { formatInvokeError } from "../../utils/formatInvokeError";
+
+type CnActiveWorkflows = ActiveWorkflows & {
+  bond: (NonNullable<ActiveWorkflows["bond"]> & DreamfireReceipt) | null;
+};
 
 const EMPTY: CnActiveWorkflows = {
   ember: null,
@@ -57,7 +62,7 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
     try {
       const value = (await invoke<CnActiveWorkflows | null>("get_cn_active_workflows")) ?? EMPTY;
       if (!alive.current) return;
-      if (value.bond?.phase === "awaitingPreview" && !preparedBondIds.current.has(value.bond.id)) {
+      if (value.bond?.phase === "awaitingPreview" && !value.bond.autoPolicy && !preparedBondIds.current.has(value.bond.id)) {
         const bondId = value.bond.id;
         preparedBondIds.current.add(bondId);
         setWorkflows(value);
@@ -178,7 +183,8 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
   const emberAttention = ember?.stage === "awaitingApproval";
 
   const bondTerminal = bond != null && (bond.phase === "finished" || bond.phase === "cancelled");
-  const bondAttention = bond != null && (bond.phase === "awaitingApproval" || bond.phase === "submitted" || bond.phase === "opened");
+  const interruptedReturn = bond?.phase === "resuming" && !bond.executing && busyKey !== "bond";
+  const bondAttention = bond != null && ((bond.autoPolicy && bond.phase === "awaitingPreview") || bond.phase === "awaitingApproval" || bond.phase === "submitted" || bond.phase === "opened" || interruptedReturn);
 
   const maintenanceTerminal = maintenance != null && (maintenance.phase === "finished" || maintenance.phase === "cancelled");
   const maintenanceAttention = maintenance?.canRetry === true;
@@ -265,11 +271,20 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                   </Text>
                 )}
               </Flex>
-              {bond.phase === "awaitingApproval" && bond.quote ? (
+              {bond.autoPolicy && (
+                <Text as="p" size="1" color="gray" mt="1" mb="0">
+                  自动梦火 · 从者 #{bond.servantId}
+                  {bond.autoSubmitted && bond.quote && ["opened", "resuming", "finished", "cancelled"].includes(bond.phase)
+                    ? ` · 已开放 ${bond.quote.previousCap} → ${bond.quote.nextCap} 绊 · 消耗 ${bond.quote.lanterns} 个梦火、${bond.quote.qp.toLocaleString()} QP · 任务累计 ${(bond.priorUsedInTask ?? 0) + 1}/${bond.autoPolicy.maxPerTask} 次`
+                    : ` · 本次前已用 ${bond.priorUsedForServant ?? 0}/${bond.autoPolicy.maxPerServant} 次 · 任务 ${bond.priorUsedInTask ?? 0}/${bond.autoPolicy.maxPerTask} 次`}
+                </Text>
+              )}
+              {bond.phase === "awaitingApproval" && bond.quote && (
                 <Text as="p" size="2" weight="medium" color="purple" mt="1" mb="0">
                   牵绊上限 {bond.quote.previousCap} → {bond.quote.nextCap} · 梦火 {bond.quote.lanterns} 个 · {bond.quote.qp.toLocaleString()} QP
                 </Text>
-              ) : (
+              )}
+              {(bond.autoPolicy || bond.phase !== "awaitingApproval" || !bond.quote) && (
                 <Text as="p" size="2" color="gray" role="status" mt="1" mb="0">{bond.message}</Text>
               )}
               {!bond.route && !bondTerminal && (
@@ -279,7 +294,7 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
               )}
             </Box>
             <Flex align="center" gap="2" wrap="wrap" className="workflow-dock-actions">
-              {bond.phase === "awaitingPreview" && (
+              {(bond.phase === "awaitingPreview" || (bond.autoPolicy && bond.phase === "awaitingApproval")) && (
                 <Button
                   size="2"
                   variant="soft"
@@ -313,7 +328,7 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                     await refresh();
                   })}
                 >
-                  {bond.route ? "核对开放结果并续刷" : "核对开放结果"}
+                  {bond.route && !bond.autoSubmitted ? "核对开放结果并续刷" : "核对开放结果"}
                 </Button>
               )}
               {bond.phase === "opened" && (
@@ -331,9 +346,19 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                   {bond.route ? "返回原关卡续刷" : "已返回原关助战，继续"}
                 </Button>
               )}
+              {interruptedReturn && <>
+                {bond.route && <Button size="2" onClick={() => void runAction("bond", async () => {
+                  await invoke("resume_cn_bond_workflow", { id: bond.id });
+                  await refresh();
+                })}>重新返回原关卡续刷</Button>}
+                <Button size="2" variant="soft" onClick={() => void runAction("bond", async () => {
+                  await invoke("resume_cn_bond_workflow", { id: bond.id, manualReturned: true });
+                  await refresh();
+                })}>已手动返回，继续</Button>
+              </>}
               {bondTerminal ? (
                 <Button size="2" variant="ghost" color="gray" onClick={() => dismiss("bond", bond.id)}>收起</Button>
-              ) : bond.phase !== "submitted" && bond.phase !== "resuming" && (
+              ) : bond.phase !== "submitted" && (bond.phase !== "resuming" || interruptedReturn) && (
                 <Button
                   size="2"
                   variant="soft"
@@ -344,7 +369,7 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                     await refresh();
                   })}
                 >
-                  取消梦火续刷
+                  {interruptedReturn ? "关闭续刷提示（保留已开放记录）" : "取消梦火续刷"}
                 </Button>
               )}
             </Flex>
@@ -373,6 +398,8 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
               <Text as="p" size="2" role="status" mt="1" mb="0">{maintenance.message}</Text>
               <Text as="p" size="1" color="gray" mt="1" mb="0">
                 已补购 {maintenance.purchased}/{maintenance.purchaseLimit} 罐 · 魔力棱镜 {maintenance.manaPrismsSpent}/{maintenance.manaPrismLimit} · 已换人 {maintenance.rotations} 次
+                {(maintenance.dreamfireLimit > 0 || maintenance.dreamfiresUsed > 0) &&
+                  ` · 已自动喂梦火 ${maintenance.dreamfiresUsed}/${maintenance.dreamfireLimit} 次`}
               </Text>
             </Box>
             <Flex gap="2" wrap="wrap" className="workflow-dock-actions">

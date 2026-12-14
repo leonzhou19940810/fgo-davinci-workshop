@@ -534,6 +534,7 @@ impl ObservationPort for VirtualCamera {
     ) -> AutomationResult<SkillSample> {
         let mut rig = self.0.lock_or_recover();
         let now = rig.frame();
+        let frame_id = Some(now.duration_since(rig.epoch).as_nanos() as u64);
         let g = &mut rig.game;
         if g.event.fault == Fault::BlackOnRetry && !g.hud_visible {
             return Ok(SkillSample::default());
@@ -545,6 +546,8 @@ impl ObservationPort for VirtualCamera {
                 {
                     g.fault_fired = true;
                     return Ok(SkillSample {
+                        frame_id,
+                        static_frame: false,
                         core: Some(92.0),
                         menu: Some(false),
                         slot: None,
@@ -560,6 +563,8 @@ impl ObservationPort for VirtualCamera {
                 {
                     g.fault_fired = true;
                     return Ok(SkillSample {
+                        frame_id,
+                        static_frame: false,
                         core: Some(0.0),
                         menu: Some(false),
                         slot: Some(0.0),
@@ -577,6 +582,8 @@ impl ObservationPort for VirtualCamera {
             }
         });
         Ok(SkillSample {
+            frame_id,
+            static_frame: false,
             core: Some(129.0),
             menu: Some(true),
             slot,

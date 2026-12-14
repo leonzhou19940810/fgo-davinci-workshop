@@ -212,13 +212,14 @@ describe("HomePage", () => {
   it("routes the three CN quick launches, account sync and the full workshop tool row", async () => {
     const onOpenChaldea = vi.fn();
     const onOpenQuestGuide = vi.fn();
+    const onOpenBondCalculator = vi.fn();
     const onOpenScheduler = vi.fn();
     const onOpenTeam = vi.fn();
     const user = userEvent.setup();
     renderHome({
       server: "CN", teamName: "周回", onOpenTeam, onOpenScheduler,
       onNavigateEnhancement: vi.fn(), onOpenInterlude: vi.fn(), onNavigateBond: vi.fn(),
-      onOpenEmberQuests: vi.fn(), onOpenChaldea, onOpenQuestGuide,
+      onOpenEmberQuests: vi.fn(), onOpenChaldea, onOpenQuestGuide, onOpenBondCalculator,
     });
     const quick = within(screen.getByRole("navigation", { name: "快捷启动" })).getAllByRole("button");
     expect(quick.map(button => button.getAttribute("aria-label"))).toEqual(["编队出击", "自动排程", "国服关卡资料与种火"]);
@@ -231,8 +232,10 @@ describe("HomePage", () => {
     expect(onOpenChaldea).toHaveBeenCalledOnce();
     const tools = within(screen.getByRole("region", { name: "更多工坊工具" }));
     expect(tools.getAllByRole("button").map(button => button.textContent)).toEqual([
-      "种火规划", "礼装强化", "友情点召唤", "奖池抽取", "强化任务", "幕间物语", "前往从者强化", "梦火", "数据抓取",
+      "种火规划", "礼装强化", "友情点召唤", "奖池抽取", "强化任务", "幕间物语", "前往从者强化", "梦火", "羁绊计算", "数据抓取",
     ]);
+    await user.click(tools.getByRole("button", { name: "羁绊计算" }));
+    expect(onOpenBondCalculator).toHaveBeenCalledOnce();
     await user.click(tools.getByRole("button", { name: "种火规划" }));
     expect(await screen.findByRole("dialog", { name: "种火规划" })).toBeVisible();
   });

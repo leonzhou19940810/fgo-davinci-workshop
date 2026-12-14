@@ -53,7 +53,77 @@ pub(in crate::commands::automation::cn_chapter_clear) async fn drive(
     result
 }
 
+const QUEUE_LOCKED: &str = "本章节连续多处自由关未开放，可能主线剧情尚未通关，已跳过本章剩余自由关";
+const SINGLE_LOCKED: &str = "本章节连续多处自由关未开放，可能主线剧情尚未通关，请先在「主线物语 0 AP 剧情」推进主线后再重试";
+
+fn skip_locked_spot(
+    saved: &mut Saved,
+    index: usize,
+    chapter: u32,
+    message: String,
+    locked_spots: &mut HashSet<String>,
+) -> bool {
+    let w = &mut saved.workflow;
+    let spot = w.quests[index].spot.clone();
+    let fallback = w.chapter_id;
+    let same_chapter = |q: &ChapterClearQuestProgress| {
+        (if q.chapter_id == 0 {
+            fallback
+        } else {
+            q.chapter_id
+        }) == chapter
+    };
+    // Only real navigation failures count. Dependency and snapshot skips
+    // are not independent observations of a locked location.
+    if !spot.trim().is_empty() {
+        locked_spots.insert(spot.clone());
+    }
+    let skip_chapter = locked_spots.len() >= 3
+        && !saved.awaiting_verification
+        && saved.attempt_id.is_none()
+        && !w.quests.iter().any(|q| {
+            same_chapter(q)
+                && (q.completed_runs > 0
+                    || q.status == ChapterClearQuestStatus::Completed
+                    || (q.status == ChapterClearQuestStatus::Skipped
+                        && q.skip_reason != Some(ChapterClearSkipReason::Locked)))
+        });
+    let reason = if w.mode == ChapterClearMode::FreeQueue {
+        QUEUE_LOCKED
+    } else {
+        SINGLE_LOCKED
+    };
+    for (i, q) in w.quests.iter_mut().enumerate() {
+        if q.status.done()
+            || !same_chapter(q)
+            || (!saved.retry_only_quest_ids.is_empty()
+                && !saved.retry_only_quest_ids.contains(&q.quest_id))
+        {
+            continue;
+        }
+        let same_spot = i == index || (!spot.trim().is_empty() && q.spot == spot);
+        if same_spot || skip_chapter {
+            q.status = ChapterClearQuestStatus::Skipped;
+            q.skip_reason = Some(ChapterClearSkipReason::Locked);
+            q.message = if same_spot {
+                message.clone()
+            } else {
+                reason.into()
+            };
+        }
+    }
+    reset_not_zero_ap_streak(saved);
+    saved.awaiting_verification = false;
+    saved.prior = None;
+    saved.attempt_id = None;
+    refresh_counts(&mut saved.workflow);
+    skip_chapter
+}
+
 async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
+    let mut locked_spots = HashSet::new();
+    let mut last_chapter = None;
+    let mut single_locked = false;
     loop {
         let mut saved = port.read()?;
         let is_queue = saved.workflow.mode == ChapterClearMode::FreeQueue;
@@ -120,6 +190,8 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
             sync_workflow_flags(&mut saved);
             saved.workflow.message = if is_queue {
                 format_queue_completion_message(&saved.workflow)
+            } else if single_locked {
+                SINGLE_LOCKED.into()
             } else if saved.workflow.quests.iter().any(|q| {
                 matches!(
                     q.skip_reason,
@@ -141,6 +213,10 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
         } else {
             saved.workflow.chapter_id
         };
+        if last_chapter != Some(quest_chapter_id) {
+            locked_spots.clear();
+            last_chapter = Some(quest_chapter_id);
+        }
         saved.workflow.current_quest_id = Some(quest_id);
         // Explicit retry probes real availability, even if a skipped prerequisite
         // was cleared manually and is outside this retry's scope.
@@ -235,16 +311,19 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
                 port.save(saved)?;
                 continue;
             }
-            Err(NavError::SpotLocked(msg)) if is_queue => {
+            Err(NavError::SpotLocked(msg)) => {
                 saved = port.read()?;
-                saved.workflow.quests[index].status = ChapterClearQuestStatus::Skipped;
-                saved.workflow.quests[index].skip_reason = Some(ChapterClearSkipReason::Locked);
-                saved.workflow.quests[index].message = msg;
-                reset_not_zero_ap_streak(&mut saved);
-                saved.awaiting_verification = false;
-                saved.prior = None;
-                saved.attempt_id = None;
-                refresh_counts(&mut saved.workflow);
+                let skipped_chapter =
+                    skip_locked_spot(&mut saved, index, quest_chapter_id, msg, &mut locked_spots);
+                if skipped_chapter {
+                    single_locked = !is_queue;
+                    saved.workflow.message = if is_queue {
+                        QUEUE_LOCKED
+                    } else {
+                        SINGLE_LOCKED
+                    }
+                    .into();
+                }
                 port.save(saved)?;
                 continue;
             }
@@ -276,6 +355,7 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
             }
             Err(err) => return Err(err.into_message()),
         };
+        locked_spots.clear();
         // Reload after every await; cancellation and stale workflow guards own the result.
         saved = port.read()?;
         if observation.quest_id != quest_id {

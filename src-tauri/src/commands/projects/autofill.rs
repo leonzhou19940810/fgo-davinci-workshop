@@ -508,3 +508,80 @@ pub(crate) async fn apply_team_autofill(
     .await
     .map_err(|e| e.to_string())?
 }
+
+/// Use the same configured equipment, form, support and reward-slot interpretation
+/// for projections as for autofill. No solver or autofill ownership gate is run.
+pub(super) fn bond_formation(
+    app: &crate::ProfileApp,
+    server: Server,
+    project: &Project,
+    snapshot: Option<&crate::chaldea_account::AccountSnapshot>,
+) -> Result<(crate::bond_team_autofill::SolveInput, Vec<String>), String> {
+    let catalog = planner_catalog()?;
+    let mut inventory = crate::packet_capture::AccountInventory::default();
+    if let Some(snapshot) = snapshot {
+        for card in &snapshot.cards {
+            let atlas = u64::from(card.svt_id);
+            if catalog.ces.get(&atlas).is_some_and(|ce| {
+                card.in_storage
+                    || !project.slots.iter().any(|s| {
+                        s.craft_essence_id == Some(ce.collection_no)
+                            || s.owned_grand_craft_essence_id == Some(ce.collection_no)
+                    })
+            }) {
+                continue;
+            }
+            if let Ok(id) = card.instance_id.parse() {
+                let owned = inventory.cards.entry(id).or_default();
+                owned.master_id = atlas;
+                owned.limit_count = card.ascension;
+            }
+        }
+        for row in &snapshot.collections {
+            let bond = inventory.bonds.entry(u64::from(row.svt_id)).or_default();
+            bond.rank = row.bond_level;
+            bond.exceed = row.bond_limit_extensions;
+        }
+    }
+    let forms = regional_forms(server).unwrap_or_default();
+    let root = resolve_ce_assets_dir(app);
+    let adapter = Materials {
+        inventory: &inventory,
+        catalog: &catalog,
+        forms: &forms,
+        ce_root: root.as_deref(),
+        server,
+        now: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    };
+    let mut prepared = adapter.prepare(project, &Confirmations::default());
+    // Grand bond CEs are fixed, independent of the two autofill positions.
+    for (i, slot) in project.slots.iter().enumerate() {
+        let borrowed = i == prepared.input.support;
+        let id = if borrowed && project.support_grand_mode {
+            project.support_grand_craft_essence_ids[1]
+        } else if slot.owned_grand_mode {
+            slot.owned_grand_bond_craft_essence_id
+        } else {
+            None
+        };
+        let Some(ce) = id.and_then(|id| catalog.ces.values().find(|ce| ce.collection_no == id))
+        else {
+            continue;
+        };
+        let (equipment, _) = ce.equipment(root.as_deref(), server, true, borrowed);
+        if borrowed {
+            prepared.input.borrowed.extend(equipment.effects);
+        } else if let Some(primary) = &mut prepared.input.slots[i].equipment {
+            primary.equipment.effects.extend(equipment.effects);
+        } else {
+            prepared.input.slots[i].equipment = Some(crate::bond_team_autofill::Copy {
+                instance: 0,
+                equipment,
+            });
+        }
+    }
+    Ok((prepared.input, prepared.warnings.into_iter().collect()))
+}

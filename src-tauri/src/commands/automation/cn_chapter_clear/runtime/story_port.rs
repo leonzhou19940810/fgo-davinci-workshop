@@ -88,12 +88,12 @@ impl StoryPort for DevicePort {
         with_cn_menu_linked(
             self.app.clone(),
             Some(cancel),
-            |_cv, frame, device, cancel| {
+            |cv, frame, device, cancel| {
                 cancel.check()?;
                 let (w, h) = tap_size(device, frame)?;
                 let from = Point::new(0.74, 0.76).to_physical(w, h);
                 let to = Point::new(0.74, 0.28).to_physical(w, h);
-                crate::touch::swipe_settled(device, (w, h), from, to, 420, 240)?;
+                crate::touch::swipe_settled_with_cv(device, cv, (w, h), from, to, 420, 240)?;
                 cancel.wait(Duration::from_millis(750));
                 cancel.check()?;
                 Ok(())
@@ -174,7 +174,7 @@ impl StoryPort for DevicePort {
                     match action {
                         StoryPhaseAction::Tap { point, .. } => {
                             cancel.check()?;
-                            crate::touch::tap_humanized(device, size, point)?;
+                            crate::touch::tap_humanized_with_cv(device, cv, size, point)?;
                             need_fresh = true;
                             cancel.wait(Duration::from_millis(550));
                         }

@@ -402,6 +402,7 @@ describe("DebugPage", () => {
         servantId: 418,
         servantVariantKey: "418:1",
         supportGrandMode: true,
+        grandCraftEssenceMlbRequired: [true, false, true],
         supportStarMapScoreMin: 62,
         supportGrandStarMapScoreMin: 16,
       })

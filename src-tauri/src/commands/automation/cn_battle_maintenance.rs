@@ -1,13 +1,14 @@
 //! Per-task CN replenishment and formation expectations. Purchase intent is
 //! persisted before the game's confirmation tap; an uncertain tap is verified,
 //! never replayed. Only explicitly enabled tasks enter this coordinator.
-use crate::sync_util::MutexExt;
-use super::cn_bond_workflow::BondRoute;
+use super::cn_bond_workflow::{self, BondPhase, BondRoute, BondWorkflow};
 use super::cn_storm_pod_shop::{PurchaseQuote, ShopQuote, SubmitFailure};
 use super::*;
 use crate::models::Project;
 use crate::storage::{open_lock_file, read_json_or_default, write_json_atomic};
+use crate::sync_util::MutexExt;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 mod purchase;
 mod runtime;
@@ -45,6 +46,10 @@ pub(crate) struct BattleMaintenanceSummary {
     pub purchase_limit: u32,
     pub mana_prism_limit: u64,
     pub rotations: u32,
+    #[serde(default)]
+    pub dreamfires_used: u32,
+    #[serde(default)]
+    pub dreamfire_limit: u32,
     pub needs_verification: bool,
     #[serde(default)]
     pub can_retry: bool,
@@ -66,10 +71,22 @@ struct MaintenanceTask {
     purchase: Option<PurchaseQuote>,
     #[serde(default)]
     rotation_record: Option<serde_json::Value>,
+    #[serde(default)]
+    dreamfire_usage_by_servant: BTreeMap<u32, u32>,
+    #[serde(default)]
+    pending_auto_dreamfire_workflow_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_bond_workflow_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resumed_run_id: Option<String>,
 }
 
+const JOURNAL: &str = "battle-maintenance.json";
+
 fn path(app: &crate::ProfileApp) -> PathBuf {
-    crate::paths::profile_data_dir(app).join("workflows/battle-maintenance.json")
+    crate::paths::profile_data_dir(app)
+        .join("workflows")
+        .join(JOURNAL)
 }
 fn read(app: &crate::ProfileApp) -> Result<Option<MaintenanceTask>, String> {
     read_json_or_default(&path(app), "刷本补给与轮换")
@@ -81,11 +98,17 @@ fn locked<T>(
     app: &crate::ProfileApp,
     f: impl FnOnce(&mut MaintenanceTask) -> Result<T, String>,
 ) -> Result<T, String> {
-    let file = path(app);
+    locked_at(&path(app), f)
+}
+fn locked_at<T>(
+    file: &Path,
+    f: impl FnOnce(&mut MaintenanceTask) -> Result<T, String>,
+) -> Result<T, String> {
     let lock = open_lock_file(&file.with_extension("lock")).map_err(|e| e.to_string())?;
     lock.try_lock()
         .map_err(|_| "刷本补给正在执行，请稍后重试".to_string())?;
-    let mut state = read(app)?.ok_or("没有待续接的刷本任务")?;
+    let mut state = read_json_or_default::<Option<MaintenanceTask>>(file, "刷本补给与轮换")?
+        .ok_or("没有待续接的刷本任务")?;
     f(&mut state)
 }
 fn selected_serial(app: &crate::ProfileApp) -> Result<String, String> {
@@ -98,6 +121,7 @@ fn selected_serial(app: &crate::ProfileApp) -> Result<String, String> {
 pub(crate) fn enabled(config: &RunConfig) -> bool {
     config.storm_pod_restock.as_ref().is_some_and(|s| s.enabled)
         || config.bond_rotation.as_ref().is_some_and(|s| s.enabled)
+        || config.auto_dreamfire.as_ref().is_some_and(|s| s.enabled)
 }
 
 /// Apply an existing task's in-memory formation overlay after a replenishment
@@ -108,12 +132,34 @@ pub(crate) fn prepare_run(
     project: &mut Project,
     route: Option<BondRoute>,
 ) -> Result<(), String> {
+    if config.chapter_clear
+        || config.story_clear
+        || config.rank_up_quest.is_some()
+        || config.interlude.is_some()
+    {
+        config.auto_dreamfire = None;
+    }
+    if let Some(policy) = config.auto_dreamfire.as_mut().filter(|p| p.enabled) {
+        policy.validate_limits()?;
+        if config.maintenance_id.is_none() {
+            // Bind only the originally selected owned members. A later
+            // rotation must never make a stale checkbox eligible.
+            policy.whitelist_servant_ids.retain(|id| {
+                *id > 1
+                    && project
+                        .slots
+                        .iter()
+                        .any(|slot| slot.kind == "servant" && slot.servant_id == Some(*id))
+            });
+        }
+    }
+    let policy = config.auto_dreamfire.as_ref().filter(|s| s.enabled);
     if !enabled(config) {
         config.maintenance_id = None;
         return Ok(());
     }
     if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
-        return Err("自动补购和羁绊轮换使用国服页面".into());
+        return Err("自动补购、羁绊轮换和自动梦火使用国服页面".into());
     }
     let serial = selected_serial(app)?;
     let awaiting_entry = preview_entry(config, route.as_ref())?;
@@ -125,18 +171,17 @@ pub(crate) fn prepare_run(
             {
                 return Err("续刷任务、队伍或设备已变化".into());
             }
+            if state.pending_auto_dreamfire_workflow_id.is_some() {
+                return Err("请先在梦火卡片核对上次结果".into());
+            }
+            check_continuation(app, state)?;
             if state.summary.needs_verification && state.rotation_record.is_none() {
                 return Err("上次购买或换人结果仍待核对".into());
             }
             *project = state.project.clone();
+            config.auto_dreamfire = state.config.auto_dreamfire.clone();
             apply_formation(config, project);
-            state.summary.phase = if awaiting_entry {
-                MaintenancePhase::RestockPending
-            } else {
-                MaintenancePhase::Running
-            };
             state.restock_requested = awaiting_entry;
-            state.summary.message = "继续原任务".into();
             state.segment_base = state.summary.completed_runs;
             state.config = config.clone();
             if route.is_some() {
@@ -151,6 +196,7 @@ pub(crate) fn prepare_run(
         .map_err(|_| "刷本补给正在执行".to_string())?;
     if read(app)?.is_some_and(|s| {
         s.summary.needs_verification
+            || s.pending_auto_dreamfire_workflow_id.is_some()
             || matches!(
                 s.summary.phase,
                 MaintenancePhase::RestockPending
@@ -185,6 +231,8 @@ pub(crate) fn prepare_run(
             purchase_limit: budget.map_or(0, |s| s.max_purchases),
             mana_prism_limit: budget.map_or(0, |s| u64::from(s.max_mana_prisms)),
             rotations: 0,
+            dreamfires_used: 0,
+            dreamfire_limit: policy.map_or(0, |s| s.max_per_task),
             needs_verification: false,
             can_retry: false,
         },
@@ -198,6 +246,10 @@ pub(crate) fn prepare_run(
         route,
         purchase: None,
         rotation_record: None,
+        dreamfire_usage_by_servant: BTreeMap::new(),
+        pending_auto_dreamfire_workflow_id: None,
+        active_bond_workflow_id: None,
+        resumed_run_id: None,
     };
     save(app, &state)
 }
@@ -221,6 +273,8 @@ fn discard_unentered_activity(task: &mut MaintenanceTask, pending_ingress: bool)
         || task.summary.purchased != 0
         || task.summary.mana_prisms_spent != 0
         || task.summary.rotations != 0
+        || task.summary.dreamfires_used != 0
+        || task.pending_auto_dreamfire_workflow_id.is_some()
         || task.config.activity_quest.is_none()
     {
         return false;
@@ -298,6 +352,25 @@ pub(crate) fn stored_route(app: &crate::ProfileApp, id: &str) -> Result<Option<B
     Ok(task.route)
 }
 
+// Recheck at both ends of startup: route entry and team resolution may have
+// taken place since the last check in the dreamfire adapter.
+fn check_continuation(app: &crate::ProfileApp, state: &MaintenanceTask) -> Result<(), String> {
+    let run = app
+        .state::<Mutex<RunnerHandle>>()
+        .lock_or_recover()
+        .current
+        .clone();
+    if state.summary.phase == MaintenancePhase::Cancelled
+        || (run.maintenance_active.load(Ordering::Acquire)
+            && run.team_verification.lock_or_recover().run_id() == state.run_id
+            && (run.cancel.load(Ordering::Acquire)
+                || run.stop_after_current.load(Ordering::Acquire)))
+    {
+        return Err("任务已停止，未自动续刷".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn bind_run(
     app: &crate::ProfileApp,
     config: &RunConfig,
@@ -309,6 +382,15 @@ pub(crate) fn bind_run(
     locked(app, |s| {
         if s.summary.id != id {
             return Err("补给任务已变化".into());
+        }
+        check_continuation(app, s)?;
+        if !s.run_id.is_empty() {
+            s.summary.phase = if s.restock_requested {
+                MaintenancePhase::RestockPending
+            } else {
+                MaintenancePhase::Running
+            };
+            s.summary.message = "继续原任务".into();
         }
         s.run_id = run_id.into();
         save(app, s)
@@ -614,15 +696,14 @@ pub(crate) fn cancel_cn_battle_maintenance(
     app: crate::ProfileApp,
     id: String,
 ) -> Result<(), String> {
-    if read(&app)?.as_ref().is_none_or(|s| s.summary.id != id) {
-        return Err("刷本任务已变化".into());
-    }
     let run = app
         .state::<Mutex<RunnerHandle>>()
         .lock_or_recover()
         .current
         .clone();
-    let task = read(&app)?.ok_or("刷本任务已变化")?;
+    let task = read(&app)?
+        .filter(|s| s.summary.id == id)
+        .ok_or("刷本任务已变化")?;
     if matches!(
         task.summary.phase,
         MaintenancePhase::Finished | MaintenancePhase::Cancelled
@@ -630,7 +711,7 @@ pub(crate) fn cancel_cn_battle_maintenance(
         return Ok(());
     }
     if task.run_id == run.team_verification.lock_or_recover().run_id() {
-        run.cancel.store(true, Ordering::Relaxed);
+        run.cancel.store(true, Ordering::Release);
     }
     // When a transaction holds the journal lock, its watcher stops inputs and
     // leaves the last persisted receipt for a later read-only verification.
@@ -640,7 +721,7 @@ pub(crate) fn cancel_cn_battle_maintenance(
         }
         s.summary.phase = if s.purchase.is_some() {
             MaintenancePhase::Submitted
-        } else if s.rotation_record.is_some() {
+        } else if s.rotation_record.is_some() || s.pending_auto_dreamfire_workflow_id.is_some() {
             MaintenancePhase::Paused
         } else {
             MaintenancePhase::Cancelled
@@ -657,4 +738,323 @@ pub(crate) fn cancel_cn_battle_maintenance(
         Err(error) if error.contains("正在执行") => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BondHandling {
+    Dreamfire(u32),
+    Rotate,
+    Ordinary,
+}
+
+impl MaintenanceTask {
+    fn dreamfire_counts(&self, id: u32) -> (u32, u32) {
+        (
+            self.dreamfire_usage_by_servant
+                .get(&id)
+                .copied()
+                .unwrap_or(0),
+            self.summary.dreamfires_used,
+        )
+    }
+
+    fn bond_handling(&self, servant_id: Option<u32>, level: u32, rotate: bool) -> BondHandling {
+        if let (Some(policy), Some(id)) = (&self.config.auto_dreamfire, servant_id) {
+            let (individual, total) = self.dreamfire_counts(id);
+            if (10..15).contains(&level)
+                && cn_bond_workflow::auto_eligible(policy, id, individual, total).is_ok()
+            {
+                return BondHandling::Dreamfire(id);
+            }
+        }
+        if rotate {
+            BondHandling::Rotate
+        } else {
+            BondHandling::Ordinary
+        }
+    }
+
+    fn matches_ticket(&self, ticket: &BondWorkflow) -> bool {
+        ticket.maintenance_id.as_ref() == Some(&self.summary.id)
+            && self.run_id == ticket.run_id
+            && self.pending_auto_dreamfire_workflow_id.as_ref() == Some(&ticket.id)
+    }
+
+    fn opened_accounted(&self, ticket: &BondWorkflow) -> bool {
+        if ticket.auto_policy.is_none() {
+            return true;
+        }
+        let Some(id) = ticket.servant_id else {
+            return false;
+        };
+        let (individual, total) = self.dreamfire_counts(id);
+        let increment = u32::from(ticket.auto_submitted);
+        self.pending_auto_dreamfire_workflow_id.as_ref() != Some(&ticket.id)
+            && individual >= ticket.prior_used_for_servant.saturating_add(increment)
+            && total >= ticket.prior_used_in_task.saturating_add(increment)
+    }
+
+    fn resumed_after(&self, ticket: &BondWorkflow, current: Option<&str>) -> bool {
+        ticket.maintenance_id.as_ref() == Some(&self.summary.id)
+            && self.active_bond_workflow_id.as_ref() == Some(&ticket.id)
+            && self.resumed_run_id.as_ref() == Some(&self.run_id)
+            && !self.run_id.is_empty()
+            && self.run_id != ticket.run_id
+            && current.is_none_or(|id| id == self.run_id)
+            && self.opened_accounted(ticket)
+    }
+
+    fn record_opened(&mut self, ticket: &BondWorkflow) -> Result<bool, String> {
+        let id = ticket.servant_id.ok_or("梦火从者编号缺失")?;
+        if !matches!(ticket.phase, BondPhase::Opened | BondPhase::Resuming)
+            || ticket.maintenance_id.as_ref() != Some(&self.summary.id)
+            || (ticket.phase == BondPhase::Opened && self.run_id != ticket.run_id)
+        {
+            return Err("梦火开放回执与原刷本任务不一致".into());
+        }
+        let before = (ticket.prior_used_for_servant, ticket.prior_used_in_task);
+        let increment = u32::from(ticket.auto_submitted);
+        let after = (
+            before.0.saturating_add(increment),
+            before.1.saturating_add(increment),
+        );
+        // Resuming can outlive bind_run without a successful launch receipt.
+        // Only acknowledge the exact existing counts across a segment change.
+        // Any new charge still requires matches_ticket, including the run ID.
+        if self.pending_auto_dreamfire_workflow_id.is_none() && self.dreamfire_counts(id) == after {
+            return Ok(false);
+        }
+        if !self.matches_ticket(ticket) || self.dreamfire_counts(id) != before {
+            return Err("自动梦火回执或累计用量已变化，请核对任务".into());
+        }
+        let q = ticket.quote.as_ref().ok_or("缺少梦火开放费用回执")?;
+        if ticket.auto_submitted {
+            self.dreamfire_usage_by_servant.insert(id, after.0);
+            self.summary.dreamfires_used = after.1;
+            self.summary.message = format!(
+                "已自动为{}（编号 {}）开放 {} → {} 绊，消耗 {} 个梦火、{} QP。本从者累计 {} 次，任务累计 {}/{} 次",
+                ticket.servant, id, q.previous_cap, q.next_cap, q.lanterns, q.qp, after.0, after.1, self.summary.dreamfire_limit);
+        } else {
+            self.summary.message = format!("已核对{}手动使用梦火的结果", ticket.servant);
+        }
+        self.pending_auto_dreamfire_workflow_id = None;
+        self.summary.needs_verification = false;
+        self.summary.phase = if self.summary.remaining_runs == Some(0) {
+            MaintenancePhase::Finished
+        } else {
+            MaintenancePhase::Paused
+        };
+        Ok(true)
+    }
+}
+
+pub(crate) fn bond_handling(
+    app: &crate::ProfileApp,
+    task_id: &str,
+    name: &str,
+    level: u32,
+) -> Result<BondHandling, String> {
+    let task = read(app)?
+        .filter(|s| s.summary.id == task_id)
+        .ok_or("羁绊任务已变化")?;
+    let rotate = task.config.bond_rotation.as_ref().is_some_and(|settings| {
+        super::cn_bond_rotation::eligible_slot_for_observation(&task.project, settings, name, level)
+    });
+    let auto = task
+        .config
+        .auto_dreamfire
+        .as_ref()
+        .is_some_and(|s| s.enabled && !s.whitelist_servant_ids.is_empty());
+    let id = if auto && (10..15).contains(&level) {
+        let owned: Vec<_> = task
+            .project
+            .slots
+            .iter()
+            .filter(|s| s.kind == "servant")
+            .filter_map(|s| s.servant_id)
+            .collect();
+        Some(crate::commands::catalog::resolve_cn_servant_identity_name(
+            name, &owned,
+        )?)
+    } else {
+        None
+    };
+    Ok(task.bond_handling(id, level, rotate))
+}
+
+pub(super) fn bind_dreamfire(
+    app: &crate::ProfileApp,
+    ticket: &mut BondWorkflow,
+    id: u32,
+    persist: impl FnOnce(&BondWorkflow) -> Result<(), String>,
+) -> Result<(), String> {
+    locked(app, |s| {
+        if ticket.maintenance_id.as_ref() != Some(&s.summary.id)
+            || s.run_id != ticket.run_id
+            || s.serial != selected_serial(app)?
+            || s.summary.phase != MaintenancePhase::Running
+            || s.pending_auto_dreamfire_workflow_id.is_some()
+        {
+            return Err("自动梦火任务、设备或待核对记录发生变化".into());
+        }
+        let policy = s.config.auto_dreamfire.as_ref().ok_or("未启用自动梦火")?;
+        let (individual, total) = s.dreamfire_counts(id);
+        cn_bond_workflow::auto_eligible(policy, id, individual, total)?;
+        ticket.prior_used_for_servant = individual;
+        ticket.prior_used_in_task = total;
+        ticket.auto_policy = Some(policy.clone());
+        ticket.message = "已保存自动梦火预授权，等待战斗结束后核对实机预览".into();
+        persist(ticket)?;
+        s.pending_auto_dreamfire_workflow_id = Some(ticket.id.clone());
+        s.summary.completed_runs = s.segment_base.saturating_add(ticket.completed_runs);
+        s.summary.remaining_runs = ticket
+            .remaining_runs
+            .or_else(|| (!s.config.repeat_mission).then_some(0));
+        s.summary.message = ticket.message.clone();
+        s.summary.needs_verification = true;
+        save(app, s)
+    })
+}
+
+/// Called under the bond journal lock only after the battle start returned
+/// successfully. bind_run has already persisted the new segment's ID.
+pub(super) fn record_dreamfire_resume(
+    bond_file: &Path,
+    ticket: &BondWorkflow,
+) -> Result<(), String> {
+    let Some(id) = &ticket.maintenance_id else {
+        return Ok(());
+    };
+    let file = bond_file.with_file_name(JOURNAL);
+    locked_at(&file, |task| {
+        if &task.summary.id != id
+            || task.run_id.is_empty()
+            || task.run_id == ticket.run_id
+            || !task.opened_accounted(ticket)
+        {
+            return Err("梦火续刷战斗或用量回执已变化".into());
+        }
+        task.active_bond_workflow_id = Some(ticket.id.clone());
+        task.resumed_run_id = Some(task.run_id.clone());
+        write_json_atomic(&file, &Some(task), "刷本补给与轮换")
+    })
+}
+
+pub(super) fn dreamfire_resumed(
+    bond_file: &Path,
+    ticket: &BondWorkflow,
+    current: Option<&str>,
+) -> Result<bool, String> {
+    if ticket.maintenance_id.is_none() {
+        return Ok(false);
+    }
+    let task: Option<MaintenanceTask> =
+        read_json_or_default(&bond_file.with_file_name(JOURNAL), "刷本补给与轮换")?;
+    Ok(task.is_some_and(|task| task.resumed_after(ticket, current)))
+}
+
+fn active_dreamfire_run(run: &BattleRunHandle, run_id: &str) -> bool {
+    run.team_verification.lock_or_recover().run_id() == run_id
+        && run.maintenance_active.load(Ordering::Acquire)
+        && !run.cancel.load(Ordering::Acquire)
+        && !run.stop_after_current.load(Ordering::Acquire)
+}
+
+pub(super) fn check_auto_resume(
+    app: &crate::ProfileApp,
+    ticket: &BondWorkflow,
+) -> Result<(), String> {
+    let task = read(app)?.ok_or("原刷本任务已变化")?;
+    let run = app
+        .state::<Mutex<RunnerHandle>>()
+        .lock_or_recover()
+        .current
+        .clone();
+    if ticket.maintenance_id.as_ref() != Some(&task.summary.id)
+        || task.run_id != ticket.run_id
+        || !task.opened_accounted(ticket)
+        || task.summary.phase != MaintenancePhase::Paused
+        || !active_dreamfire_run(&run, &ticket.run_id)
+    {
+        return Err("任务已停止，未自动续刷".into());
+    }
+    Ok(())
+}
+
+pub(super) fn check_dreamfire(
+    app: &crate::ProfileApp,
+    ticket: &BondWorkflow,
+    automatic: bool,
+) -> Result<(), String> {
+    let s = read(app)?
+        .filter(|s| s.matches_ticket(ticket))
+        .ok_or("原自动梦火任务或回执已变化")?;
+    let id = ticket.servant_id.ok_or("缺少梦火从者编号")?;
+    if s.serial != selected_serial(app)?
+        || s.config.auto_dreamfire != ticket.auto_policy
+        || s.dreamfire_counts(id) != (ticket.prior_used_for_servant, ticket.prior_used_in_task)
+    {
+        return Err("自动梦火设备、授权或已用次数发生变化".into());
+    }
+    if automatic {
+        let run = app
+            .state::<Mutex<RunnerHandle>>()
+            .lock_or_recover()
+            .current
+            .clone();
+        if s.summary.phase != MaintenancePhase::Running
+            || !active_dreamfire_run(&run, &ticket.run_id)
+        {
+            return Err("本段战斗已停止，不再自动使用梦火".into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn finish_dreamfire(
+    app: &crate::ProfileApp,
+    ticket: &BondWorkflow,
+) -> Result<(), String> {
+    locked(app, |s| {
+        if s.serial != selected_serial(app)? {
+            return Err("梦火续刷设备已变化".into());
+        }
+        if s.record_opened(ticket)? {
+            save(app, s)?;
+            crate::recognition_diagnostics::logs::record(app, "AutoDreamfire", &s.summary.message);
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn cancel_dreamfire(
+    app: &crate::ProfileApp,
+    ticket: &BondWorkflow,
+) -> Result<(), String> {
+    cancel_dreamfire_at(&path(app), ticket)
+}
+
+pub(super) fn cancel_dreamfire_at(file: &Path, ticket: &BondWorkflow) -> Result<(), String> {
+    // Resuming is written after accounting. Closing an orphaned prompt does
+    // not require recreating a missing task or modifying a different one.
+    if ticket.phase == BondPhase::Resuming && !file.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    locked_at(file, |s| {
+        if s.matches_ticket(ticket)
+            || (matches!(ticket.phase, BondPhase::Opened | BondPhase::Resuming)
+                && ticket.maintenance_id.as_ref() == Some(&s.summary.id)
+                && s.run_id == ticket.run_id)
+        {
+            if matches!(ticket.phase, BondPhase::Opened | BondPhase::Resuming) {
+                s.record_opened(ticket)?;
+            }
+            s.pending_auto_dreamfire_workflow_id = None;
+            s.summary.needs_verification = false;
+            s.summary.phase = MaintenancePhase::Cancelled;
+            s.summary.message = "已取消自动梦火续刷，保留已核对用量".into();
+            write_json_atomic(file, &Some(s), "刷本补给与轮换")?;
+        }
+        Ok(())
+    })
 }

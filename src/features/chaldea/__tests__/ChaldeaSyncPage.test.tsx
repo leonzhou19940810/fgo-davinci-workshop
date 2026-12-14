@@ -272,3 +272,28 @@ it("ignores a late authorization prompt response after sync cancellation", async
   expect(screen.queryByLabelText("Reqable API key")).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "手动输入 API key" })).not.toBeInTheDocument();
 });
+
+it("offers both local import entries and refreshes the account without device setup", async () => {
+  const user = userEvent.setup();
+  vi.mocked(invoke).mockImplementation(async cmd => {
+    if (cmd === "get_chaldea_workspace") return structuredClone(workspace);
+    if (cmd === "pick_manual_capture_file") return "/test/login.har";
+    if (cmd === "import_manual_capture_file") {
+      workspace = { ...idle, phase: "synced", message: "导入完成", warnings: ["已按当前时间写入首次快照"], snapshot };
+      return { status: "imported", message: "导入完成", warnings: ["已按当前时间写入首次快照"], snapshot };
+    }
+    throw new Error(cmd);
+  });
+  renderWithTheme(<ChaldeaSyncPage onBack={vi.fn()} />);
+  await screen.findByText("尚未同步账号");
+  const buttons = screen.getAllByRole("button", { name: "手动导入抓包" });
+  expect(buttons).toHaveLength(2);
+  await user.click(buttons[0]);
+  await user.click(screen.getByRole("button", { name: /选择文件/ }));
+  await user.click(screen.getByRole("button", { name: "导入抓包" }));
+  expect(await screen.findByText("模拟御主")).toBeVisible();
+  expect(screen.getByText(/已按当前时间写入首次快照/)).toBeVisible();
+  expect(vi.mocked(invoke).mock.calls.map(call => call[0])).toEqual([
+    "get_chaldea_workspace", "pick_manual_capture_file", "import_manual_capture_file", "get_chaldea_workspace",
+  ]);
+});

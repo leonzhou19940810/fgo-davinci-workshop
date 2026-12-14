@@ -473,7 +473,10 @@ impl Runner {
             let mlb_required = if self.config.support_grand_mode {
                 (0..3).any(|slot| {
                     !grand_support_ce_ids(&self.config, slot).is_empty()
-                        && self.config.support_grand_craft_essence_mlb_required[slot]
+                        && grand_ce_mlb_required(
+                            self.config.support_grand_craft_essence_mlb_required,
+                            slot,
+                        )
                 })
             } else {
                 self.config.support_craft_essence_mlb_required

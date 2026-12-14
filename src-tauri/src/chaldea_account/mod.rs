@@ -45,6 +45,12 @@ pub(crate) struct SyncSource {
     pub capture_id: String,
     pub captured_at: u64,
     pub synced_at: u64,
+    #[serde(default = "default_trusted")]
+    pub captured_at_trusted: bool,
+}
+
+fn default_trusted() -> bool {
+    true
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -174,6 +180,10 @@ pub(crate) struct SectionStatus {
     pub present_in_last_sync: bool,
     pub rows: usize,
     pub captured_at: Option<u64>,
+    #[serde(default)]
+    pub complete_captured_at: Option<u64>,
+    #[serde(default)]
+    pub trusted_timestamp: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

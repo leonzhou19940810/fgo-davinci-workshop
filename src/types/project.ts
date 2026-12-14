@@ -151,7 +151,17 @@ export interface BondRotationSlot {
   candidates: number[];
 }
 
+export interface AutoDreamfireSettings {
+  enabled: boolean;
+  whitelistServantIds: number[];
+  maxPerServant: number;
+  maxPerTask: number;
+  minLanternsReserve: number;
+  minQpReserve: number;
+}
+
 export interface BondRotationSettings {
+  targetBondLevel?: number | null;
   enabled: boolean;
   slots: BondRotationSlot[];
 }
@@ -160,6 +170,7 @@ export interface Project {
   activityQuest?: ActivityQuestTarget | null;
   stormPodRestock?: StormPodRestockSettings | null;
   bondRotation?: BondRotationSettings | null;
+  autoDreamfire?: AutoDreamfireSettings | null;
   useTeapot?: boolean;
   useStormPod?: boolean;
   id: string;

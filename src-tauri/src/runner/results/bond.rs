@@ -99,14 +99,49 @@ impl Runner {
                     None
                 }
             };
-            let handled_by_rotation = read
-                .as_ref()
-                .is_some_and(|read| self.maintenance_handles_bond(read));
+            use crate::commands::automation::cn_battle_maintenance::BondHandling;
+            let handling = read.as_ref().map_or(Ok(BondHandling::Ordinary), |r| {
+                self.maintenance_bond_handling(r)
+            });
+            let handled_by_rotation = matches!(handling, Ok(BondHandling::Rotate));
+            if let (Some(read), Ok(BondHandling::Dreamfire(id))) = (&read, &handling) {
+                self.completed_mission_runs = self.completed_mission_runs.saturating_add(1);
+                self.emit_run_progress();
+                if self.is_cancelled() || self.should_stop_after_current() {
+                    self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+                    return Ok(());
+                }
+                match crate::commands::automation::cn_bond_workflow::capture_auto_bond_stop(
+                    self.app(),
+                    &self.config,
+                    self.completed_mission_runs,
+                    read,
+                    self.bond_route.clone(),
+                    &self.ap_recovery_usage,
+                    *id,
+                ) {
+                    Ok(()) => {
+                        self.emit(
+                            "BattleResultBond",
+                            "已命中自动梦火白名单，结束本段战斗后核对预览",
+                        );
+                        self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+                    }
+                    Err(error) => self.fail_action("BattleResultBond", "保存自动梦火任务", error),
+                }
+                return Ok(());
+            }
+            if let Err(error) = handling {
+                self.completed_mission_runs = self.completed_mission_runs.saturating_add(1);
+                self.emit_run_progress();
+                self.fail_action("BattleResultBond", "核对满绊从者", error);
+                return Ok(());
+            }
             self.maintenance_rotation_due |= handled_by_rotation;
             match bond_result_stop_action(
                 is_level_up_overlay,
                 read.as_ref(),
-                self.config.stop_on_bond_level_up,
+                self.config.stop_on_bond_level_up && !handled_by_rotation,
                 self.config.stop_on_bond_max_level && !handled_by_rotation,
             ) {
                 BondResultStopAction::StopOnLevelUp => {

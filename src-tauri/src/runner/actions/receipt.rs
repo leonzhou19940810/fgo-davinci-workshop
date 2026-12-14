@@ -3,6 +3,14 @@
 use super::*;
 
 impl Runner {
+    pub(super) fn skill_capture_dir(&self) -> AutomationResult<Option<tempfile::TempDir>> {
+        Ok(self
+            .config
+            .auto_capture_skill_use_probe
+            .then(tempfile::tempdir)
+            .transpose()?)
+    }
+
     pub(super) fn retry_servant_skill(
         &mut self,
         slot: Option<(Point, f64)>,
@@ -13,11 +21,11 @@ impl Runner {
         if self.resume_pending() {
             return Err(checkpoint::UNPROVEN.into());
         }
+        let mut scratch = self.skill_capture_dir()?;
         let cancel = &self.cancel;
         let clock = &self.clock;
         self.touch
             .retry_tap_if(self.io.port(), cancel, point, |port| {
-                let mut scratch = None;
                 let mut tracker = SkillActivationProbe::default();
                 for pass in 0..2 {
                     if pass == 1 {
@@ -27,11 +35,7 @@ impl Runner {
                         return Err("操作已取消".into());
                     }
                     let sample = port.skill_sample(Some(point), &mut scratch)?;
-                    let evidence = tracker.stable_reading(
-                        sample.core,
-                        sample.menu,
-                        sample.slot.map(|now| (pre, now)),
-                    );
+                    let (evidence, _) = tracker.stable_reading(&sample, Some(pre));
                     if evidence.cooldown {
                         return Ok(false);
                     }
@@ -53,7 +57,7 @@ impl Runner {
         let Some((point, pre)) = slot.filter(|(_, v)| v.is_finite() && *v >= 35.0) else {
             return Err("技能槽基准不明，已保留现场，未重复点击".into());
         };
-        let mut scratch = None;
+        let mut scratch = self.skill_capture_dir()?;
         let mut tracker = SkillActivationProbe::default();
         let mut ready = 0;
         // Keep the existing activation timeout. This separate check closes
@@ -66,7 +70,10 @@ impl Runner {
             let sample = self
                 .observations()
                 .skill_sample(Some(point), &mut scratch)?;
-            let e = tracker.stable_reading(sample.core, sample.menu, sample.slot.map(|v| (pre, v)));
+            let (e, fresh) = tracker.stable_reading(&sample, Some(pre));
+            if !fresh {
+                continue;
+            }
             if e.cooldown {
                 return Ok(SkillPostTapOutcome::AlreadyUsed);
             }
@@ -102,14 +109,30 @@ impl SkillActivationProbe {
     // Keep the raw per-frame classifier and all its thresholds unchanged.
     pub(super) fn stable_reading(
         &mut self,
-        luma: Option<f64>,
-        menu: Option<bool>,
-        slot: Option<(f64, f64)>,
-    ) -> SkillEvidence {
-        let mut evidence = self.observe(luma, menu, slot);
+        sample: &crate::runner::io::SkillSample,
+        pre: Option<f64>,
+    ) -> (SkillEvidence, bool) {
+        let fresh = !sample.static_frame
+            && sample
+                .frame_id
+                .is_some_and(|id| self.previous_frame_id.is_none_or(|previous| id > previous));
+        self.previous_frame_id = self.previous_frame_id.max(sample.frame_id);
+        if !fresh {
+            // A repeated HUD is still readable. It cannot advance either streak.
+            let lit = sample.core.is_some_and(|v| v >= 12.0);
+            return (
+                SkillEvidence {
+                    lit,
+                    menu_visible: sample.menu.filter(|_| lit),
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+        let mut evidence = self.observe(sample.core, sample.menu, pre.zip(sample.slot));
         let was_cooldown = std::mem::replace(&mut self.previous_cooldown, evidence.cooldown);
         evidence.cooldown &= was_cooldown;
-        evidence
+        (evidence, true)
     }
 }
 
@@ -121,7 +144,7 @@ impl Runner {
         if !self.config.verify_skill_activation {
             return Ok(SkillPostTapOutcome::ProceedWithoutDialog);
         }
-        let mut scratch = None;
+        let mut scratch = self.skill_capture_dir()?;
         let mut tracker = SkillActivationProbe::default();
         let start = self.clock.now();
         while !self.is_cancelled() {
@@ -158,20 +181,18 @@ impl Runner {
         let mut used_hint = false;
         let mut tracker = SkillActivationProbe::default();
         let activation = matches!(expectation, SkillPostTapExpectation::ActivationStart);
-        let needs_evidence = activation || slot.is_some();
-        let mut scratch = None;
+        let mut scratch = self.skill_capture_dir()?;
         loop {
             if self.is_cancelled() {
                 return Ok(SkillPostTapOutcome::Cancelled);
             }
 
-            let confirmed_used = std::mem::take(&mut used_hint);
             let probe_started = self.clock.now();
-            let (evidence, frame) = if needs_evidence {
-                self.skill_evidence(&mut tracker, &mut scratch, slot)?
-            } else {
-                (SkillEvidence::default(), None)
-            };
+            let frame = self
+                .observations()
+                .skill_frame(slot.map(|(point, _)| point), &mut scratch)?;
+            let (evidence, fresh) = tracker.stable_reading(&frame.sample, slot.map(|(_, pre)| pre));
+            let confirmed_used = fresh && std::mem::take(&mut used_hint);
             if self.is_cancelled() {
                 return Ok(SkillPostTapOutcome::Cancelled);
             }
@@ -186,8 +207,13 @@ impl Runner {
                 );
                 continue;
             }
-            let snapshot = frame.as_deref().filter(|_| evidence.lit);
-            let probe_result = self.probe_skill_use_dialog(snapshot).recoverable()?;
+            let probe_result = match frame.dialog_probe {
+                Some(probe) => Ok((probe, None)),
+                None => {
+                    let snapshot = frame.sample.image.as_deref();
+                    self.probe_skill_use_dialog(snapshot).recoverable()?
+                }
+            };
             let probe_elapsed_ms = self.clock.elapsed(probe_started).as_millis();
             if self.is_cancelled() {
                 return Ok(SkillPostTapOutcome::Cancelled);
@@ -212,7 +238,7 @@ impl Runner {
                                     if self.clock.elapsed(start) >= SKILL_ACTIVATION_START_TIMEOUT {
                                         return Err("无法复核技能已使用提示，已保留现场".into());
                                     }
-                                    used_hint = true;
+                                    used_hint |= fresh;
                                     self.clock.sleep(SKILL_POLL_INTERVAL);
                                     continue;
                                 }
@@ -315,7 +341,8 @@ impl Runner {
         snapshot: Option<&Path>,
     ) -> AutomationResult<(SkillUseDialogProbe, Option<PathBuf>)> {
         if self.config.auto_capture_skill_use_probe {
-            let image_path = self.capture_skill_use_probe_frame()?;
+            let image_path =
+                self.capture_skill_use_probe_frame(snapshot.ok_or("缺少技能回执截图")?)?;
             let probe = self.sidecar().probe_skill_use_dialog(
                 Some(&image_path),
                 SKILL_USE_DIALOG_TEMPLATE,
@@ -357,5 +384,252 @@ impl Runner {
                     .unwrap_or(false)
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::io::{ObservationPort, Reading, SkillFrame, SkillSample};
+    use crate::screen::{ElementMatch, OcrRegionResult};
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn repeated_or_static_hud_cannot_confirm_cooldown_or_menu_loss() {
+        for menu in [false, true] {
+            let mut tracker = SkillActivationProbe::default();
+            let mut sample = SkillSample {
+                core: Some(100.0),
+                menu: Some(menu),
+                slot: Some(38.0),
+                frame_id: Some(41),
+                ..Default::default()
+            };
+            for (id, static_frame) in [
+                (41, false),
+                (41, false),
+                (41, true),
+                (42, true),
+                (42, false),
+            ] {
+                sample.frame_id = Some(id);
+                sample.static_frame = static_frame;
+                let (e, _) = tracker.stable_reading(&sample, Some(120.0));
+                assert_eq!(e.menu_visible, Some(menu));
+                assert!(!e.cooldown && !e.hidden_twice);
+            }
+            sample.frame_id = Some(43);
+            sample.static_frame = false;
+            let (confirmed, _) = tracker.stable_reading(&sample, Some(120.0));
+            assert_eq!((confirmed.cooldown, confirmed.hidden_twice), (menu, !menu));
+        }
+    }
+
+    struct Camera {
+        luma: f64,
+        polls: Arc<AtomicUsize>,
+        freeze: bool,
+    }
+
+    impl ObservationPort for Camera {
+        fn skill_frame(
+            &mut self,
+            slot: Option<Point>,
+            scratch: &mut Option<tempfile::TempDir>,
+        ) -> AutomationResult<SkillFrame> {
+            assert!(scratch.is_none());
+            assert_eq!(slot, Some(SERVANT_SKILLS[0][0]));
+            let id = self.polls.fetch_add(1, Ordering::Relaxed) as u64;
+            Ok(SkillFrame {
+                sample: SkillSample {
+                    // The CN screenshots still show the action menu behind the dialog.
+                    frame_id: Some(if self.freeze { 0 } else { id }),
+                    static_frame: self.freeze,
+                    core: Some(74.0),
+                    menu: Some(true),
+                    slot: Some(112.0),
+                    image: None,
+                },
+                dialog_probe: Some(SkillUseDialogProbe {
+                    found: true,
+                    score: 0.92,
+                    mean_luma: self.luma,
+                    region: None,
+                    error: None,
+                }),
+            })
+        }
+        fn battle_ready(&mut self) -> Reading<(bool, bool)> {
+            Ok((true, true))
+        }
+        fn skill_dialog(&mut self, _: Option<&Path>) -> Reading<SkillUseDialogProbe> {
+            panic!("must use the dialog reading from the sampled frame")
+        }
+        fn element(&mut self, _: &str, _: &str) -> Reading<ElementMatch> {
+            panic!("battle readiness must use a single observation")
+        }
+        fn ocr(&mut self, _: NormRect) -> Reading<OcrRegionResult> {
+            Ok(OcrRegionResult {
+                fragments: vec![],
+                full_text: String::new(),
+            })
+        }
+        fn screen(&mut self) -> Reading<Screen> {
+            unreachable!()
+        }
+        fn battle_frame(&mut self, _: &[Point]) -> Reading<checkpoint::BattleFrame> {
+            unreachable!()
+        }
+        fn label(&mut self) -> Reading<(String, f64)> {
+            unreachable!()
+        }
+        fn scene(&mut self) -> Reading<Option<(u32, u32)>> {
+            unreachable!()
+        }
+        fn slot_luma(&mut self, _: Point) -> Reading<f64> {
+            unreachable!()
+        }
+        fn skill_sample(
+            &mut self,
+            _: Option<Point>,
+            scratch: &mut Option<tempfile::TempDir>,
+        ) -> AutomationResult<SkillSample> {
+            assert!(scratch.is_some());
+            Err("stream is dead".into())
+        }
+        fn cards(
+            &mut self,
+            _: &[u32],
+            _: Option<&Path>,
+            _: bool,
+            _: bool,
+        ) -> Reading<Vec<CommandCardMatch>> {
+            unreachable!()
+        }
+    }
+
+    struct ExpectedTap(Point);
+    impl TouchBackend for ExpectedTap {
+        fn name(&self) -> &'static str {
+            "record"
+        }
+        fn tap(&mut self, x: u32, y: u32) -> Result<(), String> {
+            assert_eq!((x, y), self.0.to_physical(1920, 1080));
+            Ok(())
+        }
+        fn swipe(&mut self, _: (u32, u32), _: (u32, u32), _: u32) -> Result<(), String> {
+            unreachable!()
+        }
+        fn swipe_with_settle(
+            &mut self,
+            _: (u32, u32),
+            _: (u32, u32),
+            _: u32,
+            _: u32,
+        ) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn debug_stream_loss_before_animation_skip_propagates_without_a_tap() {
+        let project =
+            crate::commands::projects::new_project("测试队".into(), false, Default::default());
+        let mut config = RunConfig::from_project(&project);
+        config.auto_capture_skill_use_probe = true;
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let mut runner = Runner::offline(
+            config,
+            vec![],
+            &run,
+            Arc::new(clock::VirtualClock::default()),
+            Box::new(Camera {
+                luma: 109.,
+                freeze: false,
+                polls: Arc::default(),
+            }),
+            Box::new(ExpectedTap(Point::new(0.0, 0.0))),
+        );
+        assert!(runner
+            .skip_after_skill()
+            .unwrap_err()
+            .to_string()
+            .contains("stream is dead"));
+    }
+
+    #[test]
+    fn static_dim_popup_times_out_without_skipping_or_tapping() {
+        let project =
+            crate::commands::projects::new_project("测试队".into(), false, Default::default());
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut runner = Runner::offline(
+            RunConfig::from_project(&project),
+            vec![],
+            &run,
+            Arc::new(clock::VirtualClock::default()),
+            Box::new(Camera {
+                luma: 109.,
+                freeze: true,
+                polls: polls.clone(),
+            }),
+            Box::new(ExpectedTap(Point::new(0.0, 0.0))),
+        );
+        let error = runner
+            .handle_skill_post_tap(
+                "技能",
+                SkillPostTapExpectation::ActivationStart,
+                Some((SERVANT_SKILLS[0][0], 100.)),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("无法复核"));
+        assert!(polls.load(Ordering::Relaxed) > 2);
+    }
+
+    #[test]
+    fn same_frame_dialog_confirms_immediately_and_rechecks_used_once() {
+        for (luma, expected, tap, count) in [
+            (
+                217.,
+                SkillPostTapOutcome::Confirmed,
+                SKILL_USE_CONFIRM_POINT,
+                1,
+            ),
+            (
+                109.,
+                SkillPostTapOutcome::AlreadyUsed,
+                SKIP_ANIMATION_BUTTON,
+                2,
+            ),
+        ] {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let project =
+                crate::commands::projects::new_project("测试队".into(), false, Default::default());
+            let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+            let mut runner = Runner::offline(
+                RunConfig::from_project(&project),
+                vec![],
+                &run,
+                Arc::new(clock::VirtualClock::default()),
+                Box::new(Camera {
+                    luma,
+                    freeze: luma > 200.,
+                    polls: polls.clone(),
+                }),
+                Box::new(ExpectedTap(tap)),
+            );
+            let outcome = runner
+                .handle_skill_post_tap(
+                    "技能",
+                    SkillPostTapExpectation::ActivationStart,
+                    Some((SERVANT_SKILLS[0][0], 100.)),
+                )
+                .unwrap();
+            assert_eq!(outcome, expected);
+            assert_eq!(polls.load(Ordering::Relaxed), count);
+            assert!(runner
+                .wait_for_attack_button("Battle", Duration::ZERO)
+                .unwrap());
+        }
     }
 }

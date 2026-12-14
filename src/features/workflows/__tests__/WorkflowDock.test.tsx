@@ -212,6 +212,8 @@ describe("WorkflowDock", () => {
               purchaseLimit: 20,
               manaPrismLimit: 200,
               rotations: 1,
+              dreamfiresUsed: 2,
+              dreamfireLimit: 3,
               needsVerification: true,
               canRetry: true,
             },
@@ -223,6 +225,7 @@ describe("WorkflowDock", () => {
     const region = await screen.findByRole("region", { name: "自动续刷进度" });
     expect(region).toHaveTextContent("已完成 9 场 · 剩余 11 场");
     expect(region).toHaveTextContent("已补购 9/20 罐");
+    expect(region).toHaveTextContent("已自动喂梦火 2/3 次");
     await userEvent.setup().click(screen.getByRole("button", { name: "核对操作结果" }));
     expect(invoke).toHaveBeenCalledWith("retry_cn_battle_maintenance", { id: "task" });
   });
@@ -437,6 +440,8 @@ describe("WorkflowDock", () => {
       purchaseLimit: 9,
       manaPrismLimit: 90,
       rotations: 0,
+      dreamfiresUsed: 0,
+      dreamfireLimit: 0,
       needsVerification: false,
       canRetry: true,
     };
@@ -480,3 +485,74 @@ describe("WorkflowDock", () => {
     expect(await screen.findByText("已保存脱敏诊断包：/tmp/mash-workflow-diag.zip")).toBeVisible();
   });
 });
+
+it.each(["awaitingPreview", "awaitingApproval", "submitted", "finished"] as const)(
+  "shows automatic dreamfire receipts at %s without starting another operation", async phase => {
+    const bond = {
+      id: "auto", phase, servant: "从者甲", servantId: 7, level: 10, completedRuns: 2, remainingRuns: 1,
+      autoPolicy: { enabled: true, whitelistServantIds: [7], maxPerTask: 3, maxPerServant: 1, minLanternsReserve: 5, minQpReserve: 50000000 },
+      autoSubmitted: phase === "submitted" || phase === "finished", priorUsedInTask: 1, priorUsedForServant: 0,
+      quote: phase === "awaitingPreview" ? null : { servant: "从者甲", level: 10, previousCap: 10, nextCap: 11,
+        lanterns: 1, ownedLanterns: 8, qp: 10000000, ownedQp: 60000000, portrait: [7] },
+      route: null, message: phase === "finished" ? "已开始剩余场次" : "自动梦火暂停，请核对实机库存",
+    };
+    vi.mocked(invoke).mockResolvedValue(emptyWorkflows({ bond }));
+    renderWithTheme(<WorkflowDock />);
+    const region = await screen.findByRole("region", { name: "梦火与续刷进度" });
+    expect(region).toHaveTextContent(bond.message);
+    expect(region).toHaveTextContent("自动梦火 · 从者 #7");
+    if (phase === "finished") expect(region).toHaveTextContent("任务累计 2/3 次");
+    if (phase === "submitted") {
+      expect(screen.getByRole("button", { name: "核对开放结果" })).toBeVisible();
+      expect(screen.queryByRole("button", { name: /确认使用梦火/ })).toBeNull();
+    }
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("get_cn_active_workflows");
+  },
+);
+
+it("keeps all interrupted return actions available alongside an unrelated running battle", async () => {
+  vi.mocked(invoke).mockResolvedValue(emptyWorkflows({
+    bond: {
+      id: "old-ticket", phase: "resuming", executing: false, servant: "从者甲", level: 10,
+      completedRuns: 3, remainingRuns: 5, message: "梦火已开放", quote: null,
+      route: { questId: 123, ap: 21, title: "原关卡", ember: false },
+    },
+    maintenance: {
+      id: "other-task", phase: "running", message: "无关战斗", completedRuns: 0, remainingRuns: 2,
+      purchased: 0, manaPrismsSpent: 0, purchaseLimit: 0, manaPrismLimit: 0, rotations: 0,
+      dreamfiresUsed: 0, dreamfireLimit: 0, needsVerification: false, canRetry: false,
+    },
+  }));
+  renderWithTheme(<WorkflowDock />);
+  expect(await screen.findByText("无关战斗")).toBeVisible();
+  for (const name of ["重新返回原关卡续刷", "已手动返回，继续", "关闭续刷提示（保留已开放记录）"]) {
+    expect(screen.getByRole("button", { name })).toBeEnabled();
+  }
+  expect(screen.queryByRole("button", { name: /确认使用梦火/ })).toBeNull();
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("get_cn_active_workflows");
+});
+
+it.each(["重新返回原关卡续刷", "已手动返回，继续", "关闭续刷提示（保留已开放记录）", "执行中"])(
+  "interrupted dreamfire return %s only acts on the continuation", async action => {
+    const bond = {
+      id: "resume", phase: "resuming" as const, executing: action === "执行中", servant: "从者甲", level: 10,
+      completedRuns: 3, remainingRuns: 5, autoSubmitted: true, priorUsedInTask: 1, servantId: 7,
+      autoPolicy: { maxPerTask: 3 }, message: "已开放",
+      route: { questId: 123, ap: 21, title: "原关卡", ember: false },
+      quote: { servant: "从者甲", level: 10, previousCap: 10, nextCap: 11, lanterns: 1,
+        ownedLanterns: 6, qp: 10000000, ownedQp: 60000000, portrait: [7] },
+    };
+    vi.mocked(invoke).mockResolvedValue(emptyWorkflows({ bond }));
+    renderWithTheme(<WorkflowDock />);
+    expect(await screen.findByRole("region", { name: "梦火与续刷进度" })).toHaveTextContent("任务累计 2/3 次");
+    expect(screen.queryByRole("button", { name: /确认使用梦火/ })).toBeNull();
+    if (bond.executing) {
+      expect(screen.queryByRole("button", { name: /重新返回|已手动返回|关闭续刷/ })).toBeNull();
+      return;
+    }
+    await userEvent.setup().click(screen.getByRole("button", { name: action }));
+    expect(invoke).toHaveBeenCalledWith(action.startsWith("关闭") ? "cancel_cn_bond_workflow" : "resume_cn_bond_workflow",
+      { id: bond.id, ...(action.startsWith("已手动") ? { manualReturned: true } : {}) });
+    expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).not.toContain("apply_cn_bond_workflow");
+  },
+);

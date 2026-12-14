@@ -1,3 +1,4 @@
+import { preview } from "./bondCalculator";
 import type { DeviceResolutionStatus } from "../types/deviceResolution";
 import type { CaptureHistoryState, PacketCaptureWorkspace } from "../types/packetCapture";
 import type { InvokeArgs } from "./shared";
@@ -33,11 +34,13 @@ export async function invokeDevicesMock<T>(cmd: string, args: InvokeArgs): Promi
     case "start_packet_capture":
       throw new Error("请在达·芬奇工房桌面端连接设备后执行此操作");
     case "get_packet_capture_workspace":
-      return { capture: { phase: "idle", serial: null, message: "", warnings: [], retryAfterMs: 1000 }, history: { records: [], defaultRecordId: null } } satisfies PacketCaptureWorkspace as T;
+      return { capture: { phase: "idle", serial: null, message: "", warnings: [], retryAfterMs: 1000 }, history: preview.history } satisfies PacketCaptureWorkspace as T;
     case "select_packet_capture_record":
-      throw new Error("抓包记录不存在");
+      if (args.recordId !== preview.history.defaultRecordId) throw new Error("抓包记录不存在");
+      return { entry: preview.history.records[0], sourcePackage: "manual-import", response: { body: "模拟业务字段", items: [] } } as T;
     case "delete_packet_capture_record":
-      return { records: [], defaultRecordId: null } satisfies CaptureHistoryState as T;
+      preview.history = { records: [], defaultRecordId: null };
+      return preview.history satisfies CaptureHistoryState as T;
     case "copy_packet_capture_response":
       throw new Error("暂无可复制的抓包结果");
     case "get_device_resolution":

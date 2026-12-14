@@ -74,7 +74,7 @@ export function ResourceManagementPanel({
   const runtimeReady = runtimeStatus?.installed ?? false;
   const assetsReady = assetStatus?.installed ?? false;
   const resourceBusy = runtimeBusy || assetsBusy;
-  const exitBlocked = checking || resourceBusy || assetStatus?.updateAvailable === true;
+  const exitBlocked = checking || resourceBusy;
 
   useEffect(() => {
     onExitBlockedChange?.(exitBlocked);

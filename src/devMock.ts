@@ -1,3 +1,4 @@
+import { mockBondCommand } from "./devMock/bondCalculator";
 import { commandEditorDevBridge } from "./commandEditorDevMock";
 import { invokeDevicesMock } from "./devMock/devices";
 import { invokeProjectsMock } from "./devMock/projects";
@@ -159,6 +160,14 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "download_runtime_bundles":
     case "debug_list_servant_assets":
       return invokeResourcesMock<T>(cmd);
+    case "pick_manual_capture_file":
+    case "import_manual_capture_file":
+    case "import_manual_capture_text":
+    case "get_bond_calculator_presets":
+    case "calculate_bond_plan":
+    case "suggest_bond_rotation_candidates":
+    case "apply_suggested_bond_rotation_candidates":
+      return mockBondCommand(cmd, args) as T;
     case "get_chaldea_workspace":
     case "sync_chaldea":
     case "cancel_chaldea_sync":

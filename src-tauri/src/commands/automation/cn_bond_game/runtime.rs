@@ -1,19 +1,31 @@
 //! Device-backed transitions for the durable dreamfire transaction.
-use super::super::transaction::{BondGame, SubmitFailure};
+use super::super::transaction::{BondGame, Submission, SubmitFailure, STOPPED};
 use super::super::{get_pending_bond_route, BondQuote, BondRoute};
 use super::readings::{button, confirmation_point, has_text, matched_name, rect, same_card};
 use super::{
     number, pair, preview_read, read_result, refresh, require_preview, rows, settle, tap,
-    NativeBondGame,
+    tap_checked, NativeBondGame,
 };
-use crate::commands::automation::cn_enhancement_entry::with_cn_menu;
+use crate::commands::automation::cn_battle_maintenance as maintenance;
+use crate::commands::automation::cn_enhancement_entry::{
+    open_cn_bond_limit_linked, with_cn_menu_linked,
+};
 use crate::commands::automation::{
-    cn_activity, cn_chapter, cn_ember_workflow, enter_cn_ember_quest, input_size_for_taps,
-    open_cn_bond_limit,
+    cn_activity, cn_chapter, cn_daily, cn_ember_workflow, input_size_for_taps,
 };
 use crate::runner::RunConfig;
 use crate::screen::{Point, Screen};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+
+impl NativeBondGame {
+    fn check_return(&self) -> Result<(), String> {
+        if let Some(ticket) = &self.automatic {
+            maintenance::check_auto_resume(&self.app, ticket)?;
+        }
+        Ok(())
+    }
+}
 
 impl BondGame for NativeBondGame {
     fn preview(&mut self, name: &str, level: u32) -> Result<BondQuote, String> {
@@ -26,8 +38,9 @@ impl BondGame for NativeBondGame {
         if prior.is_none() {
             let expected_name = name.clone();
             let allowed_ids = self.owned_servants.clone();
-            let selected = tauri::async_runtime::block_on(with_cn_menu(
+            let selected = tauri::async_runtime::block_on(with_cn_menu_linked(
                 app.clone(),
+                self.cancel.clone(),
                 move |cv, frame, device, cancel| {
                     refresh(cv, frame, device, cancel)?;
                     if require_preview(cv, frame).is_ok() {
@@ -43,8 +56,11 @@ impl BondGame for NativeBondGame {
                 self.quote = Some(quote.clone());
                 return Ok(quote);
             }
-            settle(app.clone())?;
-            tauri::async_runtime::block_on(open_cn_bond_limit(app.clone()))?;
+            settle(app.clone(), self.cancel.clone())?;
+            tauri::async_runtime::block_on(open_cn_bond_limit_linked(
+                app.clone(),
+                self.cancel.clone(),
+            ))?;
         }
         let target = if prior.is_none() {
             let servants = crate::commands::catalog::servants_data()?;
@@ -64,8 +80,10 @@ impl BondGame for NativeBondGame {
             None
         };
         let allowed_ids = self.owned_servants.clone();
-        let quote =
-            tauri::async_runtime::block_on(with_cn_menu(app, move |cv, frame, device, cancel| {
+        let quote = tauri::async_runtime::block_on(with_cn_menu_linked(
+            app,
+            self.cancel.clone(),
+            move |cv, frame, device, cancel| {
                 if let Some(target) = target {
                     use crate::commands::automation::cn_enhancement_entry::{
                         list_page_signature, same_list_page, CandidateTrack, PageSignature,
@@ -137,7 +155,15 @@ impl BondGame for NativeBondGame {
                         } else {
                             (top, bottom)
                         };
-                        crate::touch::swipe_settled(device, (w, h), from, to, 450, 240)?;
+                        crate::touch::swipe_settled_with_cv(
+                            device,
+                            cv,
+                            (w, h),
+                            from,
+                            to,
+                            450,
+                            240,
+                        )?;
                         cancel.wait(Duration::from_millis(450));
                     }
                     if !selected {
@@ -167,22 +193,23 @@ impl BondGame for NativeBondGame {
                     actual.portrait = prior.portrait;
                 }
                 Ok(actual)
-            }))?;
+            },
+        ))?;
         self.quote = Some(quote.clone());
         Ok(quote)
     }
     fn confirm_once(&mut self, quote: &BondQuote) -> Result<(), SubmitFailure> {
-        let sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let sent_worker = sent.clone();
-        let confirmed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let confirmed_worker = confirmed.clone();
+        let submission = std::sync::Arc::new(Submission::default());
+        let worker = submission.clone();
+        let automatic = self.automatic.clone();
         let quote = quote.clone();
         let app = self.app.clone();
         let ticket_id = self.ticket_id.clone();
         let ember_id = self.ember_workflow_id.clone();
         let allowed_ids = self.owned_servants.clone();
-        let result = tauri::async_runtime::block_on(with_cn_menu(
+        let result = tauri::async_runtime::block_on(with_cn_menu_linked(
             self.app.clone(),
+            self.cancel.clone(),
             move |cv, frame, device, cancel| {
                 refresh(cv, frame, device, cancel)?;
                 let actual = preview_read(cv, frame, &quote.servant, &allowed_ids)?;
@@ -199,11 +226,19 @@ impl BondGame for NativeBondGame {
                 }
                 let point = button(&rows(cv, frame, rect(772, 466, 958, 537))?, "开放")
                     .ok_or("未能核对开放按钮")?;
-                if let Some(id) = &ember_id {
-                    cn_ember_workflow::ensure_ember_bond_active(&app, &ticket_id, id)?;
-                }
-                sent_worker.store(true, std::sync::atomic::Ordering::SeqCst);
-                tap(device, frame, cancel, point)?;
+                let check = || {
+                    if let Some(id) = &ember_id {
+                        cn_ember_workflow::ensure_ember_bond_active(&app, &ticket_id, id)?;
+                    }
+                    if let Some(ticket) = &automatic {
+                        maintenance::check_dreamfire(&app, ticket, true)
+                            .map_err(|_| STOPPED.to_string())?;
+                    }
+                    cancel.check()
+                };
+                tap_checked(device, frame, cancel, point, || {
+                    worker.before_input(false, check)
+                })?;
                 // The CN dialog identifies the operation and its QP, but omits
                 // the servant's name. Identity comes from the stable bound
                 // preview immediately above; fees are independently read here.
@@ -217,11 +252,9 @@ impl BondGame for NativeBondGame {
                     let cost = number(cv, frame, rect(510, 226, 657, 259))?;
                     let owned = number(cv, frame, rect(480, 264, 660, 295))?;
                     if let Some(point) = confirmation_point(&dialog, cost, owned, &quote) {
-                        if let Some(id) = &ember_id {
-                            cn_ember_workflow::ensure_ember_bond_active(&app, &ticket_id, id)?;
-                        }
-                        tap(device, frame, cancel, point)?;
-                        confirmed_worker.store(true, std::sync::atomic::Ordering::SeqCst);
+                        tap_checked(device, frame, cancel, point, || {
+                            worker.before_input(true, check)
+                        })?;
                         return Ok(());
                     }
                     return Err("梦火确认框或费用与已核对预览不一致，未点击决定".into());
@@ -229,21 +262,22 @@ impl BondGame for NativeBondGame {
                 Err("未能核对梦火最终确认框，请检查游戏；不会重发开放操作".into())
             },
         ));
-        self.confirmed_submission = confirmed.load(std::sync::atomic::Ordering::SeqCst);
+        self.confirmed_submission = result.is_ok();
         result.map_err(|error| {
-            if sent.load(std::sync::atomic::Ordering::SeqCst) {
-                SubmitFailure::AfterSend(error)
-            } else {
-                SubmitFailure::BeforeSend(error)
-            }
+            let stopped = self
+                .cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire));
+            submission.failure(stopped, error)
         })
     }
     fn opened(&mut self, quote: &BondQuote) -> Result<bool, String> {
         let quote = quote.clone();
         let confirmed_submission = self.confirmed_submission;
         let allowed_ids = self.owned_servants.clone();
-        tauri::async_runtime::block_on(with_cn_menu(
+        tauri::async_runtime::block_on(with_cn_menu_linked(
             self.app.clone(),
+            self.cancel.clone(),
             move |cv, frame, device, cancel| {
                 let end = Instant::now() + Duration::from_secs(30);
                 while Instant::now() < end {
@@ -296,12 +330,14 @@ impl BondGame for NativeBondGame {
         ))
     }
     fn resume(&mut self, route: Option<&BondRoute>, config: RunConfig) -> Result<(), String> {
+        self.check_return()?;
         if let Some(quote) = self.quote.clone() {
             // The workflow has durably saved Opened before this adapter is
             // called. It is now safe to dismiss the verified result animation,
             // which returns to the CN empty selection page.
-            tauri::async_runtime::block_on(with_cn_menu(
+            tauri::async_runtime::block_on(with_cn_menu_linked(
                 self.app.clone(),
+                self.cancel.clone(),
                 move |cv, frame, device, cancel| {
                     refresh(cv, frame, device, cancel)?;
                     if let Some(point) = read_result(cv, frame, &quote)? {
@@ -313,8 +349,9 @@ impl BondGame for NativeBondGame {
             ))?;
         }
         if route.is_none() {
-            tauri::async_runtime::block_on(with_cn_menu(
+            tauri::async_runtime::block_on(with_cn_menu_linked(
                 self.app.clone(),
+                self.cancel.clone(),
                 |cv, frame, device, cancel| {
                     refresh(cv, frame, device, cancel)?;
                     if cv.detect(Some(frame))? != Screen::SupportSelect {
@@ -323,6 +360,7 @@ impl BondGame for NativeBondGame {
                     Ok(())
                 },
             ))?;
+            self.check_return()?;
             return cn_ember_workflow::start_battle_after_bond(
                 self.app.clone(),
                 config,
@@ -334,12 +372,24 @@ impl BondGame for NativeBondGame {
         }
         let route = route.unwrap();
         if let Some(activity) = &route.activity {
-            tauri::async_runtime::block_on(cn_activity::return_to_activity(
-                self.app.clone(),
-                route.quest_id,
-                route.ap,
-                activity.storm_pods,
-            ))?;
+            self.check_return()?;
+            if let Some(signal) = &self.cancel {
+                tauri::async_runtime::block_on(cn_activity::return_to_activity_controlled(
+                    self.app.clone(),
+                    route.quest_id,
+                    route.ap,
+                    activity.storm_pods,
+                    signal.clone(),
+                ))?;
+            } else {
+                tauri::async_runtime::block_on(cn_activity::return_to_activity(
+                    self.app.clone(),
+                    route.quest_id,
+                    route.ap,
+                    activity.storm_pods,
+                ))?;
+            }
+            self.check_return()?;
             return cn_ember_workflow::start_battle_after_bond(
                 self.app.clone(),
                 config,
@@ -355,8 +405,9 @@ impl BondGame for NativeBondGame {
         }
         // Return from the bond preview to the ordinary menu before reusing the
         // same route that led into the interrupted run.
-        tauri::async_runtime::block_on(with_cn_menu(
+        tauri::async_runtime::block_on(with_cn_menu_linked(
             self.app.clone(),
+            self.cancel.clone(),
             |cv, frame, device, cancel| {
                 for _ in 0..4 {
                     refresh(cv, frame, device, cancel)?;
@@ -386,15 +437,20 @@ impl BondGame for NativeBondGame {
         if self.route.as_ref().map(|r| r.quest_id) != Some(route.quest_id) {
             return Err("原关卡记录已变化".into());
         }
+        self.check_return()?;
         if route.ember {
-            let global = self.app.global().clone();
-            let cache =
-                tauri::Manager::state::<crate::commands::quest_guide::QuestGuideCache>(&global);
-            tauri::async_runtime::block_on(enter_cn_ember_quest(
+            tauri::async_runtime::block_on(cn_daily::enter_cn_ember_quest_controlled(
                 self.app.clone(),
-                cache,
                 route.quest_id,
                 route.ap,
+                self.cancel.clone().unwrap_or_default(),
+            ))?;
+        } else if let Some(signal) = &self.cancel {
+            tauri::async_runtime::block_on(cn_chapter::return_to_cn_chapter_quest_controlled(
+                self.app.clone(),
+                route.quest_id,
+                route.ap,
+                signal.clone(),
             ))?;
         } else {
             tauri::async_runtime::block_on(cn_chapter::return_to_cn_chapter_quest(
@@ -403,6 +459,7 @@ impl BondGame for NativeBondGame {
                 route.ap,
             ))?;
         }
+        self.check_return()?;
         cn_ember_workflow::start_battle_after_bond(
             self.app.clone(),
             config,

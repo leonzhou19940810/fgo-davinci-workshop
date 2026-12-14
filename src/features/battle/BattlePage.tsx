@@ -77,6 +77,7 @@ interface BattlePageProps {
   beforeShare?: (projectId: string) => Promise<void>;
   onFormationImported?: (project: Project) => void;
   onUpdateProject: (project: Project) => Promise<void>;
+  onProjectSaved?: (project: Project) => void;
   onBack: () => void;
   onOpenHome?: () => void;
   onAutomationStart?: (maxRuns: number | null) => void;
@@ -106,6 +107,7 @@ export function BattlePage({
   beforeShare,
   onFormationImported,
   onUpdateProject,
+  onProjectSaved,
   onBack,
   onOpenHome,
   onAutomationStart,
@@ -623,6 +625,7 @@ export function BattlePage({
           project={selectedProject}
           disabled={controlsBusy || savingRunConfig}
           onUpdate={onUpdateProject}
+          onProjectSaved={onProjectSaved}
           onSavingChange={setSavingMaintenance}
         />}
       </Flex>

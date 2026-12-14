@@ -17,6 +17,7 @@ mod credentials;
 mod history;
 mod inventory;
 mod lifecycle;
+pub(crate) mod manual_import;
 mod onboarding;
 mod picture_in_picture;
 mod preflight;

@@ -58,24 +58,47 @@ impl Runner {
         .map_err(crate::automation_error::AutomationError::from)
     }
 
-    pub(super) fn maintenance_handles_bond(&self, read: &BondLevelUpReadResult) -> bool {
-        let Some(id) = self.config.maintenance_id.as_deref() else {
-            return false;
+    pub(super) fn maintenance_bond_handling(
+        &self,
+        read: &BondLevelUpReadResult,
+    ) -> Result<maintenance::BondHandling, String> {
+        let Some(id) = self
+            .config
+            .maintenance_id
+            .as_deref()
+            .filter(|_| self.server == Server::Cn)
+        else {
+            return Ok(maintenance::BondHandling::Ordinary);
         };
-        let Some(settings) = self.config.bond_rotation.as_ref().filter(|s| s.enabled) else {
-            return false;
+        if !self
+            .config
+            .bond_rotation
+            .as_ref()
+            .is_some_and(|s| s.enabled)
+            && !self
+                .config
+                .auto_dreamfire
+                .as_ref()
+                .is_some_and(|s| s.enabled)
+        {
+            return Ok(maintenance::BondHandling::Ordinary);
+        }
+        let Some(level) = read.bond_level_after else {
+            return Ok(maintenance::BondHandling::Ordinary);
         };
         let Some(name) = read.servant_name_matched.as_deref() else {
-            return false;
+            if (10..15).contains(&level)
+                && self
+                    .config
+                    .auto_dreamfire
+                    .as_ref()
+                    .is_some_and(|p| p.enabled && !p.whitelist_servant_ids.is_empty())
+            {
+                return Err("未能核对满绊从者，已暂停自动梦火".into());
+            }
+            return Ok(maintenance::BondHandling::Ordinary);
         };
-        let Some(level) = read.bond_level_after else {
-            return false;
-        };
-        maintenance::runtime_project(self.app(), id)
-            .ok()
-            .is_some_and(|project| {
-                rotation::eligible_slot_for_observation(&project, settings, name, level)
-            })
+        maintenance::bond_handling(self.app(), id, name, level)
     }
 
     pub(super) fn maintenance_rotate_before_start(&mut self) -> AutomationResult<bool> {

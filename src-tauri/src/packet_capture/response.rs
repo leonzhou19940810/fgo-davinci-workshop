@@ -154,6 +154,14 @@ pub(super) struct LoginResponse {
 }
 
 impl LoginResponse {
+    pub(super) fn manual(capture_id: String, captured_at: u64, url: String, body: String) -> Self {
+        Self {
+            capture_id, captured_at, url, record_id: 0, status_code: 200,
+            byte_length: body.len(), format: "手动导入（仅业务字段）".into(),
+            items: super::inventory::preview(&body), body,
+        }
+    }
+
     pub(super) fn account_capture(&self, server: Server) -> Option<AccountCapture> {
         target_url(server, &self.url)?;
         if self.status_code != 200 || self.body.is_empty() {
@@ -248,3 +256,4 @@ pub(super) use scan::baseline_controlled;
 pub(super) use scan::target_url;
 
 pub(super) use body::decoded_json;
+pub(super) use body::percent_decode as manual_percent_decode;

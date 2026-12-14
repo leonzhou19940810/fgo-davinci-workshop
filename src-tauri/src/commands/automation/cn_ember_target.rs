@@ -408,7 +408,7 @@ pub(crate) async fn restore_cn_ember_target(
                 (top, bottom)
             };
             cancel.check()?;
-            crate::touch::swipe_settled(device, input, from, to, 450, 240)?;
+            crate::touch::swipe_settled_with_cv(device, cv, input, from, to, 450, 240)?;
             cancel.wait(Duration::from_millis(450));
         }
         Err(format!(

@@ -285,11 +285,12 @@ pub(crate) fn export_package_for_project_ids(
         project_ids.iter().map(String::as_str).collect();
     let mut configs = Vec::new();
     for project_id in project_ids {
-        let project = projects
+        let mut project = projects
             .iter()
             .find(|project| project.id == *project_id)
             .cloned()
             .ok_or_else(|| format!("未找到配置: {project_id}"))?;
+        project.auto_dreamfire = None;
         configs.push(ConfigExportEntry {
             battle_scenes: load_battle_scenes_from_root(root, &project.id)?,
             advanced_battle_scenes: load_advanced_battle_scenes_from_root(root, &project.id)?,
@@ -385,6 +386,7 @@ pub(crate) fn parse_config_import_from_bytes(
         match serde_json::from_value::<ConfigExportEntry>(config.clone()) {
             Ok(mut entry) => {
                 entry.project = normalize_project(entry.project);
+                entry.project.auto_dreamfire = None;
                 let source_name = entry.project.name.trim().to_string();
                 if source_name.is_empty() {
                     invalid.push(ConfigImportInvalidItem {
@@ -602,5 +604,86 @@ pub(crate) fn import_configurations(
     import_keys: Vec<String>,
 ) -> Result<ConfigImportResult, String> {
     let _guard = app.state::<ProjectStoreLock>().inner().lock()?;
-    import_configurations_from_path(&profile_data_dir(&app), &PathBuf::from(file_path), &import_keys)
+    import_configurations_from_path(
+        &profile_data_dir(&app),
+        &PathBuf::from(file_path),
+        &import_keys,
+    )
+}
+
+#[cfg(test)]
+mod dreamfire_transfer_tests {
+    use super::*;
+
+    fn package(root: &Path) -> ConfigExportPackage {
+        let mut project = new_project("本地授权".into(), false, GrandClass::Saber);
+        project.auto_dreamfire = Some(crate::models::AutoDreamfireSettings {
+            enabled: true,
+            whitelist_servant_ids: vec![7],
+            ..Default::default()
+        });
+        write_projects_to_path(&root.join("projects.json"), std::slice::from_ref(&project))
+            .unwrap();
+        let package = export_package_for_project_ids(root, &[project.id]).unwrap();
+        assert!(
+            serde_json::to_value(&package).unwrap()["configs"][0]["project"]
+                .get("autoDreamfire")
+                .is_none()
+        );
+        assert!(
+            read_projects_from_path(&root.join("projects.json")).unwrap()[0]
+                .auto_dreamfire
+                .is_some()
+        );
+        package
+    }
+
+    fn check_file(zip: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut data = package(root);
+        data.configs[0].project.auto_dreamfire = Some(crate::models::AutoDreamfireSettings {
+            enabled: true,
+            ..Default::default()
+        });
+        let path = root.join(if zip { "test.zip" } else { "test.json" });
+        if zip {
+            write_config_package_zip(&data, &path).unwrap();
+        } else {
+            fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        }
+        let preview =
+            parse_config_import_from_bytes(&read_config_package_bytes(&path).unwrap(), &[])
+                .unwrap();
+        assert!(preview.valid[0].entry.project.auto_dreamfire.is_none());
+        let result = import_configurations_from_path(root, &path, &["0".into()]).unwrap();
+        assert!(result.imported_projects[0].auto_dreamfire.is_none());
+        assert!(
+            read_projects_from_path(&root.join("projects.json")).unwrap()[1]
+                .auto_dreamfire
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn zip_drops_dreamfire_authorization() {
+        check_file(true);
+    }
+    #[test]
+    fn json_drops_dreamfire_authorization() {
+        check_file(false);
+    }
+    #[test]
+    fn forged_field_cannot_bypass_preview_at_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut value = serde_json::to_value(package(dir.path())).unwrap();
+        value["configs"][0]["project"]["autoDreamfire"] =
+            serde_json::json!({"enabled":true,"whitelistServantIds":[7]});
+        let entry: ConfigExportEntry = serde_json::from_value(value["configs"][0].take()).unwrap();
+        assert!(entry.project.auto_dreamfire.as_ref().unwrap().enabled);
+        let result =
+            super::super::import_commit::commit_config_import(dir.path(), vec![entry], None)
+                .unwrap();
+        assert!(result.imported_projects[0].auto_dreamfire.is_none());
+    }
 }

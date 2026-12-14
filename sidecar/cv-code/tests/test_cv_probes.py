@@ -151,3 +151,57 @@ class TestProbeSkillUseDialog:
         assert used_result["found"] is True
         assert use_result["meanLuma"] > 210.0
         assert used_result["meanLuma"] < 210.0
+
+
+@pytest.mark.parametrize("capture", [
+    "battle_skill_use_dialog_cn_confirm",
+    "battle_skill_use_dialog_cn_already_used",
+    "battle_action_menu_cn_real_capture",
+])
+def test_battle_probes_reuse_one_static_live_frame(monkeypatch, capture):
+    from mash_cv import cv
+    from mash_cv.stream import ScrcpyStream
+
+    resources = Path(__file__).resolve().parents[3] / "src-tauri/resources/servers"
+    cv._load_templates(str(resources / "shared/templates"), key_prefix="shared")
+    cv._load_templates(str(resources / "cn/templates"), append=True)
+    cv._load_config(str(resources / "shared/cv.json"))
+    cv._load_config(str(resources / "cn/cv.json"), merge=True)
+    img = cv2.imread(str(Path(__file__).parent / "test_data/screenshots" / f"{capture}.png"))
+    stream = ScrcpyStream("unused")
+    monkeypatch.setattr(stream, "is_decoder_alive", lambda: True)
+    monkeypatch.setattr(cv, "stream", stream)
+    stream._publish_frame(img)
+    cmd = {
+        "waitSeconds": 0, "afterFrameId": 1,
+        "slotRegion": {"x": 0.12, "y": 0.71, "w": 0.044, "h": 0.05},
+        "dialogTemplate": "battle/dialog_skill_use",
+        "dialogRegion": {"x": 0.421, "y": 0.211, "w": 0.135, "h": 0.08},
+        "dialogThreshold": 0.8,
+        "confirmRegion": {"x": 0.566, "y": 0.565, "w": 0.039, "h": 0.044},
+        "menuScreen": "Battle", "menuElement": "battle_action_menu",
+    }
+    for op in ("imencode", "imdecode", "imwrite"):
+        monkeypatch.setattr(cv2, op, lambda *_: pytest.fail("probe used disk or compression"))
+    result = cv._dispatch_command("sample_skill_state", cmd)
+    assert result["ok"] and result["staticFrame"] and result["streamAlive"]
+    assert result["frameId"] == 1 and result["coreLuma"] >= 12
+    assert result["slotLuma"] == cv._read_region_luma(img, cmd["slotRegion"])["meanLuma"]
+    assert result["menuFound"] == cv._find_element_by_name(img, "Battle", "battle_action_menu")["found"]
+    assert result["dialogProbe"] == cv._probe_skill_use_dialog(
+        img, cmd["dialogTemplate"], cmd["dialogRegion"], 0.8, cmd["confirmRegion"]
+    )
+    if "dialog" in capture:
+        assert result["dialogProbe"]["found"]
+        assert (result["dialogProbe"]["meanLuma"] > 210) == capture.endswith("confirm")
+    ready = cv._dispatch_command("probe_battle_ready", {"waitSeconds": 0})
+    assert ready["menuFound"] == result["menuFound"]
+    assert ready["attackFound"] == cv._find_element_by_name(img, "Battle", "attack_button")["found"]
+    stream._publish_frame(img)
+    fresh = cv._dispatch_command("sample_skill_state", {**cmd, "slotRegion": None})
+    assert fresh["frameId"] == 2 and not fresh["staticFrame"] and fresh["slotLuma"] is None
+    monkeypatch.setattr(stream, "is_decoder_alive", lambda: False)
+    dead = cv._dispatch_command("sample_skill_state", cmd)
+    assert dead["ok"] is False and dead["streamAlive"] is False
+    assert "dialogProbe" not in dead and "coreLuma" not in dead
+    assert cv._dispatch_command("probe_battle_ready", {})["ok"] is False

@@ -169,6 +169,8 @@ pub struct RunConfig {
     pub storm_pod_restock: Option<crate::StormPodRestockSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bond_rotation: Option<crate::BondRotationSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_dreamfire: Option<crate::models::AutoDreamfireSettings>,
     #[serde(default)]
     pub use_teapot: bool,
     #[serde(default)]
@@ -395,6 +397,7 @@ impl RunConfig {
             use_storm_pod: project.use_storm_pod,
             storm_pod_restock: project.storm_pod_restock.clone(),
             bond_rotation: project.bond_rotation.clone(),
+            auto_dreamfire: project.auto_dreamfire.clone(),
             maintenance_id: None,
             project_id: project.id.clone(),
             rank_up_quest: None,

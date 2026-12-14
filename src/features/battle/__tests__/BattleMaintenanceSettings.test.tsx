@@ -1,4 +1,6 @@
 import { beforeEach, expect, it, vi } from "vitest";
+import { Theme } from "@radix-ui/themes";
+import { buildProjectRunConfig } from "../projectRunConfig";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithTheme } from "../../../test/renderWithTheme";
@@ -13,6 +15,9 @@ let settings: Settings;
 beforeEach(() => {
   vi.resetAllMocks();
   settings = {
+    recommendationBaseBond: 855,
+    autoDreamfire: { enabled: false, whitelistServantIds: [], maxPerServant: 1, maxPerTask: 1,
+      minLanternsReserve: 5, minQpReserve: 50_000_000 },
     restock: { enabled: false, maxPurchases: 9, maxManaPrisms: 90 },
     rotation: { enabled: false, slots: [{ slotId: "s5", candidates: [2, 3] }] },
     rotationOptions: {
@@ -24,12 +29,13 @@ beforeEach(() => {
   };
   vi.mocked(invoke).mockImplementation(async cmd => { if (cmd === "get_battle_maintenance_settings") return structuredClone(settings); throw new Error(`unexpected ${cmd}`); });
 });
-function render(disabled = false, fail = false) {
+function render(disabled = false, fail = false, onProjectSaved = vi.fn()) {
   const update = vi.fn(async (next: Project) => {
     if (fail) throw new Error("保存失败");
-    settings.rotation = structuredClone(next.bondRotation!);
+    if (next.bondRotation) settings.rotation = structuredClone(next.bondRotation);
+    if (next.autoDreamfire) settings.autoDreamfire = structuredClone(next.autoDreamfire);
   });
-  renderWithTheme(<BattleMaintenanceSettings project={project} disabled={disabled} onUpdate={update} />);
+  renderWithTheme(<BattleMaintenanceSettings project={project} disabled={disabled} onUpdate={update} onProjectSaved={onProjectSaved} />);
   return update;
 }
 
@@ -54,7 +60,18 @@ it("candidate changes never replay the old restock snapshot over current project
 it("keeps candidate order when toggled off and never offers support replacement", async () => {
   const user = userEvent.setup(); render();
   await user.click(await screen.findByRole("switch", { name: "满羁绊时换用候补" }));
+  vi.mocked(invoke).mockImplementation(async cmd => {
+    if (cmd === "get_battle_maintenance_settings") return structuredClone(settings);
+    if (cmd === "apply_suggested_bond_rotation_candidates") {
+      settings.rotation.slots[0].candidates = [3, 2];
+      return { ...project, bondRotation: structuredClone(settings.rotation) };
+    }
+    throw new Error(String(cmd));
+  });
   await user.click(await screen.findByRole("button", { name: "上移3" }));
+  expect(invoke).toHaveBeenCalledWith("apply_suggested_bond_rotation_candidates", {
+    projectId: "team", slotId: "s5", edit: { moveUp: 3 },
+  });
   await waitFor(() => expect(settings.rotation.slots[0].candidates).toEqual([3, 2]));
   expect(screen.queryByLabelText("为4号位添加候补")).toBeNull();
   await user.click(screen.getByRole("switch", { name: "满羁绊时换用候补" }));
@@ -71,7 +88,137 @@ it("shows a save failure without showing the option as enabled", async () => {
 });
 
 it("prevents settings changes during an active run", async () => {
+  settings.rotation.enabled = true;
+  settings.rotationOptions.slots[0].lockedReason = "战斗指令使用此位置，已锁定";
   const update = render(true);
   expect(await screen.findByRole("switch", { name: "满羁绊时换用候补" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "移除候补2" })).toBeDisabled();
   expect(update).not.toHaveBeenCalled();
+});
+
+it.each(["light", "dark"] as const)("lets a locked slot clear legacy candidates without adding or moving them (%s)", async appearance => {
+  const user = userEvent.setup();
+  settings.rotation.enabled = true;
+  settings.rotationOptions.slots[0].lockedReason = "战斗指令使用此位置，已锁定";
+  const saved = vi.fn();
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+    if (cmd === "get_battle_maintenance_settings") return structuredClone(settings);
+    if (cmd !== "apply_suggested_bond_rotation_candidates") throw new Error(String(cmd));
+    const slot = settings.rotation.slots[0];
+    expect(args).toEqual({ projectId: "team", slotId: "s5", edit: { remove: slot.candidates[0] } });
+    slot.candidates.shift();
+    if (!slot.candidates.length) settings.rotation.slots = [];
+    return { ...project, bondRotation: structuredClone(settings.rotation) };
+  });
+  renderWithTheme(<Theme appearance={appearance}>
+    <BattleMaintenanceSettings project={project} disabled={false} onUpdate={vi.fn()} onProjectSaved={saved} />
+  </Theme>);
+  expect(await screen.findByRole("button", { name: "上移3" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "下移2" })).toBeDisabled();
+  expect(screen.queryByLabelText("为5号位添加候补")).toBeNull();
+  expect(screen.queryByRole("button", { name: "一键按收益推荐候补" })).toBeNull();
+  for (const name of ["移除候补2", "移除候补3"]) {
+    const button = screen.getByRole("button", { name });
+    expect(button).toBeEnabled();
+    await user.click(button);
+    await waitFor(() => expect(screen.queryByRole("button", { name })).toBeNull());
+  }
+  expect(saved).toHaveBeenLastCalledWith({ ...project, bondRotation: { enabled: true, slots: [] } });
+});
+
+it.each(["light", "dark"] as const)("only authorizes individually selected owned servants, excluding Mash and support (%s)", async appearance => {
+  const user = userEvent.setup();
+  const current: Project = { ...project, slots: [...project.slots,
+    { id: "support", type: "support", servantId: 4 }, { id: "s6", type: "servant", servantId: 7 }] };
+  settings.rotationOptions.slots.push({ slotId: "s6", slotIndex: 5, servantId: 7, name: "从者乙", lockedReason: "指令锁定" });
+  const update = vi.fn(async (next: Project) => { settings.autoDreamfire = structuredClone(next.autoDreamfire!); });
+  renderWithTheme(<BattleMaintenanceSettings project={current} disabled={false} onUpdate={update} />, {
+    wrapper: ({ children }) => <Theme appearance={appearance}>{children}</Theme>,
+  });
+  const toggle = await screen.findByRole("switch", { name: /自动喂梦火/ });
+  expect(toggle).not.toBeChecked();
+  await user.click(toggle);
+  expect(await screen.findByText(/配额用尽再换人/)).toBeVisible();
+  expect(screen.queryByText(/全选/)).toBeNull();
+  expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+  const own = screen.getByRole("checkbox", { name: /从者乙/ });
+  expect(own).not.toBeChecked();
+  expect(screen.getByLabelText("QP 最低保留（点）")).toHaveValue(50000000);
+  await user.click(own);
+  await waitFor(() => expect(settings.autoDreamfire.whitelistServantIds).toEqual([7]));
+  expect(buildProjectRunConfig(update.mock.calls[update.mock.calls.length - 1][0]).autoDreamfire).toEqual(settings.autoDreamfire);
+  expect(buildProjectRunConfig(project).autoDreamfire).toBeNull();
+  const quota = screen.getByLabelText("本任务上限（1～10）");
+  await user.clear(quota);
+  await user.type(quota, "3");
+  await user.tab();
+  await waitFor(() => expect(settings.autoDreamfire.maxPerTask).toBe(3));
+  expect(settings.autoDreamfire.whitelistServantIds).toEqual([7]);
+  await user.click(own);
+  await waitFor(() => expect(settings.autoDreamfire.whitelistServantIds).toEqual([]));
+});
+
+it("selects nine and renders the backend's merged list capped at five", async () => {
+  const user = userEvent.setup();
+  settings.rotation.enabled = true;
+  for (const candidate of settings.rotationOptions.candidates) candidate.bondLevel = 8;
+  vi.mocked(invoke).mockImplementation(async cmd => {
+    if (cmd === "get_battle_maintenance_settings") return structuredClone(settings);
+    if (cmd === "apply_suggested_bond_rotation_candidates") {
+      settings.rotation.slots[0].candidates = [2, 3, 12, 14, 15];
+      return { ...project, bondRotation: structuredClone(settings.rotation) };
+    }
+    throw new Error(String(cmd));
+  });
+  const saved = vi.fn();
+  const update = render(false, false, saved);
+  await user.click(await screen.findByRole("combobox", { name: "换人时机" }));
+  await user.click(await screen.findByRole("option", { name: /达到 9 绊/ }));
+  await waitFor(() => expect(settings.rotation.targetBondLevel).toBe(9));
+  await user.click(screen.getByRole("button", { name: "一键按收益推荐候补" }));
+  expect(invoke).toHaveBeenCalledWith("apply_suggested_bond_rotation_candidates", {
+    projectId: "team", slotId: "s5", strategy: "efficiency", limit: 5,
+  });
+  await waitFor(() => expect(saved).toHaveBeenCalledWith({ ...project, bondRotation: settings.rotation }));
+  expect(update).toHaveBeenCalledTimes(1);
+  expect(await screen.findByRole("button", { name: "移除候补15" })).toBeVisible();
+  await waitFor(() => expect(settings.rotation.slots[0].candidates).toEqual([2, 3, 12, 14, 15]));
+  await user.click(screen.getByRole("combobox", { name: "换人时机" }));
+  await user.click(await screen.findByRole("option", { name: /自定义/ }));
+  await user.click(screen.getByRole("combobox", { name: "自定义羁绊等级" }));
+  await user.click(await screen.findByRole("option", { name: "14 绊" }));
+  await waitFor(() => expect(settings.rotation.targetBondLevel).toBe(14));
+});
+
+it("offers sync and manual import when a snapshot is missing without overwriting candidates", async () => {
+  settings.rotation.enabled = true;
+  settings.rotationOptions.snapshotCapturedAt = null;
+  vi.mocked(invoke).mockImplementation(async cmd => {
+    if (cmd === "get_battle_maintenance_settings") return structuredClone(settings);
+    throw new Error("没有符合条件的候补，请先同步迦勒底或手动导入抓包");
+  });
+  const update = render();
+  await userEvent.setup().click(await screen.findByRole("button", { name: "一键按收益推荐候补" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/先同步迦勒底或手动导入抓包/);
+  expect(update).not.toHaveBeenCalled();
+});
+
+it("passes only the selected ID and never writes back an ineligible selection", async () => {
+  const user = userEvent.setup();
+  settings.rotation.enabled = true;
+  settings.rotation.targetBondLevel = 9;
+  settings.rotationOptions.candidates.push({ ...settings.rotationOptions.candidates[0], servantId: 9, name: "九绊候补" });
+  vi.mocked(invoke).mockImplementation(async cmd => {
+    if (cmd === "get_battle_maintenance_settings") return structuredClone(settings);
+    throw new Error("已达换人目标");
+  });
+  const update = render();
+  await user.click(await screen.findByRole("combobox", { name: "为5号位添加候补" }));
+  await user.click(await screen.findByRole("option", { name: /九绊候补/ }));
+  expect(invoke).toHaveBeenLastCalledWith("apply_suggested_bond_rotation_candidates", {
+    projectId: "team", slotId: "s5", candidateIds: [9],
+  });
+  expect(await screen.findByRole("alert")).toHaveTextContent("已达换人目标");
+  expect(update).not.toHaveBeenCalled();
+  expect(settings.rotation.slots[0].candidates).toEqual([2, 3]);
 });

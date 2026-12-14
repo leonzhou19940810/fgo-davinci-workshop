@@ -380,10 +380,46 @@ pub struct BondRotationSlot {
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BondRotationSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_bond_level: Option<u32>,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub slots: Vec<BondRotationSlot>,
+}
+
+/// Local per-task authorization. IDs are collection numbers, never Atlas IDs.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AutoDreamfireSettings {
+    pub enabled: bool,
+    pub whitelist_servant_ids: Vec<u32>,
+    pub max_per_servant: u32,
+    pub max_per_task: u32,
+    pub min_lanterns_reserve: u32,
+    pub min_qp_reserve: u64,
+}
+
+impl Default for AutoDreamfireSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            whitelist_servant_ids: Vec::new(),
+            max_per_servant: 1,
+            max_per_task: 1,
+            min_lanterns_reserve: 5,
+            min_qp_reserve: 50_000_000,
+        }
+    }
+}
+
+impl AutoDreamfireSettings {
+    pub(crate) fn validate_limits(&self) -> Result<(), String> {
+        if !(1..=5).contains(&self.max_per_servant) || !(1..=10).contains(&self.max_per_task) {
+            return Err("自动梦火上限须为每位从者 1～5 次、每个任务 1～10 次".into());
+        }
+        Ok(())
+    }
 }
 
 /// Explicit per-run navigation target and the per-entry cost ceiling selected
@@ -405,6 +441,8 @@ pub struct Project {
     pub storm_pod_restock: Option<StormPodRestockSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bond_rotation: Option<BondRotationSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_dreamfire: Option<AutoDreamfireSettings>,
     /// Legacy one-way deserialization field migrated into `ProjectSlot.owned_grand_*`.
     #[serde(default, skip_serializing)]
     pub owned_grand: Option<OwnedGrand>,

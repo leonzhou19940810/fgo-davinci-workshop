@@ -389,3 +389,23 @@ it("shows an automatic game launch failure in the waiting message", async () => 
   expect(screen.queryByLabelText("抓包提醒")).not.toBeInTheDocument();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
+
+it("refreshes history and selects the manually imported login without starting capture", async () => {
+  const user = userEvent.setup();
+  actions.mockImplementation(async (cmd: string) => {
+    if (cmd === "pick_manual_capture_file") return "login.har";
+    if (cmd === "import_manual_capture_file") {
+      showRecords(record("manual"));
+      return { status: "imported", recordId: "manual", message: "本地导入完成", warnings: [] };
+    }
+    throw new Error(cmd);
+  });
+  renderWithTheme(<PacketCapturePage server="CN" onBack={vi.fn()} />);
+  await screen.findByText("暂无历史记录");
+  await user.click(screen.getByRole("button", { name: "手动导入" }));
+  await user.click(screen.getByRole("button", { name: /选择文件/ }));
+  await user.click(screen.getByRole("button", { name: "导入抓包" }));
+  expect(await screen.findByText("黄金果实")).toBeVisible();
+  expect(recordReads).toHaveBeenCalledWith("manual");
+  expect(actions.mock.calls.map(call => call[0])).toEqual(["pick_manual_capture_file", "import_manual_capture_file"]);
+});

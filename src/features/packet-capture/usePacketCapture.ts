@@ -273,6 +273,10 @@ export function usePacketCapture(captureSupported: boolean) {
   const initialLoading = workspace === null && readError === null;
   const recordLoading = selectedId !== null && selected === null && detailError === null;
   return {
+    refreshHistory: () => {
+      resumePollingOnly.current = false;
+      setCompletedOperationGeneration(value => value + 1);
+    },
     workspace, authorization: operation === "start" ? authorization : null, submitApiKey: submitPacketCaptureApiKey, clients, clientOperation, clientError, clientBusy: clientOperation !== null, operation, capturing, copied, exported, selectedId, selected, initialLoading, recordLoading, recordError: detailError,
     canStop: hasCaptureTask || awaitingCaptureStatus || operation === "setup" || operation === "start" || operation === "stop",
     navigationLocked: initialLoading || operation !== null || capturing || awaitingCaptureStatus,

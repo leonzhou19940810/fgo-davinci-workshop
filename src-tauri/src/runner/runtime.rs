@@ -498,18 +498,9 @@ impl Runner {
             if self.is_cancelled() {
                 return Ok(false);
             }
-            let attack_visible = self
-                .observations()
-                .element(BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT)
-                .recoverable()?
-                .map(|matched| matched.found)
-                .unwrap_or(false);
-            let menu_visible = self
-                .observations()
-                .element(BATTLE_SCREEN, BATTLE_ACTION_MENU_ELEMENT)
-                .recoverable()?
-                .map(|matched| matched.found)
-                .unwrap_or(false);
+            let ready = self.observations().battle_ready().recoverable()?;
+            let observed = ready.is_ok();
+            let (attack_visible, menu_visible) = ready.unwrap_or((false, false));
             if self.is_cancelled() {
                 return Ok(false);
             }
@@ -537,7 +528,7 @@ impl Runner {
                 return Ok(false);
             }
             let mut held_to_accelerate = false;
-            if !attack_visible && !menu_visible {
+            if observed && !attack_visible && !menu_visible {
                 if accelerate_skill {
                     match skill_animation_skip_gesture(self.touch.timing()) {
                         SkillSkipGesture::HoldMs(hold_ms) => {

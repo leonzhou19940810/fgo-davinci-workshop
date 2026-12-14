@@ -162,8 +162,10 @@ impl Runner {
                         template,
                         &label,
                         SupportCeVerificationOptions {
-                            mlb_required: self.config.support_grand_craft_essence_mlb_required
-                                [index],
+                            mlb_required: grand_ce_mlb_required(
+                                self.config.support_grand_craft_essence_mlb_required,
+                                index,
+                            ),
                             grand_bond_ce_mode: grand_bond_ce_mode_wire(
                                 index,
                                 self.config.support_grand_bond_ce_mode,

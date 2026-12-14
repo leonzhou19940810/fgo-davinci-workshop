@@ -158,6 +158,7 @@ impl SkillWait {
 
 #[derive(Default)]
 pub(crate) struct SkillActivationProbe {
+    previous_frame_id: Option<u64>,
     previous_hidden: bool,
     previous_cooldown: bool,
 }
@@ -206,9 +207,8 @@ impl Runner {
         let sample = self
             .observations()
             .skill_sample(slot.map(|(point, _)| point), scratch)?;
-        let levels = slot.zip(sample.slot).map(|((_, pre), post)| (pre, post));
         Ok((
-            tracker.stable_reading(sample.core, sample.menu, levels),
+            tracker.stable_reading(&sample, slot.map(|(_, pre)| pre)).0,
             sample.image,
         ))
     }
@@ -430,57 +430,69 @@ impl Runner {
             return Ok(false);
         }
 
-        Ok(match self.probe_skill_use_dialog(None).recoverable()? {
-            Ok((probe, image_path)) => match classify_skill_use_dialog_probe(&probe) {
-                Some(SkillUseDialogState::AlreadyUsed) => {
-                    self.emit_local_debug(
-                        "Battle",
-                        &format!(
-                            "技能确认 probe: score={:.3}, meanLuma={:.1}, image={}",
-                            probe.score,
-                            probe.mean_luma,
-                            display_skill_use_probe_image_path(image_path.as_ref())
-                        ),
-                    );
-                    self.emit("Battle", "检测到技能确认弹窗已使用状态，先执行战斗跳过");
-                    let _ = self.tap_skip_animation_button("技能确认弹窗已使用，执行战斗跳过");
-                    battle_step!(self, "battle.poll_wait", self.clock.sleep(ACTION_DELAY));
-                    true
-                }
-                Some(SkillUseDialogState::Confirm) => {
-                    self.emit_local_debug(
-                        "Battle",
-                        &format!(
-                            "技能确认 probe: score={:.3}, meanLuma={:.1}, image={}",
-                            probe.score,
-                            probe.mean_luma,
-                            display_skill_use_probe_image_path(image_path.as_ref())
-                        ),
-                    );
-                    self.emit_debug("Battle", "通用跳过前检测到技能确认弹窗，先点确认");
-                    if self.tap_at("Battle", SKILL_USE_CONFIRM_POINT) {
-                        battle_step!(self, "battle.poll_wait", self.clock.sleep(ACTION_DELAY));
-                    }
-                    false
-                }
-                None => {
-                    if let Some(err) = probe.error.as_deref() {
-                        self.emit_debug(
+        // A dead stream is fatal even when the dialog itself is optional.
+        let mut scratch = self.skill_capture_dir()?;
+        let snapshot = if scratch.is_some() {
+            self.observations().skill_sample(None, &mut scratch)?.image
+        } else {
+            None
+        };
+        Ok(
+            match self
+                .probe_skill_use_dialog(snapshot.as_deref())
+                .recoverable()?
+            {
+                Ok((probe, image_path)) => match classify_skill_use_dialog_probe(&probe) {
+                    Some(SkillUseDialogState::AlreadyUsed) => {
+                        self.emit_local_debug(
                             "Battle",
-                            &format!("通用跳过前技能确认弹窗模板不可用，继续原流程: {err}"),
+                            &format!(
+                                "技能确认 probe: score={:.3}, meanLuma={:.1}, image={}",
+                                probe.score,
+                                probe.mean_luma,
+                                display_skill_use_probe_image_path(image_path.as_ref())
+                            ),
                         );
+                        self.emit("Battle", "检测到技能确认弹窗已使用状态，先执行战斗跳过");
+                        let _ = self.tap_skip_animation_button("技能确认弹窗已使用，执行战斗跳过");
+                        battle_step!(self, "battle.poll_wait", self.clock.sleep(ACTION_DELAY));
+                        true
                     }
+                    Some(SkillUseDialogState::Confirm) => {
+                        self.emit_local_debug(
+                            "Battle",
+                            &format!(
+                                "技能确认 probe: score={:.3}, meanLuma={:.1}, image={}",
+                                probe.score,
+                                probe.mean_luma,
+                                display_skill_use_probe_image_path(image_path.as_ref())
+                            ),
+                        );
+                        self.emit_debug("Battle", "通用跳过前检测到技能确认弹窗，先点确认");
+                        if self.tap_at("Battle", SKILL_USE_CONFIRM_POINT) {
+                            battle_step!(self, "battle.poll_wait", self.clock.sleep(ACTION_DELAY));
+                        }
+                        false
+                    }
+                    None => {
+                        if let Some(err) = probe.error.as_deref() {
+                            self.emit_debug(
+                                "Battle",
+                                &format!("通用跳过前技能确认弹窗模板不可用，继续原流程: {err}"),
+                            );
+                        }
+                        false
+                    }
+                },
+                Err(err) => {
+                    self.emit_debug(
+                        "Battle",
+                        &format!("通用跳过前技能确认弹窗探测失败，继续原流程: {err}"),
+                    );
                     false
                 }
             },
-            Err(err) => {
-                self.emit_debug(
-                    "Battle",
-                    &format!("通用跳过前技能确认弹窗探测失败，继续原流程: {err}"),
-                );
-                false
-            }
-        })
+        )
     }
 
     pub(super) fn tap_skip_animation_button(&mut self, reason: &str) -> bool {
@@ -493,7 +505,7 @@ impl Runner {
         self.press_at("Battle", SKIP_ANIMATION_BUTTON, hold_ms)
     }
 
-    fn capture_skill_use_probe_frame(&mut self) -> AutomationResult<PathBuf> {
+    fn capture_skill_use_probe_frame(&self, snapshot: &Path) -> AutomationResult<PathBuf> {
         let dir = crate::profile_data_dir(self.app())
             .join("debug")
             .join("skill-use-probes");
@@ -502,12 +514,8 @@ impl Runner {
             .duration_since(std::time::UNIX_EPOCH)
             .context("获取技能确认 probe 时间戳失败")?
             .as_millis();
-        let path = dir.join(format!("skill-use-probe-{timestamp_ms}.jpg"));
-        let jpeg = self
-            .sidecar()
-            .get_frame_jpeg(0.0)
-            .context("获取技能确认 probe 视频帧失败")?;
-        std::fs::write(&path, jpeg).context("写入技能确认 probe 截图失败")?;
+        let path = dir.join(format!("skill-use-probe-{timestamp_ms}.png"));
+        std::fs::copy(snapshot, &path).context("写入技能确认 probe 截图失败")?;
         Ok(path)
     }
 

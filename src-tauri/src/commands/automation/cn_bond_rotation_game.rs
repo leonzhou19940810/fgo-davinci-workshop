@@ -317,7 +317,7 @@ impl Native<'_> {
             super::super::input_size_for_taps(self.device.screen_size(), png_size(&self.frame)?);
         let (from, to) = if down { (0.87, 0.39) } else { (0.39, 0.87) };
         let point = |y: f64| (w * 9 / 10, (h as f64 * y).round().clamp(0.0, h.saturating_sub(1) as f64) as u32);
-        crate::touch::swipe_settled(&self.device, (w, h), point(from), point(to), 360, 220)?;
+        crate::touch::swipe_settled_with_cv(&self.device, self.cv, (w, h), point(from), point(to), 360, 220)?;
         std::thread::sleep(Duration::from_millis(550));
         self.refresh()
     }
@@ -455,13 +455,15 @@ impl RotationGame for Native<'_> {
         let source = self
             .find_card(plan.old_servant_id, true)?
             .ok_or("当前从者未能重新核对")?;
-        if source.bond != plan.source_bond || !source.bond.at_cap()? {
+        if source.bond != plan.source_bond || !source.bond.needs_rotation(plan.target_bond_level)? {
             return Err("当前从者的羁绊状态已变化".into());
         }
         let card = self
             .find_card(plan.new_servant_id, false)?
             .ok_or("候补从者已不在可选列表")?;
-        if card.bond != plan.candidate_bond || card.bond.at_cap()? || card.in_team || card.selected
+        if card.bond != plan.candidate_bond
+            || !card.bond.candidate_eligible(plan.target_bond_level)?
+            || card.in_team || card.selected
         {
             return Err("候补已变化或在队伍中，未更换".into());
         }
@@ -558,7 +560,7 @@ pub(crate) fn rotate_on_team_confirm(
         let source = native
             .find_card(old, true)?
             .ok_or("未能核对当前槽位从者及羁绊上限")?;
-        if !source.bond.at_cap()? {
+        if !source.bond.needs_rotation(settings.target_bond_level)? {
             native.close_selector()?;
             continue;
         }
@@ -572,7 +574,7 @@ pub(crate) fn rotate_on_team_confirm(
         {
             if let Some(card) = native.find_card(id, false)? {
                 if !card.selected && !card.in_team {
-                    let eligible = !card.bond.at_cap()?;
+                    let eligible = card.bond.candidate_eligible(settings.target_bond_level)?;
                     live.insert(id, card.bond);
                     if eligible {
                         break;
@@ -584,6 +586,7 @@ pub(crate) fn rotate_on_team_confirm(
         // Use the same policy as the offline workflow tests, with only freshly
         // read and selectable cards; no parallel production-only planner.
         let single_slot = BondRotationSettings {
+            target_bond_level: settings.target_bond_level,
             enabled: true,
             slots: vec![entry.clone()],
         };

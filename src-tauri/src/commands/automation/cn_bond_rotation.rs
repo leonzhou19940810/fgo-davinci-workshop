@@ -24,11 +24,21 @@ impl BondGauge {
         }
         Ok(self.level == self.cap)
     }
+
+    pub fn needs_rotation(&self, target: Option<u32>) -> Result<bool, String> {
+        Ok(self.at_cap()? || target.is_some_and(|t| self.level >= t))
+    }
+
+    pub fn candidate_eligible(&self, target: Option<u32>) -> Result<bool, String> {
+        Ok(!self.at_cap()? && target.is_none_or(|t| self.level < t))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RotationPlan {
+    #[serde(default)]
+    pub target_bond_level: Option<u32>,
     pub slot_id: String,
     pub slot_index: u32,
     /// App collection number, not the login table's raw Atlas svtId.
@@ -293,10 +303,10 @@ fn snapshot_candidate_hint(
 fn snapshot_warning(snapshot: Option<&AccountSnapshot>, server: crate::Server) -> String {
     match snapshot {
         Some(s) if s.server != server => {
-            "账号快照与当前服务器不同，未采用其持有与羁绊信息；实际状态在游戏内核对。".into()
+            "账号快照与当前服务器不同，添加候补前请同步当前服务器或导入抓包。".into()
         }
         Some(_) => "持有与羁绊等级来自上次同步；缺失信息显示未知，实际羁绊在游戏内核对。".into(),
-        None => "尚未同步当前账号，持有与羁绊信息未知；候补仍可选择，实际状态在游戏内核对。".into(),
+        None => "尚未同步当前账号。添加候补前，请同步迦勒底或手动导入抓包。".into(),
     }
 }
 
@@ -318,7 +328,7 @@ pub(crate) fn rotation_options(
         Err(e) => (
             None,
             Some(format!(
-                "账号快照暂不可用，候补仍可选择；实际状态在游戏内核对：{e}"
+                "账号快照暂不可用，添加候补前请重新同步或导入抓包。{e}"
             )),
         ),
     };
@@ -377,6 +387,12 @@ pub(crate) fn validate_settings(
     settings: &BondRotationSettings,
     protected: &BTreeSet<String>,
 ) -> Result<(), String> {
+    if settings
+        .target_bond_level
+        .is_some_and(|v| !(5..=14).contains(&v))
+    {
+        return Err("换人羁绊等级须为 5～14".into());
+    }
     if !settings.enabled {
         return Ok(());
     }
@@ -430,7 +446,7 @@ pub(crate) fn plan_rotations(
             .ok_or("轮换位置不存在")?;
         let old = project.slots[index].servant_id.ok_or("轮换位置没有从者")?;
         let source = live.get(&old).ok_or("尚未核对当前从者的羁绊上限")?;
-        if !source.at_cap()? {
+        if !source.needs_rotation(settings.target_bond_level)? {
             continue;
         }
         let next = entry
@@ -440,13 +456,14 @@ pub(crate) fn plan_rotations(
             .filter(|id| !occupied.contains(id))
             .find_map(|id| {
                 live.get(&id)
-                    .filter(|g| g.at_cap() == Ok(false))
+                    .filter(|g| g.candidate_eligible(settings.target_bond_level) == Ok(true))
                     .map(|g| (id, g.clone()))
             })
             .ok_or_else(|| format!("{} 号位没有已核对可继续积累羁绊的候补", index + 1))?;
         occupied.remove(&old);
         occupied.insert(next.0);
         plans.push(RotationPlan {
+            target_bond_level: settings.target_bond_level,
             slot_id: entry.slot_id.clone(),
             slot_index: index as u32,
             old_servant_id: old,
@@ -459,7 +476,11 @@ pub(crate) fn plan_rotations(
 }
 
 pub(crate) fn apply_plan(project: &Project, plan: &RotationPlan) -> Result<Project, String> {
-    if !plan.source_bond.at_cap()? || plan.candidate_bond.at_cap()? {
+    if !plan.source_bond.needs_rotation(plan.target_bond_level)?
+        || !plan
+            .candidate_bond
+            .candidate_eligible(plan.target_bond_level)?
+    {
         return Err("轮换对象的羁绊状态已不符合要求".into());
     }
     let mut next = project.clone();
@@ -522,7 +543,8 @@ pub(crate) fn eligible_slot_for_observation(
     name: &str,
     level: u32,
 ) -> bool {
-    if !settings.enabled || level < 10 {
+    let min_trigger = settings.target_bond_level.unwrap_or(10).min(10);
+    if !settings.enabled || level < min_trigger {
         return false;
     }
     let normalize = |s: &str| {

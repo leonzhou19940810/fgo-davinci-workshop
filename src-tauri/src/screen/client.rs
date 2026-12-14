@@ -48,6 +48,29 @@ pub(crate) enum StreamFrameSaveOutcome {
     StreamDead(String),
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SkillStateSample {
+    pub frame_id: u64,
+    #[serde(default)]
+    pub static_frame: bool,
+    pub core_luma: f64,
+    pub menu_found: bool,
+    pub slot_luma: Option<f64>,
+    #[serde(with = "DialogReading")]
+    pub dialog_probe: super::SkillUseDialogProbe,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(remote = "super::SkillUseDialogProbe", rename_all = "camelCase")]
+struct DialogReading {
+    found: bool,
+    score: f64,
+    mean_luma: f64,
+    region: Option<super::NormRect>,
+    error: Option<String>,
+}
+
 pub struct SidecarClient {
     transport: Arc<Mutex<SidecarTransport>>,
     touch_settings: Arc<Mutex<TouchControlSettings>>,
@@ -710,6 +733,66 @@ impl SidecarClient {
             .map_err(|e| format!("invalid base64 in jpegB64: {e}"))?)
     }
 
+    pub(crate) fn stream_frame_id(&self) -> Option<u64> {
+        self.stream.as_ref().and_then(|s| s.last_frame_id)
+    }
+
+    pub(crate) fn sample_skill_state(
+        &mut self,
+        slot: Option<super::NormRect>,
+    ) -> CvResult<Option<SkillStateSample>> {
+        use crate::runner::{
+            BATTLE_ACTION_MENU_ELEMENT, BATTLE_SCREEN, SKILL_USE_CONFIRM_REGION,
+            SKILL_USE_DIALOG_REGION, SKILL_USE_DIALOG_TEMPLATE, SKILL_USE_DIALOG_THRESHOLD,
+        };
+
+        let req = request(
+            SidecarCommand::SampleSkillState,
+            serde_json::json!({
+                "waitSeconds": 0.06,
+                "afterFrameId": self.stream_frame_id(),
+                "slotRegion": slot,
+                "dialogTemplate": SKILL_USE_DIALOG_TEMPLATE,
+                "dialogRegion": SKILL_USE_DIALOG_REGION,
+                "dialogThreshold": SKILL_USE_DIALOG_THRESHOLD,
+                "confirmRegion": SKILL_USE_CONFIRM_REGION,
+                "menuScreen": BATTLE_SCREEN,
+                "menuElement": BATTLE_ACTION_MENU_ELEMENT,
+            }),
+        )?;
+        let resp = self.send_recv(&req)?;
+        self.read_skill_state(resp)
+    }
+
+    fn read_skill_state(&mut self, resp: serde_json::Value) -> CvResult<Option<SkillStateSample>> {
+        if resp["streamAlive"] == false {
+            self.stream = None;
+            return Err("sample_skill_state: scrcpy stream is dead".into());
+        }
+        if resp["streamAlive"] == true && resp["ok"] == false {
+            // Live stream warmup or an inconclusive read. Keep polling without
+            // treating missing evidence as an actionable HUD.
+            return Ok(None);
+        }
+        Self::require_success(&resp, "sample_skill_state")?;
+        let sample: SkillStateSample = serde_json::from_value(resp)
+            .map_err(|error| format!("invalid skill sample: {error}"))?;
+        if let Some(stream) = self.stream.as_mut() {
+            stream.last_frame_id = Some(sample.frame_id);
+        }
+        Ok(Some(sample))
+    }
+
+    pub(crate) fn probe_battle_ready(&mut self) -> CvResult<(bool, bool)> {
+        let req = request(SidecarCommand::ProbeBattleReady, serde_json::json!({}))?;
+        let resp = self.send_recv(&req)?;
+        Self::require_success(&resp, "probe_battle_ready")?;
+        Ok((
+            resp["attackFound"].as_bool().ok_or("missing attackFound")?,
+            resp["menuFound"].as_bool().ok_or("missing menuFound")?,
+        ))
+    }
+
     /// Save the latest live decoded stream frame directly as a lossless PNG to
     /// `output_path` without transferring megabytes of base64 over stdio.
     ///
@@ -737,8 +820,11 @@ impl SidecarClient {
         }
         let req = request(SidecarCommand::GetFrame, payload)?;
         let resp = self.send_recv(&req)?;
-        if !resp["ok"].as_bool().unwrap_or(false) {
-            let err = resp["error"].as_str().unwrap_or("unknown error").to_string();
+        if resp["streamAlive"] == false || !resp["ok"].as_bool().unwrap_or(false) {
+            let err = resp["error"]
+                .as_str()
+                .unwrap_or("unknown error")
+                .to_string();
             let stream_alive = resp["streamAlive"].as_bool();
             if require_newer && stream_alive == Some(true) {
                 return Ok(StreamFrameSaveOutcome::StaticScreenNoNewerFrame);
@@ -748,9 +834,7 @@ impl SidecarClient {
             }
             return Ok(StreamFrameSaveOutcome::StreamDead(err));
         }
-        if let (Some(stream), Some(frame_id)) =
-            (self.stream.as_mut(), resp["frameId"].as_u64())
-        {
+        if let (Some(stream), Some(frame_id)) = (self.stream.as_mut(), resp["frameId"].as_u64()) {
             stream.last_frame_id = Some(frame_id);
         }
         let width = resp["width"].as_u64().unwrap_or(0) as u32;

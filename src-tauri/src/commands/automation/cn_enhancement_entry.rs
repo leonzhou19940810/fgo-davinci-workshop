@@ -174,7 +174,7 @@ fn navigate(
                 } else {
                     (top, bottom)
                 };
-                crate::touch::swipe_settled(&device, size, from, to, 380, 240)?;
+                crate::touch::swipe_settled_with_cv(&device, &cv, size, from, to, 380, 240)?;
                 scrolls += 1;
                 need_fresh = true;
                 cancellation.wait(Duration::from_millis(550));
@@ -182,7 +182,7 @@ fn navigate(
             }
             if previous.is_none_or(|prior| page > prior) {
                 cancellation.check()?;
-                crate::touch::tap_humanized(&device, size, point)?;
+                crate::touch::tap_humanized_with_cv(&device, &cv, size, point)?;
                 previous = Some(page);
                 need_fresh = true;
                 deadline = Instant::now() + Duration::from_secs(6);
@@ -195,17 +195,25 @@ fn navigate(
 
 #[tauri::command]
 pub(crate) async fn open_cn_servant_enhancement(app: crate::ProfileApp) -> Result<(), String> {
-    open_cn_enhancement_page(app, Destination::Servant).await
+    open_cn_enhancement_page(app, Destination::Servant, None).await
 }
 
 #[tauri::command]
 pub(crate) async fn open_cn_bond_limit(app: crate::ProfileApp) -> Result<(), String> {
-    open_cn_enhancement_page(app, Destination::Bond).await
+    open_cn_bond_limit_linked(app, None).await
+}
+
+pub(super) async fn open_cn_bond_limit_linked(
+    app: crate::ProfileApp,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<(), String> {
+    open_cn_enhancement_page(app, Destination::Bond, cancel).await
 }
 
 async fn open_cn_enhancement_page(
     app: crate::ProfileApp,
     destination: Destination,
+    external_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(), String> {
     if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
         return Err("此导航使用国服菜单".into());
@@ -218,6 +226,9 @@ async fn open_cn_enhancement_page(
     let lease = app
         .state::<DeviceOperationCoordinator>()
         .reserve(DeviceOperation::NavigateMenus)?;
+    let _link =
+        crate::device_operation::CancellationLink::new(external_cancel, lease.cancellation());
+    lease.cancellation().check()?;
     tauri::async_runtime::spawn_blocking(move || navigate(app, selected, lease, destination))
         .await
         .map_err(|e| e.to_string())?
@@ -566,7 +577,7 @@ fn read_stock(
         Err("强化页面未能确认，请查看模拟器再重试".into())
     };
     cancel.check()?;
-    crate::touch::tap_humanized(device, size, open)?;
+    crate::touch::tap_humanized_with_cv(device, cv, size, open)?;
     wait_page(cv, "variants.servantSelect.detect")?;
     let stock = super::cn_nav::observe_with_recovery(
         app,
@@ -596,7 +607,7 @@ fn read_stock(
         },
     )?;
     cancel.check()?;
-    crate::touch::tap_humanized(device, close_size, close_point)?;
+    crate::touch::tap_humanized_with_cv(device, cv, close_size, close_point)?;
     wait_page(cv, "variants.main.detect")?;
     stock
 }

@@ -279,8 +279,9 @@ pub(crate) async fn prepare_cn_ember_batch_limited(
                 }
                 last_scroll = view.scroll;
                 m.cancel.check()?;
-                crate::touch::swipe_settled(
+                crate::touch::swipe_settled_with_cv(
                     m.device,
+                    m.cv,
                     m.size,
                     Point::new(0.45, 0.83).to_physical(m.size.0, m.size.1),
                     Point::new(0.45, 0.43).to_physical(m.size.0, m.size.1),

@@ -7,13 +7,28 @@ pub(crate) type Reading<T> = Result<T, CvError>;
 
 #[derive(Default)]
 pub(crate) struct SkillSample {
+    pub frame_id: Option<u64>,
+    pub static_frame: bool,
     pub core: Option<f64>,
     pub menu: Option<bool>,
     pub slot: Option<f64>,
     pub image: Option<PathBuf>,
 }
 
+#[derive(Default)]
+pub(crate) struct SkillFrame {
+    pub sample: SkillSample,
+    pub dialog_probe: Option<SkillUseDialogProbe>,
+}
+
 pub(crate) trait ObservationPort: Send {
+    fn battle_ready(&mut self) -> Reading<(bool, bool)> {
+        Ok((
+            self.element(BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT)?.found,
+            self.element(BATTLE_SCREEN, BATTLE_ACTION_MENU_ELEMENT)?
+                .found,
+        ))
+    }
     fn screen(&mut self) -> Reading<Screen>;
     fn battle_frame(&mut self, points: &[Point]) -> Reading<checkpoint::BattleFrame>;
     fn label(&mut self) -> Reading<(String, f64)>;
@@ -37,6 +52,16 @@ pub(crate) trait ObservationPort: Send {
         slot: Option<Point>,
         scratch: &mut Option<tempfile::TempDir>,
     ) -> AutomationResult<SkillSample>;
+    fn skill_frame(
+        &mut self,
+        slot: Option<Point>,
+        scratch: &mut Option<tempfile::TempDir>,
+    ) -> AutomationResult<SkillFrame> {
+        Ok(SkillFrame {
+            sample: self.skill_sample(slot, scratch)?,
+            dialog_probe: None,
+        })
+    }
     fn skill_dialog(&mut self, image: Option<&Path>) -> Reading<SkillUseDialogProbe>;
     fn cards(
         &mut self,
@@ -47,7 +72,49 @@ pub(crate) trait ObservationPort: Send {
     ) -> Reading<Vec<CommandCardMatch>>;
 }
 
+fn save_skill_png(
+    mut save: impl FnMut(bool) -> Reading<crate::screen::StreamFrameSaveOutcome>,
+) -> AutomationResult<bool> {
+    use crate::screen::StreamFrameSaveOutcome::*;
+    match save(true)? {
+        Saved { .. } => Ok(false),
+        StreamDead(reason) => Err(reason.into()),
+        // Re-encode the latest live frame, never use a previously saved file.
+        StaticScreenNoNewerFrame => match save(false)? {
+            Saved { .. } => Ok(true),
+            StreamDead(reason) => Err(reason.into()),
+            StaticScreenNoNewerFrame => Err("无法获取当前技能画面".into()),
+        },
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn debug_capture_propagates_dead_stream_including_after_static_frame() {
+    use crate::screen::StreamFrameSaveOutcome::*;
+    for static_first in [true, false] {
+        let error = save_skill_png(|newer| {
+            Ok(if static_first && newer {
+                StaticScreenNoNewerFrame
+            } else {
+                StreamDead("decoder stopped".into())
+            })
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("decoder stopped"));
+    }
+    assert!(save_skill_png(|newer| Ok(if newer {
+        StaticScreenNoNewerFrame
+    } else {
+        Saved { size: (1920, 1080) }
+    }))
+    .unwrap());
+}
+
 impl ObservationPort for SidecarClient {
+    fn battle_ready(&mut self) -> Reading<(bool, bool)> {
+        self.probe_battle_ready()
+    }
     fn battle_frame(&mut self, points: &[Point]) -> Reading<checkpoint::BattleFrame> {
         checkpoint::BattleFrame::capture(self, points)
     }
@@ -66,7 +133,9 @@ impl ObservationPort for SidecarClient {
         region: NormRect,
         threshold: f64,
     ) -> Reading<bool> {
-        Ok(self.find_element(None, template, region, threshold)?.is_some())
+        Ok(self
+            .find_element(None, template, region, threshold)?
+            .is_some())
     }
     fn scene(&mut self) -> Reading<Option<(u32, u32)>> {
         self.read_battle_scene(None, BATTLE_SCENE_REGION)
@@ -81,26 +150,43 @@ impl ObservationPort for SidecarClient {
         self.read_region_luma(None, skill_slot_luma_region(point))
     }
 
-    // All three readings must describe one fresh frame. Never reuse the PNG
-    // after a stalled stream, even if the previous image looked actionable.
     fn skill_sample(
         &mut self,
         slot: Option<Point>,
         scratch: &mut Option<tempfile::TempDir>,
     ) -> AutomationResult<SkillSample> {
-        if scratch.is_none() {
-            *scratch = Some(tempfile::tempdir()?);
-        }
-        let frame = scratch.as_ref().unwrap().path().join("activation.png");
-        let saved = self
-            .save_stream_frame_png_checked(&frame, 0.06, true)
-            .recoverable()?;
-        if !matches!(
-            saved,
-            Ok(crate::screen::StreamFrameSaveOutcome::Saved { .. })
-        ) {
-            return Ok(SkillSample::default());
-        }
+        Ok(self.skill_frame(slot, scratch)?.sample)
+    }
+
+    fn skill_frame(
+        &mut self,
+        slot: Option<Point>,
+        scratch: &mut Option<tempfile::TempDir>,
+    ) -> AutomationResult<SkillFrame> {
+        let Some(dir) = scratch else {
+            let Some(state) = self.sample_skill_state(slot.map(skill_slot_luma_region))? else {
+                return Ok(SkillFrame::default());
+            };
+            return Ok(SkillFrame {
+                sample: SkillSample {
+                    frame_id: Some(state.frame_id),
+                    static_frame: state.static_frame,
+                    core: Some(state.core_luma),
+                    menu: Some(state.menu_found),
+                    slot: state.slot_luma,
+                    image: None,
+                },
+                dialog_probe: Some(state.dialog_probe),
+            });
+        };
+
+        // Only diagnostic captures need a PNG. Do not read a stale debug file.
+        let frame = dir.path().join("activation.png");
+        let previous = self.stream_frame_id();
+        let reused =
+            save_skill_png(|newer| self.save_stream_frame_png_checked(&frame, 0.06, newer))?;
+        let frame_id = self.stream_frame_id();
+        let static_frame = reused && frame_id == previous;
         let core = self
             .read_region_luma(
                 Some(&frame),
@@ -114,9 +200,15 @@ impl ObservationPort for SidecarClient {
             .recoverable()?
             .ok();
         if !core.is_some_and(|v| v >= 12.0) {
-            return Ok(SkillSample {
-                core,
-                ..Default::default()
+            return Ok(SkillFrame {
+                sample: SkillSample {
+                    core,
+                    frame_id,
+                    static_frame,
+                    image: Some(frame),
+                    ..Default::default()
+                },
+                dialog_probe: None,
             });
         }
         let menu = self
@@ -131,11 +223,16 @@ impl ObservationPort for SidecarClient {
                 .ok(),
             _ => None,
         };
-        Ok(SkillSample {
-            core,
-            menu,
-            slot,
-            image: Some(frame),
+        Ok(SkillFrame {
+            sample: SkillSample {
+                core,
+                frame_id,
+                static_frame,
+                menu,
+                slot,
+                image: Some(frame),
+            },
+            dialog_probe: None,
         })
     }
     fn skill_dialog(&mut self, image: Option<&Path>) -> Reading<SkillUseDialogProbe> {

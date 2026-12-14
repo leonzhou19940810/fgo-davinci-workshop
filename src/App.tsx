@@ -11,7 +11,7 @@ import { featureToggles } from "./featureToggles";
 import type { AppProps, View } from "./features/app/appTypes";
 import { useAppAutomationSubscriptions } from "./features/app/useAppAutomationSubscriptions";
 import { useAppCatalogs } from "./features/app/useAppCatalogs";
-import { useAppMenuEvents } from "./features/app/useAppMenuEvents";
+import { SettingsLockedReasonContext, useAppMenuEvents, useNavigationLocks } from "./features/app/useAppMenuEvents";
 import { useAppRunEvents } from "./features/app/useAppRunEvents";
 import { useAppTools, type UpdateCheckNotice } from "./features/app/useAppTools";
 import { useProjectWorkspace } from "./features/app/useProjectWorkspace";
@@ -105,23 +105,16 @@ function App({
   }, []);
   const [commandBusy, setCommandBusy] = useState(false);
   const [taskBusy, setTaskBusy] = useState(false);
-  const [navigationLocked, setNavigationLocked] = useState(false);
-  const navigationLocksRef = useRef({ packetCapture: false, resources: false });
-  const handlePacketCaptureNavigationLockChange = useCallback((locked: boolean) => {
-    navigationLocksRef.current.packetCapture = locked;
-    setNavigationLocked(locked || navigationLocksRef.current.resources);
-  }, []);
-  const handleResourcesNavigationLockChange = useCallback((locked: boolean) => {
-    navigationLocksRef.current.resources = locked;
-    setNavigationLocked(locked || navigationLocksRef.current.packetCapture);
-  }, []);
-  const isNavigationLocked = useCallback(() => (
-    navigationLocksRef.current.packetCapture || navigationLocksRef.current.resources
-  ), []);
+  const {
+    settingsLockedReason, isNavigationLocked, isCaptureLocked,
+    handlePacketCaptureNavigationLockChange, handleSetupNavigationLockChange, handleSettingsNavigationLockChange,
+  } = useNavigationLocks();
+  const navigationLocked = settingsLockedReason !== undefined;
   const [emberQuery, setEmberQuery] = useState<string>();
   const [chapterClearRequest, setChapterClearRequest] = useState(0);
   const [emberContinuation, setEmberContinuation] = useState<EmberContinuationDraft>();
   const [view, setView] = useState<View>("home");
+  const [openCalculator, setOpenCalculator] = useState(false);
   const [server, setServer] = useState<Server | null>(null);
   const handleServerChange = useCallback((next: Server) => {
     setServer(next);
@@ -147,10 +140,10 @@ function App({
   const [homeMasterFigureId, setHomeMasterFigureId] = useState(470);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const handleOpenPacketCapture = useCallback(() => {
-    if (navigationLocksRef.current.packetCapture) return;
+    if (isCaptureLocked()) return;
     setSettingsOpen(false);
     setView("packetCapture");
-  }, []);
+  }, [isCaptureLocked]);
   const [projectSettingsOpen, setProjectSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("basic");
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
@@ -246,7 +239,14 @@ function App({
     startupReady,
   });
 
+  const handleOpenSettings = useCallback(() => {
+    if (isNavigationLocked()) return;
+    setSettingsSection("basic");
+    setSettingsOpen(true);
+  }, [isNavigationLocked]);
+
   useAppMenuEvents({
+    handleOpenSettings,
     checkForUpdates,
     handleOpenPacketCapture,
     isNavigationLocked,
@@ -357,12 +357,6 @@ function App({
     if (!featureToggles.rankUpQuest) return;
     setView("rankUpQuest");
   }, []);
-
-  const handleOpenSettings = useCallback(() => {
-    if (isNavigationLocked()) return;
-    setSettingsSection("basic");
-    setSettingsOpen(true);
-  }, [isNavigationLocked]);
 
   const handleOpenProjectSettings = useCallback(() => {
     if (!activeProject) return;
@@ -477,10 +471,11 @@ function App({
           view={view}
           server={server}
           navigationLocked={topNavigationLocked}
-          settingsLocked={navigationLocked}
+          settingsLockedReason={settingsLockedReason}
           onNavigate={destination => {
             if (topNavigationLocked || isNavigationLocked()) return;
-            if (view === "chaldea" && destination !== "chaldea") void refreshAccountSnapshot();
+            if (destination === "chaldea") setOpenCalculator(false);
+            if ((view === "chaldea" || view === "packetCapture") && destination !== view) void refreshAccountSnapshot();
             if (destination === "questGuide") openChapterClear();
             else setView(destination);
           }}
@@ -501,7 +496,7 @@ function App({
                   section={settingsSection}
                   onOpenChange={setSettingsOpen}
                   onSectionChange={setSettingsSection}
-                  onNavigationLockChange={handleResourcesNavigationLockChange}
+                  onNavigationLockChange={handleSettingsNavigationLockChange}
                   onProjectsImported={handleProjectsImported}
                   onBattleStartPanelChange={setBattleStartPanel}
                   onSkillEditorLayoutChange={setSkillEditorLayout}
@@ -534,9 +529,12 @@ function App({
             >
               <Suspense fallback={lazyPageFallback}>
             {view === "packetCapture" ? (
-              <PacketCapturePage server={server} onBack={handleOpenHome} onNavigationLockChange={handlePacketCaptureNavigationLockChange} />
+              <PacketCapturePage server={server} onBack={() => { void refreshAccountSnapshot(); handleOpenHome(); }} onNavigationLockChange={handlePacketCaptureNavigationLockChange} />
             ) : view === "chaldea" ? (
               <ChaldeaSyncPage
+                initialCalculator={openCalculator}
+                activeProjectId={activeProjectId}
+                onProjectSaved={saved => setProjects(current => current.map(p => p.id === saved.id ? saved : p))}
                 onBack={() => {
                   void refreshAccountSnapshot();
                   handleOpenHome();
@@ -544,7 +542,7 @@ function App({
                 onNavigationLockChange={handlePacketCaptureNavigationLockChange}
               />
             ) : !setupReady ? (
-              !settingsOpen && <SetupPage onReady={handleSetupReady} onExitBlockedChange={handleResourcesNavigationLockChange} onOpenChaldea={() => setView("chaldea")} />
+              !settingsOpen && <SetupPage onReady={handleSetupReady} onExitBlockedChange={handleSetupNavigationLockChange} onOpenChaldea={() => { setOpenCalculator(false); setView("chaldea"); }} />
             ) : view === "home" ? (
               <HomePage
                 server={server}
@@ -573,7 +571,8 @@ function App({
                 onOpenQuestGuide={server === "CN" ? () => openQuestSearch() : undefined}
                 onOpenScheduler={server === "CN" ? () => setView("scheduler") : undefined}
                 onOpenInterlude={() => setView("interlude")}
-                onOpenChaldea={() => setView("chaldea")}
+                onOpenChaldea={() => { setOpenCalculator(false); setView("chaldea"); }}
+                onOpenBondCalculator={() => { setOpenCalculator(true); setView("chaldea"); }}
                 accountSnapshot={accountSnapshot}
               />
             ) : view === "scheduler" && server === "CN" ? (
@@ -588,7 +587,7 @@ function App({
                 onBack={handleOpenHome}
                 emberQuery={emberQuery}
                 accountSnapshot={accountSnapshot}
-                onOpenChaldea={() => setView("chaldea")}
+                onOpenChaldea={() => { setOpenCalculator(false); setView("chaldea"); }}
                 onEditTeam={handleBackToTeam}
                 projectBar={sharedProjectBarProps}
                 chapterClear={activeProject ? {
@@ -646,6 +645,7 @@ function App({
                 server={server ?? "JP"}
                 servants={servants}
                 onUpdateProject={handleUpdateProject}
+                onProjectSaved={saved => setProjects(current => current.map(p => p.id === saved.id ? saved : p))}
                 onBack={handleGotoCommand}
                 onAutomationStart={handleBattleAutomationStart}
                 onAutomationStartFailed={handleBattleAutomationStartFailed}
@@ -715,7 +715,7 @@ function App({
                       { label: "自动调度台", enter: () => setView("scheduler") },
                       { label: "国服关卡资料", enter: () => openQuestSearch() },
                     ] : []),
-                    { label: "同步迦勒底", enter: () => setView("chaldea") },
+                    { label: "同步迦勒底", enter: () => { setOpenCalculator(false); setView("chaldea"); } },
                     { label: "奖池抽取", enter: () => setView("lotteryDraw") },
                     ...(featureToggles.craftEssenceEnhancement ? [{ label: "礼装强化", enter: handleOpenCraftEssenceEnhancement }] : []),
                     ...(featureToggles.friendPointSummon ? [{ label: "友情点召唤", enter: handleOpenFriendPointSummon }] : []),
@@ -861,6 +861,7 @@ function App({
             hideSchedulerCard={view === "scheduler"}
           />
         )}
+        <SettingsLockedReasonContext.Provider value={settingsLockedReason}>
         <StatusBar
           onServerChange={handleServerChange}
           navigationDisabled={navigationLocked}
@@ -888,6 +889,7 @@ function App({
           onInstallUpdate={handleInstallUpdate}
           onLogEntry={appendOperationLog}
         />
+        </SettingsLockedReasonContext.Provider>
       </Box>
       <TeamVerificationDialog />
       <ProjectSettingsDialog

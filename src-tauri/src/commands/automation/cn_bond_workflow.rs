@@ -1,18 +1,21 @@
 //! Durable continuation for a battle stopped at a CN bond cap.
-use crate::sync_util::MutexExt;
 use super::*;
 use crate::screen::BondLevelUpReadResult;
+use crate::sync_util::MutexExt;
 #[path = "cn_bond_game.rs"]
 mod game;
 mod runtime;
 #[cfg(test)]
 mod tests;
 mod transaction;
+use crate::models::AutoDreamfireSettings;
 use crate::storage::{open_lock_file, read_json_or_default, write_json_atomic};
 use runtime::execute;
+pub(crate) use runtime::execute_auto_dreamfire;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+pub(crate) use transaction::auto_eligible;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -195,6 +198,12 @@ pub(crate) struct BondQuote {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BondWorkflow {
+    /// Computed from the live journal lock, never trusted after a restart.
+    #[serde(skip_deserializing)]
+    pub executing: bool,
+    /// Set only by a successful return from the battle adapter, never on load.
+    #[serde(skip)]
+    resume_started: bool,
     pub id: String,
     #[serde(default)]
     pub run_id: String,
@@ -202,6 +211,18 @@ pub(crate) struct BondWorkflow {
     pub ember_workflow_id: Option<String>,
     #[serde(default)]
     pub maintenance_id: Option<String>,
+    #[serde(default)]
+    pub auto_policy: Option<AutoDreamfireSettings>,
+    #[serde(default)]
+    pub servant_id: Option<u32>,
+    #[serde(default)]
+    pub prior_used_for_servant: u32,
+    #[serde(default)]
+    pub prior_used_in_task: u32,
+    /// Set in the same write as Submitted. A manual approval after a failed
+    /// preflight must not be reported as an automatic spend.
+    #[serde(default)]
+    pub auto_submitted: bool,
     pub phase: BondPhase,
     pub servant: String,
     pub level: u32,
@@ -229,6 +250,9 @@ fn path(app: &crate::ProfileApp) -> PathBuf {
     root(app).join("bond.json")
 }
 fn save(path: &Path, state: &BondWorkflow) -> Result<(), String> {
+    if state.resume_started {
+        super::cn_battle_maintenance::record_dreamfire_resume(path, state)?;
+    }
     write_json_atomic(path, &Some(state), "梦火续刷")
 }
 
@@ -239,6 +263,30 @@ pub(crate) fn capture_bond_stop(
     read: &BondLevelUpReadResult,
     route: Option<BondRoute>,
     usage: &crate::runner::BattleRunApRecoveryUsage,
+) -> Result<(), String> {
+    capture_stop(app, config, completed, read, route, usage, None)
+}
+
+pub(crate) fn capture_auto_bond_stop(
+    app: &crate::ProfileApp,
+    config: &RunConfig,
+    completed: u32,
+    read: &BondLevelUpReadResult,
+    route: Option<BondRoute>,
+    usage: &crate::runner::BattleRunApRecoveryUsage,
+    servant_id: u32,
+) -> Result<(), String> {
+    capture_stop(app, config, completed, read, route, usage, Some(servant_id))
+}
+
+fn capture_stop(
+    app: &crate::ProfileApp,
+    config: &RunConfig,
+    completed: u32,
+    read: &BondLevelUpReadResult,
+    route: Option<BondRoute>,
+    usage: &crate::runner::BattleRunApRecoveryUsage,
+    servant_id: Option<u32>,
 ) -> Result<(), String> {
     let level = read.bond_level_after.ok_or("未能核对牵绊等级")?;
     if !(10..15).contains(&level) {
@@ -259,7 +307,14 @@ pub(crate) fn capture_bond_stop(
         .to_owned();
     let mut resumed_config = config.clone();
     preserve_recovery_budget(&mut resumed_config, usage);
-    let state = BondWorkflow {
+    let mut state = BondWorkflow {
+        executing: false,
+        resume_started: false,
+        auto_policy: None,
+        servant_id,
+        prior_used_for_servant: 0,
+        prior_used_in_task: 0,
+        auto_submitted: false,
         id: uuid::Uuid::new_v4().to_string(),
         ember_workflow_id: super::cn_ember_workflow::active_ember_workflow_for_run(app, &run_id)?,
         maintenance_id: config.maintenance_id.clone(),
@@ -279,16 +334,85 @@ pub(crate) fn capture_bond_stop(
     let file = path(app);
     let lock = open_lock_file(&file.with_extension("lock")).map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
-    let previous: Option<BondWorkflow> = read_json_or_default(&file, "梦火续刷")?;
-    if previous.is_some_and(|p| matches!(p.phase, BondPhase::Submitted | BondPhase::Resuming)) {
+    let mut previous: Option<BondWorkflow> = read_json_or_default(&file, "梦火续刷")?;
+    if let Some(old) = &mut previous {
+        reconcile_resume(app, old, true)?;
+    }
+    if previous.is_some_and(|p| {
+        matches!(p.phase, BondPhase::Submitted | BondPhase::Resuming)
+            || (p.auto_policy.is_some()
+                && !matches!(p.phase, BondPhase::Finished | BondPhase::Cancelled))
+    }) {
         return Err("上次梦火操作结果待核对，请先处理已保存的任务".into());
+    }
+    if let Some(id) = servant_id {
+        return super::cn_battle_maintenance::bind_dreamfire(app, &mut state, id, |s| {
+            save(&file, s)
+        });
     }
     save(&file, &state)
 }
 
+/// Called only while holding the journal lock. An interrupted return has
+/// already passed the Opened write and must never re-enter the spend path.
+fn reconcile_resume(
+    app: &crate::ProfileApp,
+    state: &mut BondWorkflow,
+    capturing_result: bool,
+) -> Result<bool, String> {
+    if state.phase != BondPhase::Resuming {
+        return Ok(false);
+    }
+    let run = app
+        .state::<Mutex<RunnerHandle>>()
+        .lock_or_recover()
+        .current
+        .clone();
+    reconcile_return(&path(app), state, &run, capturing_result)
+}
+
+fn reconcile_return(
+    file: &Path,
+    state: &mut BondWorkflow,
+    run: &BattleRunHandle,
+    capturing_result: bool,
+) -> Result<bool, String> {
+    // A newly created idle runner has no battle history. Only the durable
+    // receipt for the last bound segment can prove a launch after restart.
+    let current = (!matches!(*run.state.lock_or_recover(), RunnerState::Idle))
+        .then(|| run.team_verification.lock_or_recover().run_id().to_owned());
+    if (!capturing_result || current.is_some())
+        && super::cn_battle_maintenance::dreamfire_resumed(file, state, current.as_deref())?
+    {
+        state.phase = BondPhase::Finished;
+        state.message = "已启动新一段战斗，已保留梦火开放记录".into();
+        save(file, state)?;
+        return Ok(true);
+    }
+    state.message = "梦火已开放，返回关卡时中断，请核对当前画面后继续".into();
+    Ok(false)
+}
+
 #[tauri::command]
 pub(crate) fn get_cn_bond_workflow(app: crate::ProfileApp) -> Result<Option<BondWorkflow>, String> {
-    read_json_or_default(&path(&app), "梦火续刷")
+    let file = path(&app);
+    if !file.exists() {
+        return Ok(None);
+    }
+    let lock = open_lock_file(&file.with_extension("lock")).map_err(|e| e.to_string())?;
+    let executing = match lock.try_lock() {
+        Ok(()) => false,
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut state: Option<BondWorkflow> = read_json_or_default(&file, "梦火续刷")?;
+    if let Some(ticket) = &mut state {
+        ticket.executing = executing;
+        if !executing {
+            reconcile_resume(&app, ticket, false)?;
+        }
+    }
+    Ok(state)
 }
 
 #[tauri::command]
@@ -300,11 +424,14 @@ pub(crate) fn cancel_cn_bond_workflow(app: crate::ProfileApp, id: String) -> Res
     let mut state: BondWorkflow = read_json_or_default::<Option<BondWorkflow>>(&file, "梦火续刷")?
         .filter(|s| s.id == id)
         .ok_or("梦火任务已变化")?;
-    if matches!(state.phase, BondPhase::Submitted | BondPhase::Resuming) {
-        return Err("已提交操作，请先核对游戏结果".into());
+    if reconcile_resume(&app, &mut state, false)?
+        || matches!(state.phase, BondPhase::Finished | BondPhase::Cancelled)
+    {
+        return Ok(());
     }
-    state.phase = BondPhase::Cancelled;
-    state.message = "梦火续刷已取消".into();
+    transaction::close(&mut state, |s| {
+        super::cn_battle_maintenance::cancel_dreamfire(&app, s)
+    })?;
     save(&file, &state)?;
     super::cn_ember_workflow::cancel_ember_after_bond(&app, &state.id)
 }

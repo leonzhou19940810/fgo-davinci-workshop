@@ -86,6 +86,7 @@ export function buildProjectRunConfig(
     useStormPod: project.useStormPod ?? false,
     stormPodRestock: project.stormPodRestock ?? null,
     bondRotation: project.bondRotation ?? null,
+    autoDreamfire: project.autoDreamfire ?? null,
     mysticCodeId: project.mysticCodeId ?? null,
     partyOrder: null,
     supportClassFilter: project.supportClassFilter ?? null,

@@ -45,7 +45,7 @@ describe("App active project restore", () => {
   });
 
 
-  it.each(["light", "dark"] as const)("keeps the status bar visible and navigation locked through partial imports in %s mode", async theme => {
+  it.each(["light", "dark"] as const)("keeps the status bar visible and locks navigation only during imports in %s mode", async theme => {
     const options = { resourcesInstalled: true, runtimeInstalled: true, assetVersion: 19 };
     installAppMock("project-1", options);
     const baseInvoke = vi.mocked(invoke).getMockImplementation()!;
@@ -107,7 +107,9 @@ describe("App active project restore", () => {
     expect(await screen.findByText("导入完成：素材包 v18")).toBeInTheDocument();
     expect(await assets.findByText(/v18 → v19/)).toBeInTheDocument();
     expect(localImport()).toBeEnabled();
-    await expectNavigationLocked();
+    await waitFor(() => expect(screen.getByRole("button", { name: "关闭设置" })).toBeEnabled());
+    expect(await revealSettings(user)).toBeEnabled();
+    await user.keyboard("{Escape}");
 
     nextVersion = 19;
     await user.click(localImport());

@@ -3,13 +3,14 @@
 use super::*;
 
 pub(super) fn tap(
+    cv: &SidecarClient,
     device: &adb::Adb,
     size: (u32, u32),
     cancel: &OperationCancellation,
     p: Point,
 ) -> Result<(), String> {
     cancel.check()?;
-    crate::touch::tap_humanized(device, size, p)
+    crate::touch::tap_humanized_with_cv(device, cv, size, p)
 }
 
 pub(super) async fn leave_enhancement(
@@ -32,7 +33,7 @@ pub(super) async fn leave_enhancement(
             let Some(point) = view.leave else {
                 return Ok(());
             };
-            tap(device, size, cancel, point)?;
+            tap(cv, device, size, cancel, point)?;
             need_fresh = true;
             cancel.wait(Duration::from_millis(700));
         }
@@ -165,7 +166,7 @@ pub(super) fn drive_travel(
                             write_json_atomic(receipt_path, &Some(receipt), "活动入场回执")?;
                             route.sent = Some(Sent::Confirmation);
                             sent_deadline = Some(Instant::now() + Duration::from_secs(15));
-                            tap(device, fresh_size, cancel, confirm_point)?;
+                            tap(cv, device, fresh_size, cancel, confirm_point)?;
                             need_fresh_frame = true;
                             cancel.wait(Duration::from_millis(220));
                         }
@@ -286,7 +287,7 @@ pub(super) fn drive_travel(
                 });
             }
             Action::Tap(p) => {
-                tap(device, size, cancel, p)?;
+                tap(cv, device, size, cancel, p)?;
                 need_fresh_frame = true;
                 400
             }
@@ -306,7 +307,7 @@ pub(super) fn drive_travel(
                 write_json_atomic(receipt_path, &Some(receipt), "活动入场回执")?;
                 route.sent = Some(sent);
                 sent_deadline = Some(Instant::now() + Duration::from_secs(15));
-                tap(device, size, cancel, p)?;
+                tap(cv, device, size, cancel, p)?;
                 need_fresh_frame = true;
                 220
             }
@@ -317,7 +318,7 @@ pub(super) fn drive_travel(
                 cancel.check()?;
                 // Hold stationary at the drag endpoint before lifting so Android/Unity
                 // VelocityTracker computes ~0 px/s and never flings past the target row.
-                crate::touch::swipe_settled(device, size, from, to, 420, 260)?;
+                crate::touch::swipe_settled_with_cv(device, cv, size, from, to, 420, 260)?;
                 need_fresh_frame = true;
                 550
             }

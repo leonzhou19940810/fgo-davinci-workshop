@@ -1,3 +1,4 @@
+import { ManualCaptureImportDialog } from "./ManualCaptureImportDialog";
 import { Callout, Button, Flex, IconButton, Link, Skeleton, TextField } from "@radix-ui/themes";
 import { CopyIcon, DownloadIcon, TrashIcon } from "@radix-ui/react-icons";
 import { Fragment, useEffect, useState, type ReactNode } from "react";
@@ -48,6 +49,8 @@ function CaptureEmpty({ title, detail, loading = false }: { title: string; detai
 }
 
 export function PacketCapturePage({ server, onBack, onNavigationLockChange }: { server?: Server | null; onBack: () => void; onNavigationLockChange?: (locked: boolean) => void }) {
+  const [importOpen, setImportOpen] = useState(false);
+  const [importNote, setImportNote] = useState("");
   const captureSupported = server !== "TW";
   const capture = usePacketCapture(captureSupported);
   const [authorizationDialogId, setAuthorizationDialogId] = useState<string | null>(null);
@@ -60,6 +63,7 @@ export function PacketCapturePage({ server, onBack, onNavigationLockChange }: { 
   const selected = capture.selected;
   const selectedEntry = history?.records.find(entry => entry.id === capture.selectedId);
   const response = selected?.response;
+  const manual = selected?.sourcePackage === "manual-import";
   const loading = capture.initialLoading || capture.recordLoading;
   // Date grouping is presentation only; ordering and selection come from Rust.
   const groups = new Map<string, CaptureHistoryEntry[]>();
@@ -75,6 +79,7 @@ export function PacketCapturePage({ server, onBack, onNavigationLockChange }: { 
           <div><small>HISTORY</small><h2>历史记录</h2></div>
           <Button variant="ghost" color="gray" size="1" disabled={capture.busy || !history?.records.length} onClick={() => void capture.remove(null)}><TrashIcon />清空</Button>
         </header>
+        {captureSupported && <Button size="1" variant="soft" mb="3" onClick={() => setImportOpen(true)}>手动导入</Button>}
         <div className="capture-history-scroll">
           {capture.initialLoading && <div className="capture-history-skeleton" role="status" aria-label="正在加载抓包历史">
             <Skeleton width="90px" height="12px" />
@@ -99,8 +104,9 @@ export function PacketCapturePage({ server, onBack, onNavigationLockChange }: { 
             <SectionHeading rail stacked english="RESPONSE">抓包结果</SectionHeading>
             {selectedEntry && <time>{dateLabel(selectedEntry.capturedAt)} {timeLabel(selectedEntry.capturedAt)}</time>}
           </header>
+          {manual && <Callout.Root size="1" mb="2"><Callout.Text>手动导入记录仅保留编队补全和物品预览所需的业务字段。</Callout.Text></Callout.Root>}
           <div className="capture-response-row">
-            {loading ? <Skeleton className="capture-response-skeleton" height="14px" /> : <TextField.Root className="capture-response-field" variant="soft" aria-label="抓包原始响应" readOnly value={response?.body ?? ""} placeholder={capture.capturing ? "正在等待游戏响应…" : "等待抓包结果…"} />}
+            {loading ? <Skeleton className="capture-response-skeleton" height="14px" /> : <TextField.Root className="capture-response-field" variant="soft" aria-label={manual ? "手动导入业务字段" : "抓包原始响应"} readOnly value={response?.body ?? ""} placeholder={capture.capturing ? "正在等待游戏响应…" : "等待抓包结果…"} />}
             <Button variant="ghost" className="capture-copy" size="2" aria-label="复制抓包结果" disabled={capture.busy || loading || !response} onClick={() => void capture.copy()}><CopyIcon />{capture.copied ? "已复制" : "复制"}</Button>
             <Button variant="ghost" className="capture-copy" size="2" aria-label="导出抓包结果" disabled={capture.busy || loading || !response} onClick={() => void capture.exportResponse()}><DownloadIcon />{capture.operation === "export" ? "导出中…" : capture.exported ? "已导出" : "导出"}</Button>
           </div>
@@ -117,6 +123,11 @@ export function PacketCapturePage({ server, onBack, onNavigationLockChange }: { 
         </section>
       </div>
     </div>
+    {importOpen && <ManualCaptureImportDialog onClose={() => setImportOpen(false)} onImported={result => {
+      setImportNote([result.message, ...result.warnings].join("。"));
+      capture.refreshHistory();
+    }} />}
+    {importNote && <Callout.Root size="1"><Callout.Text>{importNote}</Callout.Text></Callout.Root>}
     {authorization && <CaptureAuthorization key={authorization.requestId} prompt={authorization} submit={capture.submitApiKey}
       open={authorizationDialogId === authorization.requestId} onOpenChange={open => setAuthorizationDialogId(open ? authorization.requestId : null)} />}
     {!!capture.workspace?.capture.warnings.length && <Callout.Root color="amber" size="1" aria-label="抓包提醒">

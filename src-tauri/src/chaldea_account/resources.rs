@@ -107,6 +107,7 @@ mod tests {
                 capture_id: "synthetic".into(),
                 captured_at: 2000,
                 synced_at: 2100,
+                captured_at_trusted: true,
             },
             Some(1000),
             Some(2000),

@@ -1,3 +1,4 @@
+import { preview } from "./bondCalculator";
 import type { ThresholdKey } from "../features/settings/recognitionSettingsModel";
 import { createInitialProjectSlots } from "../features/team/projectSlots";
 import type { AdvancedBattleScene, BattleScene } from "../types/command";
@@ -260,7 +261,7 @@ export async function invokeProjectsMock<T>(cmd: string, args: InvokeArgs): Prom
       return clone(project) as T;
     }
     case "list_team_autofill_sources":
-      return [] as T;
+      return preview.history.records.map(r => ({ ...r, server: preview.snapshot?.server })) as T;
     case "get_project_recognition_settings": {
       const project = devState.projects.find((item) => item.id === args.projectId);
       if (!project) throw new Error(`project not found: ${args.projectId}`);
