@@ -389,3 +389,119 @@ fn cancellation_while_awaiting_manual_input_clears_the_prompt_without_saving_a_k
     assert!(authorization.prompt().is_none());
     assert!(!saved_path.exists());
 }
+
+#[test]
+fn automatic_setup_failure_falls_back_to_manual_api_key_prompt_and_persists_key() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut byte = [0];
+        while !request.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        assert!(String::from_utf8(request)
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("authorization: bearer fallback-manual-key\r\n"));
+        let body = r#"{"status":"inactive"}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("keys.json");
+    let saved_path = path.clone();
+    let authorization = AuthorizationStore::default();
+    let worker_store = authorization.clone();
+    let cancellation = OperationCancellation::default();
+    let worker_cancel = cancellation.clone();
+    let worker = std::thread::spawn(move || {
+        let mut messages = Vec::new();
+        let result = authorize_automatically_with(
+            &ApiKeyStore::new(path),
+            Path::new("missing-adb"),
+            Path::new("missing-jar"),
+            "device",
+            port,
+            &worker_cancel,
+            &worker_store,
+            &mut |message| messages.push(message.to_owned()),
+            &mut |_, _, _, _| {
+                Err(CopyTokenError::Other(
+                    "此 Reqable 设置页未找到 API 服务，请检查版本".into(),
+                ))
+            },
+        );
+        (result, messages)
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let prompt_json = loop {
+        if let Some(prompt) = authorization.prompt() {
+            let value = serde_json::to_value(prompt).unwrap();
+            if value["acceptingInput"] == true {
+                break value;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fallback manual authorization prompt did not open"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(prompt_json["message"]
+        .as_str()
+        .is_some_and(|m| m.contains("API服务") && m.contains("手动")));
+    let id = prompt_json["requestId"].as_str().unwrap();
+    authorization.submit(id, "fallback-manual-key").unwrap();
+    let (result, messages) = worker.join().unwrap();
+    assert_eq!(result.unwrap(), "fallback-manual-key");
+    assert!(messages.iter().any(|m| m.contains("手动输入 API key")));
+    server.join().unwrap();
+    assert!(authorization.prompt().is_none());
+    assert_eq!(
+        ApiKeyStore::new(saved_path)
+            .get("device")
+            .unwrap()
+            .as_deref(),
+        Some("fallback-manual-key")
+    );
+}
+
+#[test]
+fn license_agreement_error_never_falls_back_to_manual_api_key_prompt() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("keys.json");
+    let authorization = AuthorizationStore::default();
+    let err = authorize_automatically_with(
+        &ApiKeyStore::new(path),
+        Path::new("missing-adb"),
+        Path::new("missing-jar"),
+        "device",
+        1,
+        &OperationCancellation::default(),
+        &authorization,
+        &mut |_| {},
+        &mut |_, _, _, _| {
+            Err(CopyTokenError::LicenseAgreement(
+                "请先在 Reqable 阅读并确认许可协议，再重试同步".into(),
+            ))
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("许可协议"));
+    assert!(authorization.prompt().is_none());
+}

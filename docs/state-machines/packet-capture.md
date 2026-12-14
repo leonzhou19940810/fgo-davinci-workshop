@@ -102,7 +102,7 @@ Rust 中的完整响应使用 LRU 缓存，最多 3 条且保留的记录内存�
 | `error` | 保留旧快照和错误原因。数据已保存但停止抓包失败时，仍为 `active=true`，保留停止入口；不能将这种情况显示为全部完成。 |
 | `stopping` | 等待取消和收尾完成，期间不允许开始另一轮同步。成功后恢复 `idle`；失败继续保留设备占用和停止入口。 |
 
-首次 API 授权沿用设备专用存储。同步入口使用 `authorize_automatically`：先验证已存 key；失效或服务未启用时，`api_setup` 只在 Reqable 自身界面（首页兼容旧版 `Traffic` / `流量` 与新版 `Debug` / `调试` 标题）开启 API 服务并复用或创建名为 `Mash-Sync` 的专用令牌，通过 scrcpy 剪贴板读取后调用接口验证。不会读取或修改 Reqable 私有数据库，也不替换其他令牌；遇到不能确认的界面会报错，用户可修正环境后重试。原有抓包工具的手动输入授权入口保留。令牌只保存在账号配置目录的设备 key 文件中，不进入账号快照、同步 IPC 或诊断文本。首次协议、Android VPN 等系统授权仍由用户确认。
+首次 API 授权沿用设备专用存储。同步入口使用 `authorize_automatically`：先验证已存 key；失效或服务未启用时，`api_setup` 只在 Reqable 自身界面开启 API 服务并复用或创建名为 `Mash-Sync` 的专用令牌，通过 scrcpy 剪贴板读取后调用接口验证，验证通过后原子落盘（`store.save()` 失败直接返回错误，不进入手动回退）。`api_setup` 对标题与入口标签做去空白和大小写无关匹配，覆盖英文（`Traffic`/`Debug`/`Settings`/`API Service`/`Manage Access Tokens`）、简体中文（`流量`/`调试`/`设置`/`API服务`/`管理访问令牌`）及繁体中文（`調試`/`偵錯`/`設定`/`API服務`/`管理存取權杖`）；按 `ScrollView` 容器边界约束标题栏（严格不进入滚动区）、开关位置及滚动步幅，并在 `API服务` 被屏幕边缘裁切时小幅轻推滚动，避免横屏、居中窄列或跨屏漏扫误触 `Data Masking`/`数据脱敏`。不会读取或修改 Reqable 私有数据库，也不替换其他令牌；遇到未接受的许可协议（`License Agreement`/`许可协议`/`用户许可协议`/`用户协议` 及繁体对应标题）返回强类型协议错误并立即失败，绝不自动接受协议，也不转入手动输入。若因未知页面、界面变动或剪贴板超时导致自动配置未成功（且未取消），同步入口自动回退到与原有抓包工具共享的 `authorize_interactive`（`AuthorizationStore`），通过 `get_packet_capture_authorization` / `submit_packet_capture_api_key` 弹出「手动输入 API key」对话框，支持模拟器复制或手动粘贴提交；取消、切换配置/设备或同步结束时立即按请求序号与代次失效并忽略迟到授权查询回包，拒绝过期 UUID 提交。自动成功路径下令牌不经过前端或电脑剪贴板；仅在手动回退由用户主动输入时经既有 `submit_packet_capture_api_key` IPC 传递，令牌只保存在账号配置目录的设备 key 文件中，不进入账号快照、同步状态 IPC 或诊断文本。首次协议、Android VPN 等系统授权仍由用户确认。
 
 ### 取消与恢复
 

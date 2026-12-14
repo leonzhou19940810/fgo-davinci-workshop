@@ -246,6 +246,7 @@ fn start_capture_with_game_launch(
                         serial,
                         port,
                         cancellation,
+                        authorization,
                         &mut |message| progress.borrow_mut()(message),
                     )?
                 };

@@ -1,9 +1,10 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { Badge, Button, Flex, Spinner, Text } from "@radix-ui/themes";
 import { ReloadIcon } from "@radix-ui/react-icons";
 import { PageHeader } from "../../components/common/PageHeader";
 import { FooterNote } from "../../components/common/FooterNote";
 import { TaskActionButton } from "../../components/common/TaskActionButton";
+import { CaptureAuthorization } from "../packet-capture/CaptureAuthorization";
 import { CaptureClientPicker } from "../packet-capture/CaptureClientPicker";
 import { ChaldeaAccountView } from "./ChaldeaAccountView";
 import { ChaldeaSyncHelp } from "./ChaldeaSyncHelp";
@@ -11,7 +12,10 @@ import { useChaldeaSync } from "./useChaldeaSync";
 
 export function ChaldeaSyncPage({ onBack, onNavigationLockChange }: { onBack: () => void; onNavigationLockChange?: (locked: boolean) => void }) {
   const sync = useChaldeaSync();
+  const [dismissedAuthId, setDismissedAuthId] = useState<string | null>(null);
   const workspace = sync.workspace;
+  const authorization = sync.authorization;
+  const authOpen = Boolean(authorization && dismissedAuthId !== authorization.requestId);
   const snapshot = workspace?.snapshot;
   const setup = workspace?.phase === "setupRequired";
   const compatibility = workspace?.compatibility;
@@ -38,8 +42,11 @@ export function ChaldeaSyncPage({ onBack, onNavigationLockChange }: { onBack: ()
         : !sync.initialLoading && !setup && <section className="chaldea-empty-state"><span className="chaldea-empty-mark" aria-hidden="true">◇</span><Text as="div" size="3" weight="medium">尚未同步账号</Text><Text as="p" size="2" color="gray">同步后查看持有从者、概念礼装、道具、羁绊与冠位资料。</Text></section>}
       {!!workspace?.warnings.length && <div className="chaldea-warnings" aria-label="同步提醒">{workspace.warnings.map((warning, index) => <Text key={index} as="p" size="2">{warning}</Text>)}</div>}
     </div>
+    {authorization && <CaptureAuthorization key={authorization.requestId} prompt={authorization} submit={sync.submitApiKey}
+      open={authOpen} onOpenChange={open => setDismissedAuthId(open ? null : authorization.requestId)} />}
     <Flex className="page-footer chaldea-footer" gap="4" align="center">
       <FooterNote className="chaldea-status" role={sync.error || workspace?.phase === "error" ? "alert" : "status"}>{sync.error || workspace?.message || "账号资料与游戏中的即时状态可能不同，请留意采集时间。"}</FooterNote>
+      {authorization && !authOpen && <Button variant="soft" onClick={() => setDismissedAuthId(null)}>手动输入 API key</Button>}
       {!sync.canStop && !setup && <Button variant="ghost" color="gray" disabled={sync.initialLoading} onClick={() => void sync.sync(true)}><ReloadIcon />重新采集</Button>}
       <TaskActionButton label={sync.canStop ? "取消同步" : setup ? "确认配置并继续" : "同步迦勒底"} eyebrow={sync.canStop ? "CANCEL" : setup ? "CONFIRM" : "SYNC"}
         running={sync.canStop} disabled={sync.initialLoading || sync.operation === "stop" || workspace?.phase === "stopping"}

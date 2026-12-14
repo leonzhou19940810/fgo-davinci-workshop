@@ -32,12 +32,21 @@ impl AuthorizationStore {
         serial: &str,
         cancellation: &OperationCancellation,
     ) -> AuthorizationSession {
+        self.begin_with_message(serial, cancellation, "请复制或手动输入 Reqable API key")
+    }
+
+    pub(super) fn begin_with_message(
+        &self,
+        serial: &str,
+        cancellation: &OperationCancellation,
+        message: &str,
+    ) -> AuthorizationSession {
         let id = uuid::Uuid::new_v4().to_string();
         *self.0.lock_or_recover() = Some(Pending {
             prompt: AuthorizationPrompt {
                 request_id: id.clone(),
                 serial: serial.into(),
-                message: "请复制或手动输入 Reqable API key".into(),
+                message: message.into(),
                 accepting_input: true,
             },
             cancellation: cancellation.clone(),

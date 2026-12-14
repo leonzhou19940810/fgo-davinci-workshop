@@ -203,3 +203,72 @@ it("preserves owned instances and separates CE from mystic codes and unknown fie
   expect(screen.getByText("沿用上次")).toBeVisible();
   expect(within(screen.getByText("数据覆盖与未知项").parentElement!).getByText("未知")).toBeVisible();
 });
+
+it("opens manual API key fallback dialog during sync and lets users dismiss, reopen, and submit", async () => {
+  const user = userEvent.setup();
+  let finish!: (value: ChaldeaWorkspace) => void;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === "get_chaldea_workspace") return structuredClone(workspace);
+    if (command === "sync_chaldea") return new Promise<ChaldeaWorkspace>(resolve => { finish = resolve; });
+    if (command === "get_packet_capture_authorization") {
+      return {
+        requestId: "chaldea-fallback-1",
+        serial: "127.0.0.1:5555",
+        message: "自动配置 Reqable API 未成功，请手动输入 API key",
+        acceptingInput: true,
+      };
+    }
+    if (command === "submit_packet_capture_api_key") return undefined;
+    throw new Error(`Unexpected command: ${command}`);
+  });
+  renderWithTheme(<ChaldeaSyncPage onBack={vi.fn()} />);
+  await user.click(await screen.findByRole("button", { name: "同步迦勒底" }));
+  const input = await screen.findByLabelText("Reqable API key");
+  expect(input).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "关闭" }));
+  await waitFor(() => expect(screen.queryByLabelText("Reqable API key")).not.toBeInTheDocument());
+  await user.click(screen.getByRole("button", { name: "手动输入 API key" }));
+  const reopenedInput = await screen.findByLabelText("Reqable API key");
+  await user.type(reopenedInput, "manual-fallback-token-999");
+  await user.click(screen.getByRole("button", { name: "验证并继续" }));
+  await waitFor(() => {
+    expect(invoke).toHaveBeenCalledWith("submit_packet_capture_api_key", {
+      requestId: "chaldea-fallback-1",
+      key: "manual-fallback-token-999",
+    });
+  });
+  await act(async () => finish({ ...idle, phase: "synced", snapshot }));
+});
+
+it("ignores a late authorization prompt response after sync cancellation", async () => {
+  const user = userEvent.setup();
+  let resolveAuth!: (value: unknown) => void;
+  let finishSync!: (value: ChaldeaWorkspace) => void;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === "get_chaldea_workspace") return structuredClone(workspace);
+    if (command === "sync_chaldea") return new Promise<ChaldeaWorkspace>(resolve => { finishSync = resolve; });
+    if (command === "cancel_chaldea_sync") {
+      workspace = { ...idle, message: "已取消同步" };
+      return structuredClone(workspace);
+    }
+    if (command === "get_packet_capture_authorization") {
+      return new Promise(resolve => { resolveAuth = resolve; });
+    }
+    throw new Error(`Unexpected command: ${command}`);
+  });
+  renderWithTheme(<ChaldeaSyncPage onBack={vi.fn()} />);
+  await user.click(await screen.findByRole("button", { name: "同步迦勒底" }));
+  await act(async () => listeners.get("chaldea-sync-progress")?.());
+  expect(resolveAuth).toBeDefined();
+  await user.click(screen.getByRole("button", { name: "取消同步" }));
+  expect(await screen.findByText("已取消同步")).toBeVisible();
+  await act(async () => resolveAuth({
+    requestId: "stale-after-cancel",
+    serial: "127.0.0.1:5555",
+    message: "自动配置 Reqable API 未成功，请手动输入 API key",
+    acceptingInput: true,
+  }));
+  await act(async () => finishSync({ ...idle, message: "已取消同步" }));
+  expect(screen.queryByLabelText("Reqable API key")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "手动输入 API key" })).not.toBeInTheDocument();
+});
