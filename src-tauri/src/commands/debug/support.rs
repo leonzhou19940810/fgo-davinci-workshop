@@ -314,7 +314,12 @@ pub fn debug_find_supports(
                     SupportCeVerificationOptions {
                         mlb_required: grand_craft_essence_mlb_required.unwrap_or([true; 3])[index],
                         grand_bond_ce_mode: if index == 1 {
-                            grand_bond_ce_mode.clone().filter(|mode| mode != "any")
+                            Some(
+                                grand_bond_ce_mode
+                                    .clone()
+                                    .filter(|mode| !mode.trim().is_empty())
+                                    .unwrap_or_else(|| "any".to_string()),
+                            )
                         } else {
                             None
                         },

@@ -50,6 +50,19 @@ fn catalog_spot_aliases_and_unknown_name_match_exactly_without_empty_fallback() 
     assert!(spot_point(&[fragment("千年城游乐园"), fragment("???")], &names).is_none());
 }
 #[test]
+fn cjk_variant_spot_and_chapter_labels_match_simplified_catalog() {
+    // Regression for LB6 Salisbury where PP-OCRv6 emits traditional `茲` (`索尔茲伯里`).
+    assert!(spot_point(&[fragment("索尔茲伯里")], &["索尔兹伯里".into()]).is_some());
+    assert!(spot_point(&[fragment("梅茲蒂特蘭")], &["梅兹蒂特兰".into()]).is_some());
+    assert!(spot_point(&[fragment("天嶮山脈")], &["天崄山脉".into()]).is_some());
+    assert!(spot_point(&[fragment("特拉特拉烏基")], &["特拉特拉乌基".into()]).is_some());
+    assert!(chapter_matches(
+        &[fragment("妖精圓桌領域阿瓦隆·勒·菲")],
+        "Lostbelt No.6",
+        "Lostbelt No.6 妖精圆桌领域 阿瓦隆·勒·菲"
+    ));
+}
+#[test]
 fn recorded_oc3_terminal_uses_distinct_title_when_place_name_is_obscured() {
     #[derive(serde::Deserialize)]
     struct Replay {

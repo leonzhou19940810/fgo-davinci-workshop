@@ -29,11 +29,22 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod cjk_variants;
+
 const STREAM_CAPTURE_WAIT_SECS: f64 = 1.5;
 const FRESH_STREAM_CAPTURE_WAIT_SECS: f64 = 0.45;
 
+pub(crate) fn normalize_cjk_ocr_variants(text: &str) -> String {
+    text.chars()
+        .map(cjk_variants::normalize_cjk_ocr_variant)
+        .collect()
+}
+
 pub(crate) fn canonical_alnum(text: &str) -> String {
-    text.chars().filter(|c| c.is_alphanumeric()).collect()
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .map(cjk_variants::normalize_cjk_ocr_variant)
+        .collect()
 }
 
 pub(crate) fn rect(x: f64, y: f64, w: f64, h: f64) -> NormRect {

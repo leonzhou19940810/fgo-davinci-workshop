@@ -11,7 +11,8 @@ mod skills;
 pub(crate) use evidence::BattleFrame;
 pub(crate) use fingerprint::{battle_fingerprint, BattleFingerprint, HUD_AREA};
 
-pub(crate) const UNPROVEN: &str = "无法确认原战斗和技能进度，已保留现场，请手动核对后继续";
+pub(crate) const UNPROVEN: &str =
+    "无法确认原战斗和技能进度，已保留现场；请先在游戏内手动打完本场或撤退回地图，再点「重新核对并继续」";
 const JOURNAL: &str = "章节首通技能检查点";
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

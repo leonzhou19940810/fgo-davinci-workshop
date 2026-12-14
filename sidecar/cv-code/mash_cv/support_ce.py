@@ -232,8 +232,8 @@ def _verify_support_ce(
     if h == 0 or w == 0:
         return {"score": 0.0, "passed": False, "error": "empty image", "iconChecks": []}
 
-    mode = (grand_bond_ce_mode or "any").strip()
-    bond_mode_active = mode in ("bond", "bondNp")
+    mode = (grand_bond_ce_mode or "").strip()
+    bond_mode_active = mode in ("any", "bond", "bondNp")
 
     # Bond CE thumbnails in some Grand Saber rows render the artwork at its
     # native ~2.2:1 aspect ratio centered within the wider 3.45:1 slot
@@ -378,12 +378,19 @@ def _verify_support_ce(
                     "selected": False,
                 }
             )
-    selected_check = None
-    full_gate_score = 0.0
-    full_gate_passed = False
+    # First pick the highest-scoring variant within each geometry model
+    # (`inset_scaled`, `full`, `inset`), preserving per-region full-artwork
+    # gating. Then across geometry models, never let a failed geometry model
+    # overwrite one that passed both its artwork threshold and full-artwork
+    # gate (e.g. at 720p/900p where `full/center` scores high on an inset bond
+    # slot even though `full/full` failed because of the side overlays).
+    region_best: dict[str, tuple[dict, float, bool]] = {}
+    inset_scaled_center: dict | None = None
     for check in artwork_checks:
         if "error" in check:
             continue
+        if check["regionKind"] == "inset_scaled" and check["variant"] == "center":
+            inset_scaled_center = check
         is_inset = check["regionKind"] == "inset"
         # The unscaled inset is part of the full-width artwork. Other
         # partial templates use the complete artwork at their own scale.
@@ -394,7 +401,35 @@ def _verify_support_ce(
         )
         if is_inset and not gate_passed:
             continue
-        if selected_check is None or check["score"] > selected_check["score"]:
+        prev = region_best.get(check["regionKind"])
+        if prev is None or check["score"] > prev[0]["score"]:
+            region_best[check["regionKind"]] = (check, gate_score, gate_passed)
+
+    # In Grand bond slots, a wrong CE can pass `inset_scaled/top_right` plus the
+    # `0.60` full gate on bright/dark corner structure alone while its center
+    # artwork collapses (e.g. #201/#283/#321/#2116/#2154 on #1972's slot under
+    # default `any` mode). Disqualify `inset_scaled` whenever `top_right` is its
+    # highest variant unless `inset_scaled/center` also passed the artwork threshold.
+    inset_scaled_best = region_best.get("inset_scaled")
+    if (
+        inset_scaled_best is not None
+        and inset_scaled_best[0]["variant"] == "top_right"
+        and (inset_scaled_center is None or not inset_scaled_center["passed"])
+    ):
+        region_best.pop("inset_scaled", None)
+
+    selected_check = None
+    selected_rank = None
+    full_gate_score = 0.0
+    full_gate_passed = False
+    for check, gate_score, gate_passed in region_best.values():
+        candidate_rank = (
+            bool(check["passed"] and gate_passed),
+            bool(gate_passed),
+            float(check["score"]),
+        )
+        if selected_rank is None or candidate_rank > selected_rank:
+            selected_rank = candidate_rank
             selected_check = check
             full_gate_score = gate_score
             full_gate_passed = gate_passed

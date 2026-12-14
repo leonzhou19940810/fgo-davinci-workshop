@@ -150,3 +150,133 @@ async fn chaos_resume_rechecks_plan_slots_dialog_and_fresh_frame_before_first_in
         assert_no_input(&mut world, true).await;
     }
 }
+
+#[tokio::test]
+async fn chaos_resume_targeted_servant_skill_drop_twice_seals_checkpoint() {
+    // Regression: a targeted servant skill (e.g. Koyanskaya S1 targeting a teammate)
+    // whose two taps both drop without opening the target picker MUST still seal
+    // the attempt checkpoint instead of stranding the user in UNPROVEN.
+    let disk = tempfile::tempdir().unwrap();
+    let journal = disk.path().join("chapter-clear-attempt.json");
+    let mut world = SimWorld::new(FaultInjector::one(1, Fault::DropTwice));
+    if let crate::Action::Servant { target, .. } =
+        &mut world.scenes[0].turns[0].preparation_actions[3]
+    {
+        *target = Some("servant_2".into());
+    }
+    world.store = CheckpointStore::File(journal.clone());
+    world.execute().await;
+    assert_eq!(world.saved.workflow.stage, ChapterClearStage::Paused);
+    assert!(world.saved.workflow.paused_in_battle);
+    assert!(
+        world.saved.workflow.message.contains("战斗局内"),
+        "expected in-battle guidance, got: {}",
+        world.saved.workflow.message
+    );
+    assert!(
+        world.saved.workflow.message.contains("技能"),
+        "expected preserved skill failure reason, got: {}",
+        world.saved.workflow.message
+    );
+    let data: serde_json::Value = read_json_or_default(&journal, "journal").unwrap();
+    assert_eq!(data["phase"], "sealed", "{data}");
+    assert_eq!(data["next"], 3);
+    assert_eq!(data["baselines"].as_array().unwrap().len(), 4);
+    assert!(
+        crate::runner::checkpoint::UNPROVEN.contains("撤退回地图"),
+        "UNPROVEN must direct users to finish or retreat to map: {}",
+        crate::runner::checkpoint::UNPROVEN
+    );
+}
+
+#[tokio::test]
+async fn chaos_resume_selection_dialog_drop_twice_seals_and_blocks_popup_or_cooldown_drift() {
+    let disk = tempfile::tempdir().unwrap();
+    let journal = disk.path().join("chapter-clear-attempt.json");
+    let mut world = SimWorld::new(FaultInjector::one(1, Fault::DropTwice));
+    if let crate::Action::Servant {
+        skill_selection, ..
+    } = &mut world.scenes[0].turns[0].preparation_actions[3]
+    {
+        *skill_selection = Some(crate::SkillSelection {
+            selection_type: "SelectAddInfo".into(),
+            index: 0,
+            option_count: Some(2),
+            label: None,
+        });
+    }
+    world.store = CheckpointStore::File(journal.clone());
+    world.execute().await;
+    assert_eq!(world.saved.workflow.stage, ChapterClearStage::Paused);
+    assert!(world.saved.workflow.paused_in_battle);
+    let data: serde_json::Value = read_json_or_default(&journal, "journal").unwrap();
+    assert_eq!(data["phase"], "sealed", "{data}");
+    assert_eq!(data["next"], 3);
+
+    // If a confirmation/danger dialog appears OR the skill transitions to cooldown
+    // before resume re-verification completes, resume MUST send zero input.
+    for drift in ["dialog", "late_cooldown"] {
+        let mut drifted = SimWorld::new(FaultInjector::one(1, Fault::DropTwice));
+        if let crate::Action::Servant {
+            skill_selection, ..
+        } = &mut drifted.scenes[0].turns[0].preparation_actions[3]
+        {
+            *skill_selection = Some(crate::SkillSelection {
+                selection_type: "SelectAddInfo".into(),
+                index: 0,
+                option_count: Some(2),
+                label: None,
+            });
+        }
+        let sub_dir = tempfile::tempdir().unwrap();
+        drifted.store = CheckpointStore::File(sub_dir.path().join("attempt.json"));
+        drifted.execute().await;
+        {
+            let mut rig = drifted.rig.lock_or_recover();
+            if drift == "dialog" {
+                rig.game.dialog = true;
+            } else {
+                rig.game.used[3] = Some(rig.clock.now());
+            }
+        }
+        assert_no_input(&mut drifted, true).await;
+    }
+}
+
+#[tokio::test]
+async fn chaos_resume_targeted_skill_does_not_seal_when_popup_appears_after_timeout() {
+    // Regression: the 4th skill (TargetPicker) actually drops twice ([1, 1, 1, 2]),
+    // then a late popup appears right when `record_skill_miss` captures its evidence
+    // frame. `BattleFrame::proves` MUST refuse to seal (`phase == "inFlight"`), and
+    // a subsequent resume MUST send zero input.
+    let disk = tempfile::tempdir().unwrap();
+    let journal = disk.path().join("chapter-clear-attempt.json");
+    let mut world = SimWorld::new(FaultInjector::one(1, Fault::DropTwice));
+    if let crate::Action::Servant { target, .. } =
+        &mut world.scenes[0].turns[0].preparation_actions[3]
+    {
+        *target = Some("servant_2".into());
+    }
+    world.rig.lock_or_recover().game.popup_on_miss_frame = true;
+    world.store = CheckpointStore::File(journal.clone());
+    world.execute().await;
+    assert_eq!(world.saved.workflow.stage, ChapterClearStage::Paused);
+    assert_eq!(
+        world.rig.lock_or_recover().oracle.presses[0],
+        [1, 1, 1, 2],
+        "targeted 4th skill must actually be attempted twice before miss capture"
+    );
+    let data: serde_json::Value = read_json_or_default(&journal, "journal").unwrap();
+    assert_eq!(
+        data["phase"], "inFlight",
+        "late popup during miss capture must leave checkpoint unsealed: {data}"
+    );
+    let touches_before = world.rig.lock_or_recover().oracle.touches;
+    reload_and_continue(&mut world).await;
+    assert_eq!(world.saved.workflow.stage, ChapterClearStage::Paused);
+    assert_eq!(
+        world.rig.lock_or_recover().oracle.touches,
+        touches_before,
+        "unsealed popup checkpoint must never tap"
+    );
+}

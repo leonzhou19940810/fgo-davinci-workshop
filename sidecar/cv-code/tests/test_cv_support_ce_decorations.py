@@ -628,3 +628,209 @@ class TestGrandBondDecorationIcons:
             assert wrong_result["score"] < 0.70, (
                 f"wrong asset {rel} unexpectedly passed slot 1: " + repr(wrong_result)
             )
+
+    @pytest.mark.parametrize(
+        "frame_size",
+        [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440)],
+    )
+    def test_grand_bond_ce_any_mode_and_low_res_selection_never_fails_passing_inset(
+        self, tmp_path, frame_size
+    ):
+        """Regression for community feedback ('总是识别不到羁绊礼装'):
+        1) Leaving Grand bond CE mode on default 'any' MUST still search the
+           inset artwork region without demanding a specific orb/sword icon.
+        2) At 720p/900p a high-scoring partial crop on the full slot whose
+           unmasked full-artwork gate failed MUST NOT overwrite an inset_scaled
+           candidate that passed both artwork threshold and full-artwork gate."""
+        from mash_cv.cv import (
+            BOND_CE_ARTWORK_INSET_FRAC,
+            BOND_CE_ARTWORK_THRESHOLD,
+            _verify_support_ce,
+        )
+
+        rng = np.random.default_rng(20261214)
+        W, H = frame_size
+        asset = rng.integers(30, 190, size=(68, 150, 3), dtype=np.uint8)
+        cv2.circle(asset, (54, 34), 14, (230, 210, 160), -1)
+        cv2.rectangle(asset, (88, 18), (128, 50), (80, 180, 220), -1)
+        asset_path = tmp_path / "bond_ce.png"
+        cv2.imwrite(str(asset_path), asset)
+
+        wrong_asset = rng.integers(30, 190, size=(68, 150, 3), dtype=np.uint8)
+        cv2.line(wrong_asset, (10, 10), (140, 58), (240, 80, 80), 4)
+        wrong_path = tmp_path / "wrong_ce.png"
+        cv2.imwrite(str(wrong_path), wrong_asset)
+
+        region = self._slot_region(button_y_norm=0.435, slot=1)
+        sx = int(round(region["x"] * W))
+        sy = int(round(region["y"] * H))
+        sw = int(round(region["w"] * W))
+        sh = int(round(region["h"] * H))
+        img = np.full((H, W, 3), 24, dtype=np.uint8)
+
+        # Render inset bond CE artwork centered inside the Grand bond slot with
+        # bright left/right overlay bars that ruin the unmasked full-slot score.
+        margin = int(round(sw * BOND_CE_ARTWORK_INSET_FRAC))
+        inner_w = max(8, sw - 2 * margin)
+        inner_art = asset[13 : 68 - 13, :]
+        rendered = cv2.resize(inner_art, (inner_w, sh), interpolation=cv2.INTER_AREA)
+        img[sy : sy + sh, sx : sx + margin] = (245, 240, 220)
+        img[sy : sy + sh, sx + sw - margin : sx + sw] = (245, 240, 220)
+        img[sy : sy + sh, sx + margin : sx + margin + inner_w] = rendered
+
+        any_result = _verify_support_ce(
+            img,
+            region,
+            str(asset_path),
+            0.70,
+            mlb_required=False,
+            grand_bond_ce_mode="any",
+        )
+        assert any_result["passed"] is True, (frame_size, any_result)
+        assert any_result["fullGatePassed"] is True, (frame_size, any_result)
+        assert any_result["threshold"] == BOND_CE_ARTWORK_THRESHOLD, any_result
+        assert any_result["iconChecks"] == [], any_result
+
+        wrong_result = _verify_support_ce(
+            img,
+            region,
+            str(wrong_path),
+            0.70,
+            mlb_required=False,
+            grand_bond_ce_mode="any",
+        )
+        assert wrong_result["passed"] is False, (frame_size, wrong_result)
+
+        # Ordinary non-bond slots pass grand_bond_ce_mode=None and keep the
+        # unmodified 0.70 threshold without bond-inset search.
+        ordinary_result = _verify_support_ce(
+            img,
+            region,
+            str(asset_path),
+            0.70,
+            mlb_required=False,
+            grand_bond_ce_mode=None,
+        )
+        assert ordinary_result["threshold"] == 0.70, ordinary_result
+        assert all(
+            c["regionKind"] == "full" for c in ordinary_result["artworkChecks"]
+        ), ordinary_result
+
+    @pytest.mark.parametrize(
+        "frame_size",
+        [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440)],
+    )
+    def test_grand_bond_ce_any_mode_rejects_top_right_only_false_positive(
+        self, tmp_path, frame_size
+    ):
+        """Regression for Codex review blocking #1: a wrong CE whose top-right
+        quadrant mimics the rendered bond slot (so `inset_scaled/top_right` and
+        `inset_scaled/full` both clear their thresholds) while its center art
+        differs MUST be rejected under `grand_bond_ce_mode='any'`."""
+        from mash_cv.cv import (
+            BOND_CE_ARTWORK_INSET_FRAC,
+            _verify_support_ce,
+        )
+
+        W, H = frame_size
+        # Mirror the real false-positive geometry (#201 on #1972): bright edge
+        # gradient on the far right (so `inset_scaled/top_right` and `full`
+        # both clear their thresholds across 720p..1440p) paired with opposite
+        # contrast in the bottom-center band so `inset_scaled/center` fails.
+        xs = np.linspace(0.0, 1.0, 150, dtype=np.float32)[None, :]
+        ys = np.linspace(0.0, 1.0, 42, dtype=np.float32)[:, None]
+        base = (35.0 + 205.0 * (xs ** 14) * (1.0 - 0.4 * ys)).astype(np.float32)
+        cx = np.exp(-((xs - 0.48) / 0.25) ** 2)
+        cy = np.exp(-((ys - 0.88) / 0.14) ** 2)
+        bump = 245.0 * cx * cy
+        true_art = np.full((68, 150, 3), 35, dtype=np.uint8)
+        true_art[13:55, :] = np.clip(base + bump, 15, 245).astype(np.uint8)[:, :, None]
+        wrong_art = np.full((68, 150, 3), 35, dtype=np.uint8)
+        wrong_art[13:55, :] = np.clip(base - bump, 15, 245).astype(np.uint8)[:, :, None]
+        wrong_path = tmp_path / "wrong_top_right_twin.png"
+        cv2.imwrite(str(wrong_path), wrong_art)
+
+        region = self._slot_region(button_y_norm=0.435, slot=1)
+        sx = int(round(region["x"] * W))
+        sy = int(round(region["y"] * H))
+        sw = int(round(region["w"] * W))
+        sh = int(round(region["h"] * H))
+        img = np.full((H, W, 3), 24, dtype=np.uint8)
+        margin = int(round(sw * BOND_CE_ARTWORK_INSET_FRAC))
+        inner_w = max(8, sw - 2 * margin)
+        rendered = cv2.resize(true_art[13:55, :], (inner_w, sh), interpolation=cv2.INTER_AREA)
+        img[sy : sy + sh, sx : sx + margin] = (245, 240, 220)
+        img[sy : sy + sh, sx + sw - margin : sx + sw] = (245, 240, 220)
+        img[sy : sy + sh, sx + margin : sx + margin + inner_w] = rendered
+
+        res = _verify_support_ce(
+            img,
+            region,
+            str(wrong_path),
+            0.70,
+            mlb_required=False,
+            grand_bond_ce_mode="any",
+        )
+        full_check = next(
+            c for c in res["artworkChecks"]
+            if c["regionKind"] == "inset_scaled" and c["variant"] == "full"
+        )
+        top_right = next(
+            c for c in res["artworkChecks"]
+            if c["regionKind"] == "inset_scaled" and c["variant"] == "top_right"
+        )
+        center = next(
+            c for c in res["artworkChecks"]
+            if c["regionKind"] == "inset_scaled" and c["variant"] == "center"
+        )
+        assert full_check["score"] >= 0.60, (frame_size, res)
+        assert top_right["passed"] is True, (frame_size, res)
+        assert center["passed"] is False, (frame_size, res)
+        assert res["passed"] is False, (frame_size, res)
+
+    def test_real_iori_grand_slot_rejects_known_false_positive_bond_ces_across_resolutions(self):
+        """Real-screenshot regression against `grand_support_bond.png` across all
+        four resolutions when local CE assets are installed: #1972 MUST pass in
+        both `any` and `bondNp` modes while #201/#283/#321/#2116/#2154 MUST fail."""
+        from mash_cv.cv import _verify_support_ce
+
+        candidate_roots = [
+            Path(_REPO_ROOT) / "src-tauri" / "assets" / "ces",
+            Path.home() / "Library" / "Application Support" / "com.leonzhou.davinci" / "assets" / "ces",
+        ]
+        ces_dir = next(
+            (root for root in candidate_roots if (root / "1972" / "card_ce.png").is_file()),
+            None,
+        )
+        if ces_dir is None:
+            pytest.skip("local CE assets not installed")
+
+        orig = cv2.imread(self.FIXTURE, cv2.IMREAD_COLOR)
+        assert orig is not None
+        ce1 = self._slot_region(button_y_norm=0.435, slot=1)
+        right_asset = str(ces_dir / "1972" / "card_ce.png")
+        wrong_ids = [201, 283, 321, 2116, 2154]
+        for fw, fh in [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440)]:
+            img = (
+                cv2.resize(orig, (fw, fh), interpolation=cv2.INTER_AREA)
+                if (fw, fh) != (orig.shape[1], orig.shape[0])
+                else orig
+            )
+            for mode in ("any", "bondNp"):
+                ok_res = _verify_support_ce(
+                    img, ce1, right_asset, 0.70, mlb_required=False, grand_bond_ce_mode=mode
+                )
+                assert ok_res["passed"] is True, (fw, fh, mode, ok_res)
+                for wrong_id in wrong_ids:
+                    wrong_path = ces_dir / str(wrong_id) / "card_ce.png"
+                    if not wrong_path.is_file():
+                        continue
+                    bad_res = _verify_support_ce(
+                        img,
+                        ce1,
+                        str(wrong_path),
+                        0.70,
+                        mlb_required=True,
+                        grand_bond_ce_mode=mode,
+                    )
+                    assert bad_res["passed"] is False, (fw, fh, mode, wrong_id, bad_res)

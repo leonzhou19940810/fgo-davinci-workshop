@@ -1798,4 +1798,73 @@ mod prop_tests {
             );
         }
     }
+
+    #[test]
+    fn grand_activity_strict_title_and_list_row_normalize_cjk_variants() {
+        assert!(is_grand_list_row_text("冠位鑽研戰〔弓兵〕 Ⅰ"));
+        assert!(is_grand_list_row_text("冠位認定戰〔魔術師〕"));
+        assert!(is_grand_list_row_text("冠位解放戰〔額外職階Ⅰ〕"));
+
+        let q = ActivityQuest {
+            quest_id: 94151299,
+            title: "冠位钻研战〔额外职阶Ⅰ〕 风Ⅲ".into(),
+            war: "冠位戴冠战\n额外职阶Ⅰ".into(),
+            kind: "grand".into(),
+            ap: 40,
+            storm_pods: 1,
+        };
+        let rows = vec![
+            OcrFragment {
+                text: "冠位鑽研戰〔額外職階Ⅰ〕 風Ⅲ".into(),
+                region: area(0.32, 0.134, 0.36, 0.058),
+                ocr_confidence: 0.96,
+            },
+            OcrFragment {
+                text: "AP 消耗：".into(),
+                region: area(0.39, 0.36, 0.10, 0.05),
+                ocr_confidence: 0.96,
+            },
+            OcrFragment {
+                text: "40".into(),
+                region: area(0.57, 0.36, 0.04, 0.05),
+                ocr_confidence: 0.99,
+            },
+            OcrFragment {
+                text: "風暴罐消耗：".into(),
+                region: area(0.46, 0.49, 0.13, 0.05),
+                ocr_confidence: 0.97,
+            },
+            OcrFragment {
+                text: "1".into(),
+                region: area(0.62, 0.49, 0.03, 0.05),
+                ocr_confidence: 0.99,
+            },
+            OcrFragment {
+                text: "風暴罐持有：".into(),
+                region: area(0.46, 0.54, 0.13, 0.05),
+                ocr_confidence: 0.97,
+            },
+            OcrFragment {
+                text: "9".into(),
+                region: area(0.62, 0.54, 0.03, 0.05),
+                ocr_confidence: 0.99,
+            },
+            OcrFragment {
+                text: "任務開始".into(),
+                region: area(0.56, 0.74, 0.18, 0.06),
+                ocr_confidence: 0.99,
+            },
+        ];
+        assert!(matches!(
+            cost_checked(&rows, &q, true),
+            Ok(Some(preview)) if preview.ap == 40 && preview.storm_pods == 1
+        ));
+
+        let mut corrupted = rows;
+        corrupted[0].text = "冠位鑽研戰〔額外職階Ⅰ〕 風V1".into();
+        assert!(matches!(
+            cost_checked(&corrupted, &q, true),
+            Err(CostReadError::Unreadable(_))
+        ));
+    }
 }

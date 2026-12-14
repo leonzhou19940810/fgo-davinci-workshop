@@ -231,6 +231,20 @@ pub(crate) fn grand_ce_search_region_from_third_center(
     })
 }
 
+pub(crate) fn grand_bond_ce_mode_wire(
+    slot_index: usize,
+    mode: SupportGrandBondCeMode,
+) -> Option<String> {
+    if slot_index != 1 {
+        return None;
+    }
+    Some(match mode {
+        SupportGrandBondCeMode::Any => "any".to_string(),
+        SupportGrandBondCeMode::Bond => "bond".to_string(),
+        SupportGrandBondCeMode::BondNp => "bondNp".to_string(),
+    })
+}
+
 pub(crate) fn grand_ce_search_region(row: &SupportRowMatch, slot: usize) -> Option<NormRect> {
     let third_center_y = row
         .score_anchor
@@ -248,4 +262,34 @@ pub(crate) fn grand_ce_search_region(row: &SupportRowMatch, slot: usize) -> Opti
             r.y + r.h + 0.13
         });
     grand_ce_search_region_from_third_center(third_center_y, slot)
+}
+
+#[cfg(test)]
+mod grand_bond_wire_tests {
+    use super::*;
+
+    #[test]
+    fn grand_bond_slot_always_sends_bond_mode_including_any() {
+        assert_eq!(
+            grand_bond_ce_mode_wire(1, SupportGrandBondCeMode::Any).as_deref(),
+            Some("any")
+        );
+        assert_eq!(
+            grand_bond_ce_mode_wire(1, SupportGrandBondCeMode::Bond).as_deref(),
+            Some("bond")
+        );
+        assert_eq!(
+            grand_bond_ce_mode_wire(1, SupportGrandBondCeMode::BondNp).as_deref(),
+            Some("bondNp")
+        );
+        for slot in [0, 2] {
+            for mode in [
+                SupportGrandBondCeMode::Any,
+                SupportGrandBondCeMode::Bond,
+                SupportGrandBondCeMode::BondNp,
+            ] {
+                assert_eq!(grand_bond_ce_mode_wire(slot, mode), None);
+            }
+        }
+    }
 }

@@ -6,17 +6,16 @@ pub(super) fn area(x: f64, y: f64, w: f64, h: f64) -> NormRect {
     NormRect { x, y, w, h }
 }
 pub(super) fn canonical(text: &str) -> String {
-    text.replace('Ⅰ', "I")
+    let normalized = text
+        .replace('Ⅰ', "I")
         .replace('Ⅱ', "II")
         .replace('Ⅲ', "III")
         .replace('Ⅳ', "IV")
         .replace('Ⅴ', "V")
         .replace('Ⅵ', "VI")
         .replace('Ⅶ', "VII")
-        .replace('Ⅷ', "VIII")
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect()
+        .replace('Ⅷ', "VIII");
+    crate::commands::automation::cn_nav::canonical_alnum(&normalized)
 }
 pub(super) fn unique(rows: &[OcrFragment], text: &str, bounds: NormRect) -> Option<Point> {
     let expected = canonical(text);
@@ -92,10 +91,11 @@ pub(super) fn matches_grand_class_text(text: &str, class: &str) -> bool {
         && (canon.contains(&expected) || (class == "魔术师" && canon.contains("魔木师")))
 }
 pub(super) fn is_grand_list_row_text(text: &str) -> bool {
+    let normalized = crate::commands::automation::cn_nav::normalize_cjk_ocr_variants(text);
     ["冠位钻研战", "冠位认定战", "冠位解放战"]
         .iter()
         .any(|prefix| {
-            text.strip_prefix(prefix).is_some_and(|tail| {
+            normalized.strip_prefix(prefix).is_some_and(|tail| {
                 let tail = tail.trim();
                 (tail.starts_with('〔') || tail.starts_with('[') || tail.starts_with('【'))
                     && (tail.contains('〕') || tail.contains(']') || tail.contains('】'))
@@ -187,7 +187,8 @@ fn is_valid_roman_tier(s: &str) -> bool {
 /// (`地`/`火`/`水`/`风`), or trailing bleed text returns `None` so fade-in OCR
 /// glitches wait as `Unreadable` rather than raising a false mismatch.
 fn parse_grand_quest_title(text: &str) -> Option<GrandQuestTitle> {
-    let trimmed = text.trim();
+    let normalized = crate::commands::automation::cn_nav::normalize_cjk_ocr_variants(text);
+    let trimmed = normalized.trim();
     let (kind, rest) = ["冠位钻研战", "冠位认定战", "冠位解放战"]
         .into_iter()
         .find_map(|prefix| trimmed.strip_prefix(prefix).map(|r| (prefix, r)))?;

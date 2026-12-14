@@ -164,15 +164,10 @@ impl Runner {
                         SupportCeVerificationOptions {
                             mlb_required: self.config.support_grand_craft_essence_mlb_required
                                 [index],
-                            grand_bond_ce_mode: if index == 1 {
-                                match self.config.support_grand_bond_ce_mode {
-                                    SupportGrandBondCeMode::Any => None,
-                                    SupportGrandBondCeMode::Bond => Some("bond".to_string()),
-                                    SupportGrandBondCeMode::BondNp => Some("bondNp".to_string()),
-                                }
-                            } else {
-                                None
-                            },
+                            grand_bond_ce_mode: grand_bond_ce_mode_wire(
+                                index,
+                                self.config.support_grand_bond_ce_mode,
+                            ),
                             ..Default::default()
                         },
                     )? {

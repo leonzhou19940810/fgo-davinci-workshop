@@ -25,6 +25,10 @@ fn assets_app_manifest_allows_manual_patch_to_target_version() {
         base.version == manifest.assets_version
             && base.sha256 == "10f5f8d81fcec724743fbf4da27ed01fab24fd4c3321b678db2b4673f454081e"
     }));
+    assert!(manifest.manual_import.bases.iter().any(|base| {
+        base.version == manifest.assets_version
+            && base.sha256 == "1cb05c696e004e89494e29e94286370e299839290266e4fb8a13824fe343b7e5"
+    }));
 }
 
 #[test]

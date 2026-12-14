@@ -36,6 +36,7 @@ pub(super) struct VirtualGame {
     pub hud_visible: bool,
     pub turn: u32,
     pub replace_on_frame: bool,
+    pub popup_on_miss_frame: bool,
 }
 
 impl VirtualGame {
@@ -70,6 +71,7 @@ impl VirtualGame {
             hud_visible: true,
             turn: 1,
             replace_on_frame: false,
+            popup_on_miss_frame: false,
         }
     }
 
@@ -382,6 +384,9 @@ impl ObservationPort for VirtualCamera {
         if g.replace_on_frame {
             g.turn += 1;
         }
+        if g.popup_on_miss_frame && g.actions[3] >= 2 {
+            g.dialog = true;
+        }
         let body = if g.dialog {
             vec![OcrFragment {
                 text: g.event.fault.prompt().unwrap_or("使用圣晶石").into(),
@@ -394,7 +399,7 @@ impl ObservationPort for VirtualCamera {
         Ok(BattleFrame {
             screen: g.classify(now)?,
             scene: Some((1, 1)),
-            actionable: g.page == Page::Battle,
+            actionable: g.page == Page::Battle && !g.dialog,
             hud: g.hud(),
             body,
             levels: points.iter().map(|&p| g.luma(g.slot(p), now)).collect(),

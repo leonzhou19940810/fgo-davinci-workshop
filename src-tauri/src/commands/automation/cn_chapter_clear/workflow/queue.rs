@@ -430,7 +430,13 @@ async fn run_attempt(port: &mut impl Port, saved: Saved) -> Result<bool, String>
         };
         saved.workflow.paused_in_battle = in_battle;
         let reason = if in_battle {
-            NavError::InBattle.into_message()
+            let in_battle_msg = NavError::InBattle.into_message();
+            match outcome.error_message {
+                Some(err) if !err.is_empty() && !err.contains("战斗局内") => {
+                    format!("{err}；{in_battle_msg}")
+                }
+                _ => in_battle_msg,
+            }
         } else {
             outcome.error_message.unwrap_or_else(|| {
                 "本场未正常完成或已按要求停止；继续前先核对游戏中的首通进度".into()

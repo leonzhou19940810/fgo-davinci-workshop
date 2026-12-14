@@ -351,10 +351,9 @@ impl Runner {
                 .unwrap_or(false),
             SkillPostTapExpectation::SelectionDialog(kind) => {
                 let region = skill_selection_close_region(kind);
-                self.sidecar()
-                    .find_element(None, SKILL_SELECTION_CLOSE_BUTTON_TEMPLATE, region, 0.8)
+                self.observations()
+                    .template_found(SKILL_SELECTION_CLOSE_BUTTON_TEMPLATE, region, 0.8)
                     .recoverable()?
-                    .map(|matched| matched.is_some())
                     .unwrap_or(false)
             }
         })

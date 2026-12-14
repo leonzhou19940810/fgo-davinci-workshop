@@ -296,3 +296,47 @@ fn cancelled_verification_never_changes_the_installed_assets() {
     assert!(error.contains("已取消"));
     assert_unchanged(&root);
 }
+
+#[test]
+#[ignore = "Opt-in live import check driven by DAVINCI_LIVE_IMPORT_ZIP and DAVINCI_LIVE_IMPORT_TARGET"]
+fn live_archive_import_matches_embedded_manifest() {
+    let zip_path = PathBuf::from(
+        std::env::var("DAVINCI_LIVE_IMPORT_ZIP")
+            .expect("set DAVINCI_LIVE_IMPORT_ZIP to a local archive path"),
+    );
+    let target_dir = PathBuf::from(
+        std::env::var("DAVINCI_LIVE_IMPORT_TARGET")
+            .expect("set DAVINCI_LIVE_IMPORT_TARGET to an assets directory"),
+    );
+    let manifest = parse_assets_app_manifest(ASSETS_MANIFEST_JSON)
+        .expect("embedded assets-manifest.json must parse");
+    let started = std::time::Instant::now();
+    let result = import_asset_bundles_from_zip_paths(
+        &[zip_path],
+        &target_dir,
+        &manifest.manual_import,
+        &AtomicBool::new(false),
+    )
+    .expect("live archive import must pass SHA-256 allowlist and install cleanly");
+    let elapsed = started.elapsed();
+    assert!(result.imported_servants);
+    assert!(result.imported_craft_essences);
+    assert_eq!(result.installed_version, manifest.assets_version);
+    assert!(result.servant_files >= 8_000, "servant_files={}", result.servant_files);
+    assert!(result.craft_essence_files >= 10_000, "ce_files={}", result.craft_essence_files);
+    let crate::CommandCodeCatalog::Ready { entries } =
+        crate::load_command_codes(&target_dir, crate::Server::Cn)
+    else {
+        panic!("expected CN command-code catalog to load after slim import");
+    };
+    assert!(!entries.is_empty());
+    println!(
+        "LIVE_IMPORT_OK version=v{} servants={} ces={} cn_command_codes={} elapsed={:.2}s dir={}",
+        result.installed_version,
+        result.servant_files,
+        result.craft_essence_files,
+        entries.len(),
+        elapsed.as_secs_f64(),
+        result.install_dir,
+    );
+}

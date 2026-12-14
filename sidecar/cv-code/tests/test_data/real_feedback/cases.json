@@ -1,0 +1,401 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "ooku_no_skip_dialogue_real",
+      "issue": "v0.37.1 社区玩家反馈：大奥单条无跳过剧情对话（地板热乎乎的非常舒服），验证模板命中且无跳过按钮且正文 OCR 命中",
+      "image": "images/ooku_no_skip_dialogue_real.jpg",
+      "kind": "ooku_no_skip_dialogue",
+      "usesRealOcr": true,
+      "sanitizedMasks": [],
+      "expected": {
+        "dialogueTemplateFound": true,
+        "dialogueMinScore": 0.85,
+        "skipTemplateFound": false,
+        "bodyContains": [
+          "地板热乎乎的非常舒服"
+        ]
+      }
+    },
+    {
+      "id": "cn_revive_retreat_confirm_dialog_real",
+      "issue": "v0.37.3 战后安全守卫：国服续关/撤退确认弹窗必须命中安全关键词，严禁误点令咒或圣晶石",
+      "image": "images/cn_revive_retreat_confirm_dialog_real.jpg",
+      "kind": "safety_dialog_ocr",
+      "usesRealOcr": true,
+      "sanitizedMasks": [
+        [
+          0.7,
+          0.15,
+          0.8698,
+          0.2204
+        ]
+      ],
+      "region": {
+        "x": 0.12,
+        "y": 0.1,
+        "w": 0.76,
+        "h": 0.8
+      },
+      "expected": {
+        "containsAll": [
+          "撤退",
+          "令咒",
+          "无法获得战利品"
+        ],
+        "minConfidence": 0.75
+      }
+    },
+    {
+      "id": "cn_retreated_notice_dialog_real",
+      "issue": "v0.37.3 战后安全守卫：国服已从任务中撤退弹窗识别",
+      "image": "images/cn_retreated_notice_dialog_real.jpg",
+      "kind": "safety_dialog_ocr",
+      "usesRealOcr": true,
+      "sanitizedMasks": [],
+      "region": {
+        "x": 0.12,
+        "y": 0.1,
+        "w": 0.76,
+        "h": 0.8
+      },
+      "expected": {
+        "containsAll": [
+          "已从任务中撤退",
+          "关闭"
+        ],
+        "minConfidence": 0.85
+      }
+    },
+    {
+      "id": "cn_oc3_non_zero_ap_free_quest_real",
+      "issue": "v0.37.0 0AP防误耗守卫：奏章III 旧迪拜自由本（月球漫步 AP 21）绝不得误读为 0 AP",
+      "image": "images/cn_oc3_non_zero_ap_free_quest_real.jpg",
+      "kind": "cn_story_and_free_quest",
+      "usesRealOcr": true,
+      "sanitizedMasks": [
+        [
+          0.0,
+          0.6796,
+          0.4802,
+          1.0
+        ]
+      ],
+      "titleMatch": "月球",
+      "expected": {
+        "storyTitleContains": "月球漫步",
+        "storyAp": 21,
+        "isFreeQuest": true,
+        "freeQuestAp": 21,
+        "rewardClaimed": false,
+        "firstClearCrystal": true,
+        "progress": 0,
+        "total": 3
+      }
+    },
+    {
+      "id": "cn_oc3_locked_story_card_real",
+      "issue": "v0.37.0 奏章III 马里昂酒店暗化锁定条件主线卡，验证真实 OCR 命中锁定文案且不得产出可点击的 0 AP 剧情行",
+      "image": "images/cn_oc3_locked_story_card_real.jpg",
+      "kind": "cn_story_list_empty",
+      "usesRealOcr": true,
+      "sanitizedMasks": [
+        [
+          0.0,
+          0.6796,
+          0.4802,
+          1.0
+        ]
+      ],
+      "lockNoticeRegion": {
+        "x": 0.48,
+        "y": 0.14,
+        "w": 0.48,
+        "h": 0.25
+      },
+      "expected": {
+        "rowCount": 0,
+        "lockNoticeContains": "通关后开放"
+      }
+    },
+    {
+      "id": "cn_oc4_map_spot_badge_real",
+      "issue": "v0.37.0 奏章IV 地图橙标定位与章节抬头 OCR 核对",
+      "image": "images/cn_oc4_map_spot_badge_real.jpg",
+      "kind": "cn_map_badges",
+      "usesRealOcr": true,
+      "sanitizedMasks": [
+        [
+          0.0,
+          0.6796,
+          0.4802,
+          1.0
+        ]
+      ],
+      "headerRegion": {
+        "x": 0.45,
+        "y": 0.0,
+        "w": 0.55,
+        "h": 0.14
+      },
+      "expected": {
+        "minBadgeCount": 1,
+        "badgeXRange": [
+          0.48,
+          0.6
+        ],
+        "badgeYRange": [
+          0.45,
+          0.58
+        ],
+        "headerContains": "梅塔特洛尼俄斯"
+      }
+    },
+    {
+      "id": "cn_tunguska_map_next_marker_real",
+      "issue": "v0.37.0 通古斯卡地图「下一个」指引、橙标定位与章节抬头 OCR",
+      "image": "images/cn_tunguska_map_next_marker_real.jpg",
+      "kind": "cn_map_next_and_badges",
+      "usesRealOcr": true,
+      "sanitizedMasks": [
+        [
+          0.0,
+          0.6796,
+          0.4802,
+          1.0
+        ]
+      ],
+      "headerRegion": {
+        "x": 0.45,
+        "y": 0.0,
+        "w": 0.55,
+        "h": 0.14
+      },
+      "expected": {
+        "nextFound": true,
+        "minNextScore": 0.8,
+        "minBadgeCount": 1,
+        "headerContains": "通古斯卡"
+      }
+    },
+    {
+      "id": "grand_cost_dialog_real_ocr",
+      "issue": "真实戴冠战（弓兵 Ⅰ）费用确认弹窗：真实 PP-OCRv6 生产参数（ROI 0.14/0/0.86/0.88 + scale 2.0）同行独立数量核验",
+      "image": "images/grand_cost_dialog_real_ocr.jpg",
+      "kind": "cn_activity_cost_dialog",
+      "usesRealOcr": true,
+      "sanitizedMasks": [
+        [
+          0.5,
+          0.4148,
+          0.6302,
+          0.4648
+        ],
+        [
+          0.0,
+          0.6796,
+          0.4802,
+          1.0
+        ]
+      ],
+      "region": {
+        "x": 0.14,
+        "y": 0.0,
+        "w": 0.86,
+        "h": 0.88
+      },
+      "ocrScale": 2.0,
+      "expected": {
+        "titleContainsAll": [
+          "冠位钻研战",
+          "弓兵"
+        ],
+        "apCost": 40,
+        "stormPodCost": 1,
+        "stormPodStock": 9,
+        "forbidMergedTokens": [
+          "09",
+          "19"
+        ]
+      }
+    },
+    {
+      "id": "grand_caster_zero_cost_dialog_real_ocr",
+      "issue": "v0.37.3 戴冠战宽间距标题与 0 罐确认弹窗：真实 PP-OCRv6 生产参数（ROI 0.14/0/0.86/0.88 + scale 2.0）同行独立核验 AP 40、风暴罐消耗 0、持有 9",
+      "image": "images/grand_caster_zero_cost_dialog_real_ocr.jpg",
+      "kind": "cn_activity_cost_dialog",
+      "usesRealOcr": true,
+      "sanitizedMasks": [],
+      "region": {
+        "x": 0.14,
+        "y": 0.0,
+        "w": 0.86,
+        "h": 0.88
+      },
+      "ocrScale": 2.0,
+      "targetTitle": "冠位钻研战〔魔术师〕 Ⅶ",
+      "expected": {
+        "titleContainsAll": [
+          "冠位钻研战魔术师VII"
+        ],
+        "apCost": 40,
+        "stormPodCost": 0,
+        "stormPodStock": 9,
+        "forbidMergedTokens": [
+          "09",
+          "19"
+        ]
+      }
+    },
+    {
+      "id": "grand_archer_list_real_ocr",
+      "issue": "真实戴冠战弓兵列表页：真实 PP-OCRv6 + complete_titles 补全 Ⅰ/Ⅱ/Ⅲ",
+      "image": "images/grand_archer_list_real_ocr.jpg",
+      "kind": "cn_activity_list",
+      "usesRealOcr": true,
+      "sanitizedMasks": [
+        [
+          0.0,
+          0.6796,
+          0.4802,
+          1.0
+        ]
+      ],
+      "region": {
+        "x": 0.46,
+        "y": 0.12,
+        "w": 0.52,
+        "h": 0.84
+      },
+      "expected": {
+        "minTitleCount": 3,
+        "joinedContainsAll": [
+          "冠位钻研战",
+          "Ⅰ",
+          "Ⅱ",
+          "Ⅲ"
+        ]
+      }
+    },
+    {
+      "id": "oc3_zero_ap_free_quest_real_ocr",
+      "issue": "真实奏章III 0 AP 待首通自由本（幻想巡游）：真实 PP-OCRv6 端到端验证 0 AP 与圣晶石图标",
+      "image": "images/oc3_zero_ap_free_quest_real_ocr.jpg",
+      "kind": "cn_story_and_free_quest",
+      "usesRealOcr": true,
+      "sanitizedMasks": [
+        [
+          0.0,
+          0.7398,
+          1.0,
+          1.0
+        ]
+      ],
+      "titleMatch": "幻想",
+      "expected": {
+        "storyTitleContains": "幻想巡游",
+        "storyAp": 0,
+        "isFreeQuest": true,
+        "freeQuestAp": 0,
+        "rewardClaimed": false,
+        "firstClearCrystal": true,
+        "progress": 0,
+        "total": 3
+      }
+    },
+    {
+      "id": "oc2_claimed_free_quest_real_ocr",
+      "issue": "真实奏章II 已领首通自由本（相遇的十字路口）：真实 PP-OCRv6 验证已获取与 3/3 进度",
+      "image": "images/oc2_claimed_free_quest_real_ocr.jpg",
+      "kind": "cn_free_quest_only",
+      "usesRealOcr": true,
+      "sanitizedMasks": [
+        [
+          0.0,
+          0.7398,
+          1.0,
+          1.0
+        ]
+      ],
+      "titleMatch": "十字路口",
+      "titleSearchRegion": {
+        "x": 0.45,
+        "y": 0.14,
+        "w": 0.52,
+        "h": 0.65
+      },
+      "expected": {
+        "rewardClaimed": true,
+        "progress": 3,
+        "total": 3,
+        "freeQuestAp": 21
+      }
+    },
+    {
+      "id": "interlude_restricted_0ap_list_real_ocr",
+      "issue": "v0.37.1 真实国服限制编成 0 AP 主线列表：真实 PP-OCRv6 验证 3 条 0 AP 剧情行与限制编成标记",
+      "image": "images/interlude_restricted_0ap_list_real_ocr.jpg",
+      "kind": "cn_story_list_rows",
+      "usesRealOcr": true,
+      "sanitizedMasks": [
+        [
+          0.0,
+          0.7398,
+          0.4651,
+          1.0
+        ]
+      ],
+      "expected": {
+        "rowCount": 3,
+        "allZeroAp": true,
+        "restrictedIndices": [
+          1
+        ]
+      }
+    },
+    {
+      "id": "lb6_salisbury_map_real_ocr",
+      "issue": "v0.37.4 社区反馈：LB6 索尔兹伯里被 PP-OCRv6 识别为繁体异体字「索尔茲伯里」导致地图居中仍定位失败",
+      "image": "images/lb6_salisbury_map_real_ocr.jpg",
+      "kind": "cn_map_next_and_badges",
+      "usesRealOcr": true,
+      "sanitizedMasks": [
+        [
+          0.0,
+          0.6806,
+          0.4798,
+          1.0
+        ],
+        [
+          0.9202,
+          0.9301,
+          1.0,
+          1.0
+        ]
+      ],
+      "headerRegion": {
+        "x": 0.45,
+        "y": 0.0,
+        "w": 0.55,
+        "h": 0.14
+      },
+      "spotRegion": {
+        "x": 0.35,
+        "y": 0.50,
+        "w": 0.30,
+        "h": 0.15
+      },
+      "expected": {
+        "nextFound": true,
+        "minNextScore": 0.78,
+        "minBadgeCount": 1,
+        "headerContains": "阿瓦隆",
+        "spotContainsAny": [
+          "索尔茲伯里",
+          "索尔兹伯里"
+        ],
+        "spotMinConfidence": 0.85
+      }
+    }
+  ]
+}

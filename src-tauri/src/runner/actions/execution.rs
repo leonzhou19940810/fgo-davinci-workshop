@@ -105,6 +105,8 @@ impl Runner {
                                         && matches!(
                                             expectation,
                                             SkillPostTapExpectation::ActivationStart
+                                                | SkillPostTapExpectation::TargetPicker
+                                                | SkillPostTapExpectation::SelectionDialog(_)
                                         )
                                     {
                                         self.record_skill_miss(turn, index)?;

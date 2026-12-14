@@ -18,6 +18,14 @@ pub(crate) trait ObservationPort: Send {
     fn battle_frame(&mut self, points: &[Point]) -> Reading<checkpoint::BattleFrame>;
     fn label(&mut self) -> Reading<(String, f64)>;
     fn element(&mut self, screen: &str, name: &str) -> Reading<ElementMatch>;
+    fn template_found(
+        &mut self,
+        _template: &str,
+        _region: NormRect,
+        _threshold: f64,
+    ) -> Reading<bool> {
+        Ok(false)
+    }
     fn scene(&mut self) -> Reading<Option<(u32, u32)>>;
     fn ocr(&mut self, area: NormRect) -> Reading<OcrRegionResult>;
     fn ocr_with_min_score(&mut self, area: NormRect, _min_score: f64) -> Reading<OcrRegionResult> {
@@ -51,6 +59,14 @@ impl ObservationPort for SidecarClient {
     }
     fn element(&mut self, screen: &str, name: &str) -> Reading<ElementMatch> {
         self.find_element_by_name(None, screen, name)
+    }
+    fn template_found(
+        &mut self,
+        template: &str,
+        region: NormRect,
+        threshold: f64,
+    ) -> Reading<bool> {
+        Ok(self.find_element(None, template, region, threshold)?.is_some())
     }
     fn scene(&mut self) -> Reading<Option<(u32, u32)>> {
         self.read_battle_scene(None, BATTLE_SCENE_REGION)
