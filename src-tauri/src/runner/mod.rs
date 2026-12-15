@@ -294,7 +294,7 @@ impl Runner {
                 adb,
                 cv: Some(sidecar),
             })),
-            Arc::new(clock::SystemClock),
+            Arc::new(clock::SystemClock(cancel.clone())),
             touch,
             config,
             scenes,

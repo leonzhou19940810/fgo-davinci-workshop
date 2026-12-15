@@ -188,6 +188,7 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "run_startup_migration":
     case "get_servants":
     case "get_craft_essences":
+    case "get_team_bond_bonuses":
     case "get_bond_targets":
     case "get_cn_chapter_clear_workflow":
     case "list_cn_free_chapters":
@@ -207,6 +208,7 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "get_cn_scheduler_snapshot":
     case "start_cn_scheduler":
     case "stop_cn_scheduler":
+    case "draft_cn_scheduler_pod_target":
     case "update_cn_scheduler_task":
     case "update_cn_scheduler_policy":
     case "run_cn_scheduler_task_now":

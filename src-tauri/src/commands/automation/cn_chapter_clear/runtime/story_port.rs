@@ -1,11 +1,56 @@
+use super::super::story_phase::{map_target, verified_map_tap};
 use super::*;
+use crate::screen::{StoryMapAction, StoryMapKind};
 
-fn verified_story_tap(expected: &StoryQuestRow, rows: &[StoryQuestRow]) -> Result<Point, String> {
+fn read_map_frame(
+    app: &crate::ProfileApp,
+    cv: &mut SidecarClient,
+    frame: &Path,
+    device: &crate::adb::Adb,
+    cancel: &crate::device_operation::OperationCancellation,
+) -> Result<((u32, u32), StoryQuestListView), String> {
+    use crate::commands::automation::cn_nav::{
+        observe_with_recovery, probe_cn_modal, CnModalDecision,
+    };
+    observe_with_recovery(app, cv, device, cancel, frame, true, |cv, frame, size| {
+        match probe_cn_modal(cv, frame, None)? {
+            CnModalDecision::None => {}
+            CnModalDecision::PauseDanger { reason, .. } => return Err(reason),
+            _ => return Err("地图出现其他弹窗，请手动核对".into()),
+        }
+        Ok((
+            size,
+            cv.read_cn_story_list(frame).map_err(|e| e.to_string())?,
+        ))
+    })
+}
+
+fn verified_story_tap(
+    expected: &StoryQuestRow,
+    live: &StoryQuestListView,
+) -> Result<Point, String> {
     validate_story_row_eligible(expected)?;
-    let fresh = find_matching_story_row(rows, expected)
+    if let Some(action) = &live.map_action {
+        return Err(format!(
+            "地图状态已变化（{}），未点击剧情关卡",
+            action.label
+        ));
+    }
+    let fresh = find_matching_story_row(&live.rows, expected)
         .ok_or("当前剧情列表已变化，请重新核对后继续")?;
     validate_story_row_eligible(fresh)?;
     Ok(fresh.tap)
+}
+
+// Keep the input outside observe_with_recovery so a tap error cannot replay it.
+fn submit_story_tap(
+    decision: Result<Point, String>,
+    tap: impl FnOnce(Point) -> Result<(), String>,
+) -> Result<Option<PhaseSegmentOutcome>, String> {
+    match decision {
+        Ok(point) => tap(point).map(|()| None),
+        Err(reason) => Ok(Some(PhaseSegmentOutcome::Paused(reason))),
+    }
 }
 
 impl StoryPort for DevicePort {
@@ -85,6 +130,39 @@ impl StoryPort for DevicePort {
         )
         .await
     }
+    async fn advance_map(&mut self, target: &StoryMapAction) -> Result<StoryQuestListView, String> {
+        self.checked()?;
+        let target = target.clone();
+        let app = self.app.clone();
+        with_cn_menu_linked(
+            self.app.clone(),
+            Some(self.cancel_handle()),
+            move |cv, frame, device, cancel| {
+                let (size, live) = read_map_frame(&app, cv, frame, device, cancel)?;
+                let point = verified_map_tap(&target, &live)?;
+                cancel.check()?;
+                crate::touch::tap_humanized_with_cv(device, cv, size, point)?;
+                cancel.wait(Duration::from_millis(950));
+                let (_, mut after) = read_map_frame(&app, cv, frame, device, cancel)?;
+                if target.kind == StoryMapKind::SonarCell
+                    && after
+                        .map_action
+                        .as_ref()
+                        .is_some_and(|a| a.kind == StoryMapKind::SonarConfirm)
+                {
+                    let confirm = map_target(&after, true)?;
+                    let (size, fresh) = read_map_frame(&app, cv, frame, device, cancel)?;
+                    let point = verified_map_tap(confirm, &fresh)?;
+                    cancel.check()?;
+                    crate::touch::tap_humanized_with_cv(device, cv, size, point)?;
+                    cancel.wait(Duration::from_millis(950));
+                    after = read_map_frame(&app, cv, frame, device, cancel)?.1;
+                }
+                Ok(after)
+            },
+        )
+        .await
+    }
     async fn auto_locate_story_list(&mut self) -> Result<Option<StoryQuestListView>, String> {
         self.checked()?;
         let cancel = self.cancel_handle();
@@ -137,16 +215,20 @@ impl StoryPort for DevicePort {
                         frame,
                         false,
                         |cv, frame, size| {
+                            use crate::commands::automation::cn_nav::{probe_cn_modal, CnModalDecision};
+                            if let CnModalDecision::PauseDanger { reason, .. } = probe_cn_modal(cv, frame, None)? {
+                                return Ok((size, Err(reason)));
+                            }
                             let live = cv.read_cn_story_list(frame).map_err(|e| e.to_string())?;
-                            Ok((size, verified_story_tap(expected, &live.rows)))
+                            Ok((size, verified_story_tap(expected, &live)))
                         },
                     )?;
-                    let tap = match decision {
-                        Ok(tap) => tap,
-                        Err(reason) => return Ok((PhaseSegmentOutcome::Paused(reason), route_state)),
-                    };
-                    cancel.check()?;
-                    crate::touch::tap_humanized_with_cv(device, cv, size, tap)?;
+                    if let Some(paused) = submit_story_tap(decision, |tap| {
+                        cancel.check()?;
+                        crate::touch::tap_humanized_with_cv(device, cv, size, tap)
+                    })? {
+                        return Ok((paused, route_state));
+                    }
                     cancel.wait(Duration::from_millis(650));
                     need_fresh = true;
                 }
@@ -298,21 +380,67 @@ mod tests {
 
     #[test]
     fn pre_tap_checks_both_prices_and_only_returns_a_verified_live_point() {
-        let rows: Vec<StoryQuestRow> = serde_json::from_str(include_str!(concat!(
+        let mut rows: Vec<StoryQuestRow> = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../sidecar/cv-code/tests/test_data/cn_story_item_cost_rows.json"
-        ))).unwrap();
+        )))
+        .unwrap();
+        // Real mixed-list OCR with 任务进行度 above the split 入场券 / 2 price.
+        rows.push(
+            serde_json::from_str(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../sidecar/cv-code/tests/test_data/cn_story_mixed_item_cost_row.json"
+            )))
+            .unwrap(),
+        );
+        let view = |row: &StoryQuestRow| StoryQuestListView {
+            map_action: None,
+            rows: vec![row.clone()],
+            at_top: true,
+            at_bottom: true,
+            chapter_header: String::new(),
+            point_gate_text: String::new(),
+        };
         for item in rows {
             let mut ordinary = item.clone();
             ordinary.item_cost = false;
             ordinary.ap = Some(0);
+            let mut taps = Vec::new();
+            let outcome = submit_story_tap(verified_story_tap(&ordinary, &view(&item)), |point| {
+                taps.push(point);
+                Ok(())
+            })
+            .unwrap();
+            assert!(matches!(outcome, Some(PhaseSegmentOutcome::Paused(reason))
+                if reason.contains("活动专属道具") && reason.contains(&item.title)));
+            assert!(taps.is_empty(), "复核发现道具费用时不能点击");
             for (expected, fresh) in [(&ordinary, &item), (&item, &ordinary)] {
-                let reason = verified_story_tap(expected, std::slice::from_ref(fresh)).unwrap_err();
+                let reason = verified_story_tap(expected, &view(fresh)).unwrap_err();
                 assert!(reason.contains("活动专属道具") && reason.contains(&item.title));
             }
             let mut moved = ordinary.clone();
             moved.tap.y = 0.7;
-            assert_eq!(verified_story_tap(&ordinary, &[moved]).unwrap().y, 0.7);
+            let mut live = view(&moved);
+            assert!(
+                submit_story_tap(verified_story_tap(&ordinary, &live), |point| {
+                    taps.push(point);
+                    Ok(())
+                })
+                .unwrap()
+                .is_none()
+            );
+            assert_eq!(taps.len(), 1);
+            assert_eq!(taps[0].y, 0.7);
+            live.map_action = Some(StoryMapAction {
+                kind: StoryMapKind::Blocked,
+                label: "御铃行灯".into(),
+                tap: None,
+                ap: None,
+                no_item_cost: false,
+            });
+            assert!(verified_story_tap(&ordinary, &live)
+                .unwrap_err()
+                .contains("御铃行灯"));
         }
     }
 }

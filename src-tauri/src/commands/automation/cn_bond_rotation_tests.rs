@@ -19,6 +19,7 @@ fn settings() -> BondRotationSettings {
             slot_id: "a".into(),
             candidates: vec![6, 7],
         }],
+        ..Default::default()
     }
 }
 fn gauges(values: &[(u32, u32, u32)]) -> BTreeMap<u32, BondGauge> {
@@ -456,8 +457,20 @@ fn observation_routes_ten_to_live_cap_check_even_with_a_higher_target() {
     let name = &catalog.iter().find(|v| v.id == 1).unwrap().name_cn;
     for target in 11..=14 {
         s.target_bond_level = Some(target);
-        assert!(!eligible_slot_for_observation(&p, &s, name, 9));
-        assert!(eligible_slot_for_observation(&p, &s, name, 10));
+        assert!(!eligible_slot_for_observation(
+            &p,
+            &s,
+            &BTreeSet::new(),
+            name,
+            9
+        ));
+        assert!(eligible_slot_for_observation(
+            &p,
+            &s,
+            &BTreeSet::new(),
+            name,
+            10
+        ));
         for (cap, expected) in [(10, 1), (11, 0)] {
             let live = gauges(&[(1, 10, cap), (6, 8, 10)]);
             assert_eq!(
@@ -469,5 +482,103 @@ fn observation_routes_ten_to_live_cap_check_even_with_a_higher_target() {
         }
     }
     s.target_bond_level = Some(9);
-    assert!(eligible_slot_for_observation(&p, &s, name, 9));
+    assert!(eligible_slot_for_observation(
+        &p,
+        &s,
+        &BTreeSet::new(),
+        name,
+        9
+    ));
+}
+
+#[test]
+fn autofill_only_opens_unprotected_due_slots_and_keeps_legacy_defaults() {
+    let p = project();
+    let mut s: BondRotationSettings =
+        serde_json::from_value(json!({"enabled":true,"slots":[]})).unwrap();
+    assert!(!s.auto_fill);
+    s.auto_fill = true;
+    s.target_bond_level = Some(9);
+    let protected = BTreeSet::from(["d".to_owned()]);
+    let gauge = BondGauge { level: 9, cap: 10 };
+    let pick = |i, settings: &BondRotationSettings| {
+        selection_for_slot(&p, i, settings, None, &protected, Some(&gauge)).unwrap()
+    };
+    assert_eq!(pick(1, &s), Some(Selection::Autofill));
+    assert_eq!(pick(2, &s), None);
+    assert_eq!(pick(3, &s), None);
+    s.fixed_slot_ids.push("b".into());
+    assert_eq!(pick(1, &s), None);
+    s.fixed_slot_ids.clear();
+    s.target_bond_level = Some(12);
+    assert_eq!(pick(1, &s), None);
+}
+
+#[test]
+fn only_an_authorized_fifteen_cap_can_hand_off_a_fixed_seat() {
+    let p = project();
+    let s = BondRotationSettings {
+        enabled: true,
+        auto_fill: true,
+        fixed_slot_ids: vec!["b".into()],
+        ..Default::default()
+    };
+    let mut policy = crate::models::AutoDreamfireSettings {
+        enabled: true,
+        whitelist_servant_ids: vec![2],
+        ..Default::default()
+    };
+    let pick = |level,
+                cap,
+                policy: &crate::models::AutoDreamfireSettings,
+                protected: &BTreeSet<String>| {
+        selection_for_slot(
+            &p,
+            1,
+            &s,
+            Some(policy),
+            protected,
+            Some(&BondGauge { level, cap }),
+        )
+    };
+    let empty = BTreeSet::new();
+    assert!(pick(15, 15, &policy, &empty).unwrap_err().contains("候补"));
+    policy.replacements = vec![1, 2, 16, 50];
+    assert_eq!(pick(14, 15, &policy, &empty).unwrap(), None);
+    assert_eq!(
+        pick(15, 15, &policy, &empty).unwrap(),
+        Some(Selection::Successor(vec![16, 50]))
+    );
+    assert!(pick(15, 15, &policy, &BTreeSet::from(["b".into()])).is_err());
+    let cfg = BondRotationSettings {
+        enabled: true,
+        target_bond_level: Some(15),
+        slots: vec![BondRotationSlot {
+            slot_id: "b".into(),
+            candidates: vec![6, 7],
+        }],
+        ..Default::default()
+    };
+    let live = gauges(&[(2, 15, 15), (6, 15, 15), (7, 12, 13)]);
+    let mut plan = plan_rotations(&p, &cfg, &empty, &live).unwrap().remove(0);
+    assert_eq!(plan.new_servant_id, 7);
+    assert_eq!(plan.target_bond_level, Some(15));
+    assert_eq!(apply_plan(&p, &plan).unwrap().slots[1].servant_id, Some(7));
+    plan.source_bond = BondGauge { level: 14, cap: 14 };
+    assert!(apply_plan(&p, &plan).is_err());
+    assert!(pick(15, 14, &policy, &empty).is_err());
+    assert_eq!(
+        pick(15, 16, &policy, &empty).unwrap(),
+        Some(Selection::Successor(vec![16, 50]))
+    );
+    assert!(validate_settings(&p, &cfg, &empty).is_err());
+    assert!(plan_rotations(
+        &p,
+        &cfg,
+        &empty,
+        &gauges(&[(2, 15, 15), (6, 15, 15), (7, 15, 15)])
+    )
+    .is_err());
+    policy.enabled = false;
+    assert_eq!(pick(15, 15, &policy, &empty).unwrap(), None);
 }

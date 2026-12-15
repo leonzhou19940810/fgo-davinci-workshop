@@ -361,7 +361,7 @@ impl Port for DevicePort {
         self.card = Some(card);
         Ok(view)
     }
-    async fn enter(&mut self, quest_id: u32) -> Result<ChapterQuestObservation, String> {
+    async fn enter(&mut self, quest_id: u32, expected_ap: u32) -> Result<ChapterQuestObservation, String> {
         self.checked()?;
         let cancel = self.cancel_handle();
         if let Some(card) = self
@@ -369,10 +369,10 @@ impl Port for DevicePort {
             .take()
             .filter(|card| self.session.is_some() && card.view.quest_id == quest_id)
         {
-            return enter_probed_card(&mut self.session, self.app.clone(), card, cancel).await;
+            return enter_probed_card(&mut self.session, self.app.clone(), card, expected_ap, cancel).await;
         }
         self.release_navigation();
-        enter_cn_chapter_clear_quest(self.app.clone(), quest_id, cancel).await
+        enter_cn_chapter_clear_quest(self.app.clone(), quest_id, expected_ap, cancel).await
     }
     async fn battle(
         &mut self,
@@ -399,7 +399,7 @@ impl Port for DevicePort {
         } else {
             let route = cn_bond_workflow::get_pending_bond_route(self.app.clone())?
                 .ok_or("本次关卡尚未绑定")?;
-            if route.quest_id != key.quest || route.ap != 0 {
+            if route.quest_id != key.quest || current.prior.as_ref().and_then(|p| p.ap) != Some(route.ap) {
                 return Err("本次首通关卡绑定已变化".into());
             }
             self.attempt_session = Some(self.checkpoints().start(key, generation.wrapping_add(1)));

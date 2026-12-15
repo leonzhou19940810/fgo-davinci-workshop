@@ -13,6 +13,30 @@ pub(super) fn defer_support_ocr_release(
     server == Server::Cn && !stop_after_current && restock_enabled && team_confirm_pods > 0
 }
 
+pub(super) fn needs_bond_name(
+    server: Server,
+    config: &RunConfig,
+    read: &BondLevelUpReadResult,
+) -> bool {
+    server == Server::Cn
+        && config.maintenance_id.is_some()
+        && read
+            .servant_name_matched
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        && read.bond_level_after.is_some_and(|level| {
+            config
+                .bond_rotation
+                .as_ref()
+                .is_some_and(|s| rotation::observation_due(s, level))
+                || ((10..=15).contains(&level)
+                    && config
+                        .auto_dreamfire
+                        .as_ref()
+                        .is_some_and(|p| p.enabled && !p.whitelist_servant_ids.is_empty()))
+        })
+}
+
 impl Runner {
     /// Keep the support-search OCR worker warm across `SupportSelect -> TeamConfirm`
     /// when `TeamConfirm` immediately needs OCR to read storm pod stock.
@@ -70,24 +94,18 @@ impl Runner {
         else {
             return Ok(maintenance::BondHandling::Ordinary);
         };
-        if !self
-            .config
-            .bond_rotation
-            .as_ref()
-            .is_some_and(|s| s.enabled)
-            && !self
-                .config
-                .auto_dreamfire
-                .as_ref()
-                .is_some_and(|s| s.enabled)
-        {
+        if !self.config.checks_bond_slots() {
             return Ok(maintenance::BondHandling::Ordinary);
         }
         let Some(level) = read.bond_level_after else {
             return Ok(maintenance::BondHandling::Ordinary);
         };
-        let Some(name) = read.servant_name_matched.as_deref() else {
-            if (10..15).contains(&level)
+        let Some(name) = read
+            .servant_name_matched
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            if (10..=15).contains(&level)
                 && self
                     .config
                     .auto_dreamfire
@@ -96,19 +114,25 @@ impl Runner {
             {
                 return Err("未能核对满绊从者，已暂停自动梦火".into());
             }
-            return Ok(maintenance::BondHandling::Ordinary);
+            return Ok(if needs_bond_name(self.server, &self.config, read) {
+                maintenance::BondHandling::RecheckTeam
+            } else {
+                maintenance::BondHandling::Ordinary
+            });
         };
-        maintenance::bond_handling(self.app(), id, name, level)
+        maintenance::bond_handling(
+            self.app(),
+            id,
+            name,
+            level,
+            self.may_repeat_after(self.completed_mission_runs.saturating_add(1)),
+        )
     }
 
     pub(super) fn maintenance_rotate_before_start(&mut self) -> AutomationResult<bool> {
         if self.maintenance_team_checked
             || self.server != Server::Cn
-            || !self
-                .config
-                .bond_rotation
-                .as_ref()
-                .is_some_and(|s| s.enabled)
+            || !self.config.checks_bond_slots()
         {
             return Ok(true);
         }
@@ -179,10 +203,9 @@ impl Runner {
 
     /// Repeat-support selection can bypass TeamConfirm. A full-bond observation
     /// therefore leaves the result and re-enters the bound quest normally.
-    pub(super) fn maintenance_return_for_rotation(&mut self) -> AutomationResult<bool> {
-        if !self.maintenance_rotation_due || self.is_cancelled() || self.should_stop_after_current()
-        {
-            return Ok(false);
+    pub(super) fn maintenance_return_for_rotation(&mut self) -> AutomationResult<()> {
+        if self.is_cancelled() || self.should_stop_after_current() {
+            return Ok(());
         }
         if let Err(error) = maintenance::request_rotation(
             self.app(),
@@ -191,7 +214,7 @@ impl Runner {
             &self.ap_recovery_usage,
         ) {
             self.fail_action("BattleMaintenance", "返回编队核对候补", error);
-            return Ok(true);
+            return Ok(());
         }
         if !self.tap_until_screen_changes(
             "BattleResultContinue",
@@ -207,14 +230,14 @@ impl Runner {
                     "未能关闭结算，未开始候补轮换".into(),
                 );
             }
-            return Ok(true);
+            return Ok(());
         }
         self.emit(
             "BattleMaintenance",
-            "已结算本场，返回同关编队确认后轮换满绊从者",
+            "已结算本场，返回同关编队确认，核对羁绊与候补",
         );
         self.transition_lifecycle(RunnerLifecycleEvent::Finished);
-        Ok(true)
+        Ok(())
     }
 
     /// Returns true when this runner segment has ended for a replenishment.

@@ -1,7 +1,8 @@
 import type { RecognitionSettings } from "../../types/recognition";
 
 const SUPPORT_THRESHOLD_DEFAULT = 0.7;
-const SUPPORT_THRESHOLD_MIN = 0.6;
+const SUPPORT_CE_THRESHOLD_MIN = 0.5;
+const SUPPORT_ICON_THRESHOLD_MIN = 0.6;
 const SUPPORT_THRESHOLD_MAX = 0.85;
 const SUPPORT_FULL_GATE_THRESHOLD_DEFAULT = 0.6;
 const SUPPORT_FULL_GATE_THRESHOLD_MIN = 0.4;
@@ -35,11 +36,11 @@ export const THRESHOLD_CONFIGS: ThresholdConfig[] = [
     key: "supportCeThreshold",
     label: "助战礼装匹配阈值",
     description: (defaultValue) =>
-      `低数值更容易命中，高数值更不容易误选；默认 ${defaultValue.toFixed(2)}`,
+      `默认 ${defaultValue.toFixed(2)}。浅色或带光效、角标的礼装匹配分偏低时，先核对是否误开了「仅限满破」，再试调至 0.55–0.65。阈值越低，越容易误选相似礼装。`,
     ariaLabel: "助战礼装匹配阈值数值",
     command: "set_support_ce_threshold",
     defaultValue: SUPPORT_THRESHOLD_DEFAULT,
-    min: SUPPORT_THRESHOLD_MIN,
+    min: SUPPORT_CE_THRESHOLD_MIN,
     max: SUPPORT_THRESHOLD_MAX,
   },
   {
@@ -61,7 +62,7 @@ export const THRESHOLD_CONFIGS: ThresholdConfig[] = [
     ariaLabel: "满破图标匹配阈值数值",
     command: "set_support_mlb_icon_threshold",
     defaultValue: SUPPORT_THRESHOLD_DEFAULT,
-    min: SUPPORT_THRESHOLD_MIN,
+    min: SUPPORT_ICON_THRESHOLD_MIN,
     max: SUPPORT_THRESHOLD_MAX,
   },
   {
@@ -72,7 +73,7 @@ export const THRESHOLD_CONFIGS: ThresholdConfig[] = [
     ariaLabel: "牵绊图标匹配阈值数值",
     command: "set_support_bond_icon_threshold",
     defaultValue: SUPPORT_THRESHOLD_DEFAULT,
-    min: SUPPORT_THRESHOLD_MIN,
+    min: SUPPORT_ICON_THRESHOLD_MIN,
     max: SUPPORT_THRESHOLD_MAX,
   },
 ];

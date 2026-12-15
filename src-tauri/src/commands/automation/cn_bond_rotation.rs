@@ -1,5 +1,4 @@
-//! Explicit-slot bond rotation. Live gauges drive eligibility; account snapshots
-//! only help present the user's owned candidate list.
+//! Snapshots rank candidates. Only fresh game gauges authorize a rotation.
 use crate::sync_util::MutexExt;
 use crate::chaldea_account::{AccountSnapshot, AccountStore, CardKind};
 use crate::commands::catalog::servants_data;
@@ -26,7 +25,12 @@ impl BondGauge {
     }
 
     pub fn needs_rotation(&self, target: Option<u32>) -> Result<bool, String> {
-        Ok(self.at_cap()? || target.is_some_and(|t| self.level >= t))
+        let at_cap = self.at_cap()?;
+        // Target 15 is reserved for the explicitly authorized successor path.
+        if target == Some(15) {
+            return Ok(self.cap >= 15 && self.level >= 15);
+        }
+        Ok(at_cap || target.is_some_and(|t| self.level >= t))
     }
 
     pub fn candidate_eligible(&self, target: Option<u32>) -> Result<bool, String> {
@@ -46,6 +50,8 @@ pub(crate) struct RotationPlan {
     pub new_servant_id: u32,
     pub source_bond: BondGauge,
     pub candidate_bond: BondGauge,
+    #[serde(default)]
+    pub equipment_advice: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -393,7 +399,15 @@ pub(crate) fn validate_settings(
     {
         return Err("换人羁绊等级须为 5～14".into());
     }
-    if !settings.enabled {
+    validate_rotation_slots(project, settings, protected)
+}
+
+fn validate_rotation_slots(
+    project: &Project,
+    settings: &BondRotationSettings,
+    protected: &BTreeSet<String>,
+) -> Result<(), String> {
+    if !settings.enabled || settings.auto_fill {
         return Ok(());
     }
     let mut seen = BTreeSet::new();
@@ -427,7 +441,13 @@ pub(crate) fn plan_rotations(
     protected: &BTreeSet<String>,
     live: &BTreeMap<u32, BondGauge>,
 ) -> Result<Vec<RotationPlan>, String> {
-    validate_settings(project, settings, protected)?;
+    // User settings are validated before opening the selector. Only the
+    // successor path supplies the internal 15 target to this planner.
+    if settings.target_bond_level == Some(15) {
+        validate_rotation_slots(project, settings, protected)?;
+    } else {
+        validate_settings(project, settings, protected)?;
+    }
     if !settings.enabled {
         return Ok(Vec::new());
     }
@@ -470,6 +490,7 @@ pub(crate) fn plan_rotations(
             new_servant_id: next.0,
             source_bond: source.clone(),
             candidate_bond: next.1,
+            equipment_advice: None,
         });
     }
     Ok(plans)
@@ -535,16 +556,20 @@ pub(crate) fn execute_rotation(
 #[path = "cn_bond_rotation_tests.rs"]
 mod tests;
 
-/// Reward recognition only routes an explicitly configured owned slot. This is
-/// not proof of reaching its current cap: the next formation check reads that.
+/// A servant can reach its current cap before a higher configured target.
+pub(crate) fn observation_due(settings: &BondRotationSettings, level: u32) -> bool {
+    settings.enabled && level >= settings.target_bond_level.unwrap_or(10).min(10)
+}
+
+/// A reward only requests a live gauge check for a selectable owned slot.
 pub(crate) fn eligible_slot_for_observation(
     project: &Project,
     settings: &BondRotationSettings,
+    protected: &BTreeSet<String>,
     name: &str,
     level: u32,
 ) -> bool {
-    let min_trigger = settings.target_bond_level.unwrap_or(10).min(10);
-    if !settings.enabled || level < min_trigger {
+    if !observation_due(settings, level) {
         return false;
     }
     let normalize = |s: &str| {
@@ -556,22 +581,129 @@ pub(crate) fn eligible_slot_for_observation(
     let Ok(catalog) = servants_data() else {
         return false;
     };
-    settings.slots.iter().any(|entry| {
-        project
-            .slots
-            .iter()
-            .find(|s| s.id == entry.slot_id && s.kind == "servant")
-            .is_some_and(|slot| {
-                catalog
+    project
+        .slots
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| ordinary_selection(project, *index, settings, protected).is_some())
+        .any(|(_, slot)| {
+            catalog
+                .iter()
+                .filter(|s| Some(s.id) == slot.servant_id)
+                .any(|s| {
+                    s.recognition_names_cn
+                        .iter()
+                        .chain([&s.name_cn])
+                        .chain(s.name_cn_server.iter())
+                        .any(|n| normalize(n) == actual)
+                })
+        })
+}
+
+#[derive(Debug, PartialEq)]
+enum Selection {
+    Listed(Vec<u32>),
+    Autofill,
+    Successor(Vec<u32>),
+}
+
+fn ordinary_selection(
+    project: &Project,
+    index: usize,
+    settings: &BondRotationSettings,
+    protected: &BTreeSet<String>,
+) -> Option<Selection> {
+    let slot = &project.slots[index];
+    if !settings.enabled || slot_lock_reason(project, index, protected).is_some() {
+        return None;
+    }
+    if settings.auto_fill {
+        return (!settings.fixed_slot_ids.contains(&slot.id)).then_some(Selection::Autofill);
+    }
+    settings
+        .slots
+        .iter()
+        .find(|e| e.slot_id == slot.id)
+        .map(|e| Selection::Listed(e.candidates.clone()))
+}
+
+/// Only static exclusions are known at settlement. The selector still has to
+/// verify ownership, selection state and both live gauges on TeamConfirm.
+pub(crate) fn successor_candidates(
+    project: &Project,
+    index: usize,
+    policy: &crate::models::AutoDreamfireSettings,
+    protected: &BTreeSet<String>,
+) -> Result<Vec<u32>, String> {
+    if let Some(reason) = slot_lock_reason(project, index, protected) {
+        return Err(format!(
+            "{} 号位已达 15 绊，{reason}，请手动调整编队",
+            index + 1
+        ));
+    }
+    if policy.replacements.is_empty() {
+        return Err(format!(
+            "{} 号位已达 15 绊，请配置 15 绊候补接替列表",
+            index + 1
+        ));
+    }
+    let catalog = servants_data()?;
+    let candidates: Vec<_> = policy
+        .replacements
+        .iter()
+        .copied()
+        .filter(|&id| {
+            id > 1
+                && !project
+                    .slots
                     .iter()
-                    .filter(|s| Some(s.id) == slot.servant_id)
-                    .any(|s| {
-                        s.recognition_names_cn
-                            .iter()
-                            .chain([&s.name_cn])
-                            .chain(s.name_cn_server.iter())
-                            .any(|n| normalize(n) == actual)
-                    })
-            })
-    })
+                    .any(|s| s.kind == "servant" && s.servant_id == Some(id))
+                && catalog.iter().any(|s| s.id == id)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Err(format!(
+            "{} 号位已达 15 绊，没有可接替的候补，请核对列表",
+            index + 1
+        ));
+    }
+    Ok(candidates)
+}
+
+fn selection_for_slot(
+    project: &Project,
+    index: usize,
+    settings: &BondRotationSettings,
+    policy: Option<&crate::models::AutoDreamfireSettings>,
+    protected: &BTreeSet<String>,
+    gauge: Option<&BondGauge>,
+) -> Result<Option<Selection>, String> {
+    let slot = &project.slots[index];
+    let Some(old) = slot.servant_id.filter(|_| slot.kind == "servant") else {
+        return Ok(None);
+    };
+    if let Some(gauge) = gauge {
+        gauge.at_cap()?;
+    }
+    let authorized =
+        policy.filter(|p| p.enabled && old > 1 && p.whitelist_servant_ids.contains(&old));
+    if let Some(policy) = authorized {
+        if gauge.is_none_or(|g| g.cap >= 15 && g.level >= 15) {
+            // The initial probe opens the slot to learn its actual gauge.
+            let candidates = if gauge.is_some() {
+                successor_candidates(project, index, policy, protected)?
+            } else {
+                Vec::new()
+            };
+            return Ok(Some(Selection::Successor(candidates)));
+        }
+    }
+    if gauge
+        .map(|g| g.needs_rotation(settings.target_bond_level))
+        .transpose()?
+        == Some(false)
+    {
+        return Ok(None);
+    }
+    Ok(ordinary_selection(project, index, settings, protected))
 }

@@ -1,4 +1,8 @@
 //! Only this adapter can use the host's monotonic clock or block the worker.
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 pub(crate) trait Clock: Send + Sync {
@@ -10,14 +14,22 @@ pub(crate) trait Clock: Send + Sync {
     }
 }
 
-pub(crate) struct SystemClock;
+#[derive(Default)]
+pub(crate) struct SystemClock(pub Arc<AtomicBool>);
 
 impl Clock for SystemClock {
     fn now(&self) -> Instant {
         Instant::now()
     }
     fn sleep(&self, duration: Duration) {
-        std::thread::sleep(duration);
+        let start = self.now();
+        while !self.0.load(Ordering::Relaxed) {
+            let remaining = duration.saturating_sub(self.elapsed(start));
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
     }
 }
 
@@ -32,7 +44,7 @@ pub(crate) struct VirtualClock {
 impl Default for VirtualClock {
     fn default() -> Self {
         Self {
-            origin: SystemClock.now(),
+            origin: Instant::now(),
             offset: std::sync::Mutex::default(),
         }
     }

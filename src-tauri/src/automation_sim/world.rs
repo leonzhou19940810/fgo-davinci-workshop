@@ -190,13 +190,14 @@ impl Port for SimWorld {
         }
         Ok(obs)
     }
-    async fn enter(&mut self, id: u32) -> Result<ChapterQuestObservation, String> {
+    async fn enter(&mut self, id: u32, expected_ap: u32) -> Result<ChapterQuestObservation, String> {
         assert!(self.navigation.is_some());
         let mut rig = self.rig.lock_or_recover();
         let now = rig.step();
         let event = self.faults.events[rig.oracle.entered];
         let obs = rig.game.observation(id);
-        eligible(&obs)?;
+        eligible(&obs, self.saved.workflow.allow_natural_ap)?;
+        assert_eq!(obs.ap, Some(expected_ap));
         rig.oracle.enter(id, now);
         rig.game.enter(id, event, now);
         Ok(obs)

@@ -1,9 +1,14 @@
 import { preview } from "./bondCalculator";
 import type { ChaldeaWorkspace } from "../types/chaldeaAccount";
-import type { SchedulerPolicyPatch, SchedulerState, SchedulerTaskPatch } from "../types/scheduler";
+import type { SchedulerPolicyPatch, SchedulerState, SchedulerTaskConfig, SchedulerTaskPatch } from "../types/scheduler";
 import type { InvokeArgs } from "./shared";
 import { clone } from "./shared";
 import { devState } from "./state";
+
+const devActivityQuests = [
+  { questId: 700, title: "冠位钻研战Ⅰ", war: "冠位戴冠战\n魔术师", kind: "grand", ap: 20, stormPods: 0 },
+  { questId: 701, title: "冠位钻研战Ⅱ", war: "冠位戴冠战\n骑兵", kind: "grand", ap: 40, stormPods: 1 },
+];
 
 const devNow = Math.floor(Date.now() / 1000);
 const devSchedulerState: SchedulerState = {
@@ -139,6 +144,17 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
       return clone(devState.servants) as T;
     case "get_craft_essences":
       return clone(devState.craftEssences) as T;
+    case "get_team_bond_bonuses": {
+      const matched = (args.items as import("../types/servant").TeamBondCeInput[])
+        .filter(item => item.ceId === 1003)
+        .map(item => ({ ...item, percent: item.mlb === false ? 2 : 10, flat: 0 }));
+      const totalPercent = matched.reduce((sum, item) => sum + item.percent, 0);
+      return {
+        summary: matched.length ? "全队均可获得羁绊加成" : "当前没有可确认的羁绊加成",
+        warnings: [],
+        bonusesByServant: matched.length ? Object.fromEntries(devState.servants.map(s => [s.id, { totalPercent, totalFlat: 0, matched }])) : {},
+      } as T;
+    }
     case "get_bond_targets":
       return { ids: [], message: args.ceId === 1003 ? "全队均可获得羁绊加成" : "此礼装当前没有适用的羁绊加成" } as T;
     case "get_cn_chapter_clear_workflow":
@@ -309,6 +325,23 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
       devSchedulerState.nextWakeAt = null;
       devSchedulerState.message = "已手动停止自动调度";
       return clone(devSchedulerState) as T;
+    case "draft_cn_scheduler_pod_target": {
+      const config = args.config as SchedulerTaskConfig;
+      const target = devActivityQuests.find((q) => q.questId === args.activityQuestId);
+      if (args.activityQuestId != null && !target) throw new Error("未找到所选活动关卡");
+      const apCost = target?.ap ?? 40;
+      return {
+        ...clone(config),
+        questId: target?.questId ?? null,
+        questLabel: target?.title ?? null,
+        activityStormPods: target?.stormPods ?? null,
+        apCost,
+        minApToStart: config.minApToStart === 0 || config.minApToStart === config.apCost
+          ? apCost : config.minApToStart,
+        minStormPods: config.minStormPods <= (config.activityStormPods ?? 1)
+          ? (target?.stormPods ?? 1) : config.minStormPods,
+      } as T;
+    }
     case "update_cn_scheduler_task": {
       const patch = args.patch as SchedulerTaskPatch;
       const target = devSchedulerState.tasks.find(t => t.id === patch.taskId);
@@ -395,7 +428,7 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
         counts: { gold: null, silver: null, blue: null, copper: null, saintQuartz: null, stormPods: null, manaPrisms: null }
       } as T;
     case "get_cn_activity_quests":
-      throw new Error("戴冠战目录由桌面版读取");
+      return clone(devActivityQuests) as T;
     case "resolve_cn_activity_quest_rollover":
       return null as T;
     case "search_cn_quests":

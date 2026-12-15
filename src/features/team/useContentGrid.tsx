@@ -467,28 +467,27 @@ export function useContentGrid({
     ? displaySlots.find((s) => s.id === portraitSlotId) ?? null
     : null;
 
-  const equipment = new Map<string, { key: string; id: number; borrowed: boolean; name: string }>();
-  function addEquipment(ce: CraftEssence, borrowed: boolean) {
-    const key = (borrowed ? "support-" : "servant-") + ce.id;
-    equipment.set(key, { key, id: ce.id, borrowed, name: ce.name });
-  }
+  const bondEquipment: { key: string; id: number; borrowed: boolean; name: string; mlb?: boolean | null; alternative: boolean }[] = [];
   for (const slot of displaySlots) {
     const borrowed = slot.type === "support";
-    const ces = borrowed && activeProject?.supportGrandMode
-      ? supportGrandCraftEssenceGroups.flat()
-      : slot.craftEssences?.length ? slot.craftEssences : slot.craftEssence ? [slot.craftEssence] : [];
-    for (const ce of ces) addEquipment(ce, borrowed);
-    if (!borrowed) {
-      const saved = activeProject?.slots.find((item) => item.id === slot.id);
-      if (saved?.ownedGrandMode) {
-        for (const extraId of [saved.ownedGrandBondCraftEssenceId, saved.ownedGrandCraftEssenceId]) {
-          const extra = extraId != null ? craftEssences.find((ce) => ce.id === extraId) : undefined;
-          if (extra) addEquipment(extra, false);
-        }
-      }
+    const saved = activeProject?.slots.find((item) => item.id === slot.id);
+    const add = (ce: CraftEssence, position: number, mlb?: boolean | null, alternative = false) => {
+      bondEquipment.push({ key: `${slot.id}-${position}-${ce.id}`, id: ce.id, borrowed, name: ce.name, mlb, alternative });
+    };
+    if (borrowed && activeProject?.supportGrandMode) {
+      supportGrandCraftEssenceGroups.forEach((group, index) =>
+        group.forEach(ce => add(ce, index, supportGrandCeMlbRequired[index] || undefined, group.length > 1)));
+      continue;
+    }
+    const ces = slot.craftEssences?.length ? slot.craftEssences : slot.craftEssence ? [slot.craftEssence] : [];
+    for (const ce of ces) add(ce, 0, borrowed ? saved?.craftEssenceMlbRequired || undefined : saved?.ownedCraftEssenceMlb, borrowed && ces.length > 1);
+    if (!borrowed && saved?.ownedGrandMode) {
+      [saved.ownedGrandBondCraftEssenceId, saved.ownedGrandCraftEssenceId].forEach((id, index) => {
+        const extra = craftEssences.find(ce => ce.id === id);
+        if (extra) add(extra, index + 1, index === 1 ? saved.ownedGrandCraftEssenceMlb : undefined);
+      });
     }
   }
-  const bondEquipment = [...equipment.values()];
 
   const renderSlot = (slot: SlotItem) => {
     const ownedServant = slot.type === "servant" ? slot.servant : null;

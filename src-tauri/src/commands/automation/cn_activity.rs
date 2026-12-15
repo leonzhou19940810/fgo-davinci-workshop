@@ -1,6 +1,7 @@
 //! Recorded CN activity entrances. Resource-bearing ingress is sent at most once.
 use super::cn_enhancement_entry::with_cn_menu_linked;
 use super::adb;
+use super::cn_activity_start;
 use crate::commands::quest_guide::{activity_quest_for, ActivityQuest, QuestGuideCache};
 use crate::device_operation::OperationCancellation;
 use crate::screen::{NormRect, OcrFragment, Point, Screen, SidecarClient};
@@ -132,6 +133,128 @@ pub(crate) async fn return_to_activity_controlled(
     Ok(travel(app, q, true, Some(cancel)).await?.message)
 }
 
+fn pending_quest_for_device(prior: Option<&Receipt>, serial: Option<&str>) -> Option<u32> {
+    prior
+        .filter(|r| !r.serial.is_empty() && Some(r.serial.as_str()) == serial)
+        .map(|r| r.quest_id)
+}
+
+pub(crate) fn pending_scheduled_quest(app: &crate::ProfileApp) -> Result<Option<u32>, String> {
+    use crate::sync_util::MutexExt;
+    let path = crate::paths::profile_data_dir(app).join("workflows/activity-entry.json");
+    let prior: Option<Receipt> = read_json_or_default(&path, "活动入场回执")?;
+    let settings = app.state::<std::sync::Mutex<crate::commands::settings::AdbDeviceSettings>>();
+    let settings = settings.lock_or_recover();
+    Ok(pending_quest_for_device(
+        prior.as_ref(),
+        settings.selected_adb_serial.as_deref(),
+    ))
+}
+
+fn check_scheduled_entry_mode(
+    prior: Option<&Receipt>,
+    quest_id: u32,
+    recover: bool,
+) -> Result<(), String> {
+    // Recheck under the receipt lock. Losing a receipt between dispatch and
+    // execution must never turn a result-only check into a fresh submission.
+    match (prior, recover) {
+        (Some(r), true) if r.quest_id == quest_id => Ok(()),
+        (None, false) => Ok(()),
+        _ => Err("活动入场回执已变化，未提交新的入场操作".into()),
+    }
+}
+
+/// A scheduled first entry has a cost ceiling, unlike a return to a previously
+/// quoted quest. Keep the preview and confirmation in one cancellable menu lease.
+pub(crate) async fn enter_scheduled_activity(
+    app: crate::ProfileApp,
+    quest: ActivityQuest,
+    cancel: Arc<AtomicBool>,
+    recover: bool,
+) -> Result<ActivityPreview, String> {
+    let (path, lock, prior) = open_entry(&app)?;
+    check_scheduled_entry_mode(prior.as_ref(), quest.quest_id, recover)?;
+    if quest.kind == "raid" && prior.is_none() {
+        leave_enhancement(app.clone(), Some(cancel.clone())).await?;
+        super::cn_chapter::locate_cn_chapter_quest_controlled(
+            app.clone(),
+            quest.quest_id,
+            Some(cancel.clone()),
+        )
+        .await?;
+    }
+    with_cn_menu_linked(app.clone(), Some(cancel), move |cv, frame, device, op| {
+        let _lock = lock;
+        let session = ScheduledEntry {
+            frame,
+            path: &path,
+            prior,
+        };
+        let entry = cn_activity_start::enter(
+            &app,
+            quest,
+            false,
+            cv,
+            device,
+            cn_activity_start::EntrySession::Scheduler(session),
+            op,
+        )?;
+        match entry {
+            cn_activity_start::EntryResult::Arrived(quote) => Ok(quote),
+            cn_activity_start::EntryResult::Restock(_) => Err("调度不允许补购风暴罐".into()),
+        }
+    })
+    .await
+}
+
+pub(super) struct ScheduledEntry<'a> {
+    frame: &'a Path,
+    path: &'a Path,
+    prior: Option<Receipt>,
+}
+
+impl ScheduledEntry<'_> {
+    pub(super) fn travel(
+        &mut self,
+        app: &crate::ProfileApp,
+        quest: ActivityQuest,
+        enter: bool,
+        cv: &mut SidecarClient,
+        device: &adb::Adb,
+        cancel: &OperationCancellation,
+        fast_confirm: Option<VerifiedConfirm>,
+    ) -> Result<ActivityPreview, String> {
+        // The receipt lock spans both calls. A prior submission only checks
+        // arrival, so a second call can follow a preview only.
+        let prior = self.prior.take();
+        let raid_preview = quest.kind == "raid" && !enter && prior.is_none();
+        let size = fast_confirm.and_then(|_| {
+            device
+                .cached_screen_size()
+                .or_else(|| super::cn_nav::input_size_for_frame(device, self.frame).ok())
+        });
+        let mut preview = drive_travel(
+            app,
+            quest,
+            enter,
+            self.path,
+            prior,
+            cv,
+            Some(self.frame),
+            device,
+            cancel,
+            size,
+            fast_confirm,
+        )?;
+        // A raid row quote has no dialog, but still needs the single row tap.
+        if raid_preview {
+            preview.confirmation_required = true;
+        }
+        Ok(preview)
+    }
+}
+
 pub(crate) fn discard_pending_ingress(app: &crate::ProfileApp) -> Result<(), String> {
     let (path, _lock, receipt) = open_entry(app)?;
     clear_ingress_receipt(&path, receipt)
@@ -164,3 +287,26 @@ pub(super) const CONFIRM_AREA: NormRect = NormRect {
 pub(super) use runtime::has_pending_ingress;
 pub(super) use runtime::travel_in_battle_session;
 pub(super) use runtime::VerifiedConfirm;
+
+#[cfg(test)]
+#[test]
+fn scheduler_receipt_is_device_bound_and_disappearance_never_authorizes_submission() {
+    let prior: Receipt = serde_json::from_str(
+        r#"{"questId":700,"serial":"device-a","sent":"Confirmation","ap":20,"stormPods":0}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        pending_quest_for_device(Some(&prior), Some("device-a")),
+        Some(700)
+    );
+    assert_eq!(
+        pending_quest_for_device(Some(&prior), Some("device-b")),
+        None
+    );
+    assert_eq!(pending_quest_for_device(Some(&prior), None), None);
+    assert!(check_scheduled_entry_mode(Some(&prior), 700, true).is_ok());
+    assert!(check_scheduled_entry_mode(Some(&prior), 701, true).is_err());
+    assert!(check_scheduled_entry_mode(None, 700, true).is_err());
+    assert!(check_scheduled_entry_mode(Some(&prior), 700, false).is_err());
+    assert!(check_scheduled_entry_mode(None, 700, false).is_ok());
+}

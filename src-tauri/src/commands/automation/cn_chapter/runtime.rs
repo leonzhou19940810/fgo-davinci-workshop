@@ -1,9 +1,9 @@
 //! Read current frames and execute the existing chapter-navigation decisions.
 use super::readings::{
     archive_entry, archive_number, banner_match, canonical, chapter_matches, header_is_empty,
-    is_main_interlude_archive, is_map_hud_zone, map_pan_swipe_endpoints,
+    is_main_interlude_archive, is_map_hud_zone, listing_spot_matches, map_pan_swipe_endpoints,
     map_spots_confirm_chapter, pick_uncompleted_main_interlude_banner, spot_label,
-    spot_name_has_distinct_coords, spot_point, spot_tap_point, unique_label, validate_free_entry,
+    spot_name_has_distinct_coords, spot_point, spot_tap_point, unique_label, validate_free_entry, validate_free_entry_at,
     world_header, ARCHIVE_MAIN_INTERLUDE,
 };
 use super::routing::{
@@ -41,6 +41,7 @@ use std::{
 // Atlantis 起航点 at x≈0.778, y≈0.878) are read directly, while PanPlanner
 // filters static HUD corners (bottom-left Master HUD & bottom-right 菜单).
 pub(super) const MAP_BODY_AREA: [f64; 4] = [0.025, 0.115, 0.95, 0.835];
+const LISTING_PLAQUE_AREA: [f64; 4] = [0.11, 0.565, 0.33, 0.215];
 const BUTTON_AREA: [f64; 4] = [0.01, 0.006, 0.126, 0.106];
 // Include x up to 0.97 so the full right-edge orange unread badge (x ~= 0.926..0.958)
 // is read cleanly while staying strictly left of the scrollbar (x >= 0.973).
@@ -87,6 +88,34 @@ fn observe_map_after_pan(
         None
     };
     Ok((header, buttons, spots))
+}
+
+pub(super) fn verify_open_listing(
+    map: &ChapterMap,
+    spot: &str,
+    names: &[String],
+    mut observe: impl FnMut() -> Result<Option<Vec<OcrFragment>>, String>,
+    mut wait: impl FnMut() -> Result<(), String>,
+) -> Result<bool, NavError> {
+    let mut saw_close = false;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            wait()?;
+        }
+        if let Some(rows) = observe()? {
+            saw_close = true;
+            if listing_spot_matches(&rows, map, names) == Some(true) {
+                return Ok(true);
+            }
+        }
+    }
+    if saw_close {
+        // Never re-tap the map through an open or partially animated listing.
+        return Err(NavError::Uncertain(format!(
+            "未能核对「{spot}」的关卡列表，请查看模拟器"
+        )));
+    }
+    Ok(false)
 }
 
 pub(super) fn verify_map_after_pan(
@@ -223,7 +252,7 @@ impl ChapterNavigation<'_> {
                         None
                     };
                     let locations = if !terminal && unique_label(&buttons, "关闭").is_some() {
-                        read(cv, frame, [0.14, 0.60, 0.27, 0.15])?
+                        read(cv, frame, LISTING_PLAQUE_AREA)?
                     } else {
                         Vec::new()
                     };
@@ -297,7 +326,7 @@ impl ChapterNavigation<'_> {
             self.cancel.wait(Duration::from_millis(650));
         }
         Err(NavError::Uncertain(
-            "章节导航未到达目标，请查看蓝叠后重新定位".into(),
+            "章节导航未到达目标，请查看模拟器后重新定位".into(),
         ))
     }
 }
@@ -364,7 +393,7 @@ fn open_chapter_spot_listing(
                     let buttons = read(cv, frame, button_area)?;
                     let close = unique_label(&buttons, "关闭").is_some();
                     let locations = if close {
-                        read(cv, frame, [0.14, 0.60, 0.27, 0.15])?
+                        read(cv, frame, LISTING_PLAQUE_AREA)?
                     } else {
                         Vec::new()
                     };
@@ -408,7 +437,7 @@ fn open_chapter_spot_listing(
             }
             ListingAction::Wait => {}
         }
-        cancel.wait(Duration::from_millis(450));
+        cancel.wait(Duration::from_millis(if listing.closing { 450 } else { 350 }));
         need_fresh = true;
     };
 
@@ -469,22 +498,24 @@ fn open_chapter_spot_listing(
             cancel.check()?;
             crate::touch::tap_humanized_with_cv(device, cv, size, point)?;
             cancel.wait(Duration::from_millis(850));
-            let location =
-                observe_with_recovery(app, cv, device, cancel, frame, true, |cv, frame, _| {
-                    if unique_label(&read(cv, frame, button_area)?, "关闭").is_none() {
-                        return Ok(None);
-                    }
-                    read(cv, frame, [0.14, 0.60, 0.27, 0.15]).map(Some)
-                })?;
-            let Some(location) = location else {
-                return Ok(false);
-            };
-            if spot_point(&location, spot_names).is_none() {
-                return Err(NavError::Uncertain(format!(
-                    "未能核对「{spot}」的关卡列表，请查看模拟器"
-                )));
-            }
-            Ok(true)
+            verify_open_listing(
+                map,
+                spot,
+                spot_names,
+                || {
+                    cancel.check()?;
+                    observe_with_recovery(app, cv, device, cancel, frame, true, |cv, frame, _| {
+                        if unique_label(&read(cv, frame, button_area)?, "关闭").is_none() {
+                            return Ok(None);
+                        }
+                        read(cv, frame, LISTING_PLAQUE_AREA).map(Some)
+                    })
+                },
+                || {
+                    cancel.wait(Duration::from_millis(350));
+                    cancel.check()
+                },
+            )
         };
         let mut open = false;
         for attempt in 0..2 {
@@ -512,7 +543,7 @@ fn open_chapter_spot_listing(
         }
         if !open {
             return Err(NavError::Uncertain(format!(
-                "未能核对「{spot}」的关卡列表，请查看蓝叠"
+                "未能核对「{spot}」的关卡列表，请查看模拟器"
             )));
         }
     }
@@ -603,6 +634,7 @@ fn enter_card(
     while Instant::now() < deadline {
         cancel.wait(Duration::from_millis(450));
         if observe_with_recovery(app, cv, device, cancel, frame, true, |cv, frame, _| {
+            abort_if_dangerous_resource_screen(cv, frame)?;
             Ok(cv.detect(Some(frame))? == crate::screen::Screen::SupportSelect)
         })? {
             return cancel.check();
@@ -615,6 +647,7 @@ pub(in crate::commands::automation) async fn enter_probed_card(
     session: &mut Option<CnMenuSession>,
     app: crate::ProfileApp,
     card: LocatedCard,
+    expected_ap: u32,
     stop: Arc<AtomicBool>,
 ) -> Result<ChapterQuestObservation, String> {
     if session.is_none() {
@@ -626,7 +659,7 @@ pub(in crate::commands::automation) async fn enter_probed_card(
         app.clone(),
         Some(stop.clone()),
         move |cv, frame, device, cancel| {
-            validate_free_entry(&card.view)?;
+            validate_free_entry_at(&card.view, expected_ap)?;
             // Recheck identity, live price and progress together, even when
             // the background did not change. Never compare or replay old PNGs.
             observe_with_recovery(
@@ -641,13 +674,19 @@ pub(in crate::commands::automation) async fn enter_probed_card(
                     let rows = read(cv, frame, [0.602, 0.13, 0.27, 0.70])?;
                     let mut live = card.view.clone();
                     read_free_card(cv, frame, &rows, &mut live)?;
-                    validate_free_entry(&live)?;
                     let row = quest_row(&rows, &live.title).map(|(point, _)| (point, live.ap));
+                    let same_card = if expected_ap == 0 {
+                        validate_free_entry(&live)?;
+                        same_zero_ap_card(card.point, row)
+                    } else {
+                        validate_free_entry_at(&live, expected_ap)?;
+                        same_ap_card(card.point, expected_ap, row)
+                    };
                     if size != card.size
-                        || !same_zero_ap_card(card.point, row)
+                        || !same_card
                         || (live.progress, live.total) != (card.view.progress, card.view.total)
                     {
-                        return Err("当前关卡列表或 AP 已变化，请重新核对 0 AP 后继续".into());
+                        return Err("当前关卡列表或 AP 已变化，请重新核对 AP 后继续".into());
                     }
                     Ok(())
                 },
@@ -657,12 +696,20 @@ pub(in crate::commands::automation) async fn enter_probed_card(
         },
     )
     .await?;
-    cn_bond_workflow::remember_route(&app, view.quest_id, 0, &view.title, false)?;
+    cn_bond_workflow::remember_route(&app, view.quest_id, expected_ap, &view.title, false)?;
     Ok(view)
 }
 
 pub(super) fn same_zero_ap_card(point: Point, row: Option<(Point, Option<u32>)>) -> bool {
-    matches!(row, Some((live, Some(0))) if (live.x - point.x).abs() <= 0.01
+    same_ap_card(point, 0, row)
+}
+
+pub(super) fn same_ap_card(
+    point: Point,
+    expected_ap: u32,
+    row: Option<(Point, Option<u32>)>,
+) -> bool {
+    matches!(row, Some((live, Some(ap))) if ap == expected_ap && (live.x - point.x).abs() <= 0.01
         && (live.y - point.y).abs() <= 0.01)
 }
 
@@ -769,7 +816,7 @@ pub(super) async fn chapter_quest_typed(
                     ListingScrollAction::Locked(msg) => {
                         if spot_is_ambiguous {
                             return Ok(Err(NavError::Uncertain(format!(
-                                "同名地点「{spot}」列表中未见「{title}」，无法确认是否进入对应地点或尚未开放，请核对蓝叠"
+                                "同名地点「{spot}」列表中未见「{title}」，无法确认是否进入对应地点或尚未开放，请核对模拟器"
                             ))));
                         }
                         return Ok(Err(NavError::SpotLocked(msg)));
@@ -802,7 +849,7 @@ pub(super) async fn chapter_quest_typed(
             let card = LocatedCard { view, point, size };
             if let Some(expected) = enter_at_ap {
                 if read_free {
-                    validate_free_entry(&card.view)?;
+                    validate_free_entry_at(&card.view, expected)?;
                 }
                 if (if read_free { card.view.ap } else { ap }) != Some(expected) {
                     return Ok(Err(NavError::Uncertain(
@@ -964,7 +1011,7 @@ impl crate::screen::StoryQuestListView {
     // Both newly opened spots and lists already on screen must be returned to
     // story_phase for item-price decisions. Keeping a list does not permit a tap.
     pub(in crate::commands::automation) fn into_story_map_list(self) -> Option<Self> {
-        let keep = !self.point_gate_text.is_empty()
+        let keep = self.map_action.is_some() || !self.point_gate_text.is_empty()
             || self.rows.iter().any(|r| pending_story_row(r) && (r.item_cost || r.ap == Some(0)));
         keep.then_some(self)
     }
@@ -1229,6 +1276,31 @@ fn try_open_next_map_spot(
                     marker.score,
                     marker.spot_badges.len()
                 );
+            }
+            if !marker.found {
+                let header = read(cv, frame, [0.47, 0., 0.53, 0.14])?;
+                let ooku = header.iter().any(|r| {
+                    r.ocr_confidence >= 0.90
+                        && (r.text.contains("大奥") || r.text.contains("德川回天迷宫"))
+                });
+                if ooku
+                    || header
+                        .iter()
+                        .any(|r| r.text.contains("虚数") || r.text.contains("幻想急航"))
+                {
+                    let view = cv.read_cn_story_list(frame).map_err(|e| e.to_string())?;
+                    if let Some(view) = view.into_story_map_list() {
+                        return Ok(Some(view));
+                    }
+                    if !ooku {
+                        return Err("虚数海图未确认无消耗声呐格或 0 AP 探查关，请手动核对".into());
+                    }
+                    // An orange badge alone proves neither the room's price
+                    // nor the absence of a route choice. Do not probe it.
+                    return Err(
+                        "大奥未找到可核对的未清 0 AP 房间，可能是死路或机关，请手动选择路线".into(),
+                    );
+                }
             }
             let mut candidates: Vec<(&'static str, f64, f64, f64)> = Vec::new();
             if marker.found {
@@ -1621,7 +1693,7 @@ pub(super) async fn open_main_interlude_story_list(
                     .or_else(|| unique_label(&buttons, "管理室"))
                 {
                     if back_steps >= 10 {
-                        return Err("连续点击左上角返回后仍未回到终端，请检查蓝叠画面后重试".into());
+                        return Err("连续点击左上角返回后仍未回到终端，请检查模拟器画面后重试".into());
                     }
                     back_steps += 1;
                     tap_and_refresh(cv, device, frame, cancel, size, back, 650)?;
@@ -1632,7 +1704,7 @@ pub(super) async fn open_main_interlude_story_list(
             }
 
             if !in_archive {
-                return Err("未能自动进入「主线物语」，请查看蓝叠画面后重试".into());
+                return Err("未能自动进入「主线物语」，请查看模拟器画面后重试".into());
             }
 
             // Phase 2: Inside 主线物语, find and open the first uncompleted chapter,

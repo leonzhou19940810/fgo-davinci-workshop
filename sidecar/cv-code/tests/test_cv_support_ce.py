@@ -220,6 +220,15 @@ class TestVerifySupportCE:
         assert result["fullGatePassed"] is False
         assert result["passed"] is False, result
 
+        # The full artwork itself clears 0.55. A higher-scoring partial
+        # crop that fails the separate 0.60 gate must not override it.
+        assert 0.55 <= full["score"] < 0.60
+        tuned = _verify_support_ce(img, region, tmpl_path, 0.55)
+        assert tuned["passed"] is True, tuned
+        assert tuned["score"] == full["score"]
+        assert tuned["fullGateThreshold"] == 0.60
+        assert next(c for c in tuned["artworkChecks"] if c["selected"])["variant"] == "full"
+
         relaxed = _verify_support_ce(
             img,
             region,
@@ -230,6 +239,15 @@ class TestVerifySupportCE:
         assert relaxed["fullGateThreshold"] == 0.50
         assert relaxed["fullGatePassed"] is True
         assert relaxed["passed"] is True, relaxed
+
+        # More occlusion leaves only a convincing patch. Lowering the
+        # artwork threshold must not lower the partial-match gate.
+        img[py + target_h - round(target_h * 0.35) : py + target_h, px : px + badge_w] = (0, 0, 255)
+        damaged = _verify_support_ce(img, region, tmpl_path, 0.55)
+        assert damaged["score"] > 0.70
+        assert damaged["fullGateScore"] < 0.55
+        assert damaged["fullGatePassed"] is False
+        assert damaged["passed"] is False, damaged
 
     def test_requires_mlb_icon_when_requested(self, tmp_path):
         import mash_cv.cv as cv
@@ -258,6 +276,9 @@ class TestVerifySupportCE:
             missing = _verify_support_ce(img, region, tmpl_path, 0.7, True)
             assert missing["passed"] is False, missing
             assert missing["iconChecks"][0]["kind"] == "mlb"
+            tuned = _verify_support_ce(img, region, tmpl_path, 0.55, mlb_required=True)
+            assert tuned["iconChecks"][0]["threshold"] == 0.70
+            assert tuned["passed"] is False, tuned
 
             img[
                 py + target_h - 18 : py + target_h - 2,

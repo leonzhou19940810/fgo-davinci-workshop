@@ -62,6 +62,9 @@ pub(crate) struct TaskConfig {
     pub quest_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quest_label: Option<String>,
+    /// P20 only. None keeps the legacy chapter route. Some(0) is a pod-free activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_storm_pods: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapter_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -107,6 +110,7 @@ impl Default for TaskConfig {
             project_id: None,
             quest_id: None,
             quest_label: None,
+            activity_storm_pods: None,
             chapter_id: None,
             chapter_ids: Vec::new(),
             chapter_label: None,
@@ -119,6 +123,33 @@ impl Default for TaskConfig {
             min_storm_pods: default_min_storm_pods(),
             max_runs_per_cycle: default_max_runs(),
             interval_minutes: default_interval_minutes(),
+        }
+    }
+}
+
+impl TaskConfig {
+    pub(super) fn normalize_farm_inputs(&mut self, kind: ScheduledTaskKind) {
+        if !matches!(
+            kind,
+            ScheduledTaskKind::StormPodClear | ScheduledTaskKind::NaturalApFarm
+        ) {
+            return;
+        }
+        let is_pod_task = kind == ScheduledTaskKind::StormPodClear;
+        if self.ap_cost == 0 && !(is_pod_task && self.activity_storm_pods.is_some()) {
+            self.ap_cost = default_ap_cost();
+        }
+        if self.min_ap_to_start == 0 {
+            self.min_ap_to_start = self.ap_cost;
+        }
+        if self.max_runs_per_cycle == 0 {
+            self.max_runs_per_cycle = default_max_runs();
+        }
+        if is_pod_task {
+            self.min_storm_pods = self.min_storm_pods.max(
+                self.activity_storm_pods
+                    .unwrap_or_else(default_min_storm_pods),
+            );
         }
     }
 }
@@ -151,6 +182,30 @@ pub(crate) struct ScheduledTaskEntry {
     pub manual_run_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_workflow_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BattleRoute {
+    Chapter,
+    Activity { storm_pods: u32 },
+}
+
+impl ScheduledTaskEntry {
+    pub(super) fn battle_route(&self) -> BattleRoute {
+        match (self.kind, self.config.activity_storm_pods) {
+            (ScheduledTaskKind::StormPodClear, Some(storm_pods)) => {
+                BattleRoute::Activity { storm_pods }
+            }
+            _ => BattleRoute::Chapter,
+        }
+    }
+
+    pub(super) fn pods_per_run(&self) -> u32 {
+        match self.battle_route() {
+            BattleRoute::Activity { storm_pods } => storm_pods,
+            BattleRoute::Chapter => u32::from(self.kind == ScheduledTaskKind::StormPodClear),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

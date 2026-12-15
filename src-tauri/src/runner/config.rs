@@ -176,6 +176,9 @@ pub struct RunConfig {
     #[serde(default)]
     pub use_storm_pod: bool,
     pub project_id: String,
+    /// Set only by the scheduler, never accepted from a desktop run payload.
+    #[serde(skip)]
+    pub(crate) scheduler_zero_spend: bool,
     #[serde(skip)]
     pub rank_up_quest: Option<RankUpQuestWorkflowConfig>,
     /// Internal one-battle chapter workflow; cannot be enabled by incoming IPC.
@@ -373,6 +376,11 @@ pub struct RunConfig {
 }
 
 impl RunConfig {
+    pub(crate) fn checks_bond_slots(&self) -> bool {
+        self.bond_rotation.as_ref().is_some_and(|s| s.enabled)
+            || self.auto_dreamfire.as_ref().is_some_and(|p| p.enabled && !p.whitelist_servant_ids.is_empty())
+    }
+
     pub(crate) fn from_project(project: &crate::Project) -> Self {
         let support = project
             .slots
@@ -400,6 +408,7 @@ impl RunConfig {
             auto_dreamfire: project.auto_dreamfire.clone(),
             maintenance_id: None,
             project_id: project.id.clone(),
+            scheduler_zero_spend: false,
             rank_up_quest: None,
             chapter_clear: false,
             story_clear: false,

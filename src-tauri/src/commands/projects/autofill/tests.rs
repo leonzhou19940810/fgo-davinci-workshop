@@ -605,3 +605,34 @@ fn event_ce_warning_uses_the_catalog_name_even_when_the_card_is_only_in_inventor
     );
     assert!(preview.slots.iter().all(|slot| slot.ce_id != Some(2440)));
 }
+
+#[test]
+fn rotation_uses_the_retained_gear_budget_and_only_suggests_unpinned_ces() {
+    for (cap, fixed, excluded, expected) in [
+        (2, false, false, None),
+        (5, false, true, None),
+        (3, false, false, Some((2, None))),
+        (5, true, false, Some((2, None))),
+        (5, false, false, Some((2, Some(17)))),
+    ] {
+        let (inventory, catalog, mut project, forms) = fixture(Some(cap));
+        project.slots[0].servant_id = Some(1);
+        let prepared = Materials {
+            inventory: &inventory,
+            catalog: &catalog,
+            forms: &forms,
+            ce_root: None,
+            server: Server::Cn,
+            now: 0,
+        }
+        .prepare(&project, &Default::default());
+        let exclude = if excluded {
+            [2].into_iter().collect()
+        } else {
+            Default::default()
+        };
+        let mut choices = RotationChoices::prepare(prepared, 0, fixed, &exclude).unwrap();
+        assert_eq!(choices.next(), expected);
+        assert_eq!(choices.next(), None);
+    }
+}

@@ -195,7 +195,7 @@ impl Port for Simulation {
         }
         Ok(self.observation(id))
     }
-    async fn enter(&mut self, id: u32) -> Result<ChapterQuestObservation, String> {
+    async fn enter(&mut self, id: u32, expected_ap: u32) -> Result<ChapterQuestObservation, String> {
         assert!(self.navigation.is_some(), "probe and entry must share ownership");
         if let Some(ap) = self.entered_ap {
             self.actual.get_mut(&id).unwrap().ap = ap;
@@ -211,7 +211,17 @@ impl Port for Simulation {
             return Err("模拟停止".into());
         }
         let observation = self.observation(id);
-        eligible(&observation)?;
+        eligible(&observation, self.saved.workflow.allow_natural_ap)?;
+        if observation.ap != Some(expected_ap) {
+            return Err("AP 已变化".into());
+        }
+        if self.ap < expected_ap {
+            use crate::commands::automation::cn_nav::{arbitrate_cn_modal, CnModalDecision};
+            let popup = arbitrate_cn_modal(Some(crate::screen::Screen::APRecovery), &[], &[], &[], &[]);
+            if let CnModalDecision::PauseDanger { reason, .. } = popup {
+                return Err(reason);
+            }
+        }
         Ok(observation)
     }
     async fn battle(
@@ -233,7 +243,8 @@ impl Port for Simulation {
                 .actual
                 .get_mut(&self.saved.workflow.current_quest_id.unwrap())
                 .unwrap();
-            assert_eq!(q.ap, 0);
+            assert!(self.saved.workflow.allow_natural_ap || q.ap == 0);
+            self.ap -= q.ap;
             assert!(q.progress < q.total);
             q.progress += 1;
             if q.progress == q.total {
@@ -316,6 +327,60 @@ fn effective_verification_matrix_includes_real_free_story_and_farming_configs() 
             }
         }
     }
+}
+
+#[tokio::test]
+async fn natural_ap_is_opt_in_and_checks_the_live_price() {
+    let mut sim = Simulation::new(1);
+    let mut legacy = serde_json::to_value(&sim.saved.workflow).unwrap();
+    legacy.as_object_mut().unwrap().remove("allowNaturalAp");
+    assert!(
+        !serde_json::from_value::<super::ChapterClearWorkflow>(legacy)
+            .unwrap()
+            .allow_natural_ap
+    );
+    for q in sim.actual.values_mut() {
+        q.ap = 20;
+    }
+    sim.saved.workflow.allow_natural_ap = true;
+    sim.execute().await;
+    assert_eq!((sim.battle_calls, sim.ap, sim.apples), (2, 60, 3));
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+    let mut changed = Simulation::new(1);
+    changed.saved.workflow.allow_natural_ap = true;
+    changed.entered_ap = Some(19);
+    changed.execute().await;
+    assert_eq!(changed.battle_calls, 0);
+}
+
+#[tokio::test]
+async fn natural_ap_pauses_on_recovery_and_keeps_the_policy_across_reload() {
+    let mut sim = Simulation::new(1);
+    sim.saved.workflow.allow_natural_ap = true;
+    sim.actual.values_mut().next().unwrap().ap = 20;
+    sim.ap = 25;
+    sim.execute().await;
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+    assert!(sim.saved.workflow.message.contains("AP 恢复"));
+    assert_eq!(
+        (
+            sim.battle_calls,
+            sim.ap,
+            sim.apples,
+            sim.quartz,
+            sim.teapots,
+            sim.storm_pods
+        ),
+        (1, 5, 3, 12, 4, 6)
+    );
+    sim.reload();
+    assert!(sim.saved.workflow.allow_natural_ap);
+    assert!(!sim.saved.workflow.can_safe_retreat_zero_ap);
+    sim.ap = 20;
+    sim.resume();
+    sim.execute().await;
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+    assert_eq!((sim.battle_calls, sim.ap, sim.apples), (2, 0, 3));
 }
 
 #[tokio::test]
@@ -944,6 +1009,7 @@ mod story_mode_tests {
         last_battle_config: Option<RunConfig>,
         chapter_header: String,
         point_gate_text: String,
+        map_action: Option<crate::screen::StoryMapAction>,
         relocated_headers: Vec<String>,
         observed_route_free_support: Vec<bool>,
         observed_battle_free_support: Vec<bool>,
@@ -989,6 +1055,7 @@ mod story_mode_tests {
                 last_battle_config: None,
                 chapter_header: String::new(),
                 point_gate_text: String::new(),
+                map_action: None,
                 relocated_headers: Vec::new(),
                 observed_route_free_support: Vec::new(),
                 observed_battle_free_support: Vec::new(),
@@ -1002,6 +1069,7 @@ mod story_mode_tests {
                 at_bottom: true,
                 chapter_header: self.chapter_header.clone(),
                 point_gate_text: self.point_gate_text.clone(),
+                map_action: self.map_action.clone(),
             }
         }
     }
@@ -1021,6 +1089,16 @@ mod story_mode_tests {
             } else {
                 Ok(StoryStartupCheck::Clear)
             }
+        }
+        async fn advance_map(
+            &mut self,
+            _: &crate::screen::StoryMapAction,
+        ) -> Result<StoryQuestListView, String> {
+            self.taps += 1;
+            self.map_action = None;
+            self.point_gate_text.clear();
+            self.rows = self.relocated_batches.remove(0);
+            Ok(self.view())
         }
         async fn scan_list(&mut self, _settle_rewards: bool) -> Result<StoryQuestListView, String> {
             if let Some(err) = self.inject_scan_error.clone() {
@@ -1326,6 +1404,141 @@ mod story_mode_tests {
     }
 
     #[tokio::test]
+    async fn map_actions_recheck_cost_and_only_enter_confirmed_story_rows() {
+        use super::super::story_phase::{map_target, verified_map_tap};
+        use crate::screen::{StoryMapAction, StoryMapKind};
+        for kind in [StoryMapKind::OokuRoom, StoryMapKind::SonarCell] {
+            let mut sim = StorySim::new(vec![], vec![false]);
+            if kind == StoryMapKind::SonarCell {
+                sim.point_gate_text = "虚数探查点数达8,000以上后开放".into();
+            }
+            let action = StoryMapAction {
+                kind,
+                label: "房间".into(),
+                tap: Some(Point::new(0.41, 0.35)),
+                ap: Some(0),
+                no_item_cost: true,
+            };
+            sim.map_action = Some(action.clone());
+            let mut fresh = sim.view();
+            assert_eq!(
+                verified_map_tap(&action, &fresh).unwrap(),
+                action.tap.unwrap()
+            );
+            for (ap, no_items) in [(None, true), (Some(1), true), (Some(0), false)] {
+                fresh.map_action = Some(StoryMapAction {
+                    ap,
+                    no_item_cost: no_items,
+                    ..action.clone()
+                });
+                assert!(verified_map_tap(&action, &fresh).is_err());
+            }
+            fresh.map_action = Some(StoryMapAction {
+                kind: StoryMapKind::SonarConfirm,
+                tap: Some(Point::new(0.62, 0.75)),
+                ..action.clone()
+            });
+            assert!(map_target(&fresh, false).is_err());
+            assert!(map_target(&fresh, true).is_ok());
+            fresh.map_action.as_mut().unwrap().no_item_cost = false;
+            assert!(map_target(&fresh, true).is_err());
+            sim.relocated_batches = vec![vec![make_row("未清房间", Some(0), 0, 1, false, false)]];
+            drive_story_list(&mut sim).await.unwrap();
+            assert_eq!(sim.taps, 2);
+            assert_eq!(sim.saved.workflow.completed_quests, 1);
+        }
+        let mut sim = StorySim::new(vec![], vec![]);
+        sim.map_action = Some(StoryMapAction {
+            kind: StoryMapKind::OokuRoom,
+            label: "大奥房间".into(),
+            tap: Some(Point::new(0.4, 0.4)),
+            ap: Some(0),
+            no_item_cost: true,
+        });
+        let mut paid = make_row("御铃行灯", Some(0), 0, 1, false, false);
+        paid.item_cost = true;
+        sim.relocated_batches = vec![vec![paid]];
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!(sim.taps, 1);
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(sim.saved.workflow.message.contains("御铃行灯"));
+    }
+
+    #[test]
+    fn map_modal_hiding_the_previous_card_is_not_a_clear_receipt() {
+        use super::super::story_phase::verify_story_progress_advanced;
+        use crate::screen::{StoryMapAction, StoryMapKind};
+        let prior = make_row("未清房间", Some(0), 0, 1, false, false);
+        let mut view = StorySim::new(vec![], vec![]).view();
+        for kind in [StoryMapKind::Blocked, StoryMapKind::SonarConfirm] {
+            view.map_action = Some(StoryMapAction {
+                kind,
+                label: "待确认消耗".into(),
+                tap: None,
+                ap: None,
+                no_item_cost: false,
+            });
+            assert!(verify_story_progress_advanced(&prior, &view).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn sonar_does_not_relocate_or_claim_completion_after_an_unproven_scan() {
+        use crate::screen::{StoryMapAction, StoryMapKind};
+        let mut sim = StorySim::new(vec![], vec![]);
+        sim.point_gate_text = "虚数探查点数达8,000以上后开放".into();
+        sim.map_action = Some(StoryMapAction {
+            kind: StoryMapKind::SonarCell,
+            label: "声呐探查格".into(),
+            tap: Some(Point::new(0.4, 0.4)),
+            ap: Some(0),
+            no_item_cost: true,
+        });
+        sim.relocated_batches = vec![vec![make_row("已清", Some(0), 1, 1, false, false)]];
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!(sim.taps, 1);
+        assert_eq!(sim.auto_locate_calls, 0);
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+    }
+
+    #[test]
+    fn inro_buff_restarts_for_each_room_and_never_inherits_sonar_authority() {
+        use crate::runner::{
+            story_prebattle_support_modal_decision as decide, PrebattleSupportModalDecision as D,
+        };
+        let item = |text: &str, y: f64| crate::screen::OcrFragment {
+            text: text.into(),
+            ocr_confidence: 0.97,
+            region: crate::screen::NormRect {
+                x: 0.55,
+                y,
+                w: 0.12,
+                h: 0.04,
+            },
+        };
+        for _ in 0..2 {
+            let mut route = StoryPhaseRoute::for_chapter(true);
+            let mut rows = vec![
+                item("选择印笼技能", 0.12),
+                item("推荐", 0.39),
+                item("决定", 0.78),
+            ];
+            assert!(decide(&rows, route.support_modal_context()).is_none());
+            rows.push(item("无消耗", 0.30));
+            let d = decide(&rows, route.support_modal_context()).unwrap();
+            assert!(matches!(d, D::SelectRecommended { .. }));
+            route.advance_support_modal(d);
+            rows.push(item("已选择", 0.56));
+            assert!(matches!(
+                decide(&rows, route.support_modal_context()),
+                Some(D::Confirm(_))
+            ));
+            rows.push(item("御铃行灯", 0.44));
+            assert!(decide(&rows, route.support_modal_context()).is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn imaginary_points_pause_before_completion_or_cross_chapter_search() {
         for text in [
             "虚数探查点数：达8,000以上后开放",
@@ -1569,6 +1782,7 @@ mod story_mode_tests {
             at_bottom: true,
             chapter_header: String::new(),
             point_gate_text: String::new(),
+            map_action: None,
         };
         assert!(matches!(
             select_next_story_row(&empty, None, &[]),
@@ -1714,6 +1928,7 @@ mod story_mode_tests {
                 at_bottom: true,
                 chapter_header: String::new(),
                 point_gate_text: String::new(),
+                map_action: None,
             }
         }
     }
@@ -1826,6 +2041,7 @@ mod story_mode_tests {
                     at_bottom: true,
                     chapter_header: String::new(),
                     point_gate_text: String::new(),
+                    map_action: None,
                 }));
             }
             Ok(PhaseSegmentOutcome::Settled(self.current_view()))
@@ -2368,6 +2584,7 @@ mod story_mode_tests {
             at_bottom: true,
             chapter_header: String::new(),
             point_gate_text: String::new(),
+            map_action: None,
         };
         assert!(verify_story_progress_advanced(&base, &ambig_view).is_err());
 
@@ -2766,9 +2983,9 @@ mod free_queue_tests {
                     title: row.title.clone(),
                     spot: row.spot.clone(),
                     ap: Some(ap),
-                    progress: Some(0),
+                    progress: Some(self.progress.get(&id).copied().unwrap_or_default()),
                     total: Some(3),
-                    reward_claimed: Some(false),
+                    reward_claimed: Some(self.progress.get(&id).copied().unwrap_or_default() >= 3),
                     first_clear_crystal: Some(true),
                     evidence: format!("AP {ap}"),
                 }),
@@ -2821,9 +3038,10 @@ mod free_queue_tests {
             self.probed_ids.push(quest_id);
             self.obs_for(quest_id)
         }
-        async fn enter(&mut self, quest_id: u32) -> Result<ChapterQuestObservation, String> {
+        async fn enter(&mut self, quest_id: u32, expected_ap: u32) -> Result<ChapterQuestObservation, String> {
             let obs = self.obs_for(quest_id).map_err(NavError::into_message)?;
-            eligible(&obs)?;
+            eligible(&obs, self.saved.workflow.allow_natural_ap)?;
+            assert_eq!(obs.ap, Some(expected_ap));
             self.entered_ids.push(quest_id);
             Ok(obs)
         }
@@ -3196,6 +3414,39 @@ mod free_queue_tests {
         assert!(sim.recorded_claimed.contains(&30102));
         assert!(sim.recorded_claimed.contains(&40501));
         assert_eq!((sim.ap, sim.quartz, sim.apples, sim.teapots, sim.storm_pods), (140, 50, 10, 5, 9));
+    }
+
+    #[tokio::test]
+    async fn natural_ap_queue_runs_paid_stages_skips_claimed_and_pauses_on_unknown() {
+        let plans = vec![mk_plan(
+            405,
+            "章节",
+            &[
+                (1, "一", "甲"),
+                (2, "二", "乙"),
+                (3, "三", "丙"),
+                (4, "四", "丁"),
+                (5, "五", "戊"),
+            ],
+        )];
+        let mut sim = QueueSim::new(
+            plans,
+            BTreeMap::from([
+                (1, QuestBehavior::NonZeroAp(20)),
+                (2, QuestBehavior::NonZeroAp(21)),
+                (3, QuestBehavior::NonZeroAp(22)),
+                (4, QuestBehavior::AlreadyClaimed),
+                (5, QuestBehavior::UncertainAp),
+            ]),
+            &HashSet::new(),
+            false,
+        );
+        sim.saved.workflow.allow_natural_ap = true;
+        drive(&mut sim).await.unwrap();
+        assert_eq!(sim.entered_ids, vec![1, 1, 1, 2, 2, 2, 3, 3, 3]);
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(!sim.saved.workflow.paused_by_activity_end);
+        assert!(sim.saved.workflow.message.contains("AP"));
     }
 
     #[tokio::test]

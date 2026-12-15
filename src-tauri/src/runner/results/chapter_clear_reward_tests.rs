@@ -1043,6 +1043,18 @@ fn prebattle_support_modal_requires_zero_cost_proof_and_selection_receipt() {
         &["【强敌】攻击敌舰(虚数属性：α)"],
     ));
 
+    for label in ["是否发动印笼强化？", "是否使用印籠？"] {
+        let prompt = mk(label, 0.35, 0.40, 0.98);
+        assert_eq!(
+            classify_in_run_story_skip_yes_prompt(std::slice::from_ref(&prompt), true),
+            InRunStoryYesPrompt::Blocked,
+        );
+        assert_eq!(
+            classify_in_run_story_skip_yes_prompt(&[prompt, mk("无消耗", 0.35, 0.52, 0.99)], false),
+            InRunStoryYesPrompt::ZeroCostSupportConfirm,
+        );
+    }
+
     // B1-3: Shared `classify_in_run_story_skip_yes_prompt` enforces zero-cost proof and 0.30 danger guards.
     assert_eq!(
         classify_in_run_story_skip_yes_prompt(&[mk("是否跳过剧情？", 0.35, 0.40, 0.98)], false),

@@ -140,11 +140,11 @@ mod tests {
         tracing::subscriber::with_default(telemetry::trace_subscriber(&provider), || {
             let detect = serde_json::json!({ "cmd": "detect" });
             let mut search = SupportSearchTrace::default();
-            search.wait_for_poll(&crate::runner::clock::SystemClock, Duration::ZERO);
+            search.wait_for_poll(&crate::runner::clock::SystemClock::default(), Duration::ZERO);
             assert!(telemetry::sidecar_span(&detect).is_disabled());
 
             search.begin();
-            search.wait_for_poll(&crate::runner::clock::SystemClock, Duration::ZERO);
+            search.wait_for_poll(&crate::runner::clock::SystemClock::default(), Duration::ZERO);
             search.in_scope(|| {
                 support_phase!(
                     "support.detect_screen",
@@ -162,7 +162,7 @@ mod tests {
                 Screen::TeamConfirm
             ));
             search.finish(SearchOutcome::on_screen_exit(Screen::TeamConfirm, true));
-            search.wait_for_poll(&crate::runner::clock::SystemClock, Duration::ZERO);
+            search.wait_for_poll(&crate::runner::clock::SystemClock::default(), Duration::ZERO);
         });
 
         let spans = completed.0.lock_or_recover();

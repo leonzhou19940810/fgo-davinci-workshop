@@ -290,10 +290,14 @@ pub(crate) fn start_interlude_automation(
 
 pub(crate) enum BattleStart {
     Desktop(RunConfig),
+    Scheduled {
+        config: RunConfig,
+        snapshot: Box<crate::commands::projects::ConfigExportEntry>,
+    },
     Mcp { project_id: String },
 }
 
-fn validate_grand_lineup(config: &mut RunConfig) -> Result<(), String> {
+pub(crate) fn validate_grand_lineup(config: &mut RunConfig) -> Result<(), String> {
     let strategy = grand_strategy(config.grand_class);
     strategy.normalize_servants(&mut config.grand_servants);
     strategy.validate_servants(&config.grand_servants)

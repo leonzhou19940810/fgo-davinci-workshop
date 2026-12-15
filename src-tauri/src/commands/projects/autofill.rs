@@ -517,18 +517,42 @@ pub(super) fn bond_formation(
     project: &Project,
     snapshot: Option<&crate::chaldea_account::AccountSnapshot>,
 ) -> Result<(crate::bond_team_autofill::SolveInput, Vec<String>), String> {
+    let prepared = snapshot_formation(app, server, project, snapshot, false)?;
+    Ok((prepared.input, prepared.warnings.into_iter().collect()))
+}
+
+fn snapshot_formation(
+    app: &crate::ProfileApp,
+    server: Server,
+    project: &Project,
+    snapshot: Option<&crate::chaldea_account::AccountSnapshot>,
+    rotation: bool,
+) -> Result<Prepared, String> {
     let catalog = planner_catalog()?;
     let mut inventory = crate::packet_capture::AccountInventory::default();
     if let Some(snapshot) = snapshot {
+        if rotation {
+            inventory.cost_max = snapshot.master.cost_max.or_else(|| {
+                app.state::<Arc<HistoryStore>>()
+                    .account_inventory(&snapshot.source.capture_id, server)
+                    .ok()?
+                    .cost_max
+            });
+        }
         for card in &snapshot.cards {
+            if rotation && card.in_storage {
+                continue;
+            }
             let atlas = u64::from(card.svt_id);
-            if catalog.ces.get(&atlas).is_some_and(|ce| {
-                card.in_storage
-                    || !project.slots.iter().any(|s| {
-                        s.craft_essence_id == Some(ce.collection_no)
-                            || s.owned_grand_craft_essence_id == Some(ce.collection_no)
-                    })
-            }) {
+            if !rotation
+                && catalog.ces.get(&atlas).is_some_and(|ce| {
+                    card.in_storage
+                        || !project.slots.iter().any(|s| {
+                            s.craft_essence_id == Some(ce.collection_no)
+                                || s.owned_grand_craft_essence_id == Some(ce.collection_no)
+                        })
+                })
+            {
                 continue;
             }
             if let Ok(id) = card.instance_id.parse() {
@@ -583,5 +607,147 @@ pub(super) fn bond_formation(
             });
         }
     }
-    Ok((prepared.input, prepared.warnings.into_iter().collect()))
+    Ok(prepared)
+}
+
+pub(crate) struct RotationChoices {
+    input: crate::bond_team_autofill::SolveInput,
+    index: usize,
+    fixed_ce: bool,
+}
+
+impl RotationChoices {
+    fn prepare(
+        mut prepared: Prepared,
+        index: usize,
+        fixed_ce: bool,
+        excluded: &std::collections::BTreeSet<u32>,
+    ) -> Result<Self, String> {
+        if !prepared.blockers.is_empty() {
+            return Err(format!(
+                "自动补全换人无法核对：{}",
+                prepared.blockers.into_iter().collect::<Vec<_>>().join("、")
+            ));
+        }
+        let input = &mut prepared.input;
+        if index == input.support
+            || input
+                .slots
+                .get(index)
+                .and_then(|s| s.member.as_ref())
+                .is_none()
+        {
+            return Err("自动补全未找到当前自有从者".into());
+        }
+        // Only the live, capped seat is vacant. Other empty seats must not
+        // compete for the budget or change the solver's frontline weights.
+        input.slots[index].member = None;
+        for (i, slot) in input.slots.iter_mut().enumerate() {
+            slot.reward_open = false;
+            if i != index && i != input.support && slot.member.is_none() {
+                slot.member = Some(crate::bond_team_autofill::rules::Member {
+                    id: 0,
+                    cost: 0,
+                    class: String::new(),
+                    variant: None,
+                    traits: vec![],
+                    earning: BondState::Capped,
+                    guidance: false,
+                });
+            }
+        }
+        input
+            .members
+            .retain(|m| !excluded.contains(&m.id) && m.earning == BondState::Earning);
+        Ok(Self {
+            input: prepared.input,
+            index,
+            fixed_ce,
+        })
+    }
+
+    // Solve with every existing CE in place. Only then compare an optional
+    // manual CE change for the chosen member, never fund a swap by removing gear.
+    pub(crate) fn next(&mut self) -> Option<(u32, Option<u32>)> {
+        let mut input = self.input.clone();
+        input.copies.clear();
+        let result = solve(&input);
+        let member = result.changes.get(self.index)?.member.clone()?;
+        let id = member.id;
+        self.input.members.retain(|m| m.id != id);
+        if self.fixed_ce {
+            return Some((id, None));
+        }
+        input.slots[self.index].member = Some(member);
+        input.members.clear();
+        input.copies = self.input.copies.clone();
+        let old = input.slots[self.index].equipment.take();
+        if let Some(copy) = old {
+            input.copies.push(copy);
+        }
+        for (i, slot) in input.slots.iter_mut().enumerate() {
+            if i != self.index && i != input.support && slot.equipment.is_none() {
+                slot.equipment = Some(crate::bond_team_autofill::Copy {
+                    instance: 0,
+                    equipment: Default::default(),
+                });
+            }
+        }
+        let suggested = solve(&input);
+        let better = suggested.changes.iter().map(|s| s.after).sum::<u64>()
+            > result.changes.iter().map(|s| s.after).sum::<u64>();
+        let ce = suggested.changes[self.index]
+            .equipment
+            .as_ref()
+            .filter(|_| better)
+            .map(|c| c.equipment.id);
+        Some((id, ce))
+    }
+}
+
+pub(crate) fn rotation_choices(
+    app: &crate::ProfileApp,
+    project: &Project,
+    index: usize,
+    settings: &BondRotationSettings,
+) -> Result<RotationChoices, String> {
+    let snapshot = crate::chaldea_account::AccountStore::new(crate::paths::profile_data_dir(app))
+        .snapshot()?
+        .filter(|s| s.server == Server::Cn)
+        .ok_or("请先同步或导入国服迦勒底账号快照，再按自动补全换人")?;
+    let catalog = planner_catalog()?;
+    let target = u64::from(settings.target_bond_level.unwrap_or(15));
+    let excluded = snapshot
+        .collections
+        .iter()
+        .filter(|row| row.bond_level.is_some_and(|l| l >= target))
+        .filter_map(|row| {
+            catalog
+                .servants
+                .get(&u64::from(row.svt_id))
+                .map(|s| s.collection_no)
+        })
+        .collect();
+    let prepared = snapshot_formation(app, Server::Cn, project, Some(&snapshot), true)?;
+    RotationChoices::prepare(
+        prepared,
+        index,
+        settings
+            .fixed_ce_slot_ids
+            .contains(&project.slots[index].id),
+        &excluded,
+    )
+}
+
+pub(crate) fn rotation_ce_name(id: u32) -> String {
+    planner_catalog()
+        .ok()
+        .and_then(|c| {
+            c.ces
+                .values()
+                .find(|ce| ce.collection_no == id)
+                .map(|ce| ce.display_name(Server::Cn).to_owned())
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("#{id}"))
 }

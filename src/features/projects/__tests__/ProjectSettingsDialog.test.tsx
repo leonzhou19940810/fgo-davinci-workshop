@@ -90,7 +90,7 @@ describe("ProjectSettingsDialog", () => {
     await userEvent.setup().click(await screen.findByRole("button", { name: "阈值设置" }));
     expect(screen.queryByRole("slider")).not.toBeInTheDocument();
     expect(screen.queryByText("当前队伍：项目甲")).not.toBeInTheDocument();
-    expect(screen.getByText("低数值更容易命中，高数值更不容易误选；默认 0.71")).toBeInTheDocument();
+    expect(screen.getByText(/默认 0.71。浅色.*仅限满破/)).toBeInTheDocument();
     expect(
       screen.getByRole("spinbutton", { name: "助战礼装匹配阈值数值" })
     ).toHaveValue(0.71);
@@ -114,10 +114,10 @@ describe("ProjectSettingsDialog", () => {
       name: "助战礼装匹配阈值数值",
     });
     await user.clear(input);
-    await user.type(input, "0.66");
+    await user.type(input, "0.55");
 
     await waitFor(() => {
-      expect(saveThreshold).toHaveBeenCalledWith(project.id, "supportCeThreshold", 0.66);
+      expect(saveThreshold).toHaveBeenCalledWith(project.id, "supportCeThreshold", 0.55);
       expect(onUpdateProject).not.toHaveBeenCalled();
     });
     expect(await screen.findByText("已保存")).toBeInTheDocument();

@@ -511,9 +511,19 @@
 .bond-recommendation-controls label, .bond-match-label {
   white-space: nowrap;
 }
+.servant-face-stack {
+  display: grid;
+  justify-items: center;
+  gap: 2px;
+  flex: none;
+}
 .bond-match-label {
-  padding-inline: 5px;
-  border-radius: 3px;
-  background: var(--accent-a3);
-  color: var(--accent-11);
+  padding-inline: 2px;
+  border-radius: var(--radius-1);
+  background: var(--accent-12);
+  color: var(--accent-1);
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }

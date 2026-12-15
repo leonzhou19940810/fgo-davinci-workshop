@@ -4,7 +4,7 @@ use super::readings::{
     evaluate_banner_clear_status, fallback_archive_for, is_bottom_left_map_hud,
     is_bottom_right_map_hud, is_lb7_map, is_main_interlude_archive, is_map_hud_zone,
     lb7_layer_tab_point, lb7_preferred_layer, map_drag_scaled, map_geometry_trust,
-    map_spots_confirm_chapter, spot_label, spot_name_has_distinct_coords, spot_point,
+    listing_spot_matches, map_spots_confirm_chapter, spot_label, spot_name_has_distinct_coords,
     spot_point_disambiguated, unique_label, world_header, BannerClearVerdict,
     ARCHIVE_MAIN_INTERLUDE,
 };
@@ -189,19 +189,17 @@ impl ListingRoute {
             return Err("未能读清当前章节，请待画面稳定后重新定位".into());
         }
         if let Some(close) = unique_label(buttons, "关闭") {
-            if !spot_name_has_distinct_coords(map, target_names)
-                && spot_point(locations, target_names).is_some()
-            {
-                return Ok(ListingAction::Read);
-            }
-            let known_names: Vec<_> = map
-                .spots
-                .iter()
-                .flat_map(|s| std::iter::once(s.name.clone()).chain(s.aliases.iter().cloned()))
-                .collect();
-            if spot_point(locations, &known_names).is_some() {
+            if let Some(target) = listing_spot_matches(locations, map, target_names) {
+                if target && !spot_name_has_distinct_coords(map, target_names) {
+                    return Ok(ListingAction::Read);
+                }
                 self.closing = true;
+                self.waits = 0;
                 return Ok(ListingAction::Close(close));
+            }
+            self.waits += 1;
+            if self.waits < 3 {
+                return Ok(ListingAction::Wait);
             }
             return Err("未能核对当前地点列表，请手动回到章节地图后重试".into());
         }
@@ -272,7 +270,7 @@ impl ChapterRoute {
             self.unchanged += 1;
             if self.unchanged >= 8 {
                 return Err(NavError::Uncertain(
-                    "章节菜单未切换，请查看蓝叠后重新定位".into(),
+                    "章节菜单未切换，请查看模拟器后重新定位".into(),
                 ));
             }
             return Ok(RouteAction::Wait);
@@ -283,7 +281,7 @@ impl ChapterRoute {
             self.missing_menu += 1;
             if self.missing_menu >= 8 {
                 return Err(NavError::Uncertain(
-                    "未能读取章节菜单，请查看蓝叠后重新定位".into(),
+                    "未能读取章节菜单，请查看模拟器后重新定位".into(),
                 ));
             }
             return Ok(RouteAction::Wait);
@@ -421,7 +419,7 @@ impl ChapterRoute {
             let reached_end = self.search_states.contains(&state);
             if !reached_end && self.scrolls >= MAX_TERMINAL_SCROLLS {
                 return Err(NavError::Uncertain(
-                    "终端列表滚动已达上限但未确认扫至尽头，请查看蓝叠后重试".into(),
+                    "终端列表滚动已达上限但未确认扫至尽头，请查看模拟器后重试".into(),
                 ));
             }
             if reached_end {
@@ -472,7 +470,7 @@ impl ChapterRoute {
                         )));
                     }
                     return Err(NavError::Uncertain(format!(
-                        "未能完整核对终端列表中的「{label}」，请查看蓝叠后重试"
+                        "未能完整核对终端列表中的「{label}」，请查看模拟器后重试"
                     )));
                 }
                 self.saw_readable_down_end = true;
@@ -498,7 +496,7 @@ impl ChapterRoute {
             self.saw_known_page = true;
             if self.back_steps >= 10 {
                 return Err(NavError::Uncertain(
-                    "连续返回后仍未回到国服终端，请检查蓝叠画面后重试".into(),
+                    "连续返回后仍未回到国服终端，请检查模拟器画面后重试".into(),
                 ));
             }
             self.back_steps += 1;
@@ -873,7 +871,7 @@ impl ListingScroll {
                     ));
                 } else {
                     return ListingScrollAction::Uncertain(format!(
-                        "未能完整核对「{spot}」列表中的「{title}」，请核对蓝叠后重试"
+                        "未能完整核对「{spot}」列表中的「{title}」，请核对模拟器后重试"
                     ));
                 }
             }
@@ -883,7 +881,7 @@ impl ListingScroll {
         }
         if self.swipes >= Self::MAX_SWIPES {
             return ListingScrollAction::Uncertain(format!(
-                "扫描「{spot}」列表已达上限，未能确认「{title}」是否开放，请核对蓝叠后重试"
+                "扫描「{spot}」列表已达上限，未能确认「{title}」是否开放，请核对模拟器后重试"
             ));
         }
         self.swipes += 1;

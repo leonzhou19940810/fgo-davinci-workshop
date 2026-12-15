@@ -619,11 +619,12 @@ function App({
                 chapterClear={activeProject ? {
                   teamName: activeProject.name,
                   supportPinned: activeProject.supportServantId != null,
-                  start: async (chapterId) => invoke<ChapterClearWorkflow>("start_cn_chapter_clear_workflow", { config: await loadFreshChapterConfig(), chapterId }),
+                  start: async (chapterId, allowNaturalAp) => invoke<ChapterClearWorkflow>("start_cn_chapter_clear_workflow", { config: await loadFreshChapterConfig(), chapterId, allowNaturalAp }),
                   startQueue: async (options) => invoke<ChapterClearWorkflow>("start_cn_chapter_clear_queue_workflow", {
                     config: await loadFreshChapterConfig(),
                     chapterIds: options.chapterIds,
                     ignoreLedger: options.ignoreLedger ?? false,
+                    allowNaturalAp: options.allowNaturalAp,
                   }),
                   startStoryList: async (options) => invoke<ChapterClearWorkflow>("start_cn_story_list_workflow", {
                     config: await loadFreshChapterConfig(),

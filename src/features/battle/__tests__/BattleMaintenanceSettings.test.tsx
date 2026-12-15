@@ -222,3 +222,28 @@ it("passes only the selected ID and never writes back an ineligible selection", 
   expect(update).not.toHaveBeenCalled();
   expect(settings.rotation.slots[0].candidates).toEqual([2, 3]);
 });
+
+it("persists independent autofill pins without discarding the manual queue", async () => {
+  settings.rotation.enabled = true;
+  const user = userEvent.setup();
+  render();
+  const toggle = await screen.findByRole("switch", {name:"非固定位按自动补全换人"});
+  expect(toggle).not.toBeChecked();
+  await user.click(toggle);
+  await user.click(await screen.findByRole("checkbox", {name:"固定从者"}));
+  await user.click(screen.getByRole("checkbox", {name:"固定礼装"}));
+  expect(settings.rotation).toMatchObject({autoFill: true, fixedSlotIds:["s5"], fixedCeSlotIds:["s5"], slots:[{slotId:"s5", candidates:[2,3]}]});
+  expect(screen.getByText(/只自动换从者/)).toBeVisible();
+});
+
+it("keeps 15-bond replacements separate from dreamfire authority", async () => {
+  settings.autoDreamfire.enabled = true;
+  const user = userEvent.setup();
+  render();
+  await user.click(await screen.findByRole("combobox", {name:"添加 15 绊候补"}));
+  await user.click(screen.getByRole("option", {name:/候补2/}));
+  expect(settings.autoDreamfire.replacements).toEqual([2]);
+  expect(settings.autoDreamfire.whitelistServantIds).toEqual([]);
+  await user.click(screen.getByRole("button", {name:"移除接替候补2"}));
+  expect(settings.autoDreamfire.replacements).toEqual([]);
+});

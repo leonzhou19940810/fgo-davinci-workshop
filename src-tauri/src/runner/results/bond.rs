@@ -1,6 +1,12 @@
 //! Bond result stop policy, readings and screenshots.
 
 use super::*;
+use crate::commands::automation::cn_battle_maintenance::BondHandling;
+use crate::runner::maintenance::needs_bond_name;
+
+#[cfg(test)]
+#[path = "bond_tests.rs"]
+mod tests;
 
 pub(crate) fn bond_result_stop_action(
     is_level_up_overlay: bool,
@@ -77,135 +83,14 @@ impl Runner {
             // Always read and log the level. Previously this was only called
             // for the max-level stop setting, leaving ordinary level-up
             // overlays unobserved and unlogged.
-            let read = match self
-                .sidecar()
-                .read_bond_level_up(None, false)
-                .recoverable()?
-            {
-                Ok(result) if result.ok => Some(result),
-                Ok(result) => {
-                    let reason = result.reason.unwrap_or_else(|| "未知原因".into());
-                    self.emit_warn(
-                        "BattleResultBond",
-                        &format!("牵绊等级读取失败，继续结算流程: {reason}"),
-                    );
-                    None
-                }
-                Err(err) => {
-                    self.emit_warn(
-                        "BattleResultBond",
-                        &format!("牵绊等级读取失败，继续结算流程: {err}"),
-                    );
-                    None
-                }
-            };
-            use crate::commands::automation::cn_battle_maintenance::BondHandling;
+            let read =
+                self.read_bond_reward(|runner| runner.sidecar().read_bond_level_up(None, false))?;
             let handling = read.as_ref().map_or(Ok(BondHandling::Ordinary), |r| {
                 self.maintenance_bond_handling(r)
             });
-            let handled_by_rotation = matches!(handling, Ok(BondHandling::Rotate));
-            if let (Some(read), Ok(BondHandling::Dreamfire(id))) = (&read, &handling) {
-                self.completed_mission_runs = self.completed_mission_runs.saturating_add(1);
-                self.emit_run_progress();
-                if self.is_cancelled() || self.should_stop_after_current() {
-                    self.transition_lifecycle(RunnerLifecycleEvent::Finished);
-                    return Ok(());
-                }
-                match crate::commands::automation::cn_bond_workflow::capture_auto_bond_stop(
-                    self.app(),
-                    &self.config,
-                    self.completed_mission_runs,
-                    read,
-                    self.bond_route.clone(),
-                    &self.ap_recovery_usage,
-                    *id,
-                ) {
-                    Ok(()) => {
-                        self.emit(
-                            "BattleResultBond",
-                            "已命中自动梦火白名单，结束本段战斗后核对预览",
-                        );
-                        self.transition_lifecycle(RunnerLifecycleEvent::Finished);
-                    }
-                    Err(error) => self.fail_action("BattleResultBond", "保存自动梦火任务", error),
-                }
+            if self.apply_bond_result(read.as_ref(), handling) {
                 return Ok(());
             }
-            if let Err(error) = handling {
-                self.completed_mission_runs = self.completed_mission_runs.saturating_add(1);
-                self.emit_run_progress();
-                self.fail_action("BattleResultBond", "核对满绊从者", error);
-                return Ok(());
-            }
-            self.maintenance_rotation_due |= handled_by_rotation;
-            match bond_result_stop_action(
-                is_level_up_overlay,
-                read.as_ref(),
-                self.config.stop_on_bond_level_up && !handled_by_rotation,
-                self.config.stop_on_bond_max_level && !handled_by_rotation,
-            ) {
-                BondResultStopAction::StopOnLevelUp => {
-                    let level = read
-                        .as_ref()
-                        .and_then(|result| result.bond_level_after)
-                        .map(|level| format!("至 {level}"))
-                        .unwrap_or_default();
-                    self.emit(
-                        "BattleResultBond",
-                        &format!("检测到牵绊等级提升{level}，自动停止"),
-                    );
-                    self.transition_lifecycle(RunnerLifecycleEvent::Finished);
-                    return Ok(());
-                }
-                BondResultStopAction::StopOnMaxLevel => {
-                    let level = read
-                        .as_ref()
-                        .and_then(|result| result.bond_level_after)
-                        .unwrap_or(10);
-                    let name = read
-                        .as_ref()
-                        .and_then(|r| r.servant_name_matched.as_deref())
-                        .unwrap_or("从者");
-                    let next = if level < 15 && self.server == Server::Cn {
-                        "可从达·芬奇工房主页打开「梦火」，核对可开放的从者与所需道具"
-                    } else if level < 15 {
-                        "请在游戏内核对羁绊上限，再决定是否使用梦火或换人"
-                    } else {
-                        "可调整队伍后重新出击"
-                    };
-                    self.emit(
-                        "BattleResultBond",
-                        &format!("{name}牵绊升至 {level}，已停止连战。{next}"),
-                    );
-                    if self.server == Server::Cn && level < 15 {
-                        if let Some(read) = read.as_ref() {
-                            if let Err(error) =
-                                crate::commands::automation::cn_bond_workflow::capture_bond_stop(
-                                    self.app(),
-                                    &self.config,
-                                    self.completed_mission_runs.saturating_add(1),
-                                    read,
-                                    self.bond_route.clone(),
-                                    &self.ap_recovery_usage,
-                                )
-                            {
-                                self.emit_warn(
-                                    "BattleResultBond",
-                                    &format!("梦火续刷记录未保存：{error}"),
-                                );
-                            }
-                        }
-                    }
-                    if self.config.maintenance_id.is_some() {
-                        self.completed_mission_runs = self.completed_mission_runs.saturating_add(1);
-                        self.emit_run_progress();
-                    }
-                    self.transition_lifecycle(RunnerLifecycleEvent::Finished);
-                    return Ok(());
-                }
-                BondResultStopAction::Continue => {}
-            }
-
             if let Some(level) = read.and_then(|result| result.bond_level_after) {
                 self.emit(
                     "BattleResultBond",
@@ -229,6 +114,166 @@ impl Runner {
             BATTLE_RESULT_TAP_TIMEOUT,
         )?;
         Ok(())
+    }
+
+    fn read_bond_reward(
+        &mut self,
+        mut read: impl FnMut(&mut Self) -> crate::runner::io::Reading<BondLevelUpReadResult>,
+    ) -> AutomationResult<Option<BondLevelUpReadResult>> {
+        let first = match read(self).recoverable()? {
+            Ok(result) if result.ok => result,
+            other => {
+                let reason = match other {
+                    Ok(result) => result.reason.unwrap_or_else(|| "未知原因".into()),
+                    Err(err) => err.to_string(),
+                };
+                self.emit_warn(
+                    "BattleResultBond",
+                    &format!("牵绊等级读取失败，继续结算流程: {reason}"),
+                );
+                return Ok(None);
+            }
+        };
+        if needs_bond_name(self.server, &self.config, &first) {
+            // The coin row is revealed after the level. Keep the original level
+            // if another frame loses its anchor or shows a different upgrade.
+            for _ in 0..2 {
+                self.clock.sleep(BATTLE_RESULT_TAP_INTERVAL);
+                if self.is_cancelled() {
+                    break;
+                }
+                if let Ok(next) = read(self).recoverable()? {
+                    if next.ok
+                        && next.bond_level_after == first.bond_level_after
+                        && next
+                            .servant_name_matched
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        return Ok(Some(next));
+                    }
+                }
+            }
+        }
+        Ok(Some(first))
+    }
+
+    /// Returns true if the segment ended on this overlay.
+    fn apply_bond_result(
+        &mut self,
+        read: Option<&BondLevelUpReadResult>,
+        handling: Result<BondHandling, String>,
+    ) -> bool {
+        let handled_by_rotation = matches!(handling, Ok(BondHandling::Rotate));
+        if let (Some(read), Ok(BondHandling::Dreamfire(id))) = (read, &handling) {
+            self.completed_mission_runs = self.completed_mission_runs.saturating_add(1);
+            self.emit_run_progress();
+            if self.is_cancelled() || self.should_stop_after_current() {
+                self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+                return true;
+            }
+            match crate::commands::automation::cn_bond_workflow::capture_auto_bond_stop(
+                self.app(),
+                &self.config,
+                self.completed_mission_runs,
+                read,
+                self.bond_route.clone(),
+                &self.ap_recovery_usage,
+                *id,
+            ) {
+                Ok(()) => {
+                    self.emit(
+                        "BattleResultBond",
+                        "已命中自动梦火白名单，结束本段战斗后核对预览",
+                    );
+                    self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+                }
+                Err(error) => self.fail_action("BattleResultBond", "保存自动梦火任务", error),
+            }
+            return true;
+        }
+        if let Err(error) = handling {
+            self.completed_mission_runs = self.completed_mission_runs.saturating_add(1);
+            self.emit_run_progress();
+            self.fail_action("BattleResultBond", "核对满绊从者", error);
+            return true;
+        }
+        // An unidentified upgrade never overrides either configured stop rule.
+        match bond_result_stop_action(
+            true,
+            read,
+            self.config.stop_on_bond_level_up && !handled_by_rotation,
+            self.config.stop_on_bond_max_level && !handled_by_rotation,
+        ) {
+            BondResultStopAction::StopOnLevelUp => {
+                let level = read
+                    .and_then(|result| result.bond_level_after)
+                    .map(|level| format!("至 {level}"))
+                    .unwrap_or_default();
+                self.emit(
+                    "BattleResultBond",
+                    &format!("检测到牵绊等级提升{level}，自动停止"),
+                );
+            }
+            BondResultStopAction::StopOnMaxLevel => {
+                let level = read
+                    .and_then(|result| result.bond_level_after)
+                    .unwrap_or(10);
+                let name = read
+                    .and_then(|r| r.servant_name_matched.as_deref())
+                    .unwrap_or("从者");
+                let next = if level < 15 && self.server == Server::Cn {
+                    "可从达·芬奇工房主页打开「梦火」，核对可开放的从者与所需道具"
+                } else if level < 15 {
+                    "请在游戏内核对羁绊上限，再决定是否使用梦火或换人"
+                } else {
+                    "可调整队伍后重新出击"
+                };
+                self.emit(
+                    "BattleResultBond",
+                    &format!("{name}牵绊升至 {level}，已停止连战。{next}"),
+                );
+                if self.server == Server::Cn && level < 15 {
+                    if let (Some(read), Some(app)) = (read, self.io.app()) {
+                        if let Err(error) =
+                            crate::commands::automation::cn_bond_workflow::capture_bond_stop(
+                                app,
+                                &self.config,
+                                self.completed_mission_runs.saturating_add(1),
+                                read,
+                                self.bond_route.clone(),
+                                &self.ap_recovery_usage,
+                            )
+                        {
+                            self.emit_warn(
+                                "BattleResultBond",
+                                &format!("梦火续刷记录未保存：{error}"),
+                            );
+                        }
+                    }
+                }
+            }
+            BondResultStopAction::Continue => {
+                if self.may_repeat_after(self.completed_mission_runs.saturating_add(1)) {
+                    let recheck = matches!(handling, Ok(BondHandling::RecheckTeam));
+                    self.maintenance_rotation_due |= handled_by_rotation || recheck;
+                    if recheck {
+                        self.emit_warn(
+                            "BattleResultBond",
+                            "未读到升级从者姓名，结算后返回编队核对羁绊",
+                        );
+                    }
+                }
+                return false;
+            }
+        }
+
+        if self.config.maintenance_id.is_some() {
+            self.completed_mission_runs = self.completed_mission_runs.saturating_add(1);
+            self.emit_run_progress();
+        }
+        self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+        true
     }
 
     pub(super) fn capture_bond_level_up_screenshot(&mut self) -> AutomationResult<PathBuf> {

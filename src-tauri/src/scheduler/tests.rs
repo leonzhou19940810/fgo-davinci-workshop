@@ -5,7 +5,7 @@ use super::engine::{
 };
 use super::model::{
     ScheduledTaskKind, SchedulerPhase, SchedulerPolicy, SchedulerState, TaskStatus,
-    TerminalHudSnapshot, SECONDS_PER_AP,
+    TerminalHudSnapshot, HUD_FRESHNESS_SECS, SECONDS_PER_AP,
 };
 use crate::screen::TerminalHudReading;
 
@@ -101,7 +101,7 @@ fn simulated_alas_four_hour_cycle_clears_pods_sleeps_on_ap_and_fills_idle_with_z
 
     // Step 1: No HUD yet -> scheduler picks TerminalHudCheck first.
     assert_eq!(
-        pick_next_decision(&state, now),
+        pick_next_decision(&state, now, None),
         SchedulerDecision::RunNow {
             task_id: "terminal_hud_check".into(),
             manual: false
@@ -120,7 +120,7 @@ fn simulated_alas_four_hour_cycle_clears_pods_sleeps_on_ap_and_fills_idle_with_z
 
     // Step 2: Priority 20 StormPodClear runs (3 runs × 40 AP = 120 AP -> leaves 29 AP, 0 pods).
     assert_eq!(
-        pick_next_decision(&state, now),
+        pick_next_decision(&state, now, None),
         SchedulerDecision::RunNow {
             task_id: "storm_pod_clear".into(),
             manual: false
@@ -147,7 +147,7 @@ fn simulated_alas_four_hour_cycle_clears_pods_sleeps_on_ap_and_fills_idle_with_z
         }
     );
     assert_eq!(
-        pick_next_decision(&state, now),
+        pick_next_decision(&state, now, None),
         SchedulerDecision::RunNow {
             task_id: "zero_ap_chapter_clear".into(),
             manual: false
@@ -164,7 +164,7 @@ fn simulated_alas_four_hour_cycle_clears_pods_sleeps_on_ap_and_fills_idle_with_z
     );
 
     // Step 4: All 0 AP tasks done, AP still 29 -> scheduler sleeps cleanly until next HUD/AP wake!
-    let sleep_decision = pick_next_decision(&state, now);
+    let sleep_decision = pick_next_decision(&state, now, None);
     assert!(matches!(sleep_decision, SchedulerDecision::SleepUntil { .. }));
 
     // Step 5: Advance clock by 60 minutes (natural AP 29 -> 41 AP), refresh HUD -> NaturalApFarm runs!
@@ -180,7 +180,7 @@ fn simulated_alas_four_hour_cycle_clears_pods_sleeps_on_ap_and_fills_idle_with_z
         now,
     );
     assert_eq!(
-        pick_next_decision(&state, now),
+        pick_next_decision(&state, now, None),
         SchedulerDecision::RunNow {
             task_id: "natural_ap_farm".into(),
             manual: false
@@ -208,7 +208,7 @@ fn manual_jump_overrides_sleep_and_circuit_breakers_isolate_or_halt_safely() {
         .unwrap();
     summon.manual_run_requested = true;
     assert_eq!(
-        pick_next_decision(&state, now),
+        pick_next_decision(&state, now, None),
         SchedulerDecision::RunNow {
             task_id: "daily_friend_summon".into(),
             manual: true
@@ -247,7 +247,7 @@ fn manual_jump_overrides_sleep_and_circuit_breakers_isolate_or_halt_safely() {
     );
     assert_eq!(state.phase, SchedulerPhase::CircuitBroken);
     assert!(matches!(
-        pick_next_decision(&state, now + 30),
+        pick_next_decision(&state, now + 30, None),
         SchedulerDecision::CircuitBroken(_)
     ));
 
@@ -443,4 +443,690 @@ fn free_queue_readiness_resume_matching_and_activity_end_defer_without_breaker()
     assert_eq!(entry.consecutive_failures, 0);
     assert_eq!(sched.consecutive_global_failures, 0);
     assert_ne!(sched.phase, SchedulerPhase::CircuitBroken);
+}
+
+fn pod_task(activity_storm_pods: Option<u32>) -> super::model::ScheduledTaskEntry {
+    let mut task = super::model::default_tasks()
+        .into_iter()
+        .find(|task| task.kind == ScheduledTaskKind::StormPodClear)
+        .unwrap();
+    task.enabled = true;
+    task.config.project_id = Some("caster".into());
+    task.config.quest_id = Some(700);
+    task.config.activity_storm_pods = activity_storm_pods;
+    task.config.min_storm_pods = activity_storm_pods.unwrap_or(1);
+    task
+}
+
+#[test]
+fn p20_alone_accepts_grand_teams_and_never_inherits_resource_spending_or_navigation() {
+    use super::runtime::build_scheduled_battle_config;
+
+    let project: crate::Project = serde_json::from_value(serde_json::json!({
+        "id": "caster", "name": "术冠", "advancedMode": true,
+        "grandClass": "caster", "supportGrandMode": true,
+        "grandServants": [{"slotIndex": 0, "servantId": 42}],
+        "useTeapot": true, "useStormPod": true, "repeatMode": "infinite",
+        "apRecoveryItems": ["gold", "silver", "bronze", "copper", "rainbow"],
+        "stormPodRestock": {"enabled": true, "maxPurchases": 3, "maxManaPrisms": 300},
+        "bondRotation": {"enabled": true}, "autoDreamfire": {"enabled": true},
+        "activityQuest": {"questId": 999, "ap": 40, "stormPods": 1}
+    }))
+    .unwrap();
+    for cost in [Some(0), Some(1), None] {
+        let task = pod_task(cost);
+        let config = build_scheduled_battle_config(&project, &task, 3, false).unwrap();
+        assert!(config.scheduler_zero_spend);
+        assert_eq!(config.grand_class, crate::GrandClass::Caster);
+        assert_eq!(config.grand_servants[0].servant_id, Some(42));
+        assert!(config.support_grand_mode);
+        assert_eq!(config.max_mission_runs, Some(3));
+        assert!(config.repeat_mission);
+        assert!(config.ap_recovery_items.is_empty());
+        assert_eq!(config.use_storm_pod, cost.is_none());
+        assert!(!config.use_teapot);
+        assert!(config.storm_pod_restock.is_none() && config.bond_rotation.is_none());
+        assert!(config.auto_dreamfire.is_none() && config.maintenance_id.is_none());
+        assert!(config.activity_quest.is_none());
+        assert!(config.rank_up_quest.is_none() && config.interlude.is_none());
+        assert!(!config.chapter_clear && !config.story_clear && !config.story_support_only);
+    }
+    for kind in [
+        ScheduledTaskKind::NaturalApFarm,
+        ScheduledTaskKind::ZeroApChapterClear,
+    ] {
+        let mut task = pod_task(Some(1));
+        task.kind = kind;
+        assert!(build_scheduled_battle_config(&project, &task, 1, false).is_err());
+        let ordinary =
+            crate::commands::projects::new_project("普通".into(), false, crate::GrandClass::Saber);
+        let config = build_scheduled_battle_config(&ordinary, &task, 1, false).unwrap();
+        assert!(!config.repeat_mission && !config.use_storm_pod);
+        assert_eq!(task.battle_route(), super::model::BattleRoute::Chapter);
+    }
+}
+
+#[test]
+fn old_scheduler_json_stays_on_chapter_route_and_zero_pod_activity_round_trips() {
+    use super::model::BattleRoute;
+    let mut state: SchedulerState = serde_json::from_value(serde_json::json!({
+        "tasks": [{
+            "id": "storm_pod_clear", "kind": "stormPodClear", "title": "清罐",
+            "description": "", "enabled": true, "priority": 20, "resumePolicy": "restart",
+            "config": {"projectId": "caster", "questId": 93040401, "minStormPods": 3}
+        }]
+    }))
+    .unwrap();
+    state.normalize();
+    let task = state
+        .tasks
+        .iter_mut()
+        .find(|t| t.id == "storm_pod_clear")
+        .unwrap();
+    assert_eq!(task.battle_route(), BattleRoute::Chapter);
+    assert_eq!(task.pods_per_run(), 1);
+    for storm_pods in [0, 1] {
+        task.config.activity_storm_pods = Some(storm_pods);
+        let wire = serde_json::to_value(&task).unwrap();
+        assert_eq!(wire["config"]["activityStormPods"], storm_pods);
+        let saved: super::model::ScheduledTaskEntry = serde_json::from_value(wire).unwrap();
+        assert_eq!(saved.battle_route(), BattleRoute::Activity { storm_pods });
+        assert_eq!(saved.pods_per_run(), storm_pods);
+    }
+}
+
+#[test]
+fn zero_pod_activity_uses_only_ap_for_dispatch_repeats_and_sleep() {
+    use super::runtime::{finish_pod_runs, plan_pod_runs, BattleResult};
+    let now = 1_796_700_000;
+    let mut task = pod_task(Some(0));
+    task.config.min_storm_pods = 3; // A stale threshold cannot turn a free entry into a paid one.
+    task.config.ap_cost = 20;
+    task.config.min_ap_to_start = 20;
+    for pods in [None, Some(0), Some(2)] {
+        let hud = make_hud(now, 65, 149, pods);
+        let mut state = SchedulerState {
+            tasks: vec![task.clone()],
+            hud: Some(hud.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            pick_next_decision(&state, now, None),
+            SchedulerDecision::RunNow {
+                task_id: task.id.clone(),
+                manual: false,
+            }
+        );
+        assert_eq!(plan_pod_runs(&task, 65, pods, now), Ok(3));
+        assert_eq!(plan_pod_runs(&task, 149, pods, now), Ok(3));
+        let (outcome, updated) = finish_pod_runs(
+            &task,
+            &hud,
+            65,
+            BattleResult {
+                completed: 3,
+                ap_cost: 20,
+                pods_per_run: 0,
+            },
+            now,
+        );
+        assert_eq!(updated.ap_current, Some(5));
+        assert_eq!(updated.storm_pods, pods);
+        let wake = now + 15 * SECONDS_PER_AP;
+        assert!(
+            matches!(outcome, TaskOutcome::Succeeded { next_run_at: Some(t), .. } if t == wake)
+        );
+        state.hud = Some(updated);
+        assert!(
+            matches!(pick_next_decision(&state, now, None), SchedulerDecision::SleepUntil { wake_at, .. } if wake_at == wake)
+        );
+        assert!(
+            matches!(plan_pod_runs(&task, 5, pods, now), Err(TaskOutcome::Deferred { wake_at, .. }) if wake_at == wake)
+        );
+    }
+}
+
+#[test]
+fn permanent_grand_and_chapter_runs_consume_one_pod_and_wait_for_reset() {
+    use super::runtime::{finish_pod_runs, plan_pod_runs, BattleResult};
+    let now = 1_796_700_000;
+    for task in [pod_task(Some(1)), pod_task(None)] {
+        let hud = make_hud(now, 149, 149, Some(2));
+        assert_eq!(plan_pod_runs(&task, 149, Some(2), now), Ok(2));
+        assert_eq!(plan_pod_runs(&task, 45, Some(2), now), Ok(1));
+        let (outcome, updated) = finish_pod_runs(
+            &task,
+            &hud,
+            149,
+            BattleResult {
+                completed: 2,
+                ap_cost: 40,
+                pods_per_run: 1,
+            },
+            now,
+        );
+        assert_eq!(updated.ap_current, Some(69));
+        assert_eq!(updated.storm_pods, Some(0));
+        let reset = next_cn_daily_reset(now);
+        assert!(
+            matches!(outcome, TaskOutcome::Succeeded { next_run_at: Some(t), .. } if t == reset)
+        );
+        assert!(
+            matches!(plan_pod_runs(&task, 149, Some(0), now), Err(TaskOutcome::Deferred { wake_at, .. }) if wake_at == reset)
+        );
+        assert!(
+            matches!(plan_pod_runs(&task, 149, None, now), Err(TaskOutcome::Deferred { wake_at, .. }) if wake_at == now + HUD_FRESHNESS_SECS + 1)
+        );
+        let state = SchedulerState {
+            tasks: vec![task],
+            hud: Some(updated),
+            ..Default::default()
+        };
+        assert!(
+            matches!(pick_next_decision(&state, now, None), SchedulerDecision::SleepUntil { wake_at, .. } if wake_at == reset)
+        );
+    }
+}
+
+#[test]
+fn discounted_activity_updates_hud_at_the_entered_price_without_raising_the_saved_limit() {
+    use super::runtime::{finish_pod_runs, BattleResult};
+    let now = 1_796_700_000;
+    let task = pod_task(Some(1));
+    let hud = make_hud(now, 100, 149, Some(3));
+    for pods_per_run in [0, 1] {
+        let (_, updated) = finish_pod_runs(
+            &task,
+            &hud,
+            100,
+            BattleResult {
+                completed: 2,
+                ap_cost: 20,
+                pods_per_run,
+            },
+            now,
+        );
+        assert_eq!(updated.ap_current, Some(60));
+        assert_eq!(updated.storm_pods, Some(3 - 2 * pods_per_run));
+        assert_eq!(
+            (task.config.ap_cost, task.config.activity_storm_pods),
+            (40, Some(1))
+        );
+    }
+}
+
+#[test]
+fn activity_start_requires_matching_entered_route_and_preserves_discounted_receipts() {
+    use super::runtime::verified_activity_route;
+    use crate::commands::automation::cn_bond_workflow::BondRoute;
+    let mut route: BondRoute = serde_json::from_value(serde_json::json!({
+        "token": "verified", "questId": 700, "ap": 20, "title": "活动",
+        "activity": {"kind": "grand", "stormPods": 0},
+        "serial": "test", "enteredAt": 100, "ember": false
+    }))
+    .unwrap();
+    assert!(verified_activity_route(None, 700, 40, 1).is_err());
+    for kind in ["grand", "raid"] {
+        route.activity.as_mut().unwrap().kind = kind.into();
+        assert_eq!(
+            verified_activity_route(Some(route.clone()), 700, 20, 0).unwrap(),
+            ("verified".into(), 20, 0)
+        );
+    }
+    assert!(verified_activity_route(Some(route.clone()), 701, 20, 0).is_err());
+    assert!(verified_activity_route(Some(route.clone()), 700, 40, 0).is_err());
+    route.awaiting_entry = true;
+    assert!(verified_activity_route(Some(route.clone()), 700, 20, 0).is_err());
+    route.awaiting_entry = false;
+    route.activity.as_mut().unwrap().storm_pods = 1;
+    assert!(verified_activity_route(Some(route.clone()), 700, 20, 0).is_err());
+    assert_eq!(
+        verified_activity_route(Some(route.clone()), 700, 20, 1).unwrap(),
+        ("verified".into(), 20, 1)
+    );
+    let project =
+        crate::commands::projects::new_project("普通".into(), false, crate::GrandClass::Caster);
+    let config =
+        super::runtime::build_scheduled_battle_config(&project, &pod_task(Some(1)), 2, false)
+            .unwrap();
+    use crate::commands::automation::cn_battle_maintenance::checkpoint_pods;
+    assert_eq!(checkpoint_pods(&config, Some(&route), false), 0);
+    assert_eq!(checkpoint_pods(&config, Some(&route), true), 1);
+    route.activity = None;
+    assert!(verified_activity_route(Some(route), 700, 20, 1).is_err());
+}
+
+#[test]
+fn scheduled_commands_block_spells_in_ordinary_grand_and_legacy_turns() {
+    use super::runtime::check_scheduled_commands;
+    use crate::commands::projects::ConfigExportEntry;
+    use serde_json::json;
+    let spell =
+        json!({"id": "cs", "type": "commandSpell", "spell": "restore", "target": "servant_1"});
+    let mut entry: ConfigExportEntry = serde_json::from_value(json!({
+        "project": {"id": "ordinary", "name": "普通"},
+        "battleScenes": [{"id": "one", "turns": [{"id": "1", "preparationActions": [spell]}]}]
+    }))
+    .unwrap();
+    assert!(check_scheduled_commands(&entry).is_err());
+    entry.battle_scenes.clear();
+    entry.project.advanced_mode = true;
+    assert!(check_scheduled_commands(&entry).is_ok());
+    for scene in [
+        json!({"id": "control", "controlActions": [spell]}),
+        json!({"id": "turn", "turns": [{"id": "1", "actions": [spell]}]}),
+        json!({"id": "legacy", "startupActions": [spell]}),
+        json!({"id": "rule", "rules": [{"id": "1", "actions": [spell]}]}),
+    ] {
+        entry.advanced_battle_scenes = vec![serde_json::from_value(scene).unwrap()];
+        assert!(check_scheduled_commands(&entry)
+            .unwrap_err()
+            .contains("令咒"));
+    }
+}
+
+#[tokio::test]
+async fn scheduled_start_owns_the_checked_commands_across_a_concurrent_edit() {
+    use super::runtime::prepare_scheduled_start;
+    use crate::commands::{automation::BattleStart, projects::ConfigExportEntry};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("snapshot.json");
+    let mut entry = json!({
+        "project": {"id":"caster", "name":"术冠", "advancedMode":true,
+            "grandClass":"caster", "grandServants":[{"slotIndex":0, "servantId":42}]},
+        "advancedBattleScenes": [{"id":"checked", "turns":[{"id":"1","actions":[]}]}]
+    });
+    std::fs::write(&file, entry.to_string()).unwrap();
+    let read =
+        || -> ConfigExportEntry { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+    let task = pod_task(Some(1));
+    let (prepared, token) = prepare_scheduled_start(read(), &task, 2, false, async {
+        // The editor saves while navigation is waiting for the support screen.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                entry["project"]["name"] = json!("修改后");
+                entry["advancedBattleScenes"][0]["turns"][0]["actions"] = json!([
+                    {"id":"cs","type":"commandSpell","spell":"restore","target":"servant_1"}
+                ]);
+                std::fs::write(&file, entry.to_string()).unwrap();
+            });
+        });
+        Ok("verified")
+    })
+    .await
+    .unwrap();
+    assert_eq!(token, "verified");
+    let rejected = prepare_scheduled_start::<()>(read(), &task, 2, false, async {
+        panic!("含令咒的新版指令不能进入关卡")
+    })
+    .await;
+    assert!(
+        matches!(rejected, Err(TaskOutcome::FatalSafetyPause { reason }) if reason.contains("令咒"))
+    );
+    let BattleStart::Scheduled { config, snapshot } = prepared else {
+        panic!("调度启动不能走重新加载队伍的桌面入口");
+    };
+    assert!(config.scheduler_zero_spend);
+    assert_eq!(snapshot.project.name, "术冠");
+    assert!(snapshot.advanced_battle_scenes[0].turns[0]
+        .actions
+        .is_empty());
+}
+
+#[tokio::test]
+async fn invalid_grand_lineups_fail_before_any_scheduler_entry() {
+    use super::runtime::prepare_scheduled_start;
+    use serde_json::json;
+    let mut entry_clicks = 0;
+    for (class, servants) in [
+        ("caster", json!([])),
+        (
+            "lancer",
+            json!([{"slotIndex":0, "servantId":42, "role":"single"}]),
+        ),
+    ] {
+        let snapshot = serde_json::from_value(json!({
+            "project":{"id":"caster","name":"戴冠","advancedMode":true,
+                       "grandClass":class,"grandServants":servants}
+        }))
+        .unwrap();
+        let result = prepare_scheduled_start(snapshot, &pod_task(Some(1)), 1, false, async {
+            entry_clicks += 1;
+            Ok(())
+        })
+        .await;
+        assert!(matches!(result, Err(TaskOutcome::Failed { .. })), "{class}");
+    }
+    assert_eq!(entry_clicks, 0);
+}
+
+fn activity(id: u32, ap: u32, storm_pods: u32) -> crate::commands::quest_guide::ActivityQuest {
+    crate::commands::quest_guide::ActivityQuest {
+        quest_id: id,
+        title: "术冠Ⅰ".into(),
+        war: "冠位戴冠战".into(),
+        kind: "grand".into(),
+        ap,
+        storm_pods,
+    }
+}
+
+#[test]
+fn pod_target_drafts_follow_costs_but_preserve_custom_thresholds_and_team() {
+    use super::pod_target_draft;
+    let original = pod_task(None).config;
+    let free = pod_target_draft(original.clone(), Some(activity(700, 20, 0)));
+    assert_eq!(free.quest_id, Some(700));
+    assert_eq!(free.quest_label.as_deref(), Some("术冠Ⅰ"));
+    assert_eq!(
+        (free.ap_cost, free.min_ap_to_start, free.min_storm_pods),
+        (20, 20, 0)
+    );
+    assert_eq!(free.activity_storm_pods, Some(0));
+    let paid = pod_target_draft(free, Some(activity(701, 40, 1)));
+    assert_eq!(
+        (paid.ap_cost, paid.min_ap_to_start, paid.min_storm_pods),
+        (40, 40, 1)
+    );
+    assert_eq!(paid.activity_storm_pods, Some(1));
+    let manual = pod_target_draft(paid, None);
+    assert_eq!(
+        (
+            manual.quest_id,
+            manual.quest_label,
+            manual.activity_storm_pods
+        ),
+        (None, None, None)
+    );
+    assert_eq!(
+        (manual.ap_cost, manual.min_storm_pods),
+        (original.ap_cost, original.min_storm_pods)
+    );
+    let mut custom = original;
+    custom.min_ap_to_start = 85;
+    custom.min_storm_pods = 3;
+    custom.max_runs_per_cycle = 7;
+    for target in [Some(activity(700, 20, 0)), Some(activity(701, 40, 1)), None] {
+        custom = pod_target_draft(custom, target);
+        custom.normalize_farm_inputs(ScheduledTaskKind::StormPodClear);
+        assert_eq!(custom.project_id.as_deref(), Some("caster"));
+        assert_eq!(
+            (
+                custom.min_ap_to_start,
+                custom.min_storm_pods,
+                custom.max_runs_per_cycle
+            ),
+            (85, 3, 7)
+        );
+    }
+    custom.ap_cost = 0;
+    custom.min_ap_to_start = 0;
+    custom.min_storm_pods = 0;
+    custom.max_runs_per_cycle = 0;
+    custom.normalize_farm_inputs(ScheduledTaskKind::StormPodClear);
+    assert_eq!(
+        (
+            custom.ap_cost,
+            custom.min_ap_to_start,
+            custom.min_storm_pods,
+            custom.max_runs_per_cycle
+        ),
+        (40, 40, 1, 3)
+    );
+}
+
+#[test]
+fn expired_or_rolled_grand_disables_only_the_original_task_and_never_switches_cost() {
+    use super::runtime::activity_lookup_failure;
+    use crate::commands::quest_guide::ActivityQuestRollover;
+    let now = 1_796_700_000;
+    for successor in [
+        None,
+        Some(ActivityQuestRollover {
+            expired_title: "术冠Ⅰ".into(),
+            successor: activity(701, 40, 1),
+            message: "当前开放版费用为 40 AP / 1 风暴罐".into(),
+        }),
+    ] {
+        let has_successor = successor.is_some();
+        let mut p20 = pod_task(Some(0));
+        p20.manual_run_requested = true;
+        p20.consecutive_failures = 2;
+        let mut other = pod_task(None);
+        other.kind = ScheduledTaskKind::NaturalApFarm;
+        other.id = "natural_ap_farm".into();
+        let mut state = SchedulerState {
+            tasks: vec![p20, other],
+            phase: SchedulerPhase::Running,
+            consecutive_global_failures: 2,
+            hud: Some(make_hud(now, 149, 149, None)),
+            ..Default::default()
+        };
+        let expired = activity_lookup_failure(
+            700,
+            "此活动关卡已结束，请刷新目录选择当前开放关卡".into(),
+            successor,
+        );
+        apply_task_outcome(&mut state, "storm_pod_clear", expired.clone(), now);
+        let task = &state.tasks[0];
+        assert!(!task.enabled && !task.manual_run_requested);
+        assert!(task.last_message.contains("重新选关"));
+        assert_eq!(task.last_message.contains("1 风暴罐"), has_successor);
+        assert_eq!(
+            (task.config.quest_id, task.config.activity_storm_pods),
+            (Some(700), Some(0))
+        );
+        assert_eq!(
+            (task.consecutive_failures, state.consecutive_global_failures),
+            (2, 2)
+        );
+        assert_eq!(state.phase, SchedulerPhase::Running);
+        assert_eq!(
+            pick_next_decision(&state, now, None),
+            SchedulerDecision::RunNow {
+                task_id: "natural_ap_farm".into(),
+                manual: false,
+            }
+        );
+        state.tasks[0] = pod_task(Some(1));
+        state.tasks[0].config.quest_id = Some(701);
+        apply_task_outcome(&mut state, "storm_pod_clear", expired, now);
+        assert!(state.tasks[0].enabled);
+    }
+}
+
+#[test]
+fn transient_catalog_failure_backs_off_but_a_confirmed_rollover_does_not_retry() {
+    use super::runtime::activity_lookup_failure;
+    let now = 1_796_700_000;
+    let mut state = SchedulerState {
+        tasks: vec![pod_task(Some(0))],
+        ..Default::default()
+    };
+    let transient = activity_lookup_failure(700, "关卡目录未加载".into(), None);
+    apply_task_outcome(&mut state, "storm_pod_clear", transient, now);
+    assert!(state.tasks[0].enabled);
+    assert_eq!(state.tasks[0].next_run_at, Some(now + 300));
+    assert_eq!(state.consecutive_global_failures, 1);
+    // The catalog itself confirmed expiry, even if refreshing the successor fails.
+    let expired = activity_lookup_failure(700,
+        "原「术冠Ⅰ」限时时段已结束，当前开放版费用为 40 AP / 1 风暴罐；请先停止当前任务，再到运行设置重新选择当前开放关卡后开始".into(), None);
+    apply_task_outcome(&mut state, "storm_pod_clear", expired, now + 300);
+    assert!(!state.tasks[0].enabled);
+    assert_eq!(state.tasks[0].next_run_at, None);
+    assert_eq!(state.consecutive_global_failures, 1);
+}
+
+#[test]
+fn fresh_partial_hud_yields_to_farming_until_stale_then_refreshes_once() {
+    let now = 1_796_700_000;
+    let mut state = SchedulerState::default();
+    for task in &mut state.tasks {
+        match task.kind {
+            ScheduledTaskKind::StormPodClear => *task = pod_task(Some(1)),
+            ScheduledTaskKind::NaturalApFarm => {
+                task.enabled = true;
+                task.config.project_id = Some("ordinary".into());
+                task.config.quest_id = Some(93040401);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        pick_next_decision(&state, now, None),
+        SchedulerDecision::RunNow {
+            task_id: "terminal_hud_check".into(),
+            manual: false,
+        }
+    );
+    state.hud = Some(make_hud(now, 149, 149, None));
+    apply_task_outcome(
+        &mut state,
+        "terminal_hud_check",
+        TaskOutcome::Succeeded {
+            message: "AP 149/149".into(),
+            next_run_at: Some(now + 900),
+        },
+        now,
+    );
+    for when in [now + 1, now + 2] {
+        assert_eq!(
+            pick_next_decision(&state, when, None),
+            SchedulerDecision::RunNow {
+                task_id: "natural_ap_farm".into(),
+                manual: false,
+            }
+        );
+    }
+    state
+        .tasks
+        .iter_mut()
+        .find(|t| t.kind == ScheduledTaskKind::NaturalApFarm)
+        .unwrap()
+        .enabled = false;
+    let refresh = now + HUD_FRESHNESS_SECS + 1;
+    assert!(matches!(pick_next_decision(&state, now+3, None),
+        SchedulerDecision::SleepUntil { wake_at, .. } if wake_at == refresh));
+    assert_eq!(
+        pick_next_decision(&state, refresh, None),
+        SchedulerDecision::RunNow {
+            task_id: "terminal_hud_check".into(),
+            manual: false,
+        }
+    );
+}
+
+#[test]
+fn scheduler_pending_activity_precedes_p10_and_recovers_only_the_submitted_run() {
+    use super::runtime::BattlePlan;
+    let now = 1_796_700_000;
+    let mut state = SchedulerState::default();
+    state.tasks[1] = pod_task(Some(1));
+    let recover = SchedulerDecision::RunNow {
+        task_id: "storm_pod_clear".into(),
+        manual: false,
+    };
+    let refresh = SchedulerDecision::RunNow {
+        task_id: "terminal_hud_check".into(),
+        manual: false,
+    };
+    for hud in [
+        None,
+        Some(make_hud(now - HUD_FRESHNESS_SECS - 1, 0, 149, Some(0))),
+        Some(make_hud(now, 0, 149, Some(0))),
+    ] {
+        state.hud = hud;
+        assert_eq!(pick_next_decision(&state, now, Some(700)), recover);
+        assert_eq!(pick_next_decision(&state, now, Some(701)), refresh);
+        assert_eq!(pick_next_decision(&state, now, None), refresh);
+    }
+    let project =
+        crate::commands::projects::new_project("普通".into(), false, crate::GrandClass::Caster);
+    let config = super::runtime::build_scheduled_battle_config(
+        &project,
+        &state.tasks[1],
+        BattlePlan::RecoverEntry.runs(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(config.max_mission_runs, Some(1));
+    assert!(!config.repeat_mission && config.scheduler_zero_spend);
+    state.tasks[0].next_run_at = Some(now + 900);
+    state.hud = None;
+    assert_eq!(pick_next_decision(&state, now, None), refresh);
+    apply_task_outcome(
+        &mut state,
+        "storm_pod_clear",
+        TaskOutcome::Failed {
+            reason: "未核对到助战页".into(),
+        },
+        now,
+    );
+    assert!(matches!(pick_next_decision(&state, now + 1, Some(700)),
+        SchedulerDecision::SleepUntil { wake_at, .. } if wake_at == now + 300));
+    assert_eq!(pick_next_decision(&state, now + 300, Some(700)), recover);
+    state.tasks[1] = pod_task(None);
+    assert_eq!(pick_next_decision(&state, now, Some(700)), refresh);
+}
+
+#[test]
+fn scheduler_fresh_missing_ap_and_pods_allows_two_lower_priority_rounds() {
+    let now = 1_796_700_000;
+    let mut state = SchedulerState::default();
+    for task in &mut state.tasks {
+        task.enabled = true;
+        match task.kind {
+            ScheduledTaskKind::StormPodClear => *task = pod_task(Some(1)),
+            ScheduledTaskKind::NaturalApFarm => {
+                task.config.project_id = Some("ordinary".into());
+                task.config.quest_id = Some(93040401);
+            }
+            ScheduledTaskKind::ZeroApChapterClear => {
+                task.config.project_id = Some("story".into());
+                task.config.chapter_id = Some(9135);
+            }
+            _ => {}
+        }
+    }
+    let mut hud = make_hud(now, 0, 149, None);
+    hud.ap_current = None;
+    hud.ap_max = None;
+    state.hud = Some(hud);
+    let finish = |state: &mut SchedulerState, id, at| {
+        apply_task_outcome(
+            state,
+            id,
+            TaskOutcome::Succeeded {
+                message: "完成".into(),
+                next_run_at: Some(now + 900),
+            },
+            at,
+        )
+    };
+    finish(&mut state, "terminal_hud_check", now);
+    for (at, id) in [
+        (now + 1, "zero_ap_chapter_clear"),
+        (now + 2, "daily_friend_summon"),
+    ] {
+        assert_eq!(
+            pick_next_decision(&state, at, None),
+            SchedulerDecision::RunNow {
+                task_id: id.into(),
+                manual: false
+            }
+        );
+        finish(&mut state, id, at);
+    }
+    let refresh = now + HUD_FRESHNESS_SECS + 1;
+    assert!(matches!(pick_next_decision(&state, now + 3, None),
+        SchedulerDecision::SleepUntil { wake_at, .. } if wake_at == refresh));
+    assert_eq!(
+        pick_next_decision(&state, refresh, None),
+        SchedulerDecision::RunNow {
+            task_id: "terminal_hud_check".into(),
+            manual: false
+        }
+    );
 }

@@ -13,6 +13,7 @@ export interface ChaldeaPreflight {
 }
 
 export interface ChaldeaMaster {
+  costMax?: number | null;
   name: string | null;
   level: number | null;
   exp: number | null;

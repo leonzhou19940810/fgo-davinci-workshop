@@ -2,26 +2,33 @@
 
 use crate::sync_util::MutexExt;
 use super::engine::{
-    apply_task_outcome, compute_safe_cycle_runs, next_cn_daily_reset, pick_next_decision,
-    projected_ap, SchedulerDecision, TaskOutcome,
+    apply_task_outcome, compute_safe_cycle_runs, hud_is_fresh, next_cn_daily_reset, pick_next_decision, projected_ap,
+    recovers_activity,
+    SchedulerDecision, TaskOutcome,
 };
 use super::model::{
-    ScheduledTaskEntry, ScheduledTaskKind, SchedulerPhase, SchedulerState, TaskStatus,
-    TerminalHudSnapshot, SECONDS_PER_AP,
+    BattleRoute, ScheduledTaskEntry, ScheduledTaskKind, SchedulerPhase, SchedulerState, TaskStatus,
+    TerminalHudSnapshot, HUD_FRESHNESS_SECS, SECONDS_PER_AP,
 };
 use super::{persist_and_emit, SchedulerStore};
 use crate::commands::automation::{
-    self, cn_bond_workflow, cn_chapter, cn_chapter_clear, cn_enhancement_entry,
+    self, cn_activity, cn_bond_workflow, cn_chapter, cn_chapter_clear, cn_enhancement_entry,
     start_battle_with_completion, BattleCompletion, BattleStart, ChapterClearMode,
     ChapterClearStage, ChapterClearWorkflow, ChapterClearWorkflowStore,
 };
-use crate::commands::projects::read_projects;
-use crate::commands::quest_guide::QuestGuideCache;
+use crate::commands::projects::{read_config_snapshot, read_projects, ConfigExportEntry};
+use crate::commands::quest_guide::{
+    activity_quest_for, resolve_cn_activity_quest_rollover, ActivityQuest, ActivityQuestRollover,
+    QuestGuideCache,
+};
 use crate::device_operation::DeviceOperationCoordinator;
 use crate::friend_point_summon_runner::{
     FriendPointSummonRunnerHandle, FriendPointSummonRunnerState,
 };
-use crate::runner::{RunConfig, RunnerHandle, RunnerState};
+use crate::models::{Action, AdvancedAction};
+use crate::runner::{
+    advanced_turn_actions, uses_advanced_strategy_flow, RunConfig, RunnerHandle, RunnerState,
+};
 use crate::server::Server;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -142,29 +149,47 @@ async fn send_webhook_if_configured(url: Option<String>, message: String) {
         .await;
 }
 
-fn build_scheduled_battle_config(
+fn load_scheduled_battle_config(
     app: &crate::ProfileApp,
     project_id: &str,
+    task: &ScheduledTaskEntry,
     runs: u32,
-    use_storm_pod: bool,
     allow_teapot: bool,
 ) -> Result<RunConfig, String> {
     let project = read_projects(app)?
         .into_iter()
         .find(|p| p.id == project_id)
         .ok_or("调度任务绑定的队伍已不存在，请重新配置")?;
-    if project.advanced_mode {
-        return Err("自动调度任务仅支持普通队伍配置".into());
+    build_scheduled_battle_config(&project, task, runs, allow_teapot)
+}
+
+pub(super) fn build_scheduled_battle_config(
+    project: &crate::Project,
+    task: &ScheduledTaskEntry,
+    runs: u32,
+    allow_teapot: bool,
+) -> Result<RunConfig, String> {
+    if project.advanced_mode && task.kind != ScheduledTaskKind::StormPodClear {
+        return Err("此调度任务仅支持普通队伍配置".into());
     }
-    let mut config = RunConfig::from_project(&project);
+    let mut config = RunConfig::from_project(project);
+    config.scheduler_zero_spend = true;
+    if project.advanced_mode {
+        automation::validate_grand_lineup(&mut config)?;
+    }
     config.max_mission_runs = Some(runs.max(1));
     config.repeat_mission = runs > 1;
     // Enforce global zero-waste invariants: NEVER auto-eat apples/SQ or consume unapproved props.
     config.ap_recovery_items.clear();
     config.use_teapot = allow_teapot && project.use_teapot;
-    config.use_storm_pod = use_storm_pod;
+    // Activity admission already accounts for its mandatory pods. Only chapter
+    // farming needs the separate optional item switch on TeamConfirm / repeat.
+    config.use_storm_pod = task.kind == ScheduledTaskKind::StormPodClear
+        && task.battle_route() == BattleRoute::Chapter;
     config.storm_pod_restock = None;
     config.bond_rotation = None;
+    config.auto_dreamfire = None;
+    // The scheduler navigates once and hands the verified route token to battle startup.
     config.activity_quest = None;
     config.rank_up_quest = None;
     config.interlude = None;
@@ -174,34 +199,230 @@ fn build_scheduled_battle_config(
     Ok(config)
 }
 
-async fn execute_battle_runs(
-    app: &crate::ProfileApp,
+pub(super) fn verified_activity_route(
+    pending: Option<cn_bond_workflow::BondRoute>,
     quest_id: u32,
     ap_cost: u32,
-    config: RunConfig,
-    cancel: Arc<AtomicBool>,
-) -> Result<u32, String> {
-    cn_chapter::return_to_cn_chapter_quest_controlled(
-        app.clone(),
+    expected_pods: u32,
+) -> Result<(String, u32, u32), String> {
+    let route = pending
+        .filter(|r| r.quest_id == quest_id && !r.awaiting_entry && r.ap == ap_cost)
+        .ok_or("未核对到所选活动的助战入场记录，请检查关卡及费用")?;
+    let activity = route
+        .activity
+        .filter(|a| matches!(a.kind.as_str(), "grand" | "raid") && a.storm_pods == expected_pods)
+        .ok_or("活动入场记录与选关费用不符，请重新核对")?;
+    // Bind only the verified (possibly discounted) quote, never the saved ceiling.
+    Ok((route.token, route.ap, activity.storm_pods))
+}
+
+// AP recovery policy does not cover command spells scripted as battle actions.
+// Read the same normalized turns and active advanced branch as the battle starter.
+pub(crate) fn check_scheduled_commands(snapshot: &ConfigExportEntry) -> Result<(), String> {
+    let is_spell = |action: &Action| matches!(action, Action::CommandSpell { .. });
+    let uses_spell = snapshot
+        .battle_scenes
+        .iter()
+        .flat_map(|scene| &scene.turns)
+        .any(|turn| turn.preparation_actions.iter().any(is_spell))
+        || snapshot.advanced_battle_scenes.iter().any(|scene| {
+            if uses_advanced_strategy_flow(scene) {
+                scene.control_actions.iter().any(is_spell)
+                    || (0..scene.turns.len().max(1)).any(|i| {
+                        advanced_turn_actions(scene, i)
+                            .is_some_and(|actions| actions.iter().any(is_spell))
+                    })
+            } else {
+                scene
+                    .rules
+                    .iter()
+                    .flat_map(|rule| &rule.actions)
+                    .any(|action| matches!(action, AdvancedAction::CommandSpell { .. }))
+            }
+        });
+    if uses_spell {
+        return Err("队伍指令包含令咒，请移除令咒指令或更换队伍后重新启动调度".into());
+    }
+    Ok(())
+}
+
+pub(super) struct BattleResult {
+    pub completed: u32,
+    pub ap_cost: u32,
+    pub pods_per_run: u32,
+}
+
+/// Entry is a lazy future: it cannot observe or tap a resource dialog until
+/// the lineup and the exact commands passed on to the runner have both passed.
+pub(super) async fn prepare_scheduled_start<Route>(
+    snapshot: ConfigExportEntry,
+    task: &ScheduledTaskEntry,
+    runs: u32,
+    allow_teapot: bool,
+    enter: impl std::future::Future<Output = Result<Route, TaskOutcome>>,
+) -> Result<(BattleStart, Route), TaskOutcome> {
+    let config = build_scheduled_battle_config(&snapshot.project, task, runs, allow_teapot)
+        .map_err(battle_failure)?;
+    check_scheduled_commands(&snapshot).map_err(battle_failure)?;
+    let start = BattleStart::Scheduled {
+        config,
+        snapshot: Box::new(snapshot),
+    };
+    Ok((start, enter.await?))
+}
+
+pub(super) fn activity_lookup_failure(
+    quest_id: u32,
+    reason: String,
+    rollover: Option<ActivityQuestRollover>,
+) -> TaskOutcome {
+    // Only the catalog's closed-window result or a confirmed successor can
+    // retire the target. A missing catalog row or an OCR failure is not proof.
+    let message = if let Some(rollover) = rollover {
+        rollover.message
+    } else if reason == "此活动关卡已结束，请刷新目录选择当前开放关卡" {
+        reason
+    } else if reason.starts_with("原「") && reason.contains("」限时时段已结束，当前开放版费用为 ")
+    {
+        // The catalog's desktop instructions refer to Run Settings. Keep
+        // only the confirmed rollover and price for the scheduler dialog.
+        reason.split('；').next().unwrap_or(&reason).to_owned()
+    } else {
+        return TaskOutcome::Failed { reason };
+    };
+    TaskOutcome::ReselectActivity {
         quest_id,
-        ap_cost,
-        cancel.clone(),
+        reason: format!("{message}。已停用本任务，请在调度台重新选关并启用。"),
+    }
+}
+
+fn battle_failure(reason: String) -> TaskOutcome {
+    if is_safety_fatal_error(&reason) {
+        TaskOutcome::FatalSafetyPause { reason }
+    } else {
+        TaskOutcome::Failed { reason }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BattlePlan {
+    New(u32),
+    RecoverEntry,
+}
+
+impl BattlePlan {
+    pub(super) fn runs(self) -> u32 {
+        match self {
+            Self::New(runs) => runs,
+            Self::RecoverEntry => 1,
+        }
+    }
+}
+
+async fn execute_battle_runs(
+    app: &crate::ProfileApp,
+    task: &ScheduledTaskEntry,
+    project_id: &str,
+    quest_id: u32,
+    plan: BattlePlan,
+    allow_teapot: bool,
+    cancel: Arc<AtomicBool>,
+) -> Result<BattleResult, TaskOutcome> {
+    let snapshot = read_config_snapshot(app, project_id).map_err(battle_failure)?;
+    let (start, (route_token, ap_cost, pods_per_run)) = prepare_scheduled_start(
+        snapshot,
+        task,
+        plan.runs(),
+        allow_teapot,
+        enter_scheduled_quest(
+            app,
+            task,
+            quest_id,
+            cancel.clone(),
+            matches!(plan, BattlePlan::RecoverEntry),
+        ),
     )
     .await?;
-    let route_token = cn_bond_workflow::get_pending_bond_route(app.clone())?
-        .filter(|r| r.quest_id == quest_id)
-        .map(|r| r.token);
 
+    wait_for_scheduled_battle(app, start, route_token, cancel)
+        .await
+        .map(|completed| BattleResult {
+            completed,
+            ap_cost,
+            pods_per_run,
+        })
+        .map_err(battle_failure)
+}
+
+async fn enter_scheduled_quest(
+    app: &crate::ProfileApp,
+    task: &ScheduledTaskEntry,
+    quest_id: u32,
+    cancel: Arc<AtomicBool>,
+    recover: bool,
+) -> Result<(Option<String>, u32, u32), TaskOutcome> {
+    let ap_cost = task.config.ap_cost.max(1);
+    match task.battle_route() {
+        BattleRoute::Activity { storm_pods } => {
+            let cache = app.global().state::<QuestGuideCache>();
+            let quest = match activity_quest_for(app, &cache, quest_id).await {
+                Ok(quest) => ActivityQuest {
+                    ap: task.config.ap_cost,
+                    storm_pods,
+                    ..quest
+                },
+                Err(reason) => {
+                    let rollover = resolve_cn_activity_quest_rollover(app.clone(), cache, quest_id)
+                        .await
+                        .ok()
+                        .flatten();
+                    return Err(activity_lookup_failure(quest_id, reason, rollover));
+                }
+            };
+            let quote = cn_activity::enter_scheduled_activity(app.clone(), quest, cancel, recover)
+                .await
+                .map_err(battle_failure)?;
+            let (token, ap, pods) = verified_activity_route(
+                cn_bond_workflow::get_pending_bond_route(app.clone()).map_err(battle_failure)?,
+                quest_id,
+                quote.ap,
+                quote.storm_pods,
+            )
+            .map_err(battle_failure)?;
+            Ok((Some(token), ap, pods))
+        }
+        BattleRoute::Chapter => {
+            cn_chapter::return_to_cn_chapter_quest_controlled(
+                app.clone(),
+                quest_id,
+                ap_cost,
+                cancel,
+            )
+            .await
+            .map_err(battle_failure)?;
+            let token = cn_bond_workflow::get_pending_bond_route(app.clone())
+                .map_err(battle_failure)?
+                .filter(|r| r.quest_id == quest_id)
+                .map(|r| r.token);
+            Ok((token, ap_cost, task.pods_per_run()))
+        }
+    }
+}
+
+async fn wait_for_scheduled_battle(
+    app: &crate::ProfileApp,
+    start: BattleStart,
+    route_token: Option<String>,
+    cancel: Arc<AtomicBool>,
+) -> Result<u32, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已停止调度，未启动战斗".into());
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     let done: BattleCompletion = Box::new(move |_, run| {
         let _ = tx.send(run);
     });
-    let _run_id = start_battle_with_completion(
-        app,
-        BattleStart::Desktop(config),
-        Some(done),
-        route_token,
-    )?;
+    let _run_id = start_battle_with_completion(app, start, Some(done), route_token)?;
 
     let run_handle = app
         .state::<Mutex<RunnerHandle>>()
@@ -222,10 +443,9 @@ async fn execute_battle_runs(
         }
     });
 
-    let finished = rx
-        .await
-        .map_err(|_| "调度战斗结果未返回，请核对游戏画面".to_string())?;
+    let finished = rx.await;
     forwarder.abort();
+    let finished = finished.map_err(|_| "调度战斗结果未返回，请核对游戏画面".to_string())?;
 
     let state = finished.state.lock_or_recover().clone();
     let completed = finished.progress.lock_or_recover().completed_runs;
@@ -234,15 +454,99 @@ async fn execute_battle_runs(
         return Err("已按要求停止当前战斗".into());
     }
     if state != RunnerState::Finished || completed == 0 {
-        return Err(format!("本轮战斗未完整结束（状态：{state:?}，完成 {completed} 场）"));
+        return Err(format!(
+            "本轮战斗未完整结束（状态：{state:?}，完成 {completed} 场）"
+        ));
     }
     Ok(completed)
+}
+
+pub(super) fn plan_pod_runs(
+    task: &ScheduledTaskEntry,
+    ap: u32,
+    pods: Option<u32>,
+    now: i64,
+) -> Result<u32, TaskOutcome> {
+    let pod_limit = match task.pods_per_run() {
+        0 => None,
+        cost => match pods {
+            Some(held) if held >= cost => Some(held / cost),
+            Some(held) => {
+                return Err(TaskOutcome::Deferred {
+                    wake_at: next_cn_daily_reset(now),
+                    reason: format!("风暴罐余量 {held} 不足 {cost}，等待次日 04:00 刷新"),
+                })
+            }
+            None => {
+                return Err(TaskOutcome::Deferred {
+                    wake_at: now + HUD_FRESHNESS_SECS + 1,
+                    reason: "暂未读到风暴罐，等待下一次终端巡检".into(),
+                })
+            }
+        },
+    };
+    let ap_cost = task.config.ap_cost.max(1);
+    let runs = compute_safe_cycle_runs(ap, ap_cost, 0, pod_limit, task.config.max_runs_per_cycle);
+    if runs == 0 {
+        return Err(TaskOutcome::Deferred {
+            wake_at: now + i64::from(ap_cost.saturating_sub(ap)) * SECONDS_PER_AP,
+            reason: format!("自然体 {ap} 不足 {ap_cost} AP，按 5 分钟/点休眠等待回体"),
+        });
+    }
+    Ok(runs)
+}
+
+pub(super) fn finish_pod_runs(
+    task: &ScheduledTaskEntry,
+    hud: &TerminalHudSnapshot,
+    ap: u32,
+    result: BattleResult,
+    now: i64,
+) -> (TaskOutcome, TerminalHudSnapshot) {
+    let BattleResult {
+        completed,
+        ap_cost,
+        pods_per_run,
+    } = result;
+    let est_ap = ap.saturating_sub(completed.saturating_mul(ap_cost));
+    let est_pods = hud
+        .storm_pods
+        .map(|pods| pods.saturating_sub(completed.saturating_mul(pods_per_run)));
+    let updated_hud = TerminalHudSnapshot {
+        captured_at: now,
+        ap_current: Some(est_ap),
+        storm_pods: est_pods,
+        estimated_ap_full_at: hud
+            .ap_max
+            .map(|cap| now + i64::from(cap.saturating_sub(est_ap)) * SECONDS_PER_AP),
+        ..hud.clone()
+    };
+    let next_at = if pods_per_run > 0
+        && est_pods.is_some_and(|pods| pods < task.config.min_storm_pods.max(pods_per_run))
+    {
+        next_cn_daily_reset(now)
+    } else if est_ap < task.config.ap_cost {
+        now + i64::from(task.config.ap_cost - est_ap) * SECONDS_PER_AP
+    } else {
+        now + 60
+    };
+    let remaining = if pods_per_run == 0 {
+        "不消耗风暴罐".to_owned()
+    } else {
+        format!("预计余 {} 罐", est_pods.unwrap_or_default())
+    };
+    let outcome = TaskOutcome::Succeeded {
+        message: format!("已完成 {completed} 场（{remaining} / 预计余 {est_ap} AP）"),
+        next_run_at: Some(next_at),
+    };
+    (outcome, updated_hud)
 }
 
 async fn run_task_once(
     app: &crate::ProfileApp,
     task: &ScheduledTaskEntry,
     snapshot: &SchedulerState,
+    recovering: bool,
     cancel: Arc<AtomicBool>,
 ) -> (TaskOutcome, Option<TerminalHudSnapshot>) {
     let now = chrono::Utc::now().timestamp();
@@ -281,9 +585,22 @@ async fn run_task_once(
                 return (TaskOutcome::Failed { reason: "未配置出击队伍".into() }, None);
             };
             let Some(quest_id) = task.config.quest_id else {
-                return (TaskOutcome::Failed { reason: "未配置白纸化目标关卡".into() }, None);
+                return (TaskOutcome::Failed { reason: "未配置白纸化或戴冠目标关卡".into() }, None);
             };
-            let Some(hud) = snapshot.hud.as_ref() else {
+            if recovering {
+                let outcome = match execute_battle_runs(
+                    app, task, project_id, quest_id, BattlePlan::RecoverEntry,
+                    snapshot.policy.allow_teapot, cancel,
+                ).await {
+                    Ok(_) => TaskOutcome::Succeeded {
+                        message: "已核对入场回执并完成原场次，新增场次前重新巡检".into(),
+                        next_run_at: None,
+                    },
+                    Err(outcome) => outcome,
+                };
+                return (outcome, None);
+            }
+            let Some(hud) = snapshot.hud.as_ref().filter(|h| hud_is_fresh(h, now)) else {
                 return (
                     TaskOutcome::Deferred {
                         wake_at: now + 10,
@@ -294,89 +611,25 @@ async fn run_task_once(
             };
             let Some((ap_cur, _)) = projected_ap(hud, now) else {
                 return (
-                    TaskOutcome::Failed {
-                        reason: "未能读取当前自然体力".into(),
-                    },
-                    None,
-                );
-            };
-            let Some(pods) = hud.storm_pods else {
-                return (
                     TaskOutcome::Deferred {
-                        wake_at: next_cn_daily_reset(now),
-                        reason: "当前终端未读到风暴罐，等待次日 04:00 刷新".into(),
+                        wake_at: hud.captured_at + HUD_FRESHNESS_SECS + 1,
+                        reason: "暂未读到自然体力，等待下一次终端巡检".into(),
                     },
                     None,
                 );
             };
-            let ap_cost = task.config.ap_cost.max(1);
-            let runs = compute_safe_cycle_runs(
-                ap_cur,
-                ap_cost,
-                0,
-                Some(pods),
-                task.config.max_runs_per_cycle,
-            );
-            if runs == 0 {
-                let wake_at = if pods < task.config.min_storm_pods.max(1) {
-                    next_cn_daily_reset(now)
-                } else {
-                    now + i64::from(ap_cost.saturating_sub(ap_cur)) * SECONDS_PER_AP
-                };
-                return (
-                    TaskOutcome::Deferred {
-                        wake_at,
-                        reason: format!("当前 AP {ap_cur} / 风暴罐 {pods} 不足一次出击，自动休眠"),
-                    },
-                    None,
-                );
-            }
-            let config = match build_scheduled_battle_config(
-                app,
-                project_id,
-                runs,
-                true,
-                snapshot.policy.allow_teapot,
-            ) {
-                Ok(c) => c,
-                Err(reason) => return (TaskOutcome::Failed { reason }, None),
+            let runs = match plan_pod_runs(task, ap_cur, hud.storm_pods, now) {
+                Ok(runs) => runs,
+                Err(outcome) => return (outcome, None),
             };
-            match execute_battle_runs(app, quest_id, ap_cost, config, cancel).await {
-                Ok(completed) => {
-                    let est_ap = ap_cur.saturating_sub(completed * ap_cost);
-                    let est_pods = pods.saturating_sub(completed);
-                    let updated_hud = TerminalHudSnapshot {
-                        captured_at: now,
-                        ap_current: Some(est_ap),
-                        storm_pods: Some(est_pods),
-                        estimated_ap_full_at: hud.ap_max.map(|cap| {
-                            if est_ap < cap {
-                                now + i64::from(cap - est_ap) * SECONDS_PER_AP
-                            } else {
-                                now
-                            }
-                        }),
-                        ..hud.clone()
-                    };
-                    let next_at = if est_pods < task.config.min_storm_pods.max(1) {
-                        Some(next_cn_daily_reset(now))
-                    } else if est_ap < ap_cost {
-                        Some(now + i64::from(ap_cost - est_ap) * SECONDS_PER_AP)
-                    } else {
-                        Some(now + 60)
-                    };
-                    (
-                        TaskOutcome::Succeeded {
-                            message: format!("已完成 {completed} 场风暴罐清理（预计余 {est_pods} 罐 / {est_ap} AP）"),
-                            next_run_at: next_at,
-                        },
-                        Some(updated_hud),
-                    )
+            match execute_battle_runs(
+                app, task, project_id, quest_id, BattlePlan::New(runs), snapshot.policy.allow_teapot, cancel,
+            ).await {
+                Ok(result) => {
+                    let (outcome, updated_hud) = finish_pod_runs(task, hud, ap_cur, result, now);
+                    (outcome, Some(updated_hud))
                 }
-                Err(err) if is_safety_fatal_error(&err) => {
-                    (TaskOutcome::FatalSafetyPause { reason: err }, None)
-                }
-                Err(err) => (TaskOutcome::Failed { reason: err }, None),
+                Err(outcome) => (outcome, None),
             }
         }
 
@@ -387,7 +640,7 @@ async fn run_task_once(
             let Some(quest_id) = task.config.quest_id else {
                 return (TaskOutcome::Failed { reason: "未配置目标关卡".into() }, None);
             };
-            let Some(hud) = snapshot.hud.as_ref() else {
+            let Some(hud) = snapshot.hud.as_ref().filter(|h| hud_is_fresh(h, now)) else {
                 return (
                     TaskOutcome::Deferred {
                         wake_at: now + 10,
@@ -397,7 +650,10 @@ async fn run_task_once(
                 );
             };
             let Some((ap_cur, _)) = projected_ap(hud, now) else {
-                return (TaskOutcome::Failed { reason: "未能读取当前自然体力".into() }, None);
+                return (TaskOutcome::Deferred {
+                    wake_at: hud.captured_at + HUD_FRESHNESS_SECS + 1,
+                    reason: "暂未读到自然体力，等待下一次终端巡检".into(),
+                }, None);
             };
             let ap_cost = task.config.ap_cost.max(1);
             let runs = compute_safe_cycle_runs(
@@ -422,18 +678,10 @@ async fn run_task_once(
                     None,
                 );
             }
-            let config = match build_scheduled_battle_config(
-                app,
-                project_id,
-                runs,
-                false,
-                snapshot.policy.allow_teapot,
-            ) {
-                Ok(c) => c,
-                Err(reason) => return (TaskOutcome::Failed { reason }, None),
-            };
-            match execute_battle_runs(app, quest_id, ap_cost, config, cancel).await {
-                Ok(completed) => {
+            match execute_battle_runs(
+                app, task, project_id, quest_id, BattlePlan::New(runs), snapshot.policy.allow_teapot, cancel,
+            ).await {
+                Ok(BattleResult { completed, .. }) => {
                     let est_ap = ap_cur.saturating_sub(completed * ap_cost);
                     let updated_hud = TerminalHudSnapshot {
                         captured_at: now,
@@ -465,10 +713,7 @@ async fn run_task_once(
                         Some(updated_hud),
                     )
                 }
-                Err(err) if is_safety_fatal_error(&err) => {
-                    (TaskOutcome::FatalSafetyPause { reason: err }, None)
-                }
-                Err(err) => (TaskOutcome::Failed { reason: err }, None),
+                Err(outcome) => (outcome, None),
             }
         }
 
@@ -476,7 +721,7 @@ async fn run_task_once(
             let Some(project_id) = task.config.project_id.as_deref() else {
                 return (TaskOutcome::Failed { reason: "未配置清理队伍".into() }, None);
             };
-            let config = match build_scheduled_battle_config(app, project_id, 1, false, false) {
+            let config = match load_scheduled_battle_config(app, project_id, task, 1, false) {
                 Ok(c) => c,
                 Err(reason) => return (TaskOutcome::Failed { reason }, None),
             };
@@ -490,7 +735,7 @@ async fn run_task_once(
                 .ok()
                 .flatten();
             let started = if let Some(prev) = existing.filter(|wf| {
-                can_resume_existing_chapter_workflow(
+                !wf.allow_natural_ap && can_resume_existing_chapter_workflow(
                     wf,
                     task.active_workflow_id.as_deref(),
                     mode,
@@ -514,6 +759,7 @@ async fn run_task_once(
                             cache,
                             config,
                             chapter_id,
+                            None,
                         )
                         .await
                     }
@@ -527,6 +773,7 @@ async fn run_task_once(
                             config,
                             task.config.chapter_ids.clone(),
                             Some(task.config.ignore_ledger),
+                            None,
                         )
                         .await
                     }
@@ -685,7 +932,8 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                 state.state.clone()
             };
 
-            match pick_next_decision(&snapshot, now) {
+            let pending = cn_activity::pending_scheduled_quest(&app).ok().flatten();
+            match pick_next_decision(&snapshot, now, pending) {
                 SchedulerDecision::CircuitBroken(_) => break,
                 SchedulerDecision::Idle(reason) => {
                     let store = app.state::<SchedulerStore>();
@@ -756,33 +1004,43 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                         continue;
                     }
 
-                    let (task_entry, run_snapshot) = {
+                    let (task_entry, run_snapshot, recovering) = {
                         let store = app.state::<SchedulerStore>();
                         let mut ctrl = store.0.lock_or_recover();
                         if ctrl.generation != generation {
                             break;
                         }
-                        ctrl.state.phase = SchedulerPhase::Running;
-                        ctrl.state.active_task_id = Some(task_id.clone());
-                        ctrl.state.next_wake_at = None;
                         let Some(task) = ctrl.state.tasks.iter_mut().find(|t| t.id == task_id)
                         else {
                             continue;
                         };
+                        let recovering = recovers_activity(task, pending);
+                        if snapshot.tasks.iter().find(|t| t.id == task_id).is_some_and(|prior| {
+                            prior.config != task.config || prior.enabled != task.enabled
+                        }) {
+                            continue;
+                        }
                         task.status = TaskStatus::Running;
                         let title = task.title.clone();
                         let cloned = task.clone();
+                        ctrl.state.phase = SchedulerPhase::Running;
+                        ctrl.state.active_task_id = Some(task_id.clone());
+                        ctrl.state.next_wake_at = None;
+                        if recovering {
+                            // Neither stale nor pre-submission balances can fund another run.
+                            ctrl.state.hud = None;
+                        }
                         ctrl.state.message = if manual {
                             format!("手动优先执行「{title}」")
                         } else {
                             format!("正在执行「{title}」")
                         };
                         let _ = persist_and_emit(&app, &ctrl.state);
-                        (cloned, ctrl.state.clone())
+                        (cloned, ctrl.state.clone(), recovering)
                     };
 
                     let (outcome, updated_hud) =
-                        run_task_once(&app, &task_entry, &run_snapshot, cancel.clone()).await;
+                        run_task_once(&app, &task_entry, &run_snapshot, recovering, cancel.clone()).await;
 
                     if cancel.load(Ordering::Relaxed) {
                         break;

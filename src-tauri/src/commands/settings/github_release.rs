@@ -7,6 +7,7 @@ use std::time::Duration;
 
 const API: &str = "https://api.github.com/repos/leonzhou19940810/fgo-davinci-workshop/releases";
 const RELEASES: &str = "https://github.com/leonzhou19940810/fgo-davinci-workshop/releases/";
+const MIRRORS: [&str; 2] = ["https://ghfast.top/", "https://gh-proxy.com/"];
 const MAX_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, PartialEq)]
@@ -94,6 +95,52 @@ fn parse_release(bytes: &[u8]) -> Result<Option<Release>, String> {
     }))
 }
 
+// Check any links supplied by the manifest, but never pass them, signatures
+// or raw updater data to the webview. Only the canonical tag page is actionable.
+fn parse_mirror(bytes: &[u8]) -> Result<Release, String> {
+    #[derive(Deserialize)]
+    struct Platform {
+        url: String,
+    }
+    #[derive(Deserialize)]
+    struct Manifest {
+        version: String,
+        notes: Option<String>,
+        #[serde(default)]
+        platforms: std::collections::HashMap<String, Platform>,
+        url: Option<String>,
+        #[serde(alias = "html_url", alias = "releaseUrl")]
+        release_url: Option<String>,
+    }
+
+    let data: Manifest =
+        serde_json::from_slice(bytes).map_err(|err| format!("只读镜像数据格式错误：{err}"))?;
+    let version = Version::parse(&data.version)
+        .ok()
+        .filter(|version| version.pre.is_empty())
+        .ok_or("只读镜像未返回有效的正式版本号")?;
+    let release_url = canonical_url(&version);
+    let downloads = format!("{RELEASES}download/v{version}/");
+    let mut urls = data
+        .url
+        .iter()
+        .chain(data.platforms.values().map(|p| &p.url));
+    if data.release_url.is_some_and(|url| url != release_url)
+        || !urls.all(|url| {
+            url.starts_with(&downloads)
+                && reqwest::Url::parse(url)
+                    .is_ok_and(|parsed| parsed.as_str().starts_with(&downloads))
+        })
+    {
+        return Err("只读镜像返回的链接不属于本仓库对应版本".into());
+    }
+    Ok(Release {
+        version,
+        body: data.notes.filter(|notes| !is_placeholder(Some(notes))),
+        release_url,
+    })
+}
+
 fn parse_redirect(status: StatusCode, location: Option<&str>) -> Result<Release, String> {
     let version = location
         .filter(|_| status.is_redirection())
@@ -124,9 +171,9 @@ fn client(process: &Version, seconds: u64) -> Result<Client, String> {
         .map_err(|err| err.to_string())
 }
 
-async fn read_release(mut response: Response) -> Result<Option<Release>, String> {
+async fn read_body(mut response: Response) -> Result<Vec<u8>, String> {
     if !response.status().is_success() {
-        return Err(format!("GitHub API 返回 HTTP {}", response.status()));
+        return Err(format!("HTTP {}", response.status()));
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|err| err.to_string())? {
@@ -135,7 +182,7 @@ async fn read_release(mut response: Response) -> Result<Option<Release>, String>
         }
         bytes.extend_from_slice(&chunk);
     }
-    parse_release(&bytes)
+    Ok(bytes)
 }
 
 pub(super) async fn for_version(
@@ -147,7 +194,37 @@ pub(super) async fn for_version(
         .send()
         .await
         .map_err(|err| err.to_string())?;
-    read_release(response).await
+    parse_release(&read_body(response).await?)
+}
+
+enum LatestSource {
+    Api,
+    Redirect,
+    Mirror(&'static str),
+}
+
+impl LatestSource {
+    fn url(&self) -> String {
+        match self {
+            Self::Api => format!("{API}/latest"),
+            Self::Redirect => format!("{RELEASES}latest"),
+            Self::Mirror(base) => format!("{base}{RELEASES}download/app-latest/latest.json"),
+        }
+    }
+
+    async fn read(&self, response: Response) -> Result<Option<Release>, String> {
+        match self {
+            Self::Api => parse_release(&read_body(response).await?),
+            Self::Redirect => {
+                let location = response
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok());
+                parse_redirect(response.status(), location).map(Some)
+            }
+            Self::Mirror(_) => parse_mirror(&read_body(response).await?).map(Some),
+        }
+    }
 }
 
 async fn fetch_latest<F: std::future::Future<Output = reqwest::Result<Response>>>(
@@ -155,31 +232,28 @@ async fn fetch_latest<F: std::future::Future<Output = reqwest::Result<Response>>
     allowed: impl Fn() -> bool,
     mut get: impl FnMut(String) -> F,
 ) -> Result<ApplicationUpdateCheckResult<Release>, String> {
-    if !allowed() {
-        return Ok(Cancelled);
-    }
-    let response = get(format!("{API}/latest")).await;
-    if !allowed() {
-        return Ok(Cancelled);
-    }
-    let response = response.map_err(|err| err.to_string())?;
-    let release = match response.status() {
-        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => {
-            let response = get(format!("{RELEASES}latest"))
-                .await
-                .map_err(|err| err.to_string())?;
-            let location = response
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|v| v.to_str().ok());
-            Some(parse_redirect(response.status(), location)?)
+    use LatestSource::*;
+    let mut errors = Vec::new();
+    for source in [Api, Redirect].into_iter().chain(MIRRORS.map(Mirror)) {
+        if !allowed() {
+            return Ok(Cancelled);
         }
-        _ => read_release(response).await?,
-    };
-    Ok(match release {
-        Some(release) if is_newer(&release.version, baseline) => Update(release),
-        _ => UpToDate,
-    })
+        let result = match get(source.url()).await {
+            Ok(response) => source.read(response).await,
+            Err(err) => Err(err.to_string()),
+        };
+        if !allowed() {
+            return Ok(Cancelled);
+        }
+        match result {
+            Ok(Some(release)) if is_newer(&release.version, baseline) => {
+                return Ok(Update(release))
+            }
+            Ok(_) => return Ok(UpToDate),
+            Err(err) => errors.push(err),
+        }
+    }
+    Err(errors.join("；"))
 }
 
 pub(super) async fn latest(
@@ -391,17 +465,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_oversize_and_non_rate_limit_errors() {
-        let response = hyper::Response::new(vec![b' '; MAX_BYTES + 1]);
-        assert!(read_release(response.into())
-            .await
-            .unwrap_err()
-            .contains("512 KiB"));
+    async fn rejects_oversize_api_and_mirror_responses_and_reports_direct_failure() {
+        for source in [LatestSource::Api, LatestSource::Mirror(MIRRORS[0])] {
+            let response = hyper::Response::new(vec![b' '; MAX_BYTES + 1]);
+            assert!(source
+                .read(response.into())
+                .await
+                .unwrap_err()
+                .contains("512 KiB"));
+        }
         let result = fetch_latest(
             &Version::new(1, 0, 0),
             || true,
-            |url| {
-                assert_eq!(url, format!("{API}/latest"));
+            |_| {
                 std::future::ready(Ok(hyper::Response::builder()
                     .status(500)
                     .body("")
@@ -411,5 +487,132 @@ mod tests {
         )
         .await;
         assert!(result.unwrap_err().contains("500"));
+    }
+
+    #[test]
+    fn mirror_only_accepts_stable_semver_and_links_to_this_fork_and_version() {
+        for version in [
+            "",
+            "1.2",
+            "v1.2.3",
+            "1.2.03",
+            "2.0.0-beta.1",
+            "2.0.0/../other",
+        ] {
+            let data = serde_json::json!({ "version": version });
+            assert!(parse_mirror(data.to_string().as_bytes()).is_err());
+        }
+        for url in [
+            "https://github.com/other/repo/releases/download/v2.0.0/installer",
+            "https://github.com.evil.invalid/leonzhou19940810/fgo-davinci-workshop/releases/download/v2.0.0/installer",
+            &format!("{}{RELEASES}download/v2.0.0/installer", MIRRORS[0]),
+            &format!("{RELEASES}download/v2.0.0/../../../../other/installer"),
+            &format!("{RELEASES}download/v2.0.1/installer"),
+        ] {
+            for data in [
+                serde_json::json!({"version":"2.0.0", "platforms":{"windows-x86_64":{"url":url}}}),
+                serde_json::json!({"version":"2.0.0", "url":url}),
+                serde_json::json!({"version":"2.0.0", "releaseUrl":url}),
+            ] {
+                assert!(parse_mirror(data.to_string().as_bytes()).is_err(), "{data}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_failure_then_bad_redirect_and_bad_mirror_use_next_read_only_manifest() {
+        let mut requests = vec![];
+        let baseline = Version::new(1, 0, 0);
+        let result = fetch_latest(
+            &baseline,
+            || true,
+            |url| {
+                requests.push(url);
+                let response = match requests.len() {
+                    // Construct a reqwest failure locally without any network I/O.
+                    1 => Err(Client::new().get("invalid url").build().unwrap_err()),
+                    2 => Ok(hyper::Response::builder()
+                        .status(302)
+                        .header(
+                            "Location",
+                            "https://github.com/other/fork/releases/tag/v3.0.0",
+                        )
+                        .body("")
+                        .unwrap()
+                        .into()),
+                    3 => Ok(hyper::Response::new(r#"{"version":"99.0.0-rc.1"}"#).into()),
+                    4 => Ok(hyper::Response::new(
+                        serde_json::json!({
+                            "version": "2.0.0", "notes": "### 修复\n- 启动问题",
+                            "platforms": {"darwin-aarch64": {
+                                "url": format!("{RELEASES}download/v2.0.0/app.tar.gz"),
+                                "signature": "untrusted"
+                            }}
+                        })
+                        .to_string(),
+                    )
+                    .into()),
+                    _ => panic!("unexpected request"),
+                };
+                std::future::ready(response)
+            },
+        )
+        .await;
+        assert_eq!(
+            requests,
+            [
+                format!("{API}/latest"),
+                format!("{RELEASES}latest"),
+                format!("https://ghfast.top/{RELEASES}download/app-latest/latest.json"),
+                format!("https://gh-proxy.com/{RELEASES}download/app-latest/latest.json"),
+            ]
+        );
+        assert!(requests[2..].iter().all(|url| !is_fork_download(url)));
+        let Update(update) = super::super::github_fallback(
+            &baseline,
+            super::super::SignedFeed::Failed("网络超时".into()),
+            result,
+        )
+        .unwrap() else {
+            panic!("expected mirror reminder")
+        };
+        assert_eq!(update.version, "2.0.0");
+        assert_eq!(update.body.as_deref(), Some("### 修复\n- 启动问题"));
+        assert_eq!(update.release_url, format!("{RELEASES}tag/v2.0.0"));
+        assert_eq!(update.rid, None);
+        assert!(!update.can_install);
+        assert_eq!(update.raw_json, serde_json::json!({}));
+    }
+
+    #[tokio::test]
+    async fn first_mirror_respects_pending_install_and_cancellation_stops_the_next_request() {
+        for cancel in [false, true] {
+            let allowed = std::cell::Cell::new(true);
+            let mut attempts = 0;
+            let result = fetch_latest(
+                &Version::new(2, 0, 0),
+                || allowed.get(),
+                |_| {
+                    attempts += 1;
+                    let response = match attempts {
+                        1 | 2 => hyper::Response::builder().status(503).body("").unwrap(),
+                        3 if cancel => {
+                            allowed.set(false);
+                            hyper::Response::new("bad json")
+                        }
+                        3 => hyper::Response::new(r#"{"version":"2.0.0+cached","notes":""}"#),
+                        _ => panic!("unexpected second mirror request"),
+                    };
+                    std::future::ready(Ok(response.into()))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(attempts, 3);
+            assert!(matches!(
+                (result, cancel),
+                (Cancelled, true) | (UpToDate, false)
+            ));
+        }
     }
 }

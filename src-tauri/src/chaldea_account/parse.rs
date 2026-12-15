@@ -194,6 +194,7 @@ fn row(table: &str, value: &Value, mode: Mode) -> Result<(String, Value), ()> {
                 ("lv", "level"),
                 ("exp", "exp"),
                 ("qp", "qp"),
+                ("costMax", "costMax"),
                 ("freeStone", "freeStone"),
                 ("chargeStone", "paidStone"),
                 ("stone", "stone"),

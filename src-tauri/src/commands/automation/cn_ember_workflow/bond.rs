@@ -6,7 +6,7 @@ use super::{
     check, fail, get_cn_ember_workflow, load, stop_cn_ember_workflow, EmberStage, EmberWorkflow,
     EmberWorkflowStore,
 };
-use crate::commands::automation::{start_battle_with_completion, BattleCompletion, BattleStart};
+use crate::commands::automation::{start_battle_with_completion, BattleCompletion};
 use crate::runner::{RunConfig, RunnerHandle};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
@@ -122,23 +122,26 @@ pub(crate) fn start_battle_after_bond(
     let previous = get_cn_ember_workflow(app.clone())?;
     let Some(mut workflow) = linked_workflow(previous, &ticket_id, expected_ember_id.as_deref())?
     else {
-        return start_battle_with_completion(&app, BattleStart::Desktop(config), None, route_token)
-            .map(|_| ());
+        let start = super::continuation_start(config, |id| super::read_config_snapshot(&app, id))?;
+        return start_battle_with_completion(&app, start, None, route_token).map(|_| ());
     };
     check(&app, &workflow.id)?;
     workflow = resume_after_bond(workflow, &ticket_id, config.max_mission_runs)?;
     let id = workflow.id.clone();
-    DeviceContinuation {
-        app: app.clone(),
-        id: id.clone(),
-    }
-    .save(EmberStage::AwaitingBond, workflow)?;
+    config.scheduler_zero_spend |= workflow.scheduled;
+    workflow.scheduled = config.scheduler_zero_spend;
     config.ap_recovery_items.clear();
     config.use_teapot = false;
     config.use_storm_pod = false;
     config.activity_quest = None;
     config.storm_pod_restock = None;
     config.bond_rotation = None;
+    let start = super::continuation_start(config, |id| super::read_config_snapshot(&app, id))?;
+    DeviceContinuation {
+        app: app.clone(),
+        id: id.clone(),
+    }
+    .save(EmberStage::AwaitingBond, workflow)?;
     let completion_id = id.clone();
     let done: BattleCompletion = Box::new(move |app, run| {
         tauri::async_runtime::spawn(async move {
@@ -149,7 +152,7 @@ pub(crate) fn start_battle_after_bond(
     });
     let run_id = match start_battle_with_completion(
         &app,
-        BattleStart::Desktop(config),
+        start,
         Some(done),
         route_token,
     ) {

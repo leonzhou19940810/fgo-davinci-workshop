@@ -12,6 +12,8 @@ export interface SchedulerTaskConfig {
   projectId?: string | null;
   questId?: number | null;
   questLabel?: string | null;
+  /** P20 activity entry cost per run. Zero is a free entry, absent means a chapter quest. */
+  activityStormPods?: number | null;
   chapterId?: number | null;
   chapterIds?: number[] | null;
   chapterLabel?: string | null;

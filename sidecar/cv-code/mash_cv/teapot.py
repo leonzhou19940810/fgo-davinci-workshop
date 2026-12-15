@@ -27,13 +27,43 @@ def read_quest_items(frame, repeat):
         area = (0.16, 0.50, 0.83, 0.82)
     else:
         area = (0.43, 0.85, 0.83, 1.0)
-    return {
-        "teapot": _read_switch(frame, "teapot", area, (189, 43), True),
-        "stormPod": _read_switch(frame, "storm-pod", area, (177, 44), True),
-    }
+    tea_offset, pod_offset = (189, 43), (177, 44)
+    tea = _read_switch(frame, "teapot", area, tea_offset, True)
+    pod = _read_switch(frame, "storm-pod", area, pod_offset, True)
+    # Only a verified switch (artwork, colour and glyph) can explain a
+    # weak match. Never replace a positive ON/OFF reading of either item.
+    if pod["state"] == "unknown" and "point" in tea:
+        pod = _read_switch(frame, "storm-pod", area, pod_offset, True,
+                           (tea["point"], "teapot", tea_offset))
+    elif tea["state"] == "unknown" and "point" in pod:
+        tea = _read_switch(frame, "teapot", area, tea_offset, True,
+                           (pod["point"], "storm-pod", pod_offset))
+    return {"teapot": tea, "stormPod": pod}
 
 
-def _read_switch(frame, name, area, offset, check_text):
+def _exclude_occupied_slot(matches, frame, occupied, scale, origin, size):
+    point, name, offset = occupied
+    x = round(point["x"] * frame.shape[1])
+    y = round(point["y"] * frame.shape[0])
+    left, top = x - round(offset[0] * scale), y - round(offset[1] * scale)
+    h, w = (round(n * scale) for n in _template(name).shape)
+    artwork = frame[top:top+h, left:left+w]
+    hue, sat, val = cv2.split(cv2.cvtColor(artwork, cv2.COLOR_BGR2HSV))
+    # The teapot has a violet body, the pod a cyan body. Colour gates
+    # exclusion only: a faded or ambiguous icon must not hide another item.
+    accent = ((hue >= 118) & (hue <= 155)) if name == "teapot" else ((hue >= 80) & (hue <= 108))
+    if np.mean(accent & (sat > 50) & (val > 60)) < 0.08:
+        return
+    # Mask candidate centres on the confirmed icon and its switch rim.
+    # Keep other peaks (including a second, unreadable item) in the search.
+    radius = round(42 * scale)
+    for x0, y0, x1, y1 in ((left, top, left+w, top+h),
+                           (x-radius, y-radius, x+radius, y+radius)):
+        dx, dy = origin[0] + size[0] // 2, origin[1] + size[1] // 2
+        matches[max(0, y0-dy):max(0, y1-dy), max(0, x0-dx):max(0, x1-dx)] = -1
+
+
+def _read_switch(frame, name, area, offset, check_text, occupied=None):
     height, width = frame.shape[:2]
     x0, y0, x1, y1 = [round(n * s) for n, s in zip(area, (width, height, width, height))]
     gray = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
@@ -45,6 +75,8 @@ def _read_switch(frame, name, area, offset, check_text):
         return {"state": "unknown"}
     template = cv2.resize(icon, size, interpolation=cv2.INTER_AREA)
     matches = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)
+    if occupied and matches.max() < 0.83:
+        _exclude_occupied_slot(matches, frame, occupied, scale, (x0, y0), size)
     _, score, _, (left, top) = cv2.minMaxLoc(matches)
     if score < 0.62:
         return {"state": "absent"}

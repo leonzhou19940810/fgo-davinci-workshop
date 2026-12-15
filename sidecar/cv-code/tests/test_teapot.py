@@ -51,3 +51,49 @@ def test_distinguishes_storm_pod_and_teapot_on_actual_cn_screens(width):
     controls = read_quest_items(resize(single), False)
     assert controls["stormPod"]["state"] == "on"
     assert controls["teapot"]["state"] == "absent"
+
+
+@pytest.mark.parametrize("width", [1280, 1920, 2560])
+@pytest.mark.parametrize("state", ["on", "off"])
+def test_teapot_only_and_empty_bar_have_no_storm_pod(width, state):
+    from mash_cv.teapot import read_quest_items
+
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    assert read_quest_items(frame, False)["stormPod"]["state"] == "absent"
+    crop = read_image(str(DATA / f"teapot/{state}.png"))
+    frame[965:965+crop.shape[0], 1120:1120+crop.shape[1]] = crop
+    result = read_quest_items(cv2.resize(frame, (width, width * 9 // 16)), False)
+    assert result["teapot"]["state"] == state
+    assert result["stormPod"]["state"] == "absent"
+
+
+@pytest.mark.parametrize("anchor", ["teapot", "storm-pod"])
+@pytest.mark.parametrize("extra_peak", [False, True])
+def test_only_weak_peaks_on_confirmed_item_are_excluded(monkeypatch, anchor, extra_peak):
+    from mash_cv import teapot
+
+    if anchor == "teapot":
+        crop = read_image(str(DATA / "teapot/on.png"))
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        frame[965:965+crop.shape[0], 1120:1120+crop.shape[1]] = crop
+        other, confirmed, weak = "storm-pod", "teapot", "stormPod"
+    else:
+        frame = cv2.resize(read_image(str(DATA / "screenshots/team_confirm_cn_olga.png")), (1920, 1080))
+        other, confirmed, weak = "teapot", "stormPod", "teapot"
+
+    real_match = cv2.matchTemplate
+
+    def match(roi, template, method):
+        peaks = real_match(roi, template, method)
+        if np.array_equal(template, teapot._template(other)):
+            # Same artwork, its switch rim, and optionally a distinct slot.
+            peaks[55, 316] = .78
+            peaks[90, 474] = .74
+            if extra_peak:
+                peaks[55, 60] = .70
+        return peaks
+
+    monkeypatch.setattr(cv2, "matchTemplate", match)
+    result = teapot.read_quest_items(frame, False)
+    assert result[confirmed]["state"] == "on"
+    assert result[weak]["state"] == ("unknown" if extra_peak else "absent")

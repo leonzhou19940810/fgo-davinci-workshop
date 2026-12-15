@@ -23,7 +23,8 @@ fn format_queue_completion_message(w: &ChapterClearWorkflow) -> String {
         }
     }
     let mut parts = vec![format!(
-        "多章 0 AP 首通完成（{} 章）：本轮首通 {} 关",
+        "多章 {} 首通完成（{} 章）：本轮首通 {} 关",
+        if w.allow_natural_ap { "自然体" } else { "0 AP" },
         w.chapters.len(),
         w.completed_quests
     )];
@@ -386,7 +387,7 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
             port.save(saved)?;
             continue;
         }
-        if let Err(error) = eligible(&observation) {
+        if let Err(error) = eligible(&observation, saved.workflow.allow_natural_ap) {
             // A new unknown/paid reading invalidates any stale authorization,
             // but keep the old progress for a pending successful-battle check.
             if observation.ap != Some(0) {
@@ -394,7 +395,7 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
                     prior.ap = observation.ap;
                 }
             }
-            if is_queue {
+            if is_queue && !saved.workflow.allow_natural_ap {
                 if let Some(ap) = observation.ap.filter(|&v| v > 0) {
                     saved.workflow.quests[index].status = ChapterClearQuestStatus::Skipped;
                     saved.workflow.quests[index].skip_reason =
@@ -463,15 +464,19 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
         reset_not_zero_ap_streak(&mut saved);
         saved.workflow.paused_by_activity_end = false;
         saved.workflow.stage = ChapterClearStage::Entering;
-        saved.workflow.message = format!("进入「{}」的 0 AP 首通阶段", observation.title);
+        let ap = observation.ap.ok_or("未读清当前 AP")?;
+        saved.workflow.message = format!("进入「{}」的 {ap} AP 首通阶段", observation.title);
         // Only a verified entry can authorize a future retreat. A failed
         // support-list handoff must not leave an old 0 AP authorization.
         saved.prior = None;
         saved.attempt_id = None;
         port.save(saved)?;
-        let entered = port.enter(quest_id).await?;
+        let entered = port.enter(quest_id, ap).await?;
         saved = port.read()?;
-        eligible(&entered)?;
+        eligible(&entered, saved.workflow.allow_natural_ap)?;
+        if entered.ap != observation.ap {
+            return Err("关卡 AP 已变化，请重新核对".into());
+        }
         if entered.quest_id != quest_id {
             return Err("进入的关卡身份与清理队列不一致".into());
         }

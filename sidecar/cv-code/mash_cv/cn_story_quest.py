@@ -625,8 +625,7 @@ def _has_ooku_lantern_cost(image, row_top: int, recognize) -> bool:
         "x": .59, "y": (row_top + 75) / _REF_HEIGHT,
         "w": .14, "h": 105 / _REF_HEIGHT,
     }).get("fragments", [])
-    text = _point_text(tight)
-    if _explicit_item_cost(text):
+    if _explicit_item_cost(_point_text(tight)) or _unmarked_item_cost(tight):
         return True
     values = [
         f for f in tight
@@ -641,12 +640,75 @@ def _has_ooku_lantern_cost(image, row_top: int, recognize) -> bool:
     )
 
 
+_NO_COST = re.compile(r"(?:失败时)?(?:无|不|没有)消耗")
+_REWARD_LABEL = re.compile(r"报酬|奖励|掉落|已获取")
+_ROW_LABEL = re.compile(
+    r"等级|推荐|剩余|期间|任务进(?:行)?度|仅限|首次通关|限定|自由关卡|减半|只能选择|出击限制"
+)
+
+
 def _explicit_item_cost(text: str) -> bool:
-    text = re.sub(r"(?:失败时)?(?:无|不|没有)消耗", "", text)
-    return (
-        "御铃行灯" in text or "消耗道具" in text
-        or ("消耗" in text or "AP" in text) and bool(re.search(r"[×XＸ]\d+", text))
+    # A reward can have its own name and multiplier. Only resume looking
+    # for a price at an explicit cost label after a reward.
+    text = _NO_COST.sub("", _key(text))
+    text = re.sub(rf"(?:{_REWARD_LABEL.pattern}).*?(?=消耗|$)", "", text)
+    if any(key in text for key in ("御铃行灯", "御鈴行燈", "消耗道具")):
+        return True
+    if "消耗" in text and any(name in text for name in ("虚数之", "虚数道具", "风暴罐", "KP")):
+        return True
+    # An icon-only price may leave just the multiplier beside the AP box.
+    if re.search(r"(?:消耗|AP为?\d*)[×XＸ]\d+", text):
+        return True
+    return any(
+        not _ROW_LABEL.search(match[1])
+        for match in re.finditer(r"([\u4e00-\u9fffA-Z]{2,})[×XＸ]\d+", text)
     )
+
+
+def _unmarked_item_cost(fragments: list[dict]) -> bool:
+    # At 1080p the progress label sits about 44 px above the AP / item row.
+    # Bound each line's full height spread so a stray box cannot bridge rows.
+    def center_y(f):
+        rect = f["region"]
+        return (rect["y"] + rect["h"] / 2) * _REF_HEIGHT
+
+    lines: list[list[dict]] = []
+    for fragment in sorted(fragments, key=center_y):
+        if not lines or center_y(fragment) - center_y(lines[-1][0]) > 27:
+            lines.append([])
+        lines[-1].append(fragment)
+    return any(_unmarked_line_cost(sorted(line, key=lambda f: f["region"]["x"])) for line in lines)
+
+
+def _unmarked_line_cost(fragments: list[dict]) -> bool:
+    # Keep the name and count local. Joining the entire band loses both the
+    # boundary after AP 0 and the distinction between prices and reward rows.
+    reward = False
+    previous_name = None
+    for fragment in fragments:
+        rect = fragment["region"]
+        token = _NO_COST.sub("", _key(fragment["text"])).translate(_FULLWIDTH_DIGITS)
+        if "消耗" in token:
+            token = token.rsplit("消耗", 1)[-1]
+            reward = False
+            previous_name = None
+        if _REWARD_LABEL.search(token):
+            reward = True
+        if reward or _ROW_LABEL.search(token):
+            previous_name = None
+            continue
+        token = re.sub(r"^AP为?\d+|AP为?\d+$", "", token)
+        if previous_name and re.fullmatch(r"[1-9]\d*", token):
+            gap = rect["x"] - (previous_name["x"] + previous_name["w"])
+            if gap <= .045:
+                return True
+        previous_name = None
+        match = re.fullmatch(r"([\u4e00-\u9fff]{2,}|KP)([1-9]\d*)?", token)
+        if match and match[1] not in ("活动", "剧情", "助战", "进度", "通关", "关卡"):
+            if match[2]:
+                return True
+            previous_name = rect
+    return False
 
 
 def _has_item_cost(image, fragments: list[dict], row_top: int, recognize) -> bool:
@@ -656,29 +718,15 @@ def _has_item_cost(image, fragments: list[dict], row_top: int, recognize) -> boo
         and row_top + 60 <= (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT
         <= row_top + 185
     ]
-    text = _point_text(sorted(band, key=lambda f: f["region"]["x"]))
-    if _explicit_item_cost(text):
+    band.sort(key=lambda f: f["region"]["x"])
+    text = _point_text(band)
+    if _explicit_item_cost(text) or _unmarked_item_cost(band) or re.fullmatch(r"消耗[1-9]\d*", text):
         return True
     if any("失败时无消耗" in _key(f["text"]) and f.get("ocrConfidence", 0) >= .92
            and .58 <= f["region"]["x"] <= .74 for f in band):
         if _has_ooku_lantern_cost(image, row_top, recognize):
             return True
-    # A refund notice, a formation restriction or an unreadable AP digit
-    # is not by itself evidence of a price.
-    text = re.sub(r"(?:失败时)?(?:无|不|没有)消耗", "", text)
-    if "消耗" not in text:
-        return False
-    for label in (*_TITLE_NOISE, *_SUPPORT_ONLY_MARKERS, "首次报酬", "已获取", "任务进度",
-                  "战斗前编队", "编制需符合要求", "编成制限"):
-        text = text.replace(label, "")
-    text = re.sub(r"只能选择\d+骑出击", "", text)
-    if "AP" in text:
-        # The AP box may sit between the price label and the item name.
-        rest = re.sub(r"(?:AP|消费|消耗)减半|首次通关前|举办期间\d*日?", "", text)
-        rest = re.sub(r"AP为?\d*|消耗", "", rest)
-        return bool(re.search(r"[\u4e00-\u9fff]{2,}", rest))
-    rest = text.replace("消耗", "")
-    return bool(re.search(r"\d|[\u4e00-\u9fff]|[A-WYZ]{2,}", rest))
+    return False
 
 
 def _extract_title(fragments: list[dict], row_top: int) -> str:
@@ -716,6 +764,132 @@ def _detect_free_quest(fragments: list[dict], row_top: int, has_infinity: bool) 
     return left_free and left_quest
 
 
+def _green_grid_pluses(img: np.ndarray) -> list[tuple[float, float]]:
+    """Return only isolated bright crosses inside the dark green grid, never HUD icons."""
+    area = img[175:850, 175:1660]
+    hsv = cv2.cvtColor(area, cv2.COLOR_BGR2HSV)
+    green = cv2.inRange(hsv, (35, 45, 12), (100, 255, 155))
+    if cv2.countNonZero(green) < green.size * .38:
+        return []
+    edges = cv2.Canny(hsv[:, :, 2], 22, 65)
+    for axis in (0, 1):
+        # Several long, distinct horizontal and vertical strokes are required.
+        lines = np.flatnonzero(np.mean(edges > 0, axis=axis) > .22)
+        if len(lines) == 0 or np.count_nonzero(np.diff(lines) > 12) < 2:
+            return []
+    bright = cv2.inRange(hsv, (0, 0, 198), (179, 255, 255))
+    candidates = []
+    for x, y, w, h, _ in cv2.connectedComponentsWithStats(bright)[2][1:]:
+        if not (16 <= w <= 72 and 16 <= h <= 72 and .80 <= w / h <= 1.25):
+            continue
+        patch = cv2.resize(bright[y:y+h, x:x+w], (21, 21), interpolation=cv2.INTER_AREA)
+        if min(patch[9:12, :].mean(), patch[:, 9:12].mean()) < 200:
+            continue
+        outer = np.r_[0:6, 15:21]
+        if patch[np.ix_(outer, outer)].mean() > 18:
+            continue
+        cx, cy = x + w // 2, y + h // 2
+        if cx < 48 or cy < 48 or green[cy-48:cy+48, cx-48:cx+48].mean() < 120:
+            continue
+        candidates.append(((175 + cx) / _REF_WIDTH, (175 + cy) / _REF_HEIGHT))
+    return candidates
+
+
+def _map_center(f: dict) -> tuple[float, float]:
+    r = f["region"]
+    return r["x"] + r["w"] / 2, r["y"] + r["h"] / 2
+
+
+def _map_cost_or_choice(fragments):
+    text = _point_text(fragments)
+    danger = (
+        r"御[铃鈴]行[灯燈]|虚数之|虚数道具|[×XＸ*]\d|\d+个|苹果|圣晶石|令咒|风暴罐|茶壶|"
+        r"恢复|回复|复活|续关|购买|支付|所需道具|持有数|不足|死胡同|死路|机关|分岔|"
+        r"选择路线|请选择|二选一|非免费|不免费|AP为?0*[1-9]|[1-9]\d*AP"
+    )
+    remainder = re.sub(r"失败时无消耗|无消耗|不消耗|消耗AP为?0(?!\d)|消耗0(?!\d)", "", text)
+    return re.search(danger, text) or "消耗" in remainder
+
+
+def _map_action(img, fragments, gate: str, recognize):
+    """A price is local to one room/cell or modal. Never borrow it from a quest card."""
+    def blocked(reason):
+        return {"kind": "blocked", "label": reason}
+
+    def action(kind, label, x, y):
+        return {"kind": kind, "label": label, "tap": {"x": x, "y": y},
+                "ap": 0, "noItemCost": True}
+
+    def context(parts):
+        confident = [f for f in parts if f.get("ocrConfidence", 0) >= .90]
+        header = _point_text([f for f in confident if _map_center(f)[1] < .14])
+        ooku = ("大奥" in header or "德川回天迷宫" in header) and "奥林" not in header
+        confirm = re.search("是否开始探查|是否进行探查|是否进行声呐扫描|确认探查", _point_text(confident))
+        return confident, ooku, bool(confirm)
+
+    confident, ooku, confirm = context(fragments)
+    if not (ooku or gate or confirm):
+        return None
+    if not confirm and ooku and ("下一个" in _point_text(fragments) or find_cn_map_next_marker(img)["found"]):
+        return None
+    danger_message = "地图有道具消耗、机关或不明分支，请手动核对"
+    if _map_cost_or_choice(fragments):
+        return blocked(danger_message)
+    if ocr_budget_remaining() is not None:
+        # Every live command has a shared budget, even without a text recognizer.
+        fragments = recognize(img, {"x": 0., "y": 0., "w": 1., "h": 1.}, min_score=.30).get("fragments", [])
+        confident, safety_ooku, safety_confirm = context(fragments)
+        if (ooku, confirm) != (safety_ooku, safety_confirm) or _map_cost_or_choice(fragments):
+            return blocked(danger_message)
+    text = _point_text(fragments)
+
+    def free_price(local):
+        tokens = [_key(f["text"]) for f in local]
+        return (any(re.fullmatch(r"(?:消耗)?(?:AP为?0|0AP)", t) for t in tokens)
+                and any(t in ("无消耗", "不消耗", "无需道具", "道具消耗0", "免费") for t in tokens))
+
+    if confirm:
+        body = [f for f in confident if .2 < _map_center(f)[0] < .8 and .2 < _map_center(f)[1] < .68]
+        buttons = [f for f in confident if .5 < _map_center(f)[0] < .82 and .68 < _map_center(f)[1] < .91
+                   and _key(f["text"]) in ("确认", "决定", "确定", "是")]
+        if free_price(body) and len(buttons) == 1 and re.search("是否开始探查|是否进行探查|是否进行声呐扫描|确认探查", _point_text(body)):
+            return action("sonarConfirm", "探查确认", *_map_center(buttons[0]))
+        return blocked("声呐确认框未能核实 0 AP 和无道具消耗")
+
+    if ooku:
+        # Normal Next navigation still has priority. A room plaque is a
+        # navigation target only; its resulting quest is read independently.
+        if "下一个" in text:
+            return None
+        rooms = []
+        for f in confident:
+            x, y = _map_center(f)
+            label = _key(f["text"])
+            if not (.10 < x < .87 and .17 < y < .76 and re.search("房间|支线|走廊|之室|之间", label)):
+                continue
+            nearby = _point_text([r for r in confident if abs(_map_center(r)[0]-x) < .08 and abs(_map_center(r)[1]-y) < .065])
+            if re.search("未通关|未完成|NEW", nearby) and re.search(r"AP为?0(?!\d)|(?<!\d)0AP", nearby):
+                rooms.append(action("ookuRoom", label, x, y))
+        if len(rooms) == 1:
+            return rooms[0]
+        if rooms:
+            return blocked("大奥存在多条支线，请手动选择房间")
+        return None
+
+    sonar = any(_map_center(f)[0] < .29 and _map_center(f)[1] < .24
+                and _key(f["text"]) in ("声呐扫描", "声纳扫描", "声呐", "声纳") for f in confident)
+    if not sonar:
+        return None
+    cells = []
+    for x, y in _green_grid_pluses(img):
+        local = [f for f in confident if abs(_map_center(f)[0]-x) <= .055 and abs(_map_center(f)[1]-y) <= .065]
+        if free_price(local):
+            cells.append(action("sonarCell", "声呐探查格", x, y))
+    if len(cells) > 1:
+        return blocked("声呐有多个可选探查格，请手动选择方向")
+    return cells[0] if cells else None
+
+
 def read_cn_story_list(
     image: np.ndarray,
     recognize: Callable[[np.ndarray, dict], dict],
@@ -731,7 +905,7 @@ def read_cn_story_list(
         # Grey locked cards may have no visible progress strip. Include the
         # map HUD and the next-card text in one bounded pass.
         all_fragments = recognize(
-            img, {"x": 0.15, "y": 0.0, "w": 0.85, "h": 0.86}
+            img, {"x": 0.0, "y": 0.0, "w": 1.0, "h": 0.90}
         ).get("fragments", [])
     else:
         all_fragments = recognize(
@@ -900,8 +1074,20 @@ def read_cn_story_list(
     # Keep lock evidence separate from the chapter identity used for buffs.
     if not any(key in gate_text for key in ("虚数探查点数达", "到达下个局面所需点数")):
         gate_text = ""
+    map_action = None
+    has_battle = any(
+        not r["isFreeQuest"] and not r["locked"] and not r["itemCost"]
+        and r["cleared"] is False and r["ap"] == 0 and r["progress"] is not None
+        and r["total"] is not None and r["progress"] < r["total"]
+        for r in rows
+    )
+    if not rows or (gate_text and not has_battle) or re.search(
+        "是否开始探查|是否进行探查|是否进行声呐扫描|确认探查", _point_text(all_fragments)
+    ):
+        map_action = _map_action(img, all_fragments, gate_text, recognize)
     at_top, at_bottom = _scroll_edges(img)
     return {
+        "mapAction": map_action,
         "rows": rows,
         "atTop": at_top,
         "atBottom": at_bottom,

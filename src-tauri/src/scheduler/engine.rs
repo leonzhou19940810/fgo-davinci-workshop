@@ -1,7 +1,7 @@
 //! Pure deterministic FGO-Alas scheduling, AP sleep calculation, and circuit-breaker logic.
 
 use super::model::{
-    ScheduledTaskEntry, ScheduledTaskKind, SchedulerPhase, SchedulerState, TaskStatus,
+    BattleRoute, ScheduledTaskEntry, ScheduledTaskKind, SchedulerPhase, SchedulerState, TaskStatus,
     TerminalHudSnapshot, HUD_FRESHNESS_SECS, SECONDS_PER_AP,
 };
 
@@ -76,6 +76,10 @@ pub(crate) enum TaskOutcome {
         wake_at: i64,
         reason: String,
     },
+    ReselectActivity {
+        quest_id: u32,
+        reason: String,
+    },
     Failed {
         reason: String,
     },
@@ -84,12 +88,15 @@ pub(crate) enum TaskOutcome {
     },
 }
 
-fn hud_is_fresh(hud: Option<&TerminalHudSnapshot>, now_ts: i64) -> bool {
-    hud.is_some_and(|h| {
-        h.on_terminal
-            && h.ap_current.is_some()
-            && now_ts.saturating_sub(h.captured_at) <= HUD_FRESHNESS_SECS
-    })
+pub(super) fn hud_is_fresh(hud: &TerminalHudSnapshot, now_ts: i64) -> bool {
+    hud.on_terminal && now_ts.saturating_sub(hud.captured_at) <= HUD_FRESHNESS_SECS
+}
+
+fn wait_for_reading(hud: &TerminalHudSnapshot, field: &str) -> TaskReadiness {
+    TaskReadiness::WaitUntil {
+        wake_at: hud.captured_at + HUD_FRESHNESS_SECS + 1,
+        reason: format!("暂未读到{field}，等待下一次终端巡检"),
+    }
 }
 
 pub(crate) fn evaluate_task_readiness(
@@ -127,23 +134,25 @@ pub(crate) fn evaluate_task_readiness(
             let Some(hud) = state.hud.as_ref() else {
                 return TaskReadiness::NeedsHudRefresh;
             };
-            if !hud_is_fresh(Some(hud), now_ts) {
+            if !hud_is_fresh(hud, now_ts) {
                 return TaskReadiness::NeedsHudRefresh;
             }
-            let min_pods = task.config.min_storm_pods.max(1);
-            match hud.storm_pods {
-                Some(pods) if pods < min_pods => {
+            let cost = task.pods_per_run();
+            if cost > 0 {
+                let min_pods = task.config.min_storm_pods.max(cost);
+                let Some(pods) = hud.storm_pods else {
+                    return wait_for_reading(hud, "风暴罐");
+                };
+                if pods < min_pods {
                     return TaskReadiness::WaitUntil {
                         wake_at: next_cn_daily_reset(now_ts),
                         reason: format!("风暴罐余量 {pods} 不足 {min_pods}，等待次日 04:00 刷新"),
                     };
                 }
-                None => return TaskReadiness::NeedsHudRefresh,
-                Some(_) => {}
             }
             let needed_ap = task.config.min_ap_to_start.max(task.config.ap_cost.max(1));
             let Some((ap_cur, _ap_max)) = projected_ap(hud, now_ts) else {
-                return TaskReadiness::NeedsHudRefresh;
+                return wait_for_reading(hud, "自然体力");
             };
             if let Some(wake_at) = ap_recovery_ready_at(now_ts, ap_cur, needed_ap) {
                 return TaskReadiness::WaitUntil {
@@ -165,11 +174,11 @@ pub(crate) fn evaluate_task_readiness(
             let Some(hud) = state.hud.as_ref() else {
                 return TaskReadiness::NeedsHudRefresh;
             };
-            if !hud_is_fresh(Some(hud), now_ts) {
+            if !hud_is_fresh(hud, now_ts) {
                 return TaskReadiness::NeedsHudRefresh;
             }
             let Some((ap_cur, _ap_max)) = projected_ap(hud, now_ts) else {
-                return TaskReadiness::NeedsHudRefresh;
+                return wait_for_reading(hud, "自然体力");
             };
             let ap_cost = task.config.ap_cost.max(1);
             let needed_total = task
@@ -210,7 +219,22 @@ pub(crate) fn evaluate_task_readiness(
     }
 }
 
-pub(crate) fn pick_next_decision(state: &SchedulerState, now_ts: i64) -> SchedulerDecision {
+pub(super) fn recovers_activity(task: &ScheduledTaskEntry, pending: Option<u32>) -> bool {
+    pending.is_some()
+        && task.config.quest_id == pending
+        && matches!(task.battle_route(), BattleRoute::Activity { .. })
+        && task
+            .config
+            .project_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty())
+}
+
+pub(crate) fn pick_next_decision(
+    state: &SchedulerState,
+    now_ts: i64,
+    pending: Option<u32>,
+) -> SchedulerDecision {
     if state.phase == SchedulerPhase::CircuitBroken {
         return SchedulerDecision::CircuitBroken(state.message.clone());
     }
@@ -224,6 +248,27 @@ pub(crate) fn pick_next_decision(state: &SchedulerState, now_ts: i64) -> Schedul
         return SchedulerDecision::RunNow {
             task_id: manual.id.clone(),
             manual: true,
+        };
+    }
+
+    // A submitted entry owns the current screen. P10 cannot read the terminal
+    // here. Honour failure backoff without routing away from the support page.
+    if let Some(task) = state.tasks.iter().find(|t| {
+        t.enabled && t.status != TaskStatus::DisabledByBreaker && recovers_activity(t, pending)
+    }) {
+        if let Some(wake_at) = task
+            .next_run_at
+            .filter(|at| *at > now_ts && task.consecutive_failures > 0)
+        {
+            return SchedulerDecision::SleepUntil {
+                wake_at,
+                task_id: task.id.clone(),
+                reason: "等待重新核对已提交的活动入场结果".into(),
+            };
+        }
+        return SchedulerDecision::RunNow {
+            task_id: task.id.clone(),
+            manual: false,
         };
     }
 
@@ -342,6 +387,21 @@ pub(crate) fn apply_task_outcome(
             state.message = format!("「{title}」挂起：{reason}");
             state.push_log(now_ts, "info", Some(task_id), format!("「{title}」{reason}"));
         }
+        TaskOutcome::ReselectActivity { quest_id, reason } => {
+            let task = &mut state.tasks[idx];
+            task.status = TaskStatus::Idle;
+            // Never retire a replacement selected while the lookup was pending.
+            if task.kind == ScheduledTaskKind::StormPodClear
+                && task.config.quest_id == Some(quest_id)
+                && task.config.activity_storm_pods.is_some()
+            {
+                task.enabled = false;
+                task.next_run_at = None;
+                task.last_message = reason.clone();
+                state.message = format!("「{title}」{reason}");
+                state.push_log(now_ts, "warn", Some(task_id), state.message.clone());
+            }
+        }
         TaskOutcome::Failed { reason } => {
             state.tasks[idx].consecutive_failures += 1;
             state.consecutive_global_failures += 1;
@@ -372,7 +432,7 @@ pub(crate) fn apply_task_outcome(
                 state.phase = SchedulerPhase::CircuitBroken;
                 state.next_wake_at = None;
                 state.message = format!(
-                    "连续失败达到 {global_limit} 次，触发全局熔断保护并挂起，请检查蓝叠画面后恢复：{reason}"
+                    "连续失败达到 {global_limit} 次，触发全局熔断保护并挂起，请检查模拟器画面后恢复：{reason}"
                 );
                 state.push_log(now_ts, "error", None, state.message.clone());
             } else {

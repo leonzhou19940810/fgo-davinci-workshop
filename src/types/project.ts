@@ -155,6 +155,7 @@ export interface BondRotationSlot {
 export interface AutoDreamfireSettings {
   enabled: boolean;
   whitelistServantIds: number[];
+  replacements?: number[];
   maxPerServant: number;
   maxPerTask: number;
   minLanternsReserve: number;
@@ -162,6 +163,9 @@ export interface AutoDreamfireSettings {
 }
 
 export interface BondRotationSettings {
+  autoFill?: boolean;
+  fixedSlotIds?: string[];
+  fixedCeSlotIds?: string[];
   targetBondLevel?: number | null;
   enabled: boolean;
   slots: BondRotationSlot[];

@@ -174,6 +174,12 @@ fn recorded_old_location_closes_once_before_locating_the_next_quest() {
         ListingAction::Map
     ));
     let mut unknown = ListingRoute::default();
+    for _ in 0..2 {
+        assert!(matches!(
+            unknown.next(&frame.header, &frame.buttons, &[fragment("未识别地点")], &[], &map, &next),
+            Ok(ListingAction::Wait)
+        ));
+    }
     assert!(unknown
         .next(
             &frame.header,
@@ -2624,10 +2630,13 @@ fn fresh_resource_dialog_blocks_even_an_unchanged_zero_ap_card() {
 
 #[test]
 fn probed_card_reuse_rejects_changed_position_price_and_unknown_price() {
-    use super::runtime::same_zero_ap_card;
+    use super::runtime::{same_ap_card, same_zero_ap_card};
     use crate::screen::Point;
     let point = Point::new(0.70, 0.31);
     assert!(same_zero_ap_card(point, Some((point, Some(0)))));
+    assert!(same_ap_card(point, 21, Some((point, Some(21)))));
+    assert!(!same_ap_card(point, 21, Some((point, Some(22)))));
+    assert!(!same_ap_card(point, 21, Some((point, None))));
     for row in [
         None,
         Some((point, None)),
@@ -2645,4 +2654,117 @@ fn imaginary_voyage_alias_resolves_both_archive_and_legacy_chapter() {
     let banner = [fragment("虚数大海战 幻想急航 ～上浮吧鹦鹉螺号～")];
     assert!(pick_uncompleted_main_interlude_banner(&banner).is_some());
     assert!(banner_match(&[fragment("幻想急航")], "凹型虚数怪理", "幻想海沟").is_some());
+}
+
+#[test]
+fn menu_obscures_tunguska_badge_until_the_third_row_scrolls_up() {
+    let at = |text: &str, x, y, h| OcrFragment {
+        text: text.into(),
+        ocr_confidence: 0.99,
+        region: NormRect { x, y, w: 0.16, h },
+    };
+    let clipped = [
+        at("死想显现界域", 0.53, 0.497, 0.056),
+        at("-完成-", 0.83, 0.584, 0.050),
+        at("非灵长生存圈", 0.57, 0.720, 0.048),
+        at("通古斯卡·圣域", 0.57, 0.775, 0.065),
+        at("菜单", 0.89, 0.876, 0.058),
+    ];
+    assert!(pick_uncompleted_main_interlude_banner(&clipped).is_none());
+    let visible = [
+        at("通古斯卡·圣域", 0.57, 0.475, 0.065),
+        at("-完成-", 0.83, 0.55, 0.050),
+    ];
+    assert!(pick_uncompleted_main_interlude_banner(&visible).is_none());
+    assert!(pick_uncompleted_main_interlude_banner(&visible[..1]).is_some());
+}
+
+#[test]
+fn short_location_requires_unique_whole_plaque_on_a_confirmed_listing() {
+    use super::runtime::verify_open_listing;
+    let mut map = target_map();
+    map.spots = vec![MapSpot {
+        id: 1,
+        name: "学校".into(),
+        aliases: vec![],
+        x: 0.,
+        y: 0.,
+        quests: vec![],
+    }];
+    let at = |s, conf| OcrFragment {
+        ocr_confidence: conf,
+        ..fragment(s)
+    };
+    for name in ["锚点", "自家", "学校"] {
+        let names = [name.to_owned()];
+        let mut observations = 0;
+        let mut waits = 0;
+        let found = verify_open_listing(
+            &map,
+            name,
+            &names,
+            || {
+                observations += 1;
+                Ok(match observations {
+                    1 => None,
+                    2 => Some(vec![at(name, 0.81)]),
+                    _ => Some(vec![at(name, 0.82)]),
+                })
+            },
+            || {
+                waits += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(found);
+        assert_eq!((observations, waits), (3, 2));
+        assert!(spot_point(&[at(name, 0.89)], &names).is_none());
+        let header = [fragment("三位一体·梅塔特洛尼俄斯")];
+        let close = [fragment("关闭")];
+        assert!(matches!(
+            ListingRoute::default().next(&header, &close, &[at(name, 0.85)], &[], &map, &names),
+            Ok(ListingAction::Read)
+        ));
+        assert!(matches!(
+            ListingRoute::default().next(
+                &header,
+                &close,
+                &[at("学校", 0.83)],
+                &[],
+                &map,
+                &["锚点".into()]
+            ),
+            Ok(ListingAction::Close(_))
+        ));
+    }
+    for (name, rows) in [
+        ("自家", vec![at("自家附近", 0.99)]),
+        ("自家", vec![at("自家", 0.85), at("学校", 0.98)]),
+        ("自家", vec![at("自家", 0.83), at("自家", 0.97)]),
+        ("学校", vec![at("学校", 0.819)]),
+        ("旧校舍", vec![at("旧校舍", 0.89)]),
+    ] {
+        let mut frames = 0;
+        assert!(verify_open_listing(
+            &map,
+            name,
+            &[name.to_owned()],
+            || {
+                frames += 1;
+                Ok(Some(rows.clone()))
+            },
+            || Ok(())
+        )
+        .is_err());
+        assert_eq!(frames, 3);
+    }
+    assert!(verify_open_listing(
+        &map,
+        "学校",
+        &["学校".into()],
+        || Ok(None),
+        || Err("已停止".into())
+    )
+    .is_err());
 }

@@ -1,3 +1,4 @@
+import { Theme } from "@radix-ui/themes";
 import { vi } from "vitest";
 import { renderWithTheme } from "../../../../test/renderWithTheme";
 import type { Servant } from "../../../../types/servant";
@@ -45,6 +46,7 @@ export function setup(overrides?: {
   onSelectAnySupport?: () => Promise<void>;
   onOpenChange?: (open: boolean) => void;
   onPortraitSaved?: () => void;
+  appearance?: "light" | "dark";
   bondEquipment?: { key: string; id: number; name: string; borrowed: boolean }[];
   portraitRefreshKey?: number;
   defaultClassFilter?: string;
@@ -63,7 +65,8 @@ export function setup(overrides?: {
       onPortraitSaved={overrides?.onPortraitSaved}
       portraitRefreshKey={overrides?.portraitRefreshKey}
       defaultClassFilter={overrides?.defaultClassFilter}
-    />
+    />,
+    overrides?.appearance ? { wrapper: ({children}) => <Theme appearance={overrides.appearance}>{children}</Theme> } : undefined
   );
   return { ...utils, onSelect, onOpenChange };
 }

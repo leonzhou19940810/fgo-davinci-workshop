@@ -264,6 +264,45 @@ pub(super) fn observe_story_frame(
         ));
     }
 
+    // An inro overlay can leave the underlying list or team screen detectable.
+    // Resolve it before generic start, dialogue and reward controls.
+    if allow_prebattle_support_modal
+        && matches!(
+            screen,
+            Screen::Unknown | Screen::InterludeList | Screen::TeamConfirm
+        )
+        && unified_frags
+            .iter()
+            .any(|f| f.text.replace(' ', "").replace('籠', "笼").contains("印笼"))
+        && crate::runner::has_prebattle_support_modal_candidate(&unified_frags)
+    {
+        let safety = cv.ocr_region_with_min_score(
+            Some(frame),
+            crate::commands::automation::cn_nav::STORY_MODAL_UNIFIED_AREA,
+            crate::runner::SUPPORT_MODAL_SAFETY_OCR_MIN_SCORE,
+        )?;
+        let decision = crate::runner::story_prebattle_support_modal_decision(
+            &safety.fragments,
+            support_modal_ctx,
+        )
+        .unwrap_or(crate::runner::PrebattleSupportModalDecision::Pause(
+            "印笼消耗或选项不明确，请手动核对",
+        ));
+        return Ok((
+            StoryPhaseObservation {
+                screen,
+                defeat_prompt: false,
+                start_confirm: None,
+                story_skip: None,
+                story_skip_yes: None,
+                completion_tap: None,
+                reward_continue_only: None,
+                list_visible: false,
+            },
+            Some(decision),
+        ));
+    }
+
     if let Some(mut observation) = support_only_observation(screen, &unified_frags) {
         if observation.start_confirm.is_some() {
             // The normal OCR pass discards fragments below 0.50. Apply the

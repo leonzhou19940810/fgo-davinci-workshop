@@ -102,11 +102,12 @@ pub(super) async fn probe_cn_chapter_quest_typed(
 pub(crate) async fn enter_cn_chapter_clear_quest(
     app: crate::ProfileApp,
     quest_id: u32,
+    expected_ap: u32,
     cancel: Arc<AtomicBool>,
 ) -> Result<ChapterQuestObservation, String> {
     let global = app.global().clone();
     let cache = tauri::Manager::state::<QuestGuideCache>(&global);
-    chapter_quest(app, cache, quest_id, Some(0), true, Some(cancel)).await
+    chapter_quest(app, cache, quest_id, Some(expected_ap), true, Some(cancel)).await
 }
 
 #[tauri::command]

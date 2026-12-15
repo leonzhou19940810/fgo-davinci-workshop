@@ -202,6 +202,34 @@ fn watch_route(
     )
 }
 
+pub(super) fn prepare_return(
+    state: &mut MaintenanceTask,
+    protected_slots: impl FnOnce(&super::Project) -> Result<super::BTreeSet<String>, String>,
+    mut shop: impl FnMut(&mut MaintenanceTask) -> Result<(), String>,
+    persist: impl FnOnce(&MaintenanceTask) -> Result<(), String>,
+) -> Result<(), String> {
+    // A sent exchange must be reconciled first. transact never buys again
+    // while verifying a receipt. A later pause must not reopen that order.
+    let verifying = state.purchase.is_some() || state.summary.phase == MaintenancePhase::Submitted;
+    let exiting_shop = state.summary.phase == MaintenancePhase::Returning && requires_shop(state);
+    if verifying || exiting_shop {
+        shop(state)?;
+        if state.pending_successors.is_empty() {
+            return Ok(());
+        }
+        state.restock_requested = false;
+    }
+    if let Err(error) = state.recheck_successors(protected_slots) {
+        persist(state)?;
+        return Err(error);
+    }
+    if requires_shop(state) {
+        return shop(state);
+    }
+    state.summary.phase = MaintenancePhase::Returning;
+    persist(state)
+}
+
 fn native_transaction(app: &crate::ProfileApp, run: &Arc<BattleRunHandle>) -> Result<(), String> {
     check_run(app, run)?;
     locked(app, |state| {
@@ -216,36 +244,40 @@ fn native_transaction(app: &crate::ProfileApp, run: &Arc<BattleRunHandle>) -> Re
         if state.summary.remaining_runs == Some(0) {
             return Err("原定场数已完成".into());
         }
-        if !requires_shop(state) {
-            state.summary.phase = MaintenancePhase::Returning;
-            return save(app, state);
-        }
-        let app_copy = app.clone();
-        let run = run.clone();
-        let mut task = state.clone();
-        let result = tauri::async_runtime::block_on(cn_enhancement_entry::with_cn_menu(
-            app.clone(),
-            move |cv, frame, device, cancel| {
-                let _watch = watch(app_copy.clone(), run, cancel.clone());
-                let mut game = NativeShop {
-                    app: &app_copy,
-                    cv,
-                    frame,
-                    device,
-                    cancel,
-                };
-                transact(&mut task, &mut game, &mut |s| save(&app_copy, s))?;
-                Ok(task)
-            },
-        ));
-        match result {
-            Ok(task) => {
-                *state = task;
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
+        prepare_return(
+            state,
+            |project| super::rotation::protected_slots(app, project),
+            |task| native_shop(app, run, task),
+            |task| save(app, task),
+        )
     })
+}
+
+fn native_shop(
+    app: &crate::ProfileApp,
+    run: &Arc<BattleRunHandle>,
+    state: &mut MaintenanceTask,
+) -> Result<(), String> {
+    let app_copy = app.clone();
+    let run = run.clone();
+    let mut task = state.clone();
+    let result = tauri::async_runtime::block_on(cn_enhancement_entry::with_cn_menu(
+        app.clone(),
+        move |cv, frame, device, cancel| {
+            let _watch = watch(app_copy.clone(), run, cancel.clone());
+            let mut game = NativeShop {
+                app: &app_copy,
+                cv,
+                frame,
+                device,
+                cancel,
+            };
+            transact(&mut task, &mut game, &mut |s| save(&app_copy, s))?;
+            Ok(task)
+        },
+    ));
+    *state = result?;
+    Ok(())
 }
 
 fn mark_failure(app: &crate::ProfileApp, run: &Arc<BattleRunHandle>, error: String) {

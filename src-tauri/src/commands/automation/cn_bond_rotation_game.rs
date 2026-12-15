@@ -513,9 +513,9 @@ pub(crate) fn rotate_on_team_confirm(
         project: project.clone(),
         replacements: Vec::new(),
     };
-    let Some(settings) = config.bond_rotation.as_ref().filter(|s| s.enabled) else {
-        return Ok(no_change());
-    };
+    let defaults = BondRotationSettings::default();
+    let settings = config.bond_rotation.as_ref().unwrap_or(&defaults);
+    let policy = config.auto_dreamfire.as_ref();
     let protected = protected_slots(app, project)?;
     validate_settings(project, settings, &protected)?;
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -549,51 +549,111 @@ pub(crate) fn rotate_on_team_confirm(
         .filter(|s| s.kind == "servant")
         .filter_map(|s| s.servant_id)
         .collect();
-    for entry in &settings.slots {
-        let index = project
-            .slots
-            .iter()
-            .position(|s| s.id == entry.slot_id)
-            .ok_or("轮换槽位已变化")?;
-        let old = project.slots[index].servant_id.ok_or("轮换槽位尚未配置")?;
+    for (index, slot) in project.slots.iter().enumerate() {
+        let selection =
+            |gauge| selection_for_slot(project, index, settings, policy, &protected, gauge);
+        if selection(None)?.is_none() {
+            continue;
+        }
+        let old = slot.servant_id.ok_or("轮换槽位尚未配置")?;
         native.open_slot(index)?;
         let source = native
             .find_card(old, true)?
             .ok_or("未能核对当前槽位从者及羁绊上限")?;
-        if !source.bond.needs_rotation(settings.target_bond_level)? {
-            native.close_selector()?;
-            continue;
+        let choice = match selection(Some(&source.bond)) {
+            Ok(Some(choice)) => choice,
+            other => {
+                native.close_selector()?;
+                other?;
+                continue;
+            }
+        };
+        let successor = matches!(choice, Selection::Successor(_));
+        let target = if successor {
+            Some(15)
+        } else {
+            settings.target_bond_level
+        };
+        let mut automatic = if choice == Selection::Autofill {
+            match crate::commands::projects::autofill::rotation_choices(
+                app, project, index, settings,
+            ) {
+                Ok(choices) => Some(choices),
+                Err(e) => {
+                    native.close_selector()?;
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        let mut listed = match choice {
+            Selection::Listed(ids) | Selection::Successor(ids) => ids,
+            Selection::Autofill => vec![],
         }
+        .into_iter();
         let mut seen = BTreeSet::new();
-        let mut live = BTreeMap::from([(old, source.bond.clone())]);
-        for id in entry
-            .candidates
-            .iter()
-            .copied()
-            .filter(|id| !occupied.contains(id) && seen.insert(*id))
-        {
+        let mut selected = None;
+        loop {
+            (native.cancel)()?;
+            let next = match &mut automatic {
+                Some(choices) => choices.next(),
+                None => listed.next().map(|id| (id, None)),
+            };
+            let Some((id, ce)) = next else { break };
+            if occupied.contains(&id) || !seen.insert(id) {
+                continue;
+            }
             if let Some(card) = native.find_card(id, false)? {
-                if !card.selected && !card.in_team {
-                    let eligible = card.bond.candidate_eligible(settings.target_bond_level)?;
-                    live.insert(id, card.bond);
-                    if eligible {
-                        break;
-                    }
+                if !card.selected && !card.in_team && card.bond.candidate_eligible(target)? {
+                    selected = Some((id, card.bond, ce));
+                    break;
                 }
             }
         }
         native.close_selector()?;
-        // Use the same policy as the offline workflow tests, with only freshly
-        // read and selectable cards; no parallel production-only planner.
-        let single_slot = BondRotationSettings {
-            target_bond_level: settings.target_bond_level,
+        let (id, bond, ce) = selected.ok_or_else(|| {
+            format!(
+                "{} 号位{}",
+                index + 1,
+                if successor {
+                    "没有可接替的未满 15 绊候补，请核对列表与当前羁绊上限"
+                } else {
+                    "没有符合目标且可继续积累羁绊的候补，请核对持有、Cost 与羁绊"
+                }
+            )
+        })?;
+        // The live selector resolves one seat per transaction. Keep the
+        // ordinary planner's slot, occupancy and command checks on every path.
+        let one_seat = BondRotationSettings {
             enabled: true,
-            slots: vec![entry.clone()],
+            target_bond_level: target,
+            slots: vec![crate::models::BondRotationSlot {
+                slot_id: slot.id.clone(),
+                candidates: vec![id],
+            }],
+            ..Default::default()
         };
-        let plan = plan_rotations(project, &single_slot, &protected, &live)?
+        let gauges = BTreeMap::from([(old, source.bond), (id, bond)]);
+        let mut plan = plan_rotations(project, &one_seat, &protected, &gauges)?
             .into_iter()
             .next()
-            .ok_or("当前槽位无需轮换")?;
+            .ok_or("当前槽位已无需轮换")?;
+        apply_plan(project, &plan)?;
+        if automatic.is_some() || successor {
+            let suggestion = ce
+                .map(|id| {
+                    format!(
+                        "建议手动核对并改用「{}」",
+                        crate::commands::projects::autofill::rotation_ce_name(id)
+                    )
+                })
+                .unwrap_or_else(|| "请核对原礼装".into());
+            plan.equipment_advice = Some(format!(
+                "{} 号位仅换从者，保留礼装。{suggestion}",
+                index + 1
+            ));
+        }
         let mut record = RotationRecord {
             plan: plan.clone(),
             phase: RotationPhase::Planned,

@@ -8,10 +8,29 @@ use crate::commands::automation::{
     prepare_cn_ember_batch_limited, read_cn_ember_after_batch, restore_cn_ember_target,
     start_battle_with_completion, BattleCompletion, BattleStart, EmberBatch, EmberTarget,
 };
-use crate::runner::{BattleRunHandle, RunConfig, RunnerHandle};
+use crate::runner::{BattleRunHandle, RunnerHandle};
 use crate::storage::write_json_atomic;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+
+impl EmberWorkflow {
+    pub(super) fn refill_config(&self) -> Result<crate::runner::RunConfig, String> {
+        let mut config = self
+            .config
+            .clone()
+            .ok_or("旧流程缺少补刷配置，请重新开始")?;
+        config.max_mission_runs = Some(self.refill_runs);
+        config.repeat_mission = true;
+        config.ap_recovery_items.clear();
+        config.use_teapot = false;
+        config.use_storm_pod = false;
+        config.activity_quest = None;
+        config.storm_pod_restock = None;
+        config.bond_rotation = None;
+        config.scheduler_zero_spend = self.scheduled;
+        Ok(config)
+    }
+}
 
 pub(super) struct DeviceContinuation {
     pub(super) app: crate::ProfileApp,
@@ -54,6 +73,8 @@ impl Continuation for DeviceContinuation {
     }
     async fn refill(&mut self, workflow: EmberWorkflow) -> Result<FarmOutcome, String> {
         self.snapshot()?;
+        let config = workflow.refill_config()?;
+        let start = super::continuation_start(config, |id| super::read_config_snapshot(&self.app, id))?;
         let global = self.app.global().clone();
         let cache = tauri::Manager::state::<crate::commands::quest_guide::QuestGuideCache>(&global);
         enter_cn_ember_quest(
@@ -64,20 +85,8 @@ impl Continuation for DeviceContinuation {
         )
         .await?;
         self.snapshot()?;
-        let mut config = workflow
-            .config
-            .clone()
-            .ok_or("旧流程缺少补刷配置，请重新开始")?;
-        config.max_mission_runs = Some(workflow.refill_runs);
-        config.repeat_mission = true;
-        config.ap_recovery_items.clear();
-        config.use_teapot = false;
-        config.use_storm_pod = false;
-        config.activity_quest = None;
-        config.storm_pod_restock = None;
-        config.bond_rotation = None;
         let route_token = farming_route_token(&self.app, workflow.quest_id)?;
-        launch_continuation_battle(self.app.clone(), self.id.clone(), config, route_token)?;
+        launch_continuation_battle(self.app.clone(), self.id.clone(), start, route_token)?;
         Ok(FarmOutcome::Scheduled)
     }
     async fn apply(&mut self, batch: EmberBatch) -> Result<String, String> {
@@ -122,7 +131,7 @@ pub(super) fn farming_route_token(
 fn launch_continuation_battle(
     app: crate::ProfileApp,
     id: String,
-    config: RunConfig,
+    start: BattleStart,
     route_token: Option<String>,
 ) -> Result<(), String> {
     let completion_id = id.clone();
@@ -134,7 +143,7 @@ fn launch_continuation_battle(
         });
     });
     let run_id =
-        start_battle_with_completion(&app, BattleStart::Desktop(config), Some(done), route_token)?;
+        start_battle_with_completion(&app, start, Some(done), route_token)?;
     let run = app
         .state::<Mutex<RunnerHandle>>()
         .lock_or_recover()

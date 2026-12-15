@@ -362,17 +362,38 @@ describe("ServantSelectDialog", () => {
     ).toBeInTheDocument();
   });
 });
-it("prioritizes matching servants only while bond recommendations are enabled", async () => {
+it.each(["light", "dark"] as const)("shows stacked and individual bond bonuses in %s mode", async appearance => {
   const user = userEvent.setup();
-  setup({ bondEquipment: [{ key: "servant-2052", id: 2052, name: "检查报告", borrowed: false }] });
-  const toggle = screen.getByRole("switch", { name: "羁绊礼装推荐" });
+  const items = [
+    { ceId: 2052, name: "检查报告", borrowed: false },
+    { ceId: 910, name: "午茶时光", borrowed: true },
+  ];
+  setup({ appearance, bondEquipment: items.map(item => ({ ...item, key: String(item.ceId), id: item.ceId })) });
+  const toggle = screen.getByRole("switch", { name: "羁绊点数加成礼装推荐" });
   await screen.findByText("梅林");
-  vi.mocked(invoke).mockResolvedValueOnce({ ids: [150], message: "按基础特性匹配 1 位从者" });
+  const matched = items.map(item => ({ ...item, percent: 20, flat: 0 }));
+  vi.mocked(invoke).mockResolvedValueOnce({ summary: "整队", warnings: [], bonusesByServant: {
+    150: { totalPercent: 40, totalFlat: 0, matched },
+    215: { totalPercent: 40, totalFlat: 50, matched },
+    284: { totalPercent: 0, totalFlat: 50, matched },
+  } });
   await user.click(toggle);
-  expect(await screen.findByText("羁绊加成")).toBeVisible();
-  expect(screen.getAllByRole("option")[0]).toHaveTextContent("梅林");
-  expect(invoke).toHaveBeenCalledWith("get_bond_targets", { ceId: 2052, borrowed: false });
+  expect(await screen.findByText("+40%")).toBeVisible();
+  expect(screen.getByText("+50")).toBeVisible();
+  expect(screen.getByText("+40% +50")).toBeVisible();
+  expect(screen.getAllByRole("option")[0]).toHaveTextContent("斯卡哈");
+  expect(screen.getByRole("combobox", { name: "推荐依据的礼装" })).toHaveTextContent("整队礼装叠加（全部 2 张）");
+  expect(invoke).toHaveBeenCalledWith("get_team_bond_bonuses", { items });
+  await user.hover(screen.getByText("+40%"));
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("检查报告 +20% · 助战 午茶时光 +20%");
+  await user.click(screen.getByRole("combobox", { name: "推荐依据的礼装" }));
+  vi.mocked(invoke).mockResolvedValueOnce({ summary: "单张", warnings: [], bonusesByServant: {
+    150: { totalPercent: 20, totalFlat: 0, matched: matched.slice(0, 1) },
+  } });
+  await user.click(screen.getByRole("option", { name: "检查报告" }));
+  expect(await screen.findByText("+20%")).toBeVisible();
+  expect(invoke).toHaveBeenCalledWith("get_team_bond_bonuses", { items: [items[0]] });
   await user.click(toggle);
-  expect(screen.queryByText("羁绊加成")).toBeNull();
+  expect(screen.queryByText("+20%")).toBeNull();
   expect(screen.getAllByRole("option")[0]).toHaveTextContent("阿尔托莉雅");
 });

@@ -107,6 +107,35 @@ pub(super) fn spot_point(rows: &[OcrFragment], names: &[String]) -> Option<Point
     ))
 }
 
+/// Only for the left plaque on a listing with a verified 关闭 button.
+/// A second known location makes the observation ambiguous, even if just
+/// one of the names matches the intended destination.
+pub(super) fn listing_spot_matches(
+    rows: &[OcrFragment],
+    map: &ChapterMap,
+    target_names: &[String],
+) -> Option<bool> {
+    let mut hits = rows.iter().filter_map(|row| {
+        let label = spot_label(&row.text);
+        let short = label.chars().count() == 2
+            && label
+                .chars()
+                .all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+        let threshold = if short { 0.82 } else { 0.90 };
+        if label.is_empty() || !row.ocr_confidence.is_finite() || row.ocr_confidence < threshold {
+            return None;
+        }
+        let target = target_names.iter().any(|s| spot_label(s) == label);
+        let known = target
+            || map.spots.iter().any(|s| {
+                spot_label(&s.name) == label || s.aliases.iter().any(|a| spot_label(a) == label)
+            });
+        known.then_some(target)
+    });
+    let target = hits.next()?;
+    hits.next().is_none().then_some(target)
+}
+
 /// On CN chapter maps every spot's clickable icon sits directly above its dark
 /// name plaque (~0.075 screen height up). Closely stacked spots (e.g. OC3
 /// 哈利法塔 above 喷泉广场) have the lower spot's icon/badge hitbox overlapping
@@ -553,10 +582,12 @@ pub(super) fn pick_uncompleted_main_interlude_banner(
         .collect();
     let is_completed = |cy: f64| completed_ys.iter().any(|y| (y - cy).abs() <= 0.11);
 
+    // Leave room for the lower-right completion badge above 菜单 (y≈0.84).
+    // A clipped third row must scroll into view before absence is meaningful.
     let mut visible: Vec<&OcrFragment> = rows
         .iter()
         .filter(|r| {
-            r.ocr_confidence >= 0.90 && r.region.y >= 0.13 && r.region.y + r.region.h < 0.845
+            r.ocr_confidence >= 0.90 && r.region.y >= 0.13 && r.region.y + r.region.h <= 0.73
         })
         .collect();
     visible.sort_by(|a, b| a.region.y.total_cmp(&b.region.y));
@@ -1087,8 +1118,12 @@ pub(super) fn map_drag_scaled(
 }
 
 pub(super) fn validate_free_entry(view: &ChapterQuestObservation) -> Result<(), String> {
-    if view.ap != Some(0) {
-        return Err("当前关卡未确认 0 AP，已暂停，请核对优惠或刷新进度".into());
+    validate_free_entry_at(view, 0)
+}
+
+pub(super) fn validate_free_entry_at(view: &ChapterQuestObservation, expected_ap: u32) -> Result<(), String> {
+    if view.ap != Some(expected_ap) {
+        return Err(format!("当前关卡未确认 {expected_ap} AP，已暂停，请核对优惠或刷新进度"));
     }
     if view.reward_claimed != Some(false) || view.first_clear_crystal != Some(true) {
         return Err("当前关卡未确认尚有首通圣晶石，已暂停，请重新核对进度".into());

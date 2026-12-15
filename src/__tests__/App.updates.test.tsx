@@ -62,6 +62,8 @@ describe("application update reminders", () => {
     const banner = await screen.findByRole("region", { name: "新版本提醒" });
     expect(banner).toHaveTextContent("发现新版本 v2.0.0（当前 v1.0.0）");
     expect(banner).toHaveTextContent("GitHub 仓库新版本");
+    expect(banner).toHaveTextContent(/开启代理.*应用内更新.*GitHub.*百度网盘分流.*rtj2.*覆盖安装/);
+    expect(within(banner).queryByRole("button", { name: "立即更新" })).toBeNull();
     expect(screen.queryByRole("region", { name: "更新日志" })).toBeNull();
     await user.click(within(banner).getByRole("button", { name: "前往 GitHub 下载" }));
     expect(openUrl).toHaveBeenLastCalledWith(update.releaseUrl);
@@ -93,6 +95,7 @@ describe("application update reminders", () => {
     expect(first.close).toHaveBeenCalledOnce();
     const banner = screen.getByRole("region", { name: "新版本提醒" });
     expect(banner).toBeVisible();
+    expect(banner).not.toHaveTextContent("百度网盘");
     await user.click(within(banner).getByRole("button", { name: "前往 GitHub" }));
     expect(openUrl).toHaveBeenCalledWith(second.releaseUrl);
     await user.click(within(banner).getByRole("button", { name: "跳过此版本" }));
@@ -101,6 +104,29 @@ describe("application update reminders", () => {
     expect(screen.getByRole("button", { name: "更新日志" })).toBeVisible();
     view.unmount();
     expect(second.close).toHaveBeenCalledOnce();
+  });
+
+  it("shows network guidance in settings with the original error and keeps unrelated failures distinct", async () => {
+    installAppMock("project-1", { autoCheckOnStartup: false });
+    const user = userEvent.setup();
+    renderApp();
+    await screen.findByText("第一套");
+    await user.click(await revealSettings(user));
+    const section = within(await screen.findByRole("region", { name: "应用更新与反馈" }));
+    for (const detail of [
+      "error sending request for url (https://github.com/leonzhou19940810/fgo-davinci-workshop/releases/download/app-latest/latest.json)",
+      "request timeout", "DNS lookup failed", "network unavailable", "签名源请求超时",
+    ]) {
+      check.mockRejectedValueOnce(new Error(detail));
+      await user.click(section.getByRole("button", { name: "检查更新" }));
+      const alert = await section.findByRole("alert");
+      expect(alert).toHaveTextContent(/国内网络直连 GitHub.*超时.*代理.*百度网盘分流.*rtj2/);
+      expect(alert).toHaveTextContent(detail);
+    }
+    check.mockRejectedValueOnce("签名源下载地址不属于达·芬奇工房仓库");
+    await user.click(section.getByRole("button", { name: "检查更新" }));
+    expect(await section.findByRole("alert")).toHaveTextContent("签名源下载地址不属于");
+    expect(section.getByRole("alert")).not.toHaveTextContent("百度网盘");
   });
 
   it("silently retries a failed automatic check once after reconnect and cancels pending work on unmount", async () => {

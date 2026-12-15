@@ -46,14 +46,13 @@ pub(crate) enum SkillUnavailableAction {
 }
 
 /// Return whether turn preparation may execute `Action::CommandSpell`.
-/// Both CN 0-AP free-quest first-clear (`chapter_clear`) and story-clear
-/// (`story_clear`) strictly prohibit spending Command Spells.
+/// Scheduled runs and first clears prohibit spending Command Spells.
 pub(crate) fn command_spell_allowed(config: &RunConfig) -> bool {
-    !config.story_clear && !config.chapter_clear
+    !config.scheduler_zero_spend && !config.story_clear && !config.chapter_clear
 }
 
 /// Strip `Action::CommandSpell` entries from saved normal-team battle scenes
-/// when the run config forbids Command Spells (`chapter_clear` / `story_clear`).
+/// when the run config forbids Command Spells.
 pub(crate) fn sanitize_scenes_for_run_config(
     config: &RunConfig,
     mut scenes: Vec<BattleScene>,

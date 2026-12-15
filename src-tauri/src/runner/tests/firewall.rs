@@ -47,7 +47,7 @@ impl ObservationPort for Words {
         })
     }
     fn screen(&mut self) -> Reading<Screen> {
-        unreachable!()
+        Ok(Screen::Unknown)
     }
     fn battle_frame(&mut self, _: &[Point]) -> Reading<checkpoint::BattleFrame> {
         unreachable!()
@@ -99,6 +99,72 @@ fn guard(protected: bool) -> (ClickFirewall, Arc<AtomicUsize>) {
         ),
         count,
     )
+}
+
+#[test]
+fn scheduler_blocks_runtime_spells_and_resource_taps_even_if_recovery_items_are_present() {
+    let mut json = minimal_run_config_json();
+    json["schedulerZeroSpend"] = serde_json::json!(true);
+    let mut config: RunConfig = serde_json::from_value(json).unwrap();
+    assert!(!config.scheduler_zero_spend);
+    assert!(command_spell_allowed(&config));
+    config.scheduler_zero_spend = true;
+    config.ap_recovery_items = vec![ApRecoveryItem::Gold, ApRecoveryItem::Rainbow];
+    assert!(serde_json::to_value(&config)
+        .unwrap()
+        .get("schedulerZeroSpend")
+        .is_none());
+    assert!(!command_spell_allowed(&config));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+    let mut runner = Runner::offline(
+        config.clone(),
+        vec![],
+        &run,
+        Arc::new(clock::VirtualClock::default()),
+        Box::new(Words("使用令咒")),
+        Box::new(Counter(calls.clone())),
+    );
+    let turn = serde_json::from_value(serde_json::json!({
+        "id": "test", "preparationActions": [
+            {"id":"spell", "type":"commandSpell", "spell":"restore", "target":"servant_1"}
+        ]
+    }))
+    .unwrap();
+    assert!(runner.execute_turn_skills(&turn).unwrap());
+    let mut firewall = ClickFirewall::new(
+        Box::new(Counter(calls.clone())),
+        (1920, 1080),
+        Server::Cn,
+        &config,
+    );
+    let cancel = AtomicBool::new(false);
+    for (screen, words, intent, point) in [
+        (
+            Screen::Battle,
+            "使用令咒",
+            Intent::Spell,
+            Point::new(0.66, 0.78),
+        ),
+        (
+            Screen::APRecovery,
+            "使用黄金果实回复行动力",
+            Intent::Recovery(Some(ApRecoveryItem::Gold)),
+            Point::new(0.29, 0.45),
+        ),
+        (
+            Screen::APRecovery,
+            "使用圣晶石回复行动力",
+            Intent::Recovery(Some(ApRecoveryItem::Rainbow)),
+            Point::new(0.29, 0.45),
+        ),
+    ] {
+        firewall.observe(screen);
+        assert!(firewall
+            .dispatch(&mut Words(words), &cancel, Gesture::Tap(point), intent)
+            .is_err());
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -331,5 +397,54 @@ fn firewall_recovery_requires_a_unique_affordable_quote_at_the_confirm_button() 
             Intent::Recovery(None)
         )
         .is_err());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn firewall_stop_interrupts_an_in_flight_battle_wait() {
+    use crate::runner::clock::{Clock, SystemClock};
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+    let clock = SystemClock(run.cancel.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        clock.sleep(Duration::from_secs(5));
+        tx.send(()).unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(80));
+    run.cancel.store(true, Ordering::Relaxed);
+    rx.recv_timeout(Duration::from_millis(500))
+        .expect("停止应打断长等待");
+    worker.join().unwrap();
+}
+
+#[test]
+fn firewall_single_quest_start_timeout_explains_terminal_without_tapping() {
+    let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+    config.unknown_screen_timeout_count = 2;
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+    let calls = Arc::new(AtomicUsize::new(0));
+    Runner::offline(
+        config,
+        vec![],
+        &run,
+        Arc::new(clock::VirtualClock::default()),
+        Box::new(Words("终端")),
+        Box::new(Counter(calls.clone())),
+    )
+    .run();
+    let state = run.state.lock().unwrap();
+    let RunnerState::Error { message } = &*state else {
+        panic!("expected start timeout")
+    };
+    for hint in [
+        "无法识别当前画面，已停止",
+        "终端主页",
+        "助战",
+        "编队",
+        "0 AP 清理",
+        "戴冠关卡",
+    ] {
+        assert!(message.contains(hint), "{message}");
+    }
     assert_eq!(calls.load(Ordering::Relaxed), 0);
 }

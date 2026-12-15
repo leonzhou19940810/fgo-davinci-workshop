@@ -49,7 +49,7 @@ impl ClickFirewall {
             backend,
             last_screen: None,
             size,
-            protected: config.chapter_clear || config.story_clear,
+            protected: config.scheduler_zero_spend || config.chapter_clear || config.story_clear,
             recovery_items: config.ap_recovery_items.clone(),
             cn: server == Server::Cn,
         }
@@ -74,7 +74,7 @@ impl ClickFirewall {
         gesture: &Gesture,
     ) -> Result<Option<RecoverySpend>, String> {
         if self.protected && intent != Intent::Ordinary {
-            return Err("首通模式禁止使用回复道具或令咒".into());
+            return Err("当前任务禁止使用回复道具或令咒".into());
         }
         let recovery = match intent {
             Intent::Recovery(item) => {

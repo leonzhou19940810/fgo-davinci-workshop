@@ -99,7 +99,9 @@ fn execute_locked(
         if automatic && state.remaining_runs != Some(0) {
             maintenance::check_auto_resume(app, &state)?;
         }
-        resume(&mut state, &mut game, &mut persist, action == 3)?;
+        resume(&mut state, &mut game, &mut persist, action == 3, |project_id| {
+            crate::commands::projects::read_config_snapshot(app, project_id)
+        })?;
         if state.phase == BondPhase::Finished && state.remaining_runs == Some(0) {
             cn_ember_workflow::finish_ember_after_bond(
                 app.clone(),

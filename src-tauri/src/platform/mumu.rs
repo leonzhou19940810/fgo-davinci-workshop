@@ -46,34 +46,61 @@ pub(crate) fn running_mumu_endpoints(selected: Option<&Path>) -> Vec<(i32, Strin
 }
 
 #[cfg(any(windows, test))]
-fn parse_endpoints(info: &str) -> Vec<(i32, String)> {
-    let Ok(serde_json::Value::Object(instances)) =
-        serde_json::from_str(info.trim_start_matches('\u{feff}'))
-    else {
-        return Vec::new();
-    };
-    instances
-        .iter()
-        .filter_map(|(key, vm)| {
-            if vm["is_android_started"] != true {
-                return None;
-            }
-            let index = vm["index"]
-                .as_i64()
-                .and_then(|i| i32::try_from(i).ok())
-                .or_else(|| vm["index"].as_str().unwrap_or(key).parse::<i32>().ok())?;
+fn running_instances(info: &str) -> Result<Vec<(i32, Option<String>)>, String> {
+    use serde_json::Value;
+    let info: Value = serde_json::from_str(info.trim_start().trim_start_matches('\u{feff}'))
+        .map_err(|error| format!("无法解析 MuMu 实例信息: {error}"))?;
+    let mut running = Vec::new();
+    let mut add = |vm: &Value, fallback: Option<&str>| {
+        let number = |v: &Value| v.as_u64().or_else(|| v.as_str()?.parse().ok());
+        let index = match vm.get("index") {
+            Some(v) => number(v).and_then(|n| i32::try_from(n).ok()),
+            None => fallback.and_then(|key| key.parse::<i32>().ok()),
+        };
+        let Some(index) = index.filter(|i| *i >= 0) else {
+            return;
+        };
+        let port = number(&vm["adb_port"])
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|p| *p != 0);
+        // Android-ready VMs can still be queried through the SDK without ADB.
+        if vm["is_android_started"] != true && !(vm["is_process_started"] == true && port.is_some())
+        {
+            return;
+        }
+        let endpoint = port.and_then(|port| {
             let host = vm["adb_host_ip"]
                 .as_str()
                 .unwrap_or("127.0.0.1")
-                .parse::<std::net::IpAddr>()
+                .parse()
                 .ok()?;
-            let port = vm["adb_port"]
-                .as_u64()
-                .and_then(|p| u16::try_from(p).ok())
-                .or_else(|| vm["adb_port"].as_str()?.parse().ok())?;
-            (index >= 0 && port != 0)
-                .then(|| (index, std::net::SocketAddr::new(host, port).to_string()))
-        })
+            Some(std::net::SocketAddr::new(host, port).to_string())
+        });
+        running.push((index, endpoint));
+    };
+    match &info {
+        Value::Object(map) if map.contains_key("index") => add(&info, None),
+        Value::Object(map) => {
+            for (key, vm) in map {
+                add(vm, Some(key));
+            }
+        }
+        Value::Array(list) => {
+            for vm in list {
+                add(vm, None);
+            }
+        }
+        _ => return Err("MuMu 实例信息不是对象或数组".into()),
+    }
+    Ok(running)
+}
+
+#[cfg(any(windows, test))]
+fn parse_endpoints(info: &str) -> Vec<(i32, String)> {
+    running_instances(info)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(index, endpoint)| Some((index, endpoint?)))
         .collect()
 }
 
@@ -1027,19 +1054,9 @@ pub(crate) fn boot_id(output: &str) -> Option<String> {
 
 #[cfg(any(windows, test))]
 fn running_indexes(info: &str) -> Result<Vec<i32>, String> {
-    let info: serde_json::Value =
-        serde_json::from_str(info).map_err(|error| format!("无法解析 MuMu 实例信息: {error}"))?;
-    let instances = info.as_object().ok_or("MuMu 实例信息不是对象")?;
-    Ok(instances
-        .iter()
-        .filter(|(_, value)| value["is_android_started"].as_bool() == Some(true))
-        .filter_map(|(key, value)| {
-            value["index"]
-                .as_i64()
-                .and_then(|index| i32::try_from(index).ok())
-                .or_else(|| value["index"].as_str().unwrap_or(key).parse::<i32>().ok())
-        })
-        .filter(|index| *index >= 0)
+    Ok(running_instances(info)?
+        .into_iter()
+        .map(|(index, _)| index)
         .collect())
 }
 

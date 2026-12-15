@@ -383,6 +383,12 @@ pub struct BondRotationSlot {
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BondRotationSettings {
+    #[serde(default)]
+    pub auto_fill: bool,
+    #[serde(default)]
+    pub fixed_slot_ids: Vec<String>,
+    #[serde(default)]
+    pub fixed_ce_slot_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_bond_level: Option<u32>,
     #[serde(default)]
@@ -397,6 +403,7 @@ pub struct BondRotationSettings {
 pub struct AutoDreamfireSettings {
     pub enabled: bool,
     pub whitelist_servant_ids: Vec<u32>,
+    pub replacements: Vec<u32>,
     pub max_per_servant: u32,
     pub max_per_task: u32,
     pub min_lanterns_reserve: u32,
@@ -408,6 +415,7 @@ impl Default for AutoDreamfireSettings {
         Self {
             enabled: false,
             whitelist_servant_ids: Vec::new(),
+            replacements: Vec::new(),
             max_per_servant: 1,
             max_per_task: 1,
             min_lanterns_reserve: 5,

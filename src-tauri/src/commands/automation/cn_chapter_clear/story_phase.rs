@@ -14,7 +14,7 @@ use super::{
     ChapterClearQuestStatus, ChapterClearStage, Saved, SPECIAL_QUEST_PAUSE_TOKEN,
 };
 use crate::runner::RunConfig;
-use crate::screen::{Point, Screen, StoryQuestListView, StoryQuestRow};
+use crate::screen::{Point, Screen, StoryMapAction, StoryMapKind, StoryQuestListView, StoryQuestRow};
 
 pub(super) fn canonical_title(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).collect()
@@ -65,6 +65,12 @@ pub(super) fn validate_story_row_eligible(row: &StoryQuestRow) -> Result<(), Str
         return Err(format!(
             "关卡「{label}」需消耗活动专属道具（非 0 AP），已安全暂停以防误耗；请确认并手动推进该关后点「重新核对并继续」"
         ));
+    }
+    if ["死胡同", "死路", "不明机关", "选择路线", "御铃行灯"]
+        .iter()
+        .any(|word| label.contains(word))
+    {
+        return Err(format!("「{label}」涉及道具、死路或机关，请手动核对"));
     }
     if row.is_free_quest {
         return Err(format!("「{label}」是自由关卡，剧情模式已跳过"));
@@ -131,7 +137,69 @@ fn imaginary_point_gate(view: &StoryQuestListView) -> Option<String> {
     if amount.is_empty() {
         amount.push_str("足够的");
     }
-    Some(format!("虚数大海战下一关需累计 {amount} 虚数探查点数解锁。请先在游戏内点击左上角声呐扫描周围「+」格子或清理探查点凑齐点数，再点击「重新核对并继续」"))
+    Some(format!("虚数大海战下一关需累计 {amount} 虚数探查点数解锁。未确认可用的 0 AP 无消耗声呐「+」格，请手动扫描或清理探查点后点击「重新核对并继续」"))
+}
+
+pub(super) fn map_target(
+    view: &StoryQuestListView,
+    confirming: bool,
+) -> Result<&StoryMapAction, String> {
+    let action = view.map_action.as_ref().ok_or("地图目标已变化，未点击")?;
+    if action.kind == StoryMapKind::Blocked {
+        return Err(action.label.clone());
+    }
+    let p = action.tap.ok_or("未确认地图点击位置")?;
+    let valid = match action.kind {
+        StoryMapKind::SonarConfirm => {
+            confirming && (0.5..0.82).contains(&p.x) && (0.68..0.91).contains(&p.y)
+        }
+        StoryMapKind::SonarCell => {
+            !confirming
+                && imaginary_point_gate(view).is_some()
+                && (0.09..0.87).contains(&p.x)
+                && (0.16..0.79).contains(&p.y)
+        }
+        StoryMapKind::OokuRoom => {
+            !confirming
+                && view.point_gate_text.is_empty()
+                && view.rows.is_empty()
+                && (0.10..0.87).contains(&p.x)
+                && (0.17..0.76).contains(&p.y)
+        }
+        StoryMapKind::Blocked => false,
+    };
+    if !valid
+        || action.ap != Some(0)
+        || !action.no_item_cost
+        || action.label.is_empty()
+        || view
+            .rows
+            .iter()
+            .any(|r| r.item_cost && r.cleared != Some(true))
+    {
+        return Err("地图目标或确认框未核实 0 AP 与无道具消耗，请手动核对".into());
+    }
+    Ok(action)
+}
+
+pub(super) fn verified_map_tap(
+    expected: &StoryMapAction,
+    live: &StoryQuestListView,
+) -> Result<Point, String> {
+    let fresh = map_target(live, expected.kind == StoryMapKind::SonarConfirm)?;
+    let (Some(a), Some(b)) = (expected.tap, fresh.tap) else {
+        return Err("地图位置不明".into());
+    };
+    if expected.kind != fresh.kind
+        || expected.label != fresh.label
+        || expected.ap != Some(0)
+        || !expected.no_item_cost
+        || (a.x - b.x).abs() > 0.01
+        || (a.y - b.y).abs() > 0.01
+    {
+        return Err("地图目标或费用已变化，未点击".into());
+    }
+    Ok(b)
 }
 
 pub(super) fn select_next_story_row(
@@ -262,6 +330,13 @@ pub(super) fn verify_story_progress_advanced(
     before: &StoryQuestRow,
     after: &StoryQuestListView,
 ) -> Result<bool, String> {
+    // A modal can hide the card. Its disappearance in that frame does not
+    // prove the previous quest was completed.
+    if let Some(action) = &after.map_action {
+        if matches!(action.kind, StoryMapKind::Blocked | StoryMapKind::SonarConfirm) {
+            return Err(format!("{}，请手动核对「{}」的进度", action.label, display_title(before)));
+        }
+    }
     let row = match match_story_row(&after.rows, before) {
         StoryRowMatch::Unique(row) => row,
         StoryRowMatch::Ambiguous => {
@@ -560,6 +635,7 @@ pub(super) enum StoryStartupCheck {
 pub(super) trait StoryPort {
     fn read(&self) -> Result<Saved, String>;
     fn save(&mut self, saved: Saved) -> Result<(), String>;
+    async fn advance_map(&mut self, target: &StoryMapAction) -> Result<StoryQuestListView, String>;
     async fn scan_list(&mut self, settle_rewards: bool) -> Result<StoryQuestListView, String>;
     /// Inspect the live screen on workflow start/resume using the unified modal
     /// & battle safety classifier (immediately errors on AP recovery or real
@@ -648,6 +724,7 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
     let mut relocations_since_progress: usize = 0;
     let mut relocated_cross_chapter = false;
     let mut prefetched_view: Option<StoryQuestListView> = None;
+    let mut explored = Vec::<Point>::new();
 
     // Inspect the startup/resume screen through the unified safety classifier.
     // Generic Battle/Attack screens carry no quest-ID proof, so StoryList MUST
@@ -694,6 +771,63 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
         first_scan = false;
         saved = port.read()?;
 
+        let decision = select_next_story_row(&view, active_title.as_deref(), &visited_scrolls);
+        if view.map_action.is_some()
+            && (!matches!(decision, StoryListDecision::Enter(_))
+                || view.map_action.as_ref().is_some_and(|a| {
+                    matches!(a.kind, StoryMapKind::SonarConfirm | StoryMapKind::Blocked)
+                }))
+        {
+            let next = match map_target(&view, false) {
+                Ok(target) => target,
+                Err(reason) => {
+                    pause(&mut saved, reason);
+                    return port.save(saved);
+                }
+            };
+            let point = next.tap.ok_or("地图目标已变化")?;
+            if explored
+                .iter()
+                .any(|p| (p.x - point.x).abs() < 0.015 && (p.y - point.y).abs() < 0.015)
+            {
+                pause(
+                    &mut saved,
+                    "探索后地图没有明确进展，请手动核对，未重复点击".into(),
+                );
+                return port.save(saved);
+            }
+            explored.push(point);
+            saved.workflow.message = format!("核对 0 AP 与道具消耗后打开「{}」", next.label);
+            port.save(saved)?;
+            let after = port.advance_map(next).await?;
+            let has_battle = after
+                .rows
+                .iter()
+                .any(|r| validate_story_row_eligible(r).is_ok());
+            if next.kind == StoryMapKind::SonarCell
+                && !has_battle
+                && after.map_action.is_none()
+                && after.point_gate_text.is_empty()
+            {
+                let mut paused = port.read()?;
+                pause(
+                    &mut paused,
+                    "未确认探索结果或可推进的房间，请手动核对地图".into(),
+                );
+                return port.save(paused);
+            }
+            if next.kind == StoryMapKind::OokuRoom && !has_battle {
+                let mut paused = port.read()?;
+                pause(
+                    &mut paused,
+                    "大奥房间无明确未清 0 AP 节点，可能有御铃行灯消耗、死路或机关，请手动核对"
+                        .into(),
+                );
+                return port.save(paused);
+            }
+            prefetched_view = Some(after);
+            continue;
+        }
         if view.point_gate_text.is_empty() && is_non_story_activity_screen(&view) {
             if relocations_since_progress == 0 {
                 relocations_since_progress += 1;
@@ -720,7 +854,7 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
             return port.save(saved);
         }
 
-        match select_next_story_row(&view, active_title.as_deref(), &visited_scrolls) {
+        match decision {
             StoryListDecision::Done => {
                 if relocations_since_progress == 0 {
                     relocations_since_progress += 1;
@@ -936,6 +1070,7 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                 saved = port.read()?;
                 match verify_story_progress_advanced(&row, &after) {
                     Ok(quest_completed) => {
+                        explored.clear();
                         relocations_since_progress = 0;
                         if quest_completed {
                             saved.workflow.quests[idx].status = ChapterClearQuestStatus::Completed;
@@ -959,7 +1094,7 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                             saved.workflow.quests[idx].message = "本阶段已推进，继续下一阶段".into();
                         }
                         port.save(saved)?;
-                        if !after.point_gate_text.is_empty() {
+                        if !after.point_gate_text.is_empty() || after.map_action.is_some() {
                             prefetched_view = Some(after);
                         }
                     }

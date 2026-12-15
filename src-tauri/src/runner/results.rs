@@ -117,6 +117,15 @@ pub(crate) use handoff::*;
 pub(crate) use modals::*;
 
 impl Runner {
+    pub(super) fn may_repeat_after(&self, completed: u32) -> bool {
+        crate::commands::automation::cn_battle_maintenance::remaining_missions(
+            &self.config,
+            completed,
+        ) != Some(0)
+            && !self.should_stop_after_current()
+            && !self.is_cancelled()
+    }
+
     pub(crate) fn handle_battle_result_exp(&mut self) -> AutomationResult<()> {
         self.emit("BattleResultExp", "经验结算，前往下一画面");
         self.tap_until_screen_changes(
@@ -198,28 +207,38 @@ impl Runner {
             return Ok(());
         }
 
+        self.finish_regular_result(
+            |runner| runner.maintenance_restock_if_needed(true),
+            Self::maintenance_return_for_rotation,
+        )
+    }
+
+    fn finish_regular_result(
+        &mut self,
+        restock: impl FnOnce(&mut Self) -> AutomationResult<bool>,
+        return_to_team: impl FnOnce(&mut Self) -> AutomationResult<()>,
+    ) -> AutomationResult<()> {
         self.completed_mission_runs += 1;
         self.emit_run_progress();
         self.maintenance_checkpoint()?;
 
-        let reached_run_cap = self
-            .config
-            .max_mission_runs
-            .is_some_and(|max| self.completed_mission_runs >= max);
-        let should_repeat = self.config.max_mission_runs.is_some() || self.config.repeat_mission;
-
-        let may_repeat = should_repeat && !reached_run_cap;
-        if may_repeat
-            && !self.should_stop_after_current()
-            && self.maintenance_restock_if_needed(true)?
-        {
+        let may_repeat = self.may_repeat_after(self.completed_mission_runs);
+        if may_repeat && self.maintenance_rotation_due {
+            self.maintenance_team_checked = false;
+            if self.bond_route.is_none() {
+                self.fail_action(
+                    "BattleMaintenance",
+                    "返回编队核对候补",
+                    "原任务未绑定关卡，无法自动返回同关；请从关卡资料绑定后重新开始".into(),
+                );
+                return Ok(());
+            }
+        }
+        if may_repeat && restock(self)? {
             return Ok(());
         }
-        if may_repeat
-            && !self.should_stop_after_current()
-            && self.maintenance_return_for_rotation()?
-        {
-            return Ok(());
+        if may_repeat && self.maintenance_rotation_due && !self.should_stop_after_current() {
+            return return_to_team(self);
         }
         if may_repeat
             && !self.should_stop_after_current()

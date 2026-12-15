@@ -26,6 +26,25 @@ describe("RecognitionThresholdSettings automatic saving", () => {
     }
   });
 
+  it("allows 0.50 for CE artwork while preserving the full gate and icon limits", async () => {
+    const save = vi.fn(async ({ key }: { key: ThresholdKey }, value: number) => ({ ...DEFAULT_RECOGNITION_SETTINGS, [key]: value }));
+    renderWithTheme(<RecognitionThresholdSettings scope="test" active
+      loadSettings={async () => ({ ...DEFAULT_RECOGNITION_SETTINGS, supportCeThreshold: 0.55 })} saveThreshold={save} />);
+    const input = await findInput();
+    expect(input).toHaveValue(0.55);
+    expect(input).toHaveAttribute("min", "0.5");
+    expect(screen.getByText(/默认 0.70。浅色.*仅限满破.*0.55–0.65.*误选/)).toBeVisible();
+    const gate = screen.getByRole("spinbutton", { name: "完整匹配兜底阈值数值" });
+    expect(gate).toHaveAttribute("min", "0.4");
+    expect(gate).toHaveValue(0.6);
+    for (const name of ["满破图标匹配阈值数值", "牵绊图标匹配阈值数值"]) {
+      expect(screen.getByRole("spinbutton", { name })).toHaveAttribute("min", "0.6");
+    }
+    fireEvent.change(input, { target: { value: "0.50" } });
+    expect(await screen.findByText("已保存")).toBeInTheDocument();
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ key: "supportCeThreshold" }), 0.5, undefined);
+  });
+
   it("saves valid edits without a save button and restores defaults from the button before the input", async () => {
     const save = vi.fn(async ({ key }: { key: ThresholdKey }, value: number) => ({ ...DEFAULT_RECOGNITION_SETTINGS, [key]: value }));
     renderWithTheme(<RecognitionThresholdSettings scope="test" active loadSettings={loadSettings} saveThreshold={save} />);
@@ -74,7 +93,7 @@ describe("RecognitionThresholdSettings automatic saving", () => {
       .mockImplementation(async ({ key }: { key: ThresholdKey }, value: number) => ({ ...DEFAULT_RECOGNITION_SETTINGS, [key]: value }));
     renderWithTheme(<RecognitionThresholdSettings scope="test" active loadSettings={loadSettings} saveThreshold={save} />);
     const input = await findInput();
-    for (const value of ["", "0", "0.59", "0.86"]) {
+    for (const value of ["", "0", "0.49", "0.86"]) {
       fireEvent.change(input, { target: { value } });
     }
     expect(save).not.toHaveBeenCalled();

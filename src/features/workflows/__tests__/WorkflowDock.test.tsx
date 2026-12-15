@@ -264,10 +264,11 @@ describe("WorkflowDock", () => {
     expect(screen.queryByText("离线")).not.toBeInTheDocument();
   });
 
-  it("displays active chapter clear progress in the dock and routes resume/open actions", async () => {
+  it.each([false, true])("shows the saved chapter AP policy and routes resume/open actions (natural=%s)", async (allowNaturalAp) => {
     const onOpenChapterClear = vi.fn();
     const chapterClear = {
       id: "cc-1",
+      allowNaturalAp,
       chapterId: 400,
       chapterName: "奏章Ⅲ",
       projectId: "p1",
@@ -291,8 +292,8 @@ describe("WorkflowDock", () => {
     const region = await screen.findByRole("region", { name: "章节首通清理进度" });
     expect(region).toHaveTextContent("奏章Ⅲ");
     expect(region).toHaveTextContent("待你确认");
-    expect(region).toHaveTextContent("0 AP · 禁石 · 禁苹果/茶壶/风暴罐");
-    expect(region).not.toHaveTextContent("禁令咒");
+    expect(region).toHaveTextContent(allowNaturalAp ? "自然体 · 禁苹果/石/令咒" : "0 AP · 禁石 · 禁令咒 · 禁苹果/茶壶/风暴罐");
+    expect(region).not.toHaveTextContent(allowNaturalAp ? "0 AP" : "自然体");
     await user.click(screen.getByRole("button", { name: "查看清单" }));
     expect(onOpenChapterClear).toHaveBeenCalledOnce();
     await user.click(screen.getByRole("button", { name: "重新核对并继续" }));

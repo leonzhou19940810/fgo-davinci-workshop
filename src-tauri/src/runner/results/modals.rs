@@ -939,7 +939,7 @@ fn has_forbidden_support_modal_text(fragments: &[crate::screen::OcrFragment]) ->
         return true;
     }
 
-    const FORBIDDEN_UNCONDITIONAL: [&str; 28] = [
+    const FORBIDDEN_UNCONDITIONAL: [&str; 32] = [
         "圣晶石",
         "令咒",
         "苹果",
@@ -960,6 +960,10 @@ fn has_forbidden_support_modal_text(fragments: &[crate::screen::OcrFragment]) ->
         "復活",
         "败北",
         "全灭",
+        "御铃行灯",
+        "御鈴行燈",
+        "虚数之",
+        "虚数道具",
         "道具自动使用设定",
         "自动使用设定",
         "所需",
@@ -1058,13 +1062,15 @@ pub(crate) fn classify_in_run_story_skip_yes_prompt(
     if confident_joined.contains("跳过") {
         return InRunStoryYesPrompt::SkipCutscene;
     }
-    let mentions_support = confident_joined.contains("援护")
+    let inro = confident_joined.contains("印笼") || confident_joined.contains("印籠");
+    let mentions_support = inro
+        || confident_joined.contains("援护")
         || confident_joined.contains("援護")
         || confident_joined.contains("支援")
         || confident_joined.contains("强化")
         || confident_joined.contains("強化");
     if mentions_support
-        && (verified_free_support_context || has_explicit_zero_cost_proof(fragments))
+        && ((verified_free_support_context && !inro) || has_explicit_zero_cost_proof(fragments))
     {
         return InRunStoryYesPrompt::ZeroCostSupportConfirm;
     }
@@ -1076,7 +1082,7 @@ fn is_support_modal_list_header(fragments: &[crate::screen::OcrFragment]) -> boo
         if f.ocr_confidence < 0.88 || f.region.y >= 0.25 {
             return false;
         }
-        let compact = f.text.replace(' ', "");
+        let compact = f.text.replace(' ', "").replace('籠', "笼");
         [
             "支援请求",
             "支援請求",
@@ -1086,6 +1092,10 @@ fn is_support_modal_list_header(fragments: &[crate::screen::OcrFragment]) -> boo
             "支援选择",
             "支援要请",
             "援护要请",
+            "选择印笼",
+            "印笼选择",
+            "印笼技能",
+            "印笼效果",
         ]
         .iter()
         .any(|k| compact.contains(k))
@@ -1099,7 +1109,7 @@ fn is_support_modal_confirm_body(fragments: &[crate::screen::OcrFragment]) -> bo
             if f.ocr_confidence < 0.88 || !(0.16..=0.68).contains(&cy) {
                 return false;
             }
-            let compact = f.text.replace(' ', "");
+            let compact = f.text.replace(' ', "").replace('籠', "笼");
             [
                 "支援请求",
                 "支援請求",
@@ -1110,6 +1120,8 @@ fn is_support_modal_confirm_body(fragments: &[crate::screen::OcrFragment]) -> bo
                 "发动援护",
                 "使用支援",
                 "使用该支援",
+                "发动印笼",
+                "使用印笼",
             ]
             .iter()
             .any(|k| compact.contains(k))
@@ -1239,7 +1251,11 @@ pub(crate) fn story_prebattle_support_modal_decision(
     }
 
     let explicit_zero_cost = has_explicit_zero_cost_proof(fragments);
-    let zero_cost_proven = ctx.verified_free_support_context || explicit_zero_cost;
+    // The 9145 exception must never authorize an Ooku selection.
+    let text = reading_order_joined(fragments, SUPPORT_MODAL_SAFETY_OCR_MIN_SCORE);
+    let inro = text.contains("印笼") || text.contains("印籠");
+    let verified_support = ctx.verified_free_support_context && !inro;
+    let zero_cost_proven = verified_support || explicit_zero_cost;
 
     let unique_confirm_btn = {
         let mut confirms = fragments.iter().filter(|f| {
@@ -1269,7 +1285,7 @@ pub(crate) fn story_prebattle_support_modal_decision(
             let canon: String = f.text.chars().filter(|c| c.is_alphanumeric()).collect();
             matches!(
                 canon.as_str(),
-                "不使用" | "不请求" | "不使用支援" | "不需要支援" | "不发动"
+                "不使用" | "不请求" | "不使用支援" | "不需要支援" | "不发动" | "不使用印笼"
             )
         });
         skips.next().and_then(|btn| {
@@ -1287,7 +1303,7 @@ pub(crate) fn story_prebattle_support_modal_decision(
     //   from the list screen (transitioning into this confirm dialog is our receipt).
     if is_confirm_body {
         let confirm_allowed = explicit_zero_cost
-            || (ctx.verified_free_support_context
+            || (verified_support
                 && ctx.selection_state != PrebattleSupportSelectionState::Idle);
         if confirm_allowed {
             return unique_confirm_btn.map(PrebattleSupportModalDecision::Confirm);

@@ -243,6 +243,28 @@ fn instance_enumeration_excludes_stopped_and_invalid_instances() {
 }
 
 #[test]
+fn single_map_and_array_reports_share_running_and_endpoint_rules() {
+    let single = r#"{"index":0,"is_android_started":true,"adb_port":16384}"#;
+    let process = r#"{"index":"0","is_process_started":true,"adb_port":"16384"}"#;
+    for info in [
+        single.to_owned(),
+        format!("\u{feff}{single}"),
+        format!(r#"{{"0":{single},"1":{{"is_android_started":false}}}}"#),
+        format!("\u{feff}[{process}]"),
+        process.to_owned(),
+    ] {
+        assert_eq!(running_indexes(&info).unwrap(), [0]);
+        assert_eq!(parse_endpoints(&info), [(0, "127.0.0.1:16384".into())]);
+    }
+    let invalid = r#"[{"index":1,"is_process_started":true,"adb_port":0},
+        {"index":2,"is_process_started":true,"adb_port":65536},
+        {"index":3,"is_process_started":true},{"index":4,"adb_port":16384},
+        {"is_android_started":true,"adb_port":16384}]"#;
+    assert!(running_indexes(invalid).unwrap().is_empty());
+    assert!(parse_endpoints(invalid).is_empty());
+}
+
+#[test]
 fn endpoints_only_for_running_vms_with_valid_ports() {
     let info = r#"{"0":{"is_android_started":true,"adb_host_ip":"127.0.0.1","adb_port":16384},
         "1":{"index":"1","is_android_started":true,"adb_port":"16416"},

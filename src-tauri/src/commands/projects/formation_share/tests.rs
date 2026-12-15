@@ -472,7 +472,7 @@ fn local_run_settings_and_owned_ce_tier_are_omitted_from_the_portable_code() {
     project["useStormPod"] = json!(true);
     project["activityQuest"] = json!({"questId":700,"ap":40,"stormPods":1});
     project["stormPodRestock"] = json!({"enabled":true,"maxPurchases":40,"maxManaPrisms":400});
-    project["autoDreamfire"] = json!({"enabled":true,"whitelistServantIds":[7],"maxPerTask":10});
+    project["autoDreamfire"] = json!({"enabled":true,"whitelistServantIds":[7],"replacements":[8,9],"maxPerTask":10});
     project["bondRotation"] = json!({"enabled":true,"slots":[{"slotId":"slot-5","candidates":[2,3]}]});
     let restored = decode_entry(&transport::encode(&value).unwrap())
         .unwrap()

@@ -157,6 +157,19 @@ function starter() {
   };
 }
 
+it("requires an explicit natural AP opt-in and keeps resource safeguards visible", async () => {
+  const user = userEvent.setup(), start = starter();
+  renderWithTheme(<ChapterClearPanel start={start} />);
+  await screen.findByText("月球之巅");
+  const toggle = screen.getByRole("checkbox", { name: "允许使用自然体力清理非 0 AP 自由关" });
+  expect(toggle).not.toBeChecked();
+  await user.click(toggle);
+  expect(screen.getByText("自然体 · 禁苹果/石/令咒")).toBeVisible();
+  expect(screen.getByText("禁茶壶/风暴罐")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: /开始 自然体 首通清理/ }));
+  expect(start.start).toHaveBeenCalledExactlyOnceWith(404, true);
+});
+
 it("prioritizes Ordeal Call III and starts only after an explicit click with the configured team", async () => {
   const user = userEvent.setup(), start = starter();
   renderWithTheme(<ChapterClearPanel start={start} />);
@@ -166,7 +179,7 @@ it("prioritizes Ordeal Call III and starts only after an explicit click with the
   expect(screen.queryByText("首通完成")).not.toBeInTheDocument();
   expect(start.start).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: "用「预配置队伍」开始 0 AP 首通清理" }));
-  expect(start.start).toHaveBeenCalledExactlyOnceWith(404);
+  expect(start.start).toHaveBeenCalledExactlyOnceWith(404, false);
   expect(await screen.findByText("正在核对关卡")).toBeVisible();
   expect(screen.getByRole("button", { name: "停止清理" })).toBeEnabled();
   expect(screen.getByRole("combobox", { name: "首通章节" })).toBeDisabled();
@@ -375,9 +388,8 @@ it("labels special story quests, lets players assign per-quest teams or pause be
   renderWithTheme(<ChapterClearPanel start={start} />);
   await screen.findByText("月球之巅");
   // Both free-quest (`chapter_clear`) and story (`story_clear`) modes forbid Command Spells.
-  expect(screen.getByText("0 AP 核对")).toBeVisible();
-  expect(screen.getByText("禁圣晶石")).toBeVisible();
-  expect(screen.getByText("禁令咒")).toBeVisible();
+  expect(screen.getByText("0 AP · 禁石 · 禁令咒")).toBeVisible();
+  expect(screen.getByText("禁苹果/茶壶/风暴罐")).toBeVisible();
 
   await user.click(screen.getByRole("radio", { name: "主线物语 0 AP 剧情" }));
   await screen.findByText("圣诞节2018（冥界的圣诞快乐）");
@@ -421,9 +433,8 @@ it("labels special story quests, lets players assign per-quest teams or pause be
   };
   await act(async () => listeners.get("cn-chapter-clear-workflow")?.());
   expect(await screen.findByText("特殊关卡")).toBeVisible();
-  expect(screen.getByText("0 AP 核对")).toBeVisible();
-  expect(screen.getByText("禁圣晶石")).toBeVisible();
-  expect(screen.getByText("禁令咒")).toBeVisible();
+  expect(screen.getByText("0 AP · 禁石 · 禁令咒")).toBeVisible();
+  expect(screen.getByText("禁苹果/茶壶/风暴罐")).toBeVisible();
   expect(screen.getByRole("button", { name: "导出脱敏诊断包" })).toBeEnabled();
   await user.click(screen.getByRole("combobox", { name: "继续时切换队伍" }));
   expect(screen.queryByRole("option", { name: /术冠/ })).not.toBeInTheDocument();
@@ -670,6 +681,7 @@ it("supports one-click Part 2 to OC4 multi-chapter queue selection, grouped prog
   expect(startQueue).toHaveBeenCalledWith({
     chapterIds: preset.chapterIds,
     ignoreLedger: true,
+    allowNaturalAp: false,
   });
 
   expect(await screen.findByText(/第 2\/2 章 · 第2部 第5.5章 地狱界曼荼罗 平安京/)).toBeVisible();
@@ -711,9 +723,10 @@ it("uses startQueue even when only 1 chapter is checked in the custom multi-chap
   // Dropdown defaults to 404; open custom picker and check ONLY 301 -> must invoke startQueue([301]), NOT start(404)!
   await user.click(await screen.findByRole("button", { name: "自定义多章勾选" }));
   await user.click(screen.getByRole("checkbox", { name: /Lostbelt No\.1 永久冻土帝国/ }));
-  await user.click(screen.getByRole("button", { name: /开始多章 0 AP 连清（1 章 · 14 关）/ }));
+  await user.click(screen.getByRole("checkbox", { name: "允许使用自然体力清理非 0 AP 自由关" }));
+  await user.click(screen.getByRole("button", { name: /开始多章 自然体 连清（1 章 · 14 关）/ }));
 
-  expect(startQueue).toHaveBeenCalledWith({ chapterIds: [301], ignoreLedger: false });
+  expect(startQueue).toHaveBeenCalledWith({ chapterIds: [301], ignoreLedger: false, allowNaturalAp: true });
   expect(startSingle).not.toHaveBeenCalled();
 });
 

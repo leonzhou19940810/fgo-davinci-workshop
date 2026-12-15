@@ -517,9 +517,9 @@ fn github_fallback(
         Ok(Cancelled) => Ok(Cancelled),
         Err(err) => match signed {
             SignedFeed::Current => Ok(UpToDate),
-            SignedFeed::Disabled => Err(format!("GitHub 检查失败：{err}。请检查网络或代理设置。")),
+            SignedFeed::Disabled => Err(format!("GitHub 和只读镜像检查失败：{err}")),
             SignedFeed::Failed(reason) => Err(format!(
-                "签名更新源检查失败：{reason}。GitHub 检查失败：{err}。请检查网络或代理设置。"
+                "签名更新源检查失败：{reason}。GitHub 和只读镜像检查失败：{err}"
             )),
         },
     }

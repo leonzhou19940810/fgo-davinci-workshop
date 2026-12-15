@@ -55,6 +55,7 @@ fn quest_items_dialog_close(
 struct ItemCheck {
     matched: bool,
     seen: bool,
+    uncertain_since: Option<Instant>,
     tapped: bool,
     last_hidden: Option<Instant>,
     visible_since: Option<Instant>,
@@ -79,7 +80,9 @@ impl ItemCheck {
                 // threshold during cross-fade transitions. Keep any already-
                 // confirmed match intact so alternating items cannot erase each
                 // other across cycles.
-                self.seen = true;
+                // A single ambiguous animation frame is not proof that a
+                // locked item exists. Require a new full absence interval.
+                self.uncertain_since = Some(now);
                 self.visible_since = None;
                 return None;
             }
@@ -99,7 +102,22 @@ impl ItemCheck {
     }
 
     fn ready(&self, wanted: bool, absent_allowed: bool) -> bool {
-        self.matched || (!wanted && !self.seen && !self.tapped && absent_allowed)
+        self.matched
+            || (!wanted
+                && !self.seen
+                && !self.tapped
+                && absent_allowed
+                && self.uncertain_since.is_none())
+    }
+
+    fn observe_rotating_absence(&mut self, now: Instant, other_confirmed: bool) {
+        if let Some(since) = self.uncertain_since {
+            if !other_confirmed {
+                self.uncertain_since = Some(now);
+            } else if now.duration_since(since) >= ROTATION {
+                self.uncertain_since = None;
+            }
+        }
     }
 }
 
@@ -317,6 +335,16 @@ impl Runner {
                     continue;
                 }
             }
+            if !repeat {
+                let confirmed = |state: &TeapotState| matches!(state,
+                    TeapotState::On { .. } | TeapotState::Off { .. });
+                if matches!(controls.storm_pod, TeapotState::Absent) {
+                    checks[1].observe_rotating_absence(now, confirmed(&controls.teapot));
+                }
+                if matches!(controls.teapot, TeapotState::Absent) {
+                    checks[0].observe_rotating_absence(now, confirmed(&controls.storm_pod));
+                }
+            }
             let mut change = None;
             let mut ready = [false; 2];
             for (i, state) in [controls.teapot, controls.storm_pod]
@@ -407,6 +435,39 @@ mod tests {
         assert!(!check.ready(false, true));
         check.observe(TeapotState::Off { point: p }, false, false, t + 4 * POLL);
         assert!(check.ready(false, false));
+    }
+
+    #[test]
+    fn teapot_only_recovers_after_a_full_rotation_but_never_forgets_a_live_pod() {
+        let t = Instant::now();
+        let p = Point::new(0.69, 0.94);
+        let mut pod = ItemCheck::default();
+        pod.observe(TeapotState::Unknown, false, false, t);
+        pod.observe(TeapotState::Absent, false, false, t + POLL);
+        pod.observe_rotating_absence(t + POLL, true);
+        assert!(!pod.ready(false, true));
+        pod.observe_rotating_absence(t + ROTATION, true);
+        assert!(pod.ready(false, true));
+        assert!(!pod.ready(true, true));
+        pod.observe(TeapotState::Absent, false, false, t + ROTATION);
+        assert!(pod
+            .observe(
+                TeapotState::On { point: p },
+                false,
+                false,
+                t + ROTATION + POLL
+            )
+            .is_some());
+        pod.observe(TeapotState::Unknown, false, false, t + ROTATION + 2 * POLL);
+        pod.observe_rotating_absence(t + 3 * ROTATION, true);
+        assert!(!pod.ready(false, true));
+        pod.observe(
+            TeapotState::Off { point: p },
+            false,
+            false,
+            t + 3 * ROTATION,
+        );
+        assert!(pod.ready(false, false));
     }
 
     #[test]

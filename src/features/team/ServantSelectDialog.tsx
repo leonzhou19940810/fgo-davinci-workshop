@@ -14,7 +14,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "../../tauri";
 import type { ServantPickerAction, ServantPickerSettings } from "../../types/appUiSettings";
-import type { Servant } from "../../types/servant";
+import type { Servant, TeamBondBonuses, TeamBondCeInput } from "../../types/servant";
 import { PortraitSelectDialog } from "./PortraitSelectDialog";
 import {
   CLASS_FILTER_OPTIONS,
@@ -31,6 +31,10 @@ import {
   normalizeClassFilter
 } from "./servantPickerModel";
 
+function bonusText(percent: number, flat: number) {
+  return [percent && `+${percent}%`, flat && `+${flat}`].filter(Boolean).join(" ");
+}
+
 interface ServantSelectDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -44,7 +48,7 @@ interface ServantSelectDialogProps {
    * support slot) that want to allow duplicates can simply omit it.
    */
   disabledIds?: number[];
-  bondEquipment?: { key: string; id: number; borrowed: boolean; name: string }[];
+  bondEquipment?: { key: string; id: number; borrowed: boolean; name: string; mlb?: boolean | null; alternative?: boolean }[];
   defaultClassFilter?: string;
   portraitRefreshKey?: number;
   onPortraitSaved?: () => void;
@@ -69,20 +73,21 @@ export function ServantSelectDialog({
   const [recommend, setRecommend] = useState(false);
   const [onlyOwned, setOnlyOwned] = useState(false);
   const [chosenEquipment, setChosenEquipment] = useState("");
-  const source = bondEquipment?.find(item => item.key === chosenEquipment) ?? bondEquipment?.[0];
-  const ceId = source?.id;
-  const borrowed = source?.borrowed;
-  const [targets, setTargets] = useState<{ key: string; ids: number[]; message: string } | null>(null);
-  const targetKey = open && recommend && ceId ? String(ceId) + "-" + borrowed : "";
+  const source = bondEquipment?.find(item => item.key === chosenEquipment);
+  const equipped = bondEquipment?.filter(ce => !ce.alternative) ?? [];
+  const items: TeamBondCeInput[] = (source ? [source] : equipped)
+    .map(({ id, borrowed, name, mlb }) => ({ ceId: id, borrowed, name, mlb }));
+  const [targets, setTargets] = useState<(TeamBondBonuses & { key: string }) | null>(null);
+  const targetKey = open && recommend && items.length ? JSON.stringify(items) : "";
   useEffect(() => {
     if (!targetKey) return;
     let current = true;
     setTargets(null);
-    invoke<{ ids: number[]; message: string }>("get_bond_targets", { ceId, borrowed })
+    invoke<TeamBondBonuses>("get_team_bond_bonuses", { items: JSON.parse(targetKey) })
       .then(result => { if (current) setTargets({ ...result, key: targetKey }); })
-      .catch(() => { if (current) setTargets({ key: targetKey, ids: [], message: "读取礼装资料失败" }); });
+      .catch(() => { if (current) setTargets({ key: targetKey, bonusesByServant: {}, summary: "读取礼装资料失败", warnings: [] }); });
     return () => { current = false; };
-  }, [targetKey, ceId, borrowed]);
+  }, [targetKey]);
   const currentTargets = targetKey && targets?.key === targetKey ? targets : null;
   const [search, setSearch] = useState("");
   const [selectingAnySupport, setSelectingAnySupport] = useState(false);
@@ -135,9 +140,11 @@ export function ServantSelectDialog({
       if (onlyOwned && ownedServantIds?.size && !ownedServantIds.has(s.id)) return false;
       return true;
     });
-    if (currentTargets?.ids.length) {
-      const matched = new Set(currentTargets.ids);
-      filteredPool.sort((a, b) => Number(matched.has(b.id)) - Number(matched.has(a.id)));
+    if (currentTargets) {
+      const scores = currentTargets.bonusesByServant;
+      filteredPool.sort((a, b) =>
+        (scores[b.id]?.totalPercent ?? 0) - (scores[a.id]?.totalPercent ?? 0)
+        || (scores[b.id]?.totalFlat ?? 0) - (scores[a.id]?.totalFlat ?? 0));
     }
     if (!search.trim()) return filteredPool;
     const q = search.toLowerCase().trim();
@@ -166,13 +173,19 @@ export function ServantSelectDialog({
 
   const isGrid = pickerSettings?.layout === "grid";
   const gridSize = pickerSettings ? GRID_SIZES[pickerSettings.gridSize] : null;
+  // Leave room for a combined percentage and fixed reward in small grids.
+  const labelWidth = useMemo(() => {
+    if (!currentTargets || !isGrid) return 0;
+    return Object.values(currentTargets.bonusesByServant).reduce((width, bonus) =>
+      Math.max(width, bonusText(bonus.totalPercent, bonus.totalFlat).length * 7 + 4), 0);
+  }, [currentTargets, isGrid]);
   const columns = isGrid && gridSize
     ? Math.max(1, Math.min(
       GRID_MAX_COLUMNS,
-      Math.floor((viewportWidth + GRID_GAP) / (gridSize.faceSize + 8 + GRID_GAP)),
+      Math.floor((viewportWidth + GRID_GAP) / (Math.max(gridSize.faceSize, labelWidth) + 8 + GRID_GAP)),
     ))
     : 1;
-  const rowHeight = isGrid && gridSize ? gridSize.faceSize + 8 + GRID_GAP : ROW_HEIGHT;
+  const rowHeight = (isGrid && gridSize ? gridSize.faceSize + 8 + GRID_GAP : ROW_HEIGHT) + (targetKey ? 18 : 0);
   const rowCount = Math.ceil(filtered.length / columns);
 
   useEffect(() => {
@@ -434,13 +447,32 @@ export function ServantSelectDialog({
               </Text>
             )}
             {bondEquipment && <>
-              <Text as="label" size="2"><Flex as="span" align="center" gap="2"><Switch size="1" checked={recommend} onCheckedChange={next => { setRecommend(next); setActiveIndex(0); resetScroll(); }} />羁绊礼装推荐</Flex></Text>
-              {recommend && (source ? <>
-                <Select.Root value={source.key} onValueChange={key => { setChosenEquipment(key); setActiveIndex(0); resetScroll(); }} size="1">
-                  <Select.Trigger aria-label="推荐依据的礼装" /><Select.Content>{bondEquipment.map(item =>
-                    <Select.Item key={item.key} value={item.key}>{item.borrowed ? "助战 · " : ""}{item.name}</Select.Item>)}</Select.Content>
+              <Text as="label" size="2">
+                <Flex as="span" align="center" gap="2">
+                  <Switch size="1" checked={recommend} onCheckedChange={next => {
+                    setRecommend(next);
+                    setChosenEquipment("");
+                    setActiveIndex(0);
+                    resetScroll();
+                  }} />
+                  羁绊点数加成礼装推荐
+                </Flex>
+              </Text>
+              {recommend && (bondEquipment.length ? <>
+                <Select.Root value={source?.key ?? "all"} onValueChange={key => { setChosenEquipment(key); setActiveIndex(0); resetScroll(); }} size="1">
+                  <Select.Trigger aria-label="推荐依据的礼装" />
+                  <Select.Content>
+                    <Select.Item value="all">整队礼装叠加（全部 {equipped.length} 张）</Select.Item>
+                    {bondEquipment.map(item => (
+                      <Select.Item key={item.key} value={item.key}>
+                        {item.borrowed ? "助战 · " : ""}{item.name}{item.mlb === false ? "（未满破）" : ""}
+                      </Select.Item>
+                    ))}
+                  </Select.Content>
                 </Select.Root>
-                <Text size="1" color="gray" role="status">{currentTargets?.message ?? "正在匹配从者…"}</Text>
+                <Text size="1" color="gray" role="status">{currentTargets ? [currentTargets.summary, ...currentTargets.warnings].join(" · ") : targetKey && "正在匹配从者…"}
+                  {!source && equipped.length < bondEquipment.length && " 助战多选礼装未计入，可单张查看"}
+                  {items.some(ce => ce.mlb == null) && " · 未指定按满破估算"}</Text>
               </> : <Text size="1" color="gray">先在队伍中选择一张礼装</Text>)}
             </>}
           </Flex>
@@ -582,7 +614,8 @@ export function ServantSelectDialog({
               {visible.map((servant, i) => {
                 const index = startIndex + i;
                 const classIcon = getServantClassIcon(servant);
-                const bondMatch = currentTargets?.ids.includes(servant.id) === true;
+                const bonus = currentTargets?.bonusesByServant[servant.id];
+                const details = bonus?.matched.map(ce => `${ce.borrowed ? "助战 " : ""}${ce.name} ${bonusText(ce.percent, ce.flat)}`).join(" · ");
                 const bondInfo = bondByServantId?.get(servant.id);
                 const option = (
                   <button
@@ -590,7 +623,7 @@ export function ServantSelectDialog({
                     role="option"
                     aria-selected={index === safeActiveIndex}
                     aria-label={isGrid ? displayCnName(servant) : undefined}
-                    data-bond-match={bondMatch || undefined}
+                    data-bond-match={bonus ? true : undefined}
                     className={`servant-option ${index === safeActiveIndex ? "focused" : ""}`}
                     style={{
                       position: "absolute",
@@ -609,33 +642,36 @@ export function ServantSelectDialog({
                     onMouseEnter={() => setActiveIndex(index)}
                   >
                     <div className="servant-option-content">
-                      <div
-                        className="servant-face-frame"
-                        style={isGrid && gridSize ? {
-                          width: gridSize.faceSize,
-                          height: gridSize.faceSize,
-                          flexBasis: gridSize.faceSize,
-                        } : undefined}
-                      >
-                        {faceSrcByKey[servant.variantKey] ? (
-                          <img className="servant-face-image" src={faceSrcByKey[servant.variantKey] ?? ""} alt="" />
-                        ) : (
-                          <span>{servant.class.slice(0, 2)}</span>
-                        )}
-                        {isGrid && (
-                          <img
-                            className="servant-face-class-icon"
-                            src={classIcon.icon}
-                            alt={classIcon.label}
-                            title={classIcon.label}
-                          />
-                        )}
-                        <Text
-                          className="servant-rarity"
-                          aria-label={`稀有度 ${servant.rarity} 星`}
+                      <div className="servant-face-stack">
+                        <div
+                          className="servant-face-frame"
+                          style={isGrid && gridSize ? {
+                            width: gridSize.faceSize,
+                            height: gridSize.faceSize,
+                            flexBasis: gridSize.faceSize,
+                          } : undefined}
                         >
-                          {"★".repeat(servant.rarity)}
-                        </Text>
+                          {faceSrcByKey[servant.variantKey] ? (
+                            <img className="servant-face-image" src={faceSrcByKey[servant.variantKey] ?? ""} alt="" />
+                          ) : (
+                            <span>{servant.class.slice(0, 2)}</span>
+                          )}
+                          {isGrid && (
+                            <img
+                              className="servant-face-class-icon"
+                              src={classIcon.icon}
+                              alt={classIcon.label}
+                              title={classIcon.label}
+                            />
+                          )}
+                          <Text
+                            className="servant-rarity"
+                            aria-label={`稀有度 ${servant.rarity} 星`}
+                          >
+                            {"★".repeat(servant.rarity)}
+                          </Text>
+                        </div>
+                        {bonus && <span className="bond-match-label">{bonusText(bonus.totalPercent, bonus.totalFlat)}</span>}
                       </div>
                       {!isGrid && (
                         <Flex direction="column" align="start" gap="1" className="servant-option-text">
@@ -649,7 +685,6 @@ export function ServantSelectDialog({
                             <Text size="2" weight="medium" className="servant-option-name" title={displayCnName(servant)}>
                               {displayCnName(servant)}
                             </Text>
-                            {bondMatch && <Text size="1" className="bond-match-label">羁绊加成</Text>}
                             {bondInfo && (
                               <Badge size="1" variant="soft" color={bondInfo.canUseDreamfire ? "purple" : "gray"} className="servant-bond-badge">
                                 {bondInfo.canUseDreamfire ? `羁绊 ${bondInfo.level} · 可开梦火` : `羁绊 ${bondInfo.level}`}
@@ -664,15 +699,15 @@ export function ServantSelectDialog({
                     </div>
                   </button>
                 );
-                return isGrid ? (
+                return isGrid || bonus ? (
                   <Tooltip
                     key={servant.variantKey}
-                    delayDuration={1000}
+                    delayDuration={bonus ? 250 : 1000}
                     disableHoverableContent
                     content={
                       <>
                         <Text weight="medium">{displayCnName(servant)}</Text>
-                        {bondMatch && <Text size="1"> · 羁绊加成</Text>}
+                        {details && <Text as="div" size="1">{details}</Text>}
                         {bondInfo && <Text size="1"> · 羁绊 Lv.{bondInfo.level}{bondInfo.canUseDreamfire ? "（可开梦火）" : ""}</Text>}
                         <br />
                         宝具：{servant.noblePhantasmName ?? "宝具未记录"}

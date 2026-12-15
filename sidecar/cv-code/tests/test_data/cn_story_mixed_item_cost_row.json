@@ -1,0 +1,16 @@
+{
+  "title": "维护善行",
+  "ap": 0,
+  "itemCost": true,
+  "progress": 0,
+  "total": 5,
+  "cleared": false,
+  "isFreeQuest": false,
+  "restricted": false,
+  "preBattleFormation": false,
+  "supportOnly": false,
+  "locked": false,
+  "tap": { "x": 0.7, "y": 0.2981 },
+  "rowTop": 227,
+  "evidence": "消耗活动道具；任务进度 0/5"
+}

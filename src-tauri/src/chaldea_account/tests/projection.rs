@@ -4,15 +4,18 @@
 fn projects_all_domains_without_secrets_or_instance_coalescing() {
     let root = tempfile::tempdir().unwrap();
     let store = AccountStore::new(root.path().into());
+    let mut data = complete();
+    data["response"][0]["success"]["cache"]["replaced"]["userGame"][0]["costMax"] = json!("112");
     let account = store
         .import_snapshot(
-            &complete().to_string(),
+            &data.to_string(),
             Server::Cn,
             metadata("capture-1", 100),
             &catalog(),
         )
         .unwrap();
     assert_eq!(account.account_id, "90071992547409931");
+    assert_eq!(account.master.cost_max, Some(112));
     assert_eq!(account.cards.len(), 6);
     assert_eq!(
         account

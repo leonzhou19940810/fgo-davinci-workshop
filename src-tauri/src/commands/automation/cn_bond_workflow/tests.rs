@@ -1,6 +1,18 @@
-use super::transaction::{apply, prepare, resume, BondGame, SubmitFailure};
+use super::transaction::{apply, prepare, BondGame, SubmitFailure};
 use super::*;
+fn resume(
+    state: &mut BondWorkflow,
+    game: &mut Game,
+    persist: &mut impl FnMut(&BondWorkflow) -> Result<(), String>,
+    manual_returned: bool,
+) -> Result<(), String> {
+    transaction::resume(state, game, persist, manual_returned, |_| {
+        panic!("ordinary continuation must not require a scheduler snapshot")
+    })
+}
+
 struct Game {
+    resumed_scheduled: bool,
     quote: BondQuote,
     confirmations: usize,
     previews: usize,
@@ -71,6 +83,7 @@ impl BondGame for Game {
                 )?;
             }
         }
+        self.resumed_scheduled = config.scheduler_zero_spend;
         self.resumed_maintenance_ids
             .push(config.maintenance_id.clone());
         self.resumes.push((
@@ -124,9 +137,11 @@ fn fixture() -> (BondWorkflow, Game) {
                 serial: "test-device".into(),
                 entered_at: 0,
             }),
+            scheduled: config.scheduler_zero_spend,
             config,
         },
         Game {
+            resumed_scheduled: false,
             quote,
             confirmations: 0,
             previews: 0,
@@ -721,4 +736,63 @@ fn stopped_before_opening_does_not_send_either_input() {
     assert!(
         matches!(submission.failure(true, error), SubmitFailure::BeforeSend(e) if e == transaction::STOPPED)
     );
+}
+
+#[test]
+fn scheduler_dreamfire_reloads_provenance_and_rejects_edited_spells_before_return() {
+    use crate::commands::projects::ConfigExportEntry;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("bond.json");
+    let (mut ticket, mut game) = fixture();
+    ticket.scheduled = true;
+    ticket.config.scheduler_zero_spend = true;
+    ticket.phase = BondPhase::Opened;
+    save(&journal, &ticket).unwrap();
+    let mut restored = read_json_or_default::<Option<BondWorkflow>>(&journal, "梦火续刷")
+        .unwrap()
+        .unwrap();
+    assert!(!restored.config.scheduler_zero_spend);
+    let mut team = json!({"project":{"id":"team","name":"普通"},
+        "battleScenes":[{"id":"scene","turns":[{"id":"1","preparationActions":[]}]}]});
+    let spell = json!({"id":"cs","type":"commandSpell","spell":"restore","target":"servant_1"});
+    team["battleScenes"][0]["turns"][0]["preparationActions"] = json!([spell]);
+    let read = |v: &serde_json::Value| -> Result<ConfigExportEntry, String> {
+        Ok(serde_json::from_value(v.clone()).unwrap())
+    };
+    for manual in [false, true] {
+        let err = transaction::resume(&mut restored, &mut game, &mut |_| Ok(()), manual, |id| {
+            assert_eq!(id, "team");
+            read(&team)
+        })
+        .unwrap_err();
+        assert!(err.contains("令咒"));
+        assert_eq!(restored.phase, BondPhase::Opened);
+        assert!(game.resumes.is_empty());
+    }
+    let edited = team.clone();
+    team["battleScenes"][0]["turns"][0]["preparationActions"] = json!([]);
+    transaction::resume(&mut restored, &mut game, &mut |_| Ok(()), false, |_| {
+        read(&team)
+    })
+    .unwrap();
+    assert!(game.resumed_scheduled);
+    assert_eq!(game.resumes, [(93040504, Some(5))]);
+    let mut config = restored.config;
+    config.scheduler_zero_spend = game.resumed_scheduled;
+    use super::super::cn_ember_workflow::continuation_start;
+    assert!(
+        matches!(continuation_start(config.clone(), |_| read(&edited)), Err(e) if e.contains("令咒"))
+    );
+    let start = continuation_start(config, |_| read(&team)).unwrap();
+    assert!(matches!(start, BattleStart::Scheduled { config, .. } if config.scheduler_zero_spend));
+}
+
+#[test]
+fn fifteen_and_replacements_never_authorize_dreamfire() {
+    let (mut state, game) = auto_fixture();
+    state.auto_policy.as_mut().unwrap().replacements = vec![8];
+    assert!(transaction::auto_eligible(state.auto_policy.as_ref().unwrap(), 8, 0, 0).is_err());
+    state.level = 15;
+    assert!(rejected(state, game).contains("10～14"));
 }

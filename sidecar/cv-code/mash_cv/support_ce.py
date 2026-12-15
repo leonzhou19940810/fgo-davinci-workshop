@@ -401,6 +401,10 @@ def _verify_support_ce(
         )
         if is_inset and not gate_passed:
             continue
+        # An ordinary full match can now pass below the partial-match gate.
+        # Don't let an ineligible crop displace that valid full match.
+        if not bond_mode_active and not gate_passed and gate_score >= effective_base_threshold:
+            continue
         prev = region_best.get(check["regionKind"])
         if prev is None or check["score"] > prev[0]["score"]:
             region_best[check["regionKind"]] = (check, gate_score, gate_passed)

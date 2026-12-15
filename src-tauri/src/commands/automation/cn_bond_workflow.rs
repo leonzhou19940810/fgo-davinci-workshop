@@ -231,6 +231,9 @@ pub(crate) struct BondWorkflow {
     pub quote: Option<BondQuote>,
     pub message: String,
     pub route: Option<BondRoute>,
+    // Backend journal provenance survives serde even though RunConfig skips it.
+    #[serde(default)]
+    scheduled: bool,
     config: RunConfig,
 }
 
@@ -329,6 +332,7 @@ fn capture_stop(
         quote: None,
         message: "已保存满绊从者和原任务，等待核对梦火预览".into(),
         route,
+        scheduled: config.scheduler_zero_spend,
         config: resumed_config,
     };
     let file = path(app);

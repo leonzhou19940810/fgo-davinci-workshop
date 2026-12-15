@@ -55,6 +55,7 @@ fn default_trusted() -> bool {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MasterInfo {
+    pub cost_max: Option<u64>,
     pub name: Option<String>,
     pub level: Option<u64>,
     pub exp: Option<u64>,

@@ -10,6 +10,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_saved(
     let chapter_name = plan.chapter_name.clone();
     Saved {
         workflow: ChapterClearWorkflow {
+            allow_natural_ap: false,
             id: uuid::Uuid::new_v4().to_string(),
             mode: ChapterClearMode::Free,
             chapter_id,
@@ -118,6 +119,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_free_queue_saved(
         return Err("所选章节没有可清理的自由关卡".into());
     }
     let mut workflow = ChapterClearWorkflow {
+        allow_natural_ap: false,
         id: uuid::Uuid::new_v4().to_string(),
         mode: ChapterClearMode::FreeQueue,
         chapter_id: first_chapter_id,
@@ -138,7 +140,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_free_queue_saved(
         skipped_quests: 0,
         total_quests: 0,
         battle_runs: 0,
-        message: "正在读取多章 0 AP 首通队列进度".into(),
+        message: "正在读取多章首通队列进度".into(),
     };
     refresh_counts(&mut workflow);
     Ok(Saved {
@@ -171,6 +173,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_list_saved(
 ) -> Saved {
     Saved {
         workflow: ChapterClearWorkflow {
+            allow_natural_ap: false,
             id: uuid::Uuid::new_v4().to_string(),
             mode: ChapterClearMode::StoryList,
             chapter_id,
@@ -241,6 +244,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_chapter_saved
     let chapter_id = plan.chapter_id;
     let chapter_name = plan.chapter_name.clone();
     let mut workflow = ChapterClearWorkflow {
+        allow_natural_ap: false,
         id: uuid::Uuid::new_v4().to_string(),
         mode: ChapterClearMode::StoryChapter,
         chapter_id,

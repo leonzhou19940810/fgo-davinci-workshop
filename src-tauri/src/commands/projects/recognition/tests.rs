@@ -42,7 +42,7 @@ fn threshold_updates_preserve_other_projects_fields_and_latest_persisted_edits()
 #[test]
 fn all_threshold_keys_round_trip_and_reset_to_current_global_defaults() {
     for (key, wire_key, value) in [
-        (ThresholdKey::SupportCeThreshold, "supportCeThreshold", 0.66),
+        (ThresholdKey::SupportCeThreshold, "supportCeThreshold", 0.55),
         (
             ThresholdKey::SupportCeFullGateThreshold,
             "supportCeFullGateThreshold",
@@ -93,7 +93,7 @@ fn invalid_threshold_does_not_modify_stored_project_and_reset_preserves_false_ov
     });
     write_projects_to_path(&path, &[project.clone()]).unwrap();
     let before = fs::read(&path).unwrap();
-    for value in [f64::NAN, f64::INFINITY, 0.59, 0.86] {
+    for value in [f64::NAN, f64::INFINITY, 0.49, 0.86] {
         assert!(save_threshold_to_path(
             &path,
             &project.id,

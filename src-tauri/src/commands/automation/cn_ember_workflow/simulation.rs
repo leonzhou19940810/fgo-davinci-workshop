@@ -55,6 +55,7 @@ impl Game {
                 batches: 0,
                 batches_since_farm: 0,
                 refill_runs: 2,
+                scheduled: false,
                 config: None,
             },
             actual: target(),
@@ -476,4 +477,28 @@ fn old_bond_ticket_cannot_resume_replaced_or_cancelled_workflow() {
     assert!(resume_after_bond(paused.clone(), "bond-1", Some(1)).is_err());
     paused.id = "new-run".into();
     assert!(linked_workflow(Some(paused), "bond-1", Some("test-run")).is_err());
+}
+
+#[test]
+fn scheduler_ember_refill_restores_zero_spend_only_from_the_workflow_journal() {
+    let mut workflow = Game::new().workflow;
+    workflow.scheduled = true;
+    workflow.config = Some(
+        serde_json::from_value(serde_json::json!({
+            "projectId":"team", "servantSelections":[], "maxSupportScrolls":5,
+            "useTeapot":true, "useStormPod":true
+        }))
+        .unwrap(),
+    );
+    let mut saved = serde_json::to_value(&workflow).unwrap();
+    assert!(saved["config"].get("schedulerZeroSpend").is_none());
+    let restored: EmberWorkflow = serde_json::from_value(saved.clone()).unwrap();
+    let config = restored.refill_config().unwrap();
+    assert!(config.scheduler_zero_spend);
+    assert!(!config.use_teapot && !config.use_storm_pod);
+    assert_eq!(config.max_mission_runs, Some(workflow.refill_runs));
+    saved.as_object_mut().unwrap().remove("scheduled");
+    saved["config"]["schedulerZeroSpend"] = serde_json::json!(true);
+    let legacy: EmberWorkflow = serde_json::from_value(saved).unwrap();
+    assert!(!legacy.refill_config().unwrap().scheduler_zero_spend);
 }

@@ -1043,7 +1043,29 @@ pub struct StoryQuestRow {
 
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct StoryMapAction {
+    pub kind: StoryMapKind,
+    pub label: String,
+    pub tap: Option<Point>,
+    pub ap: Option<u32>,
+    #[serde(default)]
+    pub no_item_cost: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StoryMapKind {
+    OokuRoom,
+    SonarCell,
+    SonarConfirm,
+    Blocked,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StoryQuestListView {
+    #[serde(default)]
+    pub map_action: Option<StoryMapAction>,
     pub rows: Vec<StoryQuestRow>,
     #[allow(dead_code)]
     pub at_top: bool,

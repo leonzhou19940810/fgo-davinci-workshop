@@ -88,6 +88,7 @@ export function ChapterClearPanel({
   const [queuePreset, setQueuePreset] = useState<ZeroApQueuePreset | null>(null);
   const [selectedQueueIds, setSelectedQueueIds] = useState<number[]>([]);
   const [queuePickerOpen, setQueuePickerOpen] = useState(false);
+  const [allowNaturalAp, setAllowNaturalAp] = useState(false);
   const [ignoreLedger, setIgnoreLedger] = useState(false);
   const [queueChapterFilter, setQueueChapterFilter] = useState<number | null>(null);
   const [plan, setPlan] = useState<ChapterClearPlan | null>(null);
@@ -272,6 +273,8 @@ export function ChapterClearPanel({
   const selectedWorkflow = tab === "free"
     ? (workflow && (workflowMode(workflow) === "freeQueue" || (workflowMode(workflow) === "free" && workflow.chapterId === chapterId)) ? workflow : null)
     : (workflow && workflowMode(workflow) !== "free" && workflowMode(workflow) !== "freeQueue" && (unfinished(workflow) || workflow.chapterId === storyChapterId) ? workflow : null);
+  const natural = tab === "free" && (locked ? selectedWorkflow?.allowNaturalAp === true : allowNaturalAp);
+  const apMode = natural ? "自然体" : "0 AP";
   const selectedWorkflowMode = workflowMode(selectedWorkflow);
   const presetChapters = queuePreset?.chapters ?? [];
   const allPresetSelected = presetChapters.length > 0
@@ -452,7 +455,7 @@ export function ChapterClearPanel({
             <Flex direction="column" gap="2">
               <Flex align="center" justify="between" wrap="wrap" gap="2">
                 <Text size="2" weight="medium">
-                  多章 0 AP 连续首通队列（已选 {selectedQueueIds.length} 章 · {selectedQueueQuestCount} 关）
+                  多章 {apMode} 连续首通队列（已选 {selectedQueueIds.length} 章 · {selectedQueueQuestCount} 关）
                 </Text>
                 <Text as="label" size="1" color="gray" style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
                   <Checkbox
@@ -521,8 +524,16 @@ export function ChapterClearPanel({
           </Box>
         )}
 
+        <Text as="label" size="2">
+          <Flex as="span" gap="2" align="center">
+            <Checkbox checked={natural} disabled={locked || busy} onCheckedChange={value => setAllowNaturalAp(value === true)} />
+            允许使用自然体力清理非 0 AP 自由关
+          </Flex>
+        </Text>
         <Text size="1" color="gray">
-          仅含主线各章自由关卡（3 阶段首通圣晶石）；逐关核对实际 0 AP，已领取的关卡跳过。多章队列遇确认非 0 AP 自动跳过并继续，连续 3 关非 0 AP 自动暂停防误跳；关闭苹果、茶壶与风暴罐。
+          {natural
+            ? "仅清理未领首通圣晶石的自由关。每阶段核对 AP，体力不足或 AP 不明时暂停，不自动恢复体力。"
+            : "逐关核对实际 0 AP，已领取的关卡跳过。多章队列遇确认非 0 AP 自动跳过并继续，连续 3 关非 0 AP 自动暂停防误跳。"}
         </Text>
         {catalogError && <InlineError message={`章节读取失败：${catalogError}`} />}
         {planError && <InlineError message={`清单读取失败：${planError}`} />}
@@ -590,7 +601,7 @@ export function ChapterClearPanel({
         <Text size="1" color="gray">
           {canAutoRoute
             ? "支持自动切图与跨地点寻路；若已推到中途，可在下方列表点「从此节开始」指定起点。每阶段进入前核对 0 AP，遇到 0 AP 特殊限制编队（如固定助战/自动编成/仅限先发）自动切通用宝具优先打法；遇到非 0 AP、AP 未知、普通关编队不符、战败续关或 AP 恢复自动暂停，强制关闭苹果、茶壶、风暴罐并禁令咒。"
-            : "若当前画面无待推剧情关，将自动巡扫地图「下一个」/橙标地点，或回到终端「主线物语」查找未通关章节；每阶段进入前核对 0 AP（含大奥 0 AP 御铃行灯房），自动跳过自由关、自动跳剧情、处理特殊 0 AP 限制编队（自动编成/固定助战/仅限先发）与福利从者加入流程；遇到非 0 AP、普通关编队不符、战败续关、AP 恢复或探索扫格自动暂停，强制关闭苹果、茶壶、风暴罐并禁令咒。"}
+            : "若当前画面无待推剧情关，将自动巡扫地图「下一个」/橙标地点，或回到终端「主线物语」查找未通关章节；每阶段进入前核对 0 AP（大奥御铃行灯等道具关暂停），自动跳过自由关、自动跳剧情、处理特殊 0 AP 限制编队（自动编成/固定助战/仅限先发）与福利从者加入流程；遇到非 0 AP、普通关编队不符、战败续关、AP 恢复、无法确认零消耗的声呐格或不明分支自动暂停，强制关闭苹果、茶壶、风暴罐并禁令咒。"}
         </Text>
         {selectedMainInterlude && (
           <Text size="1" color="gray">提示：{selectedMainInterlude.gimmickNote}</Text>
@@ -609,10 +620,13 @@ export function ChapterClearPanel({
     )}
 
     <Flex gap="2" align="center" wrap="wrap" aria-label="安全护栏">
-      <Badge size="1" color="teal" variant="soft">0 AP 核对</Badge>
-      <Badge size="1" color="teal" variant="soft">禁圣晶石</Badge>
-      <Badge size="1" color="teal" variant="soft">禁令咒</Badge>
-      <Badge size="1" color="teal" variant="soft">禁苹果/茶壶/风暴罐</Badge>
+      {natural ? <>
+        <Badge size="1" color="amber" variant="soft">自然体 · 禁苹果/石/令咒</Badge>
+        <Badge size="1" color="teal" variant="soft">禁茶壶/风暴罐</Badge>
+      </> : <>
+        <Badge size="1" color="teal" variant="soft">0 AP · 禁石 · 禁令咒</Badge>
+        <Badge size="1" color="teal" variant="soft">禁苹果/茶壶/风暴罐</Badge>
+      </>}
     </Flex>
 
     {!locked && start?.supportPinned === false && (
@@ -651,16 +665,16 @@ export function ChapterClearPanel({
         <Button
           size="2"
           disabled={busy || !workflowLoaded || selectedQueueIds.length === 0}
-          onClick={() => void act(() => start.startQueue!({ chapterIds: selectedQueueIds, ignoreLedger }))}
+          onClick={() => void act(() => start.startQueue!({ chapterIds: selectedQueueIds, ignoreLedger, allowNaturalAp }))}
         >
-          用「{start.teamName}」开始多章 0 AP 连清（{selectedQueueIds.length} 章 · {selectedQueueQuestCount} 关）
+          用「{start.teamName}」开始多章 {apMode} 连清（{selectedQueueIds.length} 章 · {selectedQueueQuestCount} 关）
         </Button>
       )}
 
       {!locked && start && tab === "free" && !hasQueueSelection && (
         <Button size="2" disabled={busy || !workflowLoaded || planBusy || !!planError || !plan?.quests.length}
-          onClick={() => { if (chapterId != null) void act(() => start.start(chapterId)); }}>
-          用「{start.teamName}」开始 0 AP 首通清理
+          onClick={() => { if (chapterId != null) void act(() => start.start(chapterId, allowNaturalAp)); }}>
+          用「{start.teamName}」开始 {apMode} 首通清理
         </Button>
       )}
 
@@ -838,7 +852,7 @@ export function ChapterClearPanel({
         {catalogBusy || planBusy
           ? "正在读取自由关卡清单…"
           : hasQueueSelection
-            ? `已勾选 ${selectedQueueIds.length} 章共 ${selectedQueueQuestCount} 个自由关，开始后将按序跨章核对 0 AP 并自动跳过已领/非 0 AP/未开放关卡。`
+            ? `已勾选 ${selectedQueueIds.length} 章共 ${selectedQueueQuestCount} 个自由关，开始后将按序跨章核对 ${apMode} 并自动跳过已领/${natural ? "" : "非 0 AP/"}未开放关卡。`
             : `候选 ${plan?.quests.length ?? 0} 关，实际首通状态将在开始后逐关核对。`}
       </Text>
     )}

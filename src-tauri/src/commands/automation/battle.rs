@@ -32,6 +32,13 @@ pub(super) fn start_battle_with_attempt(
 
     let started_by_mcp = matches!(start, BattleStart::Mcp { .. });
     let (mut config, mut project, scenes, advanced_scenes) = match start {
+        // This is the exact project and command snapshot validated before navigation.
+        BattleStart::Scheduled { config, snapshot } => (
+            config,
+            snapshot.project,
+            snapshot.battle_scenes,
+            snapshot.advanced_battle_scenes,
+        ),
         BattleStart::Desktop(mut config) => {
             let project = read_projects(app)?
                 .into_iter()
@@ -275,7 +282,7 @@ pub(super) fn start_battle_with_attempt(
                     config.storm_pod_restock.as_ref().is_some_and(|s| s.enabled),
                     &mut sidecar,
                     &adb_dev,
-                    input_size,
+                    cn_activity_start::EntrySession::Battle(input_size),
                     &cancel,
                 )
                 .and_then(|entry| {

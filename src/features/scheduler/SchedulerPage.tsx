@@ -21,6 +21,7 @@ import {
 import { InlineError } from "../../components/common/InlineError";
 import { PageHeader } from "../../components/common/PageHeader";
 import { invoke, listen } from "../../tauri";
+import type { ActivityQuest } from "../../types/activityQuest";
 import type { FreeChapterCatalog, ZeroApQueuePreset } from "../../types/chapterClear";
 import type { Project } from "../../types/project";
 import type {
@@ -93,7 +94,8 @@ function summarizeTaskConfig(task: ScheduledTaskEntry, projectNames: Map<string,
     parts.push(`巡检间隔 ${task.config.intervalMinutes} 分钟`);
   } else if (task.kind === "stormPodClear") {
     if (task.config.questId) parts.push(`关卡 ${task.config.questLabel || `#${task.config.questId}`}`);
-    parts.push(`单场 ${task.config.apCost} AP · 起刷 ≥${task.config.minStormPods} 罐 · 单轮上限 ${task.config.maxRunsPerCycle} 场`);
+    const pods = task.config.activityStormPods === 0 ? "不消耗风暴罐" : `起刷 ≥${task.config.minStormPods} 罐`;
+    parts.push(`单场 ${task.config.apCost} AP · ${pods} · 单轮上限 ${task.config.maxRunsPerCycle} 场`);
   } else if (task.kind === "naturalApFarm") {
     if (task.config.questId) parts.push(`关卡 ${task.config.questLabel || `#${task.config.questId}`}`);
     parts.push(`单场 ${task.config.apCost} AP · 阈值 ${task.config.minApToStart} AP${task.config.apReserve > 0 ? `（预留 ${task.config.apReserve}）` : ""} · 单轮上限 ${task.config.maxRunsPerCycle} 场`);
@@ -413,7 +415,7 @@ export function SchedulerPage({
                     <Button
                       size="1"
                       variant="soft"
-                      disabled={busy}
+                      disabled={busy || probingHud}
                       onClick={() => void handleRunTaskNow(task.id)}
                     >
                       立即执行
@@ -446,7 +448,7 @@ export function SchedulerPage({
                     color={entry.level === "error" ? "red" : entry.level === "warn" ? "amber" : "gray"}
                     variant="soft"
                   >
-                    {entry.level === "error" ? "熔断" : entry.level === "warn" ? "重试" : "调度"}
+                    {entry.level === "error" ? "熔断" : entry.level === "warn" ? "提醒" : "调度"}
                   </Badge>
                   <Text size="1">{entry.message}</Text>
                 </Box>
@@ -461,7 +463,7 @@ export function SchedulerPage({
       {editingTask && (
         <TaskConfigDialog
           task={editingTask}
-          projects={normalProjects}
+          projects={editingTask.kind === "stormPodClear" ? projects : normalProjects}
           onClose={() => setEditingTask(null)}
           onSave={handleSaveTask}
         />
@@ -493,10 +495,44 @@ function TaskConfigDialog({
   const [config, setConfig] = useState<SchedulerTaskConfig>({ ...task.config });
   const [saving, setSaving] = useState(false);
   const [chapterOptions, setChapterOptions] = useState<ChapterPresetOption[]>(STATIC_STORY_PRESETS);
+  const [activities, setActivities] = useState<ActivityQuest[] | null>(null);
+  const [activityError, setActivityError] = useState("");
+  const [draftingTarget, setDraftingTarget] = useState(false);
+  const [targetError, setTargetError] = useState("");
 
-  const needsTeam = task.kind === "stormPodClear" || task.kind === "naturalApFarm" || task.kind === "zeroApChapterClear";
-  const needsQuest = task.kind === "stormPodClear" || task.kind === "naturalApFarm";
+  const isPodTask = task.kind === "stormPodClear";
+  const isActivity = isPodTask && config.activityStormPods != null;
+  const missingActivity = isActivity && !activities?.some((q) => q.questId === config.questId);
+  const needsQuest = isPodTask || task.kind === "naturalApFarm";
   const needsChapter = task.kind === "zeroApChapterClear";
+  const needsTeam = needsQuest || needsChapter;
+
+  useEffect(() => {
+    if (!isPodTask) return;
+    let live = true;
+    void invoke<ActivityQuest[]>("get_cn_activity_quests")
+      .then((quests) => { if (live) setActivities(quests ?? []); })
+      .catch((err) => { if (live) setActivityError(formatInvokeError(err)); });
+    return () => { live = false; };
+  }, [isPodTask]);
+
+  async function selectPodQuest(value: string) {
+    setDraftingTarget(true);
+    setTargetError("");
+    try {
+      setConfig(await invoke<SchedulerTaskConfig>("draft_cn_scheduler_pod_target", {
+        config, activityQuestId: value === "manual" ? null : Number(value),
+      }));
+    } catch (err) {
+      setTargetError(formatInvokeError(err));
+    } finally {
+      setDraftingTarget(false);
+    }
+  }
+
+  function editNumber(field: "apCost" | "minApToStart" | "maxRunsPerCycle" | "minStormPods", value: string) {
+    if (/^\d*$/.test(value)) setConfig((c) => ({ ...c, [field]: Number(value) }));
+  }
 
   useEffect(() => {
     if (!needsChapter) return;
@@ -575,18 +611,59 @@ function TaskConfigDialog({
 
           {needsTeam && (
             <Box className="scheduler-field-row">
-              <Text size="1" weight="medium">绑定普通队伍</Text>
+              <Text size="1" weight="medium">{isPodTask ? "绑定出击队伍" : "绑定普通队伍"}</Text>
               <Select.Root
+                disabled={draftingTarget}
                 value={config.projectId ?? ""}
                 onValueChange={(value) => setConfig((c) => ({ ...c, projectId: value || null }))}
               >
-                <Select.Trigger aria-label="绑定队伍" placeholder="选择普通队伍" />
+                <Select.Trigger aria-label="绑定队伍" placeholder={isPodTask ? "选择出击队伍" : "选择普通队伍"} />
                 <Select.Content>
                   {projects.map((p) => (
-                    <Select.Item key={p.id} value={p.id}>{p.name}</Select.Item>
+                    <Select.Item key={p.id} value={p.id}>{p.name}{p.advancedMode ? "（戴冠/高级）" : ""}</Select.Item>
                   ))}
                 </Select.Content>
               </Select.Root>
+            </Box>
+          )}
+
+          {isPodTask && (
+            <Box className="scheduler-field-row">
+              <Text size="1" weight="medium">冠位戴冠战</Text>
+              <Select.Root
+                disabled={draftingTarget || saving}
+                value={isActivity ? String(config.questId) : "manual"}
+                onValueChange={selectPodQuest}
+              >
+                <Select.Trigger aria-label="冠位戴冠战" style={{ width: "100%", minWidth: 0 }} />
+                <Select.Content>
+                  <Select.Item value="manual">手动输入普通白纸化自由本 ID</Select.Item>
+                  {missingActivity && (
+                    <Select.Item value={String(config.questId)} disabled>
+                      {config.questLabel || `#${config.questId}`}（已保存）
+                    </Select.Item>
+                  )}
+                  {activities?.map((q) => (
+                    <Select.Item key={q.questId} value={String(q.questId)}>
+                      {q.war.trim().split("\n").pop()} · {q.title} · {q.ap} AP · {q.stormPods} 风暴罐
+                    </Select.Item>
+                  ))}
+                </Select.Content>
+              </Select.Root>
+              {draftingTarget && <Text size="1" color="gray">正在核对关卡费用…</Text>}
+              {isActivity && !draftingTarget && (
+                <Text size="1">本次配置的单场上限为 {config.apCost} AP、{config.activityStormPods} 风暴罐。</Text>
+              )}
+              {targetError && <Text size="1" color="red" role="alert">未切换关卡，请重试。{targetError}</Text>}
+              {activityError ? (
+                <Text size="1" color="red" role="alert">戴冠战目录读取失败，仍可手动配置自由本。{activityError}</Text>
+              ) : activities == null ? (
+                <Text size="1" color="gray">正在读取戴冠战目录…</Text>
+              ) : missingActivity ? (
+                <Text size="1" color="amber" role="alert">已选关卡不在当前开放目录中，请重新选择并核对费用。</Text>
+              ) : activities.length === 0 && (
+                <Text size="1" color="gray">当前暂无开放的戴冠战。</Text>
+              )}
             </Box>
           )}
 
@@ -597,6 +674,8 @@ function TaskConfigDialog({
                   <Text size="1" weight="medium">国服关卡 ID</Text>
                   <TextField.Root
                     aria-label="目标关卡 ID"
+                    disabled={draftingTarget}
+                    readOnly={isActivity}
                     placeholder="如 93040401"
                     value={config.questId != null ? String(config.questId) : ""}
                     onChange={(e) => {
@@ -609,6 +688,7 @@ function TaskConfigDialog({
                   <Text size="1" weight="medium">备注名称（可选）</Text>
                   <TextField.Root
                     aria-label="关卡备注名"
+                    disabled={draftingTarget}
                     placeholder="如 弓术极级 / 戴冠战"
                     value={config.questLabel ?? ""}
                     onChange={(e) => setConfig((c) => ({ ...c, questLabel: e.target.value || null }))}
@@ -621,24 +701,28 @@ function TaskConfigDialog({
                   <Text size="1" weight="medium">单场 AP 消耗</Text>
                   <TextField.Root
                     aria-label="单场 AP"
-                    value={String(config.apCost)}
-                    onChange={(e) => setConfig((c) => ({ ...c, apCost: Math.max(1, Number(e.target.value) || 40) }))}
+                    disabled={draftingTarget}
+                    readOnly={isActivity}
+                    value={isActivity ? String(config.apCost) : config.apCost || ""}
+                    onChange={(e) => editNumber("apCost", e.target.value)}
                   />
                 </Box>
                 <Box className="scheduler-field-row" style={{ flex: 1 }}>
                   <Text size="1" weight="medium">起刷 AP 阈值</Text>
                   <TextField.Root
                     aria-label="起刷 AP 阈值"
-                    value={String(config.minApToStart)}
-                    onChange={(e) => setConfig((c) => ({ ...c, minApToStart: Math.max(1, Number(e.target.value) || 40) }))}
+                    disabled={draftingTarget}
+                    value={config.minApToStart || ""}
+                    onChange={(e) => editNumber("minApToStart", e.target.value)}
                   />
                 </Box>
                 <Box className="scheduler-field-row" style={{ flex: 1 }}>
                   <Text size="1" weight="medium">单轮上限（场）</Text>
                   <TextField.Root
                     aria-label="单轮上限"
-                    value={String(config.maxRunsPerCycle)}
-                    onChange={(e) => setConfig((c) => ({ ...c, maxRunsPerCycle: Math.max(1, Number(e.target.value) || 3) }))}
+                    disabled={draftingTarget}
+                    value={config.maxRunsPerCycle || ""}
+                    onChange={(e) => editNumber("maxRunsPerCycle", e.target.value)}
                   />
                 </Box>
               </Flex>
@@ -654,14 +738,17 @@ function TaskConfigDialog({
                 </Box>
               )}
 
-              {task.kind === "stormPodClear" && (
+              {isPodTask && (
                 <Box className="scheduler-field-row">
                   <Text size="1" weight="medium">最低风暴罐起刷数</Text>
                   <TextField.Root
                     aria-label="最低风暴罐起刷数"
-                    value={String(config.minStormPods)}
-                    onChange={(e) => setConfig((c) => ({ ...c, minStormPods: Math.max(1, Number(e.target.value) || 1) }))}
+                    disabled={draftingTarget}
+                    readOnly={config.activityStormPods === 0}
+                    value={config.activityStormPods === 0 ? String(config.minStormPods) : config.minStormPods || ""}
+                    onChange={(e) => editNumber("minStormPods", e.target.value)}
                   />
+                  {config.activityStormPods === 0 && <Text size="1" color="gray">本关不消耗风暴罐，忽略此阈值。</Text>}
                 </Box>
               )}
             </>
@@ -718,7 +805,7 @@ function TaskConfigDialog({
 
         <Flex justify="between" align="center" gap="2" mt="4">
           {task.status === "disabledByBreaker" || task.consecutiveFailures > 0 ? (
-            <Button size="2" color="amber" variant="soft" disabled={saving} onClick={() => void submit(true)}>
+            <Button size="2" color="amber" variant="soft" disabled={saving || draftingTarget} onClick={() => void submit(true)}>
               保存并重置熔断
             </Button>
           ) : (
@@ -726,7 +813,7 @@ function TaskConfigDialog({
           )}
           <Flex gap="2">
             <Button size="2" variant="soft" color="gray" onClick={onClose}>取消</Button>
-            <Button size="2" disabled={saving} onClick={() => void submit(false)}>保存配置</Button>
+            <Button size="2" disabled={saving || draftingTarget} onClick={() => void submit(false)}>保存配置</Button>
           </Flex>
         </Flex>
       </Dialog.Content>

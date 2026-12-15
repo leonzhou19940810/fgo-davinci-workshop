@@ -1,6 +1,7 @@
 //! Per-Profile FGO-Alas task scheduler store and Tauri IPC commands.
 
 use crate::sync_util::MutexExt;
+use crate::commands::quest_guide::{activity_quest_for, ActivityQuest, QuestGuideCache};
 use crate::commands::settings::AdbDeviceSettings;
 use crate::server::Server;
 use crate::storage::{read_json_or_default, write_json_atomic};
@@ -14,6 +15,7 @@ mod runtime;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use runtime::check_scheduled_commands;
 pub(crate) use model::{
     PolicyPatch, SchedulerDockSummary, SchedulerPhase, SchedulerState, TaskPatch, TaskStatus,
     TerminalHudSnapshot,
@@ -159,6 +161,46 @@ pub(crate) fn stop_cn_scheduler(app: crate::ProfileApp) -> Result<SchedulerState
     Ok(ctrl.state.clone())
 }
 
+fn pod_target_draft(
+    mut config: model::TaskConfig,
+    target: Option<ActivityQuest>,
+) -> model::TaskConfig {
+    let defaults = model::TaskConfig::default();
+    let follows_ap_cost = config.min_ap_to_start == config.ap_cost || config.min_ap_to_start == 0;
+    let follows_pod_cost = config.min_storm_pods
+        <= config
+            .activity_storm_pods
+            .unwrap_or(defaults.min_storm_pods);
+    config.quest_id = target.as_ref().map(|q| q.quest_id);
+    config.ap_cost = target.as_ref().map_or(defaults.ap_cost, |q| q.ap);
+    config.activity_storm_pods = target.as_ref().map(|q| q.storm_pods);
+    config.quest_label = target.map(|q| q.title);
+    if follows_ap_cost {
+        config.min_ap_to_start = config.ap_cost;
+    }
+    // A custom stock threshold remains dormant during a free promotion.
+    if follows_pod_cost {
+        config.min_storm_pods = config
+            .activity_storm_pods
+            .unwrap_or(defaults.min_storm_pods);
+    }
+    config
+}
+
+#[tauri::command]
+pub(crate) async fn draft_cn_scheduler_pod_target(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    config: model::TaskConfig,
+    activity_quest_id: Option<u32>,
+) -> Result<model::TaskConfig, String> {
+    let target = match activity_quest_id {
+        Some(id) => Some(activity_quest_for(&app, &cache, id).await?),
+        None => None,
+    };
+    Ok(pod_target_draft(config, target))
+}
+
 #[tauri::command]
 pub(crate) fn update_cn_scheduler_task(
     app: crate::ProfileApp,
@@ -190,7 +232,8 @@ pub(crate) fn update_cn_scheduler_task(
         }
         task.next_run_at = None;
     }
-    if let Some(config) = patch.config {
+    if let Some(mut config) = patch.config {
+        config.normalize_farm_inputs(task.kind);
         task.config = config;
         task.next_run_at = None;
     }

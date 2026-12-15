@@ -27,6 +27,11 @@ export function UpdateReminderBanner({
           发现新版本 v{update.version}（当前 v{update.currentVersion}）
         </Text>
         <Badge color="blue">{update.canInstall ? "应用内一键更新" : "GitHub 仓库新版本"}</Badge>
+        {!update.canInstall && (
+          <Text size="1" color="gray">
+            可开启代理后重新检查，尝试应用内更新。也可从 GitHub 或百度网盘分流（提取码 rtj2）下载覆盖安装。
+          </Text>
+        )}
       </Flex>
       <Flex align="center" wrap="wrap" gap="3">
         <Button size="1" disabled={update.canInstall && (checking || installing)}

@@ -58,6 +58,14 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onProje
   }
   const policy = settings?.autoDreamfire;
   const target = settings?.rotation.targetBondLevel;
+  const replacements = policy?.replacements ?? [];
+  function toggleFixed(field: "fixedSlotIds" | "fixedCeSlotIds", slotId: string, checked: boolean) {
+    if (!settings) return;
+    const ids = settings.rotation[field] ?? [];
+    void save(async () => ({ bondRotation: { ...settings.rotation,
+      [field]: checked ? [...ids, slotId] : ids.filter(id => id !== slotId),
+    } }));
+  }
   const owned = settings?.rotationOptions.slots.filter(slot =>
     slot.servantId != null && slot.servantId > 1 &&
     project.slots.some(s => s.id === slot.slotId && s.type === "servant" && s.servantId === slot.servantId)
@@ -121,6 +129,25 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onProje
                 <Select.Item key={i} value={String(i + 5)}>{i + 5} 绊</Select.Item>)}</Select.Content>
             </Select.Root>}
           </Flex>
+          <Text as="label" size="2"><Flex align="center" gap="2">
+            <Switch checked={settings.rotation.autoFill ?? false} disabled={blocked}
+              onCheckedChange={autoFill => void save(async () => ({ bondRotation: { ...settings.rotation, autoFill } }))} />
+            非固定位按自动补全换人
+          </Flex></Text>
+          {settings.rotation.autoFill ? <>
+            <Text size="1" color="gray">用国服迦勒底快照按当前礼装和御主 Cost 选人，入场前复核羁绊。只自动换从者，礼装保持原样，未固定礼装的建议见续刷状态。</Text>
+            {settings.rotationOptions.slots.map(slot =>
+              <Flex key={slot.slotId} align="center" gap="3" wrap="wrap">
+                <Text size="2">{slot.slotIndex + 1} · {slot.name}</Text>
+                {slot.lockedReason ? <Text size="1" color="gray">{slot.lockedReason}</Text> :
+                  (["fixedSlotIds", "fixedCeSlotIds"] as const).map(field =>
+                    <Text as="label" size="2" key={field}><Flex align="center" gap="1">
+                      <Checkbox disabled={blocked} checked={settings.rotation[field]?.includes(slot.slotId) ?? false}
+                        onCheckedChange={checked => toggleFixed(field, slot.slotId, checked === true)} />
+                      {field === "fixedSlotIds" ? "固定从者" : "固定礼装"}
+                    </Flex></Text>)}
+              </Flex>)}
+          </> : <>
           <Text size="1" color="gray">保留礼装，按顺序换入未达目标且未满绊的候补。推荐按每场基础羁绊 {settings.recommendationBaseBond} 点估算收益，一键推荐合并后最多保留 5 名合格候补。</Text>
           {settings.rotationOptions.warning && <Text size="1" color="gray">{settings.rotationOptions.warning}</Text>}
           <TextField.Root aria-label="搜索轮换候补" placeholder="搜索候补从者" value={search} disabled={blocked} onChange={e => setSearch(e.target.value)} />
@@ -148,6 +175,7 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onProje
               </Flex>)}
             </Flex>;
           })}
+          </>}
         </Flex>}
       </Box>
       {policy && <Box>
@@ -169,6 +197,26 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onProje
               </Flex></Text>;
             })}
           </Flex>
+          <Text size="2" weight="medium">15 绊候补接替列表</Text>
+          <Text size="1" color="gray">白名单从者满 15 绊时，固定位也按顺序接替。战斗指令锁定、冠位或无可用候补时暂停。接替不授予梦火权限。</Text>
+          <Select.Root value="" disabled={blocked} onValueChange={value => updatePolicy({replacements: [...replacements, Number(value)]})}>
+            <Select.Trigger aria-label="添加 15 绊候补" placeholder="添加 15 绊候补" />
+            <Select.Content position="popper">
+              {settings.rotationOptions.candidates.filter(c => c.servantId > 1 && !replacements.includes(c.servantId)
+                && !owned.some(slot => slot.servantId === c.servantId)).map(c =>
+                  <Select.Item key={c.servantId} value={String(c.servantId)}>{c.name} · {c.className}{c.bondLevel != null ? ` · 绊${c.bondLevel}` : ""}</Select.Item>)}
+            </Select.Content>
+          </Select.Root>
+          {replacements.map((id, index) => <Flex key={id} align="center" gap="2">
+            <Text size="2">{index + 1}. {settings.rotationOptions.candidates.find(c => c.servantId === id)?.name ?? `从者 ${id}`}</Text>
+            <Button size="1" variant="ghost" aria-label={`上移接替候补${id}`} disabled={blocked || index === 0} onClick={() => {
+              const next = [...replacements];
+              [next[index - 1], next[index]] = [id, next[index - 1]];
+              updatePolicy({ replacements: next });
+            }}><ArrowUpIcon /></Button>
+            <Button size="1" variant="ghost" color="gray" aria-label={`移除接替候补${id}`} disabled={blocked}
+              onClick={() => updatePolicy({ replacements: replacements.filter(n => n !== id) })}><Cross2Icon /></Button>
+          </Flex>)}
           {!owned.some(slot => policy.whitelistServantIds.includes(slot.servantId!)) &&
             <Text size="1" color="gray">尚未勾选从者，不会自动使用梦火。玛修与助战不可选。</Text>}
           <Flex gap="3" wrap="wrap">

@@ -15,6 +15,14 @@ export type UpdateCheckNotice = {
   message: string;
 } | null;
 
+function updateCheckError(error: unknown) {
+  const detail = String(error);
+  if (/error sending request|timed?\s*out|dns|network|offline|failed to fetch|connection (?:refused|reset)|超时|网络连接/i.test(detail)) {
+    return `检查更新失败: 国内网络直连 GitHub 可能超时或连接中断。请开启代理后重试，或通过百度网盘分流（提取码 rtj2）下载覆盖安装。原始错误：${detail}`;
+  }
+  return `检查更新失败: ${detail}`;
+}
+
 export function useAppTools({
   appendOperationLog,
   handleOperationLogOpenChange,
@@ -158,7 +166,7 @@ export function useAppTools({
         }
       } catch (err) {
         if (!requestManual) retryWhenOnlineRef.current = true;
-        const message = `检查更新失败: ${String(err)}`;
+        const message = updateCheckError(err);
         if (promoteToManualRef.current) {
           setUpdateCheckNotice?.({ kind: "error", message });
           handleOperationLogOpenChange(true);

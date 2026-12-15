@@ -396,6 +396,8 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                 </Badge>
               </Flex>
               <Text as="p" size="2" role="status" mt="1" mb="0">{maintenance.message}</Text>
+              {Object.entries(maintenance.rotationAdvice ?? {}).map(([slot, advice]) =>
+                <Text key={slot} as="p" size="1" color="amber" mt="1" mb="0">{advice}</Text>)}
               <Text as="p" size="1" color="gray" mt="1" mb="0">
                 已补购 {maintenance.purchased}/{maintenance.purchaseLimit} 罐 · 魔力棱镜 {maintenance.manaPrismsSpent}/{maintenance.manaPrismLimit} · 已换人 {maintenance.rotations} 次
                 {(maintenance.dreamfireLimit > 0 || maintenance.dreamfiresUsed > 0) &&
@@ -473,7 +475,7 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                     : chapterClear.mode === "storyList"
                       ? "主线物语 0 AP 剧情"
                       : chapterClear.mode === "freeQueue"
-                        ? `多章 0 AP 首通 · 第 ${(chapterClear.currentChapterIndex ?? 0) + 1}/${chapterClear.chapters?.length || chapterClear.queuedChapterIds?.length || 1} 章`
+                        ? `多章 ${chapterClear.allowNaturalAp ? "自然体" : "0 AP"} 首通 · 第 ${(chapterClear.currentChapterIndex ?? 0) + 1}/${chapterClear.chapters?.length || chapterClear.queuedChapterIds?.length || 1} 章`
                         : "章节首通清理"} · {chapterClear.chapterName}
                 </Text>
                 <Text size="1" color="gray">
@@ -494,7 +496,7 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                 <Badge size="1" color="teal" variant="soft">
                   {chapterClear.mode === "storyList" || chapterClear.mode === "storyChapter"
                     ? "0 AP · 禁石 · 禁令咒"
-                    : "0 AP · 禁石 · 禁苹果/茶壶/风暴罐"}
+                    : chapterClear.allowNaturalAp ? "自然体 · 禁苹果/石/令咒" : "0 AP · 禁石 · 禁令咒 · 禁苹果/茶壶/风暴罐"}
                 </Badge>
               </Flex>
               <Text as="p" size="2" color="gray" role="status" mt="1" mb="0">{chapterClear.message}</Text>

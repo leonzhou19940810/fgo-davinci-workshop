@@ -21,3 +21,20 @@ export interface Servant {
   noblePhantasmName?: string | null;
   noblePhantasmCard?: "buster" | "arts" | "quick" | null;
 }
+
+export interface TeamBondCeInput {
+  ceId: number;
+  borrowed: boolean;
+  name: string;
+  mlb?: boolean | null;
+}
+
+export interface TeamBondBonuses {
+  summary: string;
+  warnings: string[];
+  bonusesByServant: Record<number, {
+    totalPercent: number;
+    totalFlat: number;
+    matched: (Omit<TeamBondCeInput, "mlb"> & { percent: number; flat: number })[];
+  }>;
+}

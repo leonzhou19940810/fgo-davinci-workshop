@@ -990,7 +990,15 @@ def test_point_lock_survives_missing_progress_arrows_and_split_ocr(monkeypatch, 
     (["消耗", "AP"], False),
     (["失败时无消耗", "×2"], False),
     (["消耗 AP", "?"], False),
-    (["虚数之鱼鳞", "×3"], False),
+    (["虚数之鱼鳞", "×3"], True),
+    (["虚数之鱼鳞", "3"], True),
+    (["消耗", "入场券×1"], True),
+    (["入场券×1"], True),
+    (["入场券", "2"], True),
+    (["消耗XX×1"], True),
+    (["推荐等级90"], False),
+    (["通关报酬", "圣晶石×1"], False),
+    (["通关报酬", "消耗御铃行灯"], True),
 ])
 def test_item_cost_requires_non_ap_evidence_in_the_same_cost_band(monkeypatch, parts, expected):
     from mash_cv import cn_story_quest as story
@@ -1016,9 +1024,29 @@ def test_item_cost_requires_non_ap_evidence_in_the_same_cost_band(monkeypatch, p
 
 
 @pytest.mark.parametrize("parts,ap,item_cost", [
+    (["消耗", "AP 0", "入场券", "2"], 0, True),
+    (["AP 0", "虚数之鱼鳞", "3"], 0, True),
+    (["AP 0", "特殊通行证２"], 0, True),
+    (["入场券", "2", "AP 0"], 0, True),
+    (["AP 0", "入场券", "0"], 0, False),
+    (["AP 0", "入场券"], 0, False),
+    (["AP 0", "任务", "进度", "2"], 0, False),
+    (["AP 0", "仅限", "助战", "2"], 0, False),
+    (["AP 0", "通关报酬", "圣晶石2"], 0, False),
+    (["AP 0", "奖励", "消耗入场券", "2"], 0, True),
+    *[(["AP 0", label, "入场券", "2"], 0, False)
+      for label in ("报酬", "奖励", "掉落", "已获取")],
+    *[(["AP 0", label, "5"], 0, False) for label in (
+        "推荐等级", "剩余", "举办期间", "任务进度", "任务进行度", "仅限助战", "首次通关", "限定",
+        "活动", "剧情", "自由关卡",
+    )],
     (["消耗", "AP 0", "虚数之鱼鳞"], 0, True),
     (["消耗", "虚数之鱼鳞", "AP 0"], 0, True),
     (["消耗", "AP 0"], 0, False),
+    *[(["消耗", "AP 0", label], 0, False) for label in (
+        "剩余5日", "仅限助战", "自由关卡", "通关报酬", "推荐等级90", "活动",
+        "首次通关", "剧情", "限定", "通关报酬 圣晶石×1", "仅限助战可出击",
+    )],
     (["消耗", "AP减半"], None, False),
     (["消耗", "AP减半", "AP 0"], 0, False),
     (["消耗", "消费减半", "AP 0"], 0, False),
@@ -1040,7 +1068,49 @@ def test_named_item_is_independent_of_ap_box_order(monkeypatch, parts, ap, item_
     assert ("消耗活动道具" in row["evidence"]) is item_cost
 
 
-def test_item_cost_wire_rows_consumed_by_story_phase(monkeypatch):
+def test_item_count_must_be_local_to_the_item_name():
+    from mash_cv import cn_story_quest as story
+
+    parts = [_frag("AP 0", .55, .28), _frag("入场券", .63, .28)]
+    for x, y in ((.83, .28), (.71, .21)):
+        assert not story._has_item_cost(None, parts + [_frag("2", x, y)], 150, None)
+    assert story._has_item_cost(None, [_frag("2", .71, .28), *parts], 150, None)
+
+
+def test_mixed_list_progress_above_ticket_does_not_split_price(monkeypatch):
+    from mash_cv import cv as mcv
+
+    monkeypatch.setattr(mcv, "_current_server", "CN")
+    img = _load(INTERLUDE_CN_DATA / "mixed-list.jpg")
+    text_rec = getattr(mcv._get_ocr(), "text_recognizer", None)
+
+    def recognize(image, area):
+        result = mcv._ocr_region(image, area)
+        if area["h"] == 1.0:
+            # Keep the real progress label between the two added boxes in x.
+            assert any(
+                f["text"] == "任务进行度" and .685 < f["region"]["x"] < .755
+                and f["region"]["y"] < 350 / 1080 for f in result["fragments"]
+            )
+            result["fragments"].extend([
+                _frag("入场券", .685, 360 / 1080),
+                _frag("2", .755, 363 / 1080, w=.018),
+            ])
+        return result
+
+    paid, ordinary = read_cn_story_list(img, recognize, text_recognizer=text_rec)["rows"]
+    assert paid["ap"] == 0 and paid["itemCost"] is True
+    assert ordinary["ap"] == 0 and ordinary["itemCost"] is False
+    fixture = Path(__file__).with_name("test_data") / "cn_story_mixed_item_cost_row.json"
+    assert paid == json.loads(fixture.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("price", [
+    [_frag("消耗", .60, 265/1080), _frag("×2", .72, 300/1080)],
+    [_frag("消耗", .60, 265/1080), _frag("入场券", .69, 300/1080), _frag("2", .76, 300/1080)],
+    [_frag("虚数之鱼鳞", .69, 300/1080), _frag("3", .76, 300/1080)],
+])
+def test_item_cost_wire_rows_consumed_by_story_phase(monkeypatch, price):
     from mash_cv import cn_story_quest as story
 
     monkeypatch.setattr(story, "_discover_arrow_rows", lambda _: [(1400, 300), (1400, 565)])
@@ -1055,8 +1125,7 @@ def test_item_cost_wire_rows_consumed_by_story_phase(monkeypatch):
                 _frag("1", .63, 565/1080),
             ]}
         return {"fragments": [
-            _frag("虚数海沟", .61, 200/1080), _frag("消耗", .60, 265/1080),
-            _frag("AP 0", .61, 300/1080), _frag("×2", .72, 300/1080),
+            _frag("虚数海沟", .61, 200/1080), _frag("AP 0", .61, 300/1080), *price,
             _frag("冰冷的走廊", .61, 465/1080), _frag("消耗失败时无消耗", .61, 530/1080),
         ]}
 
@@ -1075,3 +1144,76 @@ def test_item_cost_wire_rows_consumed_by_story_phase(monkeypatch):
 
     corridor = read_cn_story_list(np.zeros((1080, 1920, 3), np.uint8), with_conflicting_zero)["rows"][1]
     assert corridor["ap"] == 0 and corridor["itemCost"] is True
+
+
+def _sea_grid(size, crosses=((720, 500),)):
+    img = np.full((1080, 1920, 3), (35, 62, 10), dtype=np.uint8)
+    for x in range(0, 1920, 100):
+        cv2.line(img, (x, 0), (x, 1080), (80, 148, 18), 2)
+    for y in range(0, 1080, 100):
+        cv2.line(img, (0, y), (1920, y), (80, 148, 18), 2)
+    for x, y in crosses:
+        cv2.drawMarker(img, (x, y), (200, 255, 242), cv2.MARKER_CROSS, 34, 6)
+    return cv2.resize(img, size)
+
+
+@pytest.mark.parametrize("size", [(1280, 720), (1920, 1080), (2560, 1440)])
+def test_sonar_requires_local_zero_price_grid_and_upper_left_sonar(size):
+    gate = _frag("虚数探查点数达8000以上后开放", .66, .26)
+    sonar = _frag("声呐扫描", .06, .08)
+    price = [_frag("AP 0", .34, .49), _frag("无消耗", .36, .50)]
+    def read(img, fragments):
+        return read_cn_story_list(img, lambda *_: {"fragments": fragments})["mapAction"]
+    img = _sea_grid(size)
+    found = read(img, [gate, sonar, *price])
+    assert found["kind"] == "sonarCell" and found["ap"] == 0 and found["noItemCost"]
+    assert found["tap"]["x"] == pytest.approx(.375, abs=.003)
+    assert not read(img, [gate, sonar, price[0]])
+    assert not read(img, [gate, *price, _frag("声呐扫描", .65, .2)])
+    assert not read(img, [gate, sonar, _frag("0AP", .7, .4), price[1]])
+    assert not read(_sea_grid(size, ()), [gate, sonar, *price])
+    assert not read(np.zeros_like(img), [gate, sonar, *price])
+    for danger in ("虚数之鱼鳞×1", "消耗道具", "AP 5", "21 AP", "不免费", "请选择", "御铃行灯", "消耗 × 2"):
+        assert read(img, [gate, sonar, *price, _frag(danger, .35, .4, conf=.34)])["kind"] == "blocked"
+
+
+def test_sonar_modal_and_ooku_room_require_new_evidence():
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    def read(*rows):
+        return read_cn_story_list(img, lambda *_: {"fragments": list(rows)})["mapAction"]
+    modal = [_frag("是否进行探查", .4, .32), _frag("确定", .6, .74), _frag("AP0", .42, .46)]
+    assert read(*modal)["kind"] == "blocked"
+    assert read(*modal, _frag("无消耗", .42, .53))["kind"] == "sonarConfirm"
+    assert read(*modal, _frag("无消耗", .42, .53), _frag("消耗虚数之鳞", .4, .6))["kind"] == "blocked"
+    room = [_frag("德川回天迷宫 大奥", .7, .03), _frag("未通关房间", .4, .5)]
+    assert not read(*room)
+    room.append(_frag("AP0", .41, .53))
+    assert read(*room)["kind"] == "ookuRoom"
+    for text in ("死胡同", "机关", "御铃行灯×1"):
+        assert read(*room, _frag(text, .41, .56))["kind"] == "blocked"
+
+
+def test_sonar_retains_negative_evidence_from_either_ocr_pass():
+    from mash_cv import ocr_client
+
+    img = _sea_grid((1280, 720))
+    base = [_frag("虚数探查点数达8000以上后开放", .66, .26), _frag("声呐扫描", .06, .08),
+            _frag("0AP", .34, .49), _frag("无消耗", .36, .50)]
+
+    for negative_pass in (None, .30, -1):
+        def recognize(_img, _region, *, min_score=None):
+            extra = [_frag("虚数之鱼鳞", .35, .41, conf=.35)] if min_score == negative_pass else []
+            return {"fragments": base + extra}
+
+        with ocr_client.ocr_command_budget():
+            view = read_cn_story_list(img, recognize)
+        assert view["mapAction"]["kind"] == ("sonarCell" if negative_pass == -1 else "blocked")
+
+
+def test_ooku_requires_a_unique_uncleared_room_without_direction_choice():
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    rooms = [_frag("大奥", .74, .05), _frag("支线房间未通关", .32, .41), _frag("AP0", .32, .46),
+             _frag("未完成走廊", .60, .52), _frag("0AP", .60, .57)]
+    view = read_cn_story_list(img, lambda *_: {"fragments": rooms})
+    assert view["mapAction"]["kind"] == "blocked"
+    assert "手动选择" in view["mapAction"]["label"]

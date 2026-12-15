@@ -123,20 +123,25 @@ fn drive(
     Ok(EntryResult::Arrived(arrived))
 }
 
+pub(super) enum EntrySession<'a> {
+    Battle((u32, u32)),
+    Scheduler(cn_activity::ScheduledEntry<'a>),
+}
+
 pub(super) fn enter(
     app: &crate::ProfileApp,
     quest: ActivityQuest,
     restock: bool,
     cv: &mut SidecarClient,
     device: &adb::Adb,
-    input_size: (u32, u32),
+    session: EntrySession<'_>,
     cancel: &OperationCancellation,
 ) -> Result<EntryResult, String> {
     struct Native<'a> {
         app: &'a crate::ProfileApp,
         cv: &'a mut SidecarClient,
         device: &'a adb::Adb,
-        input_size: (u32, u32),
+        session: EntrySession<'a>,
         cancel: &'a OperationCancellation,
         last_held_pods: Option<u32>,
         last_confirm: Option<cn_activity::VerifiedConfirm>,
@@ -155,25 +160,34 @@ pub(super) fn enter(
             } else {
                 None
             };
-            let preview = cn_activity::travel_in_battle_session(
-                self.app,
-                quest.clone(),
-                enter,
-                self.cv,
-                self.device,
-                self.input_size,
-                self.cancel,
-                fast_confirm,
-            )?;
+            let preview = match &mut self.session {
+                EntrySession::Battle(size) => cn_activity::travel_in_battle_session(
+                    self.app,
+                    quest.clone(),
+                    enter,
+                    self.cv,
+                    self.device,
+                    *size,
+                    self.cancel,
+                    fast_confirm,
+                ),
+                EntrySession::Scheduler(session) => session.travel(
+                    self.app,
+                    quest.clone(),
+                    enter,
+                    self.cv,
+                    self.device,
+                    self.cancel,
+                    fast_confirm,
+                ),
+            }?;
             self.last_held_pods = preview.held_storm_pods;
             if !enter && preview.confirmation_required {
-                self.last_confirm = preview.confirm_point.map(|_| {
-                    cn_activity::VerifiedConfirm {
-                        quest_id: preview.quest_id,
-                        ap: preview.ap,
-                        storm_pods: preview.storm_pods,
-                        verified_at: std::time::Instant::now(),
-                    }
+                self.last_confirm = preview.confirm_point.map(|_| cn_activity::VerifiedConfirm {
+                    quest_id: preview.quest_id,
+                    ap: preview.ap,
+                    storm_pods: preview.storm_pods,
+                    verified_at: std::time::Instant::now(),
                 });
             }
             Ok(preview)
@@ -194,7 +208,7 @@ pub(super) fn enter(
             app,
             cv,
             device,
-            input_size,
+            session,
             cancel,
             last_held_pods: None,
             last_confirm: None,
@@ -290,6 +304,43 @@ mod tests {
             resources: (0, 0),
         }
     }
+    #[test]
+    fn scheduler_first_entry_submits_only_the_verified_discount_and_resumes_without_repaying() {
+        for pods in [0, 1] {
+            let mut g = sim(
+                vec![Ok(quote(20, pods, true)), Ok(quote(20, pods, false))],
+                (pods > 0).then_some(1),
+            );
+            let entry = drive(&mut g, quest(), false).unwrap();
+            assert_eq!((entry.quote().ap, entry.quote().storm_pods), (20, pods));
+            assert_eq!(g.calls, [(false, 40, 1), (true, 20, pods)]);
+            assert_eq!(g.resources, (20, pods));
+
+            let mut resumed = sim(vec![Ok(quote(20, pods, false))], None);
+            let entry = drive(&mut resumed, quest(), false).unwrap();
+            assert_eq!((entry.quote().ap, entry.quote().storm_pods), (20, pods));
+            assert_eq!(resumed.calls, [(false, 40, 1)]);
+            assert_eq!(resumed.resources, (0, 0));
+        }
+    }
+
+    #[test]
+    fn scheduler_never_confirms_after_cancellation_shortage_or_excess_quote() {
+        for (ap, pods, held, stop_at) in [
+            (20, 1, Some(1), Some(3)),
+            (20, 1, Some(0), None),
+            (20, 1, None, None),
+            (41, 1, Some(9), None),
+            (20, 2, Some(9), None),
+        ] {
+            let mut g = sim(vec![Ok(quote(ap, pods, true))], held);
+            g.stop_at = stop_at;
+            assert!(drive(&mut g, quest(), false).is_err());
+            assert_eq!(g.calls, [(false, 40, 1)]);
+            assert_eq!(g.resources, (0, 0));
+        }
+    }
+
     #[test]
     fn zero_pod_promotion_uses_live_quote_and_enters_once() {
         let mut g = sim(

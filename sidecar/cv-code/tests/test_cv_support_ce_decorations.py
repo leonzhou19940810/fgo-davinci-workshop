@@ -580,13 +580,17 @@ class TestGrandBondDecorationIcons:
         )
         assert strict["threshold"] == 0.30, strict
 
-    @pytest.mark.skipif(
-        not os.path.isfile(
-            os.path.join(_REPO_ROOT, "src-tauri/assets/ces/1972/card_ce.png")
-        ),
-        reason="Iori's bond CE asset (1972) is gitignored locally; skip when absent",
-    )
-    def test_iori_bond_ce_matches_real_asset_on_grand_row(self):
+    @pytest.fixture
+    def ces_dir(self):
+        for root in [
+            Path(_REPO_ROOT) / "src-tauri" / "assets" / "ces",
+            Path.home() / "Library" / "Application Support" / "com.leonzhou.davinci" / "assets" / "ces",
+        ]:
+            if (root / "1972" / "card_ce.png").is_file():
+                return root
+        pytest.skip("local CE assets not installed")
+
+    def test_iori_bond_ce_matches_real_asset_on_grand_row(self, ces_dir):
         """Regression for the user-reported failure: ``Iori's bond
         slot`` on ``grand_support_bond.png`` scored 0.059 when
         verified against ``src-tauri/assets/ces/1972/card_ce.png``,
@@ -601,9 +605,7 @@ class TestGrandBondDecorationIcons:
         assert img is not None
         ce1 = self._slot_region(button_y_norm=0.435, slot=1)
 
-        right_asset = os.path.join(
-            _REPO_ROOT, "src-tauri/assets/ces/1972/card_ce.png"
-        )
+        right_asset = str(ces_dir / "1972" / "card_ce.png")
         result = _verify_support_ce(
             img, ce1, right_asset, 0.7, mlb_required=False, grand_bond_ce_mode="bondNp"
         )
@@ -614,19 +616,15 @@ class TestGrandBondDecorationIcons:
 
         # Discrimination: a CE that isn't on screen must stay below
         # the threshold even with the same narrow search.
-        candidates = [
-            "src-tauri/assets/ces/910/card_ce.png",
-            "src-tauri/assets/ces/48/card_ce.png",
-        ]
-        for rel in candidates:
-            wrong = os.path.join(_REPO_ROOT, rel)
+        for wrong_id in (910, 48):
+            wrong = str(ces_dir / str(wrong_id) / "card_ce.png")
             if not os.path.isfile(wrong):
                 continue
             wrong_result = _verify_support_ce(
                 img, ce1, wrong, 0.7, mlb_required=False, grand_bond_ce_mode="bondNp"
             )
             assert wrong_result["score"] < 0.70, (
-                f"wrong asset {rel} unexpectedly passed slot 1: " + repr(wrong_result)
+                f"wrong asset {wrong_id} unexpectedly passed slot 1: " + repr(wrong_result)
             )
 
     @pytest.mark.parametrize(
@@ -788,22 +786,11 @@ class TestGrandBondDecorationIcons:
         assert center["passed"] is False, (frame_size, res)
         assert res["passed"] is False, (frame_size, res)
 
-    def test_real_iori_grand_slot_rejects_known_false_positive_bond_ces_across_resolutions(self):
+    def test_real_iori_grand_slot_rejects_known_false_positive_bond_ces_across_resolutions(self, ces_dir):
         """Real-screenshot regression against `grand_support_bond.png` across all
         four resolutions when local CE assets are installed: #1972 MUST pass in
         both `any` and `bondNp` modes while #201/#283/#321/#2116/#2154 MUST fail."""
         from mash_cv.cv import _verify_support_ce
-
-        candidate_roots = [
-            Path(_REPO_ROOT) / "src-tauri" / "assets" / "ces",
-            Path.home() / "Library" / "Application Support" / "com.leonzhou.davinci" / "assets" / "ces",
-        ]
-        ces_dir = next(
-            (root for root in candidate_roots if (root / "1972" / "card_ce.png").is_file()),
-            None,
-        )
-        if ces_dir is None:
-            pytest.skip("local CE assets not installed")
 
         orig = cv2.imread(self.FIXTURE, cv2.IMREAD_COLOR)
         assert orig is not None

@@ -91,13 +91,13 @@ impl Runner {
         let mut story_dialogue_unknown_probes: u32 = 0;
 
         loop {
-            self.checkpoint_run_statistics_if_due();
             if self.is_cancelled() {
                 self.transition_lifecycle(RunnerLifecycleEvent::StopRequested);
                 self.emit("", "自动化已停止");
                 return Ok(());
             }
 
+            self.checkpoint_run_statistics_if_due();
             let detection = if support_trace.is_active() {
                 support_trace
                     .in_scope(|| support_phase!("support.detect_screen", self.detect_run_screen()))
@@ -307,11 +307,7 @@ impl Runner {
 
             if matches!(screen, Screen::Battle | Screen::Attack)
                 && self.config.maintenance_id.is_some()
-                && self
-                    .config
-                    .bond_rotation
-                    .as_ref()
-                    .is_some_and(|s| s.enabled)
+                && self.config.checks_bond_slots()
                 && !self.maintenance_team_checked
             {
                 self.fail_action(
@@ -611,6 +607,20 @@ impl Runner {
                         } else {
                             "无法识别当前画面".into()
                         };
+                        let mut stopped = format!("{message}，已停止");
+                        let single_quest_start = self.server == Server::Cn
+                            && !self.config.chapter_clear
+                            && !self.config.story_clear
+                            && !self.config.scheduler_zero_spend
+                            && self.interlude.is_none()
+                            && self.config.rank_up_quest.is_none()
+                            && self.config.activity_quest.is_none()
+                            && last_detected_screen == Screen::Unknown
+                            && self.completed_mission_runs == 0;
+                        if single_quest_start {
+                            stopped.push_str("。若当前在终端主页，单本连刷需先进入助战页或编队界面。自动寻路请使用「0 AP 清理」或选定戴冠关卡。");
+                        }
+                        let message = if single_quest_start { stopped.clone() } else { message };
                         self.transition_lifecycle(RunnerLifecycleEvent::Failed {
                             message: message.clone(),
                         });
@@ -620,7 +630,7 @@ impl Runner {
                             } else {
                                 "Unknown"
                             },
-                            &format!("{message}，已停止"),
+                            &stopped,
                         );
                         self.save_recognition_failure(&message);
                         return Ok(());

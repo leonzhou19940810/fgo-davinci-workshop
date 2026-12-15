@@ -283,7 +283,7 @@ async fn chaos_l2_normal_run_preserves_failed_skill_instead_of_attacking() {
         let mut world = SimWorld::new(FaultInjector::one(1, Fault::DropTwice));
         let id = world.saved.workflow.quests[0].quest_id;
         world.probe(id, false).await.unwrap();
-        world.enter(id).await.unwrap();
+        world.enter(id, 0).await.unwrap();
         world.release_navigation();
         let lease = world
             .coordinator

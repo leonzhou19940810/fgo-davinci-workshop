@@ -21,6 +21,10 @@ fn adb_selection_lifecycle_is_runtime_only() {
 
 #[test]
 fn support_ce_threshold_accepts_configured_range() {
+    assert_eq!(RecognitionSettings::default().support_ce_threshold, 0.70);
+    assert_eq!(RecognitionSettings::default().support_ce_full_gate_threshold, 0.60);
+    assert_eq!(normalize_support_ce_threshold(0.50).unwrap(), 0.50);
+    assert_eq!(normalize_support_ce_threshold(0.55).unwrap(), 0.55);
     assert_eq!(normalize_support_ce_threshold(0.60).unwrap(), 0.60);
     assert_eq!(normalize_support_ce_threshold(0.70).unwrap(), 0.70);
     assert_eq!(normalize_support_ce_threshold(0.85).unwrap(), 0.85);
@@ -28,7 +32,7 @@ fn support_ce_threshold_accepts_configured_range() {
 
 #[test]
 fn support_ce_threshold_rejects_invalid_values() {
-    assert!(normalize_support_ce_threshold(0.59).is_err());
+    assert!(normalize_support_ce_threshold(0.49).is_err());
     assert!(normalize_support_ce_threshold(0.86).is_err());
     assert!(normalize_support_ce_threshold(f64::NAN).is_err());
 }
@@ -465,6 +469,7 @@ fn github_fallback_preserves_a_successful_check_and_never_grants_install_access(
         assert_eq!(json["source"], "github");
         assert_eq!(json["canInstall"], false);
         assert!(json["rid"].is_null());
+        assert_eq!(json["rawJson"], serde_json::json!({}));
         assert_eq!(json["currentVersion"], "1.0.0");
         assert_eq!(json["body"], "- 支持更新");
     }
@@ -490,7 +495,7 @@ fn github_fallback_preserves_a_successful_check_and_never_grants_install_access(
         Err("HTTP 500".into()),
     )
     .unwrap_err();
-    for message in ["签名源错误", "HTTP 500", "网络或代理"] {
+    for message in ["签名源错误", "HTTP 500", "只读镜像"] {
         assert!(error.contains(message));
     }
     assert!(github_fallback(&current, Disabled, Err("超时".into())).is_err());

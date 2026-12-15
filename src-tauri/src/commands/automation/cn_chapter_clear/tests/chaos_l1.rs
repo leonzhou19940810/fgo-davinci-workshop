@@ -136,8 +136,8 @@ impl Port for FaultPlan {
     async fn probe(&mut self, id: u32, settle: bool) -> Result<ChapterQuestObservation, NavError> {
         self.sim.probe(id, settle).await
     }
-    async fn enter(&mut self, id: u32) -> Result<ChapterQuestObservation, String> {
-        self.sim.enter(id).await
+    async fn enter(&mut self, id: u32, expected_ap: u32) -> Result<ChapterQuestObservation, String> {
+        self.sim.enter(id, expected_ap).await
     }
     async fn battle(
         &mut self,

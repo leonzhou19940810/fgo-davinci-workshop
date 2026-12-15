@@ -173,6 +173,8 @@ pub(crate) struct ChapterClearChapterSummary {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ChapterClearWorkflow {
+    #[serde(default)]
+    pub(crate) allow_natural_ap: bool,
     pub(crate) id: String,
     #[serde(default)]
     pub(crate) mode: ChapterClearMode,
@@ -458,6 +460,7 @@ pub(crate) async fn start_cn_chapter_clear_workflow(
     cache: tauri::State<'_, QuestGuideCache>,
     config: RunConfig,
     chapter_id: u32,
+    allow_natural_ap: Option<bool>,
 ) -> Result<ChapterClearWorkflow, String> {
     if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
         return Err("章节首通清理使用国服关卡".into());
@@ -480,6 +483,7 @@ pub(crate) async fn start_cn_chapter_clear_workflow(
             .ok_or("未确定目标 ADB 设备（可能未连接或存在多台未选定设备），请先在右上角选择设备后再开始")?,
     );
     let mut saved = new_saved(config, plan, serial);
+    saved.workflow.allow_natural_ap = allow_natural_ap.unwrap_or_default();
     preflight_free_queue(&app, &cache, &mut saved).await;
     let workflow = saved.workflow.clone();
     let generation = {
@@ -517,6 +521,7 @@ pub(crate) async fn start_cn_chapter_clear_queue_workflow(
     config: RunConfig,
     chapter_ids: Vec<u32>,
     ignore_ledger: Option<bool>,
+    allow_natural_ap: Option<bool>,
 ) -> Result<ChapterClearWorkflow, String> {
     if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
         return Err("章节首通清理使用国服关卡".into());
@@ -545,6 +550,7 @@ pub(crate) async fn start_cn_chapter_clear_queue_workflow(
         ledger::load_claimed_for_app(&app, serial.as_deref())
     };
     let mut saved = new_free_queue_saved(config, plans, serial, &claimed, ignore)?;
+    saved.workflow.allow_natural_ap = allow_natural_ap.unwrap_or_default();
     preflight_free_queue(&app, &cache, &mut saved).await;
     let workflow = saved.workflow.clone();
     let generation = {

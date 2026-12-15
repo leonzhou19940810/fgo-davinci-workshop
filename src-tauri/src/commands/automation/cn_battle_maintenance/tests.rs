@@ -56,6 +56,7 @@ fn task() -> MaintenanceTask {
             purchase_limit: 40,
             mana_prism_limit: 400,
             rotations: 0,
+            rotation_advice: Default::default(),
             dreamfires_used: 0,
             dreamfire_limit: 0,
             needs_verification: false,
@@ -71,6 +72,7 @@ fn task() -> MaintenanceTask {
         restock_requested: true,
         purchase: None,
         rotation_record: None,
+        pending_successors: BTreeMap::new(),
         dreamfire_usage_by_servant: BTreeMap::new(),
         pending_auto_dreamfire_workflow_id: None,
         active_bond_workflow_id: None,
@@ -465,30 +467,51 @@ fn resume_status_message_reflects_returning_and_shop_phases() {
     );
 }
 
+fn bond_task() -> MaintenanceTask {
+    let mut t = task();
+    t.project.slots = serde_json::from_value(serde_json::json!([
+        {"id":"a","type":"servant","servantId":16},
+        {"id":"b","type":"servant","servantId":50},
+        {"id":"c","type":"servant","servantId":1},
+    ]))
+    .unwrap();
+    t.config.maintenance_id = Some(t.summary.id.clone());
+    t.config.auto_dreamfire = Some(crate::models::AutoDreamfireSettings {
+        enabled: true,
+        whitelist_servant_ids: vec![16, 1],
+        ..Default::default()
+    });
+    t
+}
+
 #[test]
 fn dreamfire_precedes_rotation_only_for_authorized_servants_with_both_budgets() {
     use BondHandling::*;
-    let mut t = task();
-    assert_eq!(t.bond_handling(Some(7), 10, true), Rotate);
-    t.config.auto_dreamfire = Some(crate::models::AutoDreamfireSettings {
+    let mut t = bond_task();
+    let observe = |t: &mut MaintenanceTask, name, level| {
+        t.observed_bond(name, level, true, |_| Ok(Default::default()))
+            .unwrap()
+    };
+    assert!(enabled(&t.config));
+    assert_eq!(observe(&mut t, "斯巴达克斯", 10), Ordinary);
+    t.config.bond_rotation = Some(crate::models::BondRotationSettings {
         enabled: true,
-        whitelist_servant_ids: vec![7, 1],
+        auto_fill: true,
+        target_bond_level: Some(9),
         ..Default::default()
     });
-    assert!(enabled(&t.config));
-    assert_eq!(t.bond_handling(Some(7), 10, true), Dreamfire(7));
-    assert_eq!(t.bond_handling(Some(7), 14, false), Dreamfire(7));
-    assert_eq!(t.bond_handling(Some(7), 9, true), Rotate);
-    assert_eq!(t.bond_handling(Some(7), 15, true), Rotate);
-    assert_eq!(t.bond_handling(Some(1), 10, true), Rotate);
-    assert_eq!(t.bond_handling(Some(8), 10, true), Rotate);
-    assert_eq!(t.bond_handling(Some(8), 10, false), Ordinary);
-    t.dreamfire_usage_by_servant.insert(7, 1);
-    assert_eq!(t.bond_handling(Some(7), 10, true), Rotate);
+    assert_eq!(observe(&mut t, "阿拉什", 10), Dreamfire(16));
+    assert_eq!(observe(&mut t, "阿拉什", 14), Dreamfire(16));
+    assert_eq!(observe(&mut t, "阿拉什", 9), Rotate);
+    assert_eq!(observe(&mut t, "玛修·基列莱特", 10), Rotate);
+    assert_eq!(observe(&mut t, "斯巴达克斯", 10), Rotate);
+    t.dreamfire_usage_by_servant.insert(16, 1);
+    assert_eq!(observe(&mut t, "阿拉什", 10), Rotate);
     t.dreamfire_usage_by_servant.clear();
     t.summary.dreamfires_used = 1;
-    assert_eq!(t.bond_handling(Some(7), 10, true), Rotate);
-    assert_eq!(t.bond_handling(Some(7), 10, false), Ordinary);
+    assert_eq!(observe(&mut t, "阿拉什", 10), Rotate);
+    t.config.bond_rotation = None;
+    assert_eq!(observe(&mut t, "阿拉什", 10), Ordinary);
 }
 
 #[test]
@@ -623,6 +646,7 @@ fn target_twelve_routes_ten_cap_when_unauthorized_or_out_of_budget() {
             slot_id: "own".into(),
             candidates: vec![6],
         }],
+        ..Default::default()
     };
     let name = &servant.name_cn;
     for (whitelist, used) in [(vec![servant.id + 1], 0), (vec![servant.id], 1)] {
@@ -638,10 +662,322 @@ fn target_twelve_routes_ten_cap_when_unauthorized_or_out_of_budget() {
             (9, 9, BondHandling::Rotate),
         ] {
             rotation.target_bond_level = Some(target);
-            let rotate = super::super::cn_bond_rotation::eligible_slot_for_observation(
-                &t.project, &rotation, name, level,
+            t.config.bond_rotation = Some(rotation.clone());
+            assert_eq!(
+                t.observed_bond(name, level, true, |_| Ok(Default::default()))
+                    .unwrap(),
+                expected
             );
-            assert_eq!(t.bond_handling(Some(servant.id), level, rotate), expected);
         }
+    }
+}
+
+#[test]
+fn whitelisted_fifteen_routes_to_formation_even_without_regular_rotation() {
+    let mut t = bond_task();
+    t.config.auto_dreamfire.as_mut().unwrap().replacements = vec![2];
+    assert!(t.config.checks_bond_slots());
+    let mut observe = |name, level| {
+        t.observed_bond(name, level, true, |_| Ok(Default::default()))
+            .unwrap()
+    };
+    assert_eq!(observe("阿拉什", 15), BondHandling::Rotate);
+    assert_eq!(observe("阿拉什", 14), BondHandling::Dreamfire(16));
+    assert_eq!(observe("斯巴达克斯", 14), BondHandling::Ordinary);
+}
+
+#[test]
+fn fifteen_preflight_stops_before_zero_pod_exchange_or_grand_reentry() {
+    for (replacements, command, grand, allowed) in [
+        (vec![], false, false, false),
+        (vec![0, 1, 16, 50, u32::MAX], false, false, false),
+        (vec![2], true, false, false),
+        (vec![2], false, true, false),
+        (vec![50, 2], false, false, true),
+    ] {
+        let mut t = bond_task();
+        t.route = Some(route(false, "grand"));
+        t.config.storm_pod_restock = Some(crate::models::StormPodRestockSettings {
+            enabled: true,
+            max_purchases: 40,
+            max_mana_prisms: 400,
+        });
+        t.config.auto_dreamfire.as_mut().unwrap().replacements = replacements;
+        t.project.slots[0].owned_grand_mode = grand;
+        let mut game = Fake::default();
+        assert_eq!(game.quote.owned, 0);
+        assert_eq!(checkpoint_pods(&t.config, t.route.as_ref(), true), 1);
+        assert!(purchase_quantity(&t, &game.quote).unwrap() > 0);
+        let mut reentries = 0;
+        let mut shop_task = t.clone();
+        let (state, completed) = crate::runner::Runner::test_bond_settlement(
+            t.config.clone(),
+            t.route.clone(),
+            15,
+            |may_repeat| {
+                t.observed_bond("阿拉什", 15, may_repeat, |project| {
+                    Ok(if command {
+                        rotation::referenced_slots(
+                            project,
+                            &serde_json::json!({"servantMemberId":"a"}),
+                        )
+                    } else {
+                        Default::default()
+                    })
+                })
+            },
+            || {
+                transact(&mut shop_task, &mut game, &mut |_| Ok(())).unwrap();
+                assert_eq!(shop_task.summary.phase, MaintenancePhase::Returning);
+                reentries += 1;
+            },
+        );
+        assert_eq!(completed, 1);
+        if allowed {
+            assert_eq!((game.submissions, reentries), (1, 1));
+        } else {
+            assert!(matches!(state, RunnerState::Error { message } if message.contains("15 绊")));
+            assert_eq!(
+                (
+                    game.submissions,
+                    reentries,
+                    shop_task.summary.mana_prisms_spent
+                ),
+                (0, 0, 0)
+            );
+        }
+    }
+}
+
+#[test]
+fn paused_fifteen_terminal_retry_rechecks_before_shop_or_reentry() {
+    let mut task = bond_task();
+    task.route = Some(route(false, "grand"));
+    task.restock_requested = false;
+    task.summary.phase = MaintenancePhase::Running;
+    task.config.max_mission_runs = Some(2);
+    task.config.storm_pod_restock = Some(crate::models::StormPodRestockSettings {
+        enabled: true,
+        max_purchases: 40,
+        max_mana_prisms: 400,
+    });
+    let old = serde_json::to_value(&task).unwrap();
+    assert!(old.get("pendingSuccessors").is_none());
+    let mut task: MaintenanceTask = serde_json::from_value(old).unwrap();
+    let config = task.config.clone();
+    let (state, completed) = crate::runner::Runner::test_bond_settlement(
+        config.clone(),
+        task.route.clone(),
+        15,
+        |again| task.observed_bond("阿拉什", 15, again, |_| Ok(Default::default())),
+        || panic!("no initial exchange"),
+    );
+    assert!(matches!(state, RunnerState::Error { .. }));
+    task.record_progress(&config, completed, &Default::default());
+    assert_eq!(task.summary.phase, MaintenancePhase::Paused);
+    let mut disk = serde_json::to_vec(&task).unwrap();
+    let mut game = Fake::default();
+    let mut reentries = 0;
+    for restock in [false, true] {
+        let mut retry: MaintenanceTask = serde_json::from_slice(&disk).unwrap();
+        assert_eq!(retry.pending_successors.get("a"), Some(&16));
+        assert!(resumable_phase(&retry, "new-run"));
+        retry.restock_requested = restock;
+        if !restock {
+            assert!(retry_on_current_party(&retry));
+            assert!(should_reenter_route_on_paused_retry(
+                crate::screen::Screen::Unknown,
+                true,
+                retry.route.is_some()
+            ));
+        }
+        assert!(purchase_quantity(&retry, &game.quote).unwrap() > 0);
+        let result = runtime::prepare_return(
+            &mut retry,
+            |_| Ok(Default::default()),
+            |s| transact(s, &mut game, &mut |_| Ok(())),
+            |s| {
+                disk = serde_json::to_vec(s).unwrap();
+                Ok(())
+            },
+        )
+        .map(|()| reentries += 1);
+        assert!(result.unwrap_err().contains("15 绊候补"));
+        let paused: MaintenanceTask = serde_json::from_slice(&disk).unwrap();
+        assert_eq!(paused.summary.phase, MaintenancePhase::Paused);
+        assert!(paused.summary.message.contains("15 绊候补"));
+        assert_eq!(paused.summary.completed_runs, 1);
+        assert_eq!(paused.summary.remaining_runs, Some(1));
+        assert_eq!((game.submissions, game.exits, reentries), (0, 0, 0));
+    }
+}
+
+#[test]
+fn edited_successors_keep_original_authorization_until_verified_replacement() {
+    let mut t = bond_task();
+    assert!(t
+        .observed_bond("阿拉什", 15, true, |_| Ok(Default::default()))
+        .is_err());
+    let mut edited = t.project.clone();
+    edited.auto_dreamfire = Some(crate::models::AutoDreamfireSettings {
+        enabled: true,
+        whitelist_servant_ids: vec![2],
+        replacements: vec![2],
+        max_per_task: 5,
+        ..Default::default()
+    });
+    t.refresh_successor_list(&[edited]);
+    let policy = t.config.auto_dreamfire.as_ref().unwrap();
+    assert_eq!(policy.whitelist_servant_ids, vec![16, 1]);
+    assert_eq!(policy.max_per_task, 1);
+    assert_eq!(policy.replacements, vec![2]);
+    t.restock_requested = false;
+    let retry = |t: &mut MaintenanceTask, locked: BTreeSet<String>| {
+        runtime::prepare_return(t, |_| Ok(locked), |_| panic!("no shop"), |_| Ok(()))
+    };
+    assert!(retry(&mut t, BTreeSet::from(["a".into()]))
+        .unwrap_err()
+        .contains("战斗指令"));
+    retry(&mut t, Default::default()).unwrap();
+    assert_eq!(t.summary.phase, MaintenancePhase::Returning);
+    let mut party = t.project.clone();
+    party.slots[1].servant_id = Some(3);
+    t.accept_formation(party.clone());
+    assert_eq!(t.pending_successors.get("a"), Some(&16));
+    party.slots[0].servant_id = Some(2);
+    t.accept_formation(party);
+    assert!(t.pending_successors.is_empty());
+}
+
+#[test]
+fn submitted_exchange_is_reconciled_before_fifteen_retry_without_repurchase() {
+    let mut t = bond_task();
+    t.pending_successors.insert("a".into(), 16);
+    let mut game = Fake {
+        fail_after: true,
+        ..Fake::default()
+    };
+    assert!(transact(&mut t, &mut game, &mut |_| Ok(())).is_err());
+    assert_eq!(t.summary.phase, MaintenancePhase::Submitted);
+    let mut verified = None;
+    for visible in [false, true, true] {
+        game.visible = visible;
+        let error = runtime::prepare_return(
+            &mut t,
+            |_| Ok(Default::default()),
+            |s| {
+                transact(s, &mut game, &mut |receipt| {
+                    verified = Some(receipt.clone());
+                    Ok(())
+                })
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(game.submissions, 1);
+        if visible {
+            assert!(error.contains("15 绊候补"));
+            assert_eq!(t.summary.phase, MaintenancePhase::Paused);
+            assert!(t.purchase.is_none());
+            assert!(!t.restock_requested);
+            assert_eq!((t.summary.purchased, t.summary.mana_prisms_spent), (9, 90));
+        } else {
+            assert!(error.contains("尚未确认到账"));
+            assert!(t.purchase.is_some());
+            assert!(t.summary.needs_verification);
+            assert_eq!(t.summary.phase, MaintenancePhase::Submitted);
+        }
+    }
+    // Restart after the receipt was saved but before the shop closed.
+    let mut returning = verified.unwrap();
+    assert_eq!(returning.summary.phase, MaintenancePhase::Returning);
+    assert!(runtime::prepare_return(
+        &mut returning,
+        |_| Ok(Default::default()),
+        |s| transact(s, &mut game, &mut |_| Ok(())),
+        |_| Ok(()),
+    )
+    .is_err());
+    assert_eq!(returning.summary.phase, MaintenancePhase::Paused);
+    assert!(!returning.restock_requested);
+    assert_eq!((game.submissions, game.exits), (1, 2));
+}
+
+#[test]
+fn last_fight_needs_no_fifteen_successor() {
+    let mut t = bond_task();
+    t.config.max_mission_runs = Some(1);
+    let (state, _) = crate::runner::Runner::test_bond_settlement(
+        t.config.clone(),
+        t.route.clone(),
+        15,
+        |may_repeat| {
+            assert!(!may_repeat);
+            t.observed_bond("阿拉什", 15, may_repeat, |_| panic!("no next team"))
+        },
+        || panic!("last fight must not restock"),
+    );
+    assert!(
+        matches!(state, RunnerState::Running),
+        "finish normal settlement"
+    );
+}
+
+#[test]
+fn autofill_keeps_max_bond_stop_for_command_grand_and_fixed_slots() {
+    check_protected_bond_stop(10, false);
+}
+
+#[test]
+fn protected_level_up_stop_records_one_completed_and_one_remaining() {
+    check_protected_bond_stop(9, true);
+}
+
+fn check_protected_bond_stop(level: u32, stop_on_level_up: bool) {
+    for lock in ["command", "grand", "fixed"] {
+        let mut t = bond_task();
+        t.config.auto_dreamfire = None;
+        t.config.max_mission_runs = Some(2);
+        t.config.stop_on_bond_level_up = stop_on_level_up;
+        t.config.stop_on_bond_max_level = !stop_on_level_up;
+        t.config.bond_rotation = Some(crate::models::BondRotationSettings {
+            enabled: true,
+            auto_fill: true,
+            target_bond_level: Some(level),
+            fixed_slot_ids: if lock == "fixed" {
+                vec!["a".into()]
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        });
+        t.project.slots[0].owned_grand_mode = lock == "grand";
+        let (state, completed) = crate::runner::Runner::test_bond_settlement(
+            t.config.clone(),
+            t.route.clone(),
+            level,
+            |may_repeat| {
+                assert!(may_repeat);
+                let handling = t.observed_bond("阿拉什", level, may_repeat, |project| {
+                    Ok(if lock == "command" {
+                        rotation::referenced_slots(project, &serde_json::json!([
+                            {"turns":[{"actions":[{"servantMemberId":"a","servantIsSupport":false}]}]}
+                        ]))
+                    } else {
+                        Default::default()
+                    })
+                });
+                assert_eq!(handling, Ok(BondHandling::Ordinary));
+                handling
+            },
+            || panic!("protected servant must stop before repeat"),
+        );
+        assert!(matches!(state, RunnerState::Finished), "{lock}");
+        assert_eq!(completed, 1);
+        let config = t.config.clone();
+        t.record_progress(&config, completed, &Default::default());
+        assert_eq!(t.summary.completed_runs, 1);
+        assert_eq!(t.summary.remaining_runs, Some(1));
+        assert_eq!(t.config.max_mission_runs, Some(1));
     }
 }

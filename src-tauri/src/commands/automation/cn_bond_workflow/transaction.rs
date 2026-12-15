@@ -261,6 +261,7 @@ pub(super) fn resume(
     game: &mut impl BondGame,
     persist: &mut impl FnMut(&BondWorkflow) -> Result<(), String>,
     manual_returned: bool,
+    read_snapshot: impl FnOnce(&str) -> Result<crate::commands::projects::ConfigExportEntry, String>,
 ) -> Result<(), String> {
     if !matches!(state.phase, BondPhase::Opened | BondPhase::Resuming) {
         return Err("请先核对梦火开放成功".into());
@@ -282,8 +283,14 @@ pub(super) fn resume(
         return persist(state);
     }
     let mut config = state.config.clone();
+    config.scheduler_zero_spend = state.scheduled;
     config.max_mission_runs = state.remaining_runs;
     config.maintenance_id = state.maintenance_id.clone();
+    if config.scheduler_zero_spend {
+        // Check before any return navigation, including a paid activity entry.
+        let snapshot = read_snapshot(&config.project_id)?;
+        crate::scheduler::check_scheduled_commands(&snapshot)?;
+    }
     state.phase = BondPhase::Resuming;
     state.message = route
         .as_ref()

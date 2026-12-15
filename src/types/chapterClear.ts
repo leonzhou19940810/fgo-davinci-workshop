@@ -113,6 +113,7 @@ export interface ChapterClearChapterSummary {
 }
 
 export interface ChapterClearWorkflow {
+  allowNaturalAp?: boolean;
   id: string;
   mode?: ChapterClearMode;
   chapterId: number;
@@ -166,8 +167,9 @@ export function chapterPauseActions(workflow: ChapterClearWorkflow) {
 export interface ChapterClearStart {
   teamName: string;
   supportPinned?: boolean;
-  start: (chapterId: number) => Promise<ChapterClearWorkflow>;
+  start: (chapterId: number, allowNaturalAp: boolean) => Promise<ChapterClearWorkflow>;
   startQueue?: (options: {
+    allowNaturalAp: boolean;
     chapterIds: number[];
     ignoreLedger?: boolean;
   }) => Promise<ChapterClearWorkflow>;

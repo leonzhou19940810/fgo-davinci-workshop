@@ -75,8 +75,11 @@ pub(super) fn remaining(observation: &ChapterQuestObservation) -> Option<u32> {
         .zip(observation.total)
         .and_then(|(progress, total)| (progress <= total).then_some(total - progress))
 }
-pub(super) fn eligible(observation: &ChapterQuestObservation) -> Result<(), String> {
-    if observation.ap != Some(0) {
+pub(super) fn eligible(
+    observation: &ChapterQuestObservation,
+    allow_natural_ap: bool,
+) -> Result<(), String> {
+    if observation.ap.is_none() || (!allow_natural_ap && observation.ap != Some(0)) {
         return Err(match observation.ap {
             Some(ap) => format!("此关当前消耗 {ap} AP，已暂停；只清理 0 AP 首通关卡"),
             None => "未读清当前 AP，请核对后重试".into(),
@@ -157,7 +160,7 @@ fn count_verified_attempt(saved: &mut Saved) {
 }
 
 /// The chapter observation and the pending attempt must describe the same
-/// uncounted zero-cost phase. A serialized pause is not a resume capability.
+/// uncounted authorized phase. A serialized pause is not a resume capability.
 pub(super) fn attempt_identity(
     saved: &Saved,
     selection_revision: u64,
@@ -175,7 +178,7 @@ pub(super) fn attempt_identity(
         || workflow.id.is_empty()
         || saved.config.project_id.is_empty()
         || workflow.project_id != saved.config.project_id
-        || eligible(prior).is_err()
+        || eligible(prior, workflow.allow_natural_ap).is_err()
         || !workflow
             .quests
             .iter()
@@ -211,7 +214,7 @@ pub(super) trait Port {
         quest_id: u32,
         settle: bool,
     ) -> Result<ChapterQuestObservation, NavError>;
-    async fn enter(&mut self, quest_id: u32) -> Result<ChapterQuestObservation, String>;
+    async fn enter(&mut self, quest_id: u32, expected_ap: u32) -> Result<ChapterQuestObservation, String>;
     async fn battle(&mut self, config: RunConfig, attempt: String)
         -> Result<BattleOutcome, String>;
 }

@@ -88,7 +88,29 @@ pub(crate) struct EmberWorkflow {
     #[serde(default)]
     refill_runs: u32,
     #[serde(default)]
+    scheduled: bool,
+    #[serde(default)]
     config: Option<RunConfig>,
+}
+
+// Recheck the exact snapshot handed to the runner. A team can be edited
+// while the dreamfire adapter is navigating back to the support page.
+pub(super) fn continuation_start(
+    mut config: RunConfig,
+    read_snapshot: impl FnOnce(&str) -> Result<crate::commands::projects::ConfigExportEntry, String>,
+) -> Result<BattleStart, String> {
+    if !config.scheduler_zero_spend {
+        return Ok(BattleStart::Desktop(config));
+    }
+    let snapshot = read_snapshot(&config.project_id)?;
+    crate::scheduler::check_scheduled_commands(&snapshot)?;
+    if snapshot.project.advanced_mode {
+        validate_grand_lineup(&mut config)?;
+    }
+    Ok(BattleStart::Scheduled {
+        config,
+        snapshot: Box::new(snapshot),
+    })
 }
 
 #[derive(Default)]
@@ -270,6 +292,7 @@ pub(crate) async fn start_cn_ember_workflow(
         batches: 0,
         batches_since_farm: 0,
         refill_runs: runs,
+        scheduled: config.scheduler_zero_spend,
         config: Some(config.clone()),
     };
     {

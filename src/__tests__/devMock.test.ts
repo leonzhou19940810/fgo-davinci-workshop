@@ -3,6 +3,21 @@ import { invokeDevMock } from "../devMock";
 import type { GrandClassDefinition, Project, ProjectCatalog } from "../types/project";
 import type { CaptureHistoryState, PacketCaptureWorkspace } from "../types/packetCapture";
 
+it("loads the dev catalogs independently of the team bond preview and stacks duplicate copies", async () => {
+  const servants = await invokeDevMock<{ id: number }[]>("get_servants");
+  const ces = await invokeDevMock<{ id: number }[]>("get_craft_essences");
+  expect(ces.some(ce => ce.id === 1003)).toBe(true);
+  const preview = await invokeDevMock<import("../types/servant").TeamBondBonuses>("get_team_bond_bonuses", {
+    items: [
+      { ceId: 1003, name: "午餐时光", borrowed: false, mlb: false },
+      { ceId: 1003, name: "午餐时光", borrowed: true },
+    ],
+  });
+  expect(preview.bonusesByServant[servants[0].id]).toMatchObject({
+    totalPercent: 12, totalFlat: 0, matched: [{ borrowed: false }, { borrowed: true }],
+  });
+});
+
 it("requires the desktop runtime for packet capture device operations", async () => {
   for (const command of ["install_capture_certificate", "configure_packet_capture", "setup_packet_capture", "start_packet_capture", "stop_packet_capture"]) {
     await expect(invokeDevMock(command)).rejects.toThrow("请在达·芬奇工房桌面端连接设备后执行此操作");
@@ -161,4 +176,21 @@ describe("invokeDevMock project catalog", () => {
       await invokeDevMock("delete_project", { id: created.id });
     }
   });
+});
+
+it("drafts a pod target from the mock catalog without changing the saved scheduler task", async () => {
+  const snapshot = await invokeDevMock<import("../types/scheduler").SchedulerState>("get_cn_scheduler_snapshot");
+  const config = snapshot.tasks.find((t) => t.kind === "stormPodClear")!.config;
+  const quests = await invokeDevMock<import("../types/activityQuest").ActivityQuest[]>("get_cn_activity_quests");
+  const free = quests.find((q) => q.stormPods === 0)!;
+  const draft = await invokeDevMock<typeof config>("draft_cn_scheduler_pod_target", { config, activityQuestId: free.questId });
+  expect(draft).toMatchObject({
+    projectId: config.projectId, questId: free.questId, questLabel: free.title,
+    apCost: free.ap, minApToStart: free.ap, activityStormPods: 0, minStormPods: 0,
+  });
+  expect(await invokeDevMock("draft_cn_scheduler_pod_target", {
+    config: { ...draft, minApToStart: 85, minStormPods: 3 }, activityQuestId: null,
+  })).toMatchObject({ questId: null, questLabel: null, apCost: 40, minApToStart: 85, activityStormPods: null, minStormPods: 3 });
+  await expect(invokeDevMock("draft_cn_scheduler_pod_target", { config, activityQuestId: 999 })).rejects.toThrow();
+  expect(await invokeDevMock("get_cn_scheduler_snapshot")).toEqual(snapshot);
 });

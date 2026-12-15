@@ -1,4 +1,5 @@
 import { screen, waitFor } from "@testing-library/react";
+import { Theme } from "@radix-ui/themes";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithTheme } from "../../../test/renderWithTheme";
@@ -21,6 +22,12 @@ const sampleProjects: Project[] = [
     useTeapot: false,
     useStormPod: false,
   } as unknown as Project,
+  { id: "grand-team", name: "术冠", advancedMode: true, slots: [] } as unknown as Project,
+];
+
+const grandQuests = [
+  { questId: 700, title: "冠位钻研战Ⅰ", war: "冠位戴冠战\n魔术师", kind: "grand", ap: 20, stormPods: 0 },
+  { questId: 701, title: "冠位钻研战Ⅱ", war: "冠位戴冠战\n骑兵", kind: "grand", ap: 40, stormPods: 1 },
 ];
 
 function makeState(overrides: Partial<SchedulerState> = {}): SchedulerState {
@@ -104,6 +111,7 @@ describe("SchedulerPage", () => {
     vi.mocked(listen).mockResolvedValue(() => {});
     vi.mocked(invoke).mockImplementation(async (cmd, args) => {
       if (cmd === "get_cn_scheduler_snapshot") return structuredClone(current);
+      if (cmd === "get_cn_activity_quests") return grandQuests;
       if (cmd === "start_cn_scheduler") {
         current = { ...current, phase: "running", message: "调度器已启动" };
         return structuredClone(current);
@@ -147,6 +155,150 @@ describe("SchedulerPage", () => {
     });
   });
 
+  function showPodTask() {
+    const farm = current.tasks[1];
+    current.tasks = [{
+      ...farm, id: "storm_pod_clear", kind: "stormPodClear", priority: 20,
+      title: "白纸化风暴罐日常清理", config: { ...farm.config, minStormPods: 1 },
+    }];
+  }
+
+  it.each(grandQuests)("binds an advanced P20 team and saves the $stormPods-pod activity cost", async (quest) => {
+    showPodTask();
+    const user = userEvent.setup();
+    renderWithTheme(
+      <Theme appearance={quest.stormPods === 0 ? "dark" : "light"}>
+        <SchedulerPage onBack={vi.fn()} projects={sampleProjects} />
+      </Theme>,
+    );
+    await user.click(await screen.findByRole("button", { name: "配置" }));
+    expect(invoke).toHaveBeenCalledWith("get_cn_activity_quests");
+    await user.click(screen.getByRole("combobox", { name: "绑定队伍" }));
+    expect(screen.getByRole("option", { name: "白纸化泛用队" })).toBeVisible();
+    await user.click(screen.getByRole("option", { name: "术冠（戴冠/高级）" }));
+    await user.click(screen.getByRole("combobox", { name: "冠位戴冠战" }));
+    const previous = { ...current.tasks[0].config, projectId: "grand-team" };
+    const draft = {
+      ...previous, questId: quest.questId, questLabel: quest.title,
+      apCost: quest.ap, minApToStart: quest.ap, activityStormPods: quest.stormPods, minStormPods: quest.stormPods,
+    };
+    vi.mocked(invoke).mockResolvedValueOnce(draft);
+    await user.click(screen.getByRole("option", {
+      name: `${quest.war.split("\n")[1]} · ${quest.title} · ${quest.ap} AP · ${quest.stormPods} 风暴罐`,
+    }));
+    expect(invoke).toHaveBeenCalledWith("draft_cn_scheduler_pod_target", {
+      config: previous, activityQuestId: quest.questId,
+    });
+    expect(screen.getByLabelText("目标关卡 ID")).toHaveValue(String(quest.questId));
+    expect(screen.getByLabelText("关卡备注名")).toHaveValue(quest.title);
+    expect(screen.getByLabelText("单场 AP")).toHaveValue(String(quest.ap));
+    expect(screen.getByLabelText("最低风暴罐起刷数")).toHaveValue(String(quest.stormPods));
+    await user.click(screen.getByRole("button", { name: "保存配置" }));
+    expect(current.tasks[0].config).toEqual(draft);
+    if (!quest.stormPods) expect(await screen.findByText(/不消耗风暴罐/)).toBeVisible();
+  });
+
+  it("keeps an expired P20 target distinct until the user switches to a manual chapter ID", async () => {
+    showPodTask();
+    current.logs = [{
+      timestamp: 1_796_700_000, level: "warn", taskId: "storm_pod_clear",
+      message: "原限时关卡已结束，已停用本任务，请在调度台重新选关并启用。",
+    }];
+    Object.assign(current.tasks[0].config, {
+      questId: 699, questLabel: "首周戴冠", activityStormPods: 0, minStormPods: 0, apCost: 20,
+    });
+    const user = userEvent.setup();
+    renderWithTheme(<SchedulerPage onBack={vi.fn()} projects={sampleProjects} />);
+    await waitFor(() => expect(screen.getByRole("log")).toHaveTextContent("已停用本任务"));
+    expect(screen.getByRole("log")).not.toHaveTextContent("重试");
+    await user.click(await screen.findByRole("button", { name: "配置" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("不在当前开放目录");
+    await user.click(screen.getByRole("combobox", { name: "冠位戴冠战" }));
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...current.tasks[0].config, questId: null, questLabel: null,
+      activityStormPods: null, minStormPods: 3, apCost: 35, minApToStart: 85,
+    });
+    await user.click(screen.getByRole("option", { name: "手动输入普通白纸化自由本 ID" }));
+    expect(invoke).toHaveBeenCalledWith("draft_cn_scheduler_pod_target", {
+      config: current.tasks[0].config, activityQuestId: null,
+    });
+    await user.type(screen.getByLabelText("目标关卡 ID"), "93040401");
+    await user.click(screen.getByRole("button", { name: "保存配置" }));
+    expect(current.tasks[0].config).toMatchObject({
+      questId: 93040401, questLabel: null, activityStormPods: null, minStormPods: 3, apCost: 35, minApToStart: 85,
+    });
+  });
+
+  it("preserves the draft on lookup failure and saves only the resolved backend target on retry", async () => {
+    showPodTask();
+    const user = userEvent.setup();
+    renderWithTheme(<SchedulerPage onBack={vi.fn()} projects={sampleProjects} />);
+    await user.click(await screen.findByRole("button", { name: "配置" }));
+    const threshold = screen.getByLabelText("起刷 AP 阈值");
+    await user.clear(threshold);
+    await user.type(threshold, "85");
+    const select = screen.getByRole("combobox", { name: "冠位戴冠战" });
+    await user.click(select);
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("目录暂不可用"));
+    await user.click(screen.getByRole("option", { name: /骑兵/ }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("未切换关卡");
+    expect(threshold).toHaveValue("85");
+    expect(screen.getByLabelText("目标关卡 ID")).toHaveValue("");
+    await user.click(select);
+    const previous = { ...current.tasks[0].config, minApToStart: 85 };
+    const draft = {
+      ...previous, questId: 701, questLabel: "后台更新后的骑冠", apCost: 20, activityStormPods: 1,
+    };
+    let resolve!: (value: typeof draft) => void;
+    vi.mocked(invoke).mockReturnValueOnce(new Promise<typeof draft>((done) => { resolve = done; }));
+    await user.click(screen.getByRole("option", { name: /骑兵/ }));
+    expect(invoke).toHaveBeenCalledWith("draft_cn_scheduler_pod_target", { config: previous, activityQuestId: 701 });
+    const save = screen.getByRole("button", { name: "保存配置" });
+    expect(save).toBeDisabled();
+    expect(threshold).toBeDisabled();
+    resolve(draft);
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByLabelText("单场 AP")).toHaveValue("20");
+    expect(screen.getByText("本次配置的单场上限为 20 AP、1 风暴罐。")).toBeVisible();
+    expect(screen.getByLabelText("关卡备注名")).toHaveValue(draft.questLabel);
+    expect(threshold).toHaveValue("85");
+    await user.click(save);
+    expect(current.tasks[0].config).toEqual(draft);
+  });
+
+  it("keeps the existing manual P20 quest editable if the activity catalog fails", async () => {
+    showPodTask();
+    current.tasks[0].config.questId = 93040401;
+    const user = userEvent.setup();
+    renderWithTheme(<SchedulerPage onBack={vi.fn()} projects={sampleProjects} />);
+    const edit = await screen.findByRole("button", { name: "配置" });
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("离线"));
+    await user.click(edit);
+    expect(await screen.findByRole("alert")).toHaveTextContent("戴冠战目录读取失败");
+    const input = screen.getByLabelText("目标关卡 ID");
+    expect(input).toHaveValue("93040401");
+    await user.clear(input);
+    await user.type(input, "93040402");
+    await user.click(screen.getByRole("button", { name: "保存配置" }));
+    expect(current.tasks[0].config.questId).toBe(93040402);
+    expect(current.tasks[0].config.activityStormPods).toBeUndefined();
+  });
+
+  it("disables all immediate runs only while the terminal HUD probe is pending", async () => {
+    const user = userEvent.setup();
+    renderWithTheme(<SchedulerPage onBack={vi.fn()} projects={sampleProjects} />);
+    const buttons = await screen.findAllByRole("button", { name: "立即执行" });
+    let finishProbe!: () => void;
+    vi.mocked(invoke).mockReturnValueOnce(new Promise<void>((resolve) => { finishProbe = resolve; }));
+    await user.click(screen.getByRole("button", { name: "读取终端体力" }));
+    for (const button of buttons) expect(button).toBeDisabled();
+    await user.click(buttons[0]);
+    expect(invoke).not.toHaveBeenCalledWith("run_cn_scheduler_task_now", expect.anything());
+    finishProbe();
+    await waitFor(() => buttons.forEach((button) => expect(button).toBeEnabled()));
+  });
+
   it("renders live AP/Storm Pod metrics, zero-waste shield, and toggles start/stop", async () => {
     const user = userEvent.setup();
     renderWithTheme(<SchedulerPage onBack={vi.fn()} projects={sampleProjects} />);
@@ -176,6 +328,7 @@ describe("SchedulerPage", () => {
 
     await user.click(screen.getAllByRole("button", { name: "配置" })[1]);
     await user.click(screen.getByRole("combobox", { name: "绑定队伍" }));
+    expect(screen.queryByRole("option", { name: /术冠/ })).not.toBeInTheDocument();
     await user.click(screen.getByRole("option", { name: "白纸化泛用队" }));
     await user.type(screen.getByRole("textbox", { name: "目标关卡 ID" }), "93040401");
     await user.click(screen.getByRole("button", { name: "保存配置" }));
@@ -262,6 +415,10 @@ describe("SchedulerPage", () => {
     const editButtons = screen.getAllByRole("button", { name: "配置" });
     await user.click(editButtons[editButtons.length - 1]);
 
+    expect(invoke).not.toHaveBeenCalledWith("get_cn_activity_quests");
+    await user.click(screen.getByRole("combobox", { name: "绑定队伍" }));
+    expect(screen.queryByRole("option", { name: /术冠/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("option", { name: "白纸化泛用队" }));
     await user.click(screen.getByRole("combobox", { name: "目标 0 AP 章节" }));
     await user.click(await screen.findByRole("option", { name: /第2部 第1章 → 奏章Ⅳ（14 章 · 178 关）/ }));
     await user.click(screen.getByRole("checkbox", { name: /忽略已领台账/ }));

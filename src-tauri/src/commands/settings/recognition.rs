@@ -1,7 +1,7 @@
 //! Recognition settings, defaults and validation rules.
 
 pub(crate) const SUPPORT_CE_THRESHOLD_DEFAULT: f64 = 0.70;
-pub(crate) const SUPPORT_CE_THRESHOLD_MIN: f64 = 0.60;
+pub(crate) const SUPPORT_CE_THRESHOLD_MIN: f64 = 0.50;
 pub(crate) const SUPPORT_CE_THRESHOLD_MAX: f64 = 0.85;
 pub(crate) const SUPPORT_ICON_THRESHOLD_DEFAULT: f64 = 0.70;
 pub(crate) const SUPPORT_ICON_THRESHOLD_MIN: f64 = 0.60;

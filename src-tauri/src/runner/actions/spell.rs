@@ -13,7 +13,7 @@ impl Runner {
         if !command_spell_allowed(&self.config) {
             self.emit_warn(
                 "Battle",
-                "0 AP 章节/剧情首通模式禁止使用令咒，已跳过该令咒指令",
+                "当前任务禁止使用令咒，已跳过该令咒指令",
             );
             return Ok(true);
         }

@@ -461,6 +461,7 @@ mod tests {
             enabled: true,
             target_bond_level: Some(9),
             slots: vec![],
+            ..Default::default()
         });
         write_projects_to_path(&root.join("projects.json"), &[project.clone()]).unwrap();
         let store = ProjectStoreLock::new(Default::default());
@@ -573,6 +574,7 @@ mod tests {
                     candidates: vec![3, 3, 9],
                 },
             ],
+            ..Default::default()
         });
         write_projects_to_path(&path, &[p.clone()]).unwrap();
         let rank = |current: &Project| {

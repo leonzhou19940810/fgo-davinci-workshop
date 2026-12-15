@@ -2,8 +2,6 @@ name: CV tests
 
 on:
   pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
   merge_group:
 
@@ -15,6 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  PYTHONUTF8: '1'
   POETRY_VIRTUALENVS_IN_PROJECT: 'true'
 
 jobs:

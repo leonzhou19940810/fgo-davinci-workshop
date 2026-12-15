@@ -41,6 +41,7 @@ export interface BattleMaintenanceSummary {
   purchaseLimit: number;
   manaPrismLimit: number;
   rotations: number;
+  rotationAdvice?: Record<string, string>;
   dreamfiresUsed: number;
   dreamfireLimit: number;
   needsVerification: boolean;

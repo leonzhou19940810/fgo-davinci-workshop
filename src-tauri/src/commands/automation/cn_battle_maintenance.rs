@@ -1,6 +1,7 @@
 //! Per-task CN replenishment and formation expectations. Purchase intent is
 //! persisted before the game's confirmation tap; an uncertain tap is verified,
 //! never replayed. Only explicitly enabled tasks enter this coordinator.
+use super::cn_bond_rotation as rotation;
 use super::cn_bond_workflow::{self, BondPhase, BondRoute, BondWorkflow};
 use super::cn_storm_pod_shop::{PurchaseQuote, ShopQuote, SubmitFailure};
 use super::*;
@@ -8,7 +9,7 @@ use crate::models::Project;
 use crate::storage::{open_lock_file, read_json_or_default, write_json_atomic};
 use crate::sync_util::MutexExt;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod purchase;
 mod runtime;
@@ -47,6 +48,8 @@ pub(crate) struct BattleMaintenanceSummary {
     pub mana_prism_limit: u64,
     pub rotations: u32,
     #[serde(default)]
+    pub rotation_advice: BTreeMap<String, String>,
+    #[serde(default)]
     pub dreamfires_used: u32,
     #[serde(default)]
     pub dreamfire_limit: u32,
@@ -71,6 +74,9 @@ struct MaintenanceTask {
     purchase: Option<PurchaseQuote>,
     #[serde(default)]
     rotation_record: Option<serde_json::Value>,
+    // Original servant by slot, until a verified formation replaces them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_successors: BTreeMap<String, u32>,
     #[serde(default)]
     dreamfire_usage_by_servant: BTreeMap<u32, u32>,
     #[serde(default)]
@@ -231,6 +237,7 @@ pub(crate) fn prepare_run(
             purchase_limit: budget.map_or(0, |s| s.max_purchases),
             mana_prism_limit: budget.map_or(0, |s| u64::from(s.max_mana_prisms)),
             rotations: 0,
+            rotation_advice: Default::default(),
             dreamfires_used: 0,
             dreamfire_limit: policy.map_or(0, |s| s.max_per_task),
             needs_verification: false,
@@ -246,6 +253,7 @@ pub(crate) fn prepare_run(
         route,
         purchase: None,
         rotation_record: None,
+        pending_successors: BTreeMap::new(),
         dreamfire_usage_by_servant: BTreeMap::new(),
         pending_auto_dreamfire_workflow_id: None,
         active_bond_workflow_id: None,
@@ -420,6 +428,15 @@ pub(crate) fn persist_rotation(
         if s.summary.id != id {
             return Err("轮换任务已变化".into());
         }
+        if let Some(plan) = record.get("plan") {
+            if let Some(slot) = plan["slotId"].as_str() {
+                if let Some(advice) = plan["equipmentAdvice"].as_str() {
+                    s.summary.rotation_advice.insert(slot.into(), advice.into());
+                } else {
+                    s.summary.rotation_advice.remove(slot);
+                }
+            }
+        }
         s.rotation_record = Some(record);
         s.summary.needs_verification = true;
         save(app, s)
@@ -435,7 +452,7 @@ pub(crate) fn commit_rotation(
         if s.summary.id != id {
             return Err("轮换任务已变化".into());
         }
-        s.project = project;
+        s.accept_formation(project);
         s.summary.rotations = s.summary.rotations.saturating_add(rotations);
         s.rotation_record = None;
         s.summary.needs_verification = false;
@@ -465,7 +482,7 @@ pub(crate) fn checkpoint_pods(config: &RunConfig, route: Option<&BondRoute>, rep
     }
 }
 
-fn remaining_missions(config: &RunConfig, completed: u32) -> Option<u32> {
+pub(crate) fn remaining_missions(config: &RunConfig, completed: u32) -> Option<u32> {
     config
         .max_mission_runs
         .or_else(|| (!config.repeat_mission).then_some(1))
@@ -481,6 +498,21 @@ fn subtract_recovery(config: &mut RunConfig, usage: &crate::runner::BattleRunApR
     limits.copper = limits.copper.map(|n| n.saturating_sub(usage.copper));
 }
 
+impl MaintenanceTask {
+    fn record_progress(
+        &mut self,
+        config: &RunConfig,
+        completed: u32,
+        usage: &crate::runner::BattleRunApRecoveryUsage,
+    ) {
+        self.summary.completed_runs = self.segment_base.saturating_add(completed);
+        self.summary.remaining_runs = remaining_missions(config, completed);
+        self.config = config.clone();
+        self.config.max_mission_runs = self.summary.remaining_runs;
+        subtract_recovery(&mut self.config, usage);
+    }
+}
+
 pub(crate) fn checkpoint(
     app: &crate::ProfileApp,
     config: &RunConfig,
@@ -494,11 +526,7 @@ pub(crate) fn checkpoint(
         if s.summary.id != id {
             return Err("刷本任务已变化".into());
         }
-        s.summary.completed_runs = s.segment_base.saturating_add(completed);
-        s.summary.remaining_runs = remaining_missions(config, completed);
-        s.config = config.clone();
-        s.config.max_mission_runs = s.summary.remaining_runs;
-        subtract_recovery(&mut s.config, usage);
+        s.record_progress(config, completed, usage);
         save(app, s)
     })
 }
@@ -543,11 +571,7 @@ fn request_gap(
         if remaining == Some(0) {
             return Err("原定刷本场数已完成".into());
         }
-        s.summary.completed_runs = s.segment_base.saturating_add(completed);
-        s.summary.remaining_runs = remaining;
-        s.config = config.clone();
-        s.config.max_mission_runs = remaining;
-        subtract_recovery(&mut s.config, usage);
+        s.record_progress(config, completed, usage);
         s.summary.phase = MaintenancePhase::RestockPending;
         s.restock_requested = restock;
         s.summary.message = if restock {
@@ -587,21 +611,32 @@ pub(crate) fn retry_cn_battle_maintenance(
     if !current_run(&app, &previous) {
         return Err("当前运行已变化，请重新读取任务".into());
     }
-    let task = read(&app)?
-        .filter(|s| s.summary.id == id)
-        .ok_or("刷本任务已变化")?;
     let current_id = previous
         .team_verification
         .lock_or_recover()
         .run_id()
         .to_owned();
-    if !resumable_phase(&task, &current_id) {
-        return Err("当前任务没有可继续的步骤".into());
-    }
-    if retry_on_current_party(&task) {
-        if task.serial != selected_serial(&app)? {
+    let task = locked(&app, |state| {
+        if state.summary.id != id {
+            return Err("刷本任务已变化".into());
+        }
+        if !resumable_phase(state, &current_id) {
+            return Err("当前任务没有可继续的步骤".into());
+        }
+        if state.serial != selected_serial(&app)? {
             return Err("设备与原刷本任务不一致".into());
         }
+        if state.summary.phase == MaintenancePhase::Paused
+            && !state.pending_successors.is_empty()
+            && !state.summary.needs_verification
+            && state.purchase.is_none()
+        {
+            state.refresh_successor_list(&read_projects(&app)?);
+            save(&app, state)?;
+        }
+        Ok(state.clone())
+    })?;
+    if retry_on_current_party(&task) {
         let mut config = task.config;
         config.maintenance_id = Some(id.clone());
         config.max_mission_runs = task.summary.remaining_runs;
@@ -744,6 +779,7 @@ pub(crate) fn cancel_cn_battle_maintenance(
 pub(crate) enum BondHandling {
     Dreamfire(u32),
     Rotate,
+    RecheckTeam,
     Ordinary,
 }
 
@@ -756,22 +792,6 @@ impl MaintenanceTask {
                 .unwrap_or(0),
             self.summary.dreamfires_used,
         )
-    }
-
-    fn bond_handling(&self, servant_id: Option<u32>, level: u32, rotate: bool) -> BondHandling {
-        if let (Some(policy), Some(id)) = (&self.config.auto_dreamfire, servant_id) {
-            let (individual, total) = self.dreamfire_counts(id);
-            if (10..15).contains(&level)
-                && cn_bond_workflow::auto_eligible(policy, id, individual, total).is_ok()
-            {
-                return BondHandling::Dreamfire(id);
-            }
-        }
-        if rotate {
-            BondHandling::Rotate
-        } else {
-            BondHandling::Ordinary
-        }
     }
 
     fn matches_ticket(&self, ticket: &BondWorkflow) -> bool {
@@ -853,33 +873,137 @@ pub(crate) fn bond_handling(
     task_id: &str,
     name: &str,
     level: u32,
+    may_repeat: bool,
 ) -> Result<BondHandling, String> {
-    let task = read(app)?
-        .filter(|s| s.summary.id == task_id)
-        .ok_or("羁绊任务已变化")?;
-    let rotate = task.config.bond_rotation.as_ref().is_some_and(|settings| {
-        super::cn_bond_rotation::eligible_slot_for_observation(&task.project, settings, name, level)
-    });
-    let auto = task
-        .config
-        .auto_dreamfire
-        .as_ref()
-        .is_some_and(|s| s.enabled && !s.whitelist_servant_ids.is_empty());
-    let id = if auto && (10..15).contains(&level) {
-        let owned: Vec<_> = task
-            .project
-            .slots
+    locked(app, |task| {
+        if task.summary.id != task_id {
+            return Err("羁绊任务已变化".into());
+        }
+        let result = task.observed_bond(name, level, may_repeat, |project| {
+            rotation::protected_slots(app, project)
+        });
+        // Persist even on a failed preflight. Retrying must not lose the seat.
+        if level == 15 && may_repeat && !task.pending_successors.is_empty() {
+            save(app, task)?;
+        }
+        result
+    })
+}
+
+impl MaintenanceTask {
+    fn refresh_successor_list(&mut self, projects: &[Project]) {
+        // An explicit retry may pick up an edited list, never a new whitelist,
+        // budget or formation in place of the original task's authorization.
+        let saved = projects
             .iter()
-            .filter(|s| s.kind == "servant")
-            .filter_map(|s| s.servant_id)
-            .collect();
-        Some(crate::commands::catalog::resolve_cn_servant_identity_name(
-            name, &owned,
-        )?)
-    } else {
-        None
-    };
-    Ok(task.bond_handling(id, level, rotate))
+            .find(|p| p.id == self.project.id)
+            .and_then(|p| p.auto_dreamfire.as_ref());
+        if let (Some(policy), Some(saved)) = (&mut self.config.auto_dreamfire, saved) {
+            policy.replacements.clone_from(&saved.replacements);
+        }
+    }
+
+    fn accept_formation(&mut self, project: Project) {
+        self.pending_successors.retain(|slot, id| {
+            !project.slots.iter().any(|s| {
+                s.id == *slot && s.kind == "servant" && s.servant_id.is_some_and(|new| new != *id)
+            })
+        });
+        self.project = project;
+    }
+
+    fn recheck_successors(
+        &mut self,
+        protected_slots: impl FnOnce(&Project) -> Result<BTreeSet<String>, String>,
+    ) -> Result<(), String> {
+        if self.pending_successors.is_empty() {
+            return Ok(());
+        }
+        let result = (|| {
+            let protected = protected_slots(&self.project)?;
+            for (slot, &id) in &self.pending_successors {
+                let index = self
+                    .project
+                    .slots
+                    .iter()
+                    .position(|s| s.id == *slot && s.kind == "servant" && s.servant_id == Some(id))
+                    .ok_or("无法核对 15 绊从者的位置")?;
+                let policy = self
+                    .config
+                    .auto_dreamfire
+                    .as_ref()
+                    .filter(|p| p.enabled && p.whitelist_servant_ids.contains(&id))
+                    .ok_or("无法核对 15 绊从者的接替设置")?;
+                rotation::successor_candidates(&self.project, index, policy, &protected)?;
+            }
+            Ok::<_, String>(())
+        })();
+        if let Err(error) = &result {
+            self.summary.phase = MaintenancePhase::Paused;
+            self.summary.message = error.clone();
+        }
+        result
+    }
+
+    fn observed_bond(
+        &mut self,
+        name: &str,
+        level: u32,
+        may_repeat: bool,
+        protected_slots: impl FnOnce(&Project) -> Result<BTreeSet<String>, String>,
+    ) -> Result<BondHandling, String> {
+        let auto = self.config.auto_dreamfire.as_ref().filter(|p| {
+            p.enabled && !p.whitelist_servant_ids.is_empty() && (10..=15).contains(&level)
+        });
+        if let Some(policy) = auto {
+            let owned: Vec<_> = self
+                .project
+                .slots
+                .iter()
+                .filter(|s| s.kind == "servant")
+                .filter_map(|s| s.servant_id)
+                .collect();
+            let id = crate::commands::catalog::resolve_cn_servant_identity_name(name, &owned)?;
+            if level == 15 && id > 1 && policy.whitelist_servant_ids.contains(&id) {
+                // This overlay is already a completed fight. Do not start a paid
+                // return if the bound party cannot possibly hand off this seat.
+                if may_repeat {
+                    let slot = self
+                        .project
+                        .slots
+                        .iter()
+                        .find(|s| s.kind == "servant" && s.servant_id == Some(id))
+                        .ok_or("无法核对 15 绊从者的位置")?;
+                    self.pending_successors.insert(slot.id.clone(), id);
+                    self.recheck_successors(protected_slots)?;
+                }
+                return Ok(BondHandling::Rotate);
+            }
+            let (individual, total) = self.dreamfire_counts(id);
+            if (10..15).contains(&level)
+                && cn_bond_workflow::auto_eligible(policy, id, individual, total).is_ok()
+            {
+                return Ok(BondHandling::Dreamfire(id));
+            }
+        }
+        if let Some(settings) = self
+            .config
+            .bond_rotation
+            .as_ref()
+            .filter(|s| rotation::observation_due(s, level))
+        {
+            if rotation::eligible_slot_for_observation(
+                &self.project,
+                settings,
+                &protected_slots(&self.project)?,
+                name,
+                level,
+            ) {
+                return Ok(BondHandling::Rotate);
+            }
+        }
+        Ok(BondHandling::Ordinary)
+    }
 }
 
 pub(super) fn bind_dreamfire(
