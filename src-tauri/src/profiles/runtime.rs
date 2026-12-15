@@ -84,6 +84,7 @@ impl ProfileRuntime {
         profile: &Profile,
         root: PathBuf,
         shared_root: &Path,
+        adb_path: PathBuf,
     ) -> Result<Self, String> {
         let work = Arc::new(ProfileWork::default());
         let values = ProfileValues {
@@ -112,10 +113,10 @@ impl ProfileRuntime {
             craft_essence: Arc::new(Mutex::new(CraftEssenceEnhancementRunnerHandle::new_idle())),
             friend_point: Arc::new(Mutex::new(FriendPointSummonRunnerHandle::new_idle())),
             lottery_draw: Arc::default(),
-            device: Arc::new(DeviceOperationCoordinator::for_profile(
-                shared_root,
-                profile.id,
-            )),
+            device: Arc::new(
+                DeviceOperationCoordinator::for_profile(shared_root, profile.id)
+                    .with_adb_path(adb_path),
+            ),
             mcp: Arc::default(),
             capture_response: Arc::default(),
             capture_authorization: Arc::default(),
@@ -289,6 +290,7 @@ mod tests {
                 profile,
                 profiles.data_root(profile.id).unwrap().0,
                 temp.path(),
+                temp.path().join("test-adb"),
             )
             .unwrap()
         };

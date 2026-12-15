@@ -181,7 +181,7 @@ fn find_root(
             shell(&root_shell(prefix, "id -u"))
                 .is_ok_and(|output| String::from_utf8_lossy(&output).trim() == "0")
         })
-        .ok_or_else(|| "无法取得 root 权限，请确认设备已 root 并允许 ADB 使用 root".into())
+        .ok_or_else(|| "无法取得 root 权限，请确认设备已 root 并允许 ADB 使用 root。雷电模拟器请在 设置 → 其他设置 → ROOT 权限 中开启并重启模拟器".into())
 }
 
 fn select_serial(output: &str, selected: Option<&str>) -> Result<String, String> {
@@ -335,7 +335,27 @@ fn install_with_log_using(
         .map_err(|error| format!("无法打开 Reqable：{error}"))?;
     let (source_path, bytes) =
         onboarding::certificate_after_confirmation(root, &mut shell, log, cancellation)?;
-    let cert = certificate::parse(&bytes)?;
+    install_certificate(
+        server,
+        package,
+        &serial,
+        root,
+        sdk,
+        (source_path, &bytes),
+        &mut shell,
+    )
+}
+
+fn install_certificate(
+    server: Server,
+    package: &str,
+    serial: &str,
+    root: &str,
+    sdk: u32,
+    (source_path, bytes): (&str, &[u8]),
+    shell: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<CertificateInstallation, String> {
+    let cert = certificate::parse(bytes)?;
     let script = if sdk >= 34 {
         APEX_INSTALL_SCRIPT
     } else {
@@ -357,7 +377,7 @@ fn install_with_log_using(
         _ => return Err("证书安装未返回验证结果，请重试".into()),
     };
     Ok(CertificateInstallation {
-        serial,
+        serial: serial.into(),
         already_installed,
         fingerprint: cert.fingerprint,
         message: if already_installed {

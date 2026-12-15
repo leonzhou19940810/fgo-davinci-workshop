@@ -212,6 +212,8 @@ pub(crate) fn default_grand_chain_priority() -> Vec<GrandChainPriorityItem> {
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct GrandCardStrategy {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub avoid_adjacent_same_servant: bool,
     #[serde(default = "default_grand_chain_priority")]
     pub chain_priority: Vec<GrandChainPriorityItem>,
     #[serde(default)]
@@ -221,6 +223,7 @@ pub struct GrandCardStrategy {
 impl Default for GrandCardStrategy {
     fn default() -> Self {
         Self {
+            avoid_adjacent_same_servant: false,
             chain_priority: default_grand_chain_priority(),
             custom_rules: Vec::new(),
         }

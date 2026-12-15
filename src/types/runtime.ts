@@ -2,6 +2,7 @@ export interface RuntimeStatus {
   requiredRuntimeVersion: string;
   installedRuntimeVersion: string | null;
   runtimeInstalled: boolean;
+  needsVerification?: boolean;
   installed: boolean;
   platform: string;
   runtimeDownloadUrl: string | null;

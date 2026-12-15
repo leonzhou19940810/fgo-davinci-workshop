@@ -465,3 +465,28 @@ fn batch_selects_the_next_available_quest_after_restricted_map_entries() {
         "next-quest"
     );
 }
+
+#[test]
+fn interlude_formation_needs_an_actual_error_not_a_heading() {
+    let row = |s: &str| crate::screen::OcrFragment {
+        text: s.into(),
+        ocr_confidence: 0.98,
+        region: crate::screen::NormRect {
+            x: 0.2,
+            y: 0.3,
+            w: 0.3,
+            h: 0.06,
+        },
+    };
+    assert!(super::requires_manual_formation(&[
+        row("编成限制"),
+        row("不满足出击条件")
+    ]));
+    assert!(super::requires_manual_formation(&[row(
+        "編成条件を満たしていません"
+    )]));
+    assert!(!super::requires_manual_formation(&[
+        row("编成限制"),
+        row("固定助战")
+    ]));
+}

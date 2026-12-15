@@ -14,6 +14,7 @@ interface AssetBundleButtonProps {
   status?: AssetBundleStatus | null;
   layout?: "setup" | "settings";
   onImported?: () => void;
+  storageBusy?: boolean;
   onBusyChange?: (busy: boolean) => void;
 }
 
@@ -125,6 +126,7 @@ export function AssetBundleButton({
   status: controlledStatus,
   layout = "setup",
   onImported,
+  storageBusy = false,
   onBusyChange,
 }: AssetBundleButtonProps) {
   const [localBundleStatus, setLocalBundleStatus] = useState<AssetBundleStatus | null>(null);
@@ -283,7 +285,7 @@ export function AssetBundleButton({
         ) : (
           <SettingsResourceAction
             variant={canDownload ? "soft" : "ghost"}
-            disabled={busy || !bundleStatus}
+            disabled={storageBusy || busy || !bundleStatus}
             onClick={handleDownload}
           >
             <DownloadIcon />{canDownload ? "在线更新" : "重新下载"}
@@ -294,7 +296,7 @@ export function AssetBundleButton({
             {cancelIcon}{cancelling ? "正在取消…" : "取消导入"}
           </SettingsResourceAction>
         ) : (
-          <SettingsResourceAction disabled={busy} onClick={handleImport}>
+          <SettingsResourceAction disabled={storageBusy || busy} onClick={handleImport}>
             <UploadIcon />从本地导入
           </SettingsResourceAction>
         )}
@@ -309,7 +311,7 @@ export function AssetBundleButton({
           type="button"
           variant="soft"
           color={canDownload ? "blue" : "gray"}
-          disabled={busy || !bundleStatus}
+          disabled={storageBusy || busy || !bundleStatus}
           onClick={handleDownload}
         >
           {busyAction === "download" ? <Spinner size="1" /> : null}
@@ -321,7 +323,7 @@ export function AssetBundleButton({
           type="button"
           variant="soft"
           color="gray"
-          disabled={busy}
+          disabled={storageBusy || busy}
           onClick={handleImport}
         >
           {busyAction === "import" ? <Spinner size="1" /> : null}

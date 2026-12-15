@@ -56,42 +56,27 @@ impl Runner {
         tracing::instrument(target = "mash::support", name = "support.scrollbar_probe", skip_all)
     )]
     pub(crate) fn support_scroll_bar_at_end(&mut self) -> AutomationResult<bool> {
-        let snapshot = tempfile::tempdir().context("创建助战滚动条截图目录失败")?;
-        let image_path = snapshot.path().join("support-scrollbar.png");
-        let png = match self.sidecar().get_frame_png(0.0).recoverable()? {
-            Ok(png) => png,
+        let matches = self.sidecar().read_live_snapshot(|cv| {
+            [
+                SUPPORT_SCROLL_THUMB_START_ELEMENT,
+                SUPPORT_SCROLL_THUMB_END_ELEMENT,
+                SUPPORT_SCROLL_END_ELEMENT,
+            ]
+            .into_iter()
+            .map(|element| cv.find_element_by_name(None, SUPPORT_SELECT_SCREEN, element))
+            .collect::<Result<Vec<_>, _>>()
+        });
+        let matches = match matches.recoverable()? {
+            Ok(matches) => matches,
             Err(error) => {
                 self.support_scroll_end_progress = SupportScrollEndProgress::default();
                 self.emit_debug(
                     "SupportSelect",
-                    &format!("滚动条截图失败，继续查找: {error}"),
+                    &format!("滚动条识别失败，继续查找: {error}"),
                 );
                 return Ok(false);
             }
         };
-        std::fs::write(&image_path, png).context("写入助战滚动条截图失败")?;
-        let mut matches = Vec::new();
-        for element in [
-            SUPPORT_SCROLL_THUMB_START_ELEMENT,
-            SUPPORT_SCROLL_THUMB_END_ELEMENT,
-            SUPPORT_SCROLL_END_ELEMENT,
-        ] {
-            match self
-                .sidecar()
-                .find_element_by_name(Some(&image_path), SUPPORT_SELECT_SCREEN, element)
-                .recoverable()?
-            {
-                Ok(result) => matches.push(result),
-                Err(error) => {
-                    self.support_scroll_end_progress = SupportScrollEndProgress::default();
-                    self.emit_debug(
-                        "SupportSelect",
-                        &format!("滚动条识别失败，继续查找: {error}"),
-                    );
-                    return Ok(false);
-                }
-            }
-        }
         let decision = self.support_scroll_end_progress.observe(
             &matches[0],
             &matches[1],
@@ -111,10 +96,65 @@ impl Runner {
         ))
     }
 
+    /// Run only after the configured support / CE search missed. Never
+    /// combine labels from a moving list with anchors from a previous frame.
+    pub(super) fn try_interlude_fixed_support(&mut self) -> AutomationResult<bool> {
+        if self.interlude.is_none() || self.is_cancelled() {
+            return Ok(false);
+        }
+        let full_list = self.config.support_full_list_ocr_fallback;
+        let probe = self.sidecar().read_live_snapshot(|cv| {
+            if cv.detect(None)? != Screen::SupportSelect {
+                return Ok(None);
+            }
+            let labels = cv
+                .ocr_region(
+                    None,
+                    NormRect {
+                        x: 0.06,
+                        y: 0.15,
+                        w: 0.90,
+                        h: 0.80,
+                    },
+                )?
+                .fragments;
+            if !labels.iter().any(is_cn_npc_support_marker) {
+                return Ok(None);
+            }
+            let rows = cv
+                .find_supports(None, "", &[], &[], &[], false, false, full_list, true)?
+                .supports;
+            Ok(interlude_fixed_row(&rows, &labels))
+        });
+        let Ok(Some(point)) = probe.recoverable()? else {
+            return Ok(false);
+        };
+        if self.is_cancelled() {
+            return Ok(true);
+        }
+        self.emit("SupportSelect", "幕间物语已核实固定剧情助战，选择该行 NPC");
+        if support_phase!("support.select", self.tap_at("SupportSelect", point)) {
+            self.support_selected = true;
+            self.support_selected_at = Some(self.clock.now());
+            self.clock.sleep(ACTION_DELAY);
+        }
+        Ok(true)
+    }
+
     pub(crate) fn handle_story_support_refresh_timeout(
         &mut self,
         supports: &[SupportRowMatch],
     ) -> AutomationResult<()> {
+        if self.interlude.is_some() {
+            if !self.try_interlude_fixed_support()? && !self.is_cancelled() {
+                self.fail_action(
+                    "SupportSelect",
+                    "等待助战刷新",
+                    "幕间助战无法刷新，未能核实可选的固定助战，请手动选择后继续".into(),
+                );
+            }
+            return Ok(());
+        }
         let ocr_fragments: Vec<crate::screen::OcrFragment> =
             if !self.config.story_support_only && self.server == Server::Cn {
                 self.sidecar()
@@ -251,7 +291,7 @@ impl Runner {
                 }
             }
             if self.clock.now() >= deadline {
-                if self.config.story_clear {
+                if self.config.story_clear || self.interlude.is_some() {
                     return Ok(false);
                 }
                 self.fail_action("SupportSelect", "等待助战刷新", "刷新按钮仍不可用".into());
@@ -420,6 +460,9 @@ impl Runner {
                 support_phase!("support.legacy_wait", self.clock.sleep(ACTION_DELAY));
                 return Ok(());
             }
+            if self.try_interlude_fixed_support()? {
+                return Ok(());
+            }
             // Template miss → fall through to scroll/refresh below.
             if self.support_scroll_count < self.config.max_support_scrolls {
                 if !support_phase!(
@@ -480,6 +523,9 @@ fn is_cn_player_support_marker(f: &crate::screen::OcrFragment) -> bool {
         || compact.contains("好友")
         || compact.contains("关注")
         || compact.contains("跟随")
+        || compact.contains("フレンド")
+        || compact.contains("フォロー")
+        || compact.contains("最終ログイン")
     {
         return true;
     }
@@ -498,11 +544,13 @@ fn is_cn_npc_support_marker(f: &crate::screen::OcrFragment) -> bool {
         return false;
     }
     let compact = f.text.replace(' ', "");
-    let upper = compact.to_uppercase();
+    let upper = compact.to_uppercase().replace("ＮＰＣ", "NPC");
     upper == "NPC"
         || compact.contains("剧情助战")
         || compact.contains("限定助战")
         || compact.contains("固定助战")
+        || compact.contains("固定サポート")
+        || compact.contains("ストーリーサポート")
 }
 
 fn row_card_y_bounds(row: &SupportRowMatch) -> (f64, f64) {
@@ -532,6 +580,37 @@ fn row_has_verified_npc_identity(
     fragments
         .iter()
         .any(|f| in_row(f) && is_cn_npc_support_marker(f))
+}
+
+fn interlude_fixed_row(
+    rows: &[SupportRowMatch],
+    labels: &[crate::screen::OcrFragment],
+) -> Option<Point> {
+    // On mixed lists an explicit story/fixed label is needed. A plain NPC
+    // badge alone is sufficient only in the absence of player evidence.
+    let mixed = labels.iter().any(is_cn_player_support_marker);
+    rows.iter()
+        .find(|row| {
+            if !row_has_verified_npc_identity(row, labels) {
+                return false;
+            }
+            let (top, bottom) = row_card_y_bounds(row);
+            labels.iter().any(|label| {
+                let y = label.region.y + label.region.h / 2.0;
+                (top..=bottom).contains(&y)
+                    && is_cn_npc_support_marker(label)
+                    && (!mixed || label.text.contains("助战") || label.text.contains("サポート"))
+                    && rows
+                        .iter()
+                        .filter(|other| {
+                            let (t, b) = row_card_y_bounds(other);
+                            (t..=b).contains(&y)
+                        })
+                        .count()
+                        == 1
+            })
+        })
+        .map(support_row_tap_point)
 }
 
 /// Positive on-screen evidence that the CN SupportSelect list is locked to
@@ -656,6 +735,39 @@ mod story_support_timeout_tests {
         row.row_region = NormRect { x: 0.05, y, w: 0.90, h };
         row.tap = Point::new(0.45, y + h / 2.0);
         row
+    }
+
+    #[test]
+    fn interlude_selects_only_confirmed_cn_or_jp_npc_rows() {
+        let rows = [support_row_at(0.38, 0.10), support_row_at(0.68, 0.10)];
+        for label in [
+            "NPC",
+            "ＮＰＣ",
+            "剧情助战",
+            "固定助战",
+            "固定サポート",
+            "ストーリーサポート",
+        ] {
+            assert_eq!(
+                interlude_fixed_row(&rows, &[frag_at(label, 0.96, 0.2, 0.57)]),
+                Some(support_row_tap_point(&rows[1]))
+            );
+        }
+        let friend = frag_at("フレンド", 0.98, 0.7, 0.28);
+        assert!(
+            interlude_fixed_row(&rows, &[friend.clone(), frag_at("NPC", 0.96, 0.2, 0.57)])
+                .is_none()
+        );
+        assert_eq!(
+            interlude_fixed_row(
+                &rows,
+                &[friend.clone(), frag_at("固定助战", 0.96, 0.2, 0.57)]
+            ),
+            Some(support_row_tap_point(&rows[1]))
+        );
+        assert!(interlude_fixed_row(&rows, &[friend, frag("剧情助战", 0.96)]).is_none());
+        assert!(interlude_fixed_row(&rows, &[frag("NPC", 0.7)]).is_none());
+        assert!(interlude_fixed_row(&[], &[frag("NPC", 0.98)]).is_none());
     }
 
     #[test]

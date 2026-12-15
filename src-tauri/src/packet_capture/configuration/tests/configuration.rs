@@ -81,7 +81,7 @@ fn success_requires_restart_and_matching_readback_without_starting_capture() {
 
 #[test]
 fn prepare_capture_configuration_distinguishes_confirmed_absent_from_transient_read_error() {
-    let absent_err = prepare_capture_configuration(Server::Cn, PACKAGE, &mut |cmd| {
+    let absent_err = prepare_capture_configuration("", Server::Cn, PACKAGE, &mut |cmd| {
         if cmd == "dumpsys package com.reqable.android" {
             Ok(b"versionName=3.3.5\n".to_vec())
         } else if cmd.contains("id -u") {
@@ -95,7 +95,7 @@ fn prepare_capture_configuration_distinguishes_confirmed_absent_from_transient_r
     .unwrap_err();
     assert!(absent_err.contains("请先点击环境配置"), "{absent_err}");
 
-    let transient_err = prepare_capture_configuration(Server::Cn, PACKAGE, &mut |cmd| {
+    let transient_err = prepare_capture_configuration("", Server::Cn, PACKAGE, &mut |cmd| {
         if cmd == "dumpsys package com.reqable.android" {
             Ok(b"versionName=3.3.5\n".to_vec())
         } else if cmd.contains("id -u") {

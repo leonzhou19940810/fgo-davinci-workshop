@@ -165,6 +165,8 @@ impl Default for CriticalAttackStrategy {
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AdvancedCardStrategy {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub avoid_adjacent_same_servant: bool,
     #[serde(default)]
     pub custom_rules: Vec<GrandCardRuleConfig>,
 }

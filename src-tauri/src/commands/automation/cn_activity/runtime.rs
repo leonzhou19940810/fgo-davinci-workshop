@@ -71,7 +71,7 @@ pub(in crate::commands::automation) struct VerifiedConfirm {
     pub verified_at: Instant,
 }
 
-const FAST_CONFIRM_MAX_AGE: Duration = Duration::from_secs(3);
+const FAST_CONFIRM_MAX_AGE: Duration = Duration::from_secs(8);
 
 pub(super) fn can_fast_confirm(
     verified: VerifiedConfirm,
@@ -135,41 +135,52 @@ pub(super) fn drive_travel(
     if let (Some(verified), Some(_)) = (fast_confirm, stream_input_size) {
         if can_fast_confirm(verified, &quest, enter, has_prior, Instant::now()) {
             cancel.check()?;
-            let (fresh_size, view) = super::super::cn_nav::observe_with_recovery(
+            let (fresh_size, rows) = super::super::cn_nav::observe_with_recovery(
                 app,
                 cv,
                 device,
                 cancel,
                 frame_path,
-                false,
-                |cv, path, size| Ok((size, read(cv, Some(path), Some(&quest.title))?)),
+                true,
+                |cv, path, size| {
+                    if cv.detect(Some(path))? == Screen::SupportSelect {
+                        return Ok((size, Vec::new()));
+                    }
+                    let rows = cv
+                        .ocr_activity(Some(path), CONFIRM_AREA, Some(&quest.title))?
+                        .fragments;
+                    Ok((size, rows))
+                },
             )?;
-            // Re-check the 3-second TTL *after* observation/recovery and verify
+            // Re-check the TTL *after* observation/recovery and verify
             // the live cost dialog + confirm point from this exact fresh frame
             // (using this frame's tap size) before writing receipt or tapping.
-            if !view.support
-                && can_fast_confirm(verified, &quest, enter, has_prior, Instant::now())
-            {
-                if let Ok(Some(live_quote)) = cost(&view.rows, &quest, enter) {
-                    if live_quote.ap == verified.ap && live_quote.storm_pods == verified.storm_pods
+            if can_fast_confirm(verified, &quest, enter, has_prior, Instant::now()) {
+                let live_quote = match cost_checked(&rows, &quest, enter) {
+                    Ok(quote) => quote,
+                    Err(CostReadError::ConfirmedMismatch(message)) => return Err(message),
+                    Err(CostReadError::Unreadable(_)) => None,
+                };
+                if let Some(live_quote) = live_quote {
+                    if live_quote.ap != verified.ap || live_quote.storm_pods != verified.storm_pods
                     {
-                        if let Some(confirm_point) =
-                            unique(&view.rows, "任务开始", area(0.5, 0.65, 0.3, 0.2))
-                        {
-                            let receipt = Receipt {
-                                quest_id: quest.quest_id,
-                                serial: device.serial().ok_or("ADB设备未连接")?.into(),
-                                sent: Sent::Confirmation,
-                                ap: Some(quest.ap),
-                                storm_pods: Some(quest.storm_pods),
-                            };
-                            write_json_atomic(receipt_path, &Some(receipt), "活动入场回执")?;
-                            route.sent = Some(Sent::Confirmation);
-                            sent_deadline = Some(Instant::now() + Duration::from_secs(15));
-                            tap(cv, device, fresh_size, cancel, confirm_point)?;
-                            need_fresh_frame = true;
-                            cancel.wait(Duration::from_millis(220));
-                        }
+                        return Err("入场费用已变化，请重新核对费用".into());
+                    }
+                    if let Some(confirm_point) = live_quote.confirm_point {
+                        cancel.check()?;
+                        let receipt = Receipt {
+                            quest_id: quest.quest_id,
+                            serial: device.serial().ok_or("ADB设备未连接")?.into(),
+                            sent: Sent::Confirmation,
+                            ap: Some(quest.ap),
+                            storm_pods: Some(quest.storm_pods),
+                        };
+                        write_json_atomic(receipt_path, &Some(receipt), "活动入场回执")?;
+                        route.sent = Some(Sent::Confirmation);
+                        sent_deadline = Some(Instant::now() + Duration::from_secs(15));
+                        tap(cv, device, fresh_size, cancel, confirm_point)?;
+                        need_fresh_frame = true;
+                        cancel.wait(Duration::from_millis(220));
                     }
                 }
             }

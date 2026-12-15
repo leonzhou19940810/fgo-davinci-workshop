@@ -23,7 +23,7 @@ OCR_WORKER_MAX_DETECT_REQUESTS = 25
 OCR_WORKER_FULL_FRAME_PIXELS = 1920.0 * 1080.0
 OCR_WORKER_MIN_DETECT_WEIGHT = 0.15
 OCR_WORKER_MAX_LIFETIME_SECONDS = 30 * 60
-OCR_WORKER_IDLE_TIMEOUT_SECONDS = 60.0
+OCR_WORKER_IDLE_TIMEOUT_SECONDS = 180.0
 # Shared end-to-end budget across an entire sidecar command (covering cold
 # spawn, ping, multiple region OCR calls, retry, and cleanup) stays inside
 # Rust's 60-second recoverable OCR command timeout.

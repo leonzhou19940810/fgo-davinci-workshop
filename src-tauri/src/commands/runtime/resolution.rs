@@ -307,16 +307,20 @@ pub(crate) fn resolve_mystic_code_assets_dir(app: &tauri::AppHandle) -> Option<P
     dev.is_dir().then_some(dev)
 }
 
-/// Resolve the installed mash-cv runtime executable path. The sidecar is no
-/// longer bundled inside the app; users install the PyInstaller --onedir zip
-/// under `app_data_dir()/runtime/mash-cv/<version>/mash-cv/`.
+/// Resolve executable and models from one verified resource snapshot.
+pub(crate) fn resolve_verified_sidecar(
+    app: &tauri::AppHandle,
+) -> Result<(PathBuf, PathBuf), String> {
+    checked_runtime_paths(
+        &runtime_manifest(app)?,
+        &effective_resource_root(app),
+        &app_data_dir(app),
+        &runtime_platform_key(),
+    )
+}
+
 pub(crate) fn resolve_sidecar_exe(app: &tauri::AppHandle) -> Option<PathBuf> {
-    let manifest = runtime_manifest(app).ok()?;
-    let artifact = manifest.platforms.get(&runtime_platform_key())?;
-    Some(runtime_executable_path(
-        &runtime_root_dir(app),
-        &artifact.runtime_version,
-    ))
+    resolve_verified_sidecar(app).ok().map(|paths| paths.0)
 }
 
 pub(crate) fn resolve_sidecar_code_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
@@ -343,15 +347,6 @@ pub(crate) fn resolve_sidecar_code_dir(app: &tauri::AppHandle) -> Option<PathBuf
 
     let resources = resources?;
     bundled_code_dir(&resources)
-}
-
-pub(crate) fn resolve_sidecar_models_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
-    let manifest = runtime_manifest(app).ok()?;
-    let artifact = manifest.platforms.get(&runtime_platform_key())?;
-    Some(runtime_models_path(
-        &runtime_root_dir(app),
-        &artifact.runtime_version,
-    ))
 }
 
 /// Production code is owned by the app bundle, never an external installation.

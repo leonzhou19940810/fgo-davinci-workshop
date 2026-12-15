@@ -54,6 +54,7 @@ struct Case {
     end: End,
     same_profile: bool,
     allowed_while_held: bool,
+    unknown: Option<Resource>,
 }
 
 // Files are IPC barriers only. Waiting never grants a lock or deletes one.
@@ -76,8 +77,29 @@ fn await_event(root: &Path, event: &str, child: Option<&mut Child>) {
     }
 }
 
+fn devices_with_aliases(root: &Path, profile: Uuid, case: &Case) -> SharedDevices {
+    let mut devices = SharedDevices::new(root, profile);
+    let unknown = match case.unknown {
+        Some(Device(serial)) => serial,
+        _ => "",
+    };
+    devices.set_boot_probe(unknown.into(), |missing, serial| {
+        if missing == Path::new(serial) {
+            return None;
+        }
+        Some(
+            match serial {
+                "offline-B" => "4f040df5-945b-4e91-a337-ed4c6c47c3bd",
+                _ => "c63a9905-b9a5-4750-aa04-42c73939b5e2",
+            }
+            .into(),
+        )
+    });
+    devices
+}
+
 fn holder(root: &Path, case: &Case) {
-    let devices = SharedDevices::new(root, Uuid::from_u128(1));
+    let devices = devices_with_aliases(root, Uuid::from_u128(1), case);
     let token = OperationCancellation::with_devices(Some(devices.clone()));
     let observer = token.clone();
     let mut guard = Some(token.acquire_lease_guard());
@@ -118,7 +140,7 @@ fn attempt(devices: &SharedDevices, resource: Resource) -> Result<(), String> {
 
 fn contender(root: &Path, case: &Case) {
     let profile = Uuid::from_u128(if case.same_profile { 1 } else { 2 });
-    let devices = SharedDevices::new(root, profile);
+    let devices = devices_with_aliases(root, profile, case);
     let result = attempt(&devices, case.requested);
     if case.allowed_while_held {
         result.unwrap();
@@ -127,6 +149,8 @@ fn contender(root: &Path, case: &Case) {
         let reason = match (case.held, case.requested) {
             (_, Server) => "正在使用 ADB 设备",
             (Server, _) => "连接正在重置",
+            _ if case.unknown == Some(case.requested) => "无法核验本设备物理身份",
+            _ if case.unknown == Some(case.held) => "其他设备任务的物理身份尚未确认",
             _ => "另一个账号窗口使用",
         };
         assert!(error.contains(reason), "unexpected lock error: {error}");
@@ -184,16 +208,21 @@ fn run(test: &str, case: Case) {
     assert!(files
         .iter()
         .all(|p| p.extension().is_some_and(|e| e == "lock")));
+    let has_device = case.held != Server || case.requested != Server;
     assert_eq!(
-        files.len(),
-        if case.held == Server && case.requested == Server {
-            1
-        } else if case.requested == B {
-            3
-        } else {
-            2
-        }
+        files
+            .iter()
+            .any(|p| p.ends_with("physical-identity-barrier.lock")),
+        has_device
     );
+    // Permanent files: server, identity barrier, one per transport and per known boot.
+    let expected = match (case.held, case.requested) {
+        (Server, Server) => 1,
+        (A, B) => 6,
+        (Device(a), Device(b)) if a != b => 5,
+        _ => 4,
+    };
+    assert_eq!(files.len(), expected);
 }
 
 macro_rules! pair {
@@ -208,12 +237,51 @@ macro_rules! pair {
                     end: $end,
                     same_profile: $same,
                     allowed_while_held: $allowed,
+                    unknown: None,
                 },
             );
         }
     };
 }
 
+fn alias_failure(test: &str, unknown: Resource) {
+    run(
+        test,
+        Case {
+            held: Device("127.0.0.1:5555"),
+            requested: Device("emulator-5554"),
+            end: Drop,
+            same_profile: false,
+            allowed_while_held: false,
+            unknown: Some(unknown),
+        },
+    );
+}
+
+#[test]
+fn known_holder_excludes_unknown_alias() {
+    alias_failure(
+        "known_holder_excludes_unknown_alias",
+        Device("emulator-5554"),
+    );
+}
+
+#[test]
+fn unknown_holder_excludes_known_alias() {
+    alias_failure(
+        "unknown_holder_excludes_known_alias",
+        Device("127.0.0.1:5555"),
+    );
+}
+
+pair!(
+    pair_aliases_across_processes_and_profiles,
+    Device("127.0.0.1:5555"),
+    Device("emulator-5554"),
+    Drop,
+    false,
+    false
+);
 pair!(
     pair_same_device_different_profiles,
     A,

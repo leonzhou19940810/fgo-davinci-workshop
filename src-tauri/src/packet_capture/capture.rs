@@ -428,6 +428,34 @@ fn launch_game(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum VpnPermission {
+    Allowed,
+    Denied,
+    Unknown,
+}
+
+fn vpn_permission(output: Result<Vec<u8>, String>) -> VpnPermission {
+    let Ok(bytes) = output else {
+        return VpnPermission::Unknown;
+    };
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        let Some(mode) = line
+            .trim()
+            .strip_prefix("ACTIVATE_VPN:")
+            .or_else(|| line.trim().strip_prefix("Uid mode: ACTIVATE_VPN:"))
+        else {
+            continue;
+        };
+        match mode.split([';', ',']).next().map(str::trim) {
+            Some("allow") => return VpnPermission::Allowed,
+            Some("deny" | "ignore" | "errored") => return VpnPermission::Denied,
+            _ => {}
+        }
+    }
+    VpnPermission::Unknown
+}
+
 fn start_controlled_using(
     server: Server,
     package: &str,
@@ -457,10 +485,60 @@ fn start_controlled_using(
     let serial = select_serial(&String::from_utf8_lossy(&devices), selected)?;
     cancellation.bind_device(&serial)?;
     debug(&format!("已绑定抓包设备：{serial}，开始检查 Reqable 配置"));
+    let mut shell = |command: &str| forward(&["-s", &serial, "shell", command]);
+    let root = super::find_root(&mut shell);
+    let sdk = shell("getprop ro.build.version.sdk")
+        .ok()
+        .and_then(|v| String::from_utf8_lossy(&v).trim().parse::<u32>().ok());
+    let mut diagnostics = Vec::new();
+    let missing = sdk.filter(|sdk| *sdk >= 21).and_then(|sdk| {
+        match super::preflight::inspect_certificate(
+            root.as_ref().copied().unwrap_or(""),
+            sdk,
+            package,
+            &mut shell,
+            &mut diagnostics,
+        ) {
+            Some(super::preflight::CertificateState::Missing { path, bytes }) => {
+                Some((sdk, path, bytes))
+            }
+            _ => None,
+        }
+    });
+    for note in diagnostics {
+        debug(&note);
+    }
+    cancellation.check()?;
+    const MISSING_CA: &str = "检测到设备重启后 Reqable 系统 CA 证书未安装，请先点击「环境配置」或开启模拟器 ROOT 权限后重试";
+    let root = root.map_err(|error| {
+        if missing.is_some() {
+            format!("{MISSING_CA}。{error}")
+        } else {
+            error
+        }
+    })?;
     let (version, mut warnings) =
-        configuration::prepare_capture_configuration(server, package, &mut |command| {
-            forward(&["-s", &serial, "shell", command])
-        })?;
+        configuration::prepare_capture_configuration(root, server, package, &mut shell)?;
+    if let Some((sdk, path, ref bytes)) = missing {
+        debug("检测到模拟器重启后 Reqable 系统 CA 证书已失效，正在自动重新挂载…");
+        // Both Android installers verify the mounted CA inside Reqable's
+        // process namespace, which does not exist immediately after boot.
+        shell("am start -W -n com.reqable.android/.MainActivity")
+            .map_err(|error| format!("{MISSING_CA}。无法打开 Reqable：{error}"))?;
+        super::install_certificate(
+            server,
+            package,
+            &serial,
+            root,
+            sdk,
+            (path, bytes),
+            &mut shell,
+        )
+        .map_err(|error| format!("{MISSING_CA}。{error}"))?;
+        shell("am force-stop com.reqable.android")
+            .map_err(|error| format!("系统 CA 已挂载，但无法重启 Reqable：{error}"))?;
+        debug("Reqable 系统 CA 证书已重新挂载并验证，正在重新打开 Reqable");
+    }
     debug(&format!(
         "Reqable 配置检查完成，版本={version}，提醒数={}",
         warnings.len()
@@ -493,6 +571,16 @@ fn start_controlled_using(
         .any(|line| line.trim() == "Status: ok")
     {
         return Err("无法打开 Reqable，请在设备上完成首次初始化后重试".into());
+    }
+    if let Some((sdk, _, _)) = missing {
+        let mut shell = |command: &str| forward(&["-s", &serial, "shell", command]);
+        if matches!(
+            super::preflight::inspect_certificate(root, sdk, package, &mut shell, &mut warnings),
+            Some(super::preflight::CertificateState::Missing { .. })
+        ) {
+            return Err(MISSING_CA.into());
+        }
+        cancellation.check()?;
     }
     let port = forward(&["-s", &serial, "forward", "tcp:0", "tcp:9016"])?;
     let port: u16 = String::from_utf8_lossy(&port)
@@ -615,7 +703,17 @@ fn start_controlled_using(
             }
             pause();
         }
-        Err("抓包尚未启动，请在设备上允许 Reqable 的 VPN 授权后重试".into())
+        let permission = vpn_permission(forward(&[
+            "-s",
+            &serial,
+            "shell",
+            "appops get com.reqable.android ACTIVATE_VPN",
+        ]));
+        Err(match permission {
+            VpnPermission::Allowed => "抓包尚未启动（VPN 权限已允许），请检查模拟器内 Reqable 是否有未关闭的弹窗，或先点「环境配置」后重试",
+            VpnPermission::Denied => "抓包尚未启动，请在设备上允许 Reqable 的 VPN 授权后重试",
+            VpnPermission::Unknown => "抓包尚未启动，无法确认 VPN 授权状态，请检查模拟器画面或重新点击环境配置",
+        }.into())
     })();
     let result: Result<CaptureStarted, StartCaptureError> = if cancellation.is_cancelled() {
         // The stop command takes this lease after the worker exits, then closes

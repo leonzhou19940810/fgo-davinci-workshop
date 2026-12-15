@@ -22,6 +22,12 @@ struct Scenario {
     pip_read_failure: bool,
     legacy_pip_key: bool,
     already_active: bool,
+    missing_ca: bool,
+    no_root: bool,
+    invisible_on_restart: bool,
+    mount_failed: bool,
+    vpn_unknown: bool,
+    vpn_allowed: bool,
     never_active: bool,
     unavailable: bool,
     api_error: Option<&'static str>,
@@ -64,6 +70,7 @@ fn fake_with_debug(
     let mut commands = Vec::new();
     let mut requests = Vec::new();
     let mut started = s.already_active;
+    let mut mounted = false;
     let mut stopped = false;
     let mut disconnected = false;
     let mut pip_disabled = !s.pip_allowed;
@@ -171,7 +178,20 @@ fn fake_with_debug(
                     pip_disabled = true;
                     Ok(Vec::new())
                 }
-                _ if command.contains("id -u") => Ok(b"0\n".to_vec()),
+                "shell getprop ro.build.version.sdk" => Ok(b"33".to_vec()),
+                "shell appops get com.reqable.android ACTIVATE_VPN" if s.vpn_unknown => Err("timeout".into()),
+                "shell appops get com.reqable.android ACTIVATE_VPN" => Ok(if s.vpn_allowed {
+                    b"ACTIVATE_VPN: allow; time=+9s".to_vec()
+                } else { b"ACTIVATE_VPN: deny".to_vec() }),
+                _ if command.contains("head -c 65537") && command.contains(".crt") =>
+                    Ok(encoded_shell_output(include_bytes!("../../../../tests/fixtures/packet-capture/ca.pem"))),
+                _ if command.contains("check_dir()") => Ok(if s.missing_ca && (!mounted || s.invisible_on_restart) {
+                    b"MASH_CA_MISSING".to_vec()
+                } else { b"MASH_CA_PRESENT".to_vec() }),
+                _ if command.contains("MASH_CA_INSTALLED") => if s.mount_failed {
+                    Err("挂载失败".into())
+                } else { mounted = true; Ok(b"MASH_CA_INSTALLED".to_vec()) },
+                _ if command.contains("id -u") => Ok(if s.no_root { b"2000".to_vec() } else { b"0\n".to_vec() }),
                 _ if command.contains("head -c") => {
                     let mut config = serde_json::json!({
                     "androidApps": if s.unconfigured { vec!["other.app"] } else { vec![s.configured_package.unwrap_or_else(|| s.configured_server.map(target::package).unwrap_or(package))] },

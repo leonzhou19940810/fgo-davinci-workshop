@@ -544,3 +544,63 @@ mod prop_tests {
         }
     }
 }
+
+#[test]
+fn purchase_verification_reads_new_list_before_old_dialog_file_can_be_reused() {
+    // The repository keeps the confirmation OCR, not the account screenshot.
+    // Use distinct PNG identities for the stale file and the live stream.
+    let dialog = fixture("two");
+    let before = dialog_from_readings(&dialog, 2, 16, 10, 7, 1000).unwrap();
+    let old = include_bytes!(
+        "../../../../../sidecar/cv-code/tests/test_data/cn_storm_shop/list-owned-0.png"
+    );
+    let live = include_bytes!(
+        "../../../../../sidecar/cv-code/tests/test_data/cn_storm_shop/list-owned-4.png"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let frame = dir.path().join("shop.png");
+    std::fs::write(&frame, old).unwrap();
+    let samples: serde_json::Value = serde_json::from_str(include_str!(
+        "../fixtures/storm-shop/list-owned-counts.json"
+    ))
+    .unwrap();
+    let list = &samples[1];
+    let read_text = |_: &mut (), path: &std::path::Path| -> Result<Vec<OcrFragment>, String> {
+        let bytes = std::fs::read(path).unwrap();
+        if bytes == old.as_slice() {
+            return Ok(dialog.clone());
+        }
+        assert_eq!(bytes, live.as_slice());
+        Ok(serde_json::from_value(list["fragments"].clone()).unwrap())
+    };
+    assert!(super::readings::is_dialog(
+        &read_text(&mut (), &frame).unwrap()
+    ));
+    // Simulate observe_file_with_recovery publishing a fresh stream PNG.
+    // Reuse the file immediately on return, before checking the receipt.
+    let observe = |read: &mut dyn FnMut(&std::path::Path) -> Result<super::VerifyObs, String>| {
+        std::fs::write(&frame, live).unwrap();
+        let result = read(&frame);
+        std::fs::write(&frame, old).unwrap();
+        result.unwrap()
+    };
+    let result = observe(&mut |observed| {
+        super::purchase_snapshot(
+            &mut (),
+            observed,
+            (1920, 1080),
+            &before,
+            read_text,
+            |_, _| panic!("stale confirmation dialog"),
+            |_, path, rows| {
+                assert_eq!(std::fs::read(path).unwrap(), live.as_slice());
+                let owned =
+                    number(rows, list_owned_bounds(list["titleY"].as_f64().unwrap())).unwrap();
+                quote_from_numbers(owned, 14, 10, 980)
+            },
+        )
+    });
+    assert!(
+        matches!(result, super::VerifyObs::Quote(Some(ref after)) if purchase_observed(&before, after))
+    );
+}

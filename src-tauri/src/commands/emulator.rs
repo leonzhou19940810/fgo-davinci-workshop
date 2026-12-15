@@ -81,6 +81,22 @@ fn save_emulator_settings(app: &crate::ProfileApp, value: &EmulatorSettings) -> 
     write_json_atomic(&settings_path(app), value, "模拟器设置")
 }
 
+fn cleared_selection(previous: &EmulatorSettings) -> EmulatorSettings {
+    EmulatorSettings {
+        manual_paths: previous.manual_paths.clone(),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn reset_selection(app: &crate::ProfileApp) -> Result<(), String> {
+    let state = app.state::<EmulatorSelectionState>();
+    let mut guard = state.0.lock_or_recover();
+    let next = cleared_selection(&guard);
+    save_emulator_settings(app, &next)?;
+    *guard = next;
+    Ok(())
+}
+
 fn same_path(left: &Path, right: &Path) -> bool {
     left.to_string_lossy()
         .trim_end_matches(['/', '\\'])
@@ -237,6 +253,20 @@ pub(crate) fn allow_other_emulator_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_stale_selection_preserves_manual_installations() {
+        let old = EmulatorSettings {
+            mode: EmulatorMode::Mumu,
+            selected_path: Some("gone".into()),
+            manual_paths: vec!["remembered".into()],
+            skip_other_once_for: Some("old".into()),
+        };
+        let next = cleared_selection(&old);
+        assert_eq!(next.mode, EmulatorMode::Auto);
+        assert!(next.selected_path.is_none() && next.skip_other_once_for.is_none());
+        assert_eq!(next.manual_paths, old.manual_paths);
+    }
 
     #[test]
     fn path_options_deduplicate_case_and_keep_manual_selection() {

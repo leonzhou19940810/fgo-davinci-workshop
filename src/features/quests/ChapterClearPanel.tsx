@@ -237,7 +237,7 @@ export function ChapterClearPanel({
     return () => { live = false; };
   }, [tab, storyChapterId, reloadPlan]);
 
-  async function act(action: () => Promise<ChapterClearWorkflow>) {
+  async function act(action: () => Promise<ChapterClearWorkflow | null>) {
     if (actionBusy.current) return;
     actionBusy.current = true;
     const request = ++workflowRequest.current;
@@ -246,6 +246,7 @@ export function ChapterClearPanel({
       const value = await action();
       if (alive.current && request === workflowRequest.current) {
         setWorkflow(value); setWorkflowLoaded(true); setWorkflowError("");
+        if (!value) return;
         const nextMode = workflowMode(value);
         setTab(modeToTab(nextMode));
         if (nextMode === "free" || nextMode === "freeQueue") {
@@ -757,6 +758,13 @@ export function ChapterClearPanel({
           {label}
         </Button>
       ))}
+      {selectedWorkflow && (resumable || selectedWorkflow.stage === "stopped") && (
+        <Button size="2" color="red" variant="soft" disabled={busy}
+          onClick={() => void act(async () => {
+            await invoke("cancel_cn_chapter_clear_workflow", { workflowId: selectedWorkflow.id });
+            return null;
+          })}>取消并清除任务</Button>
+      )}
       {(running || resumable) && (
         <Button size="2" color="gray" variant="soft" disabled={busy} onClick={() => void act(() => invoke<ChapterClearWorkflow>("stop_cn_chapter_clear_workflow", { workflowId: selectedWorkflow.id }))}>
           停止清理

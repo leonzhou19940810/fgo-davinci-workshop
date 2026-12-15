@@ -541,6 +541,13 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
               {onOpenChapterClear && (
                 <Button size="2" variant="soft" onClick={onOpenChapterClear}>查看清单</Button>
               )}
+              {(chapterResumable || chapterClear.stage === "stopped") && (
+                <Button size="2" variant="soft" color="red" disabled={busyKey === "chapterClear"}
+                  onClick={() => void runAction("chapterClear", async () => {
+                    await invoke("cancel_cn_chapter_clear_workflow", { workflowId: chapterClear.id });
+                    if (alive.current) dismiss("chapterClear", chapterClear.id);
+                  })}>取消并清除任务</Button>
+              )}
               {chapterTerminal ? (
                 <Button size="2" variant="ghost" color="gray" onClick={() => dismiss("chapterClear", chapterClear.id)}>收起</Button>
               ) : (

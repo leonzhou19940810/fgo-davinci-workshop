@@ -10,6 +10,10 @@ use zip::ZipArchive;
 
 pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
     let mut file = fs::File::open(path).map_err(|e| format!("无法打开 runtime 压缩包: {e}"))?;
+    sha256_reader(&mut file)
+}
+
+pub(super) fn sha256_reader(file: &mut fs::File) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     loop {
@@ -38,11 +42,10 @@ pub(crate) fn zip_entry_is_unix_symlink(entry: &zip::read::ZipFile<'_, fs::File>
 }
 
 pub(crate) fn extract_zip_with_root(
-    zip_path: &Path,
+    file: fs::File,
     destination: &Path,
     root: &str,
 ) -> Result<(), String> {
-    let file = fs::File::open(zip_path).map_err(|e| format!("无法打开 runtime 压缩包: {e}"))?;
     let mut archive =
         ZipArchive::new(file).map_err(|e| format!("无法读取 runtime zip 压缩包: {e}"))?;
 
@@ -69,18 +72,20 @@ pub(crate) fn extract_zip_with_root(
             extract_zip_symlink(&mut entry, &output, destination)?;
             continue;
         }
-        let mut out =
-            fs::File::create(&output).map_err(|e| format!("写入 runtime 文件失败: {e}"))?;
+        let mut out = crate::storage::staged_output(&output)
+            .map_err(|e| format!("写入 runtime 文件失败: {e}"))?;
         io::copy(&mut entry, &mut out).map_err(|e| format!("解压 runtime 文件失败: {e}"))?;
         out.flush()
             .map_err(|e| format!("写入 runtime 文件失败: {e}"))?;
+        out.persist(&output)
+            .map_err(|e| format!("替换 runtime 文件失败: {e}"))?;
     }
 
     Ok(())
 }
 
-pub(crate) fn extract_runtime_zip(zip_path: &Path, destination: &Path) -> Result<(), String> {
-    extract_zip_with_root(zip_path, destination, runtime_bundle_root())?;
+pub(crate) fn extract_runtime_zip(file: fs::File, destination: &Path) -> Result<(), String> {
+    extract_zip_with_root(file, destination, runtime_bundle_root())?;
     let exe = destination
         .join(runtime_bundle_root())
         .join(runtime_exe_name());

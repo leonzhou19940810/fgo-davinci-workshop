@@ -3,9 +3,12 @@
 
 mod artifacts;
 mod filesystem;
+pub(crate) mod ldplayer;
 #[cfg(desktop)]
 mod menu;
 mod mumu;
+#[cfg(any(windows, test))]
+mod publisher;
 mod process;
 mod updater;
 mod window_chrome;
@@ -18,17 +21,21 @@ pub(crate) use window_chrome::{
 #[cfg(test)]
 pub(crate) use artifacts::runtime_platform_key_from;
 pub(crate) use artifacts::{adb_executable_name, runtime_exe_name, runtime_platform_key};
-pub(crate) use filesystem::{copy_symlink, extract_zip_symlink, make_runtime_executable};
+pub(crate) use filesystem::{
+    copy_symlink, extract_zip_symlink, is_redirect, make_runtime_executable, plain_directory,
+    portable_resource_dir,
+};
 #[cfg(desktop)]
 pub(crate) use menu::configure_app_menu;
 pub(crate) use mumu::{
-    discover_mumu_installations, is_mumu_device, matching_mumu_adb_serials, resolve_mumu_display,
-    supports_emulator_selection, validate_mumu_installation, MuMuLookupState,
+    boot_id, discover_mumu_installations, is_mumu_device, matching_mumu_adb_serials,
+    resolve_mumu_display, running_mumu_endpoints, supports_emulator_selection,
+    validate_mumu_installation, MuMuLookupState,
 };
 pub(crate) use process::{external_command, output_with_timeout};
-pub(crate) use updater::{application_updater, updater_endpoints_enabled};
 #[cfg(test)]
 pub(crate) use updater::updater_endpoints_enabled_from_json;
+pub(crate) use updater::{application_updater, updater_endpoints_enabled};
 
 pub(crate) fn app_update_needs_closed_windows() -> bool {
     cfg!(windows)

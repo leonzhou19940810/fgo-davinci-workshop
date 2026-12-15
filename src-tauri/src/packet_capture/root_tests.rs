@@ -98,6 +98,7 @@ fn a_successful_root_command_is_not_enough_when_the_uid_stays_unprivileged() {
     )
     .unwrap_err();
     assert!(error.contains("无法取得 root 权限"));
+    assert!(error.contains("雷电模拟器请在 设置 → 其他设置 → ROOT 权限 中开启并重启模拟器"));
     assert!(error.contains("adbd cannot run as root"));
     assert!(!verified);
 }

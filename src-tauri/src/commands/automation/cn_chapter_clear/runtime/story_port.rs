@@ -136,10 +136,10 @@ impl StoryPort for DevicePort {
                             Ok((size, fresh))
                         },
                     )?;
-                    crate::commands::automation::cn_nav::tap_and_refresh(
-                        cv, device, frame, cancel, size, fresh.tap, 650,
-                    )?;
-                    need_fresh = false;
+                    cancel.check()?;
+                    crate::touch::tap_humanized_with_cv(device, cv, size, fresh.tap)?;
+                    cancel.wait(Duration::from_millis(650));
+                    need_fresh = true;
                 }
 
                 loop {

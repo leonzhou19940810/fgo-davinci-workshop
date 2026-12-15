@@ -280,3 +280,103 @@ fn startup_trace_identifies_the_device_baseline_vpn_and_game_stages() {
         assert!(text.contains(expected), "missing stage: {expected}");
     }
 }
+
+#[test]
+fn remounts_missing_ca_before_restarting_reqable_and_starting_capture() {
+    let (result, commands, requests) = fake(Scenario {
+        missing_ca: true,
+        ..Default::default()
+    });
+    result.unwrap();
+    let pos = |needle: &str| commands.iter().position(|c| c.contains(needle)).unwrap();
+    assert!(pos("check_dir()") < pos("MASH_CA_INSTALLED"));
+    assert!(pos("MASH_CA_INSTALLED") < pos("am force-stop com.reqable.android"));
+    let launch = "am start -W -n com.reqable.android";
+    assert!(pos(launch) < pos("MASH_CA_INSTALLED"));
+    let restart = commands.iter().rposition(|c| c.contains(launch)).unwrap();
+    assert!(pos("am force-stop com.reqable.android") < restart);
+    assert!(
+        restart
+            < commands
+                .iter()
+                .rposition(|c| c.contains("check_dir()"))
+                .unwrap()
+    );
+    assert!(requests.contains(&Request::Start));
+}
+
+#[test]
+fn missing_ca_without_root_or_after_failed_mount_never_starts_capture() {
+    for no_root in [true, false] {
+        let (result, commands, requests) = fake(Scenario {
+            missing_ca: true,
+            no_root,
+            mount_failed: !no_root,
+            ..Default::default()
+        });
+        let error = result.unwrap_err();
+        assert!(error.contains("系统 CA 证书未安装") && error.contains("环境配置"));
+        assert!(!error.contains("VPN 授权") && requests.is_empty());
+        assert_eq!(
+            commands.iter().any(|c| c.contains("MASH_CA_INSTALLED")),
+            !no_root
+        );
+    }
+}
+
+#[test]
+fn timeout_checks_actual_vpn_appop_before_requesting_permission() {
+    for vpn_allowed in [true, false] {
+        let (result, commands, _) = fake(Scenario {
+            never_active: true,
+            vpn_allowed,
+            ..Default::default()
+        });
+        let error = result.unwrap_err();
+        assert_eq!(error.contains("VPN 权限已允许"), vpn_allowed);
+        assert_eq!(error.contains("请在设备上允许"), !vpn_allowed);
+        assert!(!commands.iter().any(|c| c.contains("MASH_CA_INSTALLED")));
+    }
+}
+
+#[test]
+fn ca_missing_from_restarted_process_never_reaches_capture_api() {
+    let (result, _, requests) = fake(Scenario {
+        missing_ca: true,
+        invisible_on_restart: true,
+        ..Default::default()
+    });
+    assert!(result.unwrap_err().contains("环境配置"));
+    assert!(requests.is_empty());
+}
+
+#[test]
+fn timeout_with_unreadable_appops_does_not_imply_denied() {
+    assert_eq!(
+        vpn_permission(Err("appops timeout".into())),
+        VpnPermission::Unknown
+    );
+    assert_eq!(
+        vpn_permission(Ok(b"Uid mode: ACTIVATE_VPN: allow".to_vec())),
+        VpnPermission::Allowed
+    );
+    for reply in [
+        "ACTIVATE_VPN: disallow",
+        "unknown: allow",
+        "",
+        "No operations.",
+    ] {
+        assert_eq!(
+            vpn_permission(Ok(reply.as_bytes().to_vec())),
+            VpnPermission::Unknown
+        );
+    }
+    let (result, _, _) = fake(Scenario {
+        never_active: true,
+        vpn_unknown: true,
+        ..Default::default()
+    });
+    let error = result.unwrap_err();
+    assert!(error.contains("无法确认 VPN 授权状态"));
+    assert!(!error.contains("请在设备上允许"));
+}

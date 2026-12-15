@@ -1,6 +1,9 @@
-use crate::sync_util::MutexExt;
 use crate::platform::adb_executable_name;
+use crate::sync_util::MutexExt;
+use std::path::Path;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::Manager;
 
 mod display;
@@ -10,6 +13,166 @@ pub(crate) const BLUESTACKS_SERIAL: &str = "127.0.0.1:5555";
 
 pub(crate) use crate::platform::external_command as adb_command;
 
+struct ScreenSize {
+    serial: String,
+    display_id: u32,
+    size: (u32, u32),
+}
+
+#[derive(Default)]
+pub(crate) struct Emulators {
+    pub ld: Vec<crate::platform::ldplayer::Instance>,
+    pub mumu: Vec<(i32, String)>,
+}
+
+impl Emulators {
+    pub(crate) fn probe(path: &Path, root: Option<&Path>) -> Self {
+        if !crate::platform::supports_emulator_selection() {
+            return Self::default();
+        }
+        let (ld, mumu) = std::thread::scope(|scope| {
+            let ld = scope.spawn(crate::platform::ldplayer::running_instances);
+            let mumu = crate::platform::running_mumu_endpoints(root);
+            (ld.join().unwrap_or_default(), mumu)
+        });
+        let endpoints: std::collections::BTreeSet<_> = ld
+            .iter()
+            .map(|i| i.endpoint.as_str())
+            .chain(mumu.iter().map(|(_, s)| s.as_str()))
+            .collect();
+        std::thread::scope(|scope| {
+            for endpoint in endpoints {
+                scope.spawn(move || Adb::connect_serial(path, endpoint));
+            }
+        });
+        Self { ld, mumu }
+    }
+
+    pub(crate) fn label(
+        &self,
+        device: &AdbDevice,
+        selected_mumu: bool,
+    ) -> (&'static str, Option<String>) {
+        let serial = &device.serial;
+        if let Some((i, _)) = self.mumu.iter().find(|(_, s)| s == serial) {
+            return ("mumu", Some(format!("MuMu · 实例 {i}")));
+        }
+        let desc = device.description.to_ascii_lowercase();
+        if selected_mumu || desc.contains("mumu") {
+            return ("mumu", Some("MuMu".into()));
+        }
+        if desc.contains("bluestacks") {
+            return ("bluestacks", Some("BlueStacks".into()));
+        }
+        if let Some(i) = self
+            .ld
+            .iter()
+            .find(|i| &i.emulator == serial || &i.endpoint == serial)
+        {
+            return ("ldplayer", Some(format!("雷电 · 实例 {}", i.index)));
+        }
+        if desc.contains("ldplayer") || desc.contains("leidian") {
+            return ("ldplayer", Some("雷电".into()));
+        }
+        if serial == BLUESTACKS_SERIAL {
+            return ("bluestacks", Some("BlueStacks".into()));
+        }
+        ("other", None)
+    }
+}
+
+fn unique_boot_devices(
+    devices: Vec<AdbDevice>,
+    selected: Option<&str>,
+    ids: Vec<Option<String>>,
+) -> Vec<AdbDevice> {
+    let mut unique = Vec::<AdbDevice>::new();
+    let mut seen = std::collections::HashMap::<String, usize>::new();
+    let priority = |d: &AdbDevice| {
+        (
+            Some(d.serial.as_str()) == selected,
+            d.serial.starts_with("emulator-"),
+        )
+    };
+    for (device, id) in devices.into_iter().zip(ids) {
+        if let Some(id) = id {
+            let i = *seen.entry(id).or_insert(unique.len());
+            if i < unique.len() {
+                if priority(&device) > priority(&unique[i]) {
+                    unique[i] = device;
+                }
+                continue;
+            }
+        }
+        unique.push(device);
+    }
+    unique
+}
+
+/// Retry one transient failure without extending a device scan indefinitely.
+fn probe_boot_id(mut read: impl FnMut() -> Option<String>) -> Option<String> {
+    (0..2).find_map(|_| crate::platform::boot_id(&read()?))
+}
+
+pub(crate) fn device_boot_id(path: &Path, serial: &str) -> Option<String> {
+    probe_boot_id(|| {
+        let output = crate::platform::output_with_timeout(
+            adb_command(path).args([
+                "-s",
+                serial,
+                "shell",
+                "cat",
+                "/proc/sys/kernel/random/boot_id",
+            ]),
+            Duration::from_millis(650),
+        )
+        .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    })
+}
+
+#[test]
+fn boot_id_retries_only_an_unconfirmed_read() {
+    let valid = "c63a9905-b9a5-4750-aa04-42c73939b5e2";
+    for (replies, result, count) in [
+        ([Some(valid), None], Some(valid), 1),
+        ([None, Some(valid)], Some(valid), 2),
+        ([Some("garbage"), None], None, 2),
+    ] {
+        let mut calls = 0;
+        let id = probe_boot_id(|| {
+            calls += 1;
+            replies[calls - 1].map(str::to_owned)
+        });
+        assert_eq!(id.as_deref(), result);
+        assert_eq!(calls, count);
+    }
+}
+
+pub(crate) fn deduplicate_devices(
+    path: &Path,
+    devices: Vec<AdbDevice>,
+    selected: Option<&str>,
+) -> Vec<AdbDevice> {
+    if devices.len() < 2 {
+        return devices;
+    }
+    let ids = std::thread::scope(|scope| {
+        let reads: Vec<_> = devices
+            .iter()
+            .map(|device| scope.spawn(move || device_boot_id(path, &device.serial)))
+            .collect();
+        reads
+            .into_iter()
+            .map(|r| r.join().unwrap_or_default())
+            .collect()
+    });
+    unique_boot_devices(devices, selected, ids)
+}
+
 #[derive(Clone)]
 pub struct Adb {
     adb_path: PathBuf,
@@ -17,6 +180,7 @@ pub struct Adb {
     selected_serial: Option<String>,
     display_id: u32,
     is_mumu: bool,
+    size_cache: Arc<Mutex<Option<ScreenSize>>>,
     mumu_lookup: std::sync::Arc<std::sync::Mutex<()>>,
     emulator_selection:
         std::sync::Arc<std::sync::Mutex<crate::commands::emulator::EmulatorSettings>>,
@@ -100,6 +264,7 @@ impl Adb {
             selected_serial: None,
             display_id: 0,
             is_mumu: false,
+            size_cache: Default::default(),
             mumu_lookup: Default::default(),
             emulator_selection: Default::default(),
         }
@@ -117,6 +282,7 @@ impl Adb {
             selected_serial: None,
             display_id: 0,
             is_mumu: false,
+            size_cache: Default::default(),
             mumu_lookup: app.state::<crate::platform::MuMuLookupState>().0.clone(),
             emulator_selection: app
                 .state::<crate::commands::emulator::EmulatorSelectionState>()
@@ -132,6 +298,7 @@ impl Adb {
             selected_serial,
             display_id: 0,
             is_mumu: false,
+            size_cache: Default::default(),
             mumu_lookup: app.state::<crate::platform::MuMuLookupState>().0.clone(),
             emulator_selection: app
                 .state::<crate::commands::emulator::EmulatorSelectionState>()
@@ -209,12 +376,8 @@ impl Adb {
             }
             mode => {
                 let root = if mode == crate::commands::emulator::EmulatorMode::Mumu {
-                    Some(
-                        selection
-                            .selected_path
-                            .as_deref()
-                            .ok_or("请选择 MuMu 安装路径")?,
-                    )
+                    // A missing path matters only after dumpsys identifies MuMu.
+                    Some(selection.selected_path.as_deref().unwrap_or(Path::new("")))
                 } else {
                     None
                 };
@@ -324,12 +487,6 @@ impl Adb {
             }
             return Err(format!("所选 ADB 设备不在线：{serial}"));
         }
-        if devices
-            .iter()
-            .any(|device| device.serial == BLUESTACKS_SERIAL)
-        {
-            return Ok(Some(BLUESTACKS_SERIAL.to_string()));
-        }
         if devices.len() == 1 {
             return Ok(Some(devices[0].serial.clone()));
         }
@@ -341,10 +498,7 @@ impl Adb {
     }
 
     pub(crate) fn connect_bluestacks(adb_path: &std::path::Path) {
-        adb_command(adb_path)
-            .args(["connect", BLUESTACKS_SERIAL])
-            .output()
-            .ok();
+        Self::connect_serial(adb_path, BLUESTACKS_SERIAL);
     }
 
     pub(crate) fn connect_serial(adb_path: &std::path::Path, serial: &str) {
@@ -352,10 +506,10 @@ impl Adb {
         if !Self::is_tcp_serial(serial) {
             return;
         }
-        adb_command(adb_path)
-            .args(["connect", serial])
-            .output()
-            .ok();
+        let _ = crate::platform::output_with_timeout(
+            adb_command(adb_path).args(["connect", serial]),
+            Duration::from_millis(1100),
+        );
     }
 
     pub(crate) fn is_tcp_serial(serial: &str) -> bool {
@@ -418,16 +572,50 @@ impl Adb {
     /// Detect and connect to a device. Must be called before other operations.
     pub fn connect(&mut self) -> Result<(), String> {
         self.is_mumu = false;
+        self.device = None;
+        *self.size_cache.lock_or_recover() = None;
+        if self.selected_serial.is_none() {
+            let root = self
+                .emulator_selection
+                .lock_or_recover()
+                .selected_path
+                .clone();
+            Emulators::probe(&self.adb_path, root.as_deref());
+        }
         Self::connect_preferred_serial(&self.adb_path, self.selected_serial.as_deref());
 
-        let output = adb_command(&self.adb_path)
-            .arg("devices")
-            .arg("-l")
-            .output()
+        let scan = || -> Result<Vec<AdbDevice>, String> {
+            let output = crate::platform::output_with_timeout(
+                adb_command(&self.adb_path).args(["devices", "-l"]),
+                Duration::from_secs(5),
+            )
             .map_err(|e| format!("failed to run adb: {e}"))?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let devices = Self::ready_devices_from_output(&stdout);
+            if !output.status.success() {
+                return Err(format!(
+                    "ADB 设备扫描失败：{}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+            Ok(Self::ready_devices_from_output(&String::from_utf8_lossy(
+                &output.stdout,
+            )))
+        };
+        let mut devices = scan()?;
+        if let Some(serial) = self.selected_serial.as_ref() {
+            if !devices.iter().any(|d| d.serial == *serial) {
+                let root = self
+                    .emulator_selection
+                    .lock_or_recover()
+                    .selected_path
+                    .clone();
+                let detected = Emulators::probe(&self.adb_path, root.as_deref());
+                if !detected.ld.is_empty() || !detected.mumu.is_empty() {
+                    devices = scan()?;
+                }
+            }
+        } else {
+            devices = deduplicate_devices(&self.adb_path, devices, None);
+        }
         self.device = Self::select_ready_serial(&devices, self.selected_serial.as_deref())?;
 
         if self.device.is_some() {
@@ -438,15 +626,36 @@ impl Adb {
         }
     }
 
-    /// Kept as a fallback for environments where scrcpy reports odd dimensions.
-    #[allow(dead_code)]
+    /// Navigation may observe hundreds of frames on the same Android display.
+    pub fn cached_screen_size(&self) -> Option<(u32, u32)> {
+        let serial = self.serial()?;
+        let mut cache = self.size_cache.lock_or_recover();
+        if let Some(entry) = cache
+            .as_ref()
+            .filter(|c| c.serial == serial && c.display_id == self.display_id)
+        {
+            return Some(entry.size);
+        }
+        let size = self.screen_size()?;
+        *cache = Some(ScreenSize {
+            serial: serial.into(),
+            display_id: self.display_id,
+            size,
+        });
+        Some(size)
+    }
+
     pub fn screen_size(&self) -> Option<(u32, u32)> {
         let mut args = self.base_args();
         args.extend(["shell".into(), "wm".into(), "size".into()]);
         if self.display_id != 0 {
             args.extend(["-d".into(), self.display_id.to_string()]);
         }
-        let output = adb_command(&self.adb_path).args(&args).output().ok()?;
+        let output = crate::platform::output_with_timeout(
+            adb_command(&self.adb_path).args(&args),
+            Duration::from_secs(2),
+        )
+        .ok()?;
         if !output.status.success() {
             return None;
         }

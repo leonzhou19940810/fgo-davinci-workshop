@@ -530,7 +530,7 @@ const isMain =
   process.argv[1] &&
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
-if (isMain) {
+export function runCli(checkImplementation) {
   try {
     const { checkRange, allowUntracked } = parseCliArgs(process.argv.slice(2));
     const result = runInvariantCheck({
@@ -541,7 +541,8 @@ if (isMain) {
     for (const warn of result.warnings) {
       console.warn(`[WARN] ${warn}`);
     }
-    if (!result.ok) {
+    result.errors.push(...checkImplementation(defaultRepoRoot));
+    if (result.errors.length) {
       console.error(`Bug-invariant check FAILED (${result.errors.length} issue(s)):`);
       for (const err of result.errors) {
         console.error(`  - ${err}`);
@@ -555,4 +556,9 @@ if (isMain) {
     console.error(`Bug-invariant check ERROR: ${err.message}`);
     process.exit(1);
   }
+}
+
+if (isMain) {
+  const { checkImplementation } = await import("../check-fix-invariants.mjs");
+  runCli(checkImplementation);
 }

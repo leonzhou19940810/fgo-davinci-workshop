@@ -2,6 +2,7 @@
 //! for each app). SurfaceFlinger's physical display IDs are a different space.
 
 use super::{adb_command, Adb};
+use crate::sync_util::MutexExt;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -52,7 +53,9 @@ impl Adb {
     }
 
     pub(crate) fn reset_display_size(&self) -> Result<(), String> {
-        self.wm_size_output(true).map(|_| ())
+        self.wm_size_output(true)?;
+        *self.size_cache.lock_or_recover() = None;
+        Ok(())
     }
 
     fn wm_size_output(&self, reset: bool) -> Result<String, String> {
@@ -224,6 +227,7 @@ esac
             selected_serial: None,
             display_id: 0,
             is_mumu: false,
+            size_cache: Default::default(),
             mumu_lookup: Default::default(),
             emulator_selection: Default::default(),
         };
@@ -274,6 +278,7 @@ esac
             selected_serial: None,
             display_id: 2,
             is_mumu: false,
+            size_cache: Default::default(),
             mumu_lookup: Default::default(),
             emulator_selection: Default::default(),
         };

@@ -68,6 +68,27 @@ pub(crate) fn create_json_atomic(
     }
 }
 
+/// A destination may be a hard link. Publish a fresh inode with an atomic
+/// same-directory replacement (NamedTempFile::persist uses replace-existing on Windows).
+pub(crate) fn staged_output(target: &Path) -> io::Result<tempfile::NamedTempFile> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    tempfile::NamedTempFile::new_in(parent)
+}
+
+pub(crate) fn copy_file_atomic(source: &Path, target: &Path) -> io::Result<u64> {
+    let mut input = fs::File::open(source)?;
+    let mut staged = staged_output(target)?;
+    let bytes = io::copy(&mut input, &mut staged)?;
+    staged
+        .as_file()
+        .set_permissions(input.metadata()?.permissions())?;
+    staged.persist(target).map_err(|e| e.error)?;
+    Ok(bytes)
+}
+
 fn stage_bytes(path: &Path, bytes: &[u8], label: &str) -> Result<tempfile::NamedTempFile, String> {
     let parent = path
         .parent()

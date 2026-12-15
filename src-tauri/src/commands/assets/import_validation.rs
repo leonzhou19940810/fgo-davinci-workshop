@@ -29,8 +29,8 @@ pub(super) fn stage_verified_archive(
 ) -> Result<VerifiedManualRelease, String> {
     ensure_asset_import_not_cancelled(cancel)?;
     let mut input = fs::File::open(source).map_err(|e| format!("无法打开素材压缩包: {e}"))?;
-    let mut output =
-        fs::File::create(snapshot).map_err(|e| format!("创建素材校验临时文件失败: {e}"))?;
+    let mut output = crate::storage::staged_output(snapshot)
+        .map_err(|e| format!("创建素材校验临时文件失败: {e}"))?;
     let mut hasher = Sha256::new();
     let mut size = 0_u64;
     let mut buffer = [0_u8; 64 * 1024];
@@ -51,6 +51,9 @@ pub(super) fn stage_verified_archive(
     output
         .flush()
         .map_err(|e| format!("暂存素材压缩包失败: {e}"))?;
+    output
+        .persist(snapshot)
+        .map_err(|e| format!("保存素材校验临时文件失败: {e}"))?;
     let actual = format!("{:x}", hasher.finalize());
     if let Some(base) = manifest
         .bases

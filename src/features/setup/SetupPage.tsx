@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Box, Button, Flex, Spinner, Text } from "@radix-ui/themes";
+import { ResourceStorageSettings } from "../settings/ResourceStorageSettings";
 import { AssetBundleButton } from "../settings/AssetBundleButton";
 import { RuntimeBundleButton } from "../settings/RuntimeBundleButton";
 import { invoke } from "../../tauri";
@@ -34,6 +35,7 @@ export function ResourceManagementPanel({
   const [checking, setChecking] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [runtimeBusy, setRuntimeBusy] = useState(false);
+  const [moving, setMoving] = useState(false);
   const [assetsBusy, setAssetsBusy] = useState(false);
 
   const refresh = useCallback(async () => {
@@ -74,7 +76,15 @@ export function ResourceManagementPanel({
   const runtimeReady = runtimeStatus?.installed ?? false;
   const assetsReady = assetStatus?.installed ?? false;
   const resourceBusy = runtimeBusy || assetsBusy;
-  const exitBlocked = checking || resourceBusy;
+  const exitBlocked = checking || resourceBusy || moving;
+  const storage = (
+    <ResourceStorageSettings
+      disabled={checking || resourceBusy}
+      moving={moving}
+      onMoving={setMoving}
+      onChanged={refresh}
+    />
+  );
 
   useEffect(() => {
     onExitBlockedChange?.(exitBlocked);
@@ -105,13 +115,14 @@ export function ResourceManagementPanel({
     return (
       <Flex direction="column" className="settings-section-panel settings-basic settings-resources">
         <Flex direction="column" className="recognition-setting-block">
-          <RuntimeBundleButton
+          {storage}
+          <RuntimeBundleButton storageBusy={moving}
             layout="settings"
             status={runtimeStatus}
             onInstalled={refresh}
             onBusyChange={setRuntimeBusy}
           />
-          <AssetBundleButton
+          <AssetBundleButton storageBusy={moving}
             layout="settings"
             status={assetStatus}
             onImported={refresh}
@@ -149,6 +160,7 @@ export function ResourceManagementPanel({
         )}
       </Flex>
       {statusFeedback}
+      {storage}
       <Box className={`setup-requirement ${runtimeReady ? "ready" : "missing"}`}>
         <Text size="3" weight="bold">
           CV 运行时
@@ -156,7 +168,7 @@ export function ResourceManagementPanel({
         <Text size="2" color="gray">
           {runtimeReady ? "CV 运行时已安装" : "需要安装 CV 运行时"}
         </Text>
-        <RuntimeBundleButton
+        <RuntimeBundleButton storageBusy={moving}
           status={runtimeStatus}
           onInstalled={refresh}
           onBusyChange={setRuntimeBusy}
@@ -176,7 +188,7 @@ export function ResourceManagementPanel({
               ? `需要更新素材包 v${assetStatus.currentVersion} → v${assetStatus.targetVersion}`
               : "需要下载包含 assets/servants 和 assets/ces 的素材包"}
         </Text>
-        <AssetBundleButton
+        <AssetBundleButton storageBusy={moving}
           status={assetStatus}
           onImported={refresh}
           onBusyChange={setAssetsBusy}

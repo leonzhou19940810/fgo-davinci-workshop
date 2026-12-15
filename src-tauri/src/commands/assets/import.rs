@@ -82,7 +82,8 @@ fn extract_zip_archive_inner(
         if let Some(parent) = output.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
         }
-        let mut out = fs::File::create(&output).map_err(|e| format!("写入解压文件失败: {e}"))?;
+        let mut out =
+            crate::storage::staged_output(&output).map_err(|e| format!("写入解压文件失败: {e}"))?;
         let mut buffer = [0_u8; 64 * 1024];
         loop {
             if let Some(cancel) = cancel {
@@ -98,6 +99,8 @@ fn extract_zip_archive_inner(
                 .map_err(|e| format!("解压文件失败: {e}"))?;
         }
         out.flush().map_err(|e| format!("写入解压文件失败: {e}"))?;
+        out.persist(&output)
+            .map_err(|e| format!("替换解压文件失败: {e}"))?;
     }
 
     Ok(())
@@ -133,7 +136,7 @@ fn copy_asset_tree(source: &Path, destination: &Path) -> Result<FileCopyStats, S
             if let Some(parent) = destination_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("创建素材目录失败: {e}"))?;
             }
-            let bytes = fs::copy(&source_path, &destination_path)
+            let bytes = crate::storage::copy_file_atomic(&source_path, &destination_path)
                 .map_err(|e| format!("复制素材文件失败: {e}"))?;
             stats += FileCopyStats { files: 1, bytes };
         }
@@ -378,13 +381,13 @@ pub(crate) async fn import_asset_bundle(
     if zip_paths.iter().any(|path| !path.is_file()) {
         return Err("选择的压缩包不存在".to_string());
     }
-    let assets_root = app_assets_dir(&app);
     let manifest = assets_app_manifest(&app)?.manual_import;
     let lease = ProfileWork::reserve(&app, Resource::Assets)?;
     let cancel_state = cancel_state.inner().clone();
     cancel_state.assets.store(false, Ordering::Relaxed);
     tauri::async_runtime::spawn_blocking(move || {
         let _lease = lease;
+        let assets_root = crate::commands::resource_storage::writable_tree(&app, "assets")?;
         let result = import_asset_bundles_from_zip_paths(
             &zip_paths,
             &assets_root,
@@ -402,6 +405,24 @@ pub(crate) async fn import_asset_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_asset_tree_replaces_a_hard_link_without_mutating_its_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let dest = tmp.path().join("assets");
+        for root in [&source, &dest] {
+            fs::create_dir_all(root.join("icons")).unwrap();
+        }
+        let outside = tmp.path().join("user.txt");
+        fs::write(&outside, b"keep").unwrap();
+        let target = dest.join("icons/item.png");
+        fs::hard_link(&outside, &target).unwrap();
+        fs::write(source.join("icons/item.png"), b"new image").unwrap();
+        assert_eq!(copy_asset_tree(&source, &dest).unwrap().bytes, 9);
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+        assert_eq!(fs::read(&target).unwrap(), b"new image");
+    }
 
     #[test]
     fn events_are_installed_merged_and_replaced() {

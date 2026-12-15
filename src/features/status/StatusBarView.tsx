@@ -38,6 +38,7 @@ export function StatusBarView({
   handleManualAddDevice,
   handleManualDeviceOpenChange,
   handleResetAdb,
+  maintainAdb,
   handleSelectDevice,
   handleServerChange,
   handleThemeToggle,
@@ -148,6 +149,15 @@ export function StatusBarView({
             </Flex>
           </Flex>
 
+          {status.hint && <Text as="p" size="2" color="orange" mb="2">{status.hint}</Text>}
+          <Flex gap="2" wrap="wrap" mb="3">
+            <Button size="1" color="gray" variant="soft"
+              disabled={runnerRunning || resettingAdb || deviceScanState === "loading" || selectingSerial != null}
+              onClick={() => void maintainAdb("clear_selected_adb_device")}>清除设备选择</Button>
+            <Button size="1" variant="soft"
+              disabled={runnerRunning || resettingAdb || deviceScanState === "loading" || selectingSerial != null}
+              onClick={() => void maintainAdb("restart_adb_server")}>重启 ADB 服务</Button>
+          </Flex>
           {deviceScanState === "loading" && (
             <Flex direction="column" align="center" justify="center" gap="3" className="adb-device-dialog-state">
               <Spinner size="3" />
@@ -187,9 +197,10 @@ export function StatusBarView({
                     onClick={() => handleSelectDevice(device.serial)}
                   >
                     <span className="adb-device-preview">
-                      <img src={convertFileSrc(device.previewPath)} alt={`${device.serial} 截图`} />
+                      {device.previewPath ? <img src={convertFileSrc(device.previewPath)} alt={`${device.serial} 截图`} /> : <DesktopIcon />}
                     </span>
                     <span className="adb-device-meta">
+                      {device.emulatorLabel && <Text size="2" weight="bold">{device.emulatorLabel}</Text>}
                       <span className="adb-device-serial">{device.serial}</span>
                       {device.description && (
                         <span className="adb-device-description">{device.description}</span>
@@ -486,6 +497,14 @@ export function StatusBarView({
               </DropdownMenu.RadioGroup>
             </DropdownMenu.Content>
           </DropdownMenu.Root>
+          {status.issue ? (
+            <Button type="button" size="1" variant="soft" color="orange" title={status.hint ?? undefined}
+              onClick={() => { setDeviceDialogOpen(true); refreshDevicePreviews(); }}>
+              {status.issue === "selected_offline" ? "原设备离线 · 点击切换"
+                : status.issue === "multiple_devices" ? `检测到 ${status.availableCount} 台设备 · 点击选择`
+                : status.issue === "ldplayer_adb_disabled" ? "雷电需开启 ADB" : "点击选择设备"}
+            </Button>
+          ) : (
           <Popover.Root>
             <Popover.Trigger>
               <Button type="button" size="1" variant="solid" color="gray" className="status-trigger">
@@ -556,6 +575,7 @@ export function StatusBarView({
               </Flex>
             </Popover.Content>
           </Popover.Root>
+          )}
         </Flex>
       </Flex>
     </>

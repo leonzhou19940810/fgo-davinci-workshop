@@ -2,6 +2,51 @@
 
 use super::*;
 
+/// Preserve the chosen first card, every NP slot and the winning rule.
+/// For each ordinary card, try a different known formation member first.
+/// A swap with a later card must satisfy that later slot as well.
+pub(super) fn prefer_alternating_cards(
+    picks: &mut [AdvancedPickCandidate],
+    candidates: &[AdvancedPickCandidate],
+    valid: impl Fn(&[&AdvancedPickCandidate]) -> bool,
+) {
+    for pos in 1..picks.len() {
+        let Some(previous) = picks[pos - 1].servant_index else {
+            continue;
+        };
+        if picks[pos].is_np || picks[pos].servant_index.is_some_and(|i| i != previous) {
+            continue;
+        }
+        for candidate in candidates {
+            let Pick::Card { slot, .. } = candidate.pick else {
+                continue;
+            };
+            if !candidate.servant_index.is_some_and(|i| i != previous) {
+                continue;
+            }
+            let used = picks
+                .iter()
+                .position(|c| matches!(c.pick, Pick::Card { slot: s, .. } if s == slot));
+            if used.is_some_and(|i| i <= pos) {
+                continue;
+            }
+            let mut proposed: Vec<_> = picks.iter().collect();
+            proposed[pos] = candidate;
+            if let Some(later) = used {
+                proposed[later] = &picks[pos];
+            }
+            if valid(&proposed) {
+                if let Some(later) = used {
+                    picks.swap(pos, later);
+                } else {
+                    picks[pos] = candidate.clone();
+                }
+                break;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn choose_ordinary_advanced_picks(
     cards: &[CommandCardMatch],
@@ -71,27 +116,35 @@ pub(crate) fn choose_ordinary_advanced_picks_with_crit(
     candidates.sort_by_key(|candidate| candidate.original_order);
 
     for (name, rule) in ordinary_advanced_rules(strategy, members) {
-        let picks = choose_with_grand_rules(&candidates, &[], vec![rule]);
+        let picks = choose_with_grand_rules(
+            &candidates,
+            &[],
+            vec![rule],
+            strategy.avoid_adjacent_same_servant,
+        );
         if !picks.is_empty() {
             return (picks, Some(name));
         }
     }
 
-    let mut fallback: Vec<&CommandCardMatch> =
-        cards.iter().filter(|card| !card.is_stunned).collect();
-    fallback.sort_by_key(|card| {
-        command_card_preference_order(card, cards, prefer_higher_critical_chance)
-    });
+    let mut fallback: Vec<_> = candidates
+        .iter()
+        .filter(|c| !c.is_np)
+        .take(3)
+        .cloned()
+        .collect();
+    if strategy.avoid_adjacent_same_servant {
+        prefer_alternating_cards(&mut fallback, &candidates, |_| true);
+    }
     (
         fallback
             .into_iter()
-            .take(3)
-            .map(|card| Pick::Card {
-                slot: card.slot,
-                point: Point::new(card.x, card.y),
-                servant_id: card.servant_id,
-                suit: card.suit.clone(),
-                from_priority: Some("高级模式默认补位".into()),
+            .map(|candidate| {
+                let mut pick = candidate.pick;
+                if let Pick::Card { from_priority, .. } = &mut pick {
+                    *from_priority = Some("高级模式默认补位".into());
+                }
+                pick
             })
             .collect(),
         None,
@@ -229,7 +282,7 @@ pub(crate) fn choose_advanced_auto_picks_with_crit(
     candidates.sort_by_key(|candidate| candidate.original_order);
 
     if candidates.len() <= 3 {
-        let mut selected = candidates;
+        let mut selected = candidates.clone();
         if grand_servants.is_empty() {
             sort_advanced_picks(scene, &mut selected);
         } else {
@@ -247,6 +300,9 @@ pub(crate) fn choose_advanced_auto_picks_with_crit(
             } else {
                 sort_grand_picks(&mut selected, None, grand_servants);
             }
+        }
+        if grand_card_strategy.avoid_adjacent_same_servant {
+            prefer_alternating_cards(&mut selected, &candidates, |_| true);
         }
         return append_unavailable_card_fallbacks(
             selected
@@ -285,6 +341,9 @@ pub(crate) fn choose_advanced_auto_picks_with_crit(
         }
     }
     sort_advanced_picks(scene, &mut best);
+    if grand_card_strategy.avoid_adjacent_same_servant {
+        prefer_alternating_cards(&mut best, &candidates, |_| true);
+    }
     best.into_iter().map(|candidate| candidate.pick).collect()
 }
 

@@ -44,3 +44,15 @@ export interface AssetDownloadInstallResult {
   craftEssenceFiles: number;
   installDir: string;
 }
+
+export interface ResourceStorageInfo {
+  effectiveRoot: string;
+  defaultRoot: string;
+  isCustom: boolean;
+  installDir: string | null;
+  assetsBytes: number;
+  runtimeBytes: number;
+  warning?: string | null;
+}
+
+export type ResourceStorageMode = "default" | "installDir" | "custom";

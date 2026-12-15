@@ -297,7 +297,7 @@ impl CnMenuSession {
         let mut cv = super::cn_nav::CnSidecarGuard::acquire(app, &device, &cancel)?;
         let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let frame = temp.path().join("enhancement.png");
-        super::cn_nav::observe_with_recovery(
+        super::cn_nav::observe_file_with_recovery(
             app,
             &mut cv,
             &device,

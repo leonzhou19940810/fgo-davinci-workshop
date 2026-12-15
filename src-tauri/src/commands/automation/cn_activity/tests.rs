@@ -1,5 +1,27 @@
 use super::*;
 #[test]
+fn recovery_clears_only_a_pending_ingress_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("activity-entry.json");
+    clear_ingress_receipt(&path, None).unwrap();
+    assert!(!path.exists());
+    let receipt = Receipt {
+        quest_id: 1,
+        serial: "old".into(),
+        sent: Sent::Confirmation,
+        ap: Some(40),
+        storm_pods: Some(1),
+    };
+    write_json_atomic(&path, &Some(receipt), "test").unwrap();
+    let prior: Option<Receipt> = read_json_or_default(&path, "test").unwrap();
+    assert!(prior.is_some());
+    clear_ingress_receipt(&path, prior).unwrap();
+    assert!(read_json_or_default::<Option<Receipt>>(&path, "test")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn actual_caster_selector_ocr_alias_only_matches_the_selected_center_class() {
     let parsed: crate::screen::OcrRegionResult = serde_json::from_str(include_str!(
         "../fixtures/activity/grand-caster-selector.json"
@@ -669,7 +691,7 @@ fn cost_records_confirm_point_and_fast_confirm_guard_enforces_exact_fresh_match(
         &q,
         true,
         false,
-        now + Duration::from_secs(4),
+        now + Duration::from_secs(9),
     ));
     let mut wrong_ap = q.clone();
     wrong_ap.ap = 20;
@@ -1648,7 +1670,7 @@ mod prop_tests {
     }
 
     #[test]
-    fn fast_confirm_expires_when_recovery_exceeds_three_seconds() {
+    fn fast_confirm_accepts_slow_ocr_but_expires_after_eight_seconds() {
         let q = quest("grand");
         let t0 = Instant::now();
         let verified = runtime::VerifiedConfirm {
@@ -1662,16 +1684,16 @@ mod prop_tests {
             &q,
             true,
             false,
-            t0 + Duration::from_secs(2)
+            t0 + Duration::from_secs(8)
         ));
-        // If sidecar recovery takes longer than 3s, fast-confirm must refuse to
+        // If sidecar recovery takes longer than 8s, fast-confirm must refuse to
         // issue any click and force full loop re-verification.
         assert!(!runtime::can_fast_confirm(
             verified,
             &q,
             true,
             false,
-            t0 + Duration::from_secs(4)
+            t0 + Duration::from_millis(8001)
         ));
     }
 

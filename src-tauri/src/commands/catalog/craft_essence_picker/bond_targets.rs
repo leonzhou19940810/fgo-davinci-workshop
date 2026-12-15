@@ -233,7 +233,6 @@ mod tests {
     #[ignore = "requires an installed Mash assets directory"]
     fn installed_cn_pack_matches_actual_servants() {
         let root = PathBuf::from(std::env::var_os("MASH_TEST_ASSET_ROOT").unwrap());
-        crate::commands::catalog::initialize_catalogs(root.clone());
         let dir = root.join("ces");
         for (id, expected, excluded) in [(2052, 2, 6), (2437, 22, 6), (2437, 3, 6)] {
             let result = load_targets(Some(&dir), Server::Cn, id, false).unwrap();

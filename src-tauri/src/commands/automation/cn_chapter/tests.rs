@@ -2638,3 +2638,11 @@ fn probed_card_reuse_rejects_changed_position_price_and_unknown_price() {
         assert!(!same_zero_ap_card(point, row));
     }
 }
+
+#[test]
+fn imaginary_voyage_alias_resolves_both_archive_and_legacy_chapter() {
+    assert_eq!(archive_for("幻想急航", ""), Some(ARCHIVE_MAIN_INTERLUDE));
+    let banner = [fragment("虚数大海战 幻想急航 ～上浮吧鹦鹉螺号～")];
+    assert!(pick_uncompleted_main_interlude_banner(&banner).is_some());
+    assert!(banner_match(&[fragment("幻想急航")], "凹型虚数怪理", "幻想海沟").is_some());
+}

@@ -833,12 +833,20 @@ def _ocr_region(
             "error": "RapidOCR not available",
         }
 
-    scale = max(1.0, float(scale))
-    ocr_crop = (
-        cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        if scale > 1.0
-        else crop
-    )
+    # Cap the requested output, including magnification of sub-1280 ROIs.
+    scale = min(max(1.0, float(scale)), 1280.0 / max(rw, rh))
+    target = (max(1, round(rw * scale)), max(1, round(rh * scale)))
+    if scale < 1:
+        ocr_crop = cv2.resize(crop, target, interpolation=cv2.INTER_AREA)
+    elif scale > 1:
+        # Preserve thin Roman strokes on low-resolution dialogs. Small line
+        # rereads retain cubic 2x; slight enlargement needs no sharpening.
+        interpolation = cv2.INTER_CUBIC
+        if max(rw, rh) > 640:
+            interpolation = cv2.INTER_LANCZOS4 if scale >= 1.5 and rh * 3 > rw else cv2.INTER_LINEAR
+        ocr_crop = cv2.resize(crop, target, interpolation=interpolation)
+    else:
+        ocr_crop = crop
     raw, _ = ocr(ocr_crop) if min_score is None else ocr(ocr_crop, text_score=min_score)
     if not raw:
         return {"fragments": [], "fullText": ""}
@@ -846,7 +854,10 @@ def _ocr_region(
     fragments: list[dict] = []
     texts: list[str] = []
     for box, text, conf in raw:
-        pts = np.asarray(box, dtype=np.float32) / scale
+        pts = np.asarray(box, dtype=np.float32) * np.array(
+            [rw / target[0], rh / target[1]], dtype=np.float32
+        )
+        np.clip(pts, [0, 0], [rw, rh], out=pts)
         pts += np.array([rx, ry], dtype=np.float32)
         norm_region = _poly_to_norm_rect(pts, w, h)
         text_str = str(text).strip()
@@ -1020,6 +1031,35 @@ def _read_cached_image(image_path: str) -> Optional[np.ndarray]:
     return img.copy()
 
 
+_frozen_snapshot: Optional[tuple[np.ndarray, dict]] = None
+
+
+def _clear_frozen_frame() -> dict:
+    global _frozen_snapshot
+    _frozen_snapshot = None
+    return {"ok": True}
+
+
+def _freeze_stream_frame(cmd: dict) -> dict:
+    global _frozen_snapshot
+    _clear_frozen_frame()
+    dead = {"ok": False, "streamAlive": False, "error": "scrcpy stream is dead"}
+    if stream is None or not stream.is_stream_live():
+        return dead
+    after = int(cmd.get("afterFrameId") or 0)
+    if cmd.get("requireNewer") and not after:
+        _, current = stream.get_latest_snapshot()
+        if current is not None:
+            after = int(current["frameId"])
+    image, meta = stream.wait_for_new_snapshot(after, max(0.0, float(cmd["waitSeconds"])))
+    if not stream.is_stream_live():
+        return dead
+    if image is None or meta is None or int(meta["frameId"]) <= after:
+        return {"ok": False, "streamAlive": True, "error": "no newer frame available yet"}
+    _frozen_snapshot = image, meta
+    return {"ok": True, "streamAlive": True, **meta}
+
+
 def _load_frame(cmd: dict) -> tuple[Optional[np.ndarray], Optional[str]]:
     image_path = cmd.get("imagePath")
     if image_path:
@@ -1028,6 +1068,8 @@ def _load_frame(cmd: dict) -> tuple[Optional[np.ndarray], Optional[str]]:
             return None, f"failed to read image: {image_path}"
         return img, None
 
+    if _frozen_snapshot is not None:
+        return _frozen_snapshot[0], None
     if stream is None:
         return None, "no frame available: stream not started and no imagePath provided"
 
@@ -1097,6 +1139,7 @@ def _stream_retry_allowed(req_id) -> bool:
 
 def _start_stream(cmd: dict) -> dict:
     global stream
+    _clear_frozen_frame()
 
     jar_path = cmd.get("jarPath")
     if not jar_path:
@@ -1158,6 +1201,7 @@ def _scrcpy_touch(cmd: dict) -> dict:
 
 def _stop_stream() -> dict:
     global stream
+    _clear_frozen_frame()
     recognition_diagnostics.reset()
     if stream is None:
         return {"ok": True, "running": False}
@@ -1415,7 +1459,9 @@ def _handle_detect(cmd: dict) -> dict:
     img, err = _load_frame(cmd)
     metadata = None
     if img is not None and cmd.get("diagnostics"):
-        if not cmd.get("imagePath") and stream is not None:
+        if _frozen_snapshot is not None and not cmd.get("imagePath"):
+            img, metadata = _frozen_snapshot
+        elif not cmd.get("imagePath") and stream is not None:
             img, metadata = stream.get_latest_snapshot()
         else:
             metadata = {"source": "image", "width": img.shape[1], "height": img.shape[0]}
@@ -1494,7 +1540,8 @@ def _handle_ocr_region(cmd: dict) -> dict:
         if cmd.get("completeActivityTitles", False):
             from .cn_activity import complete_cost_rows, complete_titles
             result = complete_titles(img, result, _ocr_region, target_title=cmd.get("targetTitle"))
-            result = complete_cost_rows(img, result, _ocr_region)
+            recognize = getattr(_get_ocr(), "text_recognizer", None) if cmd.get("targetTitle") else None
+            result = complete_cost_rows(img, result, _ocr_region, recognize)
         return result
 
     return _with_frame(cmd, _run, {"fragments": [], "fullText": ""})
@@ -1612,6 +1659,8 @@ def _dispatch_command_inner(action: Optional[str], cmd: dict) -> dict:
         "set_server": lambda c: _set_server(str(c.get("server", ""))),
         "set_digit_recognition_mode": lambda c: _set_digit_recognition_mode(str(c.get("mode", ""))),
         "set_sequence_recognition_mode": lambda c: _set_sequence_recognition_mode(str(c.get("mode", ""))),
+        "freeze_stream_frame": _freeze_stream_frame,
+        "clear_frozen_frame": lambda c: _clear_frozen_frame(),
         "start_stream": _start_stream,
         "scrcpy_touch": _scrcpy_touch,
         "stop_stream": lambda c: _stop_stream(),

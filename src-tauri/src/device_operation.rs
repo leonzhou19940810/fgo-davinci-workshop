@@ -38,6 +38,7 @@ pub(crate) enum DeviceOperation {
     Automation(AutomationKind),
     NavigateMenus,
     ResetResolution,
+    MoveResources,
     ResetAdbConnection,
     InstallCaptureCertificate,
     ConfigurePacketCapture,
@@ -61,6 +62,7 @@ impl DeviceOperation {
             Self::Automation(kind) => format!("{}正在运行中，请先停止", kind.label()),
             Self::NavigateMenus => "正在浏览游戏菜单，请稍后重试".into(),
             Self::ResetResolution => "设备分辨率正在重置，请稍后重试".into(),
+            Self::MoveResources => "正在迁移资源，请稍后重试".into(),
             Self::ResetAdbConnection => "ADB 连接正在重置，请稍后重试".into(),
             Self::InstallCaptureCertificate => "抓包证书正在安装，请稍后重试".into(),
             Self::ConfigurePacketCapture => "Reqable 正在配置，请稍后重试".into(),
@@ -118,8 +120,28 @@ impl DeviceOperationCoordinator {
             ..Self::default()
         }
     }
+    pub(crate) fn with_adb_path(mut self, path: std::path::PathBuf) -> Self {
+        if let Some(devices) = &mut self.devices {
+            devices.set_boot_probe(path, crate::adb::device_boot_id);
+        }
+        self
+    }
 
+    /// Test fixtures which explicitly model different physical devices. Tests
+    /// without a probe still exercise the production unknown-identity barrier.
     #[cfg(test)]
+    pub(crate) fn with_distinct_test_devices(mut self) -> Self {
+        self.devices
+            .as_mut()
+            .unwrap()
+            .set_boot_probe("fixture".into(), |_, serial| {
+                use sha2::{Digest, Sha256};
+                let digest = Sha256::digest(serial.as_bytes());
+                Some(Uuid::from_slice(&digest[..16]).unwrap().to_string())
+            });
+        self
+    }
+
     pub(crate) fn reserve_adb_restart(&self) -> Result<AdbRestartLease, String> {
         let local = self.reserve(DeviceOperation::ResetAdbConnection)?;
         let adb_server = self
@@ -322,8 +344,6 @@ pub(crate) struct DeviceOperationLease {
     cancellation: OperationCancellation,
     lease_guard: Option<DeviceLeaseGuard>,
 }
-
-#[cfg(test)]
 pub(crate) struct AdbRestartLease {
     _adb_server: Option<std::fs::File>,
     _local: DeviceOperationLease,
@@ -407,6 +427,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tcp_and_emulator_aliases_compete_for_one_boot_lease_across_profiles() {
+        use uuid::Uuid;
+        let root = tempfile::tempdir().unwrap();
+        let profile = || {
+            let mut owner = DeviceOperationCoordinator::for_profile(root.path(), Uuid::new_v4());
+            owner
+                .devices
+                .as_mut()
+                .unwrap()
+                .set_boot_probe("fixture".into(), |_, serial| match serial {
+                    "127.0.0.1:5555" | "emulator-5554" => {
+                        Some("c63a9905-b9a5-4750-aa04-42c73939b5e2".into())
+                    }
+                    _ => None,
+                });
+            owner
+        };
+        let a = profile();
+        let b = profile();
+        let first = a.reserve(DeviceOperation::StartPacketCapture).unwrap();
+        first.bind_device("127.0.0.1:5555").unwrap();
+        let second = b.reserve(DeviceOperation::NavigateMenus).unwrap();
+        assert!(second.bind_device("emulator-5554").is_err());
+        assert_eq!(
+            first.cancellation().device().as_deref(),
+            Some("127.0.0.1:5555")
+        );
+        drop(first);
+        second.bind_device("emulator-5554").unwrap();
+        let reset = a.reserve(DeviceOperation::ResetAdbConnection).unwrap();
+        assert!(reset.bind_device("127.0.0.1:5555").is_err());
+    }
+
+    #[test]
     fn another_window_invalidates_retreat_without_sharing_ownership() {
         let app_generation = GameOperationGeneration::default();
         let paused = DeviceOperationCoordinator::default();
@@ -431,14 +485,16 @@ mod tests {
         let first = DeviceOperationCoordinator::for_profile(
             root.path(),
             profiles.default_profile().unwrap().id,
-        );
+        )
+        .with_distinct_test_devices();
         let second = DeviceOperationCoordinator::for_profile(
             root.path(),
             profiles
                 .create("国服小号".into(), crate::Server::Cn)
                 .unwrap()
                 .id,
-        );
+        )
+        .with_distinct_test_devices();
         let start = first.reserve(DeviceOperation::StartPacketCapture).unwrap();
         start.bind_device("device-a").unwrap();
         let session = start.begin_capture_session().unwrap();
@@ -687,14 +743,16 @@ mod tests {
         let first = DeviceOperationCoordinator::for_profile(
             root.path(),
             profiles.default_profile().unwrap().id,
-        );
+        )
+        .with_distinct_test_devices();
         let second = DeviceOperationCoordinator::for_profile(
             root.path(),
             profiles
                 .create("国服小号".into(), crate::Server::Cn)
                 .unwrap()
                 .id,
-        );
+        )
+        .with_distinct_test_devices();
 
         let worker = first.reserve(DeviceOperation::StartPacketCapture).unwrap();
         let token = worker.cancellation();

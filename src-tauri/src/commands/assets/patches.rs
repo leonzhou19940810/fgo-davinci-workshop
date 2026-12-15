@@ -197,7 +197,8 @@ pub(super) fn install_patches(
         let target = assets_root.join(relative);
         let backup = if target.exists() {
             let path = backup_root.join(index.to_string());
-            fs::copy(&target, &path).map_err(|e| format!("备份升级素材失败: {e}"))?;
+            crate::storage::copy_file_atomic(&target, &path)
+                .map_err(|e| format!("备份升级素材失败: {e}"))?;
             Some(path)
         } else {
             None
@@ -213,7 +214,8 @@ pub(super) fn install_patches(
             if let Some(source) = source {
                 fs::create_dir_all(target.parent().ok_or("无法定位素材目录")?)
                     .map_err(|e| e.to_string())?;
-                fs::copy(source, target).map_err(|e| format!("安装升级素材失败: {e}"))?;
+                crate::storage::copy_file_atomic(source, target)
+                    .map_err(|e| format!("安装升级素材失败: {e}"))?;
             } else if target.exists() {
                 fs::remove_file(target).map_err(|e| format!("删除旧素材失败: {e}"))?;
             }

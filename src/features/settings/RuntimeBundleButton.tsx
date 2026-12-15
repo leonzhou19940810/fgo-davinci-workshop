@@ -14,11 +14,15 @@ interface RuntimeBundleButtonProps {
   status?: RuntimeStatus | null;
   layout?: "setup" | "settings";
   onInstalled?: () => void;
+  storageBusy?: boolean;
   onBusyChange?: (busy: boolean) => void;
 }
 
+const verificationHint = "CV 运行时需要重新校验。请点击下载以复用已校验的缓存包，或从本地导入官方压缩包。";
+
 function statusText(status: RuntimeStatus | null): string {
   if (!status) return "正在检查 CV 运行时…";
+  if (status.needsVerification) return verificationHint;
   if (status.installed) return `CV 运行时已安装：${status.requiredRuntimeVersion}`;
   const version = status.installedRuntimeVersion
     ? `${status.installedRuntimeVersion} → ${status.requiredRuntimeVersion}`
@@ -28,6 +32,7 @@ function statusText(status: RuntimeStatus | null): string {
 
 function settingsDescription(status: RuntimeStatus | null) {
   if (!status) return "安装状态未知";
+  if (status.needsVerification) return <Text color="amber">{verificationHint}</Text>;
   if (status.installed) return `已安装 · v${status.installedRuntimeVersion ?? status.requiredRuntimeVersion}`;
   if (!status.requiredRuntimeVersion) return <Text color="amber">未安装</Text>;
   const requiredVersion = `v${status.requiredRuntimeVersion}`;
@@ -108,6 +113,7 @@ export function RuntimeBundleButton({
   status: controlledStatus,
   layout = "setup",
   onInstalled,
+  storageBusy = false,
   onBusyChange,
 }: RuntimeBundleButtonProps) {
   const [localStatus, setLocalStatus] = useState<RuntimeStatus | null>(null);
@@ -224,13 +230,13 @@ export function RuntimeBundleButton({
         {!downloading && (
           <SettingsResourceAction
             variant={needsInstall ? "soft" : "ghost"}
-            disabled={busy || !status}
+            disabled={storageBusy || busy || !status}
             onClick={handleDownload}
           >
             <DownloadIcon />{needsInstall ? "开始下载" : "重新下载"}
           </SettingsResourceAction>
         )}
-        <SettingsResourceAction disabled={busy || !status} onClick={handleImport}>
+        <SettingsResourceAction disabled={storageBusy || busy || !status} onClick={handleImport}>
           {importing ? <Spinner size="1" /> : <UploadIcon />}
           {importing ? "导入中…" : "从本地导入"}
         </SettingsResourceAction>
@@ -245,7 +251,7 @@ export function RuntimeBundleButton({
           type="button"
           variant="soft"
           color={needsInstall ? "blue" : "gray"}
-          disabled={busy || !status}
+          disabled={storageBusy || busy || !status}
           onClick={handleDownload}
         >
           {busyAction === "download" ? <Spinner size="1" /> : null}
@@ -257,7 +263,7 @@ export function RuntimeBundleButton({
           type="button"
           variant="soft"
           color="gray"
-          disabled={busy || !status}
+          disabled={storageBusy || busy || !status}
           onClick={handleImport}
         >
           {busyAction === "import" ? <Spinner size="1" /> : null}

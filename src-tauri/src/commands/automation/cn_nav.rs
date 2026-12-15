@@ -2,7 +2,7 @@
 //! - Cached `SidecarClient` borrowing with cancelable best-effort scrcpy stream
 //!   startup, profile-managed bounded auto-recovery (3 restarts / 10 min), and
 //!   3-minute idle hibernation.
-//! - Stream-first lossless frame capture (`save_stream_frame_png_checked`) with
+//! - Stream-first observation (one pinned BGR snapshot per read-only closure) with
 //!   liveness + `afterFrameId` fresh-frame enforcement and seamless ADB fallback.
 //! - Humanized tap-and-refresh and total-order `ModalArbiter` (`probe_cn_modal` /
 //!   `arbitrate_cn_modal`) shared across chapter navigation, startup recovery,
@@ -219,12 +219,8 @@ fn observe_with_recovery_core<T>(
     }
 }
 
-/// Capture one lossless frame and execute a **read-only** CV/OCR observation
-/// closure, transparently recovering from mid-run sidecar crashes within the
-/// profile's bounded restart budget.
-///
-/// Only frame capture and `read_only` are retried — previously issued device
-/// taps, swipes, and durable transaction receipts are never replayed.
+/// Pins only the read-only phase. Inputs and durable receipts stay outside
+/// the retry boundary, including when unwinding or losing the sidecar.
 pub(crate) fn observe_with_recovery<T>(
     app: &crate::ProfileApp,
     cv: &mut SidecarClient,
@@ -234,21 +230,84 @@ pub(crate) fn observe_with_recovery<T>(
     require_newer: bool,
     mut read_only: impl FnMut(&mut SidecarClient, &Path, (u32, u32)) -> Result<T, String>,
 ) -> Result<T, String> {
+    observe_core(app, cv, device, cancel, |cv| {
+        cancel.check()?;
+        if cv.stream_matches_device(device.serial(), device.display_id()) {
+            let wait = if require_newer {
+                FRESH_STREAM_CAPTURE_WAIT_SECS
+            } else {
+                STREAM_CAPTURE_WAIT_SECS
+            };
+            match cv.freeze_stream_frame(Some(frame), wait, require_newer) {
+                Ok(StreamFrameSaveOutcome::Saved { size }) => {
+                    let observed = cv.read_frozen(|cv| {
+                        cancel.check()?;
+                        let tap_size = input_size_for_taps(device.cached_screen_size(), size);
+                        read_only(cv, frame, tap_size)
+                    });
+                    if !cv.is_healthy() {
+                        return Err("冻结帧释放失败".into());
+                    }
+                    return observed;
+                }
+                Ok(StreamFrameSaveOutcome::StaticScreenNoNewerFrame) => {}
+                Ok(StreamFrameSaveOutcome::StreamDead(_)) => {
+                    let _ = cv.stop_stream();
+                }
+                Err(e) if !cv.is_healthy() => return Err(e.to_string()),
+                Err(_) => {
+                    let _ = cv.stop_stream();
+                }
+            }
+        }
+        // Don't encode or wait on the same static/dead stream a second time.
+        let decoded = capture_adb_frame(device, frame, cancel)?;
+        read_only(
+            cv,
+            frame,
+            input_size_for_taps(device.cached_screen_size(), decoded),
+        )
+    })
+}
+
+fn observe_core<T>(
+    app: &crate::ProfileApp,
+    cv: &mut SidecarClient,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    mut read: impl FnMut(&mut SidecarClient) -> Result<T, String>,
+) -> Result<T, String> {
     let cv_cell = std::cell::RefCell::new(cv);
     observe_with_recovery_core(
         || cv_cell.borrow().is_healthy(),
-        || {
-            let mut guard = cv_cell.borrow_mut();
-            recover_sidecar_in_place(app, &mut guard, device, cancel)
-        },
-        || {
-            let mut guard = cv_cell.borrow_mut();
-            let decoded =
-                capture_frame_with_size_mode(&mut guard, device, frame, cancel, require_newer)?;
-            let tap_size = input_size_for_taps(device.screen_size(), decoded);
-            read_only(&mut guard, frame, tap_size)
-        },
+        || recover_sidecar_in_place(app, &mut cv_cell.borrow_mut(), device, cancel),
+        || read(&mut cv_cell.borrow_mut()),
     )
+}
+
+/// Capture one lossless frame and execute a **read-only** CV/OCR observation
+/// closure, transparently recovering from mid-run sidecar crashes within the
+/// profile's bounded restart budget.
+///
+/// Only frame capture and `read_only` are retried — previously issued device
+/// taps, swipes, and durable transaction receipts are never replayed.
+pub(crate) fn observe_file_with_recovery<T>(
+    app: &crate::ProfileApp,
+    cv: &mut SidecarClient,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    frame: &Path,
+    require_newer: bool,
+    mut read_only: impl FnMut(&mut SidecarClient, &Path, (u32, u32)) -> Result<T, String>,
+) -> Result<T, String> {
+    observe_core(app, cv, device, cancel, |cv| {
+        let decoded = capture_frame_with_size_mode(cv, device, frame, cancel, require_newer)?;
+        read_only(
+            cv,
+            frame,
+            input_size_for_taps(device.cached_screen_size(), decoded),
+        )
+    })
 }
 
 /// Capture one consistent lossless PNG snapshot into `frame`, preferring the
@@ -300,6 +359,14 @@ pub(crate) fn capture_frame_with_size_mode(
             }
         }
     }
+    capture_adb_frame(device, frame, cancel)
+}
+
+fn capture_adb_frame(
+    device: &adb::Adb,
+    frame: &Path,
+    cancel: &OperationCancellation,
+) -> Result<(u32, u32), String> {
     cancel.check()?;
     let bytes = device.screenshot_png()?;
     let size = png::Decoder::new(bytes.as_slice())
@@ -365,7 +432,7 @@ pub(crate) fn input_size_for_frame(
         .map_err(|e| e.to_string())?
         .info()
         .size();
-    Ok(input_size_for_taps(device.screen_size(), size))
+    Ok(input_size_for_taps(device.cached_screen_size(), size))
 }
 
 /// Perform a humanized tap (jitter + edge clamping), wait `wait_ms` for UI

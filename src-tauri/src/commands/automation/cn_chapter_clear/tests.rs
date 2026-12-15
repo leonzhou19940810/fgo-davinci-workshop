@@ -942,6 +942,7 @@ mod story_mode_tests {
         after_phase_override: Option<Vec<StoryQuestRow>>,
         last_battle_config: Option<RunConfig>,
         chapter_header: String,
+        point_gate_text: String,
         relocated_headers: Vec<String>,
         observed_route_free_support: Vec<bool>,
         observed_battle_free_support: Vec<bool>,
@@ -986,6 +987,7 @@ mod story_mode_tests {
                 after_phase_override: None,
                 last_battle_config: None,
                 chapter_header: String::new(),
+                point_gate_text: String::new(),
                 relocated_headers: Vec::new(),
                 observed_route_free_support: Vec::new(),
                 observed_battle_free_support: Vec::new(),
@@ -998,6 +1000,7 @@ mod story_mode_tests {
                 at_top: true,
                 at_bottom: true,
                 chapter_header: self.chapter_header.clone(),
+                point_gate_text: self.point_gate_text.clone(),
             }
         }
     }
@@ -1234,6 +1237,42 @@ mod story_mode_tests {
     }
 
     #[tokio::test]
+    async fn imaginary_points_pause_before_completion_or_cross_chapter_search() {
+        for text in [
+            "虚数探查点数：达8,000以上后开放",
+            "虚数探查点数 : 达8,000以上后开放",
+            "虚数探查点数达8,000以上后开放",
+            "到达下个局面所需点数 ８，０００",
+        ] {
+            let mut locked = make_row("下一个", Some(0), 0, 1, false, false);
+            locked.locked = true;
+            for rows in [
+                vec![],
+                vec![locked.clone()],
+                vec![make_row("探查", Some(1), 0, 1, false, false)],
+            ] {
+                let mut sim = StorySim::new(rows, vec![]);
+                sim.saved.workflow.chapter_id = 9145;
+                sim.point_gate_text = text.into();
+                drive_story_list(&mut sim).await.unwrap();
+                assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+                assert!(sim.saved.workflow.message.contains("8,000"));
+                assert!(sim.saved.workflow.message.contains("声呐"));
+                assert_eq!(sim.saved.workflow.chapter_id, 9145);
+                assert!(sim.observed_battle_free_support.is_empty());
+            }
+            let mut sim = StorySim::new(
+                vec![locked, make_row("攻击敌舰", Some(0), 0, 1, false, false)],
+                vec![],
+            );
+            sim.point_gate_text = text.into();
+            assert!(
+                matches!(select_next_story_row(&sim.view(), None, &[]), StoryListDecision::Enter(r) if r.title == "攻击敌舰")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn story_list_workflow_authorizes_9145_imaginary_scramble_and_revokes_after_cross_chapter_relocation() {
         // Real B1-1 production entry (`drive_story_list` for ListOnly 9145):
         // Phase 1 runs inside verified 9145 (虚数大海战), then auto-relocates to 大奥,
@@ -1440,6 +1479,7 @@ mod story_mode_tests {
             at_top: true,
             at_bottom: true,
             chapter_header: String::new(),
+            point_gate_text: String::new(),
         };
         assert!(matches!(
             select_next_story_row(&empty, None, &[]),
@@ -1584,6 +1624,7 @@ mod story_mode_tests {
                 at_top: true,
                 at_bottom: true,
                 chapter_header: String::new(),
+                point_gate_text: String::new(),
             }
         }
     }
@@ -1695,6 +1736,7 @@ mod story_mode_tests {
                     at_top: true,
                     at_bottom: true,
                     chapter_header: String::new(),
+                    point_gate_text: String::new(),
                 }));
             }
             Ok(PhaseSegmentOutcome::Settled(self.current_view()))
@@ -2208,6 +2250,7 @@ mod story_mode_tests {
             at_top: true,
             at_bottom: true,
             chapter_header: String::new(),
+            point_gate_text: String::new(),
         };
         assert!(verify_story_progress_advanced(&base, &ambig_view).is_err());
 
@@ -4046,4 +4089,38 @@ fn fresh_complete_story_evidence_predicts_only_locked_free_quests_and_retry_reop
         ChapterClearQuestStatus::Pending
     );
     assert_eq!(saved.workflow.quests[1].skip_reason, None);
+}
+
+#[test]
+fn offline_cancel_removes_only_unfinished_work_and_attempt_across_restarts() {
+    for stage in [
+        ChapterClearStage::Paused,
+        ChapterClearStage::Interrupted,
+        ChapterClearStage::Stopped,
+    ] {
+        let sim = Simulation::new(1);
+        let file = sim.disk.path().join("chapter-clear-workflow.json");
+        let attempt = file.with_file_name("chapter-clear-attempt.json");
+        let ledger = file.with_file_name("chapter-clear-claimed.json");
+        let mut saved = sim.saved;
+        saved.workflow.stage = stage;
+        let id = saved.workflow.id.clone();
+        write_json_atomic(&file, &Some(&saved), "test").unwrap();
+        std::fs::write(&attempt, "attempt").unwrap();
+        std::fs::write(&ledger, "keep").unwrap();
+        let mut state = super::Control {
+            current: Some(saved),
+            ..Default::default()
+        };
+        assert!(super::discard_saved(&mut state, Some("outdated"), &file).is_err());
+        state.working = true;
+        assert!(super::discard_saved(&mut state, Some(&id), &file).is_err());
+        state.working = false;
+        super::discard_saved(&mut state, Some(&id), &file).unwrap();
+        assert!(state.current.is_none() && !attempt.exists());
+        assert!(read_json_or_default::<Option<Saved>>(&file, "test")
+            .unwrap()
+            .is_none());
+        assert_eq!(std::fs::read_to_string(ledger).unwrap(), "keep");
+    }
 }

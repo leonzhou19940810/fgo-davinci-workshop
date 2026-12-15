@@ -908,7 +908,7 @@ def test_slow_four_row_ocr_uses_one_shared_pass(monkeypatch, cost, token, expect
     assert [r["title"] for r in view["rows"]] == ["第1节", "第2节", "第3节", "第4节"]
 
 
-@pytest.mark.parametrize("tops,expected_calls", [([], 0), ([160, 440, 720], 1)])
+@pytest.mark.parametrize("tops,expected_calls", [([], 1), ([160, 440, 720], 1)])
 def test_unreadable_costs_do_not_trigger_unbounded_row_scans(monkeypatch, tops, expected_calls):
     from mash_cv import cn_story_quest as story, ocr_client
 
@@ -952,3 +952,20 @@ def test_digit_worker_timeout_cannot_turn_discount_banner_into_zero(monkeypatch)
         view = read_cn_story_list(image, recognize, text_recognizer=timed_out)
     assert view["rows"][0]["ap"] is None
     assert calls == [1]
+
+
+@pytest.mark.parametrize("anchors", [[], [(1420, 280)]])
+@pytest.mark.parametrize("sep", ["", "：", " :  ", "·", "，"])
+def test_point_lock_survives_missing_progress_arrows_and_split_ocr(monkeypatch, anchors, sep):
+    from mash_cv import cn_story_quest as story
+    monkeypatch.setattr(story, "_discover_arrow_rows", lambda _: anchors)
+    monkeypatch.setattr(story, "_read_progress_strip", lambda *_: (0, 1, False))
+    def recognize(_, area):
+        header = [_frag("其他标题", .58, .02)] if anchors else []
+        return {"fragments": [
+            _frag("虚数探查", .61, .24), *header, _frag(f"点数{sep}达8,000以上后开放", .72, .24),
+        ]}
+    view = read_cn_story_list(np.zeros((1080, 1920, 3), np.uint8), recognize)
+    assert "虚数探查点数达8,000以上后开放" in view["pointGateText"]
+    if anchors:
+        assert view["rows"][0]["locked"]

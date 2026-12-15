@@ -342,6 +342,7 @@ fn custom_grand_rule_slot(kind: &str, color: &str) -> GrandCardRuleSlotConfig {
 
 fn custom_strategy(rule: GrandCardRuleConfig) -> GrandCardStrategy {
     GrandCardStrategy {
+        avoid_adjacent_same_servant: false,
         chain_priority: default_grand_chain_priority(),
         custom_rules: vec![rule],
     }

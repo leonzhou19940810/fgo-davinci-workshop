@@ -73,6 +73,7 @@ pub(crate) struct RuntimeStatus {
     pub(crate) required_runtime_version: String,
     pub(crate) installed_runtime_version: Option<String>,
     pub(crate) runtime_installed: bool,
+    pub(crate) needs_verification: bool,
     pub(crate) installed: bool,
     pub(crate) platform: String,
     pub(crate) runtime_download_url: Option<String>,
@@ -84,6 +85,8 @@ pub(crate) struct RuntimeStatus {
 #[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RuntimeInstallResult {
+    #[serde(skip)]
+    pub(crate) trust: RuntimeTrust,
     pub(crate) installed_kind: String,
     pub(crate) installed_version: String,
     pub(crate) platform: String,
@@ -131,10 +134,8 @@ pub(crate) fn runtime_manifest(app: &tauri::AppHandle) -> Result<RuntimeManifest
     parse_runtime_manifest(&contents)
 }
 
-pub(crate) fn runtime_root_dir(app: &tauri::AppHandle) -> PathBuf {
-    let dir = app_data_dir(app).join("runtime").join(RUNTIME_DIR_NAME);
-    fs::create_dir_all(&dir).ok();
-    dir
+pub(crate) fn runtime_dir_at(root: &Path) -> PathBuf {
+    root.join("runtime").join(RUNTIME_DIR_NAME)
 }
 
 pub(crate) fn runtime_base_root(runtime_root: &Path) -> PathBuf {
@@ -192,6 +193,7 @@ pub(crate) fn runtime_status_from_manifest(
         installed_runtime_version,
         runtime_installed,
         installed: runtime_installed,
+        needs_verification: false,
         platform: platform.to_string(),
         runtime_download_url: artifact.map(|item| item.runtime_url.clone()),
         runtime_expected_sha256: artifact.map(|item| item.runtime_sha256.clone()),
@@ -205,17 +207,19 @@ pub(crate) fn runtime_status_from_manifest(
 pub(crate) fn runtime_status_for_app(app: &tauri::AppHandle) -> Result<RuntimeStatus, String> {
     let manifest = runtime_manifest(app)?;
     let platform = runtime_platform_key();
-    let runtime_root = runtime_root_dir(app);
-    Ok(runtime_status_from_manifest(
+    Ok(checked_runtime_status(
         &manifest,
-        &runtime_root,
+        &effective_resource_root(app),
+        &app_data_dir(app),
         &platform,
     ))
 }
 
 #[tauri::command]
-pub(crate) fn get_runtime_status(app: tauri::AppHandle) -> Result<RuntimeStatus, String> {
-    runtime_status_for_app(&app)
+pub(crate) async fn get_runtime_status(app: tauri::AppHandle) -> Result<RuntimeStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || runtime_status_for_app(&app))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -242,9 +246,15 @@ pub(crate) async fn import_runtime_bundle(
     let platform = runtime_platform_key();
     tauri::async_runtime::spawn_blocking(move || {
         let _lease = lease;
+        let runtime =
+            super::resource_storage::writable_tree(&app, "runtime")?.join(RUNTIME_DIR_NAME);
         let result = import_runtime_bundle_from_zip_path(
-            &PathBuf::from(zip_path), &manifest, &runtime_root_dir(&app), &platform,
+            &PathBuf::from(zip_path),
+            &manifest,
+            &runtime,
+            &platform,
         )?;
+        result.trust.save(&app_data_dir(&app))?;
         publish_change(&app, ResourceChange::Runtime);
         Ok(result)
     })
@@ -274,6 +284,8 @@ pub(crate) async fn download_runtime_bundles(
     .map_err(|e| format!("runtime 下载任务失败: {e}"))?
 }
 
+mod trust;
+pub(crate) use trust::*;
 mod archive;
 pub(crate) use archive::*;
 mod download;

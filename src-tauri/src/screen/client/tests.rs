@@ -11,6 +11,7 @@ fn client_without_process() -> SidecarClient {
         })),
         touch_settings: TouchControlSettingsState::default().0,
         server: crate::Server::Cn,
+        frozen_path: None,
         stream: None,
         healthy: true,
         consecutive_timeouts: 0,
@@ -23,6 +24,38 @@ fn client_without_process() -> SidecarClient {
         recognition_context: serde_json::json!({}),
         recognition_device: serde_json::json!({}),
     }
+}
+
+#[test]
+fn only_the_observed_path_uses_the_in_memory_frame() {
+    let mut cv = client_without_process();
+    for cmd in [
+        "detect",
+        "find_element_by_name",
+        "ocr_region",
+        "read_cn_story_list",
+    ] {
+        let request = serde_json::json!({"cmd":cmd, "imagePath":"nav.png", "scale":2});
+        assert_eq!(cv.observation_request(&request).as_ref(), &request);
+        cv.frozen_path = Some("nav.png".into());
+        assert_eq!(
+            cv.observation_request(&request).as_ref(),
+            &serde_json::json!({"cmd":cmd, "scale":2})
+        );
+        let other = serde_json::json!({"cmd":cmd, "imagePath":"other.png"});
+        assert_eq!(cv.observation_request(&other).as_ref(), &other);
+        cv.frozen_path = None;
+    }
+}
+
+#[test]
+fn failed_observation_clears_frozen_alias_and_discards_unresponsive_client() {
+    let mut cv = client_without_process();
+    cv.frozen_path = Some("frame.png".into());
+    let result: Result<(), &str> = cv.read_frozen(|_| Err("observation failed"));
+    assert_eq!(result, Err("observation failed"));
+    assert!(cv.frozen_path.is_none());
+    assert!(!cv.is_healthy());
 }
 
 #[test]

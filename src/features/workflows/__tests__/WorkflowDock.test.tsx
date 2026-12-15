@@ -251,6 +251,19 @@ describe("WorkflowDock", () => {
     expect(invoke).toHaveBeenCalledWith(command, { workflowId: chapterClear.id });
   });
 
+  it.each(["paused", "interrupted", "stopped"] as const)("clears a saved %s chapter without any device check", async stage => {
+    const chapterClear = {
+      id: "old", stage, currentQuestId: 1, chapterId: 404, chapterName: "奏章Ⅲ", projectId: "p",
+      quests: [], completedQuests: 0, skippedQuests: 0, totalQuests: 1, battleRuns: 0, message: "离线",
+    };
+    vi.mocked(invoke).mockImplementation(async cmd => cmd === "get_cn_active_workflows" ? emptyWorkflows({ chapterClear }) : null);
+    renderWithTheme(<WorkflowDock />);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "取消并清除任务" }));
+    expect(invoke).toHaveBeenCalledWith("cancel_cn_chapter_clear_workflow", { workflowId: "old" });
+    expect(invoke).not.toHaveBeenCalledWith("check_adb");
+    expect(screen.queryByText("离线")).not.toBeInTheDocument();
+  });
+
   it("displays active chapter clear progress in the dock and routes resume/open actions", async () => {
     const onOpenChapterClear = vi.fn();
     const chapterClear = {

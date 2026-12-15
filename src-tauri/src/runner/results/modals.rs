@@ -616,9 +616,10 @@ pub(crate) fn story_list_verifies_free_prebattle_support(
         return false;
     }
 
-    const IMAGINARY_HEADER_MARKERS: [&str; 6] = [
+    const IMAGINARY_HEADER_MARKERS: [&str; 7] = [
         "凹型虚数怪理",
         "幻想海沟",
+        "幻想急航",
         "虚数大海战",
         "鹦鹉螺号",
         "海域探查",

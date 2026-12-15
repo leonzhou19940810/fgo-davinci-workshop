@@ -10,7 +10,7 @@ import {
   validateReleaseIdentity,
 } from "../shared/davinci-release.mjs";
 
-test("public mirror tests validate the ledger on a shallow checkout before packaging", () => {
+test("public mirror tests validate the ledger on a shallow checkout before publication", () => {
   const workflow = fs.readFileSync(
     new URL("../../.github/workflows/davinci-release.yml", import.meta.url),
     "utf8",
@@ -19,7 +19,8 @@ test("public mirror tests validate the ledger on a shallow checkout before packa
   assert.ok(gate);
   assert.match(gate, /actions\/checkout@\S+\s+with:\s+fetch-depth: 1\s/);
   for (const command of [
-    "cargo test --locked --lib",
+    "cargo test --locked --lib --manifest-path src-tauri/Cargo.toml",
+    "cargo test --locked --test device_lock_multiprocess --manifest-path src-tauri/Cargo.toml",
     "poetry run pytest",
     "pnpm test",
     "pnpm build",
@@ -28,7 +29,22 @@ test("public mirror tests validate the ledger on a shallow checkout before packa
   ]) {
     assert.ok(gate.includes(command), command);
   }
-  assert.match(workflow.split("\n  build:\n")[1], /needs: \[preflight, test\]/);
+  assert.match(gate, /^      - run: cargo test --locked --lib --manifest-path src-tauri\/Cargo\.toml\s+- run: cargo test --locked --test device_lock_multiprocess --manifest-path src-tauri\/Cargo\.toml\s*$/m);
+  const [build, publish] = workflow.split("\n  build:\n")[1].split("\n  publish:\n");
+  assert.match(gate, /runs-on: ubuntu-24\.04/);
+  assert.match(gate, /libwebkit2gtk-4\.1-dev/);
+  assert.match(gate, /cache: pip/);
+  assert.match(gate, /~\/\.cache\/pypoetry/);
+  for (const job of [gate, build]) {
+    assert.match(job, /Swatinem\/rust-cache@v2\s+with:\s+workspaces: src-tauri -> target/);
+  }
+  for (const job of [build, publish]) assert.match(job, /checkout@\S+\s+with:\s+fetch-depth: 1/);
+  assert.match(build, /needs: \[preflight\]/);
+  assert.match(publish, /needs: \[preflight, test, build\]/);
+  assert.doesNotMatch(publish, /always\(\)|continue-on-error: true/);
+  assert.match(build, /bundles: app\n/);
+  assert.match(build, /ln -s \/Applications .*[\s\S]*hdiutil create .* -format UDZO .*DaVinci_\x24\{VERSION\}_aarch64\.dmg/);
+  assert.doesNotMatch(build, /osascript|bundle_dmg\.sh/);
 });
 
 const DAVINCI_PUBKEY =

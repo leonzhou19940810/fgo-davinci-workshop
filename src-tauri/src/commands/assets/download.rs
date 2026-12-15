@@ -145,6 +145,14 @@ pub(crate) fn verify_asset_artifact(
     }
 }
 
+// Use the same confined filename for cache lookup, invalidation and cleanup.
+fn archive_filename(file: &str) -> Result<&str, String> {
+    file.rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty() && *name != "." && *name != ".." && !name.contains(':'))
+        .ok_or_else(|| "素材包文件名无效".into())
+}
+
 fn download_verified_asset_zip(
     app: &crate::ProfileApp,
     kind: &str,
@@ -155,12 +163,46 @@ fn download_verified_asset_zip(
     downloads_dir: &Path,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
-    let filename = file
-        .rsplit('/')
-        .next()
-        .filter(|value| !value.is_empty())
-        .unwrap_or(kind);
+    let filename = archive_filename(file)?;
     let zip_path = downloads_dir.join(filename);
+    let reused = obtain_verified_asset_zip(&zip_path, sha256, size, cancel, || {
+        download_from_mirrors(app, kind, base_urls, file, sha256, size, &zip_path, cancel)
+    })?;
+    if reused {
+        emit_asset_download_progress(app, kind, "downloaded", size, Some(size), None, Some(0));
+    }
+    Ok(zip_path)
+}
+
+fn obtain_verified_asset_zip(
+    zip_path: &Path,
+    sha256: &str,
+    size: u64,
+    cancel: &AtomicBool,
+    download: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    ensure_download_not_cancelled(cancel)?;
+    if zip_path.is_file() {
+        if verify_asset_artifact(zip_path, sha256, size).is_ok() {
+            ensure_download_not_cancelled(cancel)?;
+            return Ok(true);
+        }
+        crate::commands::download_util::remove_installed_archive(zip_path);
+    }
+    download()?;
+    Ok(false)
+}
+
+fn download_from_mirrors(
+    app: &crate::ProfileApp,
+    kind: &str,
+    base_urls: &[String],
+    file: &str,
+    sha256: &str,
+    size: u64,
+    zip_path: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     let candidate_urls: Vec<String> = base_urls
         .iter()
         .map(|base| join_remote_url(base, file))
@@ -172,23 +214,23 @@ fn download_verified_asset_zip(
     for (idx, url) in candidate_urls.iter().enumerate() {
         ensure_download_not_cancelled(cancel)?;
         let single = [url.clone()];
-        if let Err(err) = download_asset_artifact_candidates(app, kind, &single, &zip_path, cancel) {
+        if let Err(err) = download_asset_artifact_candidates(app, kind, &single, zip_path, cancel) {
             if cancel.load(Ordering::Relaxed) || err == "已取消下载" {
                 return Err(err);
             }
             last_error = Some(err);
             if idx + 1 < candidate_urls.len() {
-                crate::commands::download_util::remove_installed_archive(&zip_path);
+                crate::commands::download_util::remove_installed_archive(zip_path);
             }
             continue;
         }
-        match verify_asset_artifact(&zip_path, sha256, size) {
+        match verify_asset_artifact(zip_path, sha256, size) {
             Ok(()) => {
                 ensure_download_not_cancelled(cancel)?;
-                return Ok(zip_path);
+                return Ok(());
             }
             Err(err) => {
-                crate::commands::download_util::remove_installed_archive(&zip_path);
+                crate::commands::download_util::remove_installed_archive(zip_path);
                 last_error = Some(err);
             }
         }
@@ -225,13 +267,75 @@ fn apply_asset_patches(
     Ok(())
 }
 
+const PACK_RECEIPT: &str = ".installed-packs.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct InstalledPack {
+    file: String,
+    sha256: String,
+    size: u64,
+    // Check each pack's own files, even when multiple packs share a directory.
+    files: Vec<(PathBuf, u64)>,
+}
+
+impl InstalledPack {
+    fn intact(&self, root: &Path, pack: &AssetsPackRelease) -> bool {
+        self.file == pack.file
+            && self.size == pack.size
+            && self.sha256.eq_ignore_ascii_case(&pack.sha256)
+            && !self.files.is_empty()
+            && self.files.iter().all(|(path, size)| {
+                path.components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+                    && ASSET_DIRS.iter().any(|dir| path.starts_with(dir))
+                    && root
+                        .join(path)
+                        .symlink_metadata()
+                        .is_ok_and(|meta| meta.is_file() && meta.len() == *size)
+            })
+    }
+}
+
+fn install_base_pack_once(
+    root: &Path,
+    pack: &AssetsPackRelease,
+    records: &mut Vec<InstalledPack>,
+    download: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<(), String> {
+    if records.iter().any(|r| r.intact(root, pack)) {
+        return Ok(());
+    }
+    let archive = download()?;
+    install_asset_zip_merge(&archive, root)?;
+    let mut zip = ZipArchive::new(fs::File::open(&archive).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let mut files = Vec::new();
+    for i in 0..zip.len() {
+        let entry = zip.by_index_raw(i).map_err(|e| e.to_string())?;
+        if let Some(path) = entry.enclosed_name().filter(|_| entry.is_file()) {
+            let relative = path.strip_prefix("assets").unwrap_or(&path);
+            if ASSET_DIRS.iter().any(|dir| relative.starts_with(dir)) {
+                files.push((relative.to_owned(), entry.size()));
+            }
+        }
+    }
+    records.retain(|r| r.file != pack.file);
+    records.push(InstalledPack {
+        file: pack.file.clone(),
+        sha256: pack.sha256.clone(),
+        size: pack.size,
+        files,
+    });
+    crate::storage::write_json_atomic(&root.join(PACK_RECEIPT), records, "已安装素材分包")
+}
+
 pub(crate) fn download_and_install_asset_bundles_inner(
     app: crate::ProfileApp,
     force_base: bool,
     cancel: Arc<ResourceDownloadCancelState>,
 ) -> Result<AssetDownloadInstallResult, String> {
     let app_manifest = assets_app_manifest(&app)?;
-    let assets_root = app_assets_dir(&app);
+    let assets_root = crate::commands::resource_storage::writable_tree(&app, "assets")?;
     cleanup_replaced_asset_trees(&assets_root);
     let local_status = asset_bundle_status_from_root(&assets_root, &app_manifest);
     let candidate_latest = app_manifest.candidate_latest_urls();
@@ -249,22 +353,40 @@ pub(crate) fn download_and_install_asset_bundles_inner(
     let mut deferred_cleanup_zips: Vec<PathBuf> = Vec::new();
 
     match &plan {
-        AssetInstallPlan::None => {}
+        AssetInstallPlan::None => {
+            crate::commands::download_util::cleanup_installed_asset_downloads(&assets_root);
+        }
         AssetInstallPlan::Base { packs, patches, .. } => {
+            let mut records: Vec<InstalledPack> = crate::storage::read_json_or_default(
+                &assets_root.join(PACK_RECEIPT),
+                "已安装素材分包",
+            )
+            .unwrap_or_default();
             for pack in packs {
-                let zip_path = download_verified_asset_zip(
-                    &app,
-                    &pack.name,
-                    &base_urls,
-                    &pack.file,
-                    &pack.sha256,
-                    pack.size,
-                    &downloads_dir,
-                    &cancel.assets,
-                )?;
-                emit_asset_download_progress(&app, &pack.name, "installing", 0, None, None, None);
-                install_asset_zip_merge(&zip_path, &assets_root)?;
-                deferred_cleanup_zips.push(zip_path);
+                ensure_download_not_cancelled(&cancel.assets)?;
+                install_base_pack_once(&assets_root, pack, &mut records, || {
+                    let zip = download_verified_asset_zip(
+                        &app,
+                        &pack.name,
+                        &base_urls,
+                        &pack.file,
+                        &pack.sha256,
+                        pack.size,
+                        &downloads_dir,
+                        &cancel.assets,
+                    )?;
+                    emit_asset_download_progress(
+                        &app,
+                        &pack.name,
+                        "installing",
+                        0,
+                        None,
+                        None,
+                        None,
+                    );
+                    Ok(zip)
+                })?;
+                deferred_cleanup_zips.push(downloads_dir.join(archive_filename(&pack.file)?));
                 emit_asset_download_progress(&app, &pack.name, "installed", 0, None, None, None);
             }
             apply_asset_patches(
@@ -321,6 +443,7 @@ pub(crate) fn download_and_install_asset_bundles_inner(
     if let Some(version) = target_version {
         write_asset_version(&assets_root, version)?;
     }
+    let _ = fs::remove_file(assets_root.join(PACK_RECEIPT));
     for zip_path in &deferred_cleanup_zips {
         crate::commands::download_util::remove_installed_archive(zip_path);
     }
@@ -372,4 +495,105 @@ pub(crate) fn cancel_asset_operation(
 ) -> Result<(), String> {
     cancel_state.assets.store(true, Ordering::Relaxed);
     Ok(())
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    #[test]
+    fn archive_cache_only_removes_files_under_downloads() {
+        assert_eq!(archive_filename("bundles/v8/part.zip").unwrap(), "part.zip");
+        assert_eq!(archive_filename(r"D:\tmp\part.zip").unwrap(), "part.zip");
+        for invalid in ["", "packs/..", ".", "D:other.zip"] {
+            assert!(archive_filename(invalid).is_err());
+        }
+    }
+
+    fn make_pack(dir: &Path, name: &str) -> (AssetsPackRelease, PathBuf) {
+        let file = format!("{name}-v8.zip");
+        let path = dir.join(&file);
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        zip.start_file(
+            format!("assets/{name}/1.png"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"pixels").unwrap();
+        zip.finish().unwrap();
+        (
+            AssetsPackRelease {
+                name: name.into(),
+                file,
+                sha256: sha256_file(&path).unwrap(),
+                size: path.metadata().unwrap().len(),
+            },
+            path,
+        )
+    }
+
+    #[test]
+    fn installing_a_zip_merge_detaches_existing_hard_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let assets = temp.path().join("external/assets");
+        fs::create_dir_all(assets.join("servants")).unwrap();
+        let user = temp.path().join("project.png");
+        let dest = assets.join("servants/1.png");
+        fs::write(&user, b"original").unwrap();
+        fs::hard_link(&user, &dest).unwrap();
+        let (_, zip) = make_pack(temp.path(), "servants");
+        install_asset_zip_merge(&zip, &assets).unwrap();
+        assert_eq!(fs::read(user).unwrap(), b"original");
+        assert_eq!(fs::read(dest).unwrap(), b"pixels");
+    }
+
+    #[test]
+    fn verified_zip_uses_no_network_and_corruption_is_removed_before_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let (pack, path) = make_pack(temp.path(), "servants");
+        let bytes = fs::read(&path).unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(
+            obtain_verified_asset_zip(&path, &pack.sha256, pack.size, &cancel, || panic!(
+                "unexpected network"
+            ))
+            .unwrap()
+        );
+        fs::write(&path, vec![0; bytes.len()]).unwrap();
+        let mut calls = 0;
+        assert!(
+            !obtain_verified_asset_zip(&path, &pack.sha256, pack.size, &cancel, || {
+                calls += 1;
+                assert!(!path.exists());
+                fs::write(&path, &bytes).unwrap();
+                verify_asset_artifact(&path, &pack.sha256, pack.size)
+            })
+            .unwrap()
+        );
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn interrupted_base_skips_download_and_extraction_only_for_intact_pack() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("assets");
+        let (first, zip) = make_pack(temp.path(), "servants");
+        let (second, other) = make_pack(temp.path(), "ces");
+        let mut records = vec![];
+        install_base_pack_once(&root, &first, &mut records, || Ok(zip.clone())).unwrap();
+        assert!(
+            install_base_pack_once(&root, &second, &mut records, || Err("中断".into())).is_err()
+        );
+        let mut records =
+            crate::storage::read_json_or_default(&root.join(PACK_RECEIPT), "分包").unwrap();
+        install_base_pack_once(&root, &first, &mut records, || {
+            panic!("unexpected repeat install")
+        })
+        .unwrap();
+        install_base_pack_once(&root, &second, &mut records, || Ok(other)).unwrap();
+        assert_eq!(records.len(), 2);
+        fs::remove_file(root.join("servants/1.png")).unwrap();
+        install_base_pack_once(&root, &first, &mut records, || Ok(zip)).unwrap();
+        assert_eq!(fs::read(root.join("servants/1.png")).unwrap(), b"pixels");
+    }
 }

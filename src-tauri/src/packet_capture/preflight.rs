@@ -93,6 +93,7 @@ fn diagnose_using(
     let certificate_installed = match (reqable_installed, root, android_api_level) {
         (true, Some(root), Some(sdk)) if sdk >= 21 => {
             inspect_certificate(root, sdk, package, &mut shell, &mut warnings)
+                .map(|state| matches!(state, CertificateState::Installed))
         }
         _ => None,
     };
@@ -110,13 +111,18 @@ fn diagnose_using(
     })
 }
 
-fn inspect_certificate(
+pub(super) enum CertificateState {
+    Installed,
+    Missing { path: &'static str, bytes: Vec<u8> },
+}
+
+pub(super) fn inspect_certificate(
     root: &str,
     sdk: u32,
     package: &str,
     shell: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
     warnings: &mut Vec<String>,
-) -> Option<bool> {
+) -> Option<CertificateState> {
     let source = CERT_PATHS.iter().find_map(|path| {
         read_shell_bytes(root, &format!("head -c 65537 {path}"), shell)
             .ok()
@@ -141,6 +147,13 @@ fn inspect_certificate(
     } else {
         "/system/etc/security/cacerts"
     };
+    // Android 14+ overlays belong to Zygote and app mount namespaces.
+    // The ADB shell itself may legitimately retain the stock APEX trust store.
+    let shell_check = if sdk < 34 {
+        r#"if ! check_dir "$trust_dir"; then echo MASH_CA_MISSING; exit 0; fi"#
+    } else {
+        ""
+    };
     let zygote = if sdk >= 34 {
         "pids=\"$(pidof zygote 2>/dev/null || true) $(pidof zygote64 2>/dev/null || true)\"\n[ -n \"$(printf %s \"$pids\" | tr -d ' ')\" ] || exit 2"
     } else {
@@ -160,7 +173,7 @@ check_dir() {{
   done
   return 1
 }}
-if ! check_dir "$trust_dir"; then echo MASH_CA_MISSING; exit 0; fi
+{shell_check}
 {zygote}
 pids="$pids $(pidof com.reqable.android 2>/dev/null || true) $(pidof {package} 2>/dev/null || true)"
 for pid in $pids; do
@@ -176,8 +189,8 @@ echo MASH_CA_PRESENT"#,
         .as_deref()
         .map(<[u8]>::trim_ascii)
     {
-        Some(b"MASH_CA_PRESENT") => Some(true),
-        Some(b"MASH_CA_MISSING") => Some(false),
+        Some(b"MASH_CA_PRESENT") => Some(CertificateState::Installed),
+        Some(b"MASH_CA_MISSING") => Some(CertificateState::Missing { path, bytes }),
         _ => {
             warnings.push("未能确认系统证书对当前游戏进程可见".into());
             None
@@ -234,7 +247,12 @@ mod tests {
                         }
                     }
                     _ if script.contains("check_dir()") => {
-                        Ok(certificate.unwrap_or_default().as_bytes().to_vec())
+                        // APEX fixture: only the shell namespace lacks the CA.
+                        if sdk >= 34 && script.contains("if ! check_dir \"$trust_dir\"") {
+                            Ok(b"MASH_CA_MISSING".to_vec())
+                        } else {
+                            Ok(certificate.unwrap_or_default().as_bytes().to_vec())
+                        }
                     }
                     _ => panic!("unexpected ADB command: {script}"),
                 }
@@ -298,6 +316,12 @@ mod tests {
             .find(|command| command.contains("check_dir()"))
             .unwrap();
         assert!(script.contains("/apex/com.android.conscrypt/cacerts"));
+        assert!(!script.contains("if ! check_dir \"$trust_dir\""));
+        assert!(script.contains("pidof com.reqable.android"));
+        let (_, legacy) = fake(true, true, Some("MASH_CA_PRESENT"), 33);
+        assert!(legacy
+            .iter()
+            .any(|s| s.contains("if ! check_dir \"$trust_dir\"")));
         assert!(script.contains("pidof zygote64"));
         assert!(script.contains("pidof com.bilibili.fatego"));
         assert!(script.contains("/proc/$pid/root$trust_dir"));

@@ -249,6 +249,141 @@ fn runtime_status_reports_missing_matching_and_stale_versions() {
 }
 
 #[test]
+fn runtime_archive_extraction_detaches_preexisting_hard_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle = tmp.path().join(runtime_bundle_root());
+    fs::create_dir(&bundle).unwrap();
+    let user = tmp.path().join("outside");
+    fs::write(&user, b"untouched").unwrap();
+    let target = bundle.join(runtime_exe_name());
+    fs::hard_link(&user, &target).unwrap();
+    let name = format!("{}/{}", runtime_bundle_root(), runtime_exe_name());
+    let zip = tmp.path().join("runtime.zip");
+    fs::write(&zip, build_zip(&[(&name, b"program")])).unwrap();
+    extract_runtime_zip(fs::File::open(zip).unwrap(), tmp.path()).unwrap();
+    assert_eq!(fs::read(user).unwrap(), b"untouched");
+    assert_eq!(fs::read(target).unwrap(), b"program");
+}
+
+#[test]
+fn external_runtime_requires_app_data_trust_for_status_and_spawn() {
+    reject_unverified_runtime(true);
+}
+
+#[test]
+fn default_runtime_requires_app_data_trust_for_status_and_spawn() {
+    reject_unverified_runtime(false);
+}
+
+fn reject_unverified_runtime(external: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let default = tmp.path().join("app-data");
+    let custom = if external {
+        tmp.path().join("custom")
+    } else {
+        default.clone()
+    };
+    fs::create_dir_all(&default).unwrap();
+    fs::create_dir_all(&custom).unwrap();
+    if external {
+        fs::write(
+            custom.join(".davinci-resource-root.json"),
+            r#"{"owner":"com.leonzhou.davinci","version":1}"#,
+        )
+        .unwrap();
+    }
+    let platform = "darwin-aarch64";
+    let exe = format!("mash-cv-runtime/{}", runtime_exe_name());
+    let bytes = build_zip(&[
+        (exe.as_str(), b"verified"),
+        ("mash-cv-runtime/core.dll", b"library"),
+    ]);
+    let manifest = build_runtime_manifest("v1", platform, &sha256_bytes(&bytes));
+    let zip = tmp.path().join("trusted.zip");
+    fs::write(&zip, bytes).unwrap();
+    let runtime = runtime_dir_at(&custom);
+    let check = |ready: bool| {
+        let status = checked_runtime_status(&manifest, &custom, &default, platform);
+        assert_eq!(status.needs_verification, !ready);
+        assert_eq!((status.installed, status.runtime_installed), (ready, ready));
+        assert_eq!(
+            checked_runtime_paths(&manifest, &custom, &default, platform).is_ok(),
+            ready
+        );
+        assert_eq!(
+            migration_trust(&manifest, &custom, &default, platform).is_ok(),
+            ready
+        );
+    };
+    let exe = runtime_executable_path(&runtime, "v1");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(&exe, b"forged program").unwrap();
+    fs::write(
+        runtime_version_path(&runtime),
+        r#"{"version":"v1","platform":"darwin-aarch64"}"#,
+    )
+    .unwrap();
+    assert!(runtime_status_from_manifest(&manifest, &runtime, platform).installed);
+    check(false);
+    let installed =
+        import_runtime_bundle_from_zip_path(&zip, &manifest, &runtime, platform).unwrap();
+    if external {
+        installed.trust.save(&custom).unwrap();
+    }
+    check(false); // A record in the user-selected folder has no authority.
+    installed.trust.save(&default).unwrap();
+    check(true);
+    let injected = exe.with_file_name("injected.dll");
+    fs::write(&injected, b"extra").unwrap();
+    check(false);
+    fs::remove_file(injected).unwrap();
+    fs::write(exe.with_file_name("core.dll"), b"changed").unwrap();
+    check(false);
+    fs::write(exe.with_file_name("core.dll"), b"library").unwrap();
+    check(true);
+    fs::write(&exe, b"tampered").unwrap();
+    check(false);
+    fs::remove_file(&exe).unwrap();
+    check(false);
+}
+
+#[test]
+fn legacy_runtime_migration_authenticates_the_destination_before_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let default = tmp.path().join("default");
+    let custom = tmp.path().join("portable");
+    let platform = "darwin-aarch64";
+    let exe = format!("mash-cv-runtime/{}", runtime_exe_name());
+    let bytes = build_zip(&[(exe.as_str(), b"original")]);
+    let manifest = build_runtime_manifest("v1", platform, &sha256_bytes(&bytes));
+    let zip = tmp.path().join("trusted.zip");
+    fs::write(&zip, bytes).unwrap();
+    let installed =
+        import_runtime_bundle_from_zip_path(&zip, &manifest, &runtime_dir_at(&default), platform)
+            .unwrap();
+    assert!(migration_trust(&manifest, &default, &default, platform).is_err());
+    assert!(!default.join("runtime-trust.json").exists());
+    installed.trust.save(&default).unwrap();
+    let record = fs::read(default.join("runtime-trust.json")).unwrap();
+    let trust = migration_trust(&manifest, &default, &default, platform)
+        .unwrap()
+        .unwrap();
+    fs::create_dir_all(&custom).unwrap();
+    fs::rename(default.join("runtime"), custom.join("runtime")).unwrap();
+    trust.verify_at(&custom, &manifest, platform).unwrap();
+    fs::write(
+        runtime_executable_path(&runtime_dir_at(&custom), "v1"),
+        b"substituted",
+    )
+    .unwrap();
+    assert!(trust.verify_at(&custom, &manifest, platform).is_err());
+    assert_eq!(
+        fs::read(default.join("runtime-trust.json")).unwrap(),
+        record
+    );
+}
+
+#[test]
 fn runtime_install_and_status_use_independent_platform_versions() {
     let tmp = tempfile::tempdir().unwrap();
     let exe_entry = format!("mash-cv-runtime/{}", runtime_exe_name());
@@ -478,4 +613,40 @@ fn bundled_code_staging_preserves_assets_and_excludes_models_caches_and_stale_fi
     for excluded in ["models", "__pycache__", "module.pyc", "stale.py"] {
         assert!(!output.join(excluded).exists());
     }
+}
+
+#[test]
+fn runtime_reuses_verified_download_without_mirrors_and_discards_corruption() {
+    let tmp = tempfile::tempdir().unwrap();
+    let default = tmp.path();
+    let runtime = runtime_dir_at(default);
+    let root = runtime.as_path();
+    let cache = runtime_downloads_dir(root);
+    fs::create_dir_all(&cache).unwrap();
+    let path = cache.join("runtime.zip");
+    let entry = format!("mash-cv-runtime/{}", runtime_exe_name());
+    let bytes = build_zip(&[(entry.as_str(), b"runtime executable")]);
+    let manifest = build_runtime_manifest("v1", "darwin-aarch64", &sha256_bytes(&bytes));
+    fs::write(&path, b"corrupt").unwrap();
+    assert!(
+        install_cached_runtime(&path, &manifest, root, "darwin-aarch64", default)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!path.exists());
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(&path, bytes).unwrap();
+    import_runtime_bundle_from_zip_path(&path, &manifest, root, "darwin-aarch64").unwrap();
+    assert!(
+        checked_runtime_status(&manifest, default, default, "darwin-aarch64").needs_verification
+    );
+    assert!(migration_trust(&manifest, default, default, "darwin-aarch64").is_err());
+    assert!(
+        install_cached_runtime(&path, &manifest, root, "darwin-aarch64", default)
+            .unwrap()
+            .is_some()
+    );
+    assert!(!cache.exists());
+    assert!(checked_runtime_paths(&manifest, default, default, "darwin-aarch64").is_ok());
+    assert!(runtime_status_from_manifest(&manifest, root, "darwin-aarch64").runtime_installed);
 }

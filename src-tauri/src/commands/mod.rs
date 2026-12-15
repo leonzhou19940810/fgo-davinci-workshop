@@ -27,6 +27,7 @@ pub(crate) mod projects;
 pub(crate) mod quest_guide;
 mod quest_map;
 pub(crate) mod rank_up_quest;
+pub(crate) mod resource_storage;
 pub(crate) mod runtime;
 pub(crate) mod settings;
 mod stream;

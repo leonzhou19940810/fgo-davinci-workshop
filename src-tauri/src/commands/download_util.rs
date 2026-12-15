@@ -3,7 +3,7 @@
 //! cancel-responsive stall timeouts) plus version-receipt-verified `.downloads` cleanup.
 
 use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -71,14 +71,20 @@ fn remove_partial_files(destination: &Path) {
 }
 
 fn save_partial_meta(path: &Path, meta: &PartialDownloadMeta) {
-    let tmp = path.with_extension("meta.tmp");
-    if let Ok(bytes) = serde_json::to_vec(meta) {
-        if fs::write(&tmp, bytes).is_ok() {
-            let _ = fs::rename(&tmp, path);
-        } else {
-            let _ = fs::remove_file(&tmp);
-        }
+    let _ = crate::storage::write_json_atomic(path, meta, "断点记录");
+}
+
+// Never obtain a writable handle by opening a pre-existing .part. Resume
+// from a read-only snapshot and keep the new handle for all later writes.
+fn fresh_partial(path: &Path, resume: bool, length: Option<u64>) -> std::io::Result<fs::File> {
+    let mut staged = crate::storage::staged_output(path)?;
+    if resume {
+        std::io::copy(&mut fs::File::open(path)?, &mut staged)?;
     }
+    if let Some(size) = length {
+        staged.as_file().set_len(size)?;
+    }
+    staged.persist(path).map_err(|e| e.error)
 }
 
 fn load_partial_meta(path: &Path) -> Option<PartialDownloadMeta> {
@@ -455,11 +461,12 @@ async fn run_parallel_ranged_download<F: FnMut(DownloadProgressSample<'_>)>(
         }
     }
 
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&partial)
-        .map_err(|e| ChunkRunError::Failed(format!("打开{label}临时文件失败: {e}")))?;
+    let file = fresh_partial(
+        &partial,
+        initial_chunk0_response.is_none(),
+        Some(total_bytes),
+    )
+    .map_err(|e| ChunkRunError::Failed(format!("创建{label}临时文件失败: {e}")))?;
     let file = Mutex::new(file);
     let pending = Mutex::new(pending);
     let meta_guard = Mutex::new(meta.clone());
@@ -710,15 +717,8 @@ async fn stream_sequential_response<F: FnMut(DownloadProgressSample<'_>)>(
 ) -> Result<(), String> {
     let partial = partial_file_path(destination);
     let meta_path = partial_meta_path(destination);
-    let mut file = if append {
-        OpenOptions::new()
-            .write(true)
-            .append(true)
-            .open(&partial)
-            .map_err(|e| format!("打开{label}续传文件失败: {e}"))?
-    } else {
-        fs::File::create(&partial).map_err(|e| format!("创建{label}下载文件失败: {e}"))?
-    };
+    let mut file = fresh_partial(&partial, append, None)
+        .map_err(|e| format!("创建{label}下载文件失败: {e}"))?;
 
     on_progress(DownloadProgressSample {
         phase: "downloading",
@@ -1018,14 +1018,6 @@ where
             let total_bytes = total.unwrap();
             let chunk_size = config.chunk_size_bytes;
             let num_chunks = total_bytes.div_ceil(chunk_size) as usize;
-            let prealloc =
-                fs::File::create(&partial).map_err(|e| format!("创建{label}下载文件失败: {e}"))?;
-            if let Err(e) = prealloc.set_len(total_bytes) {
-                drop(prealloc);
-                remove_partial_files(destination);
-                return Err(format!("预分配{label}下载文件失败: {e}"));
-            }
-            drop(prealloc);
             let meta = PartialDownloadMeta {
                 source_url: url.to_string(),
                 total_bytes,
@@ -1420,6 +1412,32 @@ mod tests {
 
         assert!(!zip.exists());
         assert!(!downloads.exists());
+    }
+
+    #[test]
+    fn partial_download_never_writes_through_an_existing_hard_link() {
+        for (resume, size) in [
+            (true, None),
+            (false, None),
+            (true, Some(16)),
+            (false, Some(16)),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let user = temp.path().join("user");
+            let part = temp.path().join("runtime.zip.part");
+            fs::write(&user, b"keep").unwrap();
+            fs::hard_link(&user, &part).unwrap();
+            let mut file = fresh_partial(&part, resume, size).unwrap();
+            file.write_all(b"new").unwrap();
+            drop(file);
+            assert_eq!(fs::read(&user).unwrap(), b"keep");
+            let bytes = fs::read(&part).unwrap();
+            assert!(if resume {
+                bytes.starts_with(b"keepnew")
+            } else {
+                bytes.starts_with(b"new")
+            });
+        }
     }
 
     #[test]

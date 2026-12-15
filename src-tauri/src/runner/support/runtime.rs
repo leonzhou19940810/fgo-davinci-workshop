@@ -238,6 +238,9 @@ impl Runner {
 
         // Finish this page's Grand candidates before acting on an ordinary
         // row boundary. A mixed page ends the scan without another swipe.
+        if self.try_interlude_fixed_support()? {
+            return Ok(());
+        }
         let grand_section_exhausted =
             self.config.support_grand_mode && self.support_grand_page_exhausted(&grand_page);
         // Grand exhaustion must not skip the scrollbar diagnostic probe.
@@ -290,7 +293,8 @@ impl Runner {
                     ),
                 );
                 if !self.wait_for_support_refresh_available()? {
-                    if self.config.story_clear && !self.is_cancelled() {
+                    if (self.config.story_clear || self.interlude.is_some()) && !self.is_cancelled()
+                    {
                         self.handle_story_support_refresh_timeout(&result.supports)?;
                     }
                     return Ok(());
@@ -408,6 +412,9 @@ impl Runner {
             None
         };
         if let Some(reason) = missing_template {
+            if self.try_interlude_fixed_support()? {
+                return Ok(());
+            }
             self.fail_action("SupportSelect", "按礼装查找助战", reason);
             return Ok(());
         }
@@ -516,6 +523,9 @@ impl Runner {
             }
         }
 
+        if self.try_interlude_fixed_support()? {
+            return Ok(());
+        }
         let grand_section_exhausted =
             self.config.support_grand_mode && self.support_grand_page_exhausted(&grand_page);
         // Grand exhaustion must not skip the scrollbar diagnostic probe.
@@ -572,7 +582,8 @@ impl Runner {
                     ),
                 );
                 if !self.wait_for_support_refresh_available()? {
-                    if self.config.story_clear && !self.is_cancelled() {
+                    if (self.config.story_clear || self.interlude.is_some()) && !self.is_cancelled()
+                    {
                         self.handle_story_support_refresh_timeout(&result.supports)?;
                     }
                     return Ok(());
@@ -598,6 +609,11 @@ impl Runner {
     }
 
     pub(crate) fn release_support_ocr(&mut self) -> AutomationResult<()> {
+        // Navigation, support and the next entry share one live stream. Let the
+        // worker's own idle and memory limits reap it between short transitions.
+        if self.sidecar().stream_size().is_some() {
+            return Ok(());
+        }
         Ok(
             if let Err(error) = self.sidecar().release_ocr().recoverable()? {
                 eprintln!("[mash-cv] release support-search OCR worker failed: {error}");

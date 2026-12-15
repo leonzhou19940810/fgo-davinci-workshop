@@ -9,7 +9,68 @@ def _canonical(text):
     return "".join(c for c in unicodedata.normalize("NFKC", text) if c.isalnum())
 
 
-def complete_cost_rows(image, result, read_ocr):
+def _verify_cost_batch(image, rows, anchors, recognize):
+    """Check all three unambiguous live quantities in one recognizer batch.
+
+    Detecting six padded lines separately is expensive. When detection already
+    separated every number, recognize each label/value twice, using different
+    horizontal margins and the original pixels. Never split a merged number.
+    """
+    h, w = image.shape[:2]
+    boxes = []
+    for name in ("AP消耗", "风暴罐消耗", "风暴罐持有"):
+        matching = [r for r in anchors if _canonical(r["text"]) == name]
+        if len(matching) != 1:
+            return False
+        label = matching[0]
+        r = label["region"]
+        cy = r["y"] + r["h"]/2
+        right = r["x"] + r["w"]
+        # Include weak and non-numeric neighbours in the ambiguity check.
+        # A split digit, tall merged 09, or touching row needs isolated OCR.
+        nearby = [p for p in rows if right < p["region"]["x"] < right+.15
+                  and abs(p["region"]["y"]+p["region"]["h"]/2-cy)
+                  <= max(r["h"]*.4, p["region"]["h"]/2)]
+        if len(nearby) != 1:
+            return False
+        number = nearby[0]
+        q = number["region"]
+        if (not re.fullmatch(r"0|[1-9][0-9]*", number["text"].strip())
+                or number.get("ocrConfidence", 0) < .88
+                or not 0 < q["h"] <= 1.6*r["h"]
+                or abs(q["y"]+q["h"]/2-cy) > .4*r["h"]
+                or q["x"]+q["w"] > right+.15):
+            return False
+        boxes.extend((label, number))
+    crops = []
+    for box in boxes:
+        r = box["region"]
+        y1, y2 = round(r["y"]*h), round((r["y"]+r["h"])*h)
+        for margin in (.06, .18):
+            pad = margin*r["h"]*h
+            x1 = max(0, round(r["x"]*w-pad))
+            x2 = min(w, round((r["x"]+r["w"])*w+pad))
+            if x2 <= x1 or y2 <= y1:
+                return False
+            crops.append(image[y1:y2, x1:x2])
+    readings, _ = recognize(crops)
+    if len(readings) != len(crops):
+        return False
+    scores = []
+    for i, box in enumerate(boxes):
+        pair = readings[2*i:2*i+2]
+        expected = box["text"].strip() if i % 2 else _canonical(box["text"])
+        for text, score in pair:
+            actual = text.strip() if i % 2 else _canonical(text)
+            if actual != expected or not score >= .88:
+                return False
+        scores.append(min(score for _, score in pair))
+    for box, score in zip(boxes, scores):
+        box["ocrConfidence"] = float(score)
+    return True
+
+
+def complete_cost_rows(image, result, read_ocr, recognize_batch=None):
     """Re-read separate cost lines: wide OCR can merge vertical 0 + 9 as 09.
 
     Only operates on a recognized confirmation dialog. Isolate each line before
@@ -26,6 +87,8 @@ def complete_cost_rows(image, result, read_ocr):
                and r.get("ocrConfidence", 0) >= .8
                and .25 < r["region"]["x"] < .65
                and .25 < r["region"]["y"] < .65]
+    if recognize_batch is not None and _verify_cost_batch(image, rows, anchors, recognize_batch):
+        return result
     h, w = image.shape[:2]
     additions, remove = [], set()
     for row in anchors:
@@ -350,17 +413,17 @@ def complete_titles(image, result, read_ocr=None, target_title=None):
             and bare_tier.group(2) == target_roman.group(2)
             and not verified_target
         )
-        untargeted_dialog_bare = (
+        untargeted_bare = (
             read_ocr is not None
             and target_norm is None
-            and 0.20 <= r["x"] <= 0.65
-            and 0.10 <= r["y"] <= 0.23
+            and (0.20 <= r["x"] <= 0.65 and 0.10 <= r["y"] <= 0.23
+                 or 0.47 <= r["x"] <= 0.94 and 0.12 <= r["y"] <= 0.89)
         )
         # When seeking II..VIII (including VI/VII/VIII!) or checking an untargeted
         # confirmation-dialog header, recheck the right edge at 4x. Keep
         # zero_on_empty=False so a genuine Roman I (which OCR drops at 4x too) can
         # still fall through to the single-stroke pixel detector when no conflict exists.
-        if targeted_bare or untargeted_dialog_bare:
+        if targeted_bare or untargeted_bare:
             status, suffix = _verify_high_tier(
                 image,
                 row,

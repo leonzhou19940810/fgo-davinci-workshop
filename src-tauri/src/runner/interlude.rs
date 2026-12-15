@@ -119,6 +119,40 @@ pub(crate) struct InterludeRuntime {
     unlock_samples: UnlockSamples,
 }
 
+fn requires_manual_formation(rows: &[crate::screen::OcrFragment]) -> bool {
+    let text: String = rows
+        .iter()
+        .filter(|f| f.ocr_confidence >= 0.85)
+        .flat_map(|f| f.text.chars())
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    [
+        "编成限制",
+        "编成条件",
+        "编队限制",
+        "出击限制",
+        "編成制限",
+        "編成条件",
+        "出撃制限",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
+        && [
+            "未满足",
+            "不满足",
+            "未达成",
+            "不符合",
+            "无法出击",
+            "请调整",
+            "満たしていません",
+            "満たしていない",
+            "出撃できません",
+            "編成してください",
+        ]
+        .iter()
+        .any(|s| text.contains(s))
+}
+
 impl Runner {
     pub(crate) fn handle_interlude_screen(&mut self, screen: Screen) -> AutomationResult<bool> {
         let Some(mut runtime) = self.interlude.take() else {
@@ -160,6 +194,38 @@ impl Runner {
                 &screen.to_string(),
                 &format!("仅接手当前战斗，结算后停止。{BATCH_START_GUIDANCE}"),
             );
+        }
+        let before_battle = match runtime.phase {
+            InterludePhase::Quest => runtime.attempt.as_ref().is_some_and(|a| !a.battle_seen),
+            InterludePhase::CurrentBattle {
+                battle_seen,
+                result_seen,
+            } => !battle_seen && !result_seen,
+            _ => false,
+        };
+        if before_battle && matches!(screen, Screen::Unknown | Screen::TeamConfirm) {
+            if let Ok(result) = self
+                .sidecar()
+                .ocr_region(
+                    None,
+                    NormRect {
+                        x: 0.14,
+                        y: 0.08,
+                        w: 0.72,
+                        h: 0.72,
+                    },
+                )
+                .recoverable()?
+            {
+                if requires_manual_formation(&result.fragments) {
+                    self.fail_action(
+                        "TeamConfirm",
+                        "幕间物语编成限制",
+                        "队伍不满足出击条件，请手动调整编成后继续".into(),
+                    );
+                    return Ok(true);
+                }
+            }
         }
         if let Some(action) = runtime.observe_battle_takeover(screen) {
             match action {

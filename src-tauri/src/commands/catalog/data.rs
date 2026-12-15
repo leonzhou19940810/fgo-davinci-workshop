@@ -1,12 +1,14 @@
 //! Resource-pack catalog loading and generation-aware read caches.
+use crate::commands::resource_storage::ResourceRoot;
 use crate::sync_util::MutexExt;
 use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock, Weak};
+use tauri::Manager;
 
-static ASSETS_ROOT: OnceLock<PathBuf> = OnceLock::new();
-static GENERATION: AtomicU64 = AtomicU64::new(0);
+// Catalog loaders also run on workers without an AppHandle. This immutable
+// non-owning reference points to the one Tauri-managed location and generation.
+static CATALOG_STATE: OnceLock<Weak<ResourceRoot>> = OnceLock::new();
 
 trait EvictableCatalog: Sync {
     fn evict(&self);
@@ -14,17 +16,23 @@ trait EvictableCatalog: Sync {
 
 static EVICTABLES: OnceLock<Mutex<Vec<&'static dyn EvictableCatalog>>> = OnceLock::new();
 
-pub(crate) fn initialize_catalogs(assets_root: PathBuf) {
-    let _ = ASSETS_ROOT.set(assets_root);
-    invalidate_catalogs();
+pub(crate) fn initialize_catalogs(app: &tauri::AppHandle) {
+    let state = app.state::<Arc<ResourceRoot>>();
+    let _ = CATALOG_STATE.set(Arc::downgrade(state.inner()));
+}
+
+fn resource_snapshot() -> Option<(PathBuf, u64)> {
+    Some(CATALOG_STATE.get()?.upgrade()?.snapshot())
 }
 
 pub(crate) fn catalog_generation() -> u64 {
-    GENERATION.load(Ordering::Acquire)
+    resource_snapshot().map_or(0, |(_, generation)| generation)
 }
 
 pub(crate) fn invalidate_catalogs() {
-    GENERATION.fetch_add(1, Ordering::AcqRel);
+    if let Some(state) = CATALOG_STATE.get().and_then(Weak::upgrade) {
+        state.invalidate();
+    }
     evict_idle_catalogs();
 }
 
@@ -92,17 +100,24 @@ impl<T: Send + Sync + 'static> CatalogCache<T> {
         });
     }
 
-    pub(super) fn get_or_init(&'static self, build: impl FnOnce() -> T) -> Arc<T> {
+    pub(super) fn get_or_init(&'static self, build: impl Fn() -> T) -> Arc<T> {
         self.get_or_try_init(|| Ok(build()))
             .expect("infallible catalog cache")
     }
 
     pub(super) fn get_or_try_init(
         &'static self,
-        build: impl FnOnce() -> Result<T, String>,
+        build: impl Fn() -> Result<T, String>,
     ) -> Result<Arc<T>, String> {
         self.ensure_registered();
-        self.get_at(GENERATION.load(Ordering::Acquire), build)
+        // Retry if the same snapshot was invalidated during a nested load.
+        loop {
+            let generation = catalog_generation();
+            let data = self.get_at(generation, &build);
+            if generation == catalog_generation() {
+                return data;
+            }
+        }
     }
 }
 
@@ -112,13 +127,17 @@ pub(super) fn catalog_json<T: DeserializeOwned>(name: &str) -> Result<T, String>
 }
 
 fn catalogs_root() -> Result<PathBuf, String> {
-    if let Some(root) = ASSETS_ROOT.get() {
-        return Ok(root.join("catalogs"));
+    if let Some((root, _)) = resource_snapshot() {
+        return Ok(root.join("assets/catalogs"));
     }
     // Offline unit tests read explicit snapshots; production requires installed assets.
     #[cfg(test)]
     {
-        Ok(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/catalogs"))
+        Ok(std::env::var_os("MASH_TEST_ASSET_ROOT")
+            .or_else(|| std::env::var_os("MASH_BOND_ASSETS"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"))
+            .join("catalogs"))
     }
     #[cfg(not(test))]
     {

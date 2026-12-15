@@ -54,6 +54,12 @@ def _key(text: str) -> str:
     return re.sub(r"[\s！!。.—\-·:：]", "", text).upper()
 
 
+def _point_text(fragments: list[dict]) -> str:
+    # Preserve grouping commas in a number, ignore punctuation between words.
+    text = "".join(_key(str(f.get("text", ""))) for f in fragments)
+    return re.sub(r"(?<!\d)[,，]|[,，](?!\d)", "", text)
+
+
 def _arrow_state(image: np.ndarray, x: int, y: int) -> tuple[bool, bool | None]:
     """Return (matched, filled) for one arrow slot around (x, y) in 1920x1080."""
     template = _template("arrow")
@@ -789,9 +795,14 @@ def read_cn_story_list(
     anchors = _discover_arrow_rows(img)
     rows: list[dict] = []
 
-    all_fragments = []
     row_only = False
-    if anchors:
+    if not anchors:
+        # Grey locked cards may have no visible progress strip. Include the
+        # map HUD and the next-card text in one bounded pass.
+        all_fragments = recognize(
+            img, {"x": 0.15, "y": 0.0, "w": 0.85, "h": 0.86}
+        ).get("fragments", [])
+    else:
         all_fragments = recognize(
             img, {"x": 0.47, "y": 0.0, "w": 0.53, "h": 1.0}
         ).get("fragments", [])
@@ -810,6 +821,7 @@ def read_cn_story_list(
                 img, {"x": 0.47, "y": 0.0, "w": 0.53, "h": 0.12}
             ).get("fragments", []))
 
+    gate_text = _point_text(all_fragments)
     for base_x, arrow_y in anchors:
         row_top = arrow_y - 120
         progress, total, has_infinity = _read_progress_strip(img, base_x, arrow_y)
@@ -841,7 +853,12 @@ def read_cn_story_list(
             any(marker in _key(f["text"]) for marker in _SUPPORT_ONLY_MARKERS)
             for f in confident
         )
-        locked = any(
+        row_text = _point_text(raw_fragments)
+        point_locked = "虚数探查点数达" in row_text
+        if point_locked and "虚数探查点数达" not in gate_text:
+            # OCR can interleave an unrelated header between two row fragments.
+            gate_text = row_text
+        locked = point_locked or any(
             any(marker in _key(f["text"]) for marker in _LOCKED_MARKERS)
             for f in confident
         )
@@ -944,12 +961,16 @@ def read_cn_story_list(
             and str(f.get("text", "")).strip()
         )
 
+    # Keep lock evidence separate from the chapter identity used for buffs.
+    if not any(key in gate_text for key in ("虚数探查点数达", "到达下个局面所需点数")):
+        gate_text = ""
     at_top, at_bottom = _scroll_edges(img)
     return {
         "rows": rows,
         "atTop": at_top,
         "atBottom": at_bottom,
         "chapterHeader": chapter_header,
+        "pointGateText": gate_text,
     }
 
 

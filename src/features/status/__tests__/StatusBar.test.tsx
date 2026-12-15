@@ -30,6 +30,30 @@ describe("StatusBar", () => {
   });
 
 
+  it.each([
+    ["selected_offline", "原设备离线 · 点击切换"],
+    ["multiple_devices", "检测到 2 台设备 · 点击选择"],
+    ["ldplayer_adb_disabled", "雷电需开启 ADB"],
+  ])("opens the device dialog for %s with recovery controls", async (issue, label) => {
+    vi.mocked(invoke).mockImplementation(async cmd => {
+      if (cmd === "check_adb") return { connected: false, deviceName: null, issue, availableCount: 2, hint: "开启本地连接" };
+      if (cmd === "refresh_adb_devices_with_previews") return [
+        { serial: "emulator-5554", emulatorKind: "ldplayer", emulatorLabel: "雷电 · 实例 0", selected: false, previewPath: "" },
+      ];
+      if (cmd === "get_server") return "CN";
+      return null;
+    });
+    const user = userEvent.setup();
+    renderWithTheme(<StatusBar />);
+    await user.click(await screen.findByRole("button", { name: label }));
+    expect(await screen.findByText("雷电 · 实例 0")).toBeInTheDocument();
+    expect(screen.getByText("开启本地连接")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "清除设备选择" }));
+    expect(invoke).toHaveBeenCalledWith("clear_selected_adb_device");
+    await user.click(screen.getByRole("button", { name: "重启 ADB 服务" }));
+    expect(invoke).toHaveBeenCalledWith("restart_adb_server");
+  });
+
   it.each(["failure", "timeout"])("keeps one ADB poll in flight and resumes after %s", async (outcome) => {
     vi.useFakeTimers();
     let rejectQuery: (reason: Error) => void = () => {};

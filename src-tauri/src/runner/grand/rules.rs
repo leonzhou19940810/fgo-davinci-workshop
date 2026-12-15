@@ -714,6 +714,7 @@ pub(crate) fn choose_grand_auto_picks(
         candidates,
         grand_servants,
         custom_grand_card_rules(strategy),
+        strategy.avoid_adjacent_same_servant,
     );
     if !custom.is_empty() {
         return custom;
@@ -725,6 +726,7 @@ pub(crate) fn choose_with_grand_rules(
     candidates: &[AdvancedPickCandidate],
     grand_servants: &[GrandServantRuntimeConfig],
     rules: Vec<GrandCardRule>,
+    avoid_adjacent: bool,
 ) -> Vec<Pick> {
     for rule in rules {
         let mut best: Option<GrandRuleMatch> = None;
@@ -744,7 +746,16 @@ pub(crate) fn choose_with_grand_rules(
                 }
             }
         }
-        if let Some(best) = best {
+        if let Some(mut best) = best {
+            if avoid_adjacent {
+                prefer_alternating_cards(&mut best.ordered, candidates, |ordered| {
+                    combo_matches_rule_requirements(ordered, &rule, grand_servants)
+                        && ordered
+                            .iter()
+                            .zip(rule.slots)
+                            .all(|(card, slot)| candidate_matches_slot(card, slot, grand_servants))
+                });
+            }
             return best
                 .ordered
                 .into_iter()

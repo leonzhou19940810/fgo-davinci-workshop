@@ -129,7 +129,8 @@ fn profile_operation_worker() {
         let project = new_project(profile.name, false, GrandClass::default());
         write_projects_to_path(&teams, &[project]).unwrap();
     }
-    let coordinator = DeviceOperationCoordinator::for_profile(&root, id);
+    let coordinator =
+        DeviceOperationCoordinator::for_profile(&root, id).with_distinct_test_devices();
     let mut attempt = 0;
     loop {
         attempt += 1;

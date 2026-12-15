@@ -997,6 +997,75 @@ pub(crate) fn resume_cn_chapter_clear_workflow_auto(
     launch(app, workflow_id, generation);
     Ok(workflow)
 }
+
+fn discard_saved(
+    state: &mut Control,
+    workflow_id: Option<&str>,
+    file: &std::path::Path,
+) -> Result<(), String> {
+    if state.working
+        || state
+            .current
+            .as_ref()
+            .is_some_and(|s| s.workflow.stage.active())
+    {
+        return Err("章节任务运行中，请先停止清理，等待任务结束后重试".into());
+    }
+    if let Some(id) = workflow_id {
+        if !state.current.as_ref().is_some_and(|s| s.workflow.id == id) {
+            return Err("章节清理已变化，请刷新后重试".into());
+        }
+    }
+    if state
+        .current
+        .as_ref()
+        .is_some_and(|s| s.workflow.stage == ChapterClearStage::Completed)
+    {
+        return if workflow_id.is_none() {
+            Ok(())
+        } else {
+            Err("章节清理已完成".into())
+        };
+    }
+    let attempt = file.with_file_name("chapter-clear-attempt.json");
+    if let Err(e) = std::fs::remove_file(attempt) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("清除章节临时记录失败：{e}"));
+        }
+    }
+    write_json_atomic(file, &Option::<Saved>::None, "章节首通流程")?;
+    state.cancel.store(true, Ordering::Relaxed);
+    state.generation = state.generation.wrapping_add(1);
+    state.retreat_authorization = None;
+    state.current = None;
+    state.battle = None;
+    Ok(())
+}
+
+pub(crate) fn discard_chapter_task(
+    app: &crate::ProfileApp,
+    id: Option<&str>,
+) -> Result<(), String> {
+    let store = app.state::<ChapterClearWorkflowStore>();
+    let mut state = store.0.lock_or_recover();
+    load(app, &mut state)?;
+    discard_saved(&mut state, id, &path(app))?;
+    drop(state);
+    let _ = app.emit("cn-chapter-clear-workflow", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn cancel_cn_chapter_clear_workflow(
+    app: crate::ProfileApp,
+    workflow_id: String,
+) -> Result<(), String> {
+    let _work = app
+        .state::<crate::profiles::shared_resources::ProfileWork>()
+        .reserve_io()?;
+    discard_chapter_task(&app, Some(&workflow_id))
+}
+
 #[tauri::command]
 pub(crate) fn stop_cn_chapter_clear_workflow(
     app: crate::ProfileApp,

@@ -3,6 +3,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { invoke } from "@tauri-apps/api/core";
 import { renderWithTheme } from "../../../test/renderWithTheme";
+import { SettingsResourcesPage } from "../../settings/SettingsResourcesPage";
 import { SetupPage } from "../SetupPage";
 import type { AssetBundleStatus } from "../../../types/assets";
 import type { RuntimeStatus } from "../../../types/runtime";
@@ -238,5 +239,86 @@ describe("SetupPage", () => {
     expect(done).toBeDisabled();
     expect(screen.getByRole("button", { name: "取消" })).toBeDisabled();
     confirmSpy.mockRestore();
+  });
+});
+
+describe("资源存储位置", () => {
+  const defaults = {
+    effectiveRoot: "/app/data", defaultRoot: "/app/data", isCustom: false,
+    installDir: null, assetsBytes: 2 ** 30, runtimeBytes: 2 ** 20,
+  };
+
+  it("lets first launch pick a folder before downloading and cancel without changing paths", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "get_resource_storage_info") return defaults;
+      if (cmd === "get_runtime_status") return runtimeStatus(false);
+      if (cmd === "get_asset_bundle_status") return assetStatus(false);
+      return null;
+    });
+    const user = userEvent.setup();
+    renderWithTheme(<SetupPage />);
+    expect(await screen.findByText("/app/data")).toBeVisible();
+    expect(screen.getByText(/1.00 GB.*1.0 MB/)).toBeVisible();
+    expect(screen.queryByText("放到安装目录")).toBeNull();
+    expect(screen.queryByText("恢复默认位置")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "选择文件夹" }));
+    expect(invoke).toHaveBeenCalledWith("set_resource_storage_root", { mode: "custom", migrateExisting: true });
+    expect(screen.getByText("/app/data")).toBeVisible();
+    expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd.startsWith("download_"))).toBe(false);
+  });
+
+  it("shows the portable option only when available and refreshes after changing back", async () => {
+    const installDir = "D:/DaVinci/resources-data";
+    let effectiveRoot = defaults.defaultRoot;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "get_runtime_status") return runtimeStatus(true);
+      if (cmd === "get_asset_bundle_status") return assetStatus(true);
+      if (cmd === "set_resource_storage_root") {
+        effectiveRoot = (args as { mode: string }).mode === "installDir" ? installDir : defaults.defaultRoot;
+      }
+      return { ...defaults, effectiveRoot, installDir, isCustom: effectiveRoot !== defaults.defaultRoot };
+    });
+    const user = userEvent.setup();
+    renderWithTheme(<SettingsResourcesPage />);
+    await user.click(await screen.findByText("放到安装目录"));
+    expect(invoke).toHaveBeenCalledWith("set_resource_storage_root", { mode: "installDir", migrateExisting: true });
+    expect(await screen.findByText(installDir)).toBeVisible();
+    await user.click(screen.getByRole("checkbox", { name: "迁移已有资源" }));
+    await user.click(screen.getByText("恢复默认位置"));
+    expect(invoke).toHaveBeenCalledWith("set_resource_storage_root", { mode: "default", migrateExisting: false });
+    expect(await screen.findByText("/app/data")).toBeVisible();
+  });
+
+  it("shows the dedicated directory returned by the native picker without accepting an IPC path", async () => {
+    let effectiveRoot = defaults.defaultRoot;
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "get_runtime_status") return runtimeStatus(true);
+      if (cmd === "get_asset_bundle_status") return assetStatus(true);
+      if (cmd === "set_resource_storage_root") effectiveRoot = "/projects/davinci-resources";
+      return { ...defaults, effectiveRoot, isCustom: effectiveRoot !== defaults.defaultRoot };
+    });
+    const user = userEvent.setup();
+    renderWithTheme(<SettingsResourcesPage />);
+    await screen.findByText("/app/data");
+    expect(screen.getByText(/davinci-resources/)).toBeVisible();
+    await user.click(screen.getByRole("checkbox", { name: "迁移已有资源" }));
+    await user.click(screen.getByText("选择文件夹"));
+    expect(invoke).toHaveBeenCalledWith("set_resource_storage_root", { mode: "custom", migrateExisting: false });
+    expect(await screen.findByText("/projects/davinci-resources")).toBeVisible();
+  });
+
+  it("leaves failed moves recoverable from the original location", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "get_resource_storage_info") return defaults;
+      if (cmd === "set_resource_storage_root") throw new Error("目标不可写");
+      return null;
+    });
+    const user = userEvent.setup();
+    renderWithTheme(<SettingsResourcesPage />);
+    await screen.findByText("/app/data");
+    await user.click(screen.getByText("选择文件夹"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("目标不可写");
+    expect(screen.getByText("/app/data")).toBeVisible();
+    expect(screen.getByRole("button", { name: "选择文件夹" })).toBeEnabled();
   });
 });

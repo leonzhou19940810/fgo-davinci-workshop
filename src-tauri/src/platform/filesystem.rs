@@ -8,6 +8,25 @@ use std::io::Read;
 use std::io::{self, Write};
 use std::path::Path;
 
+/// Windows junctions and other reparse points can redirect directory
+/// traversal without reporting a regular file-system symlink.
+pub(crate) fn is_redirect(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
+    }
+}
+
+pub(crate) fn plain_directory(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !is_redirect(&m))
+}
+
 #[cfg(any(unix, test))]
 fn relative_target_stays_within_root(root: &Path, link_parent: &Path, target: &Path) -> bool {
     if target.is_absolute() {
@@ -74,10 +93,13 @@ pub(crate) fn extract_zip_symlink(
     output: &Path,
     _destination: &Path,
 ) -> Result<(), String> {
-    let mut out = fs::File::create(output).map_err(|e| format!("写入 runtime 文件失败: {e}"))?;
+    let mut out =
+        crate::storage::staged_output(output).map_err(|e| format!("写入 runtime 文件失败: {e}"))?;
     io::copy(entry, &mut out).map_err(|e| format!("解压 runtime 文件失败: {e}"))?;
     out.flush()
         .map_err(|e| format!("写入 runtime 文件失败: {e}"))?;
+    out.persist(output)
+        .map_err(|e| format!("替换 runtime 文件失败: {e}"))?;
     Ok(())
 }
 
@@ -106,14 +128,74 @@ pub(crate) fn copy_symlink(src: &Path, dst: &Path) -> Result<(), String> {
 
 #[cfg(not(unix))]
 pub(crate) fn copy_symlink(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::copy(src, dst)
+    crate::storage::copy_file_atomic(src, dst)
         .map(|_| ())
         .map_err(|e| format!("copy symlink target failed: {e}"))
+}
+
+#[cfg(any(windows, test))]
+fn is_protected_location(dir: &Path) -> bool {
+    dir.iter().any(|part| {
+        ["program files", "program files (x86)", "windows"]
+            .iter()
+            .any(|name| part.to_string_lossy().eq_ignore_ascii_case(name))
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn portable_resource_dir() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let parent = exe.parent()?;
+    let resolved = fs::canonicalize(parent).ok()?;
+    if is_protected_location(&resolved)
+        || ["ProgramFiles", "ProgramFiles(x86)", "SystemRoot"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .filter_map(|path| fs::canonicalize(path).ok())
+            .any(|protected| resolved.starts_with(protected))
+    {
+        return None;
+    }
+    let target = parent.join("resources-data");
+    if target.exists() && fs::canonicalize(&target).ok()? != resolved.join("resources-data") {
+        return None;
+    }
+    Some(target)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn portable_resource_dir() -> Option<std::path::PathBuf> {
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn resource_paths_reject_redirects_into_a_foreign_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("user-project");
+        let alias = tmp.path().join("assets");
+        std::fs::create_dir(&project).unwrap();
+        std::os::unix::fs::symlink(&project, &alias).unwrap();
+        assert!(super::plain_directory(&project));
+        assert!(!super::plain_directory(&alias));
+        assert!(super::is_redirect(&alias.symlink_metadata().unwrap()));
+    }
+
+    #[test]
+    fn portable_storage_excludes_system_directories() {
+        for path in [
+            "C:/Program Files/FGO",
+            "C:/PROGRAM FILES (x86)/App",
+            "C:/Windows/apps",
+        ] {
+            assert!(is_protected_location(Path::new(path)));
+        }
+        assert!(!is_protected_location(Path::new("D:/DaVinci")));
+    }
 
     #[test]
     fn archive_link_targets_allow_internal_parent_traversal() {

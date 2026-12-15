@@ -199,6 +199,7 @@ impl ProfileWindows {
             &profile,
             profiles.data_root(profile.id)?.0,
             &root,
+            crate::adb::resolve_adb_path(app),
         )?);
         let context = ProfileApp::new(app.clone(), runtime.clone(), label.clone());
         let mut config = app

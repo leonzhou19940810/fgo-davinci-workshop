@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState, type CSSProperties } from "react";
-import { Dialog, Flex, Button } from "@radix-ui/themes";
+import { Dialog, Flex, Button, Switch, Text } from "@radix-ui/themes";
 import {
   ChevronDownIcon,
   ChevronUpIcon,
@@ -294,6 +294,7 @@ export function GrandCardStrategyPanel({
 
   const resetCustomRules = () => {
     persist({
+      avoidAdjacentSameServant: false,
       customRules: [],
       chainPriority: [...DEFAULT_GRAND_CHAIN_PRIORITY],
     });
@@ -375,6 +376,16 @@ export function GrandCardStrategyPanel({
 
   const strategyBody = (
     <div className="grand-strategy-body">
+      <Flex align="center" gap="2" wrap="wrap">
+        <Text as="label" size="2">
+          <Flex align="center" gap="2">
+            <Switch size="1" checked={normalized.avoidAdjacentSameServant}
+              onCheckedChange={checked => persist({ avoidAdjacentSameServant: checked })} />
+            相邻指令卡优先不同从者
+          </Flex>
+        </Text>
+        <Text size="1" color="gray">普攻优先换人，无其他可选从者时照常出卡。</Text>
+      </Flex>
       <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
         <SortableContext items={customRules.map((rule) => rule.id)} strategy={verticalListSortingStrategy}>
           <div className="grand-rule-list">

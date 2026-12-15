@@ -410,6 +410,7 @@ function relocateBattleTurnMembers(
       : turn.criticalStrategy,
     advancedCardStrategy: turn.advancedCardStrategy
       ? {
+        ...turn.advancedCardStrategy,
         customRules: turn.advancedCardStrategy.customRules.map((rule) => ({
           ...rule,
           slots: rule.slots.map((slot) =>

@@ -5,12 +5,14 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 pub(crate) fn external_command(path: impl AsRef<std::ffi::OsStr>) -> Command {
-    let mut command = Command::new(path);
+    let command = Command::new(path);
     #[cfg(windows)]
-    {
+    let command = {
+        let mut command = command;
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
+        command
+    };
     command
 }
 

@@ -243,6 +243,31 @@ export function useStatusBar({
       .finally(() => setManualDeviceBusy(false));
   }, [manualDeviceBusy, manualHost, manualPort, refreshDevicePreviews]);
 
+  useEffect(() => {
+    const unlisten = listen("adb-selection-cleared", () => {
+      adbStatusRevisionRef.current += 1;
+      setStatus({ connected: false, deviceName: null });
+    });
+    return () => { void unlisten.then(stop => stop()); };
+  }, []);
+
+  const maintainAdb = useCallback(async (command: "clear_selected_adb_device" | "restart_adb_server") => {
+    setResettingAdb(true);
+    setDeviceScanError(null);
+    try {
+      await invoke(command);
+      adbStatusRevisionRef.current += 1;
+      setStatus({ connected: false, deviceName: null });
+      refreshDevicePreviews();
+      void pollAdb();
+    } catch (error) {
+      setDeviceScanState("error");
+      setDeviceScanError(String(error));
+    } finally {
+      setResettingAdb(false);
+    }
+  }, [pollAdb, refreshDevicePreviews]);
+
   const handleResetAdb = useCallback(() => {
     const revision = adbStatusRevisionRef.current;
     setResettingAdb(true);
@@ -301,6 +326,7 @@ export function useStatusBar({
     handleManualAddDevice,
     handleManualDeviceOpenChange,
     handleResetAdb,
+    maintainAdb,
     handleSelectDevice,
     handleServerChange,
     handleThemeToggle,

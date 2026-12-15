@@ -95,16 +95,15 @@ pub fn run() {
                     return Ok(());
                 }
             };
-            // Only reclaim already-installed `.downloads/*.zip` archives after
-            // claiming single-instance ownership and before opening any profile
-            // windows, checking each archive against its installed version receipt.
-            let assets_root = paths::app_assets_dir(app.handle());
-            let runtime_root = commands::runtime::runtime_root_dir(app.handle());
-            let reclaimed_assets =
-                commands::download_util::cleanup_installed_asset_downloads(&assets_root);
-            let reclaimed_runtime =
-                commands::download_util::cleanup_installed_runtime_downloads(&runtime_root);
-            let reclaimed_total = reclaimed_assets.saturating_add(reclaimed_runtime);
+            app.manage(commands::assets::ExternalImageGrants::default());
+            app.manage(std::sync::Arc::new(commands::resource_storage::ResourceRoot::load(&data_root)));
+            // Runtime archives may be the only verified recovery source for a
+            // legacy or modified installation. Only its installer reclaims them.
+            let reclaimed_total = if paths::effective_resource_root(app.handle()) == data_root {
+                commands::resource_storage::writable_tree(app.handle(), "assets")
+                    .map(|root| commands::download_util::cleanup_installed_asset_downloads(&root))
+                    .unwrap_or(0)
+            } else { 0 };
             if reclaimed_total > 0 {
                 eprintln!(
                     "[startup] reclaimed {:.1} MB of already-installed download archives",
@@ -124,9 +123,11 @@ pub fn run() {
             app.manage(migration);
             app.manage(device_operation::GameOperationGeneration::default());
             app.manage(profiles::windows::ProfileWindows::default());
-            commands::catalog::initialize_catalogs(paths::app_assets_dir(app.handle()));
+            commands::catalog::initialize_catalogs(app.handle());
             platform::configure_app_menu(app)?;
-            refresh_asset_protocol_scope(app.handle())?;
+            if let Err(error) = refresh_asset_protocol_scope(app.handle()) {
+                tracing::warn!("启动时无法授权资源图片目录：{error}");
+            }
             if let Err(error) = profiles::windows::open_requested(app.handle(), requested_profile) {
                 if requested_profile.is_some() {
                     report_open_error(error);
@@ -148,8 +149,7 @@ pub fn run() {
                     if let Some(profile_app) = focused {
                         match commands::automation::get_cn_chapter_clear_workflow(profile_app.clone()) {
                             Ok(Some(wf))
-                                if wf.stage
-                                    != commands::automation::ChapterClearStage::Completed =>
+                                if matches!(wf.stage, commands::automation::ChapterClearStage::Paused | commands::automation::ChapterClearStage::Interrupted) =>
                             {
                                 eprintln!(
                                     "[startup] auto-resuming chapter-clear workflow {} (stage={:?})",
@@ -164,7 +164,7 @@ pub fn run() {
                                 }
                             }
                             Ok(Some(wf)) => eprintln!(
-                                "[startup] chapter-clear workflow {} already completed",
+                                "[startup] chapter-clear workflow {} does not need recovery",
                                 wf.id
                             ),
                             Ok(None) => eprintln!("[startup] no saved chapter-clear workflow to resume"),
@@ -297,6 +297,8 @@ pub fn run() {
             commands::assets::download_asset_bundles,
             commands::assets::cancel_asset_operation,
             commands::assets::cancel_resource_downloads,
+            commands::resource_storage::get_resource_storage_info,
+            commands::resource_storage::set_resource_storage_root,
             commands::runtime::get_runtime_status,
             commands::runtime::pick_runtime_bundle,
             commands::runtime::import_runtime_bundle,
@@ -367,6 +369,10 @@ pub fn run() {
             commands::projects::delete_project,
             commands::projects::delete_slot_servant,
             commands::projects::clear_support_servant,
+            commands::adb::clear_selected_adb_device,
+            commands::adb::restart_adb_server,
+            commands::adb::reset_device_and_temporary_tasks,
+            commands::automation::cancel_cn_chapter_clear_workflow,
             commands::adb::check_adb,
             commands::adb::connect_adb_device,
             commands::adb::get_selected_adb_device,

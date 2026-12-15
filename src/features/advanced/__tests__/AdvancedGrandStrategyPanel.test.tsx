@@ -22,6 +22,23 @@ function Harness({ onChange, empty = false, embedded = true }: { onChange: (stra
 }
 
 describe("GrandCardStrategyPanel", () => {
+  it("defaults legacy strategies off and keeps alternation when adding rules", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    renderWithTheme(<Harness onChange={onChange} empty />);
+    const toggle = screen.getByRole("switch", { name: "相邻指令卡优先不同从者" });
+    expect(toggle).not.toBeChecked();
+    await user.click(toggle);
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ avoidAdjacentSameServant: true }));
+    await user.click(screen.getByRole("button", { name: "添加规则" }));
+    expect(onChange.mock.lastCall?.[0].avoidAdjacentSameServant).toBe(true);
+    await user.click(toggle);
+    expect(onChange.mock.lastCall?.[0].avoidAdjacentSameServant).toBe(false);
+    await user.click(toggle);
+    await user.click(screen.getByRole("button", { name: "恢复默认" }));
+    expect(toggle).not.toBeChecked();
+  });
+
   it("highlights only the edited slot until switching, cancelling, or saving", async () => {
     const user = userEvent.setup();
     renderWithTheme(<Harness onChange={vi.fn()} />);

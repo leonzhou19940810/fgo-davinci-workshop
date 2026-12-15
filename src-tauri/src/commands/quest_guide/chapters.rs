@@ -113,11 +113,11 @@ const MAIN_INTERLUDE_SPECS: &[MainInterludeSpec] = &[
     },
     MainInterludeSpec {
         chapter_id: 9145,
-        display_name: "凹型虚数怪理 幻想海沟（虚数大海战）",
+        display_name: "虚数大海战 幻想急航（凹型虚数怪理 幻想海沟）",
         include_event: false,
         only_quartz_milestones: false,
         auto_route_mode: MainInterludeRouteMode::ListOnly,
-        gimmick_note: "仅列主线剧情节（已排除海域探索点），点开地点列表后推进",
+        gimmick_note: "仅推进已开放的 0 AP 剧情关。点数不足时请用左上角声呐扫描「+」格子或清理探查点，再重新核对并继续",
     },
     MainInterludeSpec {
         chapter_id: 9136,

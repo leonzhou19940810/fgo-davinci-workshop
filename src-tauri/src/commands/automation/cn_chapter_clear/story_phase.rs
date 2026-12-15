@@ -100,11 +100,55 @@ pub(super) fn is_non_story_activity_screen(view: &StoryQuestListView) -> bool {
             .all(|r| is_non_story_activity_title(&r.title))
 }
 
+fn imaginary_point_gate(view: &StoryQuestListView) -> Option<String> {
+    let text: String = view
+        .point_gate_text
+        .chars()
+        .filter(|c| !c.is_whitespace() && !"！!。.—-·:：,，".contains(*c))
+        .map(|c| match c {
+            '０'..='９' => (b'0' + (c as u32 - '０' as u32) as u8) as char,
+            _ => c,
+        })
+        .collect();
+    let tail = text
+        .split_once("虚数探查点数达")
+        .or_else(|| text.split_once("到达下个局面所需点数"))?
+        .1;
+    let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+    let mut amount = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            amount.push(',');
+        }
+        amount.push(c);
+    }
+    if amount.is_empty() {
+        amount.push_str("足够的");
+    }
+    Some(format!("虚数大海战下一关需累计 {amount} 虚数探查点数解锁。请先在游戏内点击左上角声呐扫描周围「+」格子或清理探查点凑齐点数，再点击「重新核对并继续」"))
+}
+
 pub(super) fn select_next_story_row(
     view: &StoryQuestListView,
     active_title: Option<&str>,
     visited_scrolls: &[Vec<(String, i32)>],
 ) -> StoryListDecision {
+    if let Some(reason) = imaginary_point_gate(view) {
+        // The next locked quest can coexist with playable exploration rows.
+        let mut eligible = view.rows.iter().filter(|row| {
+            !is_non_story_activity_title(&row.title) && validate_story_row_eligible(row).is_ok()
+        });
+        let selected = active_title
+            .and_then(|title| {
+                eligible
+                    .clone()
+                    .find(|r| story_titles_fuzzy_same(&r.title, title))
+            })
+            .or_else(|| eligible.next());
+        return selected.map_or(StoryListDecision::Pause(reason), |row| {
+            StoryListDecision::Enter(row.clone())
+        });
+    }
     let candidates: Vec<&StoryQuestRow> = view
         .rows
         .iter()
@@ -648,7 +692,7 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
         first_scan = false;
         saved = port.read()?;
 
-        if is_non_story_activity_screen(&view) {
+        if view.point_gate_text.is_empty() && is_non_story_activity_screen(&view) {
             if relocations_since_progress == 0 {
                 relocations_since_progress += 1;
                 relocated_cross_chapter = true;
@@ -710,7 +754,10 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                 continue;
             }
             StoryListDecision::Pause(reason) => {
-                if view.rows.is_empty() && relocations_since_progress == 0 {
+                if view.rows.is_empty()
+                    && view.point_gate_text.is_empty()
+                    && relocations_since_progress == 0
+                {
                     relocations_since_progress += 1;
                     relocated_cross_chapter = true;
                     visited_scrolls.clear();
@@ -910,6 +957,9 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                             saved.workflow.quests[idx].message = "本阶段已推进，继续下一阶段".into();
                         }
                         port.save(saved)?;
+                        if !after.point_gate_text.is_empty() {
+                            prefetched_view = Some(after);
+                        }
                     }
                     Err(reason) => {
                         pause(&mut saved, reason);

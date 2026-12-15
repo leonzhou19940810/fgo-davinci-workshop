@@ -98,6 +98,7 @@ export interface CriticalAttackStrategy {
 }
 
 export interface AdvancedCardStrategy {
+  avoidAdjacentSameServant?: boolean;
   customRules: GrandCardRuleConfig[];
 }
 

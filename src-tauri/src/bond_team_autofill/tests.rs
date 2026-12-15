@@ -405,7 +405,6 @@ fn benchmark_regional_inventory() {
     use crate::{commands::catalog, packet_capture::HistoryStore, Server};
     use std::{collections::BTreeSet, path::PathBuf, time::Instant};
     let assets = PathBuf::from(std::env::var("MASH_BOND_ASSETS").unwrap());
-    catalog::initialize_catalogs(assets.clone());
     let catalog = catalog::autofill::planner_catalog().unwrap();
     let store = HistoryStore::new(std::env::var("MASH_BOND_SAMPLES").unwrap().into());
     for server in [Server::Cn, Server::Jp] {

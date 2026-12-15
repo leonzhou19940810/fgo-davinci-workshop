@@ -67,6 +67,7 @@ fn display_diagnostics_preserve_physical_and_override_values_for_selected_displa
             selected_serial: None,
             display_id,
             is_mumu: false,
+            size_cache: Default::default(),
             mumu_lookup: Default::default(),
             emulator_selection: Default::default(),
         };
@@ -179,17 +180,14 @@ fn select_ready_serial_auto_selects_only_device() {
 }
 
 #[test]
-fn select_ready_serial_prefers_bluestacks_when_no_saved_device() {
+fn select_ready_serial_never_prefers_a_shared_port_over_ambiguous_devices() {
     let devices = Adb::ready_devices_from_output(
         "List of devices attached\n\
              emulator-5554\tdevice\n\
              127.0.0.1:5555\tdevice\n",
     );
     assert!(Adb::select_ready_serial(&devices, Some("missing")).is_err());
-    assert_eq!(
-        Adb::select_ready_serial(&devices, None).unwrap(),
-        Some("127.0.0.1:5555".into())
-    );
+    assert!(Adb::select_ready_serial(&devices, None).is_err());
 }
 
 #[test]
@@ -452,4 +450,70 @@ fn settle_swipe_move_steps_targets_50hz_within_bounds() {
     // whose per-`input` overhead already paces events at ~10 Hz.
     assert_eq!(settle_swipe_move_steps(2000), SETTLE_SWIPE_MAX_STEPS);
     assert_eq!(settle_swipe_move_steps(u32::MAX), SETTLE_SWIPE_MAX_STEPS);
+}
+
+#[test]
+fn alias_dedup_requires_matching_boot_and_preserves_selection() {
+    let devices = Adb::ready_devices_from_output(
+        "List\n127.0.0.1:5555 device\nemulator-5554 device\nUSB device\n",
+    );
+    for (selected, expected) in [
+        (None, "emulator-5554"),
+        (Some("127.0.0.1:5555"), "127.0.0.1:5555"),
+    ] {
+        let found = unique_boot_devices(
+            devices.clone(),
+            selected,
+            vec![Some("boot".into()), Some("boot".into()), None],
+        );
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].serial, expected);
+    }
+    assert_eq!(
+        unique_boot_devices(devices.clone(), None, vec![None, None, None]),
+        devices
+    );
+    let emulators = Emulators {
+        ld: vec![crate::platform::ldplayer::Instance {
+            index: 0,
+            emulator: "emulator-5554".into(),
+            endpoint: "127.0.0.1:5555".into(),
+        }],
+        ..Default::default()
+    };
+    for d in &devices[..2] {
+        assert_eq!(
+            emulators.label(d, false),
+            ("ldplayer", Some("雷电 · 实例 0".into()))
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn screen_size_cache_scopes_reads_to_transport_and_display() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let mut device = Adb::test_device("A");
+    device.adb_path = root.path().join("adb");
+    std::fs::write(
+        device.path(),
+        "#!/bin/sh\necho \"$*\" >> \"$0.log\"\necho 'Physical size: 1920x1080'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(device.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..10 {
+        assert_eq!(device.cached_screen_size(), Some((1920, 1080)));
+    }
+    device.display_id = 2;
+    device.cached_screen_size();
+    device.device = Some("B".into());
+    device.cached_screen_size();
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("adb.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
 }

@@ -445,6 +445,7 @@ pub(super) fn cost_checked(
     }))
 }
 
+#[cfg(test)]
 pub(super) fn cost(
     rows: &[OcrFragment],
     quest: &ActivityQuest,

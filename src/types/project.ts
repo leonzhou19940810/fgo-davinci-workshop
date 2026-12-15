@@ -114,6 +114,7 @@ export interface GrandCardRuleConfig {
 }
 
 export interface GrandCardStrategy {
+  avoidAdjacentSameServant?: boolean;
   chainPriority?: GrandChainPriorityItem[];
   customRules?: GrandCardRuleConfig[];
 }

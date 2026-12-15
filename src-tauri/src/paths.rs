@@ -260,10 +260,13 @@ pub(crate) fn migrate_legacy_app_data(current: &Path) -> Result<StartupMigration
     })
 }
 
+pub(crate) fn effective_resource_root(app: &tauri::AppHandle) -> PathBuf {
+    app.state::<std::sync::Arc<crate::commands::resource_storage::ResourceRoot>>()
+        .current()
+}
+
 pub(crate) fn app_assets_dir(app: &tauri::AppHandle) -> PathBuf {
-    let dir = app_data_dir(app).join("assets");
-    fs::create_dir_all(&dir).ok();
-    dir
+    effective_resource_root(app).join("assets")
 }
 
 pub(crate) fn projects_file_path(app: &crate::ProfileApp) -> PathBuf {

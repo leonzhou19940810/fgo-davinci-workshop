@@ -219,6 +219,7 @@ export function normalizeGrandCardStrategy(strategy: GrandCardStrategy | undefin
     }
   }
   return {
+    avoidAdjacentSameServant: strategy?.avoidAdjacentSameServant ?? false,
     chainPriority: priority,
     customRules: normalizeCustomRules(strategy?.customRules),
   };

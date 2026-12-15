@@ -1048,6 +1048,8 @@ pub struct StoryQuestListView {
     pub at_bottom: bool,
     #[serde(default)]
     pub chapter_header: String,
+    #[serde(default)]
+    pub point_gate_text: String,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

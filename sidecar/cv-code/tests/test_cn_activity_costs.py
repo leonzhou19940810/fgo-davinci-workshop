@@ -48,6 +48,93 @@ def test_actual_confirmation_pixels_keep_zero_and_one_separate_from_stock(width,
     assert not any(r["text"] in ("09", "19") for r in result["fragments"])
 
 
+@pytest.mark.parametrize("width", [1280, 1600, 1920, 2560, 3840])
+@pytest.mark.parametrize("name,title,pods", [
+    ("grand-cost-dialog", "冠位钻研战〔弓兵〕Ⅰ", 1),
+    ("grand-caster-zero-cost-dialog", "冠位钻研战〔魔术师〕VII", 0),
+])
+def test_compact_live_confirmation_recognizes_tier_price_and_tap_point(
+        monkeypatch, width, name, title, pods):
+    import time
+    import unicodedata
+
+    cv._set_server("CN")
+    image = cv2.resize(read_image(str(DATA / f"{name}.png")), (width, width*9//16))
+    monkeypatch.setattr(cv, "_frozen_snapshot", (image, {"frameId": 42}))
+    started = time.perf_counter()
+    result = cv._handle_ocr_region({
+        "region": dict(x=.18, y=.10, w=.64, h=.78), "scale": 2,
+        "completeActivityTitles": True, "targetTitle": title,
+    })
+
+    if width == 1920:
+        # Match the fast-confirm expiry, including live title and cost rechecks.
+        assert time.perf_counter() - started < 8.0
+
+    def canonical(text):
+        return "".join(c for c in unicodedata.normalize("NFKC", text) if c.isalnum())
+
+    visible = [row for row in result["fragments"] if row["ocrConfidence"] >= .85]
+    header, = [r["region"] for r in visible if canonical(r["text"]) == canonical(title)]
+    assert .2 <= header["x"] < .8 and .10 <= header["y"] < .23
+    assert quantity(result, "AP消耗") == 40
+    assert quantity(result, "风暴罐消耗") == pods
+    assert quantity(result, "风暴罐持有") == 9
+    button, = [r["region"] for r in visible if r["text"] == "任务开始"]
+    assert .5 <= button["x"] < .8 and .65 <= button["y"] < .85
+
+
+def live_cost_rows():
+    def part(text, x, y, width):
+        return {"text": text, "ocrConfidence": .99,
+                "region": dict(x=x, y=y, w=width, h=.04)}
+
+    rows = [part("任务开始", .6, .73, .09)]
+    for name, amount, y in [("AP消耗", "40", .36), ("风暴罐消耗", "0", .49), ("风暴罐持有", "9", .54)]:
+        rows += [part(name, .44, y, .13), part(amount, .61, y, .035)]
+    return {"fragments": rows}
+
+
+def test_live_cost_batch_checks_both_crops_of_all_six_fields_without_redetection():
+    image = np.zeros((720, 1280, 3), np.uint8)
+    dialog = live_cost_rows()
+    calls = []
+
+    def recognize(crops):
+        calls.append(len(crops))
+        assert all(crops[i].shape[1] < crops[i+1].shape[1] for i in range(0, 12, 2))
+        return [(r["text"], .97) for r in dialog["fragments"][1:] for _ in range(2)], 0.
+
+    result = complete_cost_rows(image, dialog, lambda *_a, **_k: pytest.fail("extra detection"), recognize)
+    assert calls == [12]
+    assert [quantity(result, key) for key in ["AP消耗", "风暴罐消耗", "风暴罐持有"]] == [40, 0, 9]
+
+
+@pytest.mark.parametrize("problem", ["merged", "tall", "duplicate", "conflict", "weak", "partial"])
+def test_ambiguous_or_inconsistent_batch_never_authorizes_a_zero_cost(problem):
+    image = np.zeros((720, 1280, 3), np.uint8)
+    dialog = live_cost_rows()
+    rows = dialog["fragments"]
+    if problem == "merged":
+        rows[4]["text"] = "09"
+    if problem == "tall":
+        rows[4]["region"]["h"] = .09
+    if problem == "duplicate":
+        rows.append(copy.deepcopy(rows[4]))
+
+    def recognize(_crops):
+        assert problem in {"conflict", "weak", "partial"}
+        result = [(r["text"], .97) for r in rows[1:] for _ in range(2)]
+        if problem == "partial":
+            return result[:-1], 0.
+        result[7] = ("1", .99) if problem == "conflict" else ("0", .87)
+        return result, 0.
+
+    result = complete_cost_rows(image, dialog, lambda *_a, **_k: {"fragments": []}, recognize)
+    assert next(r for r in result["fragments"] if r["text"] == "风暴罐消耗")["ocrConfidence"] == 0
+    assert not any(r["text"] in {"0", "09"} for r in result["fragments"])
+
+
 def raw_dialog():
     raw = json.loads((DATA / "grand-caster-zero-cost-dialog.json").read_text())
     raw["fragments"] = [r for r in raw["fragments"] if

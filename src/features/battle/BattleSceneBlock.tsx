@@ -502,12 +502,12 @@ export function BattleSceneBlock({
     faces={faces}
     onChange={criticalStrategy => onChange(emptyLegacyFields({ ...scene, criticalStrategy }))}
   /> : attackMode === "advanced" ? <GrandCardStrategyPanel
-    strategy={{ customRules: scene.advancedCardStrategy?.customRules ?? [] }}
+    strategy={scene.advancedCardStrategy}
     partyMembers={currentPartyMembers}
     faces={faces}
     allowGrandServant={false}
     embedded
-    onChange={advancedCardStrategy => onChange(emptyLegacyFields({ ...scene, advancedCardStrategy: { customRules: advancedCardStrategy.customRules ?? [] } }))}
+    onChange={advancedCardStrategy => onChange(emptyLegacyFields({ ...scene, advancedCardStrategy: { ...advancedCardStrategy, customRules: advancedCardStrategy.customRules ?? [] } }))}
   /> : null;
   const specialSummary = [
     scene.enemyTarget ? `敌人 ${scene.enemyTarget.replace("enemy_", "")}` : null,

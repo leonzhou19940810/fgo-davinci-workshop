@@ -142,6 +142,13 @@ fn subtitle_for<'a>(war: &str, full: &'a str) -> &'a str {
 pub(super) const ARCHIVE_MAIN_INTERLUDE: &str = "main-interlude";
 
 fn chapter_aliases(war: &str, full: &str) -> &'static [&'static str] {
+    const SCRAMBLE: &[&str] = &["凹型虚数怪理", "幻想海沟", "虚数大海战", "幻想急航"];
+    if SCRAMBLE
+        .iter()
+        .any(|title| war.contains(title) || full.contains(title))
+    {
+        return SCRAMBLE;
+    }
     if war.contains("圣诞节2018") || full.contains("圣诞节2018") || full.contains("冥界的圣诞快乐")
     {
         &["冥界的圣诞快乐", "圣诞节2018"]
@@ -388,6 +395,7 @@ pub(super) fn archive_for(war: &str, long_name: &str) -> Option<&'static str> {
         "迪拜",
         "凹型虚数怪理",
         "幻想海沟",
+        "幻想急航",
         "虚数大海战",
         "德川回天迷宫",
         "大奥",
@@ -513,6 +521,7 @@ pub(super) fn pick_uncompleted_main_interlude_banner(
         "SERAPH",
         "凹型虚数怪理",
         "幻想海沟",
+        "幻想急航",
         "虚数大海战",
         "德川回天迷宫",
         "大奥",

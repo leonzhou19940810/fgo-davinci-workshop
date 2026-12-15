@@ -321,7 +321,7 @@ fn navigate(
     let mut upward = false;
     let mut need_fresh = false;
     for _ in 0..48 {
-        let ((w, h), menu) = super::cn_nav::observe_with_recovery(
+        let ((w, h), menu) = super::cn_nav::observe_file_with_recovery(
             &app,
             &mut cv,
             &device,

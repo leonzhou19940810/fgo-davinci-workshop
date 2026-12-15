@@ -54,7 +54,12 @@ pub(crate) trait GrandClassStrategy: Sync {
         grand_servants: &[GrandServantRuntimeConfig],
         strategy: &GrandCardStrategy,
     ) -> Vec<Pick> {
-        choose_with_grand_rules(candidates, grand_servants, self.built_in_rules(strategy))
+        choose_with_grand_rules(
+            candidates,
+            grand_servants,
+            self.built_in_rules(strategy),
+            strategy.avoid_adjacent_same_servant,
+        )
     }
 
     fn normalize_servants(&self, servants: &mut Vec<GrandServantConfig>) {

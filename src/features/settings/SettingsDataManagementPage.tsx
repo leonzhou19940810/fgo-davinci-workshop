@@ -35,6 +35,23 @@ interface SettingsDataManagementPageProps {
 export function SettingsDataManagementPage({
   onProjectsImported,
 }: SettingsDataManagementPageProps) {
+  const [resetOpen, setResetOpen] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetError, setResetError] = useState("");
+  const [resetDone, setResetDone] = useState(false);
+  async function resetDevice() {
+    setResetBusy(true);
+    setResetError("");
+    try {
+      await invoke("reset_device_and_temporary_tasks");
+      setResetDone(true);
+      setResetOpen(false);
+    } catch (error) {
+      setResetError(String(error));
+    } finally {
+      setResetBusy(false);
+    }
+  }
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
   const [exportableConfigs, setExportableConfigs] = useState<ExportableConfigs | null>(null);
   const [expandedSectionKeys, setExpandedSectionKeys] = useState<Set<string>>(() => new Set());
@@ -204,6 +221,25 @@ export function SettingsDataManagementPage({
   return (
     <Flex direction="column" className="settings-section-panel settings-basic settings-with-footer">
       <Flex direction="column" className="recognition-setting-block">
+        <SettingsRow label="连接与排查" description="更换模拟器或清理中断任务时使用">
+          <Button size="1" variant="soft" color="orange" onClick={() => {
+            setResetError(""); setResetDone(false); setResetOpen(true);
+          }}>重置设备连接与临时任务状态</Button>
+        </SettingsRow>
+        {resetDone && <Text role="status" size="2" color="green">已重置连接与临时任务状态</Text>}
+        <Dialog.Root open={resetOpen} onOpenChange={open => { if (!resetBusy) setResetOpen(open); }}>
+          <Dialog.Content maxWidth="460px">
+            <Dialog.Title>确认重置连接与临时任务？</Dialog.Title>
+            <Dialog.Description size="2">
+              将清除当前账号的设备和模拟器选择、未完成的章节任务与活动入场回执。队伍、迦勒底快照和其他设置会保留。若已点击任务开始，请先核对游戏进度，避免重复消耗。
+            </Dialog.Description>
+            {resetError && <Text as="p" role="alert" color="red" size="2">{resetError}</Text>}
+            <Flex justify="end" gap="2" mt="4">
+              <Dialog.Close><Button size="2" variant="soft" color="gray" disabled={resetBusy}>取消</Button></Dialog.Close>
+              <Button size="2" color="red" disabled={resetBusy} onClick={() => void resetDevice()}>确认重置</Button>
+            </Flex>
+          </Dialog.Content>
+        </Dialog.Root>
         <SettingsRow label="导入队伍" description="选择要导入的队伍打包文件">
           <Button type="button" size="1" variant="ghost" className="settings-data-action"
             onClick={handlePickImportFile} disabled={importLoading}>

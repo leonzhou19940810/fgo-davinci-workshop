@@ -272,6 +272,7 @@ fn grand_auto_respects_custom_exquisite_brave_chain_priority_order() {
         grand_config_at(1, 20, "arts", "np"),
     ];
     let strategy = GrandCardStrategy {
+        avoid_adjacent_same_servant: false,
         chain_priority: vec![
             GrandChainPriorityItem::DeputyBraveChain,
             GrandChainPriorityItem::MainReadyNp,

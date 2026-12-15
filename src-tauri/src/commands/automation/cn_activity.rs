@@ -132,6 +132,18 @@ pub(crate) async fn return_to_activity_controlled(
     Ok(travel(app, q, true, Some(cancel)).await?.message)
 }
 
+pub(crate) fn discard_pending_ingress(app: &crate::ProfileApp) -> Result<(), String> {
+    let (path, _lock, receipt) = open_entry(app)?;
+    clear_ingress_receipt(&path, receipt)
+}
+
+fn clear_ingress_receipt(path: &Path, receipt: Option<Receipt>) -> Result<(), String> {
+    if receipt.is_some() {
+        write_json_atomic(path, &Option::<Receipt>::None, "活动入场回执")?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -142,7 +154,12 @@ mod runtime;
 use runtime::*;
 
 pub(super) use readings::quantity;
-pub(super) use readings::read;
+pub(super) const CONFIRM_AREA: NormRect = NormRect {
+    x: 0.18,
+    y: 0.10,
+    w: 0.64,
+    h: 0.78,
+};
 
 pub(super) use runtime::has_pending_ingress;
 pub(super) use runtime::travel_in_battle_session;

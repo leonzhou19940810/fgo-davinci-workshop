@@ -150,6 +150,8 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "get_append_skill_icon_paths":
     case "get_command_spell_icon_paths":
     case "get_attack_card_icon_paths":
+    case "get_resource_storage_info":
+    case "set_resource_storage_root":
     case "get_runtime_status":
     case "get_asset_bundle_status":
     case "get_self_check_status":

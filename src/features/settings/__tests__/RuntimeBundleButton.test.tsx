@@ -44,6 +44,14 @@ describe("RuntimeBundleButton", () => {
     expect(screen.getByRole("button", { name: "从本地导入" })).toBeEnabled();
   });
 
+  it("offers recovery instead of marking an unverified matching version ready", async () => {
+    vi.mocked(invoke).mockResolvedValue(runtimeStatus({ needsVerification: true, installedRuntimeVersion: "2026.05.08-runtime1" }));
+    renderWithTheme(<RuntimeBundleButton />);
+    expect(await screen.findByText(/运行时需要重新校验/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "开始下载" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "从本地导入" })).toBeEnabled();
+  });
+
   it("shows installed runtime state", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
       if (cmd === "get_runtime_status") {

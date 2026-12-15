@@ -1,10 +1,10 @@
 //! Runtime artifact download, progress reporting, and install orchestration.
 
 use super::{
-    ensure_download_not_cancelled, import_runtime_bundle_from_zip_path, runtime_manifest,
-    runtime_platform_key, runtime_root_dir, runtime_status_from_manifest,
-    ResourceDownloadCancelState, RuntimeDownloadInstallResult, RuntimeDownloadProgress,
-    RuntimeInstallResult, RuntimeManifest, RUNTIME_DOWNLOAD_PROGRESS_EVENT,
+    checked_runtime_status, ensure_download_not_cancelled, import_runtime_bundle_from_zip_path,
+    runtime_manifest, runtime_platform_key, ResourceDownloadCancelState,
+    RuntimeDownloadInstallResult, RuntimeDownloadProgress, RuntimeInstallResult, RuntimeManifest,
+    RUNTIME_DIR_NAME, RUNTIME_DOWNLOAD_PROGRESS_EVENT,
 };
 use crate::commands::download_util::{
     download_archive_from_candidates, remove_installed_archive,
@@ -68,6 +68,32 @@ struct RuntimeDownloadContext<'a> {
     platform: &'a str,
 }
 
+// The importer verifies SHA-256 against the platform manifest before extraction.
+// A valid archive with a local installation error must survive a retry.
+pub(crate) fn install_cached_runtime(
+    zip_path: &Path,
+    manifest: &RuntimeManifest,
+    root: &Path,
+    platform: &str,
+    default: &Path,
+) -> Result<Option<RuntimeInstallResult>, String> {
+    if !zip_path.is_file() {
+        return Ok(None);
+    }
+    match import_runtime_bundle_from_zip_path(zip_path, manifest, root, platform) {
+        Ok(result) => {
+            result.trust.save(default)?;
+            remove_installed_archive(zip_path);
+            Ok(Some(result))
+        }
+        Err(error) if error.contains("sha256 不匹配") => {
+            remove_installed_archive(zip_path);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 impl RuntimeDownloadContext<'_> {
     fn download_and_install(
         &self,
@@ -75,6 +101,17 @@ impl RuntimeDownloadContext<'_> {
         urls: &[String],
         zip_path: &Path,
     ) -> Result<RuntimeInstallResult, String> {
+        ensure_download_not_cancelled(self.cancel)?;
+        if let Some(result) = install_cached_runtime(
+            zip_path,
+            self.manifest,
+            self.runtime_root,
+            self.platform,
+            &crate::paths::app_data_dir(self.app),
+        )? {
+            emit_runtime_download_progress(self.app, kind, "installed", 0, None, None, None);
+            return Ok(result);
+        }
         if urls.is_empty() {
             return Err("缺少 runtime 下载地址".to_string());
         }
@@ -104,6 +141,9 @@ impl RuntimeDownloadContext<'_> {
                 self.platform,
             ) {
                 Ok(installed) => {
+                    installed
+                        .trust
+                        .save(&crate::paths::app_data_dir(self.app))?;
                     remove_installed_archive(zip_path);
                     emit_runtime_download_progress(
                         self.app, kind, "installed", 0, None, None, None,
@@ -131,8 +171,15 @@ pub(crate) fn download_and_install_runtime_bundles_inner(
 ) -> Result<RuntimeDownloadInstallResult, String> {
     let manifest = runtime_manifest(&app)?;
     let platform = runtime_platform_key();
-    let runtime_root = runtime_root_dir(&app);
-    let status = runtime_status_from_manifest(&manifest, &runtime_root, &platform);
+    let default = crate::paths::app_data_dir(&app);
+    let runtime_root =
+        crate::commands::resource_storage::writable_tree(&app, "runtime")?.join(RUNTIME_DIR_NAME);
+    let status = checked_runtime_status(
+        &manifest,
+        &crate::paths::effective_resource_root(&app),
+        &default,
+        &platform,
+    );
     let artifact = manifest
         .platforms
         .get(&platform)
@@ -154,12 +201,10 @@ pub(crate) fn download_and_install_runtime_bundles_inner(
         );
         let zip_path = downloads_dir.join(filename);
         let candidate_urls = artifact.candidate_urls();
-        installed.push(download.download_and_install(
-            "runtime",
-            &candidate_urls,
-            &zip_path,
-        )?);
+        let result = download.download_and_install("runtime", &candidate_urls, &zip_path)?;
+        installed.push(result);
     }
 
+    crate::commands::download_util::cleanup_installed_runtime_downloads(&runtime_root);
     Ok(RuntimeDownloadInstallResult { installed })
 }

@@ -28,6 +28,10 @@ pub(crate) mod resolution;
 pub(crate) struct AdbStatus {
     pub(crate) connected: bool,
     pub(crate) device_name: Option<String>,
+    issue: Option<&'static str>,
+    available_count: usize,
+    selected_serial: Option<String>,
+    hint: Option<String>,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -46,6 +50,8 @@ pub(crate) struct AdbDevicePreview {
     pub(crate) preview_path: String,
     pub(crate) selected: bool,
     pub(crate) selected_mumu: bool,
+    emulator_kind: &'static str,
+    emulator_label: Option<String>,
 }
 
 fn with_png_extension(path: PathBuf) -> PathBuf {
@@ -114,24 +120,8 @@ pub(crate) async fn check_adb(
     // Keep ownership during the subprocess even if the IPC future is dropped,
     // and during the subsequent selection write if the caller is still alive.
     let work = Arc::new(work);
-    let worker_work = work.clone();
-    let adb_path = adb::resolve_adb_path(&app);
     let snapshot = state.lock_or_recover().clone();
-    let mut deadline = None;
-    let status = poll_adb_status(snapshot.selected_adb_serial, move |args| {
-        let _work = &worker_work;
-        // The entire devices/connect/devices sequence shares one five-second budget.
-        let deadline = *deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        let output =
-            crate::platform::output_with_timeout(adb::adb_command(&adb_path).args(args), remaining)
-                .ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
-    })
-    .await?;
+    let status = poll_profile(&app, snapshot.selected_adb_serial, work.clone()).await?;
     if let Some(serial) = status.device_name.as_deref() {
         let _ = persist_auto_selected_serial(
             &app,
@@ -162,23 +152,7 @@ pub(crate) async fn resolve_effective_adb_serial(app: &crate::ProfileApp) -> Opt
         return None;
     };
     let work = Arc::new(work);
-    let worker_work = work.clone();
-    let adb_path = adb::resolve_adb_path(app);
-    let mut deadline = None;
-    let status = poll_adb_status(None, move |args| {
-        let _work = &worker_work;
-        let deadline = *deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        let output =
-            crate::platform::output_with_timeout(adb::adb_command(&adb_path).args(args), remaining)
-                .ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
-    })
-    .await
-    .ok()?;
+    let status = poll_profile(app, None, work.clone()).await.ok()?;
     if let Some(serial) = status.device_name.as_deref() {
         let _ = persist_auto_selected_serial(
             app,
@@ -191,38 +165,110 @@ pub(crate) async fn resolve_effective_adb_serial(app: &crate::ProfileApp) -> Opt
     status.device_name
 }
 
-// All ADB subprocess waits run on the blocking pool, including a reconnect
-// when the preferred TCP device is missing. Online preferred devices need one query.
-async fn poll_adb_status(
-    selected_serial: Option<String>,
-    mut run_adb: impl FnMut(&[&str]) -> Option<String> + Send + 'static,
+fn status_for_devices(
+    devices: &[adb::AdbDevice],
+    selected: Option<String>,
+    running_ld: bool,
+) -> AdbStatus {
+    let device_name = adb::Adb::select_ready_serial(devices, selected.as_deref())
+        .ok()
+        .flatten();
+    let count = devices.len();
+    let (issue, hint) = match (device_name.is_some(), selected.as_deref(), count) {
+        (false, _, 0) if running_ld => (
+            Some("ldplayer_adb_disabled"),
+            Some("请在雷电「设置 → 其他设置 → ADB 调试 → 开启本地连接」中开启调试，然后重启雷电或点击「重启 ADB 服务」。".to_string()),
+        ),
+        (false, Some(serial), 1..) => (
+            Some("selected_offline"),
+            Some(format!("原设备 {serial} 已离线，请选择要使用的设备。")),
+        ),
+        (false, None, 2..) => (
+            Some("multiple_devices"),
+            Some(format!("检测到 {count} 台设备，请选择要使用的设备。")),
+        ),
+        _ => (None, None),
+    };
+    AdbStatus {
+        connected: device_name.is_some(),
+        selected_serial: selected.or_else(|| device_name.clone()),
+        device_name,
+        issue,
+        available_count: count,
+        hint,
+    }
+}
+
+async fn poll_profile(
+    app: &crate::ProfileApp,
+    selected: Option<String>,
+    work: Arc<impl Send + Sync + 'static>,
+) -> Result<AdbStatus, String> {
+    let path = adb::resolve_adb_path(app);
+    let root = emulator::selected_mumu_installation(app);
+    let mut budget = Duration::from_secs(5);
+    poll_with_probe(selected, Some((path.clone(), root)), move |args| {
+        let _work = &work;
+        // The separately bounded emulator discovery must not consume the
+        // devices -l budget needed to verify the result of adb connect.
+        let timeout = if args.first() == Some(&"connect") {
+            budget.min(Duration::from_millis(1100))
+        } else {
+            budget
+        };
+        if timeout.is_zero() {
+            return None;
+        }
+        let now = Instant::now();
+        let output = platform::output_with_timeout(adb::adb_command(&path).args(args), timeout);
+        budget = budget.saturating_sub(now.elapsed());
+        let output = output.ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    })
+    .await
+}
+
+async fn poll_with_probe(
+    selected: Option<String>,
+    probe: Option<(PathBuf, Option<PathBuf>)>,
+    mut run: impl FnMut(&[&str]) -> Option<String> + Send + 'static,
 ) -> Result<AdbStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let select = |stdout: &str| {
-            let devices = adb::Adb::ready_devices_from_output(stdout);
-            adb::Adb::select_ready_serial(&devices, selected_serial.as_deref())
-                .ok()
-                .flatten()
+        let Some(stdout) = run(&["devices", "-l"]) else {
+            return status_for_devices(&[], selected, false);
         };
-        let device_name = run_adb(&["devices", "-l"]).and_then(|stdout| {
-            let online = select(&stdout);
-            let preferred_tcp_missing = selected_serial.as_deref().is_some_and(|serial| {
-                adb::Adb::is_tcp_serial(serial) && online.as_deref() != Some(serial)
-            });
-            if online.is_some() && !preferred_tcp_missing {
-                return online;
+        let mut devices = adb::Adb::ready_devices_from_output(&stdout);
+        let missing = !devices.iter().any(|d| Some(&d.serial) == selected.as_ref());
+        let mut running_ld = false;
+        if missing {
+            let target = selected.as_deref().unwrap_or(adb::BLUESTACKS_SERIAL);
+            let reconnect =
+                adb::Adb::is_tcp_serial(target) && (selected.is_some() || devices.is_empty());
+            if reconnect {
+                run(&["connect", target]);
             }
-            let target = selected_serial.as_deref().unwrap_or(adb::BLUESTACKS_SERIAL);
-            if !adb::Adb::is_tcp_serial(target) {
-                return None;
+            let mut probed = false;
+            if let Some((path, root)) = &probe {
+                let emulators = adb::Emulators::probe(path, root.as_deref());
+                running_ld = !emulators.ld.is_empty();
+                probed = running_ld || !emulators.mumu.is_empty();
             }
-            run_adb(&["connect", target]);
-            run_adb(&["devices", "-l"]).and_then(|stdout| select(&stdout))
-        });
-        AdbStatus {
-            connected: device_name.is_some(),
-            device_name,
+            if reconnect || probed {
+                if let Some(output) = run(&["devices", "-l"]) {
+                    devices = adb::Adb::ready_devices_from_output(&output);
+                } else if probed {
+                    // A failed second scan cannot establish either a unique device or disabled ADB.
+                    return status_for_devices(&[], selected, false);
+                }
+            }
         }
+        if let Some((path, _)) = probe {
+            devices = adb::deduplicate_devices(&path, devices, selected.as_deref());
+        }
+        status_for_devices(&devices, selected, running_ld)
     })
     .await
     .map_err(|e| format!("ADB 状态检查任务失败: {e}"))
@@ -236,7 +282,7 @@ pub(crate) fn get_selected_adb_device(
 }
 
 #[tauri::command]
-pub(crate) fn select_adb_device(
+pub(crate) async fn select_adb_device(
     app: crate::ProfileApp,
     state: crate::ProfileState<Mutex<AdbDeviceSettings>>,
     debug_state: crate::ProfileState<DebugSidecar>,
@@ -249,10 +295,14 @@ pub(crate) fn select_adb_device(
     let _work = app.state::<ProfileWork>().reserve_io()?;
     let adb_path = adb::resolve_adb_path(&app);
     adb::Adb::connect_serial(&adb_path, &serial);
-    let output = adb::adb_command(&adb_path)
-        .args(["devices", "-l"])
-        .output()
-        .map_err(|e| format!("failed to run adb: {e}"))?;
+    let output = platform::output_with_timeout(
+        adb::adb_command(&adb_path).args(["devices", "-l"]),
+        Duration::from_secs(3),
+    )
+    .map_err(|e| format!("无法在时限内读取 ADB 设备列表：{e}"))?;
+    if !output.status.success() {
+        return Err("读取 ADB 设备列表失败，请刷新后重试".into());
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let devices = adb::Adb::ready_devices_from_output(&stdout);
     if !devices.iter().any(|device| device.serial == serial) {
@@ -266,10 +316,7 @@ pub(crate) fn select_adb_device(
         stop_debug_stream(&debug_state);
         crate::commands::emulator::clear_other_override(&app);
     }
-    Ok(AdbStatus {
-        connected: true,
-        device_name: Some(serial),
-    })
+    Ok(status_for_devices(&devices, Some(serial), false))
 }
 
 #[tauri::command]
@@ -329,11 +376,13 @@ pub(crate) async fn refresh_adb_devices_with_previews(
     let selected_mumu_root = emulator::selected_mumu_installation(&app);
     let previews = tauri::async_runtime::spawn_blocking(move || {
         let adb_path = adb::resolve_adb_path(&app_for_task);
-        let (devices, selected) = scan_online_adb_devices(selected_serial.as_deref(), |args| {
-            let output = adb::adb_command(&adb_path)
-                .args(args)
-                .output()
-                .map_err(|error| format!("无法扫描 ADB 设备：{error}"))?;
+        let emulators = adb::Emulators::probe(&adb_path, selected_mumu_root.as_deref());
+        let (devices, _) = scan_online_adb_devices(selected_serial.as_deref(), |args| {
+            let output = platform::output_with_timeout(
+                adb::adb_command(&adb_path).args(args),
+                Duration::from_secs(5),
+            )
+            .map_err(|error| format!("无法扫描 ADB 设备：{error}"))?;
             if !output.status.success() {
                 return Err(format!(
                     "无法扫描 ADB 设备：{}",
@@ -342,6 +391,10 @@ pub(crate) async fn refresh_adb_devices_with_previews(
             }
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         })?;
+        let devices = adb::deduplicate_devices(&adb_path, devices, selected_serial.as_deref());
+        let selected = adb::Adb::select_ready_serial(&devices, selected_serial.as_deref())
+            .ok()
+            .flatten();
         clear_device_previews(&app_for_task);
         let matching_mumu_serials: HashSet<String> = selected_mumu_root
             .as_deref()
@@ -358,14 +411,15 @@ pub(crate) async fn refresh_adb_devices_with_previews(
             .collect();
         let mut previews = Vec::new();
         for device in devices {
-            let Some(preview_path) =
-                capture_device_preview(&app_for_task, &adb_path, &device.serial)
-            else {
-                continue;
-            };
+            let preview_path = capture_device_preview(&app_for_task, &adb_path, &device.serial)
+                .unwrap_or_default();
+            let selected_mumu = matching_mumu_serials.contains(&device.serial);
+            let (emulator_kind, emulator_label) = emulators.label(&device, selected_mumu);
             previews.push(AdbDevicePreview {
                 selected: selected.as_deref() == Some(device.serial.as_str()),
-                selected_mumu: matching_mumu_serials.contains(&device.serial),
+                selected_mumu,
+                emulator_kind,
+                emulator_label,
                 serial: device.serial,
                 description: device.description,
                 preview_path: preview_path.to_string_lossy().into_owned(),
@@ -389,6 +443,118 @@ pub(crate) async fn refresh_adb_devices_with_previews(
         preview.selected = selected.as_deref() == Some(preview.serial.as_str());
     }
     Ok(previews)
+}
+
+fn clear_selection(
+    state: &Mutex<AdbDeviceSettings>,
+    persist: impl FnOnce(&AdbDeviceSettings) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut guard = state.lock_or_recover();
+    if guard.selection_closing {
+        return Err("当前账号窗口正在关闭".into());
+    }
+    let mut next = guard.clone();
+    next.selected_adb_serial = None;
+    next.selection_revision = next.selection_revision.wrapping_add(1);
+    persist(&next)?;
+    *guard = next;
+    Ok(())
+}
+
+fn reset_profile_selection(app: &crate::ProfileApp) -> Result<(), String> {
+    let state = app.command_state::<Mutex<AdbDeviceSettings>>();
+    clear_selection(&state, |next| {
+        emulator::reset_selection(app)?;
+        save_adb_device_settings(app, next)
+    })?;
+    stop_debug_stream(&app.state::<DebugSidecar>());
+    let _ = app.emit("packet-capture-context-changed", ());
+    let _ = app.emit("adb-selection-cleared", ());
+    Ok(())
+}
+
+pub(super) fn ensure_workflows_idle(app: &crate::ProfileApp) -> Result<(), String> {
+    if app
+        .state::<crate::commands::automation::ChapterClearWorkflowStore>()
+        .is_running()
+        || app
+            .state::<crate::commands::automation::EmberWorkflowStore>()
+            .is_running()
+    {
+        return Err("章节或养成任务运行中，请先停止任务后重试".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn clear_selected_adb_device(app: crate::ProfileApp) -> Result<(), String> {
+    let _work = app.state::<ProfileWork>().reserve_io()?;
+    let _lease = app
+        .state::<DeviceOperationCoordinator>()
+        .reserve(DeviceOperation::ResetAdbConnection)?;
+    ensure_workflows_idle(&app)?;
+    reset_profile_selection(&app)
+}
+
+#[tauri::command]
+pub(crate) async fn reset_device_and_temporary_tasks(app: crate::ProfileApp) -> Result<(), String> {
+    let _work = app.state::<ProfileWork>().reserve_io()?;
+    let _lease = app
+        .state::<DeviceOperationCoordinator>()
+        .reserve(DeviceOperation::ResetAdbConnection)?;
+    ensure_workflows_idle(&app)?;
+    crate::commands::automation::discard_chapter_task(&app, None)?;
+    crate::commands::automation::discard_pending_ingress(&app)?;
+    reset_profile_selection(&app)
+}
+
+fn restart_server(
+    mut exec: impl FnMut(&str) -> Result<(), String>,
+    probe: impl FnOnce(),
+) -> Result<(), String> {
+    // An older daemon can close the socket before replying to kill-server.
+    if let Err(error) = exec("kill-server") {
+        tracing::debug!("adb kill-server: {error}");
+    }
+    exec("start-server")?;
+    probe();
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn restart_adb_server(app: crate::ProfileApp) -> Result<(), String> {
+    let work = app.state::<ProfileWork>().reserve_io()?;
+    let lease = app
+        .state::<DeviceOperationCoordinator>()
+        .reserve_adb_restart()?;
+    ensure_workflows_idle(&app)?;
+    let path = adb::resolve_adb_path(&app);
+    let root = emulator::selected_mumu_installation(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (_work, _lease) = (work, lease);
+        stop_debug_stream(&app.state::<DebugSidecar>());
+        restart_server(
+            |verb| {
+                let output = platform::output_with_timeout(
+                    adb::adb_command(&path).arg(verb),
+                    Duration::from_secs(5),
+                )
+                .map_err(|e| format!("adb {verb} 执行失败：{e}"))?;
+                if !output.status.success() {
+                    return Err(format!(
+                        "adb {verb} 失败：{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    ));
+                }
+                Ok(())
+            },
+            || {
+                adb::Emulators::probe(&path, root.as_deref());
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("重启 ADB 服务失败：{e}"))?
 }
 
 fn reserve_selected_adb_reset(

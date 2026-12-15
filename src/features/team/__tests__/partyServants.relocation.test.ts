@@ -164,6 +164,7 @@ describe("deriveScenePartyServants", () => {
         chainPriority: ["mighty", "buster", "arts", "quick"],
       },
       advancedCardStrategy: {
+        avoidAdjacentSameServant: true,
         customRules: [{
           id: "rule-1",
           name: "成员规则",
@@ -183,6 +184,7 @@ describe("deriveScenePartyServants", () => {
       { memberId: "slot-c", slotIndex: 1, servantId: MASH.id, isSupport: true },
       { memberId: "slot-b", slotIndex: 0, servantId: MERLIN.id, isSupport: false },
     ]);
+    expect(JSON.parse(JSON.stringify(relocated)).turns[0].advancedCardStrategy.avoidAdjacentSameServant).toBe(true);
     expect(relocated.turns[0].advancedCardStrategy?.customRules[0].slots).toMatchObject([
       { memberId: "slot-a", slotIndex: 2, servantId: ARASH.id, isSupport: false },
       { memberId: "slot-c", slotIndex: 1, servantId: MASH.id, isSupport: true },

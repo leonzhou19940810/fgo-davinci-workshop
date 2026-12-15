@@ -2,6 +2,11 @@ import { devState } from "./state";
 
 export async function invokeResourcesMock<T>(cmd: string): Promise<T> {
   switch (cmd) {
+    case "get_resource_storage_info":
+      return { effectiveRoot: "/dev", defaultRoot: "/dev", isCustom: false, installDir: null,
+        assetsBytes: 0, runtimeBytes: 0 } as T;
+    case "set_resource_storage_root":
+      return null as T;
     case "pick_asset_bundle":
     case "pick_runtime_bundle":
     case "get_servant_portrait_path":

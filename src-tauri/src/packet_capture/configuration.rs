@@ -30,13 +30,13 @@ fn reqable_version(info: &[u8]) -> Result<String, String> {
 }
 
 pub(super) fn prepare_capture_configuration(
+    root: &str,
     server: Server,
     package: &str,
     shell: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<(String, Vec<String>), String> {
     let info = shell("dumpsys package com.reqable.android")?;
     let version = reqable_version(&info)?;
-    let root = find_root(shell)?;
     let read = format!(
         "if test -f {CONFIG}; then head -c {} {CONFIG}; elif test ! -e {CONFIG}; then echo MASH_CONFIG_ABSENT; else exit 1; fi",
         MAX_CONFIG_SIZE + 1

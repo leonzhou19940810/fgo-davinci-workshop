@@ -182,8 +182,11 @@ pub(super) fn enter(
             if let Some(pods) = self.last_held_pods {
                 return Ok(Some(pods));
             }
-            let view = cn_activity::read(self.cv, None, None)?;
-            Ok(cn_activity::quantity(&view.rows, "风暴罐持有"))
+            let view = self
+                .cv
+                .ocr_activity(None, cn_activity::CONFIRM_AREA, None)
+                .map_err(|error| error.to_string())?;
+            Ok(cn_activity::quantity(&view.fragments, "风暴罐持有"))
         }
     }
     drive(

@@ -391,14 +391,22 @@ pub(crate) fn read_quote_with(
     cancel: &OperationCancellation,
 ) -> Result<ShopQuote, String> {
     reach_product(cv, frame, device, cancel)?;
-    super::cn_nav::observe_with_recovery(app, cv, device, cancel, frame, false, |cv, frame, _| {
-        let rows = ocr(cv, frame, area(0., 0., 1., 1.))?;
-        if is_dialog(&rows) {
-            read_dialog(cv, frame).map(|p| p.shop)
-        } else {
-            read_list(cv, frame, &rows)
-        }
-    })
+    super::cn_nav::observe_file_with_recovery(
+        app,
+        cv,
+        device,
+        cancel,
+        frame,
+        false,
+        |cv, frame, _| {
+            let rows = ocr(cv, frame, area(0., 0., 1., 1.))?;
+            if is_dialog(&rows) {
+                read_dialog(cv, frame).map(|p| p.shop)
+            } else {
+                read_list(cv, frame, &rows)
+            }
+        },
+    )
 }
 pub(crate) fn prepare_purchase_with(
     app: &crate::ProfileApp,
@@ -512,6 +520,32 @@ fn submit_verified_once(
     send().map_err(SubmitFailure::AfterSend)
 }
 
+enum VerifyObs {
+    SuccessClose((u32, u32), Point),
+    Quote(Option<ShopQuote>),
+}
+
+// No partial observation (rows, file handle or frame path) may escape the
+// snapshot. The stream can advance immediately when the observer returns.
+fn purchase_snapshot<C>(
+    cv: &mut C,
+    frame: &Path,
+    size: (u32, u32),
+    receipt: &PurchaseQuote,
+    text: impl FnOnce(&mut C, &Path) -> Result<Vec<OcrFragment>, String>,
+    dialog: impl FnOnce(&mut C, &Path) -> Result<PurchaseQuote, String>,
+    list: impl FnOnce(&mut C, &Path, &[OcrFragment]) -> Result<ShopQuote, String>,
+) -> Result<VerifyObs, String> {
+    let rows = text(cv, frame)?;
+    if let Some(close) = purchase_success_close(&rows, receipt) {
+        return Ok(VerifyObs::SuccessClose(size, close));
+    }
+    if is_dialog(&rows) {
+        return Ok(VerifyObs::Quote(Some(dialog(cv, frame)?.shop)));
+    }
+    Ok(VerifyObs::Quote(list(cv, frame, &rows).ok()))
+}
+
 pub(crate) fn verify_purchase_with(
     app: &crate::ProfileApp,
     cv: &mut SidecarClient,
@@ -525,12 +559,7 @@ pub(crate) fn verify_purchase_with(
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut dismissed_success = false;
     while Instant::now() < deadline {
-        enum VerifyObs {
-            SuccessClose((u32, u32), Point),
-            Dialog(PurchaseQuote),
-            Other(Vec<OcrFragment>),
-        }
-        let obs = super::cn_nav::observe_with_recovery(
+        let obs = super::cn_nav::observe_file_with_recovery(
             app,
             cv,
             device,
@@ -538,14 +567,15 @@ pub(crate) fn verify_purchase_with(
             frame,
             true,
             |cv, frame, size| {
-                let rows = ocr(cv, frame, area(0., 0., 1., 1.))?;
-                if let Some(close) = purchase_success_close(&rows, receipt) {
-                    return Ok(VerifyObs::SuccessClose(size, close));
-                }
-                if is_dialog(&rows) {
-                    return Ok(VerifyObs::Dialog(read_dialog(cv, frame)?));
-                }
-                Ok(VerifyObs::Other(rows))
+                purchase_snapshot(
+                    cv,
+                    frame,
+                    size,
+                    receipt,
+                    |cv, frame| ocr(cv, frame, area(0., 0., 1., 1.)),
+                    read_dialog,
+                    read_list,
+                )
             },
         )?;
         match obs {
@@ -558,20 +588,9 @@ pub(crate) fn verify_purchase_with(
                 pause(cancel)?;
                 continue;
             }
-            VerifyObs::Dialog(current) => {
-                if purchase_observed(receipt, &current.shop) {
+            VerifyObs::Quote(current) => {
+                if current.is_some_and(|q| purchase_observed(receipt, &q)) {
                     return Ok(true);
-                }
-                pause(cancel)?;
-                continue;
-            }
-            VerifyObs::Other(rows) => {
-                // A full inventory cannot reopen the quantity dialog. Read the list
-                // directly, including its verified currency icon, without extra taps.
-                if let Ok(current) = read_list(cv, frame, &rows) {
-                    if purchase_observed(receipt, &current) {
-                        return Ok(true);
-                    }
                 }
                 pause(cancel)?;
             }

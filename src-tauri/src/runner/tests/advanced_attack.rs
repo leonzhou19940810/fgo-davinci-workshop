@@ -119,6 +119,7 @@ fn ordinary_advanced_mode_uses_the_first_matching_rule_in_configured_order() {
             color: color.into(),
         };
     let strategy = AdvancedCardStrategy {
+        avoid_adjacent_same_servant: false,
         custom_rules: vec![
             GrandCardRuleConfig {
                 id: "miss".into(),
@@ -171,6 +172,7 @@ fn ordinary_advanced_rule_prefers_higher_crit_between_equivalent_cards() {
             color: color.into(),
         };
     let strategy = AdvancedCardStrategy {
+        avoid_adjacent_same_servant: false,
         custom_rules: vec![GrandCardRuleConfig {
             id: "same-card".into(),
             name: "同色卡".into(),
@@ -372,4 +374,76 @@ fn advanced_auto_np_output_prefers_ready_np_and_arts_cards() {
     assert!(picks
         .iter()
         .any(|pick| matches!(pick, Pick::Card { slot: 2, .. })));
+}
+
+#[test]
+fn alternating_normal_and_grand_strategy_defaults_and_roundtrip() {
+    let ordinary: AdvancedCardStrategy = serde_json::from_str(r#"{"customRules":[]}"#).unwrap();
+    let grand: GrandCardStrategy = serde_json::from_str("{}").unwrap();
+    assert!(!ordinary.avoid_adjacent_same_servant && !grand.avoid_adjacent_same_servant);
+    let enabled: GrandCardStrategy =
+        serde_json::from_str(r#"{"avoidAdjacentSameServant":true}"#).unwrap();
+    assert_eq!(
+        serde_json::to_value(enabled).unwrap()["avoidAdjacentSameServant"],
+        true
+    );
+}
+
+#[test]
+fn alternating_commands_prefer_other_slot_and_fall_back_without_dropping_cards() {
+    let mut cards = vec![
+        command_card(0, Some(10), Some("b"), None),
+        command_card(1, Some(10), Some("b"), None),
+        command_card(2, Some(10), Some("a"), None),
+        command_card_with_support(3, Some(10), true, Some("a"), None),
+    ];
+    let members = [
+        frontline_member("owned", 0, 10, false),
+        frontline_member("friend", 1, 10, true),
+        None,
+    ];
+    let mut strategy = AdvancedCardStrategy::default();
+    let pick = |cards: &[CommandCardMatch], strategy: &AdvancedCardStrategy| {
+        pick_labels(&choose_ordinary_advanced_picks(cards, &[], &members, strategy).0)
+    };
+    assert_eq!(pick(&cards, &strategy), ["C0", "C1", "C2"]);
+    strategy.avoid_adjacent_same_servant = true;
+    assert_eq!(pick(&cards, &strategy), ["C0", "C3", "C2"]);
+    cards[3].is_stunned = true;
+    assert_eq!(pick(&cards, &strategy), ["C0", "C1", "C2"]);
+}
+
+#[test]
+fn adjacent_preference_keeps_fixed_np_and_first_matching_rule() {
+    let cards = vec![
+        command_card(0, Some(10), Some("b"), None),
+        command_card(1, Some(10), Some("a"), None),
+        command_card(2, Some(20), Some("a"), None),
+    ];
+    let mut strategy = custom_strategy(GrandCardRuleConfig {
+        id: "a".into(),
+        name: "固定宝具".into(),
+        slots: vec![
+            custom_rule_slot(Some(10), "np", "any"),
+            custom_rule_slot(None, "command", "any"),
+            custom_rule_slot(None, "command", "any"),
+        ],
+    });
+    strategy.avoid_adjacent_same_servant = true;
+    let pick = |strategy: &GrandCardStrategy| {
+        pick_labels(&choose_advanced_auto_picks(
+            &empty_advanced_scene(),
+            &cards,
+            &[np_slot(0, true)],
+            &[Some(10), Some(20), None],
+            &[false; 3],
+            &[grand_config(10, "buster", "damage")],
+            strategy,
+        ))
+    };
+    let labels = pick(&strategy);
+    assert_eq!(&labels[..2], ["NP0", "C2"]);
+    assert!(matches!(labels[2].as_str(), "C0" | "C1"));
+    strategy.custom_rules[0].slots[1] = custom_rule_slot(Some(10), "command", "buster");
+    assert_eq!(pick(&strategy), ["NP0", "C0", "C2"]);
 }

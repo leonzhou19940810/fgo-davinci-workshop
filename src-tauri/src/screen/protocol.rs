@@ -22,6 +22,8 @@ pub(super) enum SidecarCommand {
     FindRegion,
     FindSupports,
     GetFrame,
+    FreezeStreamFrame,
+    ClearFrozenFrame,
     LoadConfig,
     LoadTemplates,
     OcrRegion,

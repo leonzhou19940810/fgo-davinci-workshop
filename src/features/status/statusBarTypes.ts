@@ -16,6 +16,10 @@ type LogLevel = "info" | "warn" | "debug" | "localDebug";
 export interface AdbStatus {
   connected: boolean;
   deviceName: string | null;
+  issue?: "multiple_devices" | "selected_offline" | "ldplayer_adb_disabled" | null;
+  availableCount?: number;
+  selectedSerial?: string | null;
+  hint?: string | null;
 }
 
 export interface AdbDevicePreview {
@@ -23,6 +27,8 @@ export interface AdbDevicePreview {
   description: string;
   previewPath: string;
   selected: boolean;
+  emulatorKind?: "mumu" | "ldplayer" | "bluestacks" | "other";
+  emulatorLabel?: string | null;
   selectedMumu: boolean;
 }
 

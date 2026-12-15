@@ -57,6 +57,8 @@ fn device_preview_serializes_selected_mumu_marker_in_camel_case() {
         description: String::new(),
         preview_path: String::new(),
         selected: false,
+        emulator_label: Some("MuMu · 实例 0".into()),
+        emulator_kind: "mumu",
         selected_mumu: true,
     };
     let value = serde_json::to_value(preview).unwrap();
@@ -168,6 +170,32 @@ fn selection_save_and_memory_update_exclude_concurrent_poll() {
         Some("B")
     );
     assert_eq!(*disk.lock().unwrap(), "B");
+}
+
+async fn poll_adb_status(
+    selected: Option<String>,
+    run: impl FnMut(&[&str]) -> Option<String> + Send + 'static,
+) -> Result<AdbStatus, String> {
+    poll_with_probe(selected, None, run).await
+}
+
+#[test]
+fn offline_selection_ambiguity_and_disabled_ld_are_actionable() {
+    let devices = adb::Adb::ready_devices_from_output("List\n127.0.0.1:5555 device\nUSB device\n");
+    let old = status_for_devices(&devices[..1], Some("old".into()), true);
+    assert!(!old.connected && old.device_name.is_none());
+    let json = serde_json::to_value(old).unwrap();
+    assert_eq!(json["issue"], "selected_offline");
+    assert_eq!(json["selectedSerial"], "old");
+    assert_eq!(json["availableCount"], 1);
+    assert_eq!(
+        status_for_devices(&devices, None, true).issue,
+        Some("multiple_devices")
+    );
+    let ld = status_for_devices(&[], None, true);
+    assert_eq!(ld.issue, Some("ldplayer_adb_disabled"));
+    assert!(ld.hint.unwrap().contains("开启本地连接"));
+    assert!(status_for_devices(&[], None, false).issue.is_none());
 }
 
 #[test]
@@ -310,6 +338,22 @@ fn screenshot_save_path_keeps_or_adds_png_extension() {
 }
 
 #[test]
+fn saved_reset_cannot_run_while_an_unidentified_device_is_busy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let current = DeviceOperationCoordinator::for_profile(tmp.path(), uuid::Uuid::new_v4());
+    let other = DeviceOperationCoordinator::for_profile(tmp.path(), uuid::Uuid::new_v4());
+    let settings = Mutex::new(AdbDeviceSettings::default());
+    update_selected_serial(&settings, "emulator-5554", None, |_| Ok(())).unwrap();
+    let task = other.reserve(DeviceOperation::ResetResolution).unwrap();
+    task.bind_device("127.0.0.1:5555").unwrap();
+    let error = reserve_selected_adb_reset(&settings, &current).unwrap_err();
+    assert!(error.contains("无法核验本设备物理身份"));
+    drop(task);
+    let (serial, _reset) = reserve_selected_adb_reset(&settings, &current).unwrap();
+    assert_eq!(serial, "emulator-5554");
+}
+
+#[test]
 fn reset_reservation_uses_only_the_current_accounts_saved_device() {
     let root = tempfile::tempdir().unwrap();
     let profiles =
@@ -317,14 +361,16 @@ fn reset_reservation_uses_only_the_current_accounts_saved_device() {
     let current = DeviceOperationCoordinator::for_profile(
         root.path(),
         profiles.default_profile().unwrap().id,
-    );
+    )
+    .with_distinct_test_devices();
     let other = DeviceOperationCoordinator::for_profile(
         root.path(),
         profiles
             .create("小号".into(), crate::Server::Cn)
             .unwrap()
             .id,
-    );
+    )
+    .with_distinct_test_devices();
     let settings = Mutex::new(AdbDeviceSettings::default());
     let error = reserve_selected_adb_reset(&settings, &current).unwrap_err();
     assert!(error.contains("选择或连接 ADB 设备"));
@@ -467,4 +513,31 @@ fn scan_lists_local_devices_without_reconnecting_or_replacing_offline_remote_sel
         state.lock().unwrap().selected_adb_serial,
         saved.selected_adb_serial
     );
+}
+
+#[test]
+fn clear_invalidates_pending_poll_and_restart_probes_only_after_success() {
+    let settings = Mutex::new(AdbDeviceSettings {
+        selected_adb_serial: Some("offline".into()),
+        ..Default::default()
+    });
+    assert!(clear_selection(&settings, |_| Err("disk".into())).is_err());
+    assert!(settings.lock().unwrap().selected_adb_serial.is_some());
+    clear_selection(&settings, |next| {
+        assert!(next.selected_adb_serial.is_none());
+        Ok(())
+    })
+    .unwrap();
+    assert!(!update_selected_serial(&settings, "old", Some(0), |_| panic!()).unwrap());
+    let calls = std::cell::RefCell::new(Vec::new());
+    restart_server(
+        |verb| {
+            calls.borrow_mut().push(verb.to_owned());
+            Ok(())
+        },
+        || calls.borrow_mut().push("probe".into()),
+    )
+    .unwrap();
+    assert_eq!(*calls.borrow(), ["kill-server", "start-server", "probe"]);
+    assert!(restart_server(|_| Err("failed".into()), || panic!()).is_err());
 }

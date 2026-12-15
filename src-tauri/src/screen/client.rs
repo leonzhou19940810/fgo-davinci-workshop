@@ -75,6 +75,7 @@ pub struct SidecarClient {
     transport: Arc<Mutex<SidecarTransport>>,
     touch_settings: Arc<Mutex<TouchControlSettings>>,
     server: crate::Server,
+    frozen_path: Option<PathBuf>,
     stream: Option<StreamSession>,
     healthy: bool,
     consecutive_timeouts: u32,
@@ -144,14 +145,6 @@ impl SidecarClient {
         config_paths: &[PathBuf],
         server: crate::Server,
     ) -> Result<Self, String> {
-        let exe = crate::resolve_sidecar_exe(app)
-            .ok_or_else(|| "无法解析 mash-cv runtime，请先安装 CV 运行时".to_string())?;
-        if !exe.exists() {
-            return Err(format!(
-                "未找到 mash-cv runtime 可执行文件 ({}). 请先下载并安装当前版本需要的 CV 运行时。",
-                exe.display()
-            ));
-        }
         let code_dir = crate::resolve_sidecar_code_dir(app)
             .ok_or_else(|| "未找到应用内置的 CV 代码，请重新安装应用".to_string())?;
         if !code_dir.join("mash_cv").is_dir() {
@@ -160,8 +153,7 @@ impl SidecarClient {
                 code_dir.display()
             ));
         }
-        let models_dir = crate::resolve_sidecar_models_dir(app)
-            .ok_or_else(|| "无法解析 mash-cv OCR 模型目录，请先安装 CV runtime 包".to_string())?;
+        let (exe, models_dir) = crate::resolve_verified_sidecar(app)?;
         if !models_dir.is_dir() {
             return Err(format!(
                 "未找到 mash-cv OCR 模型目录 ({}). 请先下载并安装当前版本需要的 CV runtime 包。",
@@ -250,6 +242,7 @@ impl SidecarClient {
             })),
             touch_settings: app.state::<TouchControlSettingsState>().0.clone(),
             server,
+            frozen_path: None,
             stream: None,
             healthy: true,
             consecutive_timeouts: 0,
@@ -481,6 +474,24 @@ impl SidecarClient {
         }
     }
 
+    // Only the current observation's path aliases the frozen frame. Explicit
+    // paths to other images (e.g. reference material) must stay on the wire.
+    fn observation_request<'a>(
+        &self,
+        request: &'a serde_json::Value,
+    ) -> std::borrow::Cow<'a, serde_json::Value> {
+        if let Some(path) = self.frozen_path.as_deref() {
+            if request["imagePath"].as_str().map(Path::new) == Some(path) {
+                let mut payload = request.clone();
+                if let Some(object) = payload.as_object_mut() {
+                    object.remove("imagePath");
+                }
+                return std::borrow::Cow::Owned(payload);
+            }
+        }
+        std::borrow::Cow::Borrowed(request)
+    }
+
     /// Like `send_recv` but with a caller-specified timeout. Used by commands
     /// that can legitimately take longer than 10s (sidecar cold boot, scrcpy
     /// handshake).
@@ -494,11 +505,12 @@ impl SidecarClient {
         timeout: Duration,
     ) -> Result<serde_json::Value, CvError> {
         self.touch_activity();
+        let request = self.observation_request(request);
         let response = match self
             .transport
             .lock()
             .map_err(|_| CvError::from("sidecar transport lock poisoned"))
-            .and_then(|mut transport| transport.send_recv(request, timeout))
+            .and_then(|mut transport| transport.send_recv(&request, timeout))
         {
             Ok(resp) => {
                 self.consecutive_timeouts = 0;
@@ -703,19 +715,12 @@ impl SidecarClient {
         Ok(())
     }
 
-    /// Stop device streaming and release the memory-heavy OCR worker before
-    /// this client is placed back into the shared sidecar cache.
+    /// Stop device I/O. The OCR worker has its own idle reap timer, so short
+    /// transitions between navigation and support selection can reuse it.
     pub fn prepare_for_cache(&mut self) -> Result<(), CvError> {
         self.detection_screens = None;
         self.diagnostic_enabled = false;
-        let stream_error = self.stop_stream().err();
-        let ocr_error = self.release_ocr().err();
-        match (stream_error, ocr_error) {
-            (None, None) => Ok(()),
-            (Some(stream), None) => Err(stream),
-            (None, Some(ocr)) => Err(ocr),
-            (Some(stream), Some(ocr)) => Err(format!("{stream}; {ocr}").into()),
-        }
+        self.stop_stream()
     }
 
     /// Return the (width, height) of the live stream, if one was started.
@@ -791,6 +796,99 @@ impl SidecarClient {
             resp["attackFound"].as_bool().ok_or("missing attackFound")?,
             resp["menuFound"].as_bool().ok_or("missing menuFound")?,
         ))
+    }
+
+    pub(crate) fn freeze_stream_frame(
+        &mut self,
+        path: Option<&Path>,
+        wait: f64,
+        require_newer: bool,
+    ) -> Result<StreamFrameSaveOutcome, CvError> {
+        let after = self
+            .stream
+            .as_ref()
+            .and_then(|s| s.last_frame_id)
+            .filter(|_| require_newer);
+        let req = request(
+            SidecarCommand::FreezeStreamFrame,
+            serde_json::json!({
+                "waitSeconds": wait, "afterFrameId": after, "requireNewer":require_newer,
+            }),
+        )?;
+        let result = self.send_recv(&req);
+        let resp = match result {
+            Ok(resp) => resp,
+            Err(error) => {
+                // A lost reply can still have pinned the Python frame.
+                self.clear_frozen_frame();
+                return Err(error);
+            }
+        };
+        if resp["ok"] != true {
+            if require_newer && resp["streamAlive"] == true {
+                return Ok(StreamFrameSaveOutcome::StaticScreenNoNewerFrame);
+            }
+            return Ok(StreamFrameSaveOutcome::StreamDead(
+                resp["error"]
+                    .as_str()
+                    .unwrap_or("stream unavailable")
+                    .into(),
+            ));
+        }
+        let id = resp["frameId"].as_u64().unwrap_or(0);
+        let size = (
+            resp["width"].as_u64().unwrap_or(0) as u32,
+            resp["height"].as_u64().unwrap_or(0) as u32,
+        );
+        if resp["streamAlive"] != true || id <= after.unwrap_or(0) || size.0 == 0 || size.1 == 0 {
+            self.clear_frozen_frame();
+            return Err("invalid frozen stream frame".into());
+        }
+        if let Some(stream) = &mut self.stream {
+            stream.last_frame_id = Some(id);
+        }
+        self.frozen_path = path.map(Path::to_owned);
+        Ok(StreamFrameSaveOutcome::Saved { size })
+    }
+
+    pub(crate) fn read_frozen<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+        struct FrozenFrame<'a>(&'a mut SidecarClient);
+        impl Drop for FrozenFrame<'_> {
+            fn drop(&mut self) {
+                self.0.clear_frozen_frame();
+            }
+        }
+        let guard = FrozenFrame(self);
+        read(guard.0)
+    }
+
+    pub(crate) fn read_live_snapshot<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, CvError>,
+    ) -> Result<T, CvError> {
+        match self.freeze_stream_frame(None, 0.45, false)? {
+            StreamFrameSaveOutcome::Saved { .. } => {
+                let result = self.read_frozen(read);
+                if !self.is_healthy() {
+                    return Err("释放助战快照失败".into());
+                }
+                result
+            }
+            StreamFrameSaveOutcome::StreamDead(reason) => Err(reason.into()),
+            StreamFrameSaveOutcome::StaticScreenNoNewerFrame => Err("没有可用助战快照".into()),
+        }
+    }
+
+    pub(crate) fn clear_frozen_frame(&mut self) {
+        self.frozen_path = None;
+        let cleared = request(SidecarCommand::ClearFrozenFrame, serde_json::json!({}))
+            .map_err(CvError::from)
+            .and_then(|req| self.send_recv(&req))
+            .is_ok_and(|reply| reply["ok"] == true);
+        // Never return a client potentially holding stale pixels to the pool.
+        if !cleared {
+            self.healthy = false;
+        }
     }
 
     /// Save the latest live decoded stream frame directly as a lossless PNG to

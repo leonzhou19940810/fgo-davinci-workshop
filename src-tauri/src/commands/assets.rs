@@ -1,6 +1,8 @@
 //! Asset bundle status, import, download, and self-check commands.
 //! Base packs replace managed asset trees; patches merge without deleting unrelated files.
 
+use crate::sync_util::MutexExt;
+use std::collections::BTreeSet;
 use super::*;
 
 pub(crate) const ASSETS_MANIFEST_JSON: &str = include_str!("../../resources/assets-manifest.json");
@@ -183,24 +185,228 @@ pub(crate) struct AssetDownloadInstallResult {
     pub(crate) install_dir: String,
 }
 
+const IMAGE_DIRS: [&str; 4] = ["servants", "ces", "mystic-codes", "icons"];
+
+fn image_directories(assets: &Path) -> [PathBuf; 4] {
+    IMAGE_DIRS.map(|dir| assets.join(dir))
+}
+
+/// Only paths which were actually granted are authoritative for revocation.
+#[derive(Default)]
+pub(crate) struct ExternalImageGrants(Mutex<BTreeSet<PathBuf>>);
+
+fn external_images(root: &Path) -> Result<BTreeSet<PathBuf>, String> {
+    let assets = root.join("assets");
+    if !crate::platform::plain_directory(&assets) {
+        return Ok(BTreeSet::new());
+    }
+    image_directories(&assets)
+        .into_iter()
+        .filter(|dir| crate::platform::plain_directory(dir))
+        .map(|dir| dir.canonicalize().map_err(|e| format!("无法确定图片目录 {}：{e}", dir.display())))
+        .collect()
+}
+
+// Tauri also canonicalizes a deny pattern, which would follow a replacement
+// symlink. Deny the containing managed subtree in that case. Never deny
+// unrelated user directories outside the old resource root.
+fn revoke_historical(
+    dir: &Path,
+    forbid: &mut impl FnMut(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let managed = dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("图片授权路径无效")?;
+    let mut prefix = PathBuf::new();
+    for part in dir.components() {
+        prefix.push(part);
+        if !matches!(part, std::path::Component::Normal(_)) {
+            continue;
+        }
+        match prefix.symlink_metadata() {
+            Ok(meta) if crate::platform::is_redirect(&meta) => {
+                let safe = prefix
+                    .parent()
+                    .filter(|p| p.starts_with(managed))
+                    .ok_or("旧资源根目录已被重定向，请重启工房以撤销图片授权")?;
+                return forbid(safe);
+            }
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => break,
+            Err(e) => return Err(format!("无法核对旧图片授权路径：{e}")),
+        }
+    }
+    forbid(dir)
+}
+
+fn reconcile_image_grants(
+    history: &mut BTreeSet<PathBuf>,
+    desired: &BTreeSet<PathBuf>,
+    mut allow: impl FnMut(&Path) -> Result<bool, String>,
+    mut forbid: impl FnMut(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+    history.retain(|dir| {
+        if desired.contains(dir) {
+            return true;
+        }
+        match revoke_historical(dir, &mut forbid) {
+            Ok(()) => false,
+            Err(e) => {
+                errors.push(format!("无法撤销 {} 的图片授权：{e}", dir.display()));
+                true // Keep this entry for retry, including after a partial failure.
+            }
+        }
+    });
+    for dir in desired {
+        if history.contains(dir) {
+            continue;
+        }
+        match allow(dir) {
+            Ok(true) => {
+                history.insert(dir.clone());
+            }
+            Ok(false) => {}
+            Err(e) => errors.push(format!("无法授权图片目录 {}：{e}", dir.display())),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("。"))
+    }
+}
+
 pub(crate) fn refresh_asset_protocol_scope(app: &tauri::AppHandle) -> Result<(), String> {
-    let asset_scope = app.asset_protocol_scope();
-    if let Some(dir) = resolve_servant_assets_dir(app) {
-        asset_scope
+    let grants = app.state::<ExternalImageGrants>();
+    let mut history = grants.0.lock_or_recover();
+    let scope = app.asset_protocol_scope();
+    let root = effective_resource_root(app);
+    let default = app_data_dir(app);
+    let external = super::resource_storage::require_owned(&root, &default).and_then(|()| {
+        if root == default {
+            Ok(BTreeSet::new())
+        } else {
+            external_images(&root)
+        }
+    });
+    let allow = |dir: &Path| {
+        // Tauri forbids override allows until a new application session.
+        if scope.is_forbidden(dir) {
+            return Ok(false);
+        }
+        scope
             .allow_directory(dir, true)
             .map_err(|e| e.to_string())?;
+        Ok(true)
+    };
+    // If validation failed we must still revoke prior external authorizations.
+    reconcile_image_grants(
+        &mut history,
+        external.as_ref().unwrap_or(&BTreeSet::new()),
+        allow,
+        |dir| scope.forbid_directory(dir, true).map_err(|e| e.to_string()),
+    )?;
+    external?;
+    let mut locations = Vec::new();
+    if root == default {
+        locations.push(default.join("assets"));
     }
-    if let Some(dir) = resolve_ce_assets_dir(app) {
-        asset_scope
-            .allow_directory(dir, true)
-            .map_err(|e| e.to_string())?;
+    if let Ok(resources) = app.path().resource_dir() {
+        locations.push(resources.join("assets"));
     }
-    if let Some(dir) = resolve_mystic_code_assets_dir(app) {
-        asset_scope
-            .allow_directory(dir, true)
-            .map_err(|e| e.to_string())?;
+    #[cfg(debug_assertions)]
+    locations.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets"));
+    for base in locations {
+        if !crate::platform::plain_directory(&base) {
+            continue;
+        }
+        for dir in image_directories(&base) {
+            if crate::platform::plain_directory(&dir) {
+                allow(&dir)?;
+            }
+        }
     }
     Ok(())
+}
+
+pub(super) fn image_scope_revoked(app: &tauri::AppHandle, root: &Path) -> bool {
+    let scope = app.asset_protocol_scope();
+    image_directories(&root.join("assets"))
+        .iter()
+        .any(|dir| scope.is_forbidden(dir))
+}
+
+#[test]
+fn asset_protocol_includes_icons_but_never_exposes_the_resource_root() {
+    let assets = Path::new("external").join("assets");
+    assert_eq!(
+        image_directories(&assets),
+        ["servants", "ces", "mystic-codes", "icons"].map(|name| assets.join(name))
+    );
+}
+
+#[cfg(test)]
+mod grant_tests {
+    use super::*;
+
+    #[test]
+    fn historical_grants_revoked_even_when_icons_directory_was_replaced() {
+        for redirect in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let a = base.join("a");
+            let b = base.join("b");
+            let icons = a.join("assets/icons");
+            let replacement = b.join("assets/icons");
+            fs::create_dir_all(&icons).unwrap();
+            fs::create_dir_all(&replacement).unwrap();
+            let mut history = BTreeSet::new();
+            let mut allowed = BTreeSet::new();
+            let mut denied = BTreeSet::new();
+            let mut refresh = |root: &Path| reconcile_image_grants(
+                &mut history, &external_images(root).unwrap(),
+                |dir| { allowed.insert(dir.to_owned()); Ok(true) },
+                |dir| { denied.insert(dir.to_owned()); Ok(()) },
+            ).unwrap();
+            refresh(&a);
+            fs::remove_dir(&icons).unwrap();
+            if redirect {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&replacement, &icons).unwrap();
+                #[cfg(not(unix))]
+                fs::write(&icons, "replacement").unwrap();
+            } else {
+                fs::write(&icons, "replacement").unwrap();
+            }
+            refresh(&b);
+            fs::remove_file(&icons).unwrap();
+            fs::create_dir(&icons).unwrap();
+            let accessible = |path: &Path| allowed.contains(path) && !denied.iter().any(|dir| path.starts_with(dir));
+            assert!(allowed.contains(&icons));
+            assert!(!accessible(&icons));
+            assert!(accessible(&replacement));
+            assert_eq!(history, BTreeSet::from([replacement]));
+        }
+    }
+
+    #[test]
+    fn revoke_errors_are_reported_and_retained_for_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap().join("assets/icons");
+        let mut history = BTreeSet::from([dir.clone()]);
+        let result = reconcile_image_grants(
+            &mut history,
+            &BTreeSet::new(),
+            |_| panic!(),
+            |_| Err("denied".into()),
+        );
+        assert!(result.unwrap_err().contains("denied"));
+        assert!(history.contains(&dir));
+        reconcile_image_grants(&mut history, &BTreeSet::new(), |_| panic!(), |_| Ok(())).unwrap();
+        assert!(history.is_empty());
+    }
 }
 
 pub(crate) fn parse_assets_app_manifest(contents: &str) -> Result<AssetsAppManifest, String> {
