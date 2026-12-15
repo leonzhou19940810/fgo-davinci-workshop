@@ -1,7 +1,9 @@
 import { createContext, useCallback, useEffect, useRef, useState } from "react";
 import { invoke, listen } from "../../tauri";
 import { type SettingsSection } from "../settings/SettingsPage";
-import { localDateKey } from "./appTypes";
+import type { UpdateCheckPreferences } from "../../types/applicationUpdate";
+
+const UPDATE_INTERVAL_MS = 4 * 60 * 60 * 1000;
 
 export const SettingsLockedReasonContext = createContext<string | undefined>(undefined);
 
@@ -29,6 +31,9 @@ export function useNavigationLocks() {
 }
 
 export function useAppMenuEvents({
+  appendOperationLog,
+  retryWhenOnlineRef,
+  clearManualReminder,
   checkForUpdates,
   handleOpenPacketCapture,
   handleOpenSettings,
@@ -39,6 +44,9 @@ export function useAppMenuEvents({
   setSettingsOpen,
   setSettingsSection,
 }: {
+  appendOperationLog: (message: string, level: "warn") => void;
+  retryWhenOnlineRef: React.MutableRefObject<boolean>;
+  clearManualReminder: (version: string | null) => void;
   checkForUpdates: (manual: boolean) => Promise<void>;
   handleOpenPacketCapture: () => void;
   handleOpenSettings: () => void;
@@ -49,22 +57,56 @@ export function useAppMenuEvents({
   setSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setSettingsSection: React.Dispatch<React.SetStateAction<SettingsSection>>;
 }) {
+  const [preferences, setPreferences] = useState<UpdateCheckPreferences | null>(null);
+
   useEffect(() => {
     let cancelled = false;
-    const today = localDateKey(new Date());
-    invoke<boolean>("should_check_updates_today", { today })
-      .then((shouldCheck) => {
-        if (!shouldCheck || cancelled) return;
-        return checkForUpdates(false).finally(() => {
-          if (!cancelled) {
-            void invoke("mark_update_checked_today", { date: today });
-          }
-        });
-      })
-      .catch((err) => {
-        console.error("daily update check failed", err);
-      });
+    const unlisten = listen<UpdateCheckPreferences>("update-check-preferences-changed", ({ payload }) => {
+      if (cancelled) return;
+      if (!payload.autoCheckOnStartup) retryWhenOnlineRef.current = false;
+      clearManualReminder(payload.dismissedVersion);
+      setPreferences(payload);
+    }).catch((err) => {
+      if (!cancelled) appendOperationLog(`监听更新偏好失败：${String(err)}`, "warn");
+    });
+    // Subscribe first. An event or explicit save takes precedence over a late startup read.
+    void unlisten.then(async () => {
+      if (cancelled) return;
+      const saved = await invoke<UpdateCheckPreferences>("get_update_check_preferences");
+      if (!cancelled) setPreferences((current) => current ?? saved);
+    }).catch((err) => {
+      if (!cancelled) appendOperationLog(`读取更新检查设置失败：${String(err)}`, "warn");
+    });
+    return () => {
+      cancelled = true;
+      void unlisten.then((fn) => fn?.());
+    };
+  }, [appendOperationLog, clearManualReminder, retryWhenOnlineRef]);
 
+  useEffect(() => {
+    retryWhenOnlineRef.current = false;
+    if (!preferences?.autoCheckOnStartup) return;
+    const check = () => { void checkForUpdates(false); };
+    check();
+    const interval = window.setInterval(check, UPDATE_INTERVAL_MS);
+    let debounce: number | undefined;
+    const onOnline = () => {
+      if (!retryWhenOnlineRef.current) return;
+      window.clearTimeout(debounce);
+      debounce = window.setTimeout(() => {
+        if (retryWhenOnlineRef.current) check();
+      }, 500);
+    };
+    window.addEventListener("online", onOnline);
+    return () => {
+      retryWhenOnlineRef.current = false;
+      window.removeEventListener("online", onOnline);
+      window.clearTimeout(debounce);
+      window.clearInterval(interval);
+    };
+  }, [preferences?.autoCheckOnStartup, checkForUpdates, retryWhenOnlineRef]);
+
+  useEffect(() => {
     const unlistenMenu = listen("updater-check-requested", () => {
       void checkForUpdates(true);
     });
@@ -86,7 +128,6 @@ export function useAppMenuEvents({
     const unlistenPacketCapture = listen("packet-capture-requested", handleOpenPacketCapture);
 
     return () => {
-      cancelled = true;
       unlistenMenu.then((fn) => fn());
       unlistenSelfCheck.then((fn) => fn());
       unlistenSettings.then((fn) => fn());
@@ -96,5 +137,5 @@ export function useAppMenuEvents({
       unlistenPacketCapture.then((fn) => fn());
     };
   }, [checkForUpdates, runSelfCheck, saveAdbScreenshot, isNavigationLocked, setSettingsSection, setSettingsOpen, setDeviceResolutionOpen, handleOpenPacketCapture, handleOpenSettings]);
-  return {};
+  return { preferences, setPreferences };
 }

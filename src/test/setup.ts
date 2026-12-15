@@ -344,11 +344,23 @@ vi.mock("@tauri-apps/api/core", () => ({
           supportFullListOcrFallback:
             cmd === "set_support_full_list_ocr_fallback" ? Boolean(args?.value) : false,
         };
-      case "should_check_updates_today":
-        return false;
+      case "get_update_check_preferences":
+      case "set_auto_check_updates":
+      case "dismiss_update_reminder":
+        return {
+          autoCheckOnStartup: args?.value ?? true,
+          dismissedVersion: args?.version ?? null,
+          lastCheckedAtMs: null,
+        };
       case "get_packet_capture_workspace":
         return { capture: { phase: "idle", serial: null, message: "" }, history: { records: [], defaultRecordId: null } };
-      case "mark_update_checked_today":
+      case "check_application_update":
+        return { status: "upToDate" };
+      case "is_application_update_superseded":
+        return false;
+      case "begin_application_update":
+      case "finish_application_update":
+      case "mark_application_update_installed":
         return null;
       // Default to "no portrait on disk" so component tests render
       // the placeholder branch unless they explicitly opt in. Tests

@@ -161,15 +161,19 @@ function runGhFailClosed(args, { runGh = defaultGhRunner, allowNotFound = false,
   throw new Error(`GitHub remote state query failed (fail-closed) for 'gh ${args.join(" ")}': ${lastError}`);
 }
 
+function assertWorkshopRepo(repo) {
+  if (repo !== "leonzhou19940810/fgo-davinci-workshop") {
+    throw new Error(`Unexpected DaVinci Workshop release repository: ${repo}`);
+  }
+}
+
 export function queryRemoteReleaseState({
   repo,
   tag,
   runGh = defaultGhRunner,
   maxAttempts = 3,
 } = {}) {
-  if (!repo || !/^[^/\s]+\/[^/\s]+$/.test(repo)) {
-    throw new Error(`Invalid GitHub repository slug: ${repo}`);
-  }
+  assertWorkshopRepo(repo);
   const opts = { runGh, maxAttempts };
 
   // 1. Resolve existing git tag commit SHA (explicit 404 means tag does not exist yet).
@@ -289,12 +293,11 @@ export function assembleVerifiedRelease({
   outDir,
   existingFeed = null,
   existingRelease = null,
+  notes,
   verifySigFn = verifySignature,
   pubDate = new Date().toISOString(),
 }) {
-  if (!repo || !/^[^/\s]+\/[^/\s]+$/.test(repo)) {
-    throw new Error(`Invalid GitHub repository slug: ${repo}`);
-  }
+  assertWorkshopRepo(repo);
   assertReleaseChannelSafety({ version, tag, existingFeed });
 
   const baseUrl = `https://github.com/${repo}/releases/download/${tag}`;
@@ -381,7 +384,7 @@ export function assembleVerifiedRelease({
 
   const latest = {
     version,
-    notes: `达·芬奇工房（DaVinci） ${tag}\n\n基于开源项目 Mash（ZaiZheTingDun，MIT License）二次开发。详细变更请见 GitHub Release 页面。`,
+    notes: notes ?? `达·芬奇工房（DaVinci） ${tag}\n\n基于开源项目 Mash（ZaiZheTingDun，MIT License）二次开发。详细变更请见 GitHub Release 页面。`,
     pub_date: effectivePubDate,
     platforms,
   };
@@ -398,6 +401,13 @@ export function assembleVerifiedRelease({
 function getArg(args, flag) {
   const idx = args.indexOf(flag);
   return idx >= 0 ? args[idx + 1] : undefined;
+}
+
+export function readReleaseNotes(args, env = process.env) {
+  const file = getArg(args, "--notes-file") || env.RELEASE_NOTES_FILE;
+  if (!file) return undefined;
+  const markdown = fs.readFileSync(file, "utf8");
+  return markdown.trim() ? markdown : undefined;
 }
 
 function main() {
@@ -438,6 +448,7 @@ function main() {
     const distDir = getArg(args, "--dist") || "dist-release";
     const outDir = getArg(args, "--out") || "publish-assets";
     const missingListPath = getArg(args, "--missing-out");
+    const notes = readReleaseNotes(args);
     const remote = queryRemoteReleaseState({
       repo: process.env.GITHUB_REPOSITORY,
       tag: identity.tag,
@@ -454,6 +465,7 @@ function main() {
       tag: identity.tag,
       repo: process.env.GITHUB_REPOSITORY,
       pubkey: identity.pubkey,
+      notes,
       distDir,
       outDir,
       existingFeed: remote.existingFeed,

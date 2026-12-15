@@ -46,20 +46,33 @@ const assetHash = await sha256(values["assets-zip"]);
 if (!manualImport.bases.some(base => base.version === assetsVersion && base.sha256.toLowerCase() === assetHash)) {
   throw new Error("素材包 SHA-256 与清单目标版本 v" + assetsVersion + " 不匹配");
 }
+function brandedRuntimeName(sourceName) {
+  return sourceName.replace(/^mash-cv-runtime-/i, "davinci-cv-runtime-");
+}
+
 const runtimes = [];
 if (values["runtime-dir"]) {
   const { platforms } = await manifest("runtime");
-  const allowed = new Map(Object.values(platforms).map(platform => [
-    basename(new URL(platform.runtimeUrl).pathname), platform.runtimeSha256.toLowerCase(),
-  ]));
+  const allowed = new Map();
+  for (const platform of Object.values(platforms)) {
+    const upstreamName = basename(new URL(platform.runtimeUrl).pathname);
+    const exportName = brandedRuntimeName(upstreamName);
+    const spec = { exportName, sha256: platform.runtimeSha256.toLowerCase() };
+    allowed.set(upstreamName, spec);
+    allowed.set(exportName, spec);
+  }
+  const seenRuntimes = new Set();
   for (const path of await filesIn(values["runtime-dir"], /\.zip$/)) {
     const name = basename(path);
-    if (!allowed.has(name)) continue;
-    if (await sha256(path) !== allowed.get(name)) throw new Error("运行时 SHA-256 与清单不匹配：" + name);
-    runtimes.push(path);
+    const spec = allowed.get(name);
+    if (!spec) continue;
+    if (await sha256(path) !== spec.sha256) throw new Error("运行时 SHA-256 与清单不匹配：" + name);
+    if (seenRuntimes.has(spec.exportName)) continue;
+    seenRuntimes.add(spec.exportName);
+    runtimes.push([spec.exportName, path]);
   }
 }
-const files = [...installers, ...runtimes].map(path => [basename(path), path]);
+const files = [...installers.map(path => [basename(path), path]), ...runtimes];
 files.push([assets, values["assets-zip"]]);
 const names = files.map(([name]) => name.toLowerCase());
 if (new Set(names).size !== names.length) throw new Error("存在同名文件，请按平台区分文件名");
@@ -82,7 +95,7 @@ ${installers.map(file => "  " + basename(file)).join("\n")}
 三、离线导入
 首次启动在准备页找到「素材包」，点击「从本地导入」，选择 ${assets}。已进入应用可从「设置 → 资源管理 → 素材包 → 从本地导入」一键导入。
 若提示 CV 运行时未安装，请在同页「CV 运行时 → 从本地导入」选择与当前系统、芯片及应用要求版本一致的运行时 ZIP。
-${runtimes.length ? "随包运行时\n" + runtimes.map(file => "  " + basename(file)).join("\n") : "本包不含 CV 运行时。如本机尚未安装，请向分享者索取对应 ZIP。"}
+${runtimes.length ? "随包运行时\n" + runtimes.map(([name]) => "  " + name).join("\n") : "本包不含 CV 运行时。如本机尚未安装，请向分享者索取对应 ZIP。"}
 等两项均显示已就绪，再按应用提示连接模拟器或安卓设备。不需要访问 GitHub。
 
 四、问题反馈

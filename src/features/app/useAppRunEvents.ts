@@ -1,4 +1,3 @@
-import type { Update } from "@tauri-apps/plugin-updater";
 import { useCallback, useEffect } from "react";
 import {
   appendCoalescedOperationLog,
@@ -20,7 +19,6 @@ import {
 } from "../../types/battleRunStatus";
 
 export function useAppRunEvents({
-  availableUpdate,
   battleStartPanel,
   setBattleDailyStatistics,
   setBattleRunStatus,
@@ -28,7 +26,6 @@ export function useAppRunEvents({
   setOperationLogs,
   startupReady
 }: {
-  availableUpdate: Update | null;
   battleStartPanel: BattleStartPanel;
   setBattleDailyStatistics: React.Dispatch<React.SetStateAction<BattleDailyStatistics | null>>;
   setBattleRunStatus: React.Dispatch<React.SetStateAction<BattleRunStatus | null>>;
@@ -131,11 +128,6 @@ export function useAppRunEvents({
     setBottomPanel("none");
   }, [setBottomPanel, setOperationLogs]);
 
-  useEffect(() => {
-    return () => {
-      if (availableUpdate) void availableUpdate.close().catch(console.error);
-    };
-  }, [availableUpdate]);
   return {
     appendOperationLog,
     handleAutomationStart,

@@ -9,7 +9,7 @@ import {
   Text,
   Tooltip,
 } from "@radix-ui/themes";
-import type { Update } from "@tauri-apps/plugin-updater";
+import type { ApplicationUpdateInfo, UpdateCheckPreferences } from "../../types/applicationUpdate";
 import { DiamondSwitch } from "../../components/common/DiamondSwitch";
 import { forkAttribution } from "../../config/forkAttribution";
 import { SettingsRow } from "./SettingsRow";
@@ -45,6 +45,8 @@ export function SettingsBasicPage({
   colorThemeError,
   onColorThemeReload,
   onColorThemeChange,
+  autoCheckOnStartup,
+  onUpdatePreferencesChange,
   availableUpdate,
   updateChecking = false,
   updateInstalling = false,
@@ -63,7 +65,9 @@ export function SettingsBasicPage({
   colorThemeError?: string;
   onColorThemeReload?: () => Promise<void>;
   onColorThemeChange?: (value: AppColorTheme) => Promise<void>;
-  availableUpdate?: Pick<Update, "version" | "currentVersion" | "body"> | null;
+  autoCheckOnStartup?: boolean;
+  onUpdatePreferencesChange?: (preferences: UpdateCheckPreferences) => void;
+  availableUpdate?: ApplicationUpdateInfo | null;
   updateChecking?: boolean;
   updateInstalling?: boolean;
   updateProgressText?: string | null;
@@ -86,6 +90,7 @@ export function SettingsBasicPage({
   const [error, setError] = useState<string | null>(null);
   const [savedMessage, setSavedMessage] = useState<string | null>(null);
   const [savingGender, setSavingGender] = useState(false);
+  const [savingAutoCheck, setSavingAutoCheck] = useState(false);
   const [savingCompanion, setSavingCompanion] = useState(false);
   const [savingColorTheme, setSavingColorTheme] = useState(false);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
@@ -96,6 +101,21 @@ export function SettingsBasicPage({
       setFeedbackError(`打开反馈页面失败：${String(err)}`);
     });
   }, []);
+
+  const saveAutoCheck = async (value: boolean) => {
+    setSavingAutoCheck(true);
+    setError(null);
+    setSavedMessage(null);
+    try {
+      const saved = await invoke<UpdateCheckPreferences>("set_auto_check_updates", { value });
+      onUpdatePreferencesChange?.(saved);
+      setSavedMessage("已保存");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSavingAutoCheck(false);
+    }
+  };
 
   const saveCompanion = async (value: boolean) => {
     if (!onShowWorkshopCompanionChange) return;
@@ -307,12 +327,23 @@ export function SettingsBasicPage({
         <section className="settings-basic-group" aria-label="应用更新与反馈">
           <Heading as="h3" size="3" className="settings-basic-group-title">应用更新与反馈</Heading>
           <SettingsRow
+            label="启动时自动联网检查更新"
+            description="启动应用及后台每 4 小时自动检查 GitHub 仓库最新版本，发现新版本时提醒更新"
+          >
+            <DiamondSwitch
+              aria-label="启动时自动联网检查更新"
+              checked={autoCheckOnStartup ?? true}
+              disabled={savingAutoCheck}
+              onCheckedChange={(value) => void saveAutoCheck(value)}
+            />
+          </SettingsRow>
+          <SettingsRow
             label="检查应用更新"
             description={`${forkAttribution.forkDisplayName}${appVersion ? ` v${appVersion}` : ""} · 支持签名应用内一键更新；国服关卡目录可在「国服关卡资料」刷新免发版更新`}
             help={updateHelp}
           >
-            {availableUpdate && onInstallUpdate ? (
-              <>
+            {availableUpdate ? (
+              <Flex gap="2" wrap="wrap" align="center" justify="end">
                 <Button
                   type="button"
                   size="1"
@@ -323,17 +354,29 @@ export function SettingsBasicPage({
                 >
                   重检
                 </Button>
+                {availableUpdate.canInstall && (
+                  <Button
+                    type="button"
+                    size="1"
+                    disabled={updateChecking || updateInstalling || !onInstallUpdate}
+                    onClick={onInstallUpdate}
+                  >
+                    {updateInstalling && <Spinner size="1" />}
+                    {updateInstalling ? (updateProgressText ?? "更新中…") : `更新 v${availableUpdate.version}`}
+                  </Button>
+                )}
                 <Button
                   type="button"
-                  size="2"
-                  variant="solid"
-                  disabled={updateChecking || updateInstalling}
-                  onClick={onInstallUpdate}
+                  size="1"
+                  variant={availableUpdate.canInstall ? "soft" : "solid"}
+                  aria-label={availableUpdate.canInstall ? "更新 GitHub ↗" : undefined}
+                  onClick={() => void openExternalUrl(availableUpdate.releaseUrl).catch((err) => {
+                    setError(`打开更新页面失败：${String(err)}`);
+                  })}
                 >
-                  {updateInstalling ? <Spinner size="1" /> : null}
-                  {updateInstalling ? (updateProgressText ?? "更新中…") : `更新 v${availableUpdate.version}`}
+                  {availableUpdate.canInstall ? "GitHub ↗" : `前往 GitHub 下载 v${availableUpdate.version}`}
                 </Button>
-              </>
+              </Flex>
             ) : (
               <Button
                 type="button"

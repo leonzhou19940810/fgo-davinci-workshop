@@ -119,6 +119,7 @@ pub fn run() {
             };
             app.manage(commands::quest_guide::QuestGuideCache::default());
             app.manage(commands::ap_notices::NoticeCache::default());
+            app.manage(commands::settings::UpdatePreferencesStore::new(&data_root));
             app.manage(profiles);
             app.manage(migration);
             app.manage(device_operation::GameOperationGeneration::default());
@@ -248,6 +249,8 @@ pub fn run() {
             commands::automation::plan_cn_embers,
             commands::ap_notices::get_cn_ap_notices,
             commands::settings::check_application_update,
+            commands::settings::is_application_update_superseded,
+            commands::settings::mark_application_update_installed,
             mcp::get_mcp_server_status,
             mcp::start_mcp_server,
             mcp::set_mcp_battle_permission,
@@ -418,8 +421,9 @@ pub fn run() {
             commands::settings::set_auto_capture_skill_use_probe,
             commands::settings::set_auto_capture_unrecognized_critical_chance,
             commands::settings::set_simulate_stuck_attack_selection,
-            commands::settings::should_check_updates_today,
-            commands::settings::mark_update_checked_today,
+            commands::settings::get_update_check_preferences,
+            commands::settings::set_auto_check_updates,
+            commands::settings::dismiss_update_reminder,
             commands::automation::start_automation,
             commands::rank_up_quest::capture_rank_up_quest_page,
             commands::automation::start_rank_up_quest_automation,

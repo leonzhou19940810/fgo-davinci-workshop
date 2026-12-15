@@ -22,7 +22,6 @@ import type { Project } from "../types/project";
 
 
 import type { PacketCaptureWorkspace } from "../types/packetCapture";
-import type { Update } from "@tauri-apps/plugin-updater";
 import type { LotteryDrawStatus } from "../types/lotteryDraw";
 import { checkApplicationUpdate } from "../features/settings/applicationUpdate";
 
@@ -616,16 +615,19 @@ describe("App active project restore", () => {
     expect(await screen.findByText("第一套")).toBeInTheDocument();
   });
 
-  it.each(["daily", "manual"] as const)("opens release notes only for an available update after a %s check", async (source) => {
+  it.each(["startup", "manual"] as const)("offers release notes for an available update after a %s check", async (source) => {
     const checkManually = captureManualUpdateCheck();
-    installAppMock("project-1", { shouldCheckUpdatesToday: source === "daily" });
+    installAppMock("project-1", { autoCheckOnStartup: source === "startup" });
     const notes = "v0.8.0\n\n### 修复\n\n- **启动问题**\n  - 改进 `mash` 启动流程。\n\nv0.7.27\n\n1. 提升识别稳定性。";
     vi.mocked(checkApplicationUpdate).mockResolvedValue({
       version: "0.8.0",
       currentVersion: "0.7.26",
       body: notes,
+      canInstall: true,
+      source: "updater",
+      releaseUrl: "https://github.com/leonzhou19940810/fgo-davinci-workshop/releases/tag/v0.8.0",
       close: vi.fn().mockResolvedValue(undefined),
-    } as unknown as Update);
+    });
     const user = userEvent.setup();
 
     renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
@@ -633,7 +635,11 @@ describe("App active project restore", () => {
     if (source === "manual") {
       expect(screen.queryByRole("button", { name: "更新日志" })).not.toBeInTheDocument();
       await act(async () => checkManually());
+    } else {
+      expect(screen.queryByRole("region", { name: "更新日志" })).not.toBeInTheDocument();
+      await user.click(await screen.findByRole("button", { name: "查看更新日志" }));
     }
+    expect(screen.getByRole("region", { name: "新版本提醒" })).toHaveTextContent("应用内一键更新");
 
     const panel = await screen.findByRole("region", { name: "更新日志" });
     const log = within(panel);
@@ -657,9 +663,9 @@ describe("App active project restore", () => {
     expect(tab).toHaveAttribute("aria-pressed", "false");
   });
 
-  it.each(["daily", "manual"] as const)("keeps the release notes tab hidden when a %s check finds no update", async (source) => {
+  it.each(["startup", "manual"] as const)("keeps the release notes tab hidden when a %s check finds no update", async (source) => {
     const checkManually = captureManualUpdateCheck();
-    installAppMock("project-1", { shouldCheckUpdatesToday: source === "daily" });
+    installAppMock("project-1", { autoCheckOnStartup: source === "startup" });
 
     renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
     await screen.findByText("第一套");
@@ -667,9 +673,7 @@ describe("App active project restore", () => {
       await act(async () => checkManually());
       expect(screen.getByText("当前已是最新版本")).toBeVisible();
     } else {
-      await waitFor(() => expect(invoke).toHaveBeenCalledWith(
-        "mark_update_checked_today", { date: expect.any(String) },
-      ));
+      await waitFor(() => expect(checkApplicationUpdate).toHaveBeenCalled());
     }
     expect(screen.queryByRole("button", { name: "更新日志" })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "更新日志" })).not.toBeInTheDocument();
@@ -733,8 +737,8 @@ describe("App active project restore", () => {
           return { connected: false, deviceName: null };
         case "get_server":
           return "JP";
-        case "should_check_updates_today":
-          return false;
+        case "get_update_check_preferences":
+          return { autoCheckOnStartup: false, dismissedVersion: null, lastCheckedAtMs: null };
         default:
           return null;
       }

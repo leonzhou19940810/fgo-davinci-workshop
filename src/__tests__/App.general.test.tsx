@@ -7,7 +7,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 import { listen } from "@tauri-apps/api/event";
 
-import type { DownloadEvent,Update } from "@tauri-apps/plugin-updater";
+import type { DownloadEvent } from "@tauri-apps/plugin-updater";
 
 import { beforeEach,describe,expect,it,vi } from "vitest";
 
@@ -268,9 +268,9 @@ describe("App active project restore", () => {
     });
     let finishDownload!: () => void;
     const pendingDownload = new Promise<void>((resolve) => { finishDownload = resolve; });
-    const download = vi.fn(async (onEvent: (event: DownloadEvent) => void) => {
+    const download = vi.fn(async (onEvent?: (event: DownloadEvent) => void) => {
       await pendingDownload;
-      onEvent({ event: "Finished" });
+      onEvent?.({ event: "Finished" });
     });
     const install = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
     const beginApplicationUpdate = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
@@ -289,9 +289,12 @@ describe("App active project restore", () => {
       currentVersion: "0.7.26",
       download,
       install,
+      canInstall: true,
+      source: "updater",
+      releaseUrl: "https://github.com/leonzhou19940810/fgo-davinci-workshop/releases/tag/v0.8.0",
       close: vi.fn().mockResolvedValue(undefined),
-    } as unknown as Update);
-    installAppMock("project-1", { beginApplicationUpdate });
+    });
+    installAppMock("project-1", { beginApplicationUpdate, autoCheckOnStartup: false });
     const user = userEvent.setup();
 
     renderWithTheme(
@@ -315,12 +318,16 @@ describe("App active project restore", () => {
     expect(await screen.findByText(new RegExp(`更新失败：.*${message}`))).toBeVisible();
     expect(beginApplicationUpdate).toHaveBeenCalledTimes(failure === "download" ? 0 : 1);
     expect(install).toHaveBeenCalledTimes(failure === "installer" ? 1 : 0);
+    expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "mark_application_update_installed")).toBe(false);
 
     await user.click(screen.getByRole("button", { name: "更新" }));
     await waitFor(() => expect(screen.queryByRole("button", { name: "更新日志" })).not.toBeInTheDocument());
     expect(screen.queryByRole("region", { name: "更新日志" })).not.toBeInTheDocument();
     expect(download).toHaveBeenCalledTimes(failure === "download" ? 2 : 1);
     expect(install).toHaveBeenCalledTimes(failure === "installer" ? 2 : 1);
+    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "mark_application_update_installed"))
+      .toEqual([["mark_application_update_installed", { version: "0.8.0" }]]);
+    expect(invoke).toHaveBeenCalledWith("begin_application_update", { version: "0.8.0" });
     const reservations = vi.mocked(invoke).mock.calls.map(([command]) => command).filter(
       (command) => command === "begin_application_update" || command === "finish_application_update",
     );
@@ -370,8 +377,8 @@ describe("App active project restore", () => {
           return { connected: false, deviceName: null };
         case "get_server":
           return "JP";
-        case "should_check_updates_today":
-          return false;
+        case "get_update_check_preferences":
+          return { autoCheckOnStartup: false, dismissedVersion: null, lastCheckedAtMs: null };
         default:
           return null;
       }

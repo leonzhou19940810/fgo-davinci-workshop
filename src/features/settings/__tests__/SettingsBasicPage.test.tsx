@@ -211,6 +211,11 @@ describe("SettingsBasicPage", () => {
       return null;
     });
 
+    const releaseUrl = "https://github.com/leonzhou19940810/fgo-davinci-workshop/releases/tag/v0.37.0";
+    const availableUpdate = {
+      currentVersion: "0.36.0", version: "0.37.0", body: "修复说明",
+      canInstall: true, source: "updater" as const, releaseUrl,
+    };
     const onCheckForUpdates = vi.fn();
     const onInstallUpdate = vi.fn();
     const user = userEvent.setup();
@@ -251,7 +256,7 @@ describe("SettingsBasicPage", () => {
     rerender(
       <SettingsBasicPage
         active
-        availableUpdate={{ currentVersion: "0.36.0", version: "0.37.0", body: "修复说明" }}
+        availableUpdate={availableUpdate}
         onCheckForUpdates={onCheckForUpdates}
         onInstallUpdate={onInstallUpdate}
       />
@@ -259,13 +264,15 @@ describe("SettingsBasicPage", () => {
     expect(within(updateSection).getByText("发现新版本 v0.37.0")).toBeInTheDocument();
     await user.click(within(updateSection).getByRole("button", { name: "更新 v0.37.0" }));
     expect(onInstallUpdate).toHaveBeenCalledOnce();
+    await user.click(within(updateSection).getByRole("button", { name: "更新 GitHub ↗" }));
+    expect(openExternalUrl).toHaveBeenCalledWith(releaseUrl);
     await user.click(within(updateSection).getByRole("button", { name: "重检" }));
     expect(onCheckForUpdates).toHaveBeenCalledTimes(2);
 
     rerender(
       <SettingsBasicPage
         active
-        availableUpdate={{ currentVersion: "0.36.0", version: "0.37.0", body: "修复说明" }}
+        availableUpdate={availableUpdate}
         updateCheckNotice={{ kind: "error", message: "检查更新失败: network timeout" }}
         onCheckForUpdates={onCheckForUpdates}
         onInstallUpdate={onInstallUpdate}
@@ -275,6 +282,13 @@ describe("SettingsBasicPage", () => {
       "检查更新失败: network timeout"
     );
 
+    rerender(
+      <SettingsBasicPage active availableUpdate={{ ...availableUpdate, source: "github", canInstall: false }}
+        onCheckForUpdates={onCheckForUpdates} />
+    );
+    expect(within(updateSection).queryByRole("button", { name: "更新 v0.37.0" })).not.toBeInTheDocument();
+    await user.click(within(updateSection).getByRole("button", { name: "前往 GitHub 下载 v0.37.0" }));
+    expect(openExternalUrl).toHaveBeenLastCalledWith(releaseUrl);
     await user.click(within(updateSection).getByRole("button", { name: "免登录反馈" }));
     expect(openExternalUrl).toHaveBeenCalledWith(forkAttribution.forkFeedbackFormUrl);
     await user.click(within(updateSection).getByRole("button", { name: "GitHub ↗" }));

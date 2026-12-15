@@ -1,4 +1,5 @@
 use crate::sync_util::MutexExt;
+use crate::commands::settings::UpdatePreferencesStore;
 use crate::device_operation::{DeviceOperation, DeviceOperationCoordinator, DeviceOperationLease};
 use crate::packet_capture::ResponseStore;
 use crate::storage::{open_lock_file, write_bytes_atomic};
@@ -138,11 +139,11 @@ impl ProfileWork {
         &self,
         root: &Path,
         exclusive: bool,
-        reserve_devices: impl FnOnce() -> Result<Option<DeviceOperationLease>, String>,
+        preflight: impl FnOnce() -> Result<Option<DeviceOperationLease>, String>,
     ) -> Result<(), String> {
         let mut active = self.application.lock_or_recover();
         let application = Resource::Application.lease(root)?;
-        let devices = reserve_devices()?;
+        let devices = preflight()?;
         // Publish exclusivity only after checking devices. Accepted automation
         // must still be able to read its project if the update is rejected.
         let work = self.track(exclusive, || Ok(Some(application)))?;
@@ -171,11 +172,31 @@ pub(crate) fn reserve_window_start(root: &Path) -> Result<Option<File>, String> 
     }
 }
 
+fn validate_update_version(
+    store: &UpdatePreferencesStore,
+    process: &semver::Version,
+    version: Option<&str>,
+) -> Result<(), String> {
+    if let Some(version) = version {
+        if store.is_version_superseded(version, process)? {
+            return Err("该版本或更高版本已安装，重启软件后生效".into());
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
-pub(crate) fn begin_application_update(app: crate::ProfileApp) -> Result<(), String> {
+pub(crate) fn begin_application_update(
+    app: crate::ProfileApp,
+    store: tauri::State<'_, UpdatePreferencesStore>,
+    version: Option<String>,
+) -> Result<(), String> {
     let work = app.state::<ProfileWork>();
     let exclusive = crate::platform::app_update_needs_closed_windows();
     work.begin_application_update(&crate::paths::app_data_dir(&app), exclusive, || {
+        // The application lease is held here, including on macOS. Returning
+        // early drops it without publishing an active installation.
+        validate_update_version(&store, &app.package_info().version, version.as_deref())?;
         if !exclusive {
             return Ok(None);
         }
@@ -286,6 +307,42 @@ pub(crate) fn publish_change(app: &crate::ProfileApp, change: ResourceChange) {
 mod tests {
     use super::*;
     use crate::device_operation::AutomationKind;
+
+    #[test]
+    fn install_lease_rechecks_the_candidate_and_releases_on_rejection() {
+        let root = tempfile::tempdir().unwrap();
+        let store = UpdatePreferencesStore::new(root.path());
+        let process = semver::Version::new(0, 38, 0);
+        let first = ProfileWork::default();
+        let second = ProfileWork::default();
+        let begin = |work: &ProfileWork, version| {
+            work.begin_application_update(root.path(), false, || {
+                assert!(Resource::Application.lease(root.path()).is_err());
+                validate_update_version(&store, &process, version)?;
+                Ok(None)
+            })
+        };
+        begin(&first, Some("0.38.1")).unwrap();
+        assert!(begin(&second, Some("0.38.1"))
+            .unwrap_err()
+            .contains("正在安装"));
+        store.mark_installed("0.38.1").unwrap();
+        first.finish_application_update();
+        for version in ["0.38.0", "0.38.1+other"] {
+            assert!(begin(&second, Some(version))
+                .unwrap_err()
+                .contains("已安装"));
+            assert!(!second.is_busy());
+            assert!(Resource::Application.lease(root.path()).is_ok());
+        }
+        assert!(begin(&second, Some("invalid"))
+            .unwrap_err()
+            .contains("格式错误"));
+        for version in [Some("0.38.2"), None] {
+            begin(&second, version).unwrap();
+            second.finish_application_update();
+        }
+    }
 
     #[test]
     fn rejected_update_leaves_accepted_automation_free_to_read_its_project() {

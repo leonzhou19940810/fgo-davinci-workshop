@@ -1,5 +1,5 @@
 import { Box, Flex, Spinner, Text } from "@radix-ui/themes";
-import type { Update } from "@tauri-apps/plugin-updater";
+import type { UpdateCheckPreferences } from "./types/applicationUpdate";
 import { Suspense, useCallback, useRef, useState } from "react";
 import teapotIcon from "./assets/teapot.png";
 import { LazyPageErrorBoundary } from "./components/common/LazyPageErrorBoundary";
@@ -33,6 +33,7 @@ import type { SettingsSection } from "./features/settings/SettingsPage";
 import { projectThresholdScope, waitForThresholdWrites } from "./features/settings/recognitionThresholdQueue";
 import { SetupPage } from "./features/setup/SetupPage";
 import { StatusBar } from "./features/status/StatusBar";
+import { UpdateReminderBanner } from "./features/status/UpdateReminderBanner";
 import { ApNoticePopover } from "./features/team/ApNoticePopover";
 import { ContentGrid } from "./features/team/ContentGrid";
 import { FormationNavigationWheel } from "./features/team/FormationNavigationWheel";
@@ -176,14 +177,10 @@ function App({
   const [battleStartPanel, setBattleStartPanel] = useState<BattleStartPanel>(
     DEFAULT_BATTLE_START_PANEL
   );
-  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
-  const [updateChecking, setUpdateChecking] = useState(false);
   const [updateInstalling, setUpdateInstalling] = useState(false);
   const [updateProgressText, setUpdateProgressText] = useState<string | null>(null);
   const [updateInstallError, setUpdateInstallError] = useState<string | null>(null);
   const [updateCheckNotice, setUpdateCheckNotice] = useState<UpdateCheckNotice>(null);
-  const updateInProgress = useRef(false);
-  const downloadedUpdate = useRef<Update | null>(null);
   const [selfCheckOpen, setSelfCheckOpen] = useState(false);
   const [deviceResolutionOpen, setDeviceResolutionOpen] = useState(false);
   const [selfCheckLoading, setSelfCheckLoading] = useState(false);
@@ -203,7 +200,6 @@ function App({
     handleUpdateLogOpenChange,
     refreshBattleDailyStatistics
   } = useAppRunEvents({
-    availableUpdate,
     battleStartPanel,
     setBattleDailyStatistics,
     setBattleRunStatus,
@@ -212,24 +208,24 @@ function App({
     startupReady,
   });
 
-  const { checkForUpdates, handleInstallUpdate, runSelfCheck, saveAdbScreenshot } = useAppTools({
+  const {
+    availableUpdate, checkForUpdates, handleInstallUpdate, retryWhenOnlineRef,
+    updateCheckMode, manualCheck, clearManualReminder, snoozedVersion, setSnoozedVersion, runSelfCheck, saveAdbScreenshot,
+  } = useAppTools({
     appendOperationLog,
-    availableUpdate,
-    downloadedUpdate,
     handleOperationLogOpenChange,
     handleUpdateLogOpenChange,
-    setAvailableUpdate,
     setSelfCheckError,
     setSelfCheckLoading,
     setSelfCheckOpen,
     setSelfCheckStatus,
     setUpdateCheckNotice,
-    setUpdateChecking,
     setUpdateInstallError,
     setUpdateInstalling,
     setUpdateProgressText,
-    updateInProgress,
   });
+
+  const updateChecking = updateCheckMode !== null;
 
   useAppAutomationSubscriptions({
     appendOperationLog,
@@ -245,7 +241,10 @@ function App({
     setSettingsOpen(true);
   }, [isNavigationLocked]);
 
-  useAppMenuEvents({
+  const { preferences, setPreferences } = useAppMenuEvents({
+    appendOperationLog,
+    retryWhenOnlineRef,
+    clearManualReminder,
     handleOpenSettings,
     checkForUpdates,
     handleOpenPacketCapture,
@@ -256,6 +255,17 @@ function App({
     setSettingsOpen,
     setSettingsSection,
   });
+
+  const skipUpdate = async (version: string) => {
+    try {
+      const saved = await invoke<UpdateCheckPreferences>("dismiss_update_reminder", { version });
+      setPreferences(saved);
+      clearManualReminder(version);
+      handleUpdateLogOpenChange(false);
+    } catch (err) {
+      appendOperationLog(`跳过版本失败：${String(err)}`, "warn");
+    }
+  };
 
   useAppCatalogs({
     assetsRefreshKey,
@@ -484,6 +494,19 @@ function App({
       )}
       <Flex className="app-container">
         <Box className="main-content">
+          {availableUpdate && snoozedVersion !== availableUpdate.version &&
+            (manualCheck || preferences?.dismissedVersion !== availableUpdate.version) && (
+              <UpdateReminderBanner
+                update={availableUpdate}
+                checking={updateChecking}
+                installing={updateInstalling}
+                progress={updateProgressText}
+                onInstall={handleInstallUpdate}
+                onViewLog={() => handleUpdateLogOpenChange(true)}
+                onSkip={() => void skipUpdate(availableUpdate.version)}
+                onLater={() => setSnoozedVersion(availableUpdate.version)}
+              />
+            )}
           {settingsOpen && (
             <LazyPageErrorBoundary
               resetKey={`settings:${settingsSection}`}
@@ -508,14 +531,16 @@ function App({
                   onColorThemeChange={onColorThemeChange}
                   mysticCodeGender={mysticCodeGender}
                   onMysticCodeGenderChange={onMysticCodeGenderChange}
+                  autoCheckOnStartup={preferences?.autoCheckOnStartup}
+                  onUpdatePreferencesChange={setPreferences}
                   availableUpdate={availableUpdate}
-                  updateChecking={updateChecking}
+                  updateChecking={updateCheckMode === "manual"}
                   updateInstalling={updateInstalling}
                   updateProgressText={updateProgressText}
                   updateInstallError={updateInstallError}
                   updateCheckNotice={updateCheckNotice}
                   onCheckForUpdates={() => void checkForUpdates(true)}
-                  onInstallUpdate={() => void handleInstallUpdate()}
+                  onInstallUpdate={updateChecking ? undefined : handleInstallUpdate}
                 />
               </Suspense>
             </LazyPageErrorBoundary>

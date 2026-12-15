@@ -1,13 +1,14 @@
-import type { DownloadEvent, Update } from "@tauri-apps/plugin-updater";
-import { useCallback } from "react";
+import type { DownloadEvent } from "@tauri-apps/plugin-updater";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type ActionLogMeta,
   type AttackLogMeta,
   type LogLevel
 } from "../../operationLog";
-import { invoke } from "../../tauri";
+import { invoke, listen } from "../../tauri";
+import { UPDATE_CHECK_CANCELLED } from "../../types/applicationUpdate";
 import type { SelfCheckStatus } from "../../types/selfCheck";
-import { checkApplicationUpdate } from "../settings/applicationUpdate";
+import { checkApplicationUpdate, type ApplicationUpdate } from "../settings/applicationUpdate";
 
 export type UpdateCheckNotice = {
   kind: "upToDate" | "error";
@@ -16,76 +17,162 @@ export type UpdateCheckNotice = {
 
 export function useAppTools({
   appendOperationLog,
-  availableUpdate,
-  downloadedUpdate,
   handleOperationLogOpenChange,
   handleUpdateLogOpenChange,
-  setAvailableUpdate,
   setSelfCheckError,
   setSelfCheckLoading,
   setSelfCheckOpen,
   setSelfCheckStatus,
   setUpdateCheckNotice,
-  setUpdateChecking,
   setUpdateInstallError,
   setUpdateInstalling,
   setUpdateProgressText,
-  updateInProgress
 }: {
   appendOperationLog: (message: string, level?: LogLevel, attack?: AttackLogMeta | null, action?: ActionLogMeta | null) => void;
-  availableUpdate: Update | null;
-  downloadedUpdate: React.MutableRefObject<Update | null>;
   handleOperationLogOpenChange: (open: boolean) => void;
   handleUpdateLogOpenChange: (open: boolean) => void;
-  setAvailableUpdate: React.Dispatch<React.SetStateAction<Update | null>>;
   setSelfCheckError: React.Dispatch<React.SetStateAction<string | null>>;
   setSelfCheckLoading: React.Dispatch<React.SetStateAction<boolean>>;
   setSelfCheckOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setSelfCheckStatus: React.Dispatch<React.SetStateAction<SelfCheckStatus | null>>;
   setUpdateCheckNotice?: React.Dispatch<React.SetStateAction<UpdateCheckNotice>>;
-  setUpdateChecking: React.Dispatch<React.SetStateAction<boolean>>;
   setUpdateInstallError: React.Dispatch<React.SetStateAction<string | null>>;
   setUpdateInstalling: React.Dispatch<React.SetStateAction<boolean>>;
   setUpdateProgressText: React.Dispatch<React.SetStateAction<string | null>>;
-  updateInProgress: React.MutableRefObject<boolean>;
 }) {
-  const checkForUpdates = useCallback(async (manual: boolean) => {
-    if (updateInProgress.current) return;
-    updateInProgress.current = true;
-    setUpdateChecking(true);
+  const [availableUpdate, setAvailableUpdate] = useState<ApplicationUpdate | null>(null);
+  const [manualCheck, setManualCheck] = useState(false);
+  const [snoozedVersion, setSnoozedVersion] = useState<string | null>(null);
+  const retryWhenOnlineRef = useRef(false);
+  const [updateCheckMode, setUpdateCheckMode] = useState<"automatic" | "manual" | null>(null);
+  const inFlightCheckRef = useRef<Promise<void> | null>(null);
+  const promoteToManualRef = useRef(false);
+  const installingRef = useRef<ApplicationUpdate | null>(null);
+  const installBroadcastSeqRef = useRef(0);
+  const downloadedUpdate = useRef<ApplicationUpdate | null>(null);
+  const activeResource = useRef<ApplicationUpdate | null>(null);
+  const mounted = useRef(false);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (activeResource.current !== installingRef.current) {
+        void activeResource.current?.close().catch(console.error);
+      }
+      activeResource.current = null;
+    };
+  }, []);
+
+  const replaceUpdate = useCallback((next: ApplicationUpdate | null) => {
+    if (!mounted.current) {
+      void next?.close().catch(console.error);
+      return;
+    }
+    const previous = activeResource.current;
+    activeResource.current = next;
+    downloadedUpdate.current = null;
+    setAvailableUpdate(next);
+    if (previous && previous !== next && previous !== installingRef.current) {
+      void previous.close().catch(console.error);
+    }
+  }, []);
+
+  const clearManualReminder = useCallback((version: string | null) => {
+    if (version && activeResource.current?.version === version) setManualCheck(false);
+  }, []);
+
+  const isSuperseded = useCallback(async (version: string) => {
+    try {
+      return await invoke<boolean>("is_application_update_superseded", { version }) === true;
+    } catch (err) {
+      appendOperationLog(`核验已安装版本失败：${String(err)}`, "warn");
+      return false;
+    }
+  }, [appendOperationLog]);
+
+  const retireUpdate = useCallback((update: ApplicationUpdate) => {
+    if (activeResource.current !== update) return;
+    replaceUpdate(null);
+    handleUpdateLogOpenChange(false);
+    setUpdateInstallError(null);
     setUpdateProgressText(null);
+  }, [handleUpdateLogOpenChange, replaceUpdate, setUpdateInstallError, setUpdateProgressText]);
+
+  useEffect(() => {
+    const unlisten = listen<string>("application-update-installed", async () => {
+      installBroadcastSeqRef.current += 1;
+      const update = activeResource.current;
+      if (update && await isSuperseded(update.version)) retireUpdate(update);
+    });
+    return () => { void unlisten.then((fn) => fn()); };
+  }, [isSuperseded, retireUpdate]);
+
+  const checkForUpdates = useCallback((manual: boolean): Promise<void> => {
+    if (installingRef.current) return Promise.resolve();
     if (manual) {
+      promoteToManualRef.current = true;
+      setUpdateCheckMode("manual");
       setUpdateCheckNotice?.(null);
       setUpdateInstallError(null);
     }
-    try {
-      const update = await checkApplicationUpdate();
-      downloadedUpdate.current = null;
-      setAvailableUpdate(update);
-      setUpdateInstallError(null);
-      if (update) {
-        setUpdateCheckNotice?.(null);
-        handleUpdateLogOpenChange(true);
-      } else {
-        handleUpdateLogOpenChange(false);
-        if (manual) {
-          setUpdateCheckNotice?.({ kind: "upToDate", message: "当前已是最新版本" });
-          handleOperationLogOpenChange(true);
-          appendOperationLog("当前已是最新版本");
+    if (inFlightCheckRef.current) return inFlightCheckRef.current;
+    if (!manual) setUpdateCheckMode("automatic");
+
+    const check = async () => {
+      let sequence = installBroadcastSeqRef.current;
+      let requestManual = manual;
+      try {
+        let update = await checkApplicationUpdate(manual);
+        if (update === UPDATE_CHECK_CANCELLED && !manual && promoteToManualRef.current && mounted.current) {
+          requestManual = true;
+          update = await checkApplicationUpdate(true);
         }
+        if (update === UPDATE_CHECK_CANCELLED) return;
+        // An install may complete between the backend's last check and this
+        // window receiving the result, including while verification is pending.
+        while (update && sequence !== installBroadcastSeqRef.current) {
+          sequence = installBroadcastSeqRef.current;
+          if (await isSuperseded(update.version)) {
+            void update.close().catch(console.error);
+            update = null;
+          }
+        }
+        retryWhenOnlineRef.current = false;
+        setUpdateProgressText(null);
+        replaceUpdate(update);
+        const showResult = promoteToManualRef.current;
+        setManualCheck(showResult);
+        if (showResult) setSnoozedVersion(null);
+        setUpdateInstallError(null);
+        if (update) {
+          setUpdateCheckNotice?.(null);
+          if (showResult) handleUpdateLogOpenChange(true);
+        } else {
+          handleUpdateLogOpenChange(false);
+          if (showResult) {
+            setUpdateCheckNotice?.({ kind: "upToDate", message: "当前已是最新版本" });
+            handleOperationLogOpenChange(true);
+            appendOperationLog("当前已是最新版本");
+          }
+        }
+      } catch (err) {
+        if (!requestManual) retryWhenOnlineRef.current = true;
+        const message = `检查更新失败: ${String(err)}`;
+        if (promoteToManualRef.current) {
+          setUpdateCheckNotice?.({ kind: "error", message });
+          handleOperationLogOpenChange(true);
+        }
+        appendOperationLog(message, "warn");
+      } finally {
+        inFlightCheckRef.current = null;
+        promoteToManualRef.current = false;
+        setUpdateCheckMode(null);
       }
-    } catch (err) {
-      const message = `检查更新失败: ${String(err)}`;
-      if (manual) {
-        setUpdateCheckNotice?.({ kind: "error", message });
-        handleOperationLogOpenChange(true);
-      }
-      appendOperationLog(message, "warn");
-    } finally {
-      updateInProgress.current = false;
-      setUpdateChecking(false);
-    }
-  }, [appendOperationLog, downloadedUpdate, handleOperationLogOpenChange, handleUpdateLogOpenChange, setAvailableUpdate, setUpdateCheckNotice, setUpdateChecking, setUpdateInstallError, setUpdateProgressText, updateInProgress]);
+    };
+    inFlightCheckRef.current = check();
+    return inFlightCheckRef.current;
+  }, [appendOperationLog, handleOperationLogOpenChange, handleUpdateLogOpenChange, isSuperseded, replaceUpdate, setUpdateCheckNotice, setUpdateInstallError, setUpdateProgressText]);
 
   const runSelfCheck = useCallback(async () => {
     setSelfCheckOpen(true);
@@ -118,8 +205,9 @@ export function useAppTools({
   }, [appendOperationLog, handleOperationLogOpenChange]);
 
   const handleInstallUpdate = useCallback(async () => {
-    if (!availableUpdate || updateInProgress.current) return;
-    updateInProgress.current = true;
+    if (!availableUpdate?.canInstall || !availableUpdate.download || !availableUpdate.install ||
+      activeResource.current !== availableUpdate || inFlightCheckRef.current || installingRef.current) return;
+    installingRef.current = availableUpdate;
     setUpdateInstalling(true);
     setUpdateInstallError(null);
     handleUpdateLogOpenChange(true);
@@ -146,17 +234,19 @@ export function useAppTools({
         setUpdateProgressText("准备下载");
         appendOperationLog(`开始下载更新 ${availableUpdate.version}…`);
         await availableUpdate.download(formatProgress);
+        if (activeResource.current !== availableUpdate) return;
         downloadedUpdate.current = availableUpdate;
       }
       setUpdateProgressText("准备安装");
-      await invoke("begin_application_update");
+      await invoke("begin_application_update", { version: availableUpdate.version });
       updating = true;
+      if (activeResource.current !== availableUpdate) return;
       setUpdateProgressText("正在安装");
       await availableUpdate.install();
+      retireUpdate(availableUpdate);
+      await invoke("mark_application_update_installed", { version: availableUpdate.version })
+        .catch((err) => appendOperationLog(`同步已安装版本失败：${String(err)}`, "warn"));
       appendOperationLog("更新已安装，重启软件后生效");
-      downloadedUpdate.current = null;
-      setAvailableUpdate(null);
-      setUpdateProgressText(null);
       handleOperationLogOpenChange(true);
     } catch (err) {
       appendOperationLog(`安装更新失败: ${String(err)}`);
@@ -165,9 +255,13 @@ export function useAppTools({
       if (updating) {
         await invoke("finish_application_update").catch(console.error);
       }
-      updateInProgress.current = false;
+      installingRef.current = null;
+      if (activeResource.current !== availableUpdate) void availableUpdate.close().catch(console.error);
       setUpdateInstalling(false);
     }
-  }, [appendOperationLog, availableUpdate, downloadedUpdate, handleOperationLogOpenChange, handleUpdateLogOpenChange, setAvailableUpdate, setUpdateInstallError, setUpdateInstalling, setUpdateProgressText, updateInProgress]);
-  return { checkForUpdates, handleInstallUpdate, runSelfCheck, saveAdbScreenshot };
+  }, [appendOperationLog, availableUpdate, retireUpdate, handleOperationLogOpenChange, handleUpdateLogOpenChange, setUpdateInstallError, setUpdateInstalling, setUpdateProgressText]);
+  return {
+    availableUpdate, checkForUpdates, handleInstallUpdate, retryWhenOnlineRef,
+    updateCheckMode, manualCheck, clearManualReminder, snoozedVersion, setSnoozedVersion, runSelfCheck, saveAdbScreenshot,
+  };
 }

@@ -14,6 +14,7 @@ use crate::storage::write_json_atomic;
 use crate::Server;
 use std::fs;
 use std::sync::Mutex;
+use tauri::{Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
 
 mod recognition;
@@ -41,11 +42,10 @@ mod persistence;
 use persistence::adb_device_settings_from_value;
 pub(crate) use persistence::{
     load_adb_device_settings, load_recognition_settings, load_server_setting_from_root,
-    save_adb_device_settings,
+    save_adb_device_settings, UpdateCheckPreferences, UpdatePreferencesStore,
 };
 use persistence::{
-    load_last_update_check_date, server_settings_path, update_check_settings_path,
-    update_persisted_state, update_recognition_settings,
+    server_settings_path, update_persisted_state, update_recognition_settings,
 };
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -314,6 +314,7 @@ pub(crate) async fn run_startup_migration(
 }
 
 mod debug_settings;
+mod github_release;
 mod update_notes;
 pub(crate) use debug_settings::*;
 mod touch_control;
@@ -354,44 +355,27 @@ pub(crate) fn set_server(
     Ok(())
 }
 
-#[tauri::command]
-pub(crate) async fn check_application_update(
-    webview: tauri::Webview,
-) -> Result<Option<ApplicationUpdateMetadata>, String> {
-    use tauri::Manager;
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub(crate) enum ApplicationUpdateCheckResult<T = ApplicationUpdateMetadata> {
+    Update(T),
+    UpToDate,
+    Cancelled,
+}
+use ApplicationUpdateCheckResult::{Cancelled, UpToDate, Update};
 
-    if !crate::profiles::windows::is_account_window(webview.label()) {
-        return Err("请从账号窗口检查应用更新".into());
-    }
-    if !crate::platform::updater_endpoints_enabled(webview.config()) {
-        return Err(
-            "当前构建未配置自动更新源，请前往 GitHub Releases 手动升级。"
-                .into(),
-        );
-    }
-    let update = crate::platform::application_updater(&webview)
-        .map_err(|error| error.to_string())?
-        .check()
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(update.map(|update| ApplicationUpdateMetadata {
-        current_version: update.current_version.clone(),
-        version: update.version.clone(),
-        body: update_notes::format_update_notes(
-            &update.current_version,
-            &update.version,
-            update.body.as_deref(),
-            &update.raw_json["releaseHistory"],
-        ),
-        raw_json: update.raw_json.clone(),
-        rid: webview.resources_table().add(update),
-    }))
+struct UpdateVersions {
+    process: semver::Version,
+    baseline: semver::Version,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ApplicationUpdateMetadata {
-    rid: tauri::ResourceId,
+    rid: Option<tauri::ResourceId>,
+    can_install: bool,
+    source: String,
+    release_url: String,
     current_version: String,
     version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -399,22 +383,282 @@ pub(crate) struct ApplicationUpdateMetadata {
     raw_json: serde_json::Value,
 }
 
-#[tauri::command]
-pub(crate) fn should_check_updates_today(
-    app: crate::ProfileApp,
-    today: String,
-) -> Result<bool, String> {
-    if !crate::platform::updater_endpoints_enabled(app.config()) {
-        return Ok(false);
+impl ApplicationUpdateMetadata {
+    fn new(
+        process: &semver::Version,
+        release: github_release::Release,
+        raw_json: serde_json::Value,
+        rid: Option<tauri::ResourceId>,
+    ) -> Self {
+        Self {
+            rid,
+            can_install: rid.is_some(),
+            source: if rid.is_some() { "updater" } else { "github" }.into(),
+            release_url: release.release_url,
+            current_version: process.to_string(),
+            version: release.version.to_string(),
+            body: release.body,
+            raw_json,
+        }
     }
-    Ok(load_last_update_check_date(&app)?.as_deref() != Some(today.as_str()))
+}
+
+async fn signed_release_details(
+    process: &semver::Version,
+    version: &semver::Version,
+    notes: Option<&str>,
+    history: &serde_json::Value,
+    fetch: impl std::future::Future<Output = Result<Option<github_release::Release>, String>>,
+) -> github_release::Release {
+    let format = |notes| {
+        update_notes::format_update_notes(
+            &process.to_string(),
+            &version.to_string(),
+            notes,
+            history,
+        )
+    };
+    let mut release = github_release::Release {
+        version: version.clone(),
+        release_url: github_release::canonical_url(version),
+        body: format(notes),
+    };
+    if github_release::is_placeholder(release.body.as_deref()) {
+        if let Ok(Some(details)) = fetch.await {
+            if details.version == *version {
+                release.release_url = details.release_url;
+                if let Some(body) = details.body.as_deref() {
+                    release.body = format(Some(body));
+                }
+            }
+        }
+    }
+    release
+}
+
+async fn check_signed_update(
+    webview: &tauri::Webview,
+    versions: &UpdateVersions,
+    allowed: &impl Fn() -> bool,
+) -> Result<ApplicationUpdateCheckResult, String> {
+    let updater = crate::platform::application_updater(webview).map_err(|err| err.to_string())?;
+    let response = tokio::time::timeout(std::time::Duration::from_secs(6), updater.check()).await;
+    if !allowed() {
+        return Ok(Cancelled);
+    }
+    let Some(update) = response
+        .map_err(|_| "签名源请求超时".to_string())?
+        .map_err(|err| err.to_string())?
+    else {
+        return Ok(UpToDate);
+    };
+    let version = semver::Version::parse(&update.version).map_err(|err| err.to_string())?;
+    if !github_release::is_newer(&version, &versions.baseline) {
+        return Ok(UpToDate);
+    }
+    if !github_release::is_fork_download(update.download_url.as_str()) {
+        return Err("签名源下载地址不属于达·芬奇工房仓库".into());
+    }
+
+    let release = signed_release_details(
+        &versions.process,
+        &version,
+        update.body.as_deref(),
+        &update.raw_json["releaseHistory"],
+        github_release::for_version(&versions.process, &version),
+    )
+    .await;
+    Ok(Update(ApplicationUpdateMetadata::new(
+        &versions.process,
+        release,
+        update.raw_json.clone(),
+        Some(webview.resources_table().add(update)),
+    )))
+}
+
+enum SignedFeed {
+    Disabled,
+    Current,
+    Failed(String),
+}
+
+fn github_fallback(
+    process: &semver::Version,
+    signed: SignedFeed,
+    github: Result<ApplicationUpdateCheckResult<github_release::Release>, String>,
+) -> Result<ApplicationUpdateCheckResult, String> {
+    match github {
+        Ok(Update(release)) => Ok(Update(ApplicationUpdateMetadata::new(
+            process,
+            release,
+            serde_json::json!({}),
+            None,
+        ))),
+        Ok(UpToDate) => Ok(UpToDate),
+        Ok(Cancelled) => Ok(Cancelled),
+        Err(err) => match signed {
+            SignedFeed::Current => Ok(UpToDate),
+            SignedFeed::Disabled => Err(format!("GitHub 检查失败：{err}。请检查网络或代理设置。")),
+            SignedFeed::Failed(reason) => Err(format!(
+                "签名更新源检查失败：{reason}。GitHub 检查失败：{err}。请检查网络或代理设置。"
+            )),
+        },
+    }
+}
+
+async fn discover_update(
+    webview: &tauri::Webview,
+    versions: &UpdateVersions,
+    allowed: impl Fn() -> bool,
+) -> Result<ApplicationUpdateCheckResult, String> {
+    let config = webview.config();
+    let enabled = crate::platform::updater_endpoints_enabled(config)
+        && config.plugins.0["updater"]["endpoints"]
+            .as_array()
+            .is_some_and(|endpoints| {
+                endpoints
+                    .iter()
+                    .all(|url| url.as_str().is_some_and(github_release::is_fork_download))
+            });
+    let feed = if enabled {
+        match check_signed_update(webview, versions, &allowed).await {
+            Ok(UpToDate) => SignedFeed::Current,
+            Ok(result) => return Ok(result),
+            Err(reason) => SignedFeed::Failed(reason),
+        }
+    } else {
+        SignedFeed::Disabled
+    };
+    github_fallback(
+        &versions.process,
+        feed,
+        github_release::latest(versions, allowed).await,
+    )
+}
+
+async fn check_update_with<
+    F: std::future::Future<Output = Result<ApplicationUpdateCheckResult, String>>,
+>(
+    store: &UpdatePreferencesStore,
+    manual: Option<bool>,
+    process: &semver::Version,
+    discover: impl FnOnce(UpdateVersions) -> F,
+    close: impl FnOnce(tauri::ResourceId),
+) -> Result<ApplicationUpdateCheckResult, String> {
+    if !store.allows_check(manual) {
+        return Ok(Cancelled);
+    }
+    let result = discover(UpdateVersions {
+        process: process.clone(),
+        baseline: store.effective_current(process),
+    })
+    .await;
+    // A different account may disable automatic checks or finish an install
+    // while a request is pending. Retire native resources before returning.
+    let result = match result {
+        Ok(Cancelled) => return Ok(Cancelled),
+        Err(_) if !store.allows_check(manual) => return Ok(Cancelled),
+        other => other?,
+    };
+    let timestamp = std::time::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_millis();
+    if !store.complete_check(manual, timestamp as i64) {
+        if let Update(ApplicationUpdateMetadata { rid: Some(rid), .. }) = result {
+            close(rid);
+        }
+        return Ok(Cancelled);
+    }
+    Ok(match result {
+        Update(update) if store.is_version_superseded(&update.version, process)? => {
+            if let Some(rid) = update.rid {
+                close(rid);
+            }
+            UpToDate
+        }
+        completed => completed,
+    })
 }
 
 #[tauri::command]
-pub(crate) fn mark_update_checked_today(
-    app: crate::ProfileApp,
-    date: String,
+pub(crate) async fn check_application_update(
+    webview: tauri::Webview,
+    store: tauri::State<'_, UpdatePreferencesStore>,
+    manual: Option<bool>,
+) -> Result<ApplicationUpdateCheckResult, String> {
+    if !crate::profiles::windows::is_account_window(webview.label()) {
+        return Err("请从账号窗口检查应用更新".into());
+    }
+    let store = store.inner();
+    let webview = &webview;
+    check_update_with(
+        store,
+        manual,
+        &webview.app_handle().package_info().version,
+        |versions| async move {
+            discover_update(webview, &versions, || store.allows_check(manual)).await
+        },
+        |rid| {
+            let _ = webview.resources_table().close(rid);
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) fn is_application_update_superseded(
+    app: tauri::AppHandle,
+    store: tauri::State<'_, UpdatePreferencesStore>,
+    version: String,
+) -> Result<bool, String> {
+    store.is_version_superseded(&version, &app.package_info().version)
+}
+
+#[tauri::command]
+pub(crate) fn mark_application_update_installed(
+    app: tauri::AppHandle,
+    store: tauri::State<'_, UpdatePreferencesStore>,
+    version: String,
 ) -> Result<(), String> {
-    let path = update_check_settings_path(&app);
-    write_json_atomic(&path, &date, "更新检查设置")
+    let version = store.mark_installed(&version)?;
+    app.emit("application-update-installed", &version)
+        .map_err(|err| format!("广播已安装版本失败：{err}"))
+}
+
+#[tauri::command]
+pub(crate) fn get_update_check_preferences(
+    store: tauri::State<'_, UpdatePreferencesStore>,
+) -> Result<UpdateCheckPreferences, String> {
+    store.load()
+}
+
+fn save_update_preferences(
+    app: &tauri::AppHandle,
+    store: &UpdatePreferencesStore,
+    change: impl FnOnce(&mut UpdateCheckPreferences),
+) -> Result<UpdateCheckPreferences, String> {
+    let saved = store.update(change)?;
+    if let Err(err) = app.emit("update-check-preferences-changed", &saved) {
+        tracing::warn!("同步更新检查偏好失败：{err}");
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+pub(crate) fn set_auto_check_updates(
+    app: tauri::AppHandle,
+    store: tauri::State<'_, UpdatePreferencesStore>,
+    value: bool,
+) -> Result<UpdateCheckPreferences, String> {
+    save_update_preferences(&app, &store, |prefs| prefs.auto_check_on_startup = value)
+}
+
+#[tauri::command]
+pub(crate) fn dismiss_update_reminder(
+    app: tauri::AppHandle,
+    store: tauri::State<'_, UpdatePreferencesStore>,
+    version: Option<String>,
+) -> Result<UpdateCheckPreferences, String> {
+    save_update_preferences(&app, &store, |prefs| prefs.dismissed_version = version)
 }

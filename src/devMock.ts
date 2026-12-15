@@ -80,8 +80,13 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "set_skill_editor_layout":
     case "get_battle_start_panel":
     case "set_battle_start_panel":
+    case "get_update_check_preferences":
+    case "set_auto_check_updates":
+    case "dismiss_update_reminder":
     case "check_application_update":
+    case "is_application_update_superseded":
     case "begin_application_update":
+    case "mark_application_update_installed":
     case "finish_application_update":
     case "save_debug_page_preferences":
     case "load_debug_page_preferences":

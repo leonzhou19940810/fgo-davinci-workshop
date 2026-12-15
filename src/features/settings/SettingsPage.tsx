@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Box, Button, Text } from "@radix-ui/themes";
-import type { Update } from "@tauri-apps/plugin-updater";
+import type { ApplicationUpdateInfo, UpdateCheckPreferences } from "../../types/applicationUpdate";
 import { PageHeader } from "../../components/common/PageHeader";
 import { invoke } from "../../tauri";
 import { featureToggles } from "../../featureToggles";
@@ -44,7 +44,9 @@ interface SettingsPageProps extends WorkshopCompanionSettings {
   colorThemeError?: string;
   onColorThemeReload?: () => Promise<void>;
   onColorThemeChange?: (value: AppColorTheme) => Promise<void>;
-  availableUpdate?: Pick<Update, "version" | "currentVersion" | "body"> | null;
+  autoCheckOnStartup?: boolean;
+  onUpdatePreferencesChange?: (preferences: UpdateCheckPreferences) => void;
+  availableUpdate?: ApplicationUpdateInfo | null;
   updateChecking?: boolean;
   updateInstalling?: boolean;
   updateProgressText?: string | null;
@@ -67,6 +69,8 @@ type SettingsRenderProps = Pick<
   | "onColorThemeChange"
   | "colorThemeError"
   | "onColorThemeReload"
+  | "autoCheckOnStartup"
+  | "onUpdatePreferencesChange"
   | "availableUpdate"
   | "updateChecking"
   | "updateInstalling"
@@ -102,6 +106,8 @@ const navItems: Array<{
         onSkillEditorLayoutChange={props.onSkillEditorLayoutChange}
         mysticCodeGender={props.mysticCodeGender}
         onMysticCodeGenderChange={props.onMysticCodeGenderChange}
+        autoCheckOnStartup={props.autoCheckOnStartup}
+        onUpdatePreferencesChange={props.onUpdatePreferencesChange}
         availableUpdate={props.availableUpdate}
         updateChecking={props.updateChecking}
         updateInstalling={props.updateInstalling}
@@ -188,6 +194,8 @@ export function SettingsPage({
   colorThemeError,
   onColorThemeReload,
   onColorThemeChange,
+  autoCheckOnStartup,
+  onUpdatePreferencesChange,
   availableUpdate,
   updateChecking,
   updateInstalling,
@@ -279,6 +287,7 @@ export function SettingsPage({
               showWorkshopCompanion, onShowWorkshopCompanionChange,
               colorThemeError, onColorThemeReload,
               onMysticCodeGenderChange, onResourcesExitBlockedChange: handleResourcesExitBlockedChange,
+              autoCheckOnStartup, onUpdatePreferencesChange,
               availableUpdate, updateChecking, updateInstalling, updateProgressText, updateInstallError,
               updateCheckNotice, onCheckForUpdates, onInstallUpdate,
             })}

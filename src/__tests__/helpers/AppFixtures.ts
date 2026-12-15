@@ -65,9 +65,16 @@ export function installAppMock(
     server?: "JP" | "CN";
     serverChangeError?: string;
     beginApplicationUpdate?: () => Promise<void>;
-    shouldCheckUpdatesToday?: boolean;
+    isApplicationUpdateSuperseded?: (version: string) => boolean | Promise<boolean>;
+    autoCheckOnStartup?: boolean;
+    dismissedVersion?: string;
   } = {},
 ) {
+  const preferences = {
+    autoCheckOnStartup: options.autoCheckOnStartup ?? true,
+    dismissedVersion: options.dismissedVersion ?? null,
+    lastCheckedAtMs: null,
+  };
   let showWorkshopCompanion = true;
   let homeOnboardingDismissed = false;
   mockInvoke(async (cmd: string, args) => {
@@ -136,8 +143,20 @@ export function installAppMock(
       case "set_server":
         if (options.serverChangeError) throw new Error(options.serverChangeError);
         return null;
-      case "should_check_updates_today":
-        return options.shouldCheckUpdatesToday ?? false;
+      case "get_update_check_preferences":
+        return { ...preferences };
+      case "set_auto_check_updates":
+        preferences.autoCheckOnStartup = args?.value === true;
+        return { ...preferences };
+      case "dismiss_update_reminder":
+        preferences.dismissedVersion = typeof args?.version === "string" ? args.version : null;
+        return { ...preferences };
+      case "check_application_update":
+        return { status: args?.manual === false && !preferences.autoCheckOnStartup ? "cancelled" : "upToDate" };
+      case "is_application_update_superseded":
+        return options.isApplicationUpdateSuperseded?.(String(args?.version)) ?? false;
+      case "mark_application_update_installed":
+        return null;
       case "begin_application_update":
         return options.beginApplicationUpdate?.() ?? null;
       default:

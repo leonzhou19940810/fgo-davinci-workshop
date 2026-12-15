@@ -1,8 +1,15 @@
+import type { UpdateCheckPreferences } from "../types/applicationUpdate";
 import type { Profile } from "../types/profile";
 import { isServer, type Server } from "../types/server";
 import { isAppColorTheme } from "../types/theme";
 import type { InvokeArgs } from "./shared";
 import { devState } from "./state";
+
+const updatePreferences: UpdateCheckPreferences = {
+  autoCheckOnStartup: true,
+  dismissedVersion: null,
+  lastCheckedAtMs: null,
+};
 
 export function recognitionSettings() {
   return {
@@ -81,9 +88,24 @@ export async function invokeSettingsMock<T>(cmd: string, args: InvokeArgs): Prom
         devState.battleStartPanel = args.value;
       }
       return devState.battleStartPanel as T;
+    case "get_update_check_preferences":
+      return { ...updatePreferences } as T;
+    case "set_auto_check_updates":
+      updatePreferences.autoCheckOnStartup = args.value === true;
+      return { ...updatePreferences } as T;
+    case "dismiss_update_reminder":
+      updatePreferences.dismissedVersion = typeof args.version === "string" ? args.version : null;
+      return { ...updatePreferences } as T;
     case "check_application_update":
-      return null as T;
+      if (args.manual === false && !updatePreferences.autoCheckOnStartup) {
+        return { status: "cancelled" } as T;
+      }
+      updatePreferences.lastCheckedAtMs = Date.now();
+      return { status: "upToDate" } as T;
+    case "is_application_update_superseded":
+      return false as T;
     case "begin_application_update":
+    case "mark_application_update_installed":
     case "finish_application_update":
     case "save_debug_page_preferences":
       return null as T;

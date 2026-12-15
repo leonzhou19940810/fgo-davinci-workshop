@@ -7,6 +7,7 @@ import {
   assembleVerifiedRelease,
   assertReleaseChannelSafety,
   queryRemoteReleaseState,
+  readReleaseNotes,
   validateReleaseIdentity,
 } from "../shared/davinci-release.mjs";
 
@@ -136,6 +137,16 @@ test("validateReleaseIdentity rejects mismatched tags, reserved tags, version dr
     winPubkey: UPSTREAM_PUBKEY,
   });
   assert.throws(() => validateReleaseIdentity({ rootDir: badUpstream }), /upstream Mash/);
+});
+
+test("refuses to query or generate updater links for a different repository", () => {
+  const repo = "other-owner/fgo-davinci-workshop";
+  let queried = false;
+  assert.throws(() => queryRemoteReleaseState({
+    repo, tag: "v0.36.0", runGh: () => { queried = true; },
+  }), /Unexpected DaVinci Workshop release repository/);
+  assert.equal(queried, false);
+  assert.throws(() => assembleVerifiedRelease({ repo }), /Unexpected DaVinci Workshop release repository/);
 });
 
 test("queryRemoteReleaseState distinguishes 404 from transient API failure and fails closed on network/5xx errors", () => {
@@ -306,4 +317,32 @@ test("assembleVerifiedRelease preserves existing release assets without clobberi
       }),
     /Empty updater signature/,
   );
+});
+
+test("assemble writes Markdown from --notes-file or RELEASE_NOTES_FILE, with the original summary as fallback", (t) => {
+  const { distDir, outDir } = createDistFixture(t);
+  const file = path.join(distDir, "更新 日志.md");
+  const markdown = "## 新功能\n\n- 支持 **更新提醒**\n  - 自动联网复查\n";
+  fs.writeFileSync(file, markdown);
+  function assemble(args, env = {}) {
+    assembleVerifiedRelease({
+      version: "0.36.0",
+      tag: "v0.36.0",
+      repo: "leonzhou19940810/fgo-davinci-workshop",
+      pubkey: DAVINCI_PUBKEY,
+      notes: readReleaseNotes(args, env),
+      distDir,
+      outDir,
+      verifySigFn: () => {},
+    });
+    return JSON.parse(fs.readFileSync(path.join(outDir, "latest.json"), "utf8")).notes;
+  }
+
+  assert.equal(assemble(["--notes-file", file], { RELEASE_NOTES_FILE: "unused.md" }), markdown);
+  assert.equal(assemble([], { RELEASE_NOTES_FILE: file }), markdown);
+  const summary = assemble([]);
+  assert.match(summary, /达·芬奇工房（DaVinci） v0\.36\.0/);
+  assert.match(summary, /详细变更请见 GitHub Release 页面/);
+  fs.writeFileSync(file, "  \n");
+  assert.equal(assemble(["--notes-file", file]), summary);
 });

@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 const original = fileURLToPath(new URL("../shared/build-offline-share-pack.mjs", import.meta.url));
 const digest = value => createHash("sha256").update(value).digest("hex");
 const runtimeName = "mash-cv-runtime-darwin-aarch64-v0.2.0.zip";
+const brandedRuntimeName = "davinci-cv-runtime-darwin-aarch64-v0.2.0.zip";
 async function fixture(t) {
   const dir = await mkdtemp(join(tmpdir(), "davinci-offline-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -53,14 +54,17 @@ for (const runtime of [false, true]) {
     const args = ["--version", "v0.38.0", "--installers-dir", src, "--assets-zip", join(dir, "slim.zip"), "--out-dir", out];
     if (runtime) {
       args.push("--runtime-dir", cv);
-      files.set("mash-cv-runtime-darwin-aarch64-v0.2.0.zip", "runtime");
+      files.set(brandedRuntimeName, "runtime");
     }
     execFileSync(process.execPath, [script, ...args]);
     const guideName = "百度网盘离线安装与素材导入说明.txt";
     const guide = await readFile(join(out, guideName), "utf8");
     for (const part of ["v0.38.0", "Windows", "macOS", "素材包 → 从本地导入", "davinci-assets-v24-slim.zip",
-      "Get-FileHash", "shasum", "免登录反馈", runtime ? "随包运行时" : "不含 CV 运行时"]) {
+      "Get-FileHash", "shasum", "免登录反馈", runtime ? "随包运行时" : "不含 CV 运行时", ...(runtime ? [brandedRuntimeName] : [])]) {
       assert.ok(guide.includes(part), part);
+    }
+    if (runtime) {
+      assert.ok(!guide.includes(runtimeName), "离线说明不应再保留 mash-cv-runtime 文件名");
     }
     files.set(guideName, guide);
     assert.deepEqual((await readdir(out)).sort(), [...files.keys(), "SHA256SUMS.txt"].sort());
@@ -117,3 +121,26 @@ for (const [kind, reason] of [["old", /素材包 SHA-256/], ["damaged", /素材�
     await assert.rejects(readdir(out), { code: "ENOENT" });
   });
 }
+
+test("已改名为 davinci-cv-runtime 的源压缩包也能直接校验并打包", async t => {
+  const { dir, script } = await fixture(t);
+  const src = join(dir, "installers");
+  const cv = join(dir, "runtime");
+  const out = join(dir, "out");
+  await mkdir(src);
+  await mkdir(cv);
+  await writeFile(join(src, "DaVinci_0.38.1_aarch64.dmg"), "macOS");
+  await writeFile(join(dir, "slim.zip"), "assets");
+  await writeFile(join(cv, brandedRuntimeName), "runtime");
+  execFileSync(process.execPath, [
+    script,
+    "--version", "v0.38.1",
+    "--installers-dir", src,
+    "--assets-zip", join(dir, "slim.zip"),
+    "--runtime-dir", cv,
+    "--out-dir", out,
+  ]);
+  const exported = (await readdir(out)).sort();
+  assert.ok(exported.includes(brandedRuntimeName));
+  assert.ok(!exported.includes(runtimeName));
+});

@@ -1,4 +1,4 @@
-import type { Update } from "@tauri-apps/plugin-updater";
+import type { ApplicationUpdateInfo } from "../../types/applicationUpdate";
 import type {
   OperationLogEntry
 } from "../../operationLog";
@@ -65,7 +65,7 @@ export interface StatusBarProps {
   battleRunStatusOpen?: boolean;
   onBattleRunStatusOpenChange?: (open: boolean) => void;
   onStopBattle?: () => void;
-  availableUpdate?: Pick<Update, "version" | "currentVersion" | "body"> | null;
+  availableUpdate?: ApplicationUpdateInfo | null;
   updateLogOpen?: boolean;
   onUpdateLogOpenChange?: (open: boolean) => void;
   updateInstallError?: string | null;

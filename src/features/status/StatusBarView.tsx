@@ -11,7 +11,7 @@ import {
 } from "@radix-ui/react-icons";
 import { useState } from "react";
 import { Box, Button, Checkbox, Dialog, DropdownMenu, Flex, IconButton, Popover, Spinner, Text, TextField } from "@radix-ui/themes";
-import { convertFileSrc, invoke } from "../../tauri";
+import { convertFileSrc, invoke, openExternalUrl } from "../../tauri";
 import { SERVERS, SERVER_LABELS } from "../../types/server";
 import { ProfileMenu } from "../profiles/ProfileMenu";
 import { BattleRunStatusPanel } from "./BattleRunStatusPanel";
@@ -352,9 +352,11 @@ export function StatusBarView({
       )}
       {availableUpdate && updateLogOpen && (
         <UpdateLogPanel
-          version={availableUpdate.version}
-          currentVersion={availableUpdate.currentVersion}
-          notes={availableUpdate.body}
+          update={availableUpdate}
+          checking={updateChecking}
+          installing={updateInstalling}
+          progress={updateProgressText}
+          onInstall={onInstallUpdate}
           error={updateInstallError}
           onClose={() => onUpdateLogOpenChange?.(false)}
         />
@@ -415,16 +417,20 @@ export function StatusBarView({
               size="1"
               variant="solid"
               className="status-update-btn"
-              disabled={updateInstalling || updateChecking}
-              onClick={onInstallUpdate}
+              disabled={availableUpdate.canInstall && (updateInstalling || updateChecking)}
+              onClick={availableUpdate.canInstall
+                ? onInstallUpdate
+                : () => void openExternalUrl(availableUpdate.releaseUrl).catch(console.error)}
             >
-              {updateInstalling || updateChecking ? <Spinner size="1" /> : null}
+              {availableUpdate.canInstall && (updateInstalling || updateChecking) && <Spinner size="1" />}
               <Text size="1">
-                {updateInstalling
-                  ? updateProgressText ?? "更新中…"
-                  : updateChecking
-                    ? "检测中…"
-                    : "更新"}
+                {!availableUpdate.canInstall
+                  ? `新版本 v${availableUpdate.version}`
+                  : updateInstalling
+                    ? updateProgressText ?? "更新中…"
+                    : updateChecking
+                      ? "检测中…"
+                      : "更新"}
               </Text>
             </Button>
           )}

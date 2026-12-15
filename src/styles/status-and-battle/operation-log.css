@@ -268,3 +268,17 @@
   cursor: pointer;
   user-select: none;
 }
+
+.update-reminder-banner {
+  flex: 0 0 auto;
+  padding: var(--space-2) var(--space-4);
+  background: var(--blue-2);
+  color: var(--blue-12);
+  border-bottom: 1px solid var(--blue-6);
+  box-shadow: inset 3px 0 var(--blue-9);
+  overflow-wrap: anywhere;
+}
+
+.update-reminder-banner > .rt-Flex {
+  min-width: 0;
+}

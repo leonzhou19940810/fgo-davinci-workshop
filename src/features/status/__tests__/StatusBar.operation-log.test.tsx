@@ -368,7 +368,10 @@ describe("StatusBar", () => {
     renderWithTheme(
       <StatusBar
         operationLogOpen
-        availableUpdate={{ version: "2.0.0", currentVersion: "1.0.0" }}
+        availableUpdate={{
+          version: "2.0.0", currentVersion: "1.0.0", canInstall: true, source: "updater",
+          releaseUrl: "https://github.com/leonzhou19940810/fgo-davinci-workshop/releases/tag/v2.0.0",
+        }}
         onInstallUpdate={onInstallUpdate}
       />
     );
