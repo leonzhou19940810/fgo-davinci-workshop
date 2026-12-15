@@ -122,6 +122,25 @@ pub(crate) fn set_home_onboarding_dismissed(
 }
 
 #[tauri::command]
+pub(crate) fn get_welcome_guide_dismissed(
+    state: crate::ProfileState<Mutex<AppUiSettings>>,
+) -> Result<bool, String> {
+    Ok(state.lock_or_recover().welcome_guide_dismissed)
+}
+
+#[tauri::command]
+pub(crate) fn set_welcome_guide_dismissed(
+    app: crate::ProfileApp,
+    state: crate::ProfileState<Mutex<AppUiSettings>>,
+    value: bool,
+) -> Result<bool, String> {
+    let saved = crate::commands::projects::update_app_ui_settings(&app, state.inner(), |settings| {
+        settings.welcome_guide_dismissed = value;
+    })?;
+    Ok(saved.welcome_guide_dismissed)
+}
+
+#[tauri::command]
 pub(crate) fn get_server(state: crate::ProfileState<Mutex<Server>>) -> Server {
     *state.lock_or_recover()
 }

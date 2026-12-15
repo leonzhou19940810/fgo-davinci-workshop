@@ -1,4 +1,5 @@
 """CN story / Main Interlude quest list recognition tests across resolutions."""
+import json
 from pathlib import Path
 
 import cv2
@@ -381,7 +382,7 @@ def test_locked_story_row_and_orange_map_spot_badge_detection():
     assert abs(desert_badges[1]["badgeY"] - 420 / 1080) < 0.01
 
 
-def test_ooku_zero_ap_item_room_and_strict_ap_guards():
+def test_ooku_lantern_is_an_item_cost_not_a_zero_ap_reading():
     img = _load(INTERLUDE_CN_DATA / "mixed-list.jpg", (1920, 1080))
 
     def ooku_recognizer(row_frags, *, header_frags=None, tight_cost_frags=None):
@@ -404,7 +405,7 @@ def test_ooku_zero_ap_item_room_and_strict_ap_guards():
         _frag("1", 0.630, 0.330, 0.018, 0.037, conf=0.999),
     ]
 
-    # Positive Ooku lantern corridor: top-right `奥` + tight cost `失败时无消耗` + `1`, zero AP/KP.
+    # The tight lantern reading must survive even when the broad pass has no quantity.
     rec_ooku = ooku_recognizer(
         [
             _frag("冰冷的走廊", 0.608, 0.232),
@@ -415,7 +416,8 @@ def test_ooku_zero_ap_item_room_and_strict_ap_guards():
         tight_cost_frags=ooku_tight_cost,
     )
     row = read_cn_story_list(img, rec_ooku)["rows"][0]
-    assert row["ap"] == 0
+    assert row["ap"] is None and row["itemCost"] is True
+    assert "消耗活动道具" in row["evidence"]
     assert row["restricted"] is True
 
     # Codex blocking counterexample 1: low-confidence (0.87) AP40 alongside 0.98 失败时无消耗 MUST stay None.
@@ -483,7 +485,7 @@ def test_ooku_zero_ap_item_room_and_strict_ap_guards():
     )
     assert read_cn_story_list(img, rec_ap1_tight)["rows"][0]["ap"] is None
 
-    # Olympus header (`奥林匹斯`) MUST NOT trigger the Ooku exception.
+    # Olympus header (`奥林匹斯`) MUST NOT trigger the Ooku lantern detector.
     rec_olympus = ooku_recognizer(
         [
             _frag("奥林匹斯关卡", 0.608, 0.232),
@@ -492,7 +494,8 @@ def test_ooku_zero_ap_item_room_and_strict_ap_guards():
         header_frags=[_frag("奥林匹斯", 0.88, 0.04, 0.09, 0.05, conf=0.99)],
         tight_cost_frags=ooku_tight_cost,
     )
-    assert read_cn_story_list(img, rec_olympus)["rows"][0]["ap"] is None
+    olympus = read_cn_story_list(img, rec_olympus)["rows"][0]
+    assert olympus["ap"] is None and not olympus["itemCost"]
 
     # Outside Ooku (missing `奥` header) MUST stay None even with `失败时无消耗` + `1`.
     rec_non_ooku = ooku_recognizer(
@@ -503,7 +506,8 @@ def test_ooku_zero_ap_item_room_and_strict_ap_guards():
         header_frags=[],
         tight_cost_frags=ooku_tight_cost,
     )
-    assert read_cn_story_list(img, rec_non_ooku)["rows"][0]["ap"] is None
+    other = read_cn_story_list(img, rec_non_ooku)["rows"][0]
+    assert other["ap"] is None and not other["itemCost"]
 
     # High-confidence AP40, Storm Pod, and Free Quest rows MUST NEVER be read as 0 AP.
     rec_ap40 = ooku_recognizer(
@@ -969,3 +973,105 @@ def test_point_lock_survives_missing_progress_arrows_and_split_ocr(monkeypatch, 
     assert "虚数探查点数达8,000以上后开放" in view["pointGateText"]
     if anchors:
         assert view["rows"][0]["locked"]
+
+
+@pytest.mark.parametrize("parts,expected", [
+    (["消耗", "×2"], True),
+    (["消耗 x ３"], True),
+    (["消耗", "虚数之鱼鳞"], True),
+    (["消耗", "12"], True),
+    (["消耗道具"], True),
+    (["AP 0 ×2"], True),
+    (["消耗AP0×２"], True),
+    (["消耗虚数之鱼鳞 AP0"], True),
+    (["消耗AP为0！举办期间5日"], False),
+    (["御铃行灯×1"], True),
+    (["消耗"], False),
+    (["消耗", "AP"], False),
+    (["失败时无消耗", "×2"], False),
+    (["消耗 AP", "?"], False),
+    (["虚数之鱼鳞", "×3"], False),
+])
+def test_item_cost_requires_non_ap_evidence_in_the_same_cost_band(monkeypatch, parts, expected):
+    from mash_cv import cn_story_quest as story
+
+    monkeypatch.setattr(story, "_discover_arrow_rows", lambda _: [(1400, 300), (1400, 565)])
+    monkeypatch.setattr(story, "_read_progress_strip", lambda *_: (0, 1, False))
+    fragments = [
+        _frag("冰冷的走廊", .61, 200/1080),
+        _frag("消耗×9", .86, 300/1080),
+        _frag("消耗×9", .60, 380/1080),
+        _frag("另一关", .61, 465/1080),
+        _frag("消耗AP0", .61, 565/1080),
+    ]
+    fragments.extend(_frag(text, .57 + i*.09, 300/1080) for i, text in enumerate(parts))
+    view = read_cn_story_list(np.zeros((1080, 1920, 3), np.uint8),
+                              lambda *_: {"fragments": fragments})
+    row, ordinary = view["rows"]
+    assert row["title"] == "冰冷的走廊" and row["ap"] is None
+    assert row["itemCost"] is expected
+    assert ("消耗活动道具" in row["evidence"]) is expected
+    assert row["cleared"] is False
+    assert ordinary["ap"] == 0 and not ordinary["itemCost"]
+
+
+@pytest.mark.parametrize("parts,ap,item_cost", [
+    (["消耗", "AP 0", "虚数之鱼鳞"], 0, True),
+    (["消耗", "虚数之鱼鳞", "AP 0"], 0, True),
+    (["消耗", "AP 0"], 0, False),
+    (["消耗", "AP减半"], None, False),
+    (["消耗", "AP减半", "AP 0"], 0, False),
+    (["消耗", "消费减半", "AP 0"], 0, False),
+    (["消耗", "消耗减半", "AP 0"], 0, False),
+    (["消耗", "AP 40", "失败时无消耗"], 40, False),
+    (["首次通关前消耗AP为0！举办期间5日", "AP 0"], 0, False),
+])
+def test_named_item_is_independent_of_ap_box_order(monkeypatch, parts, ap, item_cost):
+    from mash_cv import cn_story_quest as story
+
+    monkeypatch.setattr(story, "_discover_arrow_rows", lambda _: [(1400, 300)])
+    monkeypatch.setattr(story, "_read_progress_strip", lambda *_: (0, 1, False))
+    fragments = [_frag(text, .55 + i * .07, 300/1080) for i, text in enumerate(parts)]
+    view = read_cn_story_list(np.zeros((1080, 1920, 3), np.uint8),
+                              lambda *_: {"fragments": fragments})
+    row, = view["rows"]
+    assert row["ap"] == ap
+    assert row["itemCost"] is item_cost
+    assert ("消耗活动道具" in row["evidence"]) is item_cost
+
+
+def test_item_cost_wire_rows_consumed_by_story_phase(monkeypatch):
+    from mash_cv import cn_story_quest as story
+
+    monkeypatch.setattr(story, "_discover_arrow_rows", lambda _: [(1400, 300), (1400, 565)])
+    monkeypatch.setattr(story, "_read_progress_strip", lambda *_: (0, 1, False))
+
+    def recognize(_image, area):
+        if area["x"] == .87:
+            return {"fragments": [_frag("大奥", .89, .03)]}
+        if area["x"] == .59:
+            return {"fragments": [
+                _frag("消耗", .61, 530/1080), _frag("失败时无消耗", .64, 530/1080),
+                _frag("1", .63, 565/1080),
+            ]}
+        return {"fragments": [
+            _frag("虚数海沟", .61, 200/1080), _frag("消耗", .60, 265/1080),
+            _frag("AP 0", .61, 300/1080), _frag("×2", .72, 300/1080),
+            _frag("冰冷的走廊", .61, 465/1080), _frag("消耗失败时无消耗", .61, 530/1080),
+        ]}
+
+    rows = read_cn_story_list(np.zeros((1080, 1920, 3), np.uint8), recognize)["rows"]
+    assert [r["ap"] for r in rows] == [0, None]
+    assert all(r["itemCost"] and "消耗活动道具" in r["evidence"] for r in rows)
+    # Shared with the Rust list, map navigation and pre-tap regression tests.
+    fixture = Path(__file__).with_name("test_data") / "cn_story_item_cost_rows.json"
+    assert rows == json.loads(fixture.read_text(encoding="utf-8"))
+
+    def with_conflicting_zero(image, area):
+        result = recognize(image, area)
+        if area["x"] == .47:
+            result["fragments"].append(_frag("AP 0", .61, 565/1080))
+        return result
+
+    corridor = read_cn_story_list(np.zeros((1080, 1920, 3), np.uint8), with_conflicting_zero)["rows"][1]
+    assert corridor["ap"] == 0 and corridor["itemCost"] is True

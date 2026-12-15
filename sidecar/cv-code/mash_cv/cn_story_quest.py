@@ -609,145 +609,76 @@ def _parse_ap_observation(
                 if re.search(r"消耗\s*AP\s*(?:为\s*)?0(?![0-9])", _normalize_ap_token(f["text"])):
                     return 0, False, sorted(low_conf_values)
 
-    # Zero-AP Tokugawa Ooku lantern rooms (`御铃行灯 × 1`) omit `AP` completely
-    # and display `消耗失败时无消耗` + `1` inside the cost box. Reject if ANY raw
-    # OCR fragment (regardless of confidence, whitespace-stripped individually
-    # OR joined along the same cost row so split `A`/`P` or `K`/`P` cannot sneak
-    # through) mentions AP, KP, or any other spendable resource, and positively
-    # confirm both the tight cost box (`消耗` + `失败时无消耗` + unique `1` with
-    # zero ASCII letters) and the top-right `大奥` emblem (excluding Olympus).
-    _OOKU_FORBIDDEN = (
-        "AP",
-        "KP",
-        "风暴",
-        "圣晶石",
-        "令咒",
-        "果实",
-        "苹果",
-        "消耗道具",
-        "门票",
-        "券",
-        "FREE",
-        "自由",
+    return None, len(low_conf_values) > 1, sorted(low_conf_values)
+
+
+def _has_ooku_lantern_cost(image, row_top: int, recognize) -> bool:
+    # The lantern icon can be the only indication of the currency. Its quantity
+    # is never an AP reading, even if the broad pass also reported AP 0.
+    header = recognize(image, {"x": 0.87, "y": 0.0, "w": 0.11, "h": 0.14}).get("fragments", [])
+    if "奥林" in _point_text(header) or not any(
+        f.get("ocrConfidence", 0) >= .85 and
+        (_key(f["text"]) == "奥" or "大奥" in _key(f["text"])) for f in header
+    ):
+        return False
+    tight = recognize(image, {
+        "x": .59, "y": (row_top + 75) / _REF_HEIGHT,
+        "w": .14, "h": 105 / _REF_HEIGHT,
+    }).get("fragments", [])
+    text = _point_text(tight)
+    if _explicit_item_cost(text):
+        return True
+    values = [
+        f for f in tight
+        if row_top + 110 <= (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT
+        <= row_top + 178
+    ]
+    return (
+        any(f.get("ocrConfidence", 0) >= .92 and "失败时无消耗" in _key(f["text"]) for f in tight)
+        and len(values) == 1 and _key(values[0]["text"]) == "1"
+        and values[0].get("ocrConfidence", 0) >= .95
+        and .615 <= values[0]["region"]["x"] <= .675
     )
 
-    def _has_forbidden_cost_text(frags: list[dict], require_cost_band: bool) -> bool:
-        band = []
-        for f in frags:
-            rect = f.get("region") or {}
-            compact = re.sub(r"\s+", "", str(f.get("text", ""))).upper()
-            if not compact:
-                continue
-            if any(m in compact for m in _OOKU_FORBIDDEN):
-                return True
-            if not require_cost_band:
-                band.append((rect.get("y", 0.0), rect.get("x", 0.0), compact))
-            else:
-                cy = (rect.get("y", 0.0) + rect.get("h", 0.0) / 2) * _REF_HEIGHT
-                if row_top + 60 <= cy <= row_top + 220 and rect.get("x", 0.0) >= 0.52:
-                    band.append((cy, rect.get("x", 0.0), compact))
-        # Join adjacent fragments on the same horizontal line (e.g. split `A` + `P`
-        # or `K` + `P`) AND across the full cost band so multi-box tokens cannot slip by.
-        band.sort(key=lambda item: (round(item[0] / 28.0), item[1]))
-        joined_all = "".join(text for _, _, text in band)
-        if any(m in joined_all for m in _OOKU_FORBIDDEN):
-            return True
-        return False
 
-    if (
-        not is_free_quest
-        and not values
-        and not ambiguous_apo
-        and not bare_ap_frags
-        and not low_conf_values
-        and not _has_forbidden_cost_text(raw_fragments, require_cost_band=True)
-        and any(
-            f.get("ocrConfidence", 0) >= 0.92
-            and 0.58 <= f["region"]["x"] <= 0.74
-            and row_top + 60 <= (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT <= row_top + 145
-            and "失败时无消耗" in re.sub(r"\s+", "", f["text"])
-            for f in fragments
-        )
-    ):
-        header_frags = recognize(
-            image,
-            {"x": 0.87, "y": 0.0, "w": 0.11, "h": 0.14},
-        ).get("fragments", [])
-        header_joined = "".join(
-            re.sub(r"\s+", "", str(f.get("text", ""))) for f in header_frags
-        )
-        in_ooku = (
-            "奥林" not in header_joined
-            and any(
-                f.get("ocrConfidence", 0) >= 0.85
-                and (
-                    re.sub(r"\s+", "", str(f.get("text", ""))) == "奥"
-                    or "大奥" in re.sub(r"\s+", "", str(f.get("text", "")))
-                )
-                for f in header_frags
-            )
-        )
-        if in_ooku:
-            tight_cost = recognize(
-                image,
-                {
-                    "x": 0.59,
-                    "y": max(0.0, (row_top + 75) / _REF_HEIGHT),
-                    "w": 0.14,
-                    "h": min(1.0, 105 / _REF_HEIGHT),
-                },
-            ).get("fragments", [])
-            # Check the cost-value band below `消耗 失败时无消耗` (`cy >= row_top + 115`,
-            # excluding the `Event` badge above it) for any ASCII letters (`A`/`P`/`K`)
-            # or non-`1` digits so `AP 1` / `KP 1` / `40` can never pass as Ooku lantern `1`.
-            cost_value_band = [
-                f
-                for f in tight_cost
-                if (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT >= row_top + 115
-            ]
-            cost_value_joined = re.sub(
-                r"\s+", "", "".join(str(f.get("text", "")) for f in cost_value_band)
-            ).upper()
-            has_ascii_letters = any("A" <= ch <= "Z" for ch in cost_value_joined)
-            if (
-                not has_ascii_letters
-                and not _has_forbidden_cost_text(tight_cost, require_cost_band=False)
-            ):
-                has_refund_label = any(
-                    f.get("ocrConfidence", 0) >= 0.92
-                    and "失败时无消耗" in re.sub(r"\s+", "", f["text"])
-                    for f in tight_cost
-                )
-                has_consume_word = any(
-                    f.get("ocrConfidence", 0) >= 0.90
-                    and "消耗" in re.sub(r"\s+", "", f["text"])
-                    for f in tight_cost
-                )
-                any_other_digits = [
-                    re.sub(r"\s+", "", str(f.get("text", "")))
-                    for f in cost_value_band
-                    if f.get("ocrConfidence", 0) >= 0.50
-                    and re.sub(r"\s+", "", str(f.get("text", ""))).isdigit()
-                    and re.sub(r"\s+", "", str(f.get("text", ""))) != "1"
-                ]
-                cost_digits = [
-                    re.sub(r"\s+", "", f["text"])
-                    for f in tight_cost
-                    if f.get("ocrConfidence", 0) >= 0.95
-                    and 0.615 <= f["region"]["x"] <= 0.675
-                    and row_top + 110
-                    <= (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT
-                    <= row_top + 178
-                    and re.sub(r"\s+", "", f["text"]).isdigit()
-                ]
-                if (
-                    has_refund_label
-                    and has_consume_word
-                    and not any_other_digits
-                    and cost_digits == ["1"]
-                ):
-                    return 0, False, []
-    return None, len(low_conf_values) > 1, sorted(low_conf_values)
+def _explicit_item_cost(text: str) -> bool:
+    text = re.sub(r"(?:失败时)?(?:无|不|没有)消耗", "", text)
+    return (
+        "御铃行灯" in text or "消耗道具" in text
+        or ("消耗" in text or "AP" in text) and bool(re.search(r"[×XＸ]\d+", text))
+    )
+
+
+def _has_item_cost(image, fragments: list[dict], row_top: int, recognize) -> bool:
+    band = [
+        f for f in fragments
+        if 0.48 <= f["region"]["x"] <= 0.84
+        and row_top + 60 <= (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT
+        <= row_top + 185
+    ]
+    text = _point_text(sorted(band, key=lambda f: f["region"]["x"]))
+    if _explicit_item_cost(text):
+        return True
+    if any("失败时无消耗" in _key(f["text"]) and f.get("ocrConfidence", 0) >= .92
+           and .58 <= f["region"]["x"] <= .74 for f in band):
+        if _has_ooku_lantern_cost(image, row_top, recognize):
+            return True
+    # A refund notice, a formation restriction or an unreadable AP digit
+    # is not by itself evidence of a price.
+    text = re.sub(r"(?:失败时)?(?:无|不|没有)消耗", "", text)
+    if "消耗" not in text:
+        return False
+    for label in (*_TITLE_NOISE, *_SUPPORT_ONLY_MARKERS, "首次报酬", "已获取", "任务进度",
+                  "战斗前编队", "编制需符合要求", "编成制限"):
+        text = text.replace(label, "")
+    text = re.sub(r"只能选择\d+骑出击", "", text)
+    if "AP" in text:
+        # The AP box may sit between the price label and the item name.
+        rest = re.sub(r"(?:AP|消费|消耗)减半|首次通关前|举办期间\d*日?", "", text)
+        rest = re.sub(r"AP为?\d*|消耗", "", rest)
+        return bool(re.search(r"[\u4e00-\u9fff]{2,}", rest))
+    rest = text.replace("消耗", "")
+    return bool(re.search(r"\d|[\u4e00-\u9fff]|[A-WYZ]{2,}", rest))
 
 
 def _extract_title(fragments: list[dict], row_top: int) -> str:
@@ -909,6 +840,7 @@ def read_cn_story_list(
                 is_free_quest=is_free_quest,
             )
 
+        item_cost = _has_item_cost(img, raw_fragments, row_top, recognize)
         evidence_parts: list[str] = []
         if is_free_quest:
             evidence_parts.append("自由关卡")
@@ -920,7 +852,10 @@ def read_cn_story_list(
             evidence_parts.append("仅限助战可出击")
         if locked:
             evidence_parts.append("未开放")
-        evidence_parts.append(f"AP {ap}" if ap is not None else "AP 未读清")
+        if item_cost:
+            evidence_parts.append("消耗活动道具")
+        else:
+            evidence_parts.append(f"AP {ap}" if ap is not None else "AP 未读清")
         if progress is not None and total is not None:
             evidence_parts.append(f"任务进度 {progress}/{total}")
         else:
@@ -934,6 +869,7 @@ def read_cn_story_list(
             {
                 "title": title,
                 "ap": ap,
+                "itemCost": item_cost,
                 "progress": progress,
                 "total": total,
                 "cleared": cleared,

@@ -303,6 +303,8 @@ pub(crate) struct AppUiSettings {
     #[serde(default)]
     pub(crate) home_onboarding_dismissed: bool,
     #[serde(default)]
+    pub(crate) welcome_guide_dismissed: bool,
+    #[serde(default)]
     pub(crate) battle_start_panel: BattleStartPanel,
     #[serde(default)]
     pub(crate) skill_editor_layout: SkillEditorLayout,
@@ -327,6 +329,7 @@ impl Default for AppUiSettings {
             color_theme: AppColorTheme::default(),
             show_workshop_companion: default_true(),
             home_onboarding_dismissed: false,
+            welcome_guide_dismissed: false,
             battle_start_panel: BattleStartPanel::default(),
             skill_editor_layout: SkillEditorLayout::default(),
             servant_picker: ServantPickerSettings::default(),

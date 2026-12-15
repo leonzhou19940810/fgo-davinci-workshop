@@ -1,5 +1,13 @@
 use super::*;
 
+fn verified_story_tap(expected: &StoryQuestRow, rows: &[StoryQuestRow]) -> Result<Point, String> {
+    validate_story_row_eligible(expected)?;
+    let fresh = find_matching_story_row(rows, expected)
+        .ok_or("当前剧情列表已变化，请重新核对后继续")?;
+    validate_story_row_eligible(fresh)?;
+    Ok(fresh.tap)
+}
+
 impl StoryPort for DevicePort {
     fn read(&self) -> Result<Saved, String> {
         self.checked()
@@ -119,8 +127,9 @@ impl StoryPort for DevicePort {
                 let mut need_fresh = false;
                 if let Some(ref expected) = target {
                     cancel.check()?;
-                    // Re-verify live AP == 0 & eligibility milliseconds before tapping.
-                    let (size, fresh) = crate::commands::automation::cn_nav::observe_with_recovery(
+                    // A live item price overrides AP 0. Return the decision separately
+                    // from CV errors so a rejected row pauses without another probe.
+                    let (size, decision) = crate::commands::automation::cn_nav::observe_with_recovery(
                         &app_for_loop,
                         cv,
                         device,
@@ -129,15 +138,15 @@ impl StoryPort for DevicePort {
                         false,
                         |cv, frame, size| {
                             let live = cv.read_cn_story_list(frame).map_err(|e| e.to_string())?;
-                            let fresh = find_matching_story_row(&live.rows, expected)
-                                .ok_or("当前剧情列表已变化，请重新核对后继续")?
-                                .clone();
-                            validate_story_row_eligible(&fresh)?;
-                            Ok((size, fresh))
+                            Ok((size, verified_story_tap(expected, &live.rows)))
                         },
                     )?;
+                    let tap = match decision {
+                        Ok(tap) => tap,
+                        Err(reason) => return Ok((PhaseSegmentOutcome::Paused(reason), route_state)),
+                    };
                     cancel.check()?;
-                    crate::touch::tap_humanized_with_cv(device, cv, size, fresh.tap)?;
+                    crate::touch::tap_humanized_with_cv(device, cv, size, tap)?;
                     cancel.wait(Duration::from_millis(650));
                     need_fresh = true;
                 }
@@ -280,5 +289,30 @@ impl StoryChapterPort for DevicePort {
         attempt: String,
     ) -> Result<BattleOutcome, String> {
         <Self as StoryPort>::battle(self, config, attempt).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_tap_checks_both_prices_and_only_returns_a_verified_live_point() {
+        let rows: Vec<StoryQuestRow> = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../sidecar/cv-code/tests/test_data/cn_story_item_cost_rows.json"
+        ))).unwrap();
+        for item in rows {
+            let mut ordinary = item.clone();
+            ordinary.item_cost = false;
+            ordinary.ap = Some(0);
+            for (expected, fresh) in [(&ordinary, &item), (&item, &ordinary)] {
+                let reason = verified_story_tap(expected, std::slice::from_ref(fresh)).unwrap_err();
+                assert!(reason.contains("活动专属道具") && reason.contains(&item.title));
+            }
+            let mut moved = ordinary.clone();
+            moved.tap.y = 0.7;
+            assert_eq!(verified_story_tap(&ordinary, &[moved]).unwrap().y, 0.7);
+        }
     }
 }

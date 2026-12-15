@@ -122,15 +122,39 @@ export function checkImplementation(root) {
     [adb, rust("commands/automation/startup"), rust("packet_capture/capture")].every(s => s.includes(".bind_device(")),
     "B04: physical boot identity must be shared by device leases across profiles and processes.");
   const display = rust("platform/mumu");
-  requireCheck(/fn display_probe[\s\S]*0\.\.2[\s\S]*display_kind\(&display\)\?[\s\S]*DisplayProbe::ProbeFailed/.test(display) &&
+  // Keep each check inside the function it guards. A later helper must not
+  // accidentally satisfy a missing stderr check or an out-of-order return.
+  const displayBody = name => (display.split("fn " + name + "(")[1]?.split("\n}")[0] ?? "")
+    .replace(/\/\/[^\n]*/g, "").replace(/\s+/g, " ").trim();
+  const fatal = displayBody("fatal_display_error");
+  const notice = displayBody("harmless_adb_notice");
+  const output = displayBody("check_display_output");
+  const kind = displayBody("display_kind");
+  const record = displayBody("has_structured_display_record");
+  const containsAll = (body, terms) => terms.every(term => body.includes('"' + term + '"'));
+  const fatalTerms = ["permission denial", "permission denied", "can't find service", "securityexception", "exception occurred"];
+  const noticePrefixes = [
+    'lower.is_empty()',
+    'lower == "* daemon started successfully"',
+    'lower == "* daemon started successfully *"',
+    'lower == "* daemon not running; starting now"',
+    'lower.starts_with("* daemon not running; starting now ")',
+    'lower.starts_with("adb: warning:")',
+  ];
+  requireCheck(/for attempt in 0\.\.2 .*display_kind\(&display\)\?.*if attempt == 1 .*return DisplayProbe::ProbeFailed/.test(displayBody("display_probe")) &&
     /DisplayProbe::ProbeFailed\(error\) => return Err\(error\)/.test(display) &&
-    /fn check_display_output[\s\S]*!err_text\.is_empty\(\)/.test(display) &&
-    /fn run_display_dump[\s\S]*check_display_output\(/.test(display) &&
-    /fn has_structured_display_record[\s\S]*strip_prefix\("Display "\)[\s\S]*strip_prefix\("mDisplayId="\)[\s\S]*strip_prefix\("DisplayDeviceInfo\{"\)[\s\S]*strip_suffix\('\}'\)/.test(display) &&
-    ["permission denial", "can't find service", "securityexception", "exception occurred", "error"].every(s => display.includes('"' + s + '"')) &&
-    !/display_kind[\s\S]*"display manager"/.test(display) &&
-    /fn display_kind[\s\S]*return Err[\s\S]*mumuscreen[\s\S]*has_structured_display_record\(output\)[\s\S]*return Ok\(false\)[\s\S]*Err\(/.test(display),
-    "B05: an empty, stderr-error, header-only or failed display probe must retry once and stop automation.");
+    /fn run_display_dump[\s\S]*check_display_output\(output\.status\.success\(\), &output\.stdout, &output\.stderr\)/.test(display) &&
+    /strip_prefix\("Display "\).*strip_prefix\("mDisplayId="\).*strip_prefix\("DisplayDeviceInfo\{"\).*strip_suffix\('\}'\)/.test(record) &&
+    !/display manager/i.test(record + kind) &&
+    containsAll(fatal, fatalTerms) && [...fatal.matchAll(/"[^"]*"/g)].length === fatalTerms.length &&
+    /\.any\(\|text\| lower\.contains\(text\)\)$/.test(fatal) &&
+    containsAll(notice, ["device offline", "device not found", "unauthorized", "error:", "failed"]) &&
+    /if fatal_display_error\(&lower\) \|\| .*\.any\(\|text\| lower\.contains\(text\)\) \{ return false; \} lower\.is_empty\(\)/.test(notice) &&
+    notice.endsWith(noticePrefixes.join(" || ")) &&
+    /if !success \{ return Err\(.*if !err_text\.is_empty\(\) \{ if !err_text\.lines\(\)\.all\(harmless_adb_notice\) \|\| !has_structured_display_record\(&out\) \{ return Err\(.*tracing::warn!.*\} Ok\(out\)$/.test(output) &&
+    !/return Ok|return true/.test(output + notice) &&
+    /let lower = output\.to_ascii_lowercase\(\); if fatal_display_error\(&lower\) \{ return Err\(.*?\); \} if has_structured_display_record\(output\) \{ return Ok\(lower\.contains\("mumuscreen"\)\); \} if \["error", "failed", "not found", "unable to"\] \.iter\(\) \.any\(\|text\| lower\.contains\(text\)\) \{ return Err\(.*?\); \} Err\(/.test(kind),
+    "B05: retry failed probes once. Reject fatal display errors before structured records, allow only harmless ADB stderr with a valid tree, and ignore diagnostic fields inside valid dumps.");
   const shop = rust("commands/automation/cn_storm_pod_shop");
   const verify = shop.split("fn verify_purchase_with(")[1]?.split("fn exit_to_terminal_with(")[0] ?? "";
   requireCheck(/observe_file_with_recovery\([\s\S]*true,[\s\S]*purchase_snapshot\([\s\S]*read_dialog,\s*read_list,/.test(verify) &&

@@ -352,6 +352,8 @@ pub fn run() {
             commands::settings::set_show_workshop_companion,
             commands::settings::get_home_onboarding_dismissed,
             commands::settings::set_home_onboarding_dismissed,
+            commands::settings::get_welcome_guide_dismissed,
+            commands::settings::set_welcome_guide_dismissed,
             commands::projects::get_app_color_theme,
             commands::projects::set_app_color_theme,
             commands::projects::get_battle_start_panel,

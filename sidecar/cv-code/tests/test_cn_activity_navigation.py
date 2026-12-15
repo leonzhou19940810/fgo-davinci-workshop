@@ -46,6 +46,23 @@ def test_real_isolated_roman_one_is_completed_at_supported_resolutions(width, na
             assert new["text"] == old["text"]
 
 
+@pytest.mark.parametrize("width", [1280, 1920, 2560])
+@pytest.mark.parametrize("name", ["grand-archer-list", "grand-list-wide-box"])
+def test_targeted_archer_one_uses_production_ocr_and_keeps_confidence(width, name):
+    frame = read_image(str(DATA / f"{name}.png"))
+    frame = cv2.resize(frame, (width, width * 9 // 16))
+    cv._set_server("CN")
+    raw = cv._ocr_region(frame, {"x": .14, "y": 0, "w": .86, "h": .88}, scale=2)
+    target = "冠位钻研战〔弓兵〕Ⅰ"
+    result = complete_titles(frame, raw, cv._ocr_region, target_title=target)
+    # Rust's canonical() discards OCR bracket and space variants.
+    def canonical(text):
+        return "".join(c for c in unicodedata.normalize("NFKC", text) if c.isalnum())
+
+    matches = [r for r in result["fragments"] if canonical(r["text"]) == canonical(target)]
+    assert len(matches) == 1 and matches[0]["ocrConfidence"] >= .85, result
+
+
 def test_blank_and_multiple_strokes_are_not_guessed_as_roman_one():
     row = {"text": "冠位钻研战〔弓兵〕", "region": {"x": .1, "y": .1, "w": .2, "h": .1}}
     for strokes in (0, 2, 3):
@@ -426,3 +443,114 @@ def test_real_caster_zero_cost_dialog_all_resolutions_verify_vii_without_duplica
     ]
     assert len(headers) == 1, headers
     assert unicodedata.normalize("NFKC", headers[0]["text"]).endswith("VII"), headers
+
+
+def _complete_split_title(title, target, siblings=(), crops=((), ())):
+    def box(text, x, w=.025, confidence=.91):
+        return {"text": text, "ocrConfidence": confidence,
+                "region": {"x": x, "y": .38, "w": w, "h": .035}}
+
+    rows = [box(title, .59, .18, .97)]
+    rows.extend(box(text, .78 + .03*i, confidence=score) for i, (text, score) in enumerate(siblings))
+    passes = iter(crops)
+
+    def read(image, area, scale):
+        assert scale == 4
+        return {"fragments": [box(t, .775 + .03*i) for i, t in enumerate(next(passes))]}
+
+    return complete_titles(np.zeros((1080, 1920, 3), np.uint8),
+                           {"fragments": rows}, read, target_title=target)
+
+
+@pytest.mark.parametrize("suffix", ["Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ", "Ⅵ", "Ⅶ", "Ⅷ"])
+def test_bare_title_recovers_a_single_roman_sibling_after_empty_crops(suffix):
+    title = "冠位钻研战〔弓兵〕"
+    result = _complete_split_title(title, title + suffix, [(suffix, .85)])
+    assert len(result["fragments"]) == 1
+    assert result["fragments"][0]["ocrConfidence"] == .85
+    assert result["fullText"] == unicodedata.normalize("NFKC", title + suffix)
+
+
+@pytest.mark.parametrize("cls,element,tier", [
+    ("Ⅰ", "火", "Ⅶ"), ("Ⅰ", "地", "Ⅰ"), ("Ⅱ", "风", "Ⅲ"), ("Ⅱ", "水", "Ⅵ"),
+])
+def test_extra_class_recovers_element_and_roman_without_guessing_target(cls, element, tier):
+    title = f"冠位钻研战〔额外职阶{cls}〕"
+    suffix = element + tier
+    for parts in [(title + suffix,), (suffix,), (element, tier), (title + element, tier)]:
+        result = _complete_split_title(title, title + suffix, crops=(parts, (suffix,)))
+        assert result["fullText"] == unicodedata.normalize("NFKC", title + suffix)
+        assert result["fragments"][0]["ocrConfidence"] == .91
+    result = _complete_split_title(title, title + suffix, [(suffix, .86)])
+    assert len(result["fragments"]) == 1
+    assert result["fragments"][0]["ocrConfidence"] == .86
+    assert result["fullText"] == unicodedata.normalize("NFKC", title + suffix)
+
+
+@pytest.mark.parametrize("siblings,crops", [
+    ([("火Ⅶ", .95), ("地Ⅶ", .98)], ((), ())),
+    ([("地Ⅶ", .97)], (("火",), ())),
+    ([("火Ⅵ", .97)], (("火Ⅶ",), ())),
+    ([], (("火Ⅶ",), ("地Ⅶ",))),
+    ([], (("火", "Ⅶ"), ("火", "Ⅵ"))),
+    ([], (("火", "地", "Ⅶ"), ())),
+    ([("火V1", .95)], ((), ())),
+])
+def test_extra_class_rejects_contradictory_or_malformed_suffixes(siblings, crops):
+    title = "冠位钻研战〔额外职阶Ⅰ〕"
+    result = _complete_split_title(title, title + "火Ⅶ", siblings, crops)
+    assert result["fragments"][0]["ocrConfidence"] == 0
+
+
+@pytest.mark.parametrize("siblings", [[("Ⅶ", .84)], [("Ⅶ", .95), ("Ⅵ", .95)], [("V1", .95)]])
+def test_bare_title_rejects_weak_ambiguous_or_invalid_siblings(siblings):
+    title = "冠位钻研战〔弓兵〕"
+    result = _complete_split_title(title, title + "Ⅶ", siblings)
+    assert result["fragments"][0]["ocrConfidence"] == 0
+
+
+@pytest.mark.parametrize("crops", [
+    (("I", "I"), ("I",)), (("I",), ("I", "I")), (("一", "I"), ()),
+    (("一",), ("Ⅱ",)), (("一", "一"), ()), (("二",), ()),
+])
+def test_independent_suffix_boxes_or_conflicting_marks_are_unsafe(crops):
+    title = "冠位钻研战〔弓兵〕"
+    row = _complete_split_title(title, title + "Ⅰ", crops=crops)["fragments"][0]
+    assert row["ocrConfidence"] == 0
+
+
+@pytest.mark.parametrize("cls,suffix,siblings", [
+    ("弓兵", "I", ["I", "I"]),
+    ("弓兵", "I", ["Ⅰ", "II"]),
+    ("额外职阶Ⅰ", "火Ⅶ", ["火", "火"]),
+    ("额外职阶Ⅰ", "火Ⅶ", ["火", "Ⅶ", "VII"]),
+    ("额外职阶Ⅰ", "火Ⅶ", ["火Ⅶ", "火"]),
+    ("额外职阶Ⅰ", "火Ⅶ", ["火Ⅶ", "Ⅶ"]),
+    ("额外职阶Ⅰ", "火Ⅶ", ["地", "Ⅶ"]),
+])
+def test_wide_suffix_conflict_rejects_entire_row_despite_verified_crop(cls, suffix, siblings):
+    title = f"冠位钻研战〔{cls}〕"
+    result = _complete_split_title(title, title + suffix, [(s, .96) for s in siblings],
+                                   crops=((suffix,), ()))
+    assert len(result["fragments"]) == len(siblings) + 1
+    assert all(r["ocrConfidence"] == 0 for r in result["fragments"])
+
+
+@pytest.mark.parametrize("crops", [(("火Ⅶ",), ()), (("Ⅶ",), ()), ((), ())])
+def test_wide_single_element_and_single_roman_are_one_valid_suffix(crops):
+    title = "冠位钻研战〔额外职阶Ⅰ〕"
+    result = _complete_split_title(title, title + "火Ⅶ", [("火", .94), ("Ⅶ", .86)], crops)
+    row, = result["fragments"]
+    assert row["text"] == unicodedata.normalize("NFKC", title + "火Ⅶ")
+    assert row["ocrConfidence"] == .86
+
+
+def test_repeated_padding_result_is_one_suffix_but_horizontal_mark_alone_is_not_one():
+    title = "冠位钻研战〔弓兵〕"
+    row = _complete_split_title(title, title + "Ⅰ", crops=(("I",), ("I",)))["fragments"][0]
+    assert row["text"] == title + "I" and row["ocrConfidence"] == .91
+    # No white vertical stroke in these pixels. OCR alone must never invent I.
+    row = _complete_split_title(title, title + "Ⅰ", crops=(("一",), ("一",)))["fragments"][0]
+    assert row["text"] == title and row["ocrConfidence"] == 0
+    row = _complete_split_title(title, title + "Ⅱ", [("Ⅱ", .96)], (("一",), ()))["fragments"][0]
+    assert row["ocrConfidence"] == 0

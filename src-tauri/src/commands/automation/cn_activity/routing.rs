@@ -183,7 +183,7 @@ impl RouteState {
         self.pending_scroll_target_y = None;
     }
     pub(super) fn scroll(&mut self, key: String) -> Result<Action, String> {
-        if self.seen.contains(&key) || self.scrolls >= 18 {
+        if self.seen.contains(&key) || self.scrolls >= 28 {
             if self.upward {
                 return Err("当前活动列表未找到原关卡，请核对开放进度".into());
             }

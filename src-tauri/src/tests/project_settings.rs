@@ -89,6 +89,27 @@ fn project_settings_home_onboarding_dismissal_round_trips_per_profile() {
 }
 
 #[test]
+fn welcome_guide_is_independent_of_home_onboarding_and_round_trips_per_profile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("first.json");
+    fs::write(&path, r#"{"theme":"dark","homeOnboardingDismissed":true}"#).unwrap();
+    let mut settings = read_app_ui_settings_from_path(&path).unwrap();
+    assert!(!settings.welcome_guide_dismissed);
+    for value in [true, false] {
+        settings.welcome_guide_dismissed = value;
+        write_app_ui_settings_to_path(&path, &settings).unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(wire["welcomeGuideDismissed"], value);
+        let saved = read_app_ui_settings_from_path(&path).unwrap();
+        assert_eq!(saved.welcome_guide_dismissed, value);
+        assert!(saved.home_onboarding_dismissed);
+        assert_eq!(saved.theme.as_deref(), Some("dark"));
+        let other = read_app_ui_settings_from_path(&tmp.path().join("second.json")).unwrap();
+        assert!(!other.welcome_guide_dismissed);
+    }
+}
+
+#[test]
 fn workshop_companion_defaults_on_and_preserves_explicit_preferences() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("app_ui_settings.json");

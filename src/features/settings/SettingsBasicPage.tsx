@@ -12,6 +12,7 @@ import {
 import type { ApplicationUpdateInfo, UpdateCheckPreferences } from "../../types/applicationUpdate";
 import { DiamondSwitch } from "../../components/common/DiamondSwitch";
 import { forkAttribution } from "../../config/forkAttribution";
+import { GuideLinks, WelcomeGuideDialog } from "../home/WelcomeGuideDialog";
 import { SettingsRow } from "./SettingsRow";
 import { TouchControlSetting } from "./TouchControlSetting";
 import { invoke, openExternalUrl } from "../../tauri";
@@ -94,6 +95,7 @@ export function SettingsBasicPage({
   const [savingCompanion, setSavingCompanion] = useState(false);
   const [savingColorTheme, setSavingColorTheme] = useState(false);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [guideOpen, setGuideOpen] = useState(false);
 
   const openFeedbackLink = useCallback((url: string) => {
     setFeedbackError(null);
@@ -326,6 +328,16 @@ export function SettingsBasicPage({
       <Flex direction="column" className="recognition-setting-block">
         <section className="settings-basic-group" aria-label="应用更新与反馈">
           <Heading as="h3" size="3" className="settings-basic-group-title">应用更新与反馈</Heading>
+          <SettingsRow
+            label="新手教程与功能指南"
+            description="查看连接设备、清理关卡、同步账号和自动排程的操作步骤"
+          >
+            <Flex direction="column" align="end" gap="2">
+              <Button type="button" size="1" onClick={() => setGuideOpen(true)}>重新打开引导</Button>
+              <GuideLinks compact />
+            </Flex>
+            {guideOpen && <WelcomeGuideDialog onClose={() => setGuideOpen(false)} />}
+          </SettingsRow>
           <SettingsRow
             label="启动时自动联网检查更新"
             description="启动应用及后台每 4 小时自动检查 GitHub 仓库最新版本，发现新版本时提醒更新"

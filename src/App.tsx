@@ -22,6 +22,7 @@ import { buildProjectRunConfig } from "./features/battle/projectRunConfig";
 import { useChaldeaAccountSnapshot } from "./features/chaldea/useChaldeaAccountSnapshot";
 import { DeviceResolutionDialog } from "./features/device-resolution/DeviceResolutionDialog";
 import { HomePage } from "./features/home/HomePage";
+import { StartupWelcomeGuide } from "./features/home/WelcomeGuideDialog";
 import { WorkshopTopNav } from "./features/navigation/WorkshopTopNav";
 import type { WorkshopCompanionSettings } from "./features/settings/SettingsBasicPage";
 import { ProjectBar } from "./features/projects/ProjectBar";
@@ -917,6 +918,10 @@ function App({
         </SettingsLockedReasonContext.Provider>
       </Box>
       <TeamVerificationDialog />
+      <StartupWelcomeGuide
+        ready={startupReady && setupReady && !topNavigationLocked && !settingsOpen && view === "home"}
+        server={server}
+      />
       <ProjectSettingsDialog
         onSaveThreshold={handleSaveProjectThreshold}
         open={projectSettingsOpen}

@@ -287,6 +287,28 @@ proptest! {
         prop_assert!(cn_reward_continue_ocr_point(&reward_danger).is_none());
     }
 
+    #[test]
+    fn prop_support_only_confirms_never_accept_spend_or_deployment_errors(
+        phrase in prop::sample::select(vec![
+            "只有选中的支援角色可出击", "只有选中的支援从者可出击",
+            "只有选中的助战角色可出击", "只有选中的助战从者可出击",
+            "仅限所选支援", "仅限选中的支援", "仅限所选助战", "仅限选中的助战",
+            "仅可使用所选支援", "只能使用所选支援", "仅限支援角色出击", "仅限助战可出击",
+        ]),
+        danger in prop::sample::select(vec![
+            "消耗", "AP", "圣晶石", "令咒", "苹果", "果实", "败北", "撤退", "恢复", "购买",
+            "消费", "无法出击", "出击不可", "编成不足", "人数不足", "道具自动使用", "续关",
+        ]),
+        confidence in 0.30f64..1.0,
+    ) {
+        let mut rows = vec![frag(phrase, 0.3, 0.4, 0.4, 0.04, 0.95)];
+        prop_assert!(crate::runner::is_cn_story_support_only_confirm_body(&rows));
+        let split = danger.chars().next().unwrap().len_utf8();
+        rows.push(frag(&danger[split..], 0.4, 0.5, 0.1, 0.04, confidence));
+        rows.push(frag(&danger[..split], 0.3, 0.5, 0.1, 0.04, confidence));
+        prop_assert!(!crate::runner::is_cn_story_support_only_confirm_body(&rows));
+    }
+
     /// P3/P4 (bec385cd, c9218bfc, 1ed89926, 5c2a3808, 121d2762):
     /// Auto-formation dialogs and special story formation detection consistently
     /// identify restricted parties and never match spend modals.

@@ -949,23 +949,25 @@ pub(super) async fn locate_story_chapter_quest(
     .await
 }
 
-fn has_uncleared_story_row(view: &crate::screen::StoryQuestListView) -> bool {
-    view.rows.iter().any(|r| {
-        !r.is_free_quest
-            && !r.locked
-            && r.cleared != Some(true)
-            && !super::super::cn_chapter_clear::is_non_story_activity_title(&r.title)
-    })
+fn pending_story_row(row: &crate::screen::StoryQuestRow) -> bool {
+    !row.is_free_quest
+        && (!row.locked || row.item_cost)
+        && row.cleared != Some(true)
+        && !super::super::cn_chapter_clear::is_non_story_activity_title(&row.title)
 }
 
-fn has_playable_zero_ap_story_row(view: &crate::screen::StoryQuestListView) -> bool {
-    view.rows.iter().any(|r| {
-        !r.is_free_quest
-            && !r.locked
-            && r.cleared != Some(true)
-            && r.ap == Some(0)
-            && !super::super::cn_chapter_clear::is_non_story_activity_title(&r.title)
-    })
+fn has_uncleared_story_row(view: &crate::screen::StoryQuestListView) -> bool {
+    view.rows.iter().any(pending_story_row)
+}
+
+impl crate::screen::StoryQuestListView {
+    // Both newly opened spots and lists already on screen must be returned to
+    // story_phase for item-price decisions. Keeping a list does not permit a tap.
+    pub(in crate::commands::automation) fn into_story_map_list(self) -> Option<Self> {
+        let keep = !self.point_gate_text.is_empty()
+            || self.rows.iter().any(|r| pending_story_row(r) && (r.item_cost || r.ap == Some(0)));
+        keep.then_some(self)
+    }
 }
 
 fn is_safe_closable_subpage_header(rows: &[crate::screen::OcrFragment]) -> bool {
@@ -1095,8 +1097,8 @@ fn probe_map_spot_candidate(
                 .collect::<Vec<_>>()
                 .join(" | ")
         );
-        if !opened_view.point_gate_text.is_empty() || has_playable_zero_ap_story_row(&opened_view) {
-            return Ok(Some(opened_view));
+        if let Some(list) = opened_view.into_story_map_list() {
+            return Ok(Some(list));
         }
         if read_try == 0 && unique_label(&read(cv, frame, BUTTON_AREA)?, "关闭").is_some() {
             cancel.wait(Duration::from_millis(600));
@@ -1105,7 +1107,7 @@ fn probe_map_spot_candidate(
             break;
         }
     }
-    // Close spots that only contain locked, cleared, Free Quest, or non-0 AP rows.
+    // No pending story item cost, point gate or 0 AP row remains here.
     if let Some(close) = unique_label(&read(cv, frame, BUTTON_AREA)?, "关闭") {
         tap_and_refresh(cv, device, frame, cancel, size, close, 650)?;
     }
@@ -1116,7 +1118,7 @@ fn probe_map_spot_candidate(
 /// playable 0 AP story / side-story spot:
 /// 1. Wait through map fade-in, animations, tutorial overlays, and info modals.
 /// 2. Probe the floating gold `下一个` spot and any orange `(1)/(2)` spot badges
-///    on the current viewport, skipping locked (`后开放`) or non-0-AP spots.
+///    on the current viewport. Return item-cost rows for a manual pause.
 /// 3. If nothing unlocked is visible yet, pan systematically across the map
 ///    quadrants to uncover off-screen side-quest spots (e.g. OC3 Dubai 特别观光关卡).
 fn try_open_next_map_spot(
@@ -1134,10 +1136,7 @@ fn try_open_next_map_spot(
         let buttons = read(cv, frame, BUTTON_AREA)?;
         if unique_label(&buttons, "关闭").is_some() {
             let view = cv.read_cn_story_list(frame).map_err(|e| e.to_string())?;
-            if !view.point_gate_text.is_empty() || has_playable_zero_ap_story_row(&view) {
-                return Ok(Some(view));
-            }
-            return Ok(None);
+            return Ok(view.into_story_map_list());
         }
         let on_open_map = unique_label(&buttons, "返回")
             .or_else(|| unique_label(&buttons, "管理室"))
@@ -1352,6 +1351,10 @@ pub(super) async fn open_main_interlude_story_list(
                     let mut post_close_header = header;
                     if let Some(close) = close_btn {
                         if !maybe_archive && archive_number(&post_close_header).is_none() {
+                            let current = cv.read_cn_story_list(frame).map_err(|e| e.to_string())?;
+                            if let Some(list) = current.into_story_map_list() {
+                                return Ok(Some(list));
+                            }
                             tap_and_refresh(cv, device, frame, cancel, size, close, 750)?;
                             post_close_header = read(cv, frame, [0.47, 0., 0.53, 0.12])?;
                         }

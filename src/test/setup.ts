@@ -94,7 +94,7 @@ vi.mock("@tauri-apps/api/event", () => ({
   emit: vi.fn(async () => {}),
 }));
 
-const homeSettingsMock = vi.hoisted(() => ({ onboardingDismissed: false }));
+const homeSettingsMock = vi.hoisted(() => ({ onboardingDismissed: false, welcomeGuideDismissed: true }));
 const servantPickerMock = vi.hoisted(() => ({
   layout: "list" as "list" | "grid",
   gridSize: "medium" as "small" | "medium" | "large",
@@ -147,7 +147,16 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "set_app_color_theme":
         return args?.value ?? "blue";
       case "get_automation_status":
+      case "get_enhancement_automation_status":
+      case "get_craft_essence_enhancement_automation_status":
+      case "get_friend_point_summon_automation_status":
+      case "get_lottery_draw_status":
         return { status: "idle" };
+      case "get_welcome_guide_dismissed":
+        return homeSettingsMock.welcomeGuideDismissed;
+      case "set_welcome_guide_dismissed":
+        homeSettingsMock.welcomeGuideDismissed = args?.value === true;
+        return homeSettingsMock.welcomeGuideDismissed;
       case "get_home_onboarding_dismissed":
         return homeSettingsMock.onboardingDismissed;
       case "set_home_onboarding_dismissed":
@@ -386,6 +395,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 afterEach(() => {
   cleanup();
   homeSettingsMock.onboardingDismissed = false;
+  homeSettingsMock.welcomeGuideDismissed = true;
   servantPickerMock.layout = "list";
   servantPickerMock.gridSize = "medium";
   vi.clearAllMocks();

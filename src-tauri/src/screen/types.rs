@@ -1024,6 +1024,8 @@ pub struct FreeQuestProgress {
 pub struct StoryQuestRow {
     pub title: String,
     pub ap: Option<u32>,
+    #[serde(default)]
+    pub item_cost: bool,
     pub progress: Option<u32>,
     pub total: Option<u32>,
     pub cleared: Option<bool>,

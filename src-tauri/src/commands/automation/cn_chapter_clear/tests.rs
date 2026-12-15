@@ -908,6 +908,7 @@ mod story_mode_tests {
         StoryQuestRow {
             title: title.into(),
             ap,
+            item_cost: false,
             progress: Some(progress),
             total: Some(total),
             cleared: Some(progress >= total),
@@ -1054,6 +1055,7 @@ mod story_mode_tests {
         ) -> Result<PhaseSegmentOutcome, String> {
             if let Some(target) = row_to_tap {
                 assert_eq!(target.ap, Some(0), "must never tap non-0 AP row");
+                assert!(!target.item_cost, "must never tap an item-cost row");
                 assert!(!target.is_free_quest, "must never tap Free Quest row");
                 self.taps += 1;
                 self.observed_route_free_support
@@ -1174,7 +1176,7 @@ mod story_mode_tests {
             } else if let Some(row) = self
                 .rows
                 .iter_mut()
-                .find(|r| !r.is_free_quest && r.cleared == Some(false))
+                .find(|r| !r.is_free_quest && !r.item_cost && r.cleared == Some(false))
             {
                 let next = row.progress.unwrap() + 1;
                 row.progress = Some(next);
@@ -1234,6 +1236,93 @@ mod story_mode_tests {
                 error_message: None,
             })
         }
+    }
+
+    #[tokio::test]
+    async fn map_and_exhausted_list_resume_at_item_costs_without_tapping_or_completing() {
+        let items: Vec<StoryQuestRow> = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../sidecar/cv-code/tests/test_data/cn_story_item_cost_rows.json"
+        ))).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!((items[0].ap, items[1].ap), (Some(0), None));
+        let cleared = make_row("上一节", Some(0), 1, 1, false, false);
+        for item in items {
+            assert!(item.item_cost);
+            let map_view = StorySim::new(vec![item.clone()], vec![]).view();
+            assert!(map_view.point_gate_text.is_empty());
+            // The same handoff runs after probing 下一个 / an orange badge and
+            // when the spot is already open during the map settling polls.
+            let kept = map_view.clone().into_story_map_list().expect("must keep item list");
+            for initial in [vec![], vec![cleared.clone()]] {
+                let mut sim = StorySim::new(initial, vec![]);
+                sim.relocated_batches = vec![kept.rows.clone()];
+                drive_story_list(&mut sim).await.unwrap();
+                assert_eq!(sim.auto_locate_calls, 1);
+                assert_eq!((sim.taps, sim.battle_calls), (0, 0));
+                assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+                assert_eq!(sim.saved.workflow.completed_quests, 0);
+                assert!(sim.saved.workflow.quests.is_empty());
+                assert!(sim.saved.workflow.message.contains(&item.title));
+                assert!(sim.saved.workflow.message.contains("活动专属道具"));
+            }
+            let mut done = map_view.clone();
+            done.rows[0].cleared = Some(true);
+            assert!(done.into_story_map_list().is_none());
+            let mut free = map_view;
+            free.rows[0].is_free_quest = true;
+            assert!(free.into_story_map_list().is_none());
+            let mut mixed = StorySim::new(vec![
+                make_row("另一关", Some(5), 0, 1, false, false), item.clone()
+            ], vec![]);
+            drive_story_list(&mut mixed).await.unwrap();
+            assert_eq!(mixed.taps, 0);
+            assert!(mixed.saved.workflow.message.contains("活动专属道具"));
+        }
+    }
+
+    #[tokio::test]
+    async fn item_cost_rows_wait_for_manual_progress_after_other_zero_ap_rows() {
+        let mut item = make_row("冰冷的走廊", None, 0, 1, false, false);
+        item.item_cost = true;
+        let normal = make_row("天鹅湖归来", Some(0), 0, 1, false, false);
+        let mut sim = StorySim::new(vec![item.clone(), normal.clone()], vec![false]);
+        assert_eq!(
+            select_next_story_row(&sim.view(), Some("冰冷的走廊"), &[]),
+            StoryListDecision::Enter(normal)
+        );
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!(sim.taps, 1);
+        assert_eq!(sim.saved.workflow.completed_quests, 1);
+        assert_eq!(sim.saved.workflow.quests[0].title, "天鹅湖归来");
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        assert_eq!(sim.saved.workflow.message,
+            "关卡「冰冷的走廊」需消耗活动专属道具（非 0 AP），已安全暂停以防误耗；请确认并手动推进该关后点「重新核对并继续」");
+        assert_eq!(sim.auto_locate_calls, 0);
+        assert_eq!(sim.rows[0], item);
+        let mut only_item = StorySim::new(vec![item.clone()], vec![]);
+        only_item.point_gate_text = "虚数探查点数达8,000以上后开放".into();
+        drive_story_list(&mut only_item).await.unwrap();
+        assert_eq!(only_item.taps, 0);
+        assert_eq!(only_item.saved.workflow.completed_quests, 0);
+        assert!(only_item.saved.workflow.message.contains("活动专属道具"));
+        let previous = make_row("冰冷的走廊", Some(0), 0, 1, false, false);
+        assert!(verify_story_progress_advanced(&previous, &only_item.view()).is_err());
+    }
+
+    #[test]
+    fn item_cost_wire_defaults_and_unknown_ap_stay_distinct() {
+        let row = make_row("未知关卡", None, 0, 1, false, false);
+        let mut json = serde_json::to_value(&row).unwrap();
+        assert_eq!(json["itemCost"], false);
+        json.as_object_mut().unwrap().remove("itemCost");
+        assert_eq!(serde_json::from_value::<StoryQuestRow>(json.clone()).unwrap(), row);
+        let reason = super::super::story_phase::validate_story_row_eligible(&row).unwrap_err();
+        assert!(reason.contains("未能读清") && !reason.contains("道具"));
+        json["itemCost"] = true.into();
+        json["ap"] = 0.into();
+        let inconsistent: StoryQuestRow = serde_json::from_value(json).unwrap();
+        assert!(super::super::story_phase::validate_story_row_eligible(&inconsistent).is_err());
     }
 
     #[tokio::test]
@@ -2009,6 +2098,34 @@ mod story_mode_tests {
     }
 
     #[test]
+    fn story_start_confirm_pauses_before_a_fourth_tap_and_resets_on_exit() {
+        let mut route = StoryPhaseRoute::default();
+        let mut obs = StoryPhaseObservation {
+            screen: Screen::InterludeList,
+            defeat_prompt: false,
+            start_confirm: Some(Point::new(0.65, 0.78)),
+            story_skip: None,
+            story_skip_yes: None,
+            completion_tap: None,
+            reward_continue_only: None,
+            list_visible: false,
+        };
+        for _ in 0..3 {
+            assert!(matches!(route.next(&obs), StoryPhaseAction::Tap { .. }));
+        }
+        obs.start_confirm = None;
+        assert!(matches!(route.next(&obs), StoryPhaseAction::Wait(_)));
+        obs.start_confirm = Some(Point::new(0.66, 0.78));
+        for _ in 0..3 {
+            assert!(matches!(route.next(&obs), StoryPhaseAction::Tap { .. }));
+        }
+        assert!(matches!(route.next(&obs), StoryPhaseAction::Pause(reason)
+            if reason.contains("确认弹窗") && reason.contains("3 次")));
+        obs.screen = Screen::APRecovery;
+        assert!(matches!(route.next(&obs), StoryPhaseAction::Pause(reason) if reason.contains("AP 恢复")));
+    }
+
+    #[test]
     fn story_phase_route_hands_off_direct_battle_and_guards_reentry() {
         let mut route = StoryPhaseRoute::default();
         let battle_obs = StoryPhaseObservation {
@@ -2265,11 +2382,9 @@ mod story_mode_tests {
     }
 
     #[tokio::test]
-    async fn story_list_distinguishes_same_title_adjacent_ooku_quests_and_pauses_on_5ap() {
-        // Real CN Ooku adjacent same-title pair:
-        // 94071981 「冰冷的走廊」(0 AP lantern, 0/1) -> replaced by 94071982 「冰冷的走廊」(5 AP, 0/1).
-        let q1 = make_row("冰冷的走廊", Some(0), 0, 1, false, false);
-        let q2_5ap = make_row("冰冷的走廊", Some(5), 0, 1, false, false);
+    async fn story_list_distinguishes_adjacent_ordinary_same_title_quests_and_pauses_on_5ap() {
+        let q1 = make_row("同名普通剧情", Some(0), 0, 1, false, false);
+        let q2_5ap = make_row("同名普通剧情", Some(5), 0, 1, false, false);
         let mut sim = StorySim::new(vec![q1], vec![false]);
         sim.after_phase_override = Some(vec![q2_5ap]);
         drive_story_list(&mut sim).await.unwrap();

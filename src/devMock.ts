@@ -11,6 +11,7 @@ import { invokeWorkflowsMock } from "./devMock/workflows";
 devState.appColorTheme = "blue";
 let showWorkshopCompanion = true;
 let homeOnboardingDismissed = false;
+let welcomeGuideDismissed = true;
 
 async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promise<T> {
   switch (cmd) {
@@ -61,6 +62,12 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
       return showWorkshopCompanion as T;
     case "get_home_onboarding_dismissed":
       return homeOnboardingDismissed as T;
+    case "get_welcome_guide_dismissed":
+      return welcomeGuideDismissed as T;
+    case "set_welcome_guide_dismissed":
+      if (typeof args.value !== "boolean") throw new Error("无效的新手教程设置");
+      welcomeGuideDismissed = args.value;
+      return welcomeGuideDismissed as T;
     case "set_home_onboarding_dismissed":
       if (typeof args.value !== "boolean") throw new Error("无效的新手引导设置");
       homeOnboardingDismissed = args.value;

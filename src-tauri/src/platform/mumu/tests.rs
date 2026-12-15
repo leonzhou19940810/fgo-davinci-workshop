@@ -273,7 +273,7 @@ fn stale_mumu_path_only_matters_on_mumu() {
         assert_eq!(attempts, 2);
     }
     assert!(resolve_device_displays("", stale, || panic!("no SDK")).is_err());
-    let mut replies = [Err("timeout".into()), Ok("MuMuScreen".to_owned())].into_iter();
+    let mut replies = [Err("timeout".into()), Ok("Display 0:\nMuMuScreen".to_owned())].into_iter();
     assert!(matches!(
         display_probe(|| replies.next().unwrap()),
         DisplayProbe::ConfirmedMumu(_)
@@ -329,7 +329,7 @@ fn successful_shell_errors_or_unstructured_text_never_confirm_display_zero() {
         assert_eq!(attempts, 2);
         assert!(resolve_device_displays(output, None, || panic!()).is_err());
     }
-    assert!(check_display_output(true, b"Display 0:\n", b"Can't find service: display\n").is_err());
+    assert!(check_display_output(true, b"", b"Can't find service: display\n").is_err());
     assert!(check_display_output(false, b"Display 0:\n", b"").is_err());
     assert_eq!(
         check_display_output(true, b"Display 0:\n", b"").unwrap(),
@@ -341,6 +341,89 @@ fn successful_shell_errors_or_unstructured_text_never_confirm_display_zero() {
         display_probe(|| Ok(replies.next().unwrap().into())),
         DisplayProbe::ConfirmedNonMumu(_)
     ));
+}
+
+#[test]
+fn display_tree_takes_precedence_over_android_diagnostic_fields() {
+    let ordinary = r#"DISPLAY MANAGER (dumpsys display)
+  DisplayDeviceInfo{"Built-in Screen": 1920 x 1080, type INTERNAL}
+  mLastError=0
+  DisplayDeviceConfig file not found
+  WifiDisplayAdapter: connection failed, unable to connect"#;
+    let mumu = r#"DISPLAY MANAGER (dumpsys display)
+  mDisplayDeviceInfo=DisplayDeviceInfo{"mumuScreen": 1920 x 1080, type VIRTUAL}
+  errorCount=0
+  DisplayDeviceConfig file not found"#;
+    assert_eq!(display_kind(ordinary), Ok(false));
+    assert_eq!(display_kind(mumu), Ok(true));
+    for dump in [ordinary, mumu] {
+        for warning in [
+            "* daemon started successfully",
+            "* daemon not running; starting now at tcp:5037\r\n\r\n* daemon started successfully",
+            "adb: warning: using a different server port",
+        ] {
+            let read = || check_display_output(true, dump.as_bytes(), warning.as_bytes());
+            assert_eq!(read().unwrap(), dump);
+            match display_probe(read) {
+                DisplayProbe::ConfirmedNonMumu(_) => assert_eq!(dump, ordinary),
+                DisplayProbe::ConfirmedMumu(_) => assert_eq!(dump, mumu),
+                DisplayProbe::ProbeFailed(e) => panic!("{e}"),
+            }
+            assert!(check_display_output(true, b"DISPLAY MANAGER", warning.as_bytes()).is_err());
+            assert!(check_display_output(false, dump.as_bytes(), warning.as_bytes()).is_err());
+        }
+        assert!(check_display_output(false, dump.as_bytes(), b"error: offline").is_err());
+    }
+}
+
+#[test]
+fn fatal_shell_output_beats_a_partial_display_tree_even_on_success() {
+    for fatal in [
+        "Permission Denial", "PERMISSION denied", "Can't find service: display",
+        "java.lang.SecurityException", "Exception occurred",
+    ] {
+        for tree in ["Display 0:", "DisplayDeviceInfo{mumuScreen}"] {
+            for output in [format!("{tree}\n{fatal}"), format!("{fatal}\n{tree}")] {
+                assert_eq!(display_kind(&output), Err("设备拒绝或未完成显示查询".into()));
+                assert!(matches!(display_probe(|| Ok(output.clone())), DisplayProbe::ProbeFailed(_)));
+            }
+        }
+        assert!(check_display_output(true, b"Display 0:", format!("adb: warning: {fatal}").as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn non_whitelisted_stderr_retries_once_then_fails_even_with_display_zero() {
+    for error in [
+        "Can't find service: display",
+        "warning",
+        "* daemon started successfully\nunknown message",
+        "* daemon not running; starting now at tcp:5037\nCan't find service: display",
+        "adb: warning: device offline", "adb: warning: device not found",
+        "adb: warning: unauthorized", "adb: warning: ERROR: no devices",
+        "* daemon not running; starting now FAILED", "adb: warning: failed to start",
+        "adb: error: offline\n* daemon started successfully",
+    ] {
+        assert!(check_display_output(true, b"Display 0:", error.as_bytes()).is_err(), "{error}");
+        let mut attempts = 0;
+        let result = display_probe(|| {
+            attempts += 1;
+            check_display_output(true, b"Display 0:", error.as_bytes())
+        });
+        assert_eq!(attempts, 2);
+        assert!(matches!(result, DisplayProbe::ProbeFailed(reason) if reason.contains(error)));
+    }
+}
+
+#[test]
+fn unstructured_display_errors_cannot_identify_mumu() {
+    for text in ["error: mumuscreen not found", "Permission Denial: display", "Can't find service: display"] {
+        assert_eq!(display_kind(text), Err("设备拒绝或未完成显示查询".into()));
+    }
+    for text in ["", "mumuScreen", "DISPLAY MANAGER (dumpsys display)"] {
+        assert_eq!(display_kind(text), Err("未返回有效的 Android 显示信息".into()));
+        assert!(check_display_output(true, text.as_bytes(), b"error: offline").is_err());
+    }
 }
 
 #[test]

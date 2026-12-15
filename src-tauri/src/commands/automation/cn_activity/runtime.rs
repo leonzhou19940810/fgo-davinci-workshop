@@ -230,7 +230,7 @@ pub(super) fn drive_travel(
             cancel,
             frame_path,
             require_newer,
-            |cv, path, size| Ok((size, read(cv, Some(path), Some(&quest.title))?)),
+            |cv, path, size| Ok((size, read(cv, Some(path), Some(&quest))?)),
         )?;
         need_fresh_frame = false;
         let action = match route.next(&view, &quest, enter) {

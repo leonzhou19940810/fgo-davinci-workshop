@@ -1890,3 +1890,79 @@ mod prop_tests {
         ));
     }
 }
+
+#[test]
+fn carousel_rescans_clipped_left_label_once_and_enters_only_the_matching_class() {
+    for (label, target) in [
+        ("额外职阶I", "额外职阶Ⅰ"),
+        ("額外職階Ⅱ", "额外职阶II"),
+        ("狂战士", "狂战士"),
+        ("魔木师", "魔术师"),
+        ("暗医者", "暗匿者"),
+    ] {
+        let mut v = view("selector");
+        v.rows.retain(|r| r.region.x >= 0.33);
+        let mut q = quest("grand");
+        q.war = format!("冠位戴冠战\n{target}");
+        supplement_grand_class(&mut v.rows, v.grand, Some(target), |roi| {
+            assert_eq!((roi.x, roi.y, roi.w, roi.h), (0.03, 0.40, 0.30, 0.20));
+            Ok(vec![OcrFragment {
+                text: label.into(),
+                region: area(0.05, 0.48, 0.17, 0.04),
+                ocr_confidence: 0.95,
+            }])
+        }).unwrap();
+        supplement_grand_class(&mut v.rows, v.grand, Some(target), |_| panic!("already read")).unwrap();
+        let action = RouteState::default().next(&v, &q, false).unwrap();
+        assert!(matches!(action, Action::Tap(p) if p.x > 0.65 && p.y > 0.70), "{label}");
+        assert!(matches_grand_class_text(&format!("冠位钻研战〔{label}〕"), target));
+    }
+    assert!(!matches_grand_class_text("冠位钻研战〔额外职阶Ⅱ〕风Ⅶ", "额外职阶Ⅰ"));
+    assert!(!matches_grand_class_text("冠位钻研战〔额外职阶Ⅰ〕火Ⅱ", "额外职阶Ⅱ"));
+    for mut v in [view("terminal"), view("list"), view("cost")] {
+        supplement_grand_class(&mut v.rows, v.grand, Some("狂战士"), |_| panic!("not a carousel")).unwrap();
+    }
+}
+
+#[test]
+fn extra_class_list_selects_only_the_verified_element_and_tier_after_scrolling() {
+    let q = ActivityQuest {
+        title: "冠位钻研战〔额外职阶Ⅰ〕 火Ⅶ".into(),
+        war: "冠位戴冠战\n额外职阶Ⅰ".into(),
+        ..quest("grand")
+    };
+    let mut v = view("list");
+    let row = |text: &str, y, ocr_confidence| OcrFragment {
+        text: text.into(),
+        region: area(0.52, y, 0.30, 0.04),
+        ocr_confidence,
+    };
+    v.rows = vec![
+        row("冠位钻研战〔额外职阶I〕地VII", 0.20, 0.99),
+        row("冠位钻研战〔额外职阶I〕火VI", 0.36, 0.98),
+        row("冠位钻研战〔额外职阶I〕火VII", 0.52, 0.0),
+    ];
+    let mut route = RouteState::default();
+    // Conflicting OCR evidence is zeroed by the sidecar. Keep searching.
+    assert!(matches!(route.next(&v, &q, false), Ok(Action::Scroll(false))));
+    v.rows[2].ocr_confidence = 0.85;
+    assert!(matches!(route.next(&v, &q, false), Ok(Action::Wait)));
+    assert!(matches!(
+        route.next(&v, &q, false),
+        Ok(Action::Tap(p)) if (p.y - 0.54).abs() < 1e-6
+    ));
+}
+
+#[test]
+fn long_grand_lists_allow_28_scrolls_but_still_reverse_at_a_repeat() {
+    let mut route = RouteState::default();
+    for n in 0..28 {
+        assert!(matches!(route.scroll(n.to_string()), Ok(Action::Scroll(false))));
+    }
+    assert!(matches!(route.scroll("28".into()), Ok(Action::Scroll(true))));
+    assert!(route.scroll("28".into()).is_err());
+
+    let mut route = RouteState::default();
+    assert!(matches!(route.scroll("bottom".into()), Ok(Action::Scroll(false))));
+    assert!(matches!(route.scroll("bottom".into()), Ok(Action::Scroll(true))));
+}

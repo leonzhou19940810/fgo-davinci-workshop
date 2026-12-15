@@ -146,7 +146,8 @@ def complete_cost_rows(image, result, read_ocr, recognize_batch=None):
 
 
 _ROMAN_TIER_RE = re.compile(r"I{1,3}|IV|VI{0,3}")
-_SUFFIX_TOKEN_RE = re.compile(r"[0-9A-Za-z|丨!]{1,6}")
+_SUFFIX_TOKEN_RE = re.compile(r"[地火水风]?[0-9A-Za-z|丨!]{1,6}|[地火水风]")
+_ELEMENT_TIER_RE = re.compile(r"([地火水风])(I{1,3}|IV|VI{0,3})")
 _GRAND_TITLE_ANY_RE = re.compile(
     r"^(冠位(钻研战|认定战)[〔\[【]([^〕\]】]+)[〕\]】]([地火水风]?))(.*)$"
 )
@@ -155,7 +156,7 @@ _BRACKET_SEAM_NOISE = {"1", "]", "〕", "】", "|", "丨", "l"}
 _KNOWN_GRAND_CLASSES = {
     "剑士", "弓兵", "枪兵", "骑兵", "魔术师", "暗匿者", "狂战士",
     "裁定者", "复仇者", "他人格", "月癌", "降临者", "伪装者", "兽",
-    "EX1", "EX2", "EXTRA", "EXI", "EXII",
+    "EX1", "EX2", "EXTRA", "EXI", "EXII", "额外职阶I", "额外职阶II",
 }
 
 
@@ -186,6 +187,7 @@ def _verify_high_tier(
     read_ocr,
     extend_right=0.0,
     zero_on_empty=True,
+    sibling_suffix="",
 ):
     # The wide list recognizer can lose a thin I (VII -> VI) or drop a short
     # Roman suffix completely (V/VI -> blank). A tighter title crop separates its
@@ -200,7 +202,14 @@ def _verify_high_tier(
     expected_kind = "钻研战" if "钻研战" in match.group(1) else "认定战"
     expected_class = match.group(2)
     expected_elem = match.group(1)[-1] if match.group(1)[-1] in "地火水风" else ""
+    extra_class = expected_class.startswith("额外职阶")
+    detached_tier = _ELEMENT_TIER_RE.fullmatch(sibling_suffix)
+    elements = {expected_elem} if expected_elem else set()
+    if detached_tier:
+        elements.add(detached_tier.group(1))
+    element_scores = []
     candidates = []
+    saw_horizontal_mark = False
     conflict = False
     # Two small padding variants tolerate detection-box rounding at 720/1080/
     # 1440p. Any conflicting confident suffix, wrong kind/class/element, or
@@ -239,6 +248,7 @@ def _verify_high_tier(
                 class_right = right_edge if class_right is None else max(class_right, right_edge)
 
         crop_matches = []
+        horizontal_mark = False
         for text, box, conf in band_parts:
             full_m = _GRAND_TITLE_ANY_RE.fullmatch(text)
             if full_m is not None:
@@ -248,9 +258,12 @@ def _verify_high_tier(
                     full_m.group(4),
                     full_m.group(5),
                 )
-                if kind != expected_kind or cls != expected_class or elem != expected_elem:
+                if kind != expected_kind or cls != expected_class:
                     conflict = True
                     break
+                if elem:
+                    elements.add(elem)
+                    element_scores.append(conf)
                 if tail:
                     if _ROMAN_TIER_RE.fullmatch(tail):
                         crop_matches.append((tail, conf))
@@ -268,9 +281,12 @@ def _verify_high_tier(
             bracket_m = _BRACKET_CLASS_RE.search(text)
             if bracket_m is not None:
                 cls, elem = bracket_m.group(1), bracket_m.group(2)
-                if cls != expected_class or (elem and elem != expected_elem):
+                if cls != expected_class:
                     conflict = True
                     break
+                if elem:
+                    elements.add(elem)
+                    element_scores.append(conf)
                 tail = text[bracket_m.end():]
                 if tail:
                     if _ROMAN_TIER_RE.fullmatch(tail):
@@ -287,9 +303,8 @@ def _verify_high_tier(
                     break
                 continue
             if text in ("地", "火", "水", "风"):
-                if text != expected_elem:
-                    conflict = True
-                    break
+                elements.add(text)
+                element_scores.append(conf)
                 continue
             if text in ("〕", "]", "】", "〔", "[", "【"):
                 continue
@@ -311,21 +326,39 @@ def _verify_high_tier(
             ):
                 continue
             if box["x"] >= r["x"] + .75 * r["w"] and box["x"] + box["w"] <= right_limit:
-                if _ROMAN_TIER_RE.fullmatch(text):
+                element_tier = _ELEMENT_TIER_RE.fullmatch(text)
+                if element_tier:
+                    elements.add(element_tier.group(1))
+                    element_scores.append(conf)
+                    crop_matches.append((element_tier.group(2), conf))
+                elif _ROMAN_TIER_RE.fullmatch(text):
                     crop_matches.append((text, conf))
+                elif not zero_on_empty and text == "一" and not horizontal_mark and not sibling_suffix:
+                    # A 720p bare title can produce this isolated mark. Only
+                    # the pixel detector below can establish a single stroke.
+                    horizontal_mark = True
                 else:
                     conflict = True
                     break
-        if conflict or len(crop_matches) > 1:
+        saw_horizontal_mark |= horizontal_mark
+        # Two boxes in one crop can be a split II. Repeated observations
+        # across different paddings, on the other hand, can corroborate I.
+        if (conflict or len(crop_matches) > 1 or len(elements) > 1
+                or (elements and not extra_class)
+                or (saw_horizontal_mark and (crop_matches or candidates or elements))):
             row["ocrConfidence"] = 0
             return "conflict", None
         candidates.extend(crop_matches)
     if candidates and len({text for text, _ in candidates}) == 1:
-        suffix = candidates[0][0]
-        confidence = min(conf for _, conf in candidates)
+        # The broad title may already include the element. Append it only
+        # when the crop actually recovered a missing one, never from the target.
+        prefix = next(iter(elements), "") if not expected_elem else ""
+        roman = candidates[0][0]
+        suffix = prefix + roman
+        confidence = min([conf for _, conf in candidates] + element_scores)
         row["text"] = match.group(1) + suffix
         row["ocrConfidence"] = min(row.get("ocrConfidence", 0), confidence)
-        return "verified", suffix
+        return "verified", expected_elem + suffix
     if candidates:
         row["ocrConfidence"] = 0
         return "conflict", None
@@ -335,21 +368,25 @@ def _verify_high_tier(
 
 
 def _reconcile_same_row_siblings(rows, row_index, verified_suffix, remove_indices):
-    """Deduplicate identical same-row detached Roman suffixes; reject conflicts."""
+    """Each suffix component may appear in at most one wide-pass box."""
     row = rows[row_index]
     siblings = _same_row_right_siblings(rows, row_index)
     if not siblings:
         return True
-    matching = []
+    elem_tier = _ELEMENT_TIER_RE.fullmatch(verified_suffix)
+    remaining = set(elem_tier.groups()) if elem_tier else {verified_suffix}
     for idx in siblings:
         sib_text = unicodedata.normalize("NFKC", rows[idx]["text"]).replace(" ", "")
-        if verified_suffix is not None and sib_text == verified_suffix:
-            matching.append(idx)
-        else:
+        # A combined 火Ⅶ box accounts for both components. A second I
+        # could be part of II, even when a tight crop saw just one I.
+        parts = set(elem_tier.groups()) if elem_tier and sib_text == verified_suffix else {sib_text}
+        if not parts.issubset(remaining):
             row["ocrConfidence"] = 0
-            rows[idx]["ocrConfidence"] = 0
+            for sibling in siblings:
+                rows[sibling]["ocrConfidence"] = 0
             return False
-    for idx in matching:
+        remaining.difference_update(parts)
+    for idx in siblings:
         row["ocrConfidence"] = min(row.get("ocrConfidence", 0), rows[idx].get("ocrConfidence", 0))
         remove_indices.add(idx)
     return True
@@ -368,7 +405,7 @@ def complete_titles(image, result, read_ocr=None, target_title=None):
         else None
     )
     target_mid = (
-        re.fullmatch(r"(冠位钻研战[〔\[【]([^〕\]】]+)[〕\]】][地火水风]?)(II|III|IV|V)", target_norm)
+        re.fullmatch(r"(冠位钻研战[〔\[【]([^〕\]】]+)[〕\]】][地火水风]?)(I{1,3}|IV|V)", target_norm)
         if target_norm
         else None
     )
@@ -407,6 +444,12 @@ def complete_titles(image, result, read_ocr=None, target_title=None):
         if not bare_tier:
             continue
         r = row["region"]
+        siblings = _same_row_right_siblings(rows, row_index)
+        tokens = [unicodedata.normalize("NFKC", rows[i]["text"]).replace(" ", "")
+                  for i in sorted(siblings, key=lambda i: rows[i]["region"]["x"])]
+        detached = tokens[0] if len(tokens) == 1 else ""
+        if len(tokens) == 2 and tokens[0] in ("地", "火", "水", "风") and _ROMAN_TIER_RE.fullmatch(tokens[1]):
+            detached = "".join(tokens)
         targeted_bare = (
             read_ocr is not None
             and target_roman is not None
@@ -419,7 +462,7 @@ def complete_titles(image, result, read_ocr=None, target_title=None):
             and (0.20 <= r["x"] <= 0.65 and 0.10 <= r["y"] <= 0.23
                  or 0.47 <= r["x"] <= 0.94 and 0.12 <= r["y"] <= 0.89)
         )
-        # When seeking II..VIII (including VI/VII/VIII!) or checking an untargeted
+        # When seeking I..VIII or checking an untargeted
         # confirmation-dialog header, recheck the right edge at 4x. Keep
         # zero_on_empty=False so a genuine Roman I (which OCR drops at 4x too) can
         # still fall through to the single-stroke pixel detector when no conflict exists.
@@ -431,6 +474,7 @@ def complete_titles(image, result, read_ocr=None, target_title=None):
                 read_ocr,
                 extend_right=0.08,
                 zero_on_empty=False,
+                sibling_suffix=detached,
             )
             if status == "verified":
                 if not _reconcile_same_row_siblings(rows, row_index, suffix, remove_indices):
@@ -448,15 +492,18 @@ def complete_titles(image, result, read_ocr=None, target_title=None):
                 continue
         # Do not guess a single-stroke `Ⅰ` if a same-row right sibling already
         # carries another high-confidence token.
-        siblings = _same_row_right_siblings(rows, row_index)
         if siblings:
-            if targeted_bare:
-                sib_texts = [
-                    unicodedata.normalize("NFKC", rows[idx]["text"]).replace(" ", "")
-                    for idx in siblings
-                ]
-                if not (len(sib_texts) == 1 and _ROMAN_TIER_RE.fullmatch(sib_texts[0])):
+            if targeted_bare or untargeted_bare:
+                needs_element = (bare_tier.group(2).startswith("额外职阶")
+                                 and bare_tier.group(1)[-1] not in "地火水风")
+                valid = _ELEMENT_TIER_RE if needs_element else _ROMAN_TIER_RE
+                if valid.fullmatch(detached):
+                    row["text"] = bare_tier.group(1) + detached
+                    _reconcile_same_row_siblings(rows, row_index, detached, remove_indices)
+                else:
                     row["ocrConfidence"] = 0
+                    for idx in siblings:
+                        rows[idx]["ocrConfidence"] = 0
             continue
         right, y = round((r["x"] + r["w"]) * w), round(r["y"] * h)
         rh = round(r["h"] * h)

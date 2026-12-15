@@ -418,6 +418,43 @@ pub(crate) fn story_auto_formation_apply_button(
     ))
 }
 
+pub(crate) fn has_cn_story_start_blocker(fragments: &[crate::screen::OcrFragment]) -> bool {
+    // Never discard weak matches for danger words, including split OCR boxes.
+    let text: String = reading_order_joined(fragments, 0.0)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_uppercase();
+    [
+        "圣晶石", "令咒", "苹果", "果实", "败北", "撤退", "恢复", "购买", "消耗",
+        "消费", "AP", "无法出击", "出击不可", "编成不足", "人数不足", "道具自动使用",
+        "续关", "复活", "自动使用道具",
+    ]
+    .iter()
+    .any(|word| text.contains(word))
+}
+
+pub(crate) fn has_cn_story_support_only_text(fragments: &[crate::screen::OcrFragment]) -> bool {
+    let text: String = reading_order_joined(fragments, 0.85)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    [
+        "只有选中的支援角色可出击", "只有选中的支援从者可出击",
+        "只有选中的助战角色可出击", "只有选中的助战从者可出击",
+        "仅限所选支援", "仅限选中的支援", "仅限所选助战", "仅限选中的助战",
+        "仅可使用所选支援", "只能使用所选支援", "仅限支援角色出击", "仅限助战可出击",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+}
+
+pub(crate) fn is_cn_story_support_only_confirm_body(fragments: &[crate::screen::OcrFragment]) -> bool {
+    has_cn_story_support_only_text(fragments)
+        && !has_cn_story_start_blocker(fragments)
+        && !has_forbidden_support_modal_text(fragments)
+}
+
 /// Confirm a CN pure-story quest start dialog (`该任务没有战斗 / 是否开始任务？`
 /// with the matched `任务开始` button) while strictly rejecting any spending,
 /// AP recovery, or defeat/revive dialog.
@@ -430,17 +467,7 @@ pub(crate) fn is_cn_story_start_confirm_body(fragments: &[crate::screen::OcrFrag
     if joined.is_empty() {
         return false;
     }
-    const FORBIDDEN: [&str; 8] = [
-        "圣晶石",
-        "令咒",
-        "苹果",
-        "败北",
-        "撤退",
-        "恢复",
-        "购买",
-        "消耗",
-    ];
-    if FORBIDDEN.iter().any(|m| joined.contains(m)) {
+    if has_cn_story_start_blocker(fragments) {
         return false;
     }
     joined.contains("该任务没有战斗")

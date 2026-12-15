@@ -79,16 +79,44 @@ pub(super) fn terminal_grand_entry(rows: &[OcrFragment]) -> Option<Point> {
         r.region.y + r.region.h / 2.,
     ))
 }
+const GRAND_CLASS_CENTER: NormRect = NormRect { x: 0.03, y: 0.40, w: 0.30, h: 0.20 };
+
+fn canonical_grand_class(text: &str) -> String {
+    canonical(text).replace("魔木师", "魔术师").replace("暗医者", "暗匿者")
+}
+
 pub(super) fn selected_grand_class(rows: &[OcrFragment], class: &str) -> bool {
-    let center = area(0.03, 0.40, 0.3, 0.20);
-    unique(rows, class, center).is_some()
-        || (class == "魔术师" && unique(rows, "魔木师", center).is_some())
+    let expected = canonical_grand_class(class);
+    let center = GRAND_CLASS_CENTER;
+    !expected.is_empty() && rows.iter().filter(|r| {
+        r.ocr_confidence >= 0.85
+            && (center.x..center.x + center.w).contains(&r.region.x)
+            && (center.y..center.y + center.h).contains(&r.region.y)
+            && canonical_grand_class(&r.text) == expected
+    }).count() == 1
 }
 pub(super) fn matches_grand_class_text(text: &str, class: &str) -> bool {
-    let canon = canonical(text);
-    let expected = canonical(class);
-    !expected.is_empty()
-        && (canon.contains(&expected) || (class == "魔术师" && canon.contains("魔木师")))
+    // Compare the bracketed class only: 额外职阶I is a prefix of 额外职阶II.
+    let label = text.split_once(['〔', '[', '【'])
+        .and_then(|(_, rest)| rest.split_once(['〕', ']', '】']))
+        .map_or(text, |(label, _)| label);
+    let expected = canonical_grand_class(class);
+    !expected.is_empty() && canonical_grand_class(label) == expected
+}
+
+pub(super) fn supplement_grand_class(
+    rows: &mut Vec<OcrFragment>,
+    grand: bool,
+    target_class: Option<&str>,
+    scan: impl FnOnce(NormRect) -> Result<Vec<OcrFragment>, String>,
+) -> Result<(), String> {
+    if grand
+        && unique(rows, "挑战", area(0.65, 0.7, 0.3, 0.18)).is_some()
+        && target_class.is_some_and(|class| !selected_grand_class(rows, class))
+    {
+        rows.extend(scan(GRAND_CLASS_CENTER)?);
+    }
+    Ok(())
 }
 pub(super) fn is_grand_list_row_text(text: &str) -> bool {
     let normalized = crate::commands::automation::cn_nav::normalize_cjk_ocr_variants(text);
@@ -571,8 +599,9 @@ pub(super) fn needs_top_ocr(
 pub(in crate::commands::automation) fn read(
     cv: &mut SidecarClient,
     frame: Option<&Path>,
-    target_title: Option<&str>,
+    target: Option<&ActivityQuest>,
 ) -> Result<View, String> {
+    let target_title = target.map(|q| q.title.as_str());
     let detected_screen = cv.detect(frame)?;
     if detected_screen == Screen::SupportSelect {
         return Ok(View {
@@ -597,7 +626,7 @@ pub(in crate::commands::automation) fn read(
     let bond = probe(cv, "Enhancement", "bondTitle")?.is_some();
     let enhancement = probe(cv, "ServantEnhancement", "detect")?.is_some()
         || probe(cv, "Enhancement", "synthesisMenuTitle")?.is_some();
-    let rows = cv
+    let mut rows = cv
         .ocr_activity(frame, area(0.14, 0., 0.86, 0.88), target_title)?
         .fragments;
     let top = if team_confirm_screen
@@ -615,6 +644,9 @@ pub(in crate::commands::automation) fn read(
     };
     let terminal = is_cn_terminal(terminal_title, terminal_menu, &top);
     let grand = unique(&rows, "冠位戴冠战", area(0.72, 0., 0.28, 0.12)).is_some();
+    supplement_grand_class(&mut rows, grand, target.and_then(|q| q.war.lines().last()), |roi| {
+        Ok(cv.ocr_region(frame, roi)?.fragments)
+    })?;
     let back = unique(&top, "返回", area(0., 0., 0.14, 0.12))
         .or_else(|| unique(&top, "关闭", area(0., 0., 0.14, 0.12)));
     let leave = if bond || enhancement {

@@ -47,6 +47,34 @@ describe("App active project restore", () => {
   });
 
 
+  it("opens the welcome guide once on first launch and honors the saved dismissal", async () => {
+    installAppMock("project-1", { welcomeGuideDismissed: false, server: "CN" });
+    const user = userEvent.setup();
+    const app = <App theme="light" themePreference="light" onThemeChange={vi.fn()} />;
+    const { unmount } = renderWithTheme(app);
+    const guide = await screen.findByRole("dialog", { name: "欢迎使用达·芬奇工房" });
+    await user.click(within(guide).getByRole("button", { name: "我知道了，不再弹出" }));
+    expect(invoke).toHaveBeenCalledWith("set_welcome_guide_dismissed", { value: true });
+    expect(guide).not.toBeInTheDocument();
+    unmount();
+    vi.mocked(invoke).mockClear();
+    renderWithTheme(app);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("get_welcome_guide_dismissed"));
+    expect(screen.queryByRole("dialog", { name: "欢迎使用达·芬奇工房" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "打开设置" }));
+    await user.click(await screen.findByRole("button", { name: "重新打开引导" }));
+    await user.click(screen.getByRole("button", { name: "稍后再看" }));
+    expect(invoke).not.toHaveBeenCalledWith("set_welcome_guide_dismissed", expect.anything());
+  });
+
+  it("does not show the welcome guide during setup", async () => {
+    installAppMock(null, { resourcesInstalled: false, welcomeGuideDismissed: false });
+    renderWithTheme(<App theme="dark" themePreference="dark" onThemeChange={vi.fn()} />);
+    await screen.findByText("资源管理");
+    expect(invoke).not.toHaveBeenCalledWith("get_welcome_guide_dismissed");
+    expect(screen.queryByRole("dialog", { name: "欢迎使用达·芬奇工房" })).not.toBeInTheDocument();
+  });
+
   it("keeps independent resource locks when the other panel releases its lock", () => {
     const { result } = renderHook(useNavigationLocks);
     const { handleSetupNavigationLockChange: setup, handleSettingsNavigationLockChange: settings } = result.current;

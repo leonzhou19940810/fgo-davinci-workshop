@@ -8,6 +8,8 @@ export interface ForkAttributionConfig {
   forkIssuesUrl: string;
   forkDiscussionsUrl: string;
   forkFeedbackFormUrl: string;
+  forkGuideUrl: string;
+  forkTutorialVideoUrl: string;
   maintainerLabel: string;
   maintainerNote: string;
   /**
@@ -29,6 +31,8 @@ export const forkAttribution: ForkAttributionConfig = {
   forkIssuesUrl: "https://github.com/leonzhou19940810/fgo-davinci-workshop/issues/new/choose",
   forkDiscussionsUrl: "https://github.com/leonzhou19940810/fgo-davinci-workshop/discussions",
   forkFeedbackFormUrl: "https://kcnxk6y360mv.feishu.cn/share/base/shrcn0OqfgssQ1hTeWyFskEAE1b",
+  forkGuideUrl: "https://github.com/leonzhou19940810/fgo-davinci-workshop/blob/main/docs/user-guide.md",
+  forkTutorialVideoUrl: "https://www.bilibili.com/video/BV1ixCyzLEsg",
   maintainerLabel: "Leon",
   maintainerNote:
     "达·芬奇工房（DaVinci）基于开源项目 Mash（MIT 协议）二次开发，重点增强国服第 2 部第 1 章～奏章Ⅳ 14 章 178 关 0 AP 自由关卡首通连清、主线物语 0 AP 剧情清理、LB7 九层地图自动切层与 Alas 式排程控制体验。",

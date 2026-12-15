@@ -68,6 +68,7 @@ export function installAppMock(
     isApplicationUpdateSuperseded?: (version: string) => boolean | Promise<boolean>;
     autoCheckOnStartup?: boolean;
     dismissedVersion?: string;
+    welcomeGuideDismissed?: boolean;
   } = {},
 ) {
   const preferences = {
@@ -77,6 +78,7 @@ export function installAppMock(
   };
   let showWorkshopCompanion = true;
   let homeOnboardingDismissed = false;
+  let welcomeGuideDismissed = options.welcomeGuideDismissed ?? true;
   mockInvoke(async (cmd: string, args) => {
     switch (cmd) {
       case "get_packet_capture_workspace":
@@ -116,7 +118,16 @@ export function installAppMock(
       case "get_app_color_theme":
         return "blue";
       case "get_automation_status":
+      case "get_enhancement_automation_status":
+      case "get_craft_essence_enhancement_automation_status":
+      case "get_friend_point_summon_automation_status":
+      case "get_lottery_draw_status":
         return { status: "idle" };
+      case "get_welcome_guide_dismissed":
+        return welcomeGuideDismissed;
+      case "set_welcome_guide_dismissed":
+        welcomeGuideDismissed = args?.value === true;
+        return welcomeGuideDismissed;
       case "get_show_workshop_companion":
         return showWorkshopCompanion;
       case "set_show_workshop_companion":

@@ -30,6 +30,24 @@ const SETTINGS: RecognitionSettings = {
 };
 
 describe("SettingsBasicPage", () => {
+  it("reopens the guide on demand and provides both tutorial links", async () => {
+    vi.mocked(invoke).mockImplementation(async command =>
+      command === "get_recognition_settings" ? SETTINGS : null);
+    const user = userEvent.setup();
+    renderWithTheme(<SettingsBasicPage active />);
+    const group = within(screen.getByRole("region", { name: "应用更新与反馈" }));
+    expect(group.getByText("新手教程与功能指南")).toBeVisible();
+    await user.click(group.getByRole("button", { name: "图文指南 ↗" }));
+    expect(openExternalUrl).toHaveBeenCalledWith(forkAttribution.forkGuideUrl);
+    await user.click(group.getByRole("button", { name: "视频教程 ↗" }));
+    expect(openExternalUrl).toHaveBeenCalledWith(forkAttribution.forkTutorialVideoUrl);
+    await user.click(group.getByRole("button", { name: "重新打开引导" }));
+    const dialog = await screen.findByRole("dialog", { name: "欢迎使用达·芬奇工房" });
+    await user.click(within(dialog).getByRole("button", { name: "稍后再看" }));
+    expect(dialog).not.toBeInTheDocument();
+    expect(invoke).not.toHaveBeenCalledWith("set_welcome_guide_dismissed", expect.anything());
+  });
+
   it("loads the saved skill layout and only updates the app after a successful backend save", async () => {
     let layout = "guided";
     vi.mocked(invoke).mockImplementation(async (command, args) => {

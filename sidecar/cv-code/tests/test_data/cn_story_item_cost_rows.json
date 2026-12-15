@@ -1,0 +1,40 @@
+[
+  {
+    "title": "虚数海沟",
+    "ap": 0,
+    "itemCost": true,
+    "progress": 0,
+    "total": 1,
+    "cleared": false,
+    "isFreeQuest": false,
+    "restricted": false,
+    "preBattleFormation": false,
+    "supportOnly": false,
+    "locked": false,
+    "tap": {
+      "x": 0.7,
+      "y": 0.2546
+    },
+    "rowTop": 180,
+    "evidence": "消耗活动道具；任务进度 0/1"
+  },
+  {
+    "title": "冰冷的走廊",
+    "ap": null,
+    "itemCost": true,
+    "progress": 0,
+    "total": 1,
+    "cleared": false,
+    "isFreeQuest": false,
+    "restricted": false,
+    "preBattleFormation": false,
+    "supportOnly": false,
+    "locked": false,
+    "tap": {
+      "x": 0.7,
+      "y": 0.5
+    },
+    "rowTop": 445,
+    "evidence": "消耗活动道具；任务进度 0/1"
+  }
+]

@@ -60,6 +60,12 @@ pub(super) enum StoryListDecision {
 
 pub(super) fn validate_story_row_eligible(row: &StoryQuestRow) -> Result<(), String> {
     let label = display_title(row);
+    // An AP discount does not waive an event currency price.
+    if row.item_cost {
+        return Err(format!(
+            "关卡「{label}」需消耗活动专属道具（非 0 AP），已安全暂停以防误耗；请确认并手动推进该关后点「重新核对并继续」"
+        ));
+    }
     if row.is_free_quest {
         return Err(format!("「{label}」是自由关卡，剧情模式已跳过"));
     }
@@ -133,43 +139,29 @@ pub(super) fn select_next_story_row(
     active_title: Option<&str>,
     visited_scrolls: &[Vec<(String, i32)>],
 ) -> StoryListDecision {
-    if let Some(reason) = imaginary_point_gate(view) {
-        // The next locked quest can coexist with playable exploration rows.
-        let mut eligible = view.rows.iter().filter(|row| {
-            !is_non_story_activity_title(&row.title) && validate_story_row_eligible(row).is_ok()
-        });
-        let selected = active_title
-            .and_then(|title| {
-                eligible
-                    .clone()
-                    .find(|r| story_titles_fuzzy_same(&r.title, title))
-            })
-            .or_else(|| eligible.next());
-        return selected.map_or(StoryListDecision::Pause(reason), |row| {
-            StoryListDecision::Enter(row.clone())
-        });
-    }
-    let candidates: Vec<&StoryQuestRow> = view
-        .rows
-        .iter()
-        .filter(|r| !r.is_free_quest && !r.locked && r.cleared != Some(true))
-        .collect();
-
-    let picked = active_title
-        .filter(|title| !canonical_story_title(title).is_empty())
-        .and_then(|title| {
-            candidates
-                .iter()
-                .copied()
-                .find(|r| story_titles_fuzzy_same(&r.title, title))
+    let candidates = view.rows.iter().filter(|r| {
+        !r.is_free_quest && (!r.locked || r.item_cost) && r.cleared != Some(true)
+    });
+    let gate = imaginary_point_gate(view);
+    let pending_item = candidates.clone().find(|r| r.item_cost);
+    let active = active_title.filter(|title| !canonical_story_title(title).is_empty());
+    // An unreadable or paid neighbour must not mask a pending item cost.
+    // Preserve the active phase and list order among genuinely playable rows.
+    let picked = candidates
+        .filter(|r| {
+            (pending_item.is_none() && gate.is_none())
+                || (!is_non_story_activity_title(&r.title) && validate_story_row_eligible(r).is_ok())
         })
-        .or_else(|| candidates.first().copied());
-
+        .min_by_key(|r| !active.is_some_and(|title| story_titles_fuzzy_same(&r.title, title)))
+        .or(pending_item);
     if let Some(row) = picked {
         return match validate_story_row_eligible(row) {
             Ok(()) => StoryListDecision::Enter(row.clone()),
             Err(reason) => StoryListDecision::Pause(reason),
         };
+    }
+    if let Some(reason) = gate {
+        return StoryListDecision::Pause(reason);
     }
 
     let sig = scroll_signature(view);
@@ -286,10 +278,12 @@ pub(super) fn verify_story_progress_advanced(
     if row.cleared == Some(true) {
         return Ok(true);
     }
+    if row.item_cost {
+        validate_story_row_eligible(row)?;
+    }
     if row.ap != before.ap {
-        // Adjacent same-title quests with different AP (e.g. Ooku 94071981 0 AP ->
-        // 94071982 5 AP, both titled「冰冷的走廊」): only treat the prior quest as
-        // completed if it was on its final phase; otherwise pause so we never guess.
+        // For adjacent ordinary same-title quests with different AP, the
+        // previous one can be complete only if it was on its final phase.
         if before
             .progress
             .zip(before.total)
@@ -338,7 +332,7 @@ pub(super) enum StoryPhaseAction {
 
 #[derive(Default, Clone, Debug)]
 pub(super) struct StoryPhaseRoute {
-    start_confirmed: bool,
+    start_confirm_taps: u8,
     story_seen: bool,
     battle_started: bool,
     battle_completed: bool,
@@ -382,6 +376,7 @@ impl StoryPhaseRoute {
         decision: crate::runner::PrebattleSupportModalDecision,
     ) -> StoryPhaseAction {
         const MAX_SUPPORT_MODAL_TAPS: u32 = 4;
+        self.start_confirm_taps = 0;
         if let crate::runner::PrebattleSupportModalDecision::Pause(reason) = decision {
             return StoryPhaseAction::Pause(reason.into());
         }
@@ -406,6 +401,7 @@ impl StoryPhaseRoute {
 
     pub(super) fn mark_battle_completed(&mut self) {
         self.battle_completed = true;
+        self.start_confirm_taps = 0;
         self.unknown_waits = 0;
         self.list_settle_waits = 0;
         self.skip_confirm_sent = false;
@@ -436,7 +432,12 @@ impl StoryPhaseRoute {
         }
 
         if let Some(point) = obs.start_confirm {
-            self.start_confirmed = true;
+            if self.start_confirm_taps >= 3 {
+                return StoryPhaseAction::Pause(
+                    "剧情开始确认弹窗连续点击 3 次后仍未消失，已安全暂停。请手动核对后点「重新核对并继续」".into(),
+                );
+            }
+            self.start_confirm_taps += 1;
             self.unknown_waits = 0;
             self.list_settle_waits = 0;
             return StoryPhaseAction::Tap {
@@ -444,6 +445,7 @@ impl StoryPhaseRoute {
                 message: "确认开始 0 AP 剧情关卡",
             };
         }
+        self.start_confirm_taps = 0;
 
         if obs.screen == Screen::InterludeStory {
             self.story_seen = true;

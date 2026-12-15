@@ -86,15 +86,50 @@ enum DisplayProbe {
 }
 
 #[cfg(any(windows, test))]
+fn fatal_display_error(lower: &str) -> bool {
+    [
+        "permission denial",
+        "permission denied",
+        "can't find service",
+        "securityexception",
+        "exception occurred",
+    ]
+    .iter()
+    .any(|text| lower.contains(text))
+}
+
+#[cfg(any(windows, test))]
+fn harmless_adb_notice(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    if fatal_display_error(&lower)
+        || ["device offline", "device not found", "unauthorized", "error:", "failed"]
+            .iter()
+            .any(|text| lower.contains(text))
+    {
+        return false;
+    }
+    lower.is_empty()
+        || lower == "* daemon started successfully"
+        || lower == "* daemon started successfully *"
+        || lower == "* daemon not running; starting now"
+        || lower.starts_with("* daemon not running; starting now ")
+        || lower.starts_with("adb: warning:")
+}
+
+#[cfg(any(windows, test))]
 fn check_display_output(success: bool, stdout: &[u8], stderr: &[u8]) -> Result<String, String> {
     let err_text = String::from_utf8_lossy(stderr).trim().to_owned();
     if !success {
         return Err(format!("MuMu 设备查询失败: {err_text}"));
     }
+    let out = String::from_utf8_lossy(stdout).into_owned();
     if !err_text.is_empty() {
-        return Err(format!("设备显示查询返回错误: {err_text}"));
+        if !err_text.lines().all(harmless_adb_notice) || !has_structured_display_record(&out) {
+            return Err(format!("设备显示查询返回错误: {err_text}"));
+        }
+        tracing::warn!("ADB 显示查询已返回有效显示记录，另有提示：{err_text}");
     }
-    Ok(String::from_utf8_lossy(stdout).into_owned())
+    Ok(out)
 }
 
 #[cfg(any(windows, test))]
@@ -120,28 +155,20 @@ fn has_structured_display_record(output: &str) -> bool {
 #[cfg(any(windows, test))]
 fn display_kind(output: &str) -> Result<bool, String> {
     let lower = output.to_ascii_lowercase();
-    // Some Android builds report shell errors with exit status zero.
-    if [
-        "permission denial",
-        "permission denied",
-        "can't find service",
-        "securityexception",
-        "exception occurred",
-        "error",
-        "failed",
-        "not found",
-        "unable to",
-    ]
-    .iter()
-    .any(|text| lower.contains(text))
-    {
+    // A service or permission failure can accompany a partial display tree.
+    if fatal_display_error(&lower) {
         return Err("设备拒绝或未完成显示查询".into());
     }
-    if lower.contains("mumuscreen") {
-        return Ok(true);
-    }
+    // Valid dumps include diagnostic fields such as mLastError and errorCount.
     if has_structured_display_record(output) {
-        return Ok(false);
+        return Ok(lower.contains("mumuscreen"));
+    }
+    // Some Android builds report shell errors with exit status zero.
+    if ["error", "failed", "not found", "unable to"]
+        .iter()
+        .any(|text| lower.contains(text))
+    {
+        return Err("设备拒绝或未完成显示查询".into());
     }
     Err("未返回有效的 Android 显示信息".into())
 }

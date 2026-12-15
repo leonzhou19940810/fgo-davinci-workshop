@@ -166,6 +166,60 @@ fn has_quest_list_chrome_with_top_left(
     })
 }
 
+fn support_only_button(fragments: &[OcrFragment]) -> Option<Point> {
+    let candidates = fragments.iter().filter_map(|f| {
+        let center = Point::new(f.region.x + f.region.w / 2., f.region.y + f.region.h / 2.);
+        if !(f.ocr_confidence >= 0.85
+            && (0.35..=0.85).contains(&center.x)
+            && (0.68..=0.88).contains(&center.y))
+        {
+            return None;
+        }
+        let label: String = f.text.split_whitespace().collect();
+        let priority = match label.as_str() {
+            "任务开始" | "确认" | "确定" | "决定" => 0,
+            "开始" => 1,
+            "关闭" => 2,
+            _ => return None,
+        };
+        Some((priority, center))
+    });
+    let (best, point) = candidates.clone().min_by_key(|(priority, _)| *priority)?;
+    (candidates.filter(|(priority, _)| *priority == best).count() == 1).then_some(point)
+}
+
+/// The quest list itself can show a 仅限助战可出击 badge. Only take over
+/// the frame when the prompt also has a bottom action, even a weak one.
+fn support_only_observation(screen: Screen, fragments: &[OcrFragment]) -> Option<StoryPhaseObservation> {
+    if !matches!(screen, Screen::Unknown | Screen::InterludeList | Screen::InterludeMap) {
+        return None;
+    }
+    let body = fragments_in_rect(fragments, NormRect { x: 0.16, y: 0.12, w: 0.68, h: 0.56 });
+    if !crate::runner::has_cn_story_support_only_text(&body) {
+        return None;
+    }
+    let actions = fragments_in_rect(fragments, NormRect { x: 0.16, y: 0.68, w: 0.70, h: 0.20 });
+    if !actions.iter().any(|f| matches!(
+        f.text.split_whitespace().collect::<String>().as_str(),
+        "任务开始" | "开始" | "确认" | "确定" | "决定" | "关闭" | "取消"
+    )) {
+        return None;
+    }
+    let start_confirm = crate::runner::is_cn_story_support_only_confirm_body(fragments)
+        .then(|| support_only_button(fragments))
+        .flatten();
+    Some(StoryPhaseObservation {
+        screen,
+        defeat_prompt: false,
+        start_confirm,
+        story_skip: None,
+        story_skip_yes: None,
+        completion_tap: None,
+        reward_continue_only: None,
+        list_visible: false,
+    })
+}
+
 pub(super) fn observe_story_frame(
     cv: &mut SidecarClient,
     frame: &Path,
@@ -210,7 +264,25 @@ pub(super) fn observe_story_frame(
         ));
     }
 
-    let start_confirm = if let Some(btn) = find_point(cv, frame, "InterludeList", "start_button")? {
+    if let Some(mut observation) = support_only_observation(screen, &unified_frags) {
+        if observation.start_confirm.is_some() {
+            // The normal OCR pass discards fragments below 0.50. Apply the
+            // same low-score spend guard as the support-request modal.
+            let safety = cv.ocr_region_with_min_score(
+                Some(frame),
+                crate::commands::automation::cn_nav::STORY_MODAL_UNIFIED_AREA,
+                crate::runner::SUPPORT_MODAL_SAFETY_OCR_MIN_SCORE,
+            )?;
+            if !crate::runner::is_cn_story_support_only_confirm_body(&safety.fragments) {
+                observation.start_confirm = None;
+            }
+        }
+        return Ok((observation, None));
+    }
+
+    let start_confirm = if crate::runner::has_cn_story_start_blocker(&unified_frags) {
+        None
+    } else if let Some(btn) = find_point(cv, frame, "InterludeList", "start_button")? {
         if find_point(cv, frame, "InterludeList", "start_confirm")?.is_some() {
             Some(btn)
         } else {
@@ -591,4 +663,90 @@ pub(in crate::commands::automation::cn_chapter_clear) fn evaluate_story_startup_
         &[],
     );
     evaluate_story_startup_decision(screen, modal, attack_button_visible)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fragment(text: &str, x: f64, y: f64, score: f64) -> OcrFragment {
+        OcrFragment {
+            text: text.into(),
+            ocr_confidence: score,
+            region: NormRect { x, y, w: 0.08, h: 0.04 },
+        }
+    }
+
+    #[test]
+    fn seraph_support_only_uses_the_confirm_button_and_suppresses_list_timeout() {
+        for label in ["确 认", "确定", "决定", "任务开始", "开始", "关闭"] {
+            let mut rows = vec![
+                fragment("只有选中的", 0.30, 0.39, 0.96),
+                fragment("支援角色可出击", 0.48, 0.39, 0.95),
+                fragment(label, 0.58, 0.76, 0.85),
+            ];
+            if label != "关闭" {
+                rows.push(fragment("取消", 0.32, 0.76, 0.99));
+            }
+            let obs = support_only_observation(Screen::InterludeList, &rows).unwrap();
+            assert!(!obs.list_visible);
+            let mut route = StoryPhaseRoute::default();
+            let StoryPhaseAction::Tap { point, .. } = route.next(&obs) else {
+                panic!("missing {label}")
+            };
+            assert!((point.x - 0.62).abs() < 1e-6 && (point.y - 0.78).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn support_only_badge_on_a_regular_quest_row_does_not_hide_the_list() {
+        let rows = [
+            fragment("仅限助战可出击", 0.505, 0.355, 1.0),
+            fragment("AP0", 0.613, 0.335, 0.99),
+            fragment("战斗前编队", 0.651, 0.295, 0.99),
+        ];
+        assert!(support_only_observation(Screen::InterludeList, &rows).is_none());
+    }
+
+    #[test]
+    fn support_only_requires_a_unique_preferred_exact_button_in_the_bottom_band() {
+        let mut rows = vec![
+            fragment("仅限所选支援", 0.33, 0.40, 0.96),
+            fragment("取消", 0.32, 0.73, 0.99),
+            fragment("确认", 0.60, 0.76, 0.849),
+            fragment("确认", 0.60, 0.12, 0.99),
+            fragment("确认", 0.19, 0.76, 0.99),
+            fragment("开始使用", 0.60, 0.76, 0.99),
+        ];
+        let read = |rows: &[OcrFragment]| support_only_observation(Screen::Unknown, rows).unwrap().start_confirm;
+        assert!(read(&rows).is_none());
+        rows.push(fragment("关闭", 0.42, 0.76, 0.97));
+        rows.push(fragment("决定", 0.62, 0.76, 0.93));
+        assert!(read(&rows).unwrap().x > 0.6);
+        rows.push(fragment("确定", 0.49, 0.76, 0.99));
+        assert!(read(&rows).is_none());
+        assert!(support_only_observation(Screen::Battle, &rows).is_none());
+        assert!(support_only_observation(Screen::Unknown, &rows[1..]).is_none());
+    }
+
+    #[test]
+    fn support_only_never_clicks_an_unsafe_prompt_even_with_start_text_or_close() {
+        for danger in [
+            "圣晶石", "令咒", "苹果", "果实", "败北", "撤退", "恢复", "购买", "消耗",
+            "消费", "a p", "无法出击", "出击不可", "编成不足", "人数不足",
+            "道具自动使用", "续关", "复活", "虚数道具×2",
+        ] {
+            let rows = [
+                fragment("只有选中的支援角色可出击", 0.28, 0.38, 0.99),
+                fragment("是否开始任务", 0.33, 0.49, 0.98),
+                fragment(danger, 0.40, 0.55, 0.40),
+                fragment("任务开始", 0.58, 0.76, 0.99),
+                fragment("关闭", 0.40, 0.76, 0.99),
+            ];
+            let obs = support_only_observation(Screen::Unknown, &rows).unwrap();
+            assert!(obs.start_confirm.is_none(), "{danger}");
+            assert!(obs.completion_tap.is_none() && obs.reward_continue_only.is_none());
+            assert!(matches!(StoryPhaseRoute::default().next(&obs), StoryPhaseAction::Wait(_)));
+        }
+    }
 }
