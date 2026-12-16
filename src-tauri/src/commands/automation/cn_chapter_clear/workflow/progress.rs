@@ -2,13 +2,19 @@ use super::*;
 
 pub(in crate::commands::automation::cn_chapter_clear) fn sync_workflow_flags(saved: &mut Saved) {
     saved.workflow.ignore_ledger = saved.ignore_ledger;
-    saved.workflow.awaiting_manual_confirmation =
-        saved.pending_special_quest_id.is_some() || saved.pending_special_title.is_some();
+    saved.workflow.bond_rotation = saved
+        .bond_rotation
+        .as_ref()
+        .map(|r| r.summary(saved.workflow.stage));
+    saved.workflow.awaiting_manual_confirmation = saved.rotation_blocked().is_some()
+        || saved.pending_special_quest_id.is_some()
+        || saved.pending_special_title.is_some();
     if saved.workflow.stage != ChapterClearStage::Paused {
         saved.workflow.paused_in_battle = false;
     }
     // The UI receives the live capability from Control only. A saved pause is never a token.
     saved.workflow.can_safe_retreat_zero_ap = false;
+    saved.workflow.can_skip_current_chapter = can_skip_current_chapter(saved);
 }
 
 pub(super) fn paused_free_index(saved: &Saved) -> Option<usize> {
@@ -45,6 +51,9 @@ pub(in crate::commands::automation::cn_chapter_clear) fn safe_retreat_target(
 pub(in crate::commands::automation::cn_chapter_clear) fn skip_current(
     saved: &mut Saved,
 ) -> Result<(), String> {
+    if saved.needs_rotation_verification() {
+        return Err("上次换人结果待核对，请先核对或清除任务后再跳过本关".into());
+    }
     let index = paused_free_index(saved).ok_or("只能跳过当前暂停且未完成的自由关")?;
     skip_quest(
         saved,
@@ -58,6 +67,96 @@ pub(in crate::commands::automation::cn_chapter_clear) fn skip_current(
     Ok(())
 }
 
+pub(in crate::commands::automation::cn_chapter_clear) fn can_skip_current_chapter(
+    saved: &Saved,
+) -> bool {
+    if saved.workflow.mode != ChapterClearMode::FreeQueue
+        || saved.needs_rotation_verification()
+        || saved.workflow.paused_in_battle
+        || saved.awaiting_verification
+        || !saved.pending_bond_observations.is_empty()
+    {
+        return false;
+    }
+    let Some(index) = paused_free_index(saved) else {
+        return false;
+    };
+    let fallback_chapter = saved.workflow.chapter_id;
+    let target_chapter = {
+        let cid = saved.workflow.quests[index].chapter_id;
+        if cid != 0 {
+            cid
+        } else {
+            fallback_chapter
+        }
+    };
+    let retry_scoped = !saved.retry_only_quest_ids.is_empty();
+    saved.workflow.quests.iter().any(|q| {
+        let qcid = if q.chapter_id != 0 {
+            q.chapter_id
+        } else {
+            fallback_chapter
+        };
+        let in_scope = !retry_scoped || saved.retry_only_quest_ids.contains(&q.quest_id);
+        qcid == target_chapter && !q.status.done() && in_scope
+    })
+}
+
+pub(in crate::commands::automation::cn_chapter_clear) fn skip_current_chapter(
+    saved: &mut Saved,
+) -> Result<usize, String> {
+    if saved.workflow.mode != ChapterClearMode::FreeQueue {
+        return Err("仅多章自由关连清队列支持跳过整章".into());
+    }
+    if saved.needs_rotation_verification() {
+        return Err("上次换人结果待核对，请先核对或清除任务后再跳过本章".into());
+    }
+    if saved.workflow.paused_in_battle {
+        return Err("当前暂停在战斗中，请先完成或撤退本场战斗后再跳过本章".into());
+    }
+    if saved.awaiting_verification || !saved.pending_bond_observations.is_empty() {
+        return Err("上一场战斗结果尚未核对，请先点「重新核对并继续」核对后再跳过本章".into());
+    }
+    let index = paused_free_index(saved).ok_or("只能跳过当前暂停且未完成的章节")?;
+    let fallback_chapter = saved.workflow.chapter_id;
+    let target_chapter = {
+        let cid = saved.workflow.quests[index].chapter_id;
+        if cid != 0 {
+            cid
+        } else {
+            fallback_chapter
+        }
+    };
+    let retry_scoped = !saved.retry_only_quest_ids.is_empty();
+    let mut skipped = 0usize;
+    for q in &mut saved.workflow.quests {
+        let qcid = if q.chapter_id != 0 {
+            q.chapter_id
+        } else {
+            fallback_chapter
+        };
+        let in_scope = !retry_scoped || saved.retry_only_quest_ids.contains(&q.quest_id);
+        if qcid == target_chapter && !q.status.done() && in_scope {
+            q.status = ChapterClearQuestStatus::Skipped;
+            q.skip_reason = Some(ChapterClearSkipReason::UserSkipped);
+            q.message = "已手动跳过本章剩余关卡".into();
+            skipped += 1;
+        }
+    }
+    if skipped == 0 {
+        return Err("当前章节没有可跳过的未完成关卡".into());
+    }
+    saved.pending_bond_observations.clear();
+    saved.awaiting_verification = false;
+    saved.prior = None;
+    saved.attempt_id = None;
+    saved.workflow.current_quest_id = None;
+    saved.workflow.paused_by_activity_end = false;
+    reset_not_zero_ap_streak(saved);
+    refresh_counts(&mut saved.workflow);
+    Ok(skipped)
+}
+
 pub(super) fn skip_quest(
     saved: &mut Saved,
     index: usize,
@@ -68,6 +167,7 @@ pub(super) fn skip_quest(
     q.status = ChapterClearQuestStatus::Skipped;
     q.skip_reason = Some(reason);
     q.message = message;
+    saved.pending_bond_observations.clear();
     saved.awaiting_verification = false;
     saved.prior = None;
     saved.attempt_id = None;
@@ -108,6 +208,9 @@ pub(in crate::commands::automation::cn_chapter_clear) fn prepare_auto_resume(
         ChapterClearStage::Paused | ChapterClearStage::Interrupted
     ) {
         return Err("当前章节清理流程已停止或状态已变化，调度器不再自动恢复".into());
+    }
+    if let Some(reason) = saved.rotation_blocked() {
+        return Err(reason.to_owned());
     }
     if saved.pending_special_quest_id.is_some() || saved.pending_special_title.is_some() {
         return Err("当前章节流程正等待人工确认特殊/高难关卡，自动调度不会代为确认".into());
@@ -183,6 +286,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn prepare_retry_skipped(
         && (has_other_unfinished || saved.awaiting_verification)
     {
         saved.retry_resume_snapshot = Some(RetryResumeSnapshot {
+            pending_bond_observations: std::mem::take(&mut saved.pending_bond_observations),
             stage: saved.workflow.stage,
             message: saved.workflow.message.clone(),
             current_quest_id: saved.workflow.current_quest_id,

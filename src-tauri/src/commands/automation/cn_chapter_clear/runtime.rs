@@ -126,9 +126,30 @@ impl DevicePort {
         let done: BattleCompletion = Box::new(move |_, run| {
             let _ = tx.send(run);
         });
+        let start = if config.story_clear {
+            BattleStart::Desktop(config)
+        } else {
+            let rotation = self.checked()?.bond_rotation.ok_or("章节队伍已变化")?;
+            // Settlement needs the journal even when this outing has no scan.
+            let owner = Some(super::ChapterRotationOwner {
+                workflow_id: self.id.clone(),
+                generation: self.generation,
+                attempt_id: attempt.clone(),
+                scan_before_start: !self
+                    .attempt_session
+                    .as_ref()
+                    .is_some_and(AttemptSession::is_resume)
+                    && rotation.check().is_some(),
+            });
+            BattleStart::ChapterClear {
+                config,
+                project: Box::new(rotation.runtime_project),
+                owner,
+            }
+        };
         let run_id = start_battle_with_attempt(
             &self.app,
-            BattleStart::Desktop(config),
+            start,
             Some(done),
             route_token,
             self.attempt_session.take(),
@@ -167,6 +188,7 @@ impl BattleOutcome {
         let team_verification_skipped = finished.team_verification.lock_or_recover().is_skipped();
         let progress = finished.progress.lock_or_recover();
         BattleOutcome {
+            bond_observations: progress.bond_observations.clone(),
             team_verification_skipped,
             returned_to_map: progress.returned_to_map,
             reached_settlement: progress.reached_settlement || progress.completed_runs > 0,
@@ -227,14 +249,55 @@ impl Port for DevicePort {
             && saved.attempt_id.is_some()
             && saved.attempt_id != saved.counted_attempt
             && !saved.awaiting_verification;
+        let return_from_team = !diagnose
+            && saved
+                .bond_rotation
+                .as_ref()
+                .is_some_and(|r| r.return_from_team);
         let (screen, serial, fingerprint) = with_cn_menu_session(
             &mut self.session,
             self.app.clone(),
             Some(cancel),
             move |cv, frame, device, cancel| {
                 cancel.check()?;
-                if diagnose || rechecking {
+                if diagnose || rechecking || return_from_team {
                     super::super::cn_nav::capture_fresh_frame(cv, device, frame, cancel)?;
+                }
+                if return_from_team {
+                    use super::super::cn_nav::{
+                        capture_fresh_frame, input_size_for_frame, probe_cn_modal, rect,
+                        tap_and_refresh,
+                    };
+                    let mut returning = RotationReturn::default();
+                    let mut since = std::time::Instant::now();
+                    loop {
+                        cancel.check()?;
+                        let screen = cv.detect(Some(frame))?;
+                        let modal = probe_cn_modal(cv, frame, Some(screen))?;
+                        let terminal = !rotation_return_page(screen)
+                            && !matches!(screen, Screen::Battle | Screen::Attack)
+                            && cv
+                                .find_element_by_name(Some(frame), "Enhancement", "terminalMenu")?
+                                .found;
+                        match returning.advance(screen, terminal, modal, since.elapsed())? {
+                            RotationReturnAction::Done => break,
+                            RotationReturnAction::Wait => {
+                                cancel.wait(Duration::from_millis(350));
+                                cancel.check()?;
+                                capture_fresh_frame(cv, device, frame, cancel)?;
+                            }
+                            RotationReturnAction::Back => {
+                                let rows =
+                                    cv.ocr_region(Some(frame), rect(0.01, 0.006, 0.126, 0.106))?;
+                                let back = rotation_back_button(&rows.fragments).ok_or(
+                                    "未识别到唯一的返回按钮，请返回关卡列表后重新核对并继续",
+                                )?;
+                                let size = input_size_for_frame(device, frame)?;
+                                tap_and_refresh(cv, device, frame, cancel, size, back, 800)?;
+                                since = std::time::Instant::now();
+                            }
+                        }
+                    }
                 }
                 let screen = diagnostic_screen(cv.detect(Some(frame)))?;
                 if rechecking
@@ -418,6 +481,71 @@ impl Port for DevicePort {
     }
 }
 
+#[derive(Default)]
+struct RotationReturn {
+    last_page: Option<Screen>,
+    backs: u8,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RotationReturnAction {
+    Back,
+    Wait,
+    Done,
+}
+
+impl RotationReturn {
+    fn advance(
+        &mut self,
+        screen: Screen,
+        terminal: bool,
+        modal: super::super::cn_nav::CnModalDecision,
+        elapsed: Duration,
+    ) -> Result<RotationReturnAction, String> {
+        use super::super::cn_nav::CnModalDecision;
+        match modal {
+            CnModalDecision::None => {}
+            CnModalDecision::PauseDanger { reason, .. } => return Err(reason),
+            _ => return Err("请先处理编队弹窗，再重新核对并继续".into()),
+        }
+        if terminal || matches!(screen, Screen::Battle | Screen::Attack) {
+            return Ok(RotationReturnAction::Done);
+        }
+        // A black frame or the previous page still fading out never grants
+        // a second tap. Each confirmed page change starts a fresh wait.
+        if !rotation_return_page(screen) || self.last_page == Some(screen) {
+            if elapsed >= Duration::from_millis(3500) {
+                return Err("编队返回画面仍未稳定，请确认游戏画面后重新核对并继续".into());
+            }
+            return Ok(RotationReturnAction::Wait);
+        }
+        if self.backs >= 4 {
+            return Err("尚未返回关卡列表，请手动返回后重新核对并继续".into());
+        }
+        self.backs += 1;
+        self.last_page = Some(screen);
+        Ok(RotationReturnAction::Back)
+    }
+}
+
+fn rotation_return_page(screen: Screen) -> bool {
+    matches!(
+        screen,
+        Screen::ServantSelect | Screen::TeamChange | Screen::TeamConfirm | Screen::SupportSelect
+    )
+}
+
+fn rotation_back_button(rows: &[OcrFragment]) -> Option<Point> {
+    let mut matches = rows
+        .iter()
+        .filter(|r| r.ocr_confidence >= 0.9 && r.text.trim() == "返回");
+    let area = &matches.next()?.region;
+    matches
+        .next()
+        .is_none()
+        .then(|| Point::new(area.x + area.w / 2., area.y + area.h / 2.))
+}
+
 fn tap_size(device: &crate::adb::Adb, frame: &Path) -> Result<(u32, u32), String> {
     let bytes = std::fs::read(frame).map_err(|e| e.to_string())?;
     let size = png::Decoder::new(bytes.as_slice())
@@ -503,4 +631,75 @@ pub(super) fn launch_manual(
             state.battle = None;
         }
     });
+}
+
+#[test]
+fn rotation_recovery_only_backs_out_of_known_prebattle_pages_with_one_confirmed_button() {
+    assert!(rotation_return_page(Screen::TeamConfirm));
+    assert!(rotation_return_page(Screen::SupportSelect));
+    for screen in [
+        Screen::Battle,
+        Screen::Attack,
+        Screen::APRecovery,
+        Screen::Unknown,
+    ] {
+        assert!(!rotation_return_page(screen));
+    }
+    let mut button = OcrFragment {
+        text: "返回".into(),
+        region: super::super::cn_nav::rect(0.01, 0.01, 0.1, 0.05),
+        ocr_confidence: 0.98,
+    };
+    assert!(rotation_back_button(&[button.clone()]).is_some());
+    assert!(rotation_back_button(&[button.clone(), button.clone()]).is_none());
+    button.ocr_confidence = 0.4;
+    assert!(rotation_back_button(&[button.clone()]).is_none());
+    button.text = "决定".into();
+    button.ocr_confidence = 1.;
+    assert!(rotation_back_button(&[button]).is_none());
+}
+
+#[test]
+fn rotation_return_waits_for_each_layer_and_never_taps_a_dangerous_overlay() {
+    use super::super::cn_nav::{arbitrate_cn_modal, CnModalDecision};
+    use RotationReturnAction::{Back, Done, Wait};
+    let mut state = RotationReturn::default();
+    for (screen, terminal, expected) in [
+        (Screen::Unknown, false, Wait),
+        (Screen::TeamConfirm, false, Back),
+        (Screen::TeamConfirm, false, Wait),
+        (Screen::Unknown, false, Wait),
+        (Screen::SupportSelect, false, Back),
+        (Screen::Unknown, false, Wait),
+        (Screen::Unknown, true, Done),
+    ] {
+        assert_eq!(
+            state
+                .advance(screen, terminal, CnModalDecision::None, Duration::ZERO)
+                .unwrap(),
+            expected
+        );
+    }
+    let danger = arbitrate_cn_modal(Some(Screen::APRecovery), &[], &[], &[], &[]);
+    for screen in [Screen::Unknown, Screen::SupportSelect, Screen::APRecovery] {
+        let result = state.advance(screen, false, danger.clone(), Duration::ZERO);
+        assert!(result.unwrap_err().contains("AP"));
+    }
+    assert_eq!(state.backs, 2);
+    for screen in [Screen::Battle, Screen::Attack] {
+        assert_eq!(
+            state
+                .advance(screen, false, CnModalDecision::None, Duration::ZERO)
+                .unwrap(),
+            Done
+        );
+    }
+    assert!(state
+        .advance(
+            Screen::Unknown,
+            false,
+            CnModalDecision::None,
+            Duration::from_millis(3500)
+        )
+        .is_err());
 }

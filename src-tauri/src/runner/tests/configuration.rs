@@ -13,6 +13,7 @@ fn battle_run_progress_serializes_all_recovery_counts() {
         usage.increment(item);
     }
     let value = serde_json::to_value(BattleRunProgressEvent {
+        bond_observations: vec![],
         returned_to_map: false,
         reached_settlement: true,
         completed_runs: 15,

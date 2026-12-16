@@ -9,6 +9,38 @@ use crate::screen::{NormRect, OcrFragment, Point, Screen, SidecarClient};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub(crate) enum RotationScope {
+    All,
+    Slots(BTreeSet<String>),
+}
+
+pub(crate) struct RotationCheck {
+    pub record: Option<RotationRecord>,
+    pub scope: RotationScope,
+    pub excluded: BTreeSet<String>,
+}
+
+impl RotationCheck {
+    pub(crate) fn slots<'a>(
+        &'a self,
+        project: &'a Project,
+    ) -> impl Iterator<Item = (usize, &'a crate::models::ProjectSlot)> {
+        project
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| self.includes(&slot.id))
+    }
+
+    fn includes(&self, slot: &str) -> bool {
+        !self.excluded.contains(slot)
+            && match &self.scope {
+                RotationScope::All => true,
+                RotationScope::Slots(ids) => ids.contains(slot),
+            }
+    }
+}
+
 pub(crate) struct RotationOutcome {
     pub project: Project,
     pub replacements: Vec<RotationPlan>,
@@ -175,6 +207,7 @@ struct Native<'a> {
     cancel: &'a dyn Fn() -> Result<(), String>,
     frame: PathBuf,
     before: Vec<Vec<u8>>,
+    chapter_clear: bool,
 }
 impl Native<'_> {
     fn refresh(&mut self) -> Result<(), String> {
@@ -282,6 +315,11 @@ impl Native<'_> {
                     break;
                 }
             }
+        }
+        if self.chapter_clear {
+            return Err(
+                "游戏内编队与所选队伍不一致，无法自动换人。请核对从者和礼装后重新核对并继续".into(),
+            );
         }
         Err("游戏编队与任务的从者／礼装不一致，未继续出击".into())
     }
@@ -539,7 +577,8 @@ pub(crate) fn rotate_on_team_confirm(
     cv: &mut SidecarClient,
     device: &Adb,
     cancel: &dyn Fn() -> Result<(), String>,
-    resume_record: Option<&RotationRecord>,
+    check: &RotationCheck,
+    current_slot: &mut Option<String>,
     persist: &mut dyn FnMut(&RotationRecord) -> Result<(), String>,
 ) -> Result<RotationOutcome, String> {
     let no_change = || RotationOutcome {
@@ -547,7 +586,12 @@ pub(crate) fn rotate_on_team_confirm(
         replacements: Vec::new(),
     };
     let defaults = BondRotationSettings::default();
-    let settings = config.bond_rotation.as_ref().unwrap_or(&defaults);
+    let settings = if config.chapter_clear {
+        project.bond_rotation.as_ref()
+    } else {
+        config.bond_rotation.as_ref()
+    }
+    .unwrap_or(&defaults);
     let policy = config.auto_dreamfire.as_ref();
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let mut native = Native {
@@ -558,9 +602,11 @@ pub(crate) fn rotate_on_team_confirm(
         cancel,
         frame: dir.path().join("rotation.png"),
         before: Vec::new(),
+        chapter_clear: config.chapter_clear,
     };
     native.refresh()?;
-    if let Some(previous) = resume_record {
+    if let Some(previous) = &check.record {
+        *current_slot = Some(previous.plan.slot_id.clone());
         if previous.before_signatures.len() != 12 {
             return Err("上次换人缺少全队核对记录，请人工检查后重新开始任务".into());
         }
@@ -584,12 +630,13 @@ pub(crate) fn rotate_on_team_confirm(
         .filter(|s| s.kind == "servant")
         .filter_map(|s| s.servant_id)
         .collect();
-    for (index, slot) in project.slots.iter().enumerate() {
+    for (index, slot) in check.slots(project) {
         let selection =
             |gauge| selection_for_slot(project, index, settings, policy, &protected, gauge);
         if selection(None)?.is_none() {
             continue;
         }
+        *current_slot = Some(slot.id.clone());
         let old = slot.servant_id.ok_or("轮换槽位尚未配置")?;
         native.open_slot(index)?;
         let source = native
@@ -701,6 +748,7 @@ pub(crate) fn rotate_on_team_confirm(
             replacements: vec![plan],
         });
     }
+    *current_slot = None;
     // Opening and closing a selector must leave a stable confirmation page.
     native.verify_project(project)?;
     if !unchanged(&native.before, &signatures(&native.frame)?, usize::MAX) {

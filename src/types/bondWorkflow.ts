@@ -10,8 +10,11 @@ export interface BondQuote {
   ownedQp: number;
   portrait: number[];
 }
+export type BondTicketOrigin = "legacyUnknown" | "ordinary" | "chapterClear";
 export interface BondWorkflow {
   executing?: boolean;
+  legacyChapterSuspect?: boolean;
+  origin?: BondTicketOrigin;
   id: string;
   phase: BondPhase;
   servant: string;

@@ -719,7 +719,14 @@ impl Runner {
                         );
                         continue;
                     }
-                    if self.try_continue_interlude_settlement()? {
+                    if apply_interlude_settlement_step(
+                        self.try_continue_interlude_settlement()?,
+                        &mut unknown_count,
+                        &mut unknown_since,
+                    ) {
+                        if matches!(*self.state.lock_or_recover(), RunnerState::Error { .. }) {
+                            return Ok(None);
+                        }
                         self.clock.sleep(ACTION_DELAY);
                         continue;
                     }
@@ -761,5 +768,56 @@ impl Runner {
                 support_trace.wait_for_poll(self.clock.as_ref(), poll_delay)
             );
         }
+    }
+}
+
+fn apply_interlude_settlement_step(
+    step: super::interlude::InterludeSettlementStep,
+    unknown_count: &mut u32,
+    unknown_since: &mut Option<Instant>,
+) -> bool {
+    match step {
+        super::interlude::InterludeSettlementStep::NotHandled => false,
+        super::interlude::InterludeSettlementStep::PromptTapped => true,
+        super::interlude::InterludeSettlementStep::DialogueAdvanced => {
+            *unknown_count = 0;
+            *unknown_since = None;
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod interlude_settlement_budget_tests {
+    use super::*;
+    use crate::runner::interlude::InterludeSettlementStep;
+
+    #[test]
+    fn static_interlude_prompt_taps_preserve_unknown_screen_timeout_budget() {
+        let start = Instant::now();
+        let mut unknown_count = 5;
+        let mut unknown_since = Some(start);
+        for _ in 0..10 {
+            assert!(apply_interlude_settlement_step(
+                InterludeSettlementStep::PromptTapped,
+                &mut unknown_count,
+                &mut unknown_since,
+            ));
+            assert_eq!(unknown_count, 5);
+            assert_eq!(unknown_since, Some(start));
+        }
+        assert!(!apply_interlude_settlement_step(
+            InterludeSettlementStep::NotHandled,
+            &mut unknown_count,
+            &mut unknown_since,
+        ));
+        assert_eq!(unknown_since, Some(start));
+        assert!(apply_interlude_settlement_step(
+            InterludeSettlementStep::DialogueAdvanced,
+            &mut unknown_count,
+            &mut unknown_since,
+        ));
+        assert_eq!(unknown_count, 0);
+        assert_eq!(unknown_since, None);
     }
 }

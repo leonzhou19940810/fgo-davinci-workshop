@@ -144,9 +144,19 @@ impl BattleRunApRecoveryUsage {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BondLevelUpObservation {
+    pub servant_name: Option<String>,
+    pub level: Option<u32>,
+    pub pause_on_level_up: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BattleRunProgressEvent {
+    #[serde(skip)]
+    pub(crate) bond_observations: Vec<BondLevelUpObservation>,
     /// Only the in-process first-clear continuation consumes this observation.
     #[serde(skip)]
     pub(crate) returned_to_map: bool,

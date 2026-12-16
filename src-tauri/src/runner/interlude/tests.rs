@@ -490,3 +490,143 @@ fn interlude_formation_needs_an_actual_error_not_a_heading() {
         row("固定助战")
     ]));
 }
+
+#[test]
+fn interlude_story_recovers_dropped_confirm_ocr_skip_yes_and_branch_choices_safely() {
+    use super::settlement::{
+        decide_interlude_story_step, should_probe_interlude_skip_yes, InterludeSettlementStep,
+        InterludeStoryAction, INTERLUDE_SKIPS_BEFORE_FALLBACK, INTERLUDE_SKIP_CONFIRM_RETRY_WAITS,
+        MAX_INTERLUDE_CHOICE_TAPS, MAX_INTERLUDE_SKIP_CONFIRM_TAPS,
+    };
+    let skip_pt = Point::new(0.93, 0.05);
+    let yes_pt = Point::new(0.66, 0.78);
+
+    // 1. Continuous unresponsive skip_confirm + skip_yes taps at most MAX_INTERLUDE_SKIP_CONFIRM_TAPS
+    //    times, then stays Wait so wait_for_interlude times out cleanly instead of looping forever.
+    let mut rt = InterludeRuntime::new(InterludeWorkflowConfig::All);
+    let mut confirm_taps = 0u32;
+    for _ in 0..25 {
+        let probed = should_probe_interlude_skip_yes(&rt, true).then_some(Some(yes_pt));
+        match decide_interlude_story_step(&mut rt, true, probed, None, None) {
+            InterludeStoryAction::TapConfirmYes { point, .. } => {
+                assert_eq!(point, yes_pt);
+                confirm_taps += 1;
+                rt.skip_confirm_sent = true;
+                rt.skip_confirm_waits = 0;
+                rt.skip_confirm_attempts += 1;
+                rt.story_skip_stalls = 0;
+            }
+            InterludeStoryAction::Wait => {}
+            other => panic!("unexpected action on skip_confirm: {other:?}"),
+        }
+    }
+    assert_eq!(confirm_taps, MAX_INTERLUDE_SKIP_CONFIRM_TAPS);
+    let mut spaced = InterludeRuntime::new(InterludeWorkflowConfig::All);
+    assert!(matches!(
+        decide_interlude_story_step(&mut spaced, true, Some(Some(yes_pt)), None, None),
+        InterludeStoryAction::TapConfirmYes { .. }
+    ));
+    spaced.skip_confirm_sent = true;
+    spaced.skip_confirm_attempts = 1;
+    for _ in 0..INTERLUDE_SKIP_CONFIRM_RETRY_WAITS {
+        assert_eq!(
+            decide_interlude_story_step(&mut spaced, true, Some(Some(yes_pt)), None, None),
+            InterludeStoryAction::Wait
+        );
+    }
+    assert!(matches!(
+        decide_interlude_story_step(&mut spaced, true, Some(Some(yes_pt)), None, None),
+        InterludeStoryAction::TapConfirmYes { .. }
+    ));
+
+    // 2. Realistic 24-frame simulation where skip_confirm template misses (e.g. 1920x1200)
+    //    while skip, skip_yes, and OCR=SkipCutscene stay visible every frame:
+    //    production probing condition MUST keep probing skip_yes after attempt #1 and cap at 3 taps!
+    let mut ocr_rt = InterludeRuntime::new(InterludeWorkflowConfig::All);
+    let mut ocr_confirm_taps = 0u32;
+    let mut ocr_skip_taps = 0u32;
+    let mut first_tap_waited_resets = 0u32;
+    for _ in 0..24 {
+        let probed = should_probe_interlude_skip_yes(&ocr_rt, false).then_some(Some(yes_pt));
+        let yes_found = matches!(probed, Some(Some(_)));
+        let prompt = yes_found.then_some(InRunStoryYesPrompt::SkipCutscene);
+        let skip_btn = (!yes_found).then_some(skip_pt);
+        match decide_interlude_story_step(&mut ocr_rt, false, probed, prompt, skip_btn) {
+            InterludeStoryAction::TapConfirmYes { point, .. } => {
+                assert_eq!(point, yes_pt);
+                if ocr_rt.skip_confirm_attempts == 0 {
+                    first_tap_waited_resets += 1;
+                }
+                ocr_confirm_taps += 1;
+                ocr_rt.skip_confirm_sent = true;
+                ocr_rt.skip_confirm_waits = 0;
+                ocr_rt.skip_confirm_attempts += 1;
+                ocr_rt.story_skip_stalls = 0;
+                ocr_rt.story_choice_taps = 0;
+            }
+            InterludeStoryAction::TapSkip(point) => {
+                assert_eq!(point, skip_pt);
+                ocr_skip_taps += 1;
+                ocr_rt.story_skip_stalls += 1;
+            }
+            InterludeStoryAction::Wait => {}
+            other => panic!("unexpected action during OCR confirm simulation: {other:?}"),
+        }
+    }
+    assert_eq!(ocr_skip_taps, INTERLUDE_SKIPS_BEFORE_FALLBACK);
+    assert_eq!(ocr_confirm_taps, MAX_INTERLUDE_SKIP_CONFIRM_TAPS);
+    assert_eq!(first_tap_waited_resets, 1);
+
+    // Once skip_yes genuinely disappears (probed Some(None)), confirm attempts reset cleanly.
+    assert!(should_probe_interlude_skip_yes(&ocr_rt, false));
+    assert_eq!(
+        decide_interlude_story_step(&mut ocr_rt, false, Some(None), None, Some(skip_pt)),
+        InterludeStoryAction::TapSkip(skip_pt)
+    );
+    assert_eq!(ocr_rt.skip_confirm_attempts, 0);
+    assert!(!ocr_rt.skip_confirm_sent);
+
+    // Blocked / non-cutscene OCR prompts are NEVER tapped.
+    let mut blocked_rt = InterludeRuntime::new(InterludeWorkflowConfig::All);
+    blocked_rt.story_skip_stalls = INTERLUDE_SKIPS_BEFORE_FALLBACK;
+    for prompt in [
+        InRunStoryYesPrompt::Blocked,
+        InRunStoryYesPrompt::ZeroCostSupportConfirm,
+    ] {
+        assert_eq!(
+            decide_interlude_story_step(
+                &mut blocked_rt,
+                false,
+                Some(Some(yes_pt)),
+                Some(prompt),
+                None,
+            ),
+            InterludeStoryAction::Wait
+        );
+    }
+
+    // 3. Branch choice blocking skip cycles bounded STORY_CHOICE_POINTS then stops picking choices.
+    let mut choice_rt = InterludeRuntime::new(InterludeWorkflowConfig::All);
+    for idx in 0..MAX_INTERLUDE_CHOICE_TAPS {
+        choice_rt.story_skip_stalls = INTERLUDE_SKIPS_BEFORE_FALLBACK;
+        assert_eq!(
+            decide_interlude_story_step(&mut choice_rt, false, Some(None), None, Some(skip_pt)),
+            InterludeStoryAction::TapChoice(
+                STORY_CHOICE_POINTS[idx as usize % STORY_CHOICE_POINTS.len()]
+            )
+        );
+        choice_rt.story_choice_taps += 1;
+    }
+    choice_rt.story_skip_stalls = INTERLUDE_SKIPS_BEFORE_FALLBACK;
+    assert_eq!(
+        decide_interlude_story_step(&mut choice_rt, false, Some(None), None, Some(skip_pt)),
+        InterludeStoryAction::TapSkip(skip_pt)
+    );
+
+    // 4. PromptTapped and DialogueAdvanced remain distinct so static reward_continue prompts
+    //    never reset the Unknown-screen timeout budget in engine.rs.
+    assert_ne!(
+        InterludeSettlementStep::PromptTapped,
+        InterludeSettlementStep::DialogueAdvanced
+    );
+}

@@ -21,7 +21,11 @@ struct SimQuest {
     ap: u32,
     unknown: bool,
 }
+mod bond_rotation;
+
 struct Simulation {
+    rotation: bond_rotation::Game,
+    claimed: Vec<u32>,
     coordinator: crate::device_operation::DeviceOperationCoordinator,
     navigation: Option<crate::device_operation::DeviceOperationLease>,
     in_battle: bool,
@@ -43,6 +47,7 @@ struct Simulation {
     stop_after: bool,
     no_progress: bool,
     disconnect_after_win: bool,
+    probe_error: Option<NavError>,
     entered_ap: Option<u32>,
     configs: Vec<serde_json::Value>,
     skipped_checks: Vec<bool>,
@@ -92,6 +97,8 @@ impl Simulation {
             .collect();
         let saved = new_saved(config, plan, Some("test-device".into()));
         Self {
+            rotation: Default::default(),
+            claimed: vec![],
             coordinator: Default::default(),
             navigation: None,
             in_battle: false,
@@ -113,6 +120,7 @@ impl Simulation {
             stop_after: false,
             no_progress: false,
             disconnect_after_win: false,
+            probe_error: None,
             entered_ap: None,
             configs: Vec::new(),
             skipped_checks: Vec::new(),
@@ -155,6 +163,9 @@ impl Simulation {
     }
 }
 impl Port for Simulation {
+    fn record_claimed(&mut self, id: u32) {
+        self.claimed.push(id);
+    }
     fn read(&self) -> Result<Saved, String> {
         if self.cancelled {
             Err("模拟停止".into())
@@ -190,6 +201,9 @@ impl Port for Simulation {
         Ok(self.in_battle)
     }
     async fn probe(&mut self, id: u32, _settle: bool) -> Result<ChapterQuestObservation, NavError> {
+        if let Some(err) = self.probe_error.take() {
+            return Err(err);
+        }
         if self.navigation.is_none() {
             if self.in_battle().await? && self.battle_calls > 0 {
                 return Err(NavError::InBattle);
@@ -240,6 +254,23 @@ impl Port for Simulation {
         assert!(!config.use_storm_pod);
         assert!(config.ap_recovery_items.is_empty());
         assert!(config.chapter_clear);
+        if let Some(state) = &mut self.saved.bond_rotation {
+            self.rotation.confirm(state, &config);
+            if state.blocked().is_some() {
+                return Ok(BattleOutcome {
+                    bond_observations: vec![],
+                    team_verification_skipped: config.skip_team_verification,
+                    returned_to_map: false,
+                    reached_settlement: false,
+                    attempt_id: attempt,
+                    finished: false,
+                    completed: 0,
+                    cancelled: false,
+                    stop_after: false,
+                    error_message: Some("编队确认失败".into()),
+                });
+            }
+        }
         self.skipped_checks.push(config.skip_team_verification);
         self.configs.push(serde_json::to_value(&config).unwrap());
         self.battle_calls += 1;
@@ -260,7 +291,16 @@ impl Port for Simulation {
             self.disconnect_after_win = false;
             return Err("模拟结算返回前断线".into());
         }
+        let bond_observations = self
+            .rotation
+            .events
+            .remove(&self.battle_calls)
+            .unwrap_or_default();
+        self.rotation.full |= bond_observations
+            .iter()
+            .any(|o| o.servant_name.as_deref() == Some("阿拉什") && o.level == Some(10));
         Ok(BattleOutcome {
+            bond_observations,
             team_verification_skipped: self.skip_first_check && self.battle_calls == 1,
             returned_to_map: false,
             reached_settlement: self.failed_settlement.is_some(),
@@ -972,6 +1012,7 @@ fn duplicate_and_stale_completion_cannot_advance_the_queue() {
     sim.saved.workflow.current_quest_id = Some(93040401);
     sim.saved.attempt_id = Some("attempt-a".into());
     let mut outcome = BattleOutcome {
+        bond_observations: vec![],
         team_verification_skipped: false,
         returned_to_map: false,
         reached_settlement: false,
@@ -1353,12 +1394,18 @@ mod story_mode_tests {
             assert!(config.ap_recovery_items.is_empty());
             assert!(config.chapter_clear);
             assert!(config.story_clear);
+            assert!(config.auto_dreamfire.is_none() && config.bond_rotation.is_none());
             self.skipped_checks.push(config.skip_team_verification);
             self.observed_battle_free_support
                 .push(config.story_free_prebattle_support);
             self.last_battle_config = Some(config);
             self.battle_calls += 1;
             Ok(BattleOutcome {
+                bond_observations: vec![crate::runner::BondLevelUpObservation {
+                    servant_name: Some("阿拉什".into()),
+                    level: Some(10),
+                    pause_on_level_up: true,
+                }],
                 team_verification_skipped: self.skip_first_check && self.battle_calls == 1,
                 returned_to_map: false,
                 reached_settlement: false,
@@ -2121,10 +2168,16 @@ mod story_mode_tests {
             assert!(config.ap_recovery_items.is_empty());
             assert!(config.chapter_clear);
             assert!(config.story_clear);
+            assert!(config.auto_dreamfire.is_none() && config.bond_rotation.is_none());
             self.skipped_checks.push(config.skip_team_verification);
             self.battle_project_ids.push(config.project_id.clone());
             self.battle_calls += 1;
             Ok(BattleOutcome {
+                bond_observations: vec![crate::runner::BondLevelUpObservation {
+                    servant_name: Some("阿拉什".into()),
+                    level: Some(10),
+                    pause_on_level_up: true,
+                }],
                 team_verification_skipped: self.skip_first_check && self.battle_calls == 1,
                 returned_to_map: false,
                 reached_settlement: false,
@@ -3128,6 +3181,7 @@ mod free_queue_tests {
             let qid = self.saved.workflow.current_quest_id.unwrap();
             *self.progress.entry(qid).or_default() += 1;
             Ok(BattleOutcome {
+                bond_observations: vec![],
                 team_verification_skipped: false,
                 returned_to_map: false,
                 reached_settlement: false,

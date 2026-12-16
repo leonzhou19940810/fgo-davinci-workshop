@@ -4,6 +4,62 @@ use crate::commands::automation::{
     cn_battle_maintenance as maintenance, cn_bond_rotation as rotation, cn_storm_pod_shop as shop,
 };
 
+use crate::commands::automation::cn_chapter_clear::ChapterRotationOwner;
+use crate::models::Project;
+use rotation::game::{RotationCheck, RotationScope};
+
+enum RotationOwner {
+    Maintenance(String),
+    ChapterClear(ChapterRotationOwner),
+}
+
+impl RotationOwner {
+    fn project(&self, app: &crate::ProfileApp) -> Result<Project, String> {
+        match self {
+            Self::Maintenance(id) => maintenance::runtime_project(app, id),
+            Self::ChapterClear(owner) => owner.project(app),
+        }
+    }
+
+    fn check(&self, app: &crate::ProfileApp) -> Result<Option<RotationCheck>, String> {
+        match self {
+            Self::Maintenance(id) => Ok(Some(RotationCheck {
+                record: maintenance::rotation_record(app, id)?,
+                scope: RotationScope::All,
+                excluded: Default::default(),
+            })),
+            Self::ChapterClear(owner) => owner.check(app),
+        }
+    }
+
+    fn persist(
+        &self,
+        app: &crate::ProfileApp,
+        record: &rotation::RotationRecord,
+    ) -> Result<(), String> {
+        match self {
+            Self::Maintenance(id) => maintenance::persist_rotation(app, id, record),
+            Self::ChapterClear(owner) => owner.persist(app, record),
+        }
+    }
+
+    fn commit(
+        &self,
+        app: &crate::ProfileApp,
+        project: Project,
+        count: u32,
+        config: &mut RunConfig,
+    ) -> Result<(), String> {
+        match self {
+            Self::Maintenance(id) => {
+                config.auto_dreamfire = maintenance::commit_rotation(app, id, project, count)?
+            }
+            Self::ChapterClear(owner) => owner.commit(app, project, count)?,
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn defer_support_ocr_release(
     server: Server,
     stop_after_current: bool,
@@ -19,13 +75,14 @@ pub(super) fn needs_bond_name(
     read: &BondLevelUpReadResult,
 ) -> bool {
     server == Server::Cn
-        && config.maintenance_id.is_some()
+        && (config.maintenance_id.is_some() || (config.chapter_clear && !config.story_clear))
         && read
             .servant_name_matched
             .as_deref()
             .is_none_or(|s| s.trim().is_empty())
         && read.bond_level_after.is_some_and(|level| {
-            config
+            (config.chapter_clear && (level >= 5 || config.stop_on_bond_level_up))
+                || config
                 .bond_rotation
                 .as_ref()
                 .is_some_and(|s| rotation::observation_due(s, level))
@@ -86,6 +143,9 @@ impl Runner {
         &self,
         read: &BondLevelUpReadResult,
     ) -> Result<maintenance::BondHandling, String> {
+        if self.config.chapter_clear {
+            return Ok(maintenance::BondHandling::Ordinary);
+        }
         let Some(id) = self
             .config
             .maintenance_id
@@ -130,24 +190,44 @@ impl Runner {
     }
 
     pub(super) fn maintenance_rotate_before_start(&mut self) -> AutomationResult<bool> {
-        if self.maintenance_team_checked
-            || self.server != Server::Cn
-            || !self.config.rotates_bond_slots()
-        {
+        if self.maintenance_team_checked || self.server != Server::Cn {
             return Ok(true);
         }
-        let Some(id) = self.config.maintenance_id.clone() else {
-            return Ok(true);
+        let owner = if self.config.chapter_clear {
+            let Some(owner) = self
+                .chapter_rotation
+                .as_ref()
+                .filter(|o| o.scan_before_start)
+            else {
+                return Ok(true);
+            };
+            RotationOwner::ChapterClear(owner.clone())
+        } else {
+            let Some(id) = self
+                .config
+                .maintenance_id
+                .as_ref()
+                .filter(|_| self.config.rotates_bond_slots())
+            else {
+                return Ok(true);
+            };
+            RotationOwner::Maintenance(id.clone())
         };
+        let mut current_slot = None;
         let app = self.app().clone();
         let cancel = self.cancel.clone();
         let stop_after_current = self.stop_after_current.clone();
         let result = (|| -> Result<(), String> {
-            let mut project = maintenance::runtime_project(&app, &id)?;
+            let mut project = owner.project(&app)?;
+            let mut inspected = std::collections::BTreeSet::new();
             // One adapter call replaces at most one owned slot. Save its overlay
             // before examining the next, so a restart cannot forget earlier changes.
             for _ in 0..=5 {
-                let record = maintenance::rotation_record(&app, &id)?;
+                current_slot = None;
+                let Some(mut scan) = owner.check(&app)? else {
+                    return Ok(());
+                };
+                scan.excluded.extend(inspected.iter().cloned());
                 let check = || {
                     if cancel.load(Ordering::Relaxed) || stop_after_current.load(Ordering::Relaxed)
                     {
@@ -165,13 +245,29 @@ impl Runner {
                     host.cv.as_mut().ok_or("图像识别尚未就绪")?,
                     &host.adb,
                     &check,
-                    record.as_ref(),
-                    &mut |record| maintenance::persist_rotation(&app, &id, record),
+                    &scan,
+                    &mut current_slot,
+                    &mut |record| owner.persist(&app, record),
                 )?;
                 let count = outcome.replacements.len() as u32;
+                if self.config.chapter_clear {
+                    for plan in &outcome.replacements {
+                        if scan.record.is_none() {
+                            // The adapter examined every eligible seat up to
+                            // this one. A recovered receipt only proves itself.
+                            inspected.extend(
+                                project
+                                    .slots
+                                    .iter()
+                                    .take(plan.slot_index as usize)
+                                    .map(|s| s.id.clone()),
+                            );
+                        }
+                        inspected.insert(plan.slot_id.clone());
+                    }
+                }
                 project = outcome.project;
-                self.config.auto_dreamfire =
-                    maintenance::commit_rotation(&app, &id, project.clone(), count)?;
+                owner.commit(&app, project.clone(), count, &mut self.config)?;
                 maintenance::apply_formation(&mut self.config, &project);
                 self.team_check_targets = build_team_check_targets(
                     &project,
@@ -186,6 +282,13 @@ impl Runner {
             Err("候补轮换尚未稳定，请核对队伍后重试".into())
         })();
         if let Err(error) = result {
+            if let RotationOwner::ChapterClear(owner) = owner {
+                if !self.is_cancelled() && !self.should_stop_after_current() {
+                    owner
+                        .block(&app, error.clone(), current_slot)
+                        .map_err(crate::automation_error::AutomationError::from)?;
+                }
+            }
             self.fail_action("TeamConfirm", "核对羁绊候补轮换", error);
             return Ok(false);
         }

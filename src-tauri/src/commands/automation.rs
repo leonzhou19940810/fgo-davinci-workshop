@@ -291,6 +291,11 @@ pub(crate) fn start_interlude_automation(
 
 pub(crate) enum BattleStart {
     Desktop(RunConfig),
+    ChapterClear {
+        config: RunConfig,
+        project: Box<crate::models::Project>,
+        owner: Option<cn_chapter_clear::ChapterRotationOwner>,
+    },
     Scheduled {
         config: RunConfig,
         snapshot: Box<crate::commands::projects::ConfigExportEntry>,

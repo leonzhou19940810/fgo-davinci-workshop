@@ -293,6 +293,7 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
     case "retry_skipped_cn_chapter_clear_workflow":
     case "start_cn_story_list_workflow":
     case "start_cn_story_chapter_workflow":
+    case "continue_cn_chapter_clear_without_rotation":
     case "resume_cn_chapter_clear_workflow":
     case "stop_cn_chapter_clear_workflow":
       throw new Error("请在桌面版使用章节首通清理");

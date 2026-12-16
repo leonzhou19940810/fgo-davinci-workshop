@@ -158,7 +158,9 @@ fn run_loop_routes_story_and_free_quest_returns_to_their_own_finished_status() {
         config.max_mission_runs = Some(1);
         // The first Unknown ends the EXP tap loop. The second is the next main-loop frame.
         let screens = [Screen::BattleResultExp, Screen::Unknown, Screen::Unknown];
-        let runner = Runner::offline(
+        config.stop_on_bond_level_up = true;
+        config.stop_on_bond_max_level = true;
+        let mut runner = Runner::offline(
             config,
             vec![],
             &run,
@@ -166,6 +168,18 @@ fn run_loop_routes_story_and_free_quest_returns_to_their_own_finished_status() {
             Box::new(TestDevice::Settlement(screens.into_iter())),
             Box::new(TestDevice::SettlementTap),
         );
+        let read = serde_json::from_value(serde_json::json!({
+            "ok": true, "bondLevelAfter": 10, "servantNameMatched": "阿拉什"
+        }))
+        .unwrap();
+        // Even an accidental maintenance decision cannot divert a first clear.
+        for handling in [
+            crate::commands::automation::cn_battle_maintenance::BondHandling::Ordinary,
+            crate::commands::automation::cn_battle_maintenance::BondHandling::Dreamfire(16),
+        ] {
+            assert!(!runner.apply_bond_result(Some(&read), Ok(handling)));
+        }
+        assert_eq!(run.progress.lock_or_recover().bond_observations.len(), 1);
         let expected = if story {
             ("StoryClear", "本场剧情战斗已返回关卡列表，交回核对进度")
         } else {

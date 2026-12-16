@@ -110,6 +110,15 @@ pub(super) fn map_chapter_clear_pause_outcome(
     workflow: &ChapterClearWorkflow,
     now_ts: i64,
 ) -> TaskOutcome {
+    if let Some(reason) = workflow
+        .bond_rotation
+        .as_ref()
+        .and_then(|b| b.blocked.as_ref())
+    {
+        return TaskOutcome::FatalSafetyPause {
+            reason: reason.clone(),
+        };
+    }
     if workflow.paused_by_activity_end {
         return TaskOutcome::Deferred {
             wake_at: next_cn_daily_reset(now_ts),
@@ -734,6 +743,22 @@ async fn run_task_once(
             let existing = cn_chapter_clear::get_cn_chapter_clear_workflow(app.clone())
                 .ok()
                 .flatten();
+            if let Some(prev) = existing.as_ref().filter(|wf| {
+                task.active_workflow_id.as_ref() == Some(&wf.id)
+                    && matches!(
+                        wf.stage,
+                        ChapterClearStage::Paused | ChapterClearStage::Interrupted
+                    )
+                    && wf
+                        .bond_rotation
+                        .as_ref()
+                        .is_some_and(|b| b.blocked.is_some())
+            }) {
+                return (
+                    map_chapter_clear_pause_outcome(prev, chrono::Utc::now().timestamp()),
+                    None,
+                );
+            }
             let started = if let Some(prev) = existing.filter(|wf| {
                 !wf.allow_natural_ap && can_resume_existing_chapter_workflow(
                     wf,

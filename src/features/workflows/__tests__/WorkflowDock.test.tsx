@@ -1,3 +1,4 @@
+import { Theme } from "@radix-ui/themes";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -249,6 +250,119 @@ describe("WorkflowDock", () => {
     expect(invoke).not.toHaveBeenCalledWith(command, expect.anything());
     await userEvent.setup().click(button);
     expect(invoke).toHaveBeenCalledWith(command, { workflowId: chapterClear.id });
+  });
+
+  it("offers skipping the current chapter in WorkflowDock for paused multi-chapter freeQueue", async () => {
+    const chapterClear = {
+      id: "paused-heiankyo", chapterId: 307, chapterName: "平安京", projectId: "p",
+      stage: "paused" as const, mode: "freeQueue" as const,
+      pausedByActivityEnd: true, pausedInBattle: false, canSkipCurrentChapter: true, currentQuestId: 30702,
+      quests: [
+        { questId: 30702, chapterId: 307, title: "中川附近", spot: "贵族宅邸", status: "pending" as const, completedRuns: 0, message: "" },
+        { questId: 30801, chapterId: 308, title: "康沃尔", spot: "康沃尔", status: "pending" as const, completedRuns: 0, message: "" },
+      ],
+      completedQuests: 0, skippedQuests: 3, totalQuests: 5, battleRuns: 0, message: "连续 3 关确认非 0 AP",
+    };
+    vi.mocked(invoke).mockImplementation(async cmd =>
+      cmd === "get_cn_active_workflows" ? emptyWorkflows({ chapterClear }) : { ...chapterClear, stage: "scanning" });
+    renderWithTheme(<WorkflowDock />);
+    const btn = await screen.findByRole("button", { name: "跳过本章继续下一章" });
+    await userEvent.setup().click(btn);
+    expect(invoke).toHaveBeenCalledWith("skip_current_cn_chapter_clear_chapter", { workflowId: chapterClear.id });
+  });
+
+  it.each(["light", "dark"] as const)("offers the chapter action without preparing a dreamfire preview (%s)", async appearance => {
+    const chapterClear = {
+      id: "bond-paused", stage: "paused" as const, mode: "freeQueue" as const,
+      currentQuestId: 1, chapterId: 404, chapterName: "奏章Ⅲ", projectId: "p",
+      quests: [], completedQuests: 1, skippedQuests: 0, totalQuests: 2, battleRuns: 1,
+      awaitingManualConfirmation: true, message: "候补用尽",
+      bondRotation: { enabled: true, mode: "listed" as const, rotations: 2, needsVerification: false, advice: { b: "请核对礼装" },
+        blocked: "候补用尽", canContinueWithoutRotation: true },
+    };
+    const closedTicket = {
+      id: "old", phase: "cancelled" as const, servant: "阿拉什", level: 10,
+      completedRuns: 1, remainingRuns: 0, quote: null, message: "已自动关闭",
+      route: null, config: { chapterClear: true },
+    };
+    vi.mocked(invoke).mockImplementation(async cmd =>
+      cmd === "get_cn_active_workflows" ? emptyWorkflows({ chapterClear, bond: closedTicket }) : { ...chapterClear, stage: "scanning" });
+    renderWithTheme(<WorkflowDock />, {
+      wrapper: ({ children }) => <Theme appearance={appearance}>{children}</Theme>,
+    });
+    const proceed = await screen.findByRole("button", { name: "不换人继续" });
+    expect(screen.queryByText("已自动关闭")).toBeNull();
+    expect(screen.getByText("请核对礼装")).toBeInTheDocument();
+    expect(screen.getByText("已换人 2 次")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "重新核对并继续" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "取消并清除任务" })).toBeInTheDocument();
+    expect(invoke).not.toHaveBeenCalledWith("prepare_cn_bond_workflow", expect.anything());
+    await userEvent.setup().click(proceed);
+    expect(invoke).toHaveBeenCalledWith("continue_cn_chapter_clear_without_rotation", { workflowId: chapterClear.id });
+  });
+
+  it("suppresses auto-preview for legacy chapter-suspect bond tickets even after chapter state changes while keeping manual actions", async () => {
+    const suspectBond: BondWorkflow = {
+      id: "legacy-bond",
+      origin: "legacyUnknown",
+      legacyChapterSuspect: true,
+      phase: "awaitingPreview",
+      servant: "森长可",
+      level: 10,
+      completedRuns: 1,
+      remainingRuns: 0,
+      quote: null,
+      message: "已保存满绊从者和原任务，等待核对梦火预览",
+      route: { questId: 93030705, ap: 0, title: "前线地下", ember: false },
+    };
+    let chapterListener: (() => void) | undefined;
+    const { listen } = await import("../../../tauri");
+    vi.mocked(listen).mockImplementation(async (event, cb) => {
+      if (event === "cn-chapter-clear-workflow") chapterListener = cb as () => void;
+      return () => {};
+    });
+    let polls = 0;
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "get_cn_active_workflows") {
+        polls += 1;
+        // Poll 1 flags suspect; Poll 2 simulates chapter stopped/resumed so flag drops to false.
+        return emptyWorkflows({
+          bond: polls === 1 ? suspectBond : { ...suspectBond, legacyChapterSuspect: false },
+        });
+      }
+      return null;
+    });
+    const user = userEvent.setup();
+    renderWithTheme(<WorkflowDock />);
+    expect(await screen.findByText(/检测到旧版 0 AP 首通留下的疑似满绊提示/)).toBeVisible();
+    // Trigger a refresh after chapter state change.
+    chapterListener?.();
+    await waitFor(() => expect(polls).toBeGreaterThanOrEqual(2));
+    expect(invoke).not.toHaveBeenCalledWith("prepare_cn_bond_workflow", expect.anything());
+    expect(screen.getByText(/检测到旧版 0 AP 首通留下的疑似满绊提示/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "重新读取梦火预览" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "取消梦火续刷" }));
+    expect(invoke).toHaveBeenCalledWith("cancel_cn_bond_workflow", { id: "legacy-bond" });
+  });
+
+  it.each(["light", "dark"] as const)("offers verification for a stopped selection (%s)", async appearance => {
+    const chapterClear = {
+      id: "verify-swap", stage: "stopped" as const, mode: "freeQueue" as const,
+      currentQuestId: 1, chapterId: 404, chapterName: "奏章Ⅲ", projectId: "p",
+      quests: [], completedQuests: 0, skippedQuests: 0, totalQuests: 2, battleRuns: 0,
+      message: "已保留换人回执",
+      bondRotation: { enabled: true, mode: "listed" as const, rotations: 0, advice: {}, needsVerification: true },
+    };
+    vi.mocked(invoke).mockImplementation(async cmd =>
+      cmd === "get_cn_active_workflows" ? emptyWorkflows({ chapterClear }) : { ...chapterClear, stage: "scanning" });
+    renderWithTheme(<WorkflowDock />, {
+      wrapper: ({ children }) => <Theme appearance={appearance}>{children}</Theme>,
+    });
+    const resume = await screen.findByRole("button", { name: "重新核对并继续" });
+    expect(screen.getByRole("button", { name: "取消并清除任务" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /不换人继续|停止清理|收起/ })).toBeNull();
+    await userEvent.setup().click(resume);
+    expect(invoke).toHaveBeenCalledWith("resume_cn_chapter_clear_workflow", { workflowId: chapterClear.id });
   });
 
   it.each(["paused", "interrupted", "stopped"] as const)("clears a saved %s chapter without any device check", async stage => {

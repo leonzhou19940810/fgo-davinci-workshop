@@ -55,8 +55,10 @@ def test_explicit_clear_ocr_is_required_and_conflict_is_unknown():
     result=read_cn_free_quest(frame(),TITLE,recognize("CLEAR"))
     assert result["rewardClaimed"] is True
     assert result["firstClearCrystal"] is None
+    assert result["rewardConflict"] is False
     conflict=read_cn_free_quest(frame(),TITLE,recognize("CLEAR","首次报酬"))
     assert conflict["rewardClaimed"] is None
+    assert conflict["rewardConflict"] is True
 
 
 def test_missing_crystal_and_unreadable_progress_remain_unknown():

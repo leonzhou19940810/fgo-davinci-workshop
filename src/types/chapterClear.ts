@@ -113,6 +113,16 @@ export interface ChapterClearChapterSummary {
 }
 
 export interface ChapterClearWorkflow {
+  readonly bondRotation?: {
+    readonly enabled: boolean;
+    readonly mode: "autofill" | "listed";
+    readonly targetBondLevel?: number | null;
+    readonly rotations: number;
+    readonly advice: Readonly<Record<string, string>>;
+    readonly blocked?: string | null;
+    readonly needsVerification: boolean;
+    readonly canContinueWithoutRotation?: boolean;
+  };
   allowNaturalAp?: boolean;
   id: string;
   mode?: ChapterClearMode;
@@ -143,6 +153,7 @@ export interface ChapterClearWorkflow {
   awaitingManualConfirmation?: boolean;
   pausedInBattle?: boolean;
   canSafeRetreatZeroAp?: boolean;
+  canSkipCurrentChapter?: boolean;
   currentQuestId: number | null;
   completedQuests: number;
   skippedQuests: number;
@@ -151,13 +162,41 @@ export interface ChapterClearWorkflow {
   message: string;
 }
 
+export function chapterCanResume(workflow: ChapterClearWorkflow) {
+  return workflow.stage === "paused" || workflow.stage === "interrupted"
+    || (workflow.stage === "stopped" && workflow.bondRotation?.needsVerification === true);
+}
+
+export function chapterCanDiscard(workflow: ChapterClearWorkflow) {
+  return workflow.stage === "paused" || workflow.stage === "interrupted" || workflow.stage === "stopped"
+    || (workflow.stage === "completed" && workflow.bondRotation?.needsVerification === true);
+}
+
 export function chapterPauseActions(workflow: ChapterClearWorkflow) {
+  if (workflow.bondRotation?.needsVerification) return [];
+  if (workflow.bondRotation?.canContinueWithoutRotation
+    && (workflow.stage === "paused" || workflow.stage === "interrupted")
+    && (workflow.mode == null || workflow.mode === "free" || workflow.mode === "freeQueue")) {
+    return [{ command: "continue_cn_chapter_clear_without_rotation", label: "不换人继续" }];
+  }
   if (workflow.stage !== "paused" || workflow.awaitingManualConfirmation
-    || (workflow.mode != null && workflow.mode !== "free" && workflow.mode !== "freeQueue")
-    || !workflow.quests.some(q => q.questId === workflow.currentQuestId
-      && q.status !== "completed" && q.status !== "skipped")) return [];
+    || (workflow.mode != null && workflow.mode !== "free" && workflow.mode !== "freeQueue")) return [];
+  const currentQuest = workflow.quests.find(q => q.questId === workflow.currentQuestId
+    && q.status !== "completed" && q.status !== "skipped");
+  if (!currentQuest) return [];
 
   const actions = [{ command: "skip_current_cn_chapter_clear_quest", label: "跳过本关并继续" }];
+  if (workflow.mode === "freeQueue" && workflow.canSkipCurrentChapter === true && !workflow.pausedInBattle) {
+    const currentChapterId = currentQuest.chapterId || workflow.chapterId;
+    const hasAnotherChapter = workflow.quests.some(q => (q.chapterId || workflow.chapterId) !== currentChapterId
+      && q.status !== "completed" && q.status !== "skipped");
+    if (hasAnotherChapter || workflow.pausedByActivityEnd === true) {
+      actions.push({
+        command: "skip_current_cn_chapter_clear_chapter",
+        label: hasAnotherChapter ? "跳过本章继续下一章" : "跳过本章剩余关卡",
+      });
+    }
+  }
   if (workflow.canSafeRetreatZeroAp === true) {
     actions.push({ command: "retreat_and_retry_cn_chapter_clear_quest", label: "撤退并重开本关（0 AP）" });
   }
@@ -167,6 +206,7 @@ export function chapterPauseActions(workflow: ChapterClearWorkflow) {
 export interface ChapterClearStart {
   teamName: string;
   supportPinned?: boolean;
+  bondRotationSummary?: Readonly<Pick<import("./project").BondRotationSettings, "enabled" | "autoFill">> | null;
   start: (chapterId: number, allowNaturalAp: boolean) => Promise<ChapterClearWorkflow>;
   startQueue?: (options: {
     allowNaturalAp: boolean;

@@ -1011,6 +1011,8 @@ pub struct FreeQuestProgress {
     pub reward_claimed: Option<bool>,
     pub first_clear_crystal: Option<bool>,
     #[serde(default)]
+    pub reward_conflict: bool,
+    #[serde(default)]
     pub ap: Option<u32>,
     #[serde(default)]
     pub ap_conflict: bool,

@@ -3566,6 +3566,164 @@ fn live_entry_retries_only_read_failures_and_layout_or_progress_jitter() {
 }
 
 #[test]
+fn free_card_probe_rereads_transient_missing_crystal_or_reward_and_stops_on_confirmed_rejection() {
+    use super::runtime::{settle_probed_free_card, FreeCardGuard};
+    use crate::commands::automation::cn_daily::ApReading;
+
+    // 1. Transient missing crystal glint / reward on frame 1 settles on frame 2.
+    let mut first = probed_free_quest();
+    first.first_clear_crystal = None;
+    let guard = FreeCardGuard::new(None);
+    let (mut reads, mut waits) = (0, 0);
+    let settled = settle_probed_free_card(
+        first,
+        &guard,
+        |v| v,
+        |_| {
+            reads += 1;
+            Ok(Some(probed_free_quest()))
+        },
+        || {
+            waits += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(settled.first_clear_crystal, Some(true));
+    assert_eq!(settled.reward_claimed, Some(false));
+    assert_eq!((reads, waits), (1, 1));
+
+    // 2. Complete card or claimed card never triggers an extra wait.
+    for complete in [
+        probed_free_quest(),
+        ChapterQuestObservation {
+            reward_claimed: Some(true),
+            first_clear_crystal: None,
+            ..probed_free_quest()
+        },
+    ] {
+        let guard = FreeCardGuard::new(None);
+        let res = settle_probed_free_card(
+            complete,
+            &guard,
+            |v| v,
+            |_| panic!("must not reread complete or claimed card"),
+            || panic!("must not wait"),
+        )
+        .unwrap();
+        assert!(res.reward_claimed.is_some());
+    }
+
+    // 3. Confirmed paid AP or conflict stops immediately without retrying away the rejection.
+    let mut paid = probed_free_quest();
+    paid.ap = Some(21);
+    paid.first_clear_crystal = None;
+    let guard = FreeCardGuard::new(None);
+    guard.record(&ApReading::Unique(21), Some(false)).unwrap();
+    let res = settle_probed_free_card(
+        paid,
+        &guard,
+        |v| v,
+        |_| panic!("must not retry away confirmed paid AP"),
+        || panic!("must not wait"),
+    )
+    .unwrap();
+    assert_eq!(res.ap, Some(21));
+
+    // 4. Conflict discovered during reread aborts immediately.
+    let mut missing = probed_free_quest();
+    missing.reward_claimed = None;
+    let guard = FreeCardGuard::new(None);
+    let mut waits = 0;
+    let err = settle_probed_free_card(
+        missing,
+        &guard,
+        |v| v,
+        |g| {
+            g.record(&ApReading::Conflict, None)?;
+            Ok(Some(probed_free_quest()))
+        },
+        || {
+            waits += 1;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("AP 读数冲突"), "{err}");
+    assert_eq!(waits, 1);
+
+    // 5. Persistent missing crystal gives up after at most 3 rereads and stays incomplete.
+    let mut persistent = probed_free_quest();
+    persistent.first_clear_crystal = None;
+    let guard = FreeCardGuard::new(None);
+    let (mut reads, mut waits) = (0, 0);
+    let res = settle_probed_free_card(
+        persistent.clone(),
+        &guard,
+        |v| v,
+        |_| {
+            reads += 1;
+            Ok(Some(persistent.clone()))
+        },
+        || {
+            waits += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(res.first_clear_crystal, None);
+    assert_eq!((reads, waits), (3, 3));
+
+    // 6. Danger modal or reward conflict with simultaneous unfreeze failure aborts with 0 restarts/retries.
+    use crate::commands::automation::cn_nav::observe_with_recovery_core;
+    use std::cell::Cell;
+    for kind in ["danger", "rewardConflict"] {
+        let mut missing = probed_free_quest();
+        missing.first_clear_crystal = None;
+        let guard = FreeCardGuard::new(None);
+        let healthy = Cell::new(true);
+        let (mut reads, mut restarts, mut waits) = (0, 0, 0);
+        let err = settle_probed_free_card(
+            missing,
+            &guard,
+            |v| v,
+            |g| {
+                observe_with_recovery_core(
+                    || healthy.get(),
+                    || {
+                        restarts += 1;
+                        healthy.set(true);
+                        Ok(true)
+                    },
+                    |complete| g.check(complete),
+                    || {
+                        reads += 1;
+                        let _ = if kind == "danger" {
+                            g.record_danger(Err("检测到消耗圣晶石弹窗，已暂停".into()))
+                        } else {
+                            g.record_reward_conflict()
+                        };
+                        healthy.set(false);
+                        Err("冻结帧释放失败".into())
+                    },
+                )
+            },
+            || {
+                waits += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        if kind == "danger" {
+            assert!(err.contains("圣晶石弹窗"), "{err}");
+        } else {
+            assert!(err.contains("首次报酬与已完成读数冲突"), "{err}");
+        }
+        assert_eq!((reads, restarts, waits), (1, 0, 1), "{kind}");
+    }
+}
+
+#[test]
 fn live_entry_never_retries_or_taps_after_conflicting_ap() {
     use super::runtime::verify_probed_card;
     use crate::commands::automation::cn_daily::{merge_free_quest_ap, ApReading};
@@ -3728,4 +3886,71 @@ fn intact_probe_preserves_claimed_or_paid_evidence_for_queue_accounting() {
         .record(&ApReading::Unique(22), Some(false))
         .unwrap();
     assert!(authorized.check(false).is_ok());
+}
+
+#[test]
+fn danger_modal_and_reward_conflict_survive_unfreeze_failure_without_sidecar_recovery() {
+    use super::runtime::{verify_probed_card, FreeCardGuard, LiveCardCheck};
+    use crate::commands::automation::cn_nav::observe_with_recovery_core;
+    use std::cell::Cell;
+
+    let view = ChapterQuestObservation {
+        quest_id: 1,
+        title: "原关卡".into(),
+        spot: "原地点".into(),
+        ap: Some(0),
+        progress: Some(1),
+        total: Some(3),
+        reward_claimed: Some(false),
+        first_clear_crystal: Some(true),
+        evidence: String::new(),
+    };
+    for (is_danger, expected_msg) in [
+        (true, "检测到高危资源弹窗"),
+        (false, "首次报酬与已完成读数冲突"),
+    ] {
+        for stage in ["probe", "direct_entry", "recheck"] {
+            let (mut reads, mut restarts, mut waits, mut clicks) = (0, 0, 0, 0);
+            let healthy = Cell::new(true);
+            let mut observe = |guard: &FreeCardGuard| {
+                observe_with_recovery_core(
+                    || healthy.get(),
+                    || {
+                        restarts += 1;
+                        healthy.set(true);
+                        Ok(true)
+                    },
+                    |complete| guard.check(complete),
+                    || {
+                        reads += 1;
+                        let _ = if is_danger {
+                            guard.record_danger(Err("检测到高危资源弹窗".into()))
+                        } else {
+                            guard.record_reward_conflict()
+                        };
+                        healthy.set(false);
+                        Err::<LiveCardCheck, String>("冻结帧释放失败".into())
+                    },
+                )
+            };
+            let result = match stage {
+                "probe" => observe(&FreeCardGuard::new(None)).map(|_| ()),
+                "direct_entry" => observe(&FreeCardGuard::new(Some(0))).map(|_| ()),
+                _ => verify_probed_card(
+                    &view,
+                    Point::new(0.72, 0.45),
+                    0,
+                    |guard, _| observe(guard),
+                    || {
+                        waits += 1;
+                        Ok(())
+                    },
+                )
+                .map(|_| ()),
+            }
+            .map(|()| clicks += 1);
+            assert!(result.unwrap_err().contains(expected_msg), "{stage}");
+            assert_eq!((reads, restarts, waits, clicks), (1, 0, 0, 0), "{stage}");
+        }
+    }
 }

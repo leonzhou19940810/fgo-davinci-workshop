@@ -8,6 +8,26 @@ use crate::runner::maintenance::needs_bond_name;
 #[path = "bond_tests.rs"]
 mod tests;
 
+enum BondStopPolicy {
+    Ordinary { level_up: bool, max_level: bool },
+    ChapterClear { pause_on_level_up: bool },
+}
+
+impl RunConfig {
+    fn bond_stop_policy(&self) -> BondStopPolicy {
+        if self.chapter_clear {
+            BondStopPolicy::ChapterClear {
+                pause_on_level_up: !self.story_clear && self.stop_on_bond_level_up,
+            }
+        } else {
+            BondStopPolicy::Ordinary {
+                level_up: self.stop_on_bond_level_up,
+                max_level: self.stop_on_bond_max_level,
+            }
+        }
+    }
+}
+
 pub(crate) fn bond_result_stop_action(
     is_level_up_overlay: bool,
     read: Option<&BondLevelUpReadResult>,
@@ -106,6 +126,14 @@ impl Runner {
             }
         }
 
+        // Consecutive upgrades share a label. Return to detection after each
+        // tap so the next servant is observed before dismissing their overlay.
+        if self.config.chapter_clear && is_level_up_overlay {
+            if !self.is_cancelled() && self.tap_at("BattleResultBond", BATTLE_RESULT_BOND_NEXT) {
+                self.clock.sleep(BATTLE_RESULT_TAP_INTERVAL);
+            }
+            return Ok(());
+        }
         self.tap_until_screen_label_changes(
             "BattleResultBond",
             &detected_label,
@@ -164,6 +192,41 @@ impl Runner {
         read: Option<&BondLevelUpReadResult>,
         handling: Result<BondHandling, String>,
     ) -> bool {
+        let (level_up, max_level) = match self.config.bond_stop_policy() {
+            BondStopPolicy::ChapterClear { pause_on_level_up } => {
+                let observation = BondLevelUpObservation {
+                    servant_name: read
+                        .and_then(|r| r.servant_name_matched.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    level: read.and_then(|r| r.bond_level_after),
+                    pause_on_level_up,
+                };
+                // Never dismiss a free-quest overlay before its attempt journal
+                // is durable. A stale owner or a failed write leaves it visible.
+                if let (false, Some(app)) = (self.config.story_clear, self.io.app()) {
+                    let saved = self
+                        .chapter_rotation
+                        .as_ref()
+                        .ok_or_else(|| "本场章节出击记录已失效".to_owned())
+                        .and_then(|owner| owner.record_bond_observation(app, &observation));
+                    if let Err(error) = saved {
+                        self.fail_action("BattleResultBond", "保存本场牵绊升级记录", error);
+                        return true;
+                    }
+                }
+                let mut progress = self.progress.lock_or_recover();
+                if !progress.bond_observations.contains(&observation) {
+                    progress.bond_observations.push(observation);
+                }
+                return false;
+            }
+            BondStopPolicy::Ordinary {
+                level_up,
+                max_level,
+            } => (level_up, max_level),
+        };
         let handled_by_rotation = matches!(handling, Ok(BondHandling::Rotate));
         if let (Some(read), Ok(BondHandling::Dreamfire(id))) = (read, &handling) {
             self.completed_mission_runs = self.completed_mission_runs.saturating_add(1);
@@ -202,8 +265,8 @@ impl Runner {
         match bond_result_stop_action(
             true,
             read,
-            self.config.stop_on_bond_level_up && !handled_by_rotation,
-            self.config.stop_on_bond_max_level && !handled_by_rotation,
+            level_up && !handled_by_rotation,
+            max_level && !handled_by_rotation,
         ) {
             BondResultStopAction::StopOnLevelUp => {
                 let level = read

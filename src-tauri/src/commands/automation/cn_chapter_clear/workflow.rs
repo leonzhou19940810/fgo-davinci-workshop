@@ -29,6 +29,8 @@ pub(super) fn single_battle_config(config: &RunConfig) -> RunConfig {
     config.activity_quest = None;
     config.storm_pod_restock = None;
     config.bond_rotation = None;
+    config.auto_dreamfire = None;
+    config.maintenance_id = None;
     config.rank_up_quest = None;
     config.interlude = None;
     config.chapter_clear = true;
@@ -110,6 +112,7 @@ pub(super) fn pause(saved: &mut Saved, message: String) {
 }
 #[derive(Clone)]
 pub(super) struct BattleOutcome {
+    pub(super) bond_observations: Vec<crate::runner::BondLevelUpObservation>,
     pub(super) team_verification_skipped: bool,
     pub(super) attempt_id: String,
     pub(super) finished: bool,
@@ -132,7 +135,20 @@ pub(super) fn account_battle(saved: &mut Saved, outcome: &BattleOutcome) -> bool
     {
         return false;
     }
-    saved.awaiting_verification = !outcome.failed_before_settlement();
+    saved.awaiting_verification =
+        !outcome.failed_before_settlement() || !saved.pending_bond_observations.is_empty();
+    if saved.awaiting_verification
+        && matches!(
+            saved.workflow.mode,
+            ChapterClearMode::Free | ChapterClearMode::FreeQueue
+        )
+    {
+        for observation in &outcome.bond_observations {
+            if !saved.pending_bond_observations.contains(observation) {
+                saved.pending_bond_observations.push(observation.clone());
+            }
+        }
+    }
     if outcome.completed > 0 {
         count_verified_attempt(saved);
     }

@@ -47,6 +47,20 @@ export function checkImplementation(root) {
   const cancel = rust("commands/automation/cn_chapter_clear").split("fn cancel_cn_chapter_clear_workflow")[1]?.split("#[tauri::command]")[0] ?? "";
   requireCheck(cancel.includes("discard_chapter_task") && !/connect|resolve_effective_adb_serial|check_adb/.test(cancel),
     "Discarding a saved chapter must work offline.");
+  const single = rust("commands/automation/cn_chapter_clear/workflow")
+    .split("fn single_battle_config")[1]?.split("fn single_story_battle_config")[0] ?? "";
+  requireCheck(["storm_pod_restock", "bond_rotation", "auto_dreamfire", "maintenance_id"]
+    .every(field => single.includes(`config.${field} = None;`)) &&
+    single.includes("config.ap_recovery_items.clear()") &&
+    ["use_teapot", "use_storm_pod", "repeat_mission"].every(field => single.includes(`config.${field} = false;`)),
+    "Chapter battles must not enable resource spending, repeat or an independent maintenance task.");
+  const bondCapture = rust("commands/automation/cn_bond_workflow");
+  const settlement = rust("runner/results/bond").split("fn apply_bond_result")[1] ?? "";
+  requireCheck(/fn ensure_capture_allowed[\s\S]*?if config\.chapter_clear\s*\{\s*return Err/.test(bondCapture) &&
+    /fn capture_stop\([\s\S]*?\{\s*ensure_capture_allowed\(config\)\?;/.test(bondCapture) &&
+    /BondStopPolicy::ChapterClear[\s\S]*?record_bond_observation\([\s\S]*?return true;[\s\S]*?bond_observations[\s\S]*?return false;/.test(
+      settlement.split(/capture_(?:auto_)?bond_stop/)[0]),
+    "Chapter bond upgrades must be journaled before dismissal and never create a dreamfire ticket.");
   requireCheck(rust("runner/support/navigation_runtime").includes("interlude_fixed_row(") &&
     rust("runner/support/runtime").includes("try_interlude_fixed_support("),
     "Interlude support misses must consider verified NPC rows.");
@@ -229,6 +243,24 @@ export function checkImplementation(root) {
   const testJob = read(".github/workflows/davinci-release.yml").split("\n  test:\n")[1]?.split("\n  build:\n")[0] ?? "";
   requireCheck(/^      - run: cargo test --locked --lib --manifest-path src-tauri\/Cargo\.toml\s+- run: cargo test --locked --test device_lock_multiprocess --manifest-path src-tauri\/Cargo\.toml\s*$/m.test(testJob),
     "S11: run the cross-process device lease tests in the release test job.");
+  requireCheck(/origin:\s*BondTicketOrigin::Ordinary/.test(bondCapture) &&
+    !/static\s+SUSPECTS/.test(bondCapture) &&
+    /pub\(crate\)\s+struct\s+LegacyBondTicketSuspects/.test(bondCapture) &&
+    /save\(path, state\)\?;\s*suspects\.sync_saved\(path, state\);/.test(bondCapture) &&
+    /ticket\.origin == BondTicketOrigin::Ordinary[\s\S]*return Ok\(false\);[\s\S]*ticket\.legacy_chapter_suspect = true/.test(bondCapture) &&
+    read("src/features/workflows/WorkflowDock.tsx").includes("&& !bondIsLegacySuspect"),
+    "Bond ticket provenance must use managed state, clear suspects only after write success, and separate Ordinary from LegacyUnknown.");
+  const freeRuntime = rust("commands/automation/cn_chapter/runtime");
+  requireCheck(/guard\.record_danger\(abort_if_dangerous_resource_screen\(/.test(freeRuntime) &&
+    /if progress\.reward_conflict\s*\{\s*guard\.record_reward_conflict\(\)\?;/.test(freeRuntime) &&
+    read("sidecar/cv-code/mash_cv/cn_free_quest.py").includes('"rewardConflict": False'),
+    "Free-card guards must record danger modals and structured rewardConflict before any recovery or retry.");
+  const interludeSettlement = rust("runner/interlude/settlement");
+  requireCheck(/classify_in_run_story_skip_yes_prompt\(&ocr_frags, false\)/.test(interludeSettlement) &&
+    /fn should_probe_interlude_skip_yes[\s\S]*runtime\.skip_confirm_attempts > 0/.test(interludeSettlement) &&
+    /runtime\.skip_confirm_attempts >= MAX_INTERLUDE_SKIP_CONFIRM_TAPS/.test(interludeSettlement) &&
+    /InterludeSettlementStep::PromptTapped => true,/.test(rust("runner/engine")),
+    "Interlude story skip fallback must keep probing skip_yes across confirm retries, cap retries, and preserve Unknown timeout on PromptTapped.");
   return errors;
 }
 

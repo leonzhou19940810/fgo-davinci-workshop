@@ -619,6 +619,7 @@ function App({
                 chapterClear={activeProject ? {
                   teamName: activeProject.name,
                   supportPinned: activeProject.supportServantId != null,
+                  bondRotationSummary: activeProject.bondRotation,
                   start: async (chapterId, allowNaturalAp) => invoke<ChapterClearWorkflow>("start_cn_chapter_clear_workflow", { config: await loadFreshChapterConfig(), chapterId, allowNaturalAp }),
                   startQueue: async (options) => invoke<ChapterClearWorkflow>("start_cn_chapter_clear_queue_workflow", {
                     config: await loadFreshChapterConfig(),

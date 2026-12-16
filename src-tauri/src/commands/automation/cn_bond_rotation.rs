@@ -749,6 +749,15 @@ enum Selection {
     Successor(Vec<u32>),
 }
 
+pub(super) fn can_rotate_slot(
+    project: &Project,
+    index: usize,
+    settings: &BondRotationSettings,
+    protected: &BTreeSet<String>,
+) -> bool {
+    ordinary_selection(project, index, settings, protected).is_some()
+}
+
 fn ordinary_selection(
     project: &Project,
     index: usize,

@@ -60,7 +60,8 @@ def _progress(image, row_top):
 
 def read_cn_free_quest(image, title_region, recognize, text_recognizer=None):
     result = {"progress": None, "total": None, "rewardClaimed": None,
-              "firstClearCrystal": None, "ap": None, "apConflict": False,
+              "firstClearCrystal": None, "rewardConflict": False,
+              "ap": None, "apConflict": False,
               "apObserved": [], "evidence": "未能确认自由关首通状态"}
     try:
         cy = float(title_region["y"]) + float(title_region["h"]) / 2
@@ -103,6 +104,7 @@ def read_cn_free_quest(image, title_region, recognize, text_recognizer=None):
                     for f in confident)
     cleared = acquired or completed
     if pending and cleared:
+        result["rewardConflict"] = True
         result["evidence"] = "首次报酬与已完成读数冲突，请重新核对"
         return result
     progress, total = _progress(img, row_top)

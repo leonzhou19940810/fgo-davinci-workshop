@@ -114,6 +114,7 @@ fn skip_locked_spot(
         }
     }
     reset_not_zero_ap_streak(saved);
+    saved.pending_bond_observations.clear();
     saved.awaiting_verification = false;
     saved.prior = None;
     saved.attempt_id = None;
@@ -127,6 +128,17 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
     let mut single_locked = false;
     loop {
         let mut saved = port.read()?;
+        // The selector only runs before Start. A blocked scan or outstanding
+        // receipt cannot be a lost in-battle checkpoint or a completed stage.
+        if saved
+            .bond_rotation
+            .as_ref()
+            .is_some_and(|r| r.return_from_team)
+        {
+            saved.awaiting_verification = false;
+            saved.attempt_id = None;
+            saved.prior = None;
+        }
         let is_queue = saved.workflow.mode == ChapterClearMode::FreeQueue;
         let retry_scoped = !saved.retry_only_quest_ids.is_empty();
         let in_scope = |q: &ChapterClearQuestProgress| {
@@ -153,6 +165,7 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
                 let has_other_unfinished = saved.workflow.quests.iter().any(|q| !q.status.done());
                 if let Some(snap) = saved.retry_resume_snapshot.take() {
                     if snap.awaiting_verification || has_other_unfinished {
+                        saved.pending_bond_observations = snap.pending_bond_observations;
                         saved.awaiting_verification = snap.awaiting_verification;
                         saved.prior = snap.prior;
                         saved.attempt_id = snap.attempt_id;
@@ -206,6 +219,13 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
             } else {
                 "本章首通奖励清理完成，已领取的关卡已跳过".into()
             };
+            if let Some(note) = saved
+                .bond_rotation
+                .as_ref()
+                .and_then(|s| s.completion_note.as_ref())
+            {
+                saved.workflow.message.push_str(&format!("。{note}"));
+            }
             return port.save(saved);
         };
         let quest_id = saved.workflow.quests[index].quest_id;
@@ -285,11 +305,18 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
                 saved.prior = None;
                 saved.attempt_id = None;
                 refresh_counts(&mut saved.workflow);
+                if saved.after_verified_progress() {
+                    return port.save(saved);
+                }
                 port.save(saved)?;
                 continue;
             }
             Err(NavError::ChapterNotFound(msg)) if is_queue => {
                 saved = port.read()?;
+                if saved.awaiting_verification || !saved.pending_bond_observations.is_empty() {
+                    pause(&mut saved, msg);
+                    return port.save(saved);
+                }
                 let retry_ids = saved.retry_only_quest_ids.clone();
                 for q in &mut saved.workflow.quests {
                     let qcid = if q.chapter_id != 0 {
@@ -305,6 +332,7 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
                     }
                 }
                 reset_not_zero_ap_streak(&mut saved);
+                saved.pending_bond_observations.clear();
                 saved.awaiting_verification = false;
                 saved.prior = None;
                 saved.attempt_id = None;
@@ -314,6 +342,10 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
             }
             Err(NavError::SpotLocked(msg)) => {
                 saved = port.read()?;
+                if saved.awaiting_verification || !saved.pending_bond_observations.is_empty() {
+                    pause(&mut saved, msg);
+                    return port.save(saved);
+                }
                 let skipped_chapter =
                     skip_locked_spot(&mut saved, index, quest_chapter_id, msg, &mut locked_spots);
                 if skipped_chapter {
@@ -362,6 +394,9 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
         if observation.quest_id != quest_id {
             return Err("返回的关卡身份与清理队列不一致".into());
         }
+        if let Some(rotation) = &mut saved.bond_rotation {
+            rotation.return_from_team = false;
+        }
         saved.workflow.quests[index].observed_remaining = remaining(&observation);
         saved.workflow.quests[index].message = observation.evidence.clone();
         if observation.reward_claimed == Some(true) {
@@ -384,8 +419,28 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
             saved.workflow.paused_by_activity_end = false;
             port.record_claimed(quest_id);
             refresh_counts(&mut saved.workflow);
+            if saved.after_verified_progress() {
+                return port.save(saved);
+            }
             port.save(saved)?;
             continue;
+        }
+        if saved.awaiting_verification {
+            let advanced = saved
+                .prior
+                .as_ref()
+                .and_then(remaining)
+                .zip(remaining(&observation))
+                .is_some_and(|(before, after)| after < before);
+            if advanced {
+                count_verified_attempt(&mut saved);
+                saved.awaiting_verification = false;
+                saved.prior = None;
+                saved.attempt_id = None;
+                if saved.after_verified_progress() {
+                    return port.save(saved);
+                }
+            }
         }
         if let Err(error) = eligible(&observation, saved.workflow.allow_natural_ap) {
             // A new unknown/paid reading invalidates any stale authorization,
@@ -395,13 +450,18 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
                     prior.ap = observation.ap;
                 }
             }
-            if is_queue && !saved.workflow.allow_natural_ap {
+            if is_queue
+                && !saved.workflow.allow_natural_ap
+                && !saved.awaiting_verification
+                && saved.pending_bond_observations.is_empty()
+            {
                 if let Some(ap) = observation.ap.filter(|&v| v > 0) {
                     saved.workflow.quests[index].status = ChapterClearQuestStatus::Skipped;
                     saved.workflow.quests[index].skip_reason =
                         Some(ChapterClearSkipReason::NotZeroAp);
                     saved.workflow.quests[index].message =
                         format!("当前消耗 {ap} AP（非 0 AP），已跳过");
+                    saved.pending_bond_observations.clear();
                     saved.awaiting_verification = false;
                     saved.prior = None;
                     saved.attempt_id = None;
@@ -442,24 +502,17 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
             return port.save(saved);
         }
         if saved.awaiting_verification {
-            let advanced = saved
-                .prior
-                .as_ref()
-                .and_then(remaining)
-                .zip(remaining(&observation))
-                .is_some_and(|(before, after)| after < before);
-            if advanced {
-                count_verified_attempt(&mut saved);
-            }
-            saved.awaiting_verification = false;
-            if !advanced {
+            // A delayed card update must not discard a pending bond
+            // decision or attach it to a later battle.
+            if saved.pending_bond_observations.is_empty() {
+                saved.awaiting_verification = false;
                 saved.prior = Some(observation.clone());
-                pause(
-                    &mut saved,
-                    "尚未读到首通进度变化；请核对游戏结果，再重试本关".into(),
-                );
-                return port.save(saved);
             }
+            pause(
+                &mut saved,
+                "尚未读到首通进度变化；请核对游戏结果，再重试本关".into(),
+            );
+            return port.save(saved);
         }
         reset_not_zero_ap_streak(&mut saved);
         saved.workflow.paused_by_activity_end = false;
@@ -503,6 +556,11 @@ async fn run_attempt(port: &mut impl Port, saved: Saved) -> Result<bool, String>
     let mut saved = port.read()?;
     saved.skip_team_verification |= outcome.team_verification_skipped;
     if !account_battle(&mut saved, &outcome) {
+        if let Some(reason) = saved.rotation_blocked().map(str::to_owned) {
+            pause(&mut saved, reason);
+            port.save(saved)?;
+            return Ok(false);
+        }
         let in_battle = if outcome.finished {
             false
         } else {

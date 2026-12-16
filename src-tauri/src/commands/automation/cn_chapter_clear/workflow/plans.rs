@@ -9,7 +9,10 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_saved(
     let chapter_id = plan.chapter_id;
     let chapter_name = plan.chapter_name.clone();
     Saved {
+        bond_rotation: None,
+        pending_bond_observations: Vec::new(),
         workflow: ChapterClearWorkflow {
+            bond_rotation: None,
             allow_natural_ap: false,
             id: uuid::Uuid::new_v4().to_string(),
             mode: ChapterClearMode::Free,
@@ -44,6 +47,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_saved(
             awaiting_manual_confirmation: false,
             paused_in_battle: false,
             can_safe_retreat_zero_ap: false,
+            can_skip_current_chapter: false,
             current_quest_id: None,
             completed_quests: 0,
             skipped_quests: 0,
@@ -120,6 +124,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_free_queue_saved(
         return Err("所选章节没有可清理的自由关卡".into());
     }
     let mut workflow = ChapterClearWorkflow {
+        bond_rotation: None,
         allow_natural_ap: false,
         id: uuid::Uuid::new_v4().to_string(),
         mode: ChapterClearMode::FreeQueue,
@@ -136,6 +141,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_free_queue_saved(
         awaiting_manual_confirmation: false,
         paused_in_battle: false,
         can_safe_retreat_zero_ap: false,
+        can_skip_current_chapter: false,
         current_quest_id: None,
         completed_quests: 0,
         skipped_quests: 0,
@@ -145,6 +151,8 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_free_queue_saved(
     };
     refresh_counts(&mut workflow);
     Ok(Saved {
+        bond_rotation: None,
+        pending_bond_observations: Vec::new(),
         workflow,
         config,
         serial,
@@ -174,7 +182,10 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_list_saved(
     serial: Option<String>,
 ) -> Saved {
     Saved {
+        bond_rotation: None,
+        pending_bond_observations: Vec::new(),
         workflow: ChapterClearWorkflow {
+            bond_rotation: None,
             allow_natural_ap: false,
             id: uuid::Uuid::new_v4().to_string(),
             mode: ChapterClearMode::StoryList,
@@ -191,6 +202,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_list_saved(
             awaiting_manual_confirmation: false,
             paused_in_battle: false,
             can_safe_retreat_zero_ap: false,
+            can_skip_current_chapter: false,
             current_quest_id: None,
             completed_quests: 0,
             skipped_quests: 0,
@@ -247,6 +259,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_chapter_saved
     let chapter_id = plan.chapter_id;
     let chapter_name = plan.chapter_name.clone();
     let mut workflow = ChapterClearWorkflow {
+        bond_rotation: None,
         allow_natural_ap: false,
         id: uuid::Uuid::new_v4().to_string(),
         mode: ChapterClearMode::StoryChapter,
@@ -305,6 +318,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_chapter_saved
         awaiting_manual_confirmation: false,
         paused_in_battle: false,
         can_safe_retreat_zero_ap: false,
+        can_skip_current_chapter: false,
         current_quest_id: None,
         completed_quests: 0,
         skipped_quests: 0,
@@ -314,6 +328,8 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_chapter_saved
     };
     refresh_counts(&mut workflow);
     Ok(Saved {
+        bond_rotation: None,
+        pending_bond_observations: Vec::new(),
         workflow,
         config,
         serial,

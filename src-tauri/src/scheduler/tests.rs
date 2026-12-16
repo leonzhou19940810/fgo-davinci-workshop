@@ -429,6 +429,25 @@ fn free_queue_readiness_resume_matching_and_activity_end_defer_without_breaker()
         false,
     ));
 
+    let mut bond_pause = serde_json::to_value(&manual_confirm_wf).unwrap();
+    bond_pause["pausedByActivityEnd"] = false.into();
+    bond_pause["bondRotation"] = serde_json::json!({
+        "enabled": true, "mode": "listed", "rotations": 2, "advice": {},
+        "blocked": "候补用尽", "canContinueWithoutRotation": true
+    });
+    let bond_pause: ChapterClearWorkflow = serde_json::from_value(bond_pause).unwrap();
+    assert!(!can_resume_existing_chapter_workflow(
+        &bond_pause,
+        Some("wf-q1"),
+        ChapterClearMode::FreeQueue,
+        "team-1",
+        None,
+        &[301, 302, 405],
+        false,
+    ));
+    assert!(matches!(map_chapter_clear_pause_outcome(&bond_pause, now),
+        TaskOutcome::FatalSafetyPause { reason } if reason == "候补用尽"));
+
     // Activity-end pause maps to Deferred (daily reset) and MUST NOT count as failure / trip breaker.
     let outcome = map_chapter_clear_pause_outcome(&wf, now);
     assert!(matches!(outcome, TaskOutcome::Deferred { .. }));

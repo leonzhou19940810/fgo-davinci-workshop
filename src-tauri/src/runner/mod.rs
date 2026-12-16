@@ -221,6 +221,8 @@ pub struct Runner {
     support_level_progress: SupportLevelPanelProgress,
     servants_placed: Vec<u32>,
     maintenance_team_checked: bool,
+    pub(crate) chapter_rotation:
+        Option<crate::commands::automation::cn_chapter_clear::ChapterRotationOwner>,
     maintenance_rotation_due: bool,
     maintenance_require_start_page: bool,
     // Battle progress tracking
@@ -386,6 +388,7 @@ impl Runner {
             support_level_progress: SupportLevelPanelProgress::default(),
             servants_placed: Vec::new(),
             maintenance_team_checked: false,
+            chapter_rotation: None,
             maintenance_rotation_due: false,
             maintenance_require_start_page: false,
             battle: BattleState::new(),

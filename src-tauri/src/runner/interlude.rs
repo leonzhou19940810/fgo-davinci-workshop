@@ -115,6 +115,10 @@ pub(crate) struct InterludeRuntime {
     scroll_page: Vec<(InterludeIdentity, i32)>,
     unchanged_swipes: u32,
     skip_confirm_sent: bool,
+    skip_confirm_waits: u32,
+    skip_confirm_attempts: u32,
+    story_skip_stalls: u32,
+    story_choice_taps: u32,
     ap_recovery_before: Option<BattleRunApRecoveryUsage>,
     unlock_samples: UnlockSamples,
 }
@@ -241,6 +245,10 @@ impl Runner {
         }
         if !matches!(screen, Screen::InterludeStory | Screen::Unknown) {
             runtime.skip_confirm_sent = false;
+            runtime.skip_confirm_waits = 0;
+            runtime.skip_confirm_attempts = 0;
+            runtime.story_skip_stalls = 0;
+            runtime.story_choice_taps = 0;
         }
         if let Some(attempt) = runtime.attempt.as_mut() {
             attempt.observe_entry_screen(screen);
@@ -303,3 +311,4 @@ use state::*;
 mod device;
 mod navigation;
 mod settlement;
+pub(crate) use settlement::InterludeSettlementStep;

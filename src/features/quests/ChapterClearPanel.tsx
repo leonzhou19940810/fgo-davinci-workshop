@@ -17,7 +17,7 @@ import type {
   MainInterludePlan,
   ZeroApQueuePreset,
 } from "../../types/chapterClear";
-import { chapterPauseActions } from "../../types/chapterClear";
+import { chapterCanDiscard, chapterCanResume, chapterPauseActions } from "../../types/chapterClear";
 import type { Project } from "../../types/project";
 import { formatInvokeError } from "../../utils/formatInvokeError";
 import { QuestBattleIntelSummary } from "./QuestBattleIntelSummary";
@@ -51,7 +51,8 @@ const storyQuestLabels: Record<ChapterClearQuestStatus, string> = {
 };
 type PanelTab = "free" | "story";
 const unfinished = (value: ChapterClearWorkflow | null) =>
-  value != null && value.stage !== "completed" && value.stage !== "stopped";
+  value != null && (value.bondRotation?.needsVerification === true
+    || (value.stage !== "completed" && value.stage !== "stopped"));
 const workflowMode = (value: ChapterClearWorkflow | null): ChapterClearMode =>
   value?.mode === "freeQueue"
     ? "freeQueue"
@@ -296,7 +297,7 @@ export function ChapterClearPanel({
       ? selectedWorkflow.quests.filter(q => (q.chapterId ?? selectedWorkflow.chapterId) === queueChapterFilter)
       : selectedWorkflow.quests)
     : [];
-  const resumable = selectedWorkflow?.stage === "paused" || selectedWorkflow?.stage === "interrupted";
+  const resumable = selectedWorkflow != null && chapterCanResume(selectedWorkflow);
   const running = selectedWorkflow != null && ["scanning", "entering", "battling", "verifying"].includes(selectedWorkflow.stage);
   const stageLabels = selectedWorkflowMode === "storyChapter"
     ? storyChapterStageLabels
@@ -381,8 +382,15 @@ export function ChapterClearPanel({
       )}
 
       {start && !locked && (
-        <Flex align="center" gap="2">
+        <Flex align="center" gap="2" wrap="wrap">
           <Text size="2" color="gray">使用队伍：{start.teamName}</Text>
+          {tab === "free" && (
+            <Text size="1" color="gray">
+              满绊换人：{start.bondRotationSummary?.enabled
+                ? `已开启（${start.bondRotationSummary.autoFill ? "自动补全" : "手动候补"}）`
+                : "未开启（满绊时核对本关后暂停）"}
+            </Text>
+          )}
           {onEditTeam && (
             <Button type="button" size="1" variant="soft" onClick={onEditTeam}>
               <Pencil1Icon />编辑编队
@@ -727,7 +735,12 @@ export function ChapterClearPanel({
         </Flex>
       )}
 
-      {resumable && selectedWorkflowMode !== "free" && savedNormalTeams.length > 0 && (
+      {resumable && selectedWorkflow.bondRotation?.blocked && onEditTeam && (
+        <Button type="button" size="2" variant="soft" disabled={busy} onClick={onEditTeam}>
+          <Pencil1Icon />编辑编队
+        </Button>
+      )}
+      {resumable && !selectedWorkflow.bondRotation?.needsVerification && selectedWorkflowMode !== "free" && savedNormalTeams.length > 0 && (
         <Select.Root
           size="2"
           value={resumeTeamOverride || DEFAULT_TEAM_VALUE}
@@ -749,7 +762,7 @@ export function ChapterClearPanel({
           size="2"
           disabled={busy}
           onClick={() => void act(async () => {
-            const payload = resumeTeamOverride
+            const payload = resumeTeamOverride && !selectedWorkflow.bondRotation?.needsVerification
               ? { workflowId: selectedWorkflow.id, overrideProjectId: resumeTeamOverride }
               : { workflowId: selectedWorkflow.id };
             const updated = await invoke<ChapterClearWorkflow>("resume_cn_chapter_clear_workflow", payload);
@@ -767,24 +780,35 @@ export function ChapterClearPanel({
           variant="soft"
           color="gray"
           disabled={busy}
-          onClick={() => void act(() => invoke<ChapterClearWorkflow>(command, { workflowId: selectedWorkflow.id }))}
+          onClick={() => void act(async () => {
+            const payload = command === "continue_cn_chapter_clear_without_rotation"
+              && resumeTeamOverride
+              && !selectedWorkflow.bondRotation?.needsVerification
+              ? { workflowId: selectedWorkflow.id, overrideProjectId: resumeTeamOverride }
+              : { workflowId: selectedWorkflow.id };
+            const updated = await invoke<ChapterClearWorkflow>(command, payload);
+            if (command === "continue_cn_chapter_clear_without_rotation") {
+              setResumeTeamOverride("");
+            }
+            return updated;
+          })}
         >
           {label}
         </Button>
       ))}
-      {selectedWorkflow && (resumable || selectedWorkflow.stage === "stopped") && (
+      {selectedWorkflow && chapterCanDiscard(selectedWorkflow) && (
         <Button size="2" color="red" variant="soft" disabled={busy}
           onClick={() => void act(async () => {
             await invoke("cancel_cn_chapter_clear_workflow", { workflowId: selectedWorkflow.id });
             return null;
           })}>取消并清除任务</Button>
       )}
-      {(running || resumable) && (
+      {(running || (resumable && selectedWorkflow.stage !== "stopped")) && (
         <Button size="2" color="gray" variant="soft" disabled={busy} onClick={() => void act(() => invoke<ChapterClearWorkflow>("stop_cn_chapter_clear_workflow", { workflowId: selectedWorkflow.id }))}>
           停止清理
         </Button>
       )}
-      {!running && retryableSkippedCount > 0 && selectedWorkflow && (
+      {!running && retryableSkippedCount > 0 && selectedWorkflow && !selectedWorkflow.bondRotation?.blocked && !selectedWorkflow.bondRotation?.needsVerification && (
         <Button
           size="2"
           variant="soft"
@@ -809,6 +833,11 @@ export function ChapterClearPanel({
     </Flex>
 
     {selectedWorkflow && <Text size="2" role="status">{selectedWorkflow.message}</Text>}
+    {selectedWorkflow?.bondRotation && (selectedWorkflow.bondRotation.enabled || selectedWorkflow.bondRotation.rotations > 0) && (
+      <Text size="1" color="gray">已换人 {selectedWorkflow.bondRotation.rotations} 次</Text>
+    )}
+    {Object.entries(selectedWorkflow?.bondRotation?.advice ?? {}).map(([slot, advice]) =>
+      <Text key={slot} size="1" color="amber">{advice}</Text>)}
     {selectedWorkflowMode === "freeQueue" && selectedWorkflow?.chapters && selectedWorkflow.chapters.length > 0 && (
       <Flex gap="2" wrap="wrap" aria-label="多章进度分组">
         <Button

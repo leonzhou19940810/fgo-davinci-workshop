@@ -109,7 +109,9 @@ fn fixture() -> (BondWorkflow, Game) {
     (
         BondWorkflow {
             executing: false,
+            legacy_chapter_suspect: false,
             resume_started: false,
+            origin: BondTicketOrigin::Ordinary,
             auto_policy: None,
             servant_id: None,
             prior_used_for_servant: 0,
@@ -623,7 +625,7 @@ fn unrelated_battle_or_its_result_cannot_finish_a_resuming_dreamfire() {
     let (mut saved, mut game) = interrupted_return(&file);
     let other_id = uuid::Uuid::new_v4();
     let other = BattleRunHandle::new(other_id, RunnerState::Running, None);
-    assert!(!reconcile_return(&file, &mut saved, &other, false).unwrap());
+    assert!(!reconcile_return(&file, &mut saved, &other, false, &LegacyBondTicketSuspects::default()).unwrap());
     let maintenance = dir.path().join("battle-maintenance.json");
     let close = |s: &BondWorkflow| {
         super::super::cn_battle_maintenance::cancel_dreamfire_at(&maintenance, s)
@@ -642,7 +644,7 @@ fn unrelated_battle_or_its_result_cannot_finish_a_resuming_dreamfire() {
     )
     .unwrap();
     for capture in [false, true] {
-        assert!(!reconcile_return(&file, &mut saved, &other, capture).unwrap());
+        assert!(!reconcile_return(&file, &mut saved, &other, capture, &LegacyBondTicketSuspects::default()).unwrap());
         assert_eq!(saved.phase, BondPhase::Resuming);
         assert!(saved.auto_submitted && saved.quote.is_some());
     }
@@ -667,13 +669,13 @@ fn successful_bound_segment_receipt_recovers_if_final_bond_write_is_lost() {
     let before = std::fs::read(&file).unwrap();
     maintenance_journal(&file, &saved, &next_id.to_string());
     // Even a new bound ID is not evidence that this ticket started it.
-    assert!(!reconcile_return(&file, &mut saved, &next, false).unwrap());
+    assert!(!reconcile_return(&file, &mut saved, &next, false, &LegacyBondTicketSuspects::default()).unwrap());
     resume(&mut saved, &mut game, &mut |s| save(&file, s), true).unwrap();
     assert_eq!(saved.phase, BondPhase::Finished);
     for run in [&next, &*RunnerHandle::new_idle().current] {
         std::fs::write(&file, &before).unwrap();
         let mut restored = serde_json::from_slice(&before).unwrap();
-        assert!(reconcile_return(&file, &mut restored, run, false).unwrap());
+        assert!(reconcile_return(&file, &mut restored, run, false, &LegacyBondTicketSuspects::default()).unwrap());
         assert_eq!(restored.phase, BondPhase::Finished);
         assert!(resume(&mut restored, &mut game, &mut |_| Ok(()), true).is_err());
     }
@@ -689,7 +691,14 @@ fn crash_before_binding_retries_or_closes_without_replaying_a_spend() {
         let (mut saved, mut game) = interrupted_return(&file);
         let task = maintenance_journal(&file, &saved, &saved.run_id);
         assert!(
-            !reconcile_return(&file, &mut saved, &RunnerHandle::new_idle().current, false).unwrap()
+            !reconcile_return(
+                &file,
+                &mut saved,
+                &RunnerHandle::new_idle().current,
+                false,
+                &LegacyBondTicketSuspects::default(),
+            )
+            .unwrap()
         );
         assert_eq!(saved.phase, BondPhase::Resuming);
         assert!(prepare(&mut saved, &mut game, &mut |_| Ok(())).is_err());
@@ -795,4 +804,197 @@ fn fifteen_and_replacements_never_authorize_dreamfire() {
     assert!(transaction::auto_eligible(state.auto_policy.as_ref().unwrap(), 8, 0, 0).is_err());
     state.level = 15;
     assert!(rejected(state, game).contains("10～14"));
+}
+
+#[test]
+fn chapter_journal_closes_only_unsubmitted_inactive_tickets_and_cannot_authorize_ipc() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bond.json");
+    for phase in [
+        BondPhase::AwaitingPreview,
+        BondPhase::AwaitingApproval,
+        BondPhase::Submitted,
+        BondPhase::Opened,
+        BondPhase::Resuming,
+        BondPhase::Finished,
+        BondPhase::Cancelled,
+    ] {
+        let (mut ticket, _) = fixture();
+        assert!(ensure_capture_allowed(&ticket.config).is_ok());
+        ticket.config.chapter_clear = true;
+        assert!(ensure_capture_allowed(&ticket.config).is_err());
+        ticket.phase = phase.clone();
+        save(&file, &ticket).unwrap();
+        let original = std::fs::read(&file).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        let ipc: RunConfig = serde_json::from_value(raw["config"].clone()).unwrap();
+        assert!(!ipc.chapter_clear);
+        let mut restored: BondWorkflow = serde_json::from_slice(&original).unwrap();
+        assert!(restored.config.chapter_clear);
+        let suspects = LegacyBondTicketSuspects::default();
+        restored.executing = true;
+        assert!(!reconcile_chapter_ticket(&file, &mut restored, &suspects).unwrap());
+        restored.executing = false;
+        let closed = reconcile_chapter_ticket(&file, &mut restored, &suspects).unwrap();
+        if matches!(
+            phase,
+            BondPhase::AwaitingPreview | BondPhase::AwaitingApproval
+        ) {
+            assert!(closed);
+            let saved: BondWorkflow =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(saved.phase, BondPhase::Cancelled);
+            assert_eq!(saved.message, "0 AP 首通清理不使用梦火续刷，已自动关闭");
+            assert!(!reconcile_chapter_ticket(&file, &mut restored, &suspects).unwrap());
+        } else {
+            assert!(!closed);
+            assert_eq!(std::fs::read(&file).unwrap(), original);
+        }
+    }
+    let suspects = LegacyBondTicketSuspects::default();
+    let (mut ticket, _) = fixture();
+    ticket.origin = BondTicketOrigin::ChapterClear;
+    ticket.config.chapter_clear = false;
+    ticket.phase = BondPhase::AwaitingPreview;
+    save(&file, &ticket).unwrap();
+    let mut restored: BondWorkflow = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(restored.origin, BondTicketOrigin::ChapterClear);
+    assert!(reconcile_chapter_ticket(&file, &mut restored, &suspects).unwrap());
+    assert_eq!(restored.phase, BondPhase::Cancelled);
+}
+
+#[test]
+fn legacy_markerless_ticket_flags_suspect_without_cancelling_ordinary_or_legacy_disk_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("workflows/bond.json");
+    let suspects = LegacyBondTicketSuspects::default();
+    let (mut ticket, _) = fixture();
+    ticket.completed_runs = 1;
+    ticket.remaining_runs = Some(0);
+    ticket.config.max_mission_runs = Some(1);
+    ticket.config.repeat_mission = false;
+    ticket.config.verify_skill_activation = true;
+    ticket.config.stop_on_bond_max_level = true;
+    ticket.route.as_mut().unwrap().ap = 0;
+    assert!(!reconcile_chapter_ticket(&file, &mut ticket, &suspects).unwrap());
+    assert!(!ticket.legacy_chapter_suspect);
+    let mut chapter = serde_json::json!({
+        "serial":"test-device", "config":ticket.config, "attemptId":"attempt",
+        "awaitingVerification":true,
+        "workflow":{"id":"clear","chapterId":405,"chapterName":"章节","projectId":"team",
+            "stage":"paused","quests":[],"currentQuestId":93040504,"completedQuests":0,
+            "skippedQuests":0,"totalQuests":1,"battleRuns":0,"message":"待核对"},
+        "prior":{"questId":93040504,"ap":0,"title":"禁果之园","spot":"地点","progress":0,
+            "total":2,"rewardClaimed":false,"firstClearCrystal":true,"evidence":"已确认"}
+    });
+    let journal = dir.path().join("chapter-clear-workflow.json");
+    chapter["serial"] = "other-device".into();
+    write_json_atomic(&journal, &chapter, "模拟章节").unwrap();
+    assert!(!reconcile_chapter_ticket(&file, &mut ticket, &suspects).unwrap());
+    assert!(!ticket.legacy_chapter_suspect);
+    chapter["serial"] = "test-device".into();
+
+    // 1. An explicit Ordinary 1-run ticket coexisting with a matching legacy chapter
+    // workflow is NEVER cancelled and NEVER flagged as a legacy chapter suspect.
+    chapter["workflow"]["stage"] = "interrupted".into();
+    chapter["bondRotation"] = serde_json::Value::Null;
+    write_json_atomic(&journal, &chapter, "模拟章节").unwrap();
+    save(&file, &ticket).unwrap();
+    let ordinary_bytes = std::fs::read(&file).unwrap();
+    let mut ordinary_restored: BondWorkflow = serde_json::from_slice(&ordinary_bytes).unwrap();
+    assert_eq!(ordinary_restored.origin, BondTicketOrigin::Ordinary);
+    assert!(!reconcile_chapter_ticket(&file, &mut ordinary_restored, &suspects).unwrap());
+    assert!(!ordinary_restored.legacy_chapter_suspect);
+    assert_eq!(ordinary_restored.phase, BondPhase::AwaitingPreview);
+    assert_eq!(std::fs::read(&file).unwrap(), ordinary_bytes);
+
+    // 2. A pre-v0.38.5 ticket without an explicit origin deserializes as LegacyUnknown.
+    let mut legacy_json = serde_json::to_value(&ticket).unwrap();
+    legacy_json.as_object_mut().unwrap().remove("origin");
+    let legacy_bytes = serde_json::to_vec(&legacy_json).unwrap();
+    std::fs::write(&file, &legacy_bytes).unwrap();
+    let project = crate::commands::projects::new_project("队伍".into(), false, Default::default());
+    let rotation = super::super::cn_chapter_clear::test_rotation_journal(project);
+    for (stage, state) in [
+        ("battling", serde_json::Value::Null),
+        ("stopped", serde_json::Value::Null),
+        ("battling", rotation.clone()),
+        ("paused", rotation.clone()),
+        ("interrupted", rotation.clone()),
+    ] {
+        chapter["workflow"]["stage"] = stage.into();
+        chapter["bondRotation"] = state;
+        write_json_atomic(&journal, &chapter, "模拟章节").unwrap();
+        let mut legacy: BondWorkflow = serde_json::from_slice(&legacy_bytes).unwrap();
+        assert_eq!(legacy.origin, BondTicketOrigin::LegacyUnknown);
+        assert!(!reconcile_chapter_ticket(&file, &mut legacy, &suspects).unwrap(), "{stage}");
+        assert!(!legacy.legacy_chapter_suspect, "{stage}");
+        assert_eq!(std::fs::read(&file).unwrap(), legacy_bytes);
+    }
+
+    // Matching legacy paused/interrupted chapter workflow sets legacy_chapter_suspect
+    // in memory only, stays sticky across chapter stop/resume, keeps suppression on failed
+    // writes, and never writes legacyChapterSuspect to bond.json when saved/cancelled.
+    for stage in ["paused", "interrupted"] {
+        chapter["workflow"]["stage"] = stage.into();
+        chapter["bondRotation"] = serde_json::Value::Null;
+        write_json_atomic(&journal, &chapter, "模拟章节").unwrap();
+        let mut legacy: BondWorkflow = serde_json::from_slice(&legacy_bytes).unwrap();
+        assert!(!reconcile_chapter_ticket(&file, &mut legacy, &suspects).unwrap(), "{stage}");
+        assert!(legacy.legacy_chapter_suspect, "{stage}");
+        assert_eq!(legacy.phase, BondPhase::AwaitingPreview);
+        assert_eq!(std::fs::read(&file).unwrap(), legacy_bytes);
+        let ipc_val = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(ipc_val.get("legacyChapterSuspect"), Some(&serde_json::json!(true)));
+
+        for changed in ["stopped", "battling"] {
+            chapter["workflow"]["stage"] = changed.into();
+            write_json_atomic(&journal, &chapter, "模拟章节").unwrap();
+            let mut reread: BondWorkflow = serde_json::from_slice(&legacy_bytes).unwrap();
+            assert!(!reconcile_chapter_ticket(&file, &mut reread, &suspects).unwrap());
+            assert!(reread.legacy_chapter_suspect, "sticky after {changed}");
+        }
+
+        // Failed atomic write must NOT clear the sticky suspect marker.
+        let blocked_dir = dir.path().join("blocked-dir");
+        std::fs::write(&blocked_dir, b"not-a-dir").unwrap();
+        let bad_path = blocked_dir.join("bond.json");
+        suspects.insert(&bad_path, &legacy.id);
+        let mut failing = legacy.clone();
+        failing.phase = BondPhase::Cancelled;
+        assert!(save_with_suspects(&bad_path, &failing, &suspects).is_err());
+        assert!(suspects.contains(&bad_path, &legacy.id));
+
+        // Manually cancelling/saving MUST NOT persist legacyChapterSuspect to bond.json
+        // and clears the sticky marker once persisted.
+        legacy.phase = BondPhase::Cancelled;
+        save_with_suspects(&file, &legacy, &suspects).unwrap();
+        assert!(!suspects.contains(&file, &legacy.id));
+        let saved_raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(saved_raw.get("legacyChapterSuspect").is_none());
+        std::fs::write(&file, &legacy_bytes).unwrap();
+    }
+}
+
+#[test]
+fn ordinary_opened_receipt_survives_another_manual_bond_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bond.json");
+    let (mut prior, game) = fixture();
+    prior.quote = Some(game.quote);
+    for phase in [BondPhase::Submitted, BondPhase::Opened, BondPhase::Resuming] {
+        prior.phase = phase;
+        save(&file, &prior).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let (mut new, _) = fixture();
+        new.id = "later-run".into();
+        let result = store_capture(&file, |_| Ok(()), || save(&file, &new));
+        assert!(result.unwrap_err().contains("待核对"));
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+    }
+    prior.phase = BondPhase::Cancelled;
+    save(&file, &prior).unwrap();
+    let (new, _) = fixture();
+    store_capture(&file, |_| Ok(()), || save(&file, &new)).unwrap();
 }

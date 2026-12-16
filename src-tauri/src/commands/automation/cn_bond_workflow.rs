@@ -15,6 +15,7 @@ pub(crate) use runtime::execute_auto_dreamfire;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::Manager;
 pub(crate) use transaction::auto_eligible;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -195,16 +196,31 @@ pub(crate) struct BondQuote {
     pub portrait: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum BondTicketOrigin {
+    #[default]
+    LegacyUnknown,
+    Ordinary,
+    ChapterClear,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BondWorkflow {
     /// Computed from the live journal lock, never trusted after a restart.
     #[serde(skip_deserializing)]
     pub executing: bool,
+    /// Computed on read when an unprovable pre-v0.38.5 ticket matches a paused
+    /// or interrupted legacy chapter workflow; never persisted on disk.
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_chapter_suspect: bool,
     /// Set only by a successful return from the battle adapter, never on load.
     #[serde(skip)]
     resume_started: bool,
     pub id: String,
+    #[serde(default)]
+    pub origin: BondTicketOrigin,
     #[serde(default)]
     pub run_id: String,
     #[serde(default)]
@@ -234,7 +250,153 @@ pub(crate) struct BondWorkflow {
     // Backend journal provenance survives serde even though RunConfig skips it.
     #[serde(default)]
     scheduled: bool,
+    #[serde(with = "journal_config")]
     config: RunConfig,
+}
+
+// RunConfig deliberately ignores chapterClear on IPC. Only the private
+// journal may restore this provenance, including on subsequent rewrites.
+mod journal_config {
+    use super::*;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Stored<T> {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chapter_clear: bool,
+        #[serde(flatten)]
+        config: T,
+    }
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        config: &RunConfig,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        Stored {
+            chapter_clear: config.chapter_clear,
+            config,
+        }
+        .serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<RunConfig, D::Error> {
+        let mut stored = Stored::<RunConfig>::deserialize(d)?;
+        stored.config.chapter_clear = stored.chapter_clear;
+        Ok(stored.config)
+    }
+}
+
+/// Managed Tauri state retaining legacy markerless chapter-suspect ticket IDs
+/// per journal path until explicitly resolved or replaced, avoiding mutable statics.
+#[derive(Default)]
+pub(crate) struct LegacyBondTicketSuspects(Mutex<std::collections::HashSet<(PathBuf, String)>>);
+
+impl LegacyBondTicketSuspects {
+    fn contains(&self, file: &Path, id: &str) -> bool {
+        self.0
+            .lock_or_recover()
+            .contains(&(file.to_path_buf(), id.to_owned()))
+    }
+
+    fn insert(&self, file: &Path, id: &str) {
+        self.0
+            .lock_or_recover()
+            .insert((file.to_path_buf(), id.to_owned()));
+    }
+
+    fn remove(&self, file: &Path, id: &str) {
+        self.0
+            .lock_or_recover()
+            .remove(&(file.to_path_buf(), id.to_owned()));
+    }
+
+    fn sync_saved(&self, file: &Path, state: &BondWorkflow) {
+        self.0.lock_or_recover().retain(|(p, id)| {
+            p != file
+                || (id == &state.id
+                    && state.origin == BondTicketOrigin::LegacyUnknown
+                    && matches!(
+                        state.phase,
+                        BondPhase::AwaitingPreview | BondPhase::AwaitingApproval
+                    ))
+        });
+    }
+}
+
+fn reconcile_chapter_ticket(
+    file: &Path,
+    ticket: &mut BondWorkflow,
+    suspects: &LegacyBondTicketSuspects,
+) -> Result<bool, String> {
+    ticket.legacy_chapter_suspect = false;
+    if matches!(ticket.phase, BondPhase::Finished | BondPhase::Cancelled)
+        || ticket.origin != BondTicketOrigin::LegacyUnknown
+    {
+        suspects.remove(file, &ticket.id);
+    }
+    if ticket.executing
+        || !matches!(
+            ticket.phase,
+            BondPhase::AwaitingPreview | BondPhase::AwaitingApproval
+        )
+    {
+        return Ok(false);
+    }
+    if ticket.config.chapter_clear || ticket.origin == BondTicketOrigin::ChapterClear {
+        ticket.origin = BondTicketOrigin::ChapterClear;
+        ticket.config.chapter_clear = true;
+        ticket.phase = BondPhase::Cancelled;
+        ticket.message = "0 AP 首通清理不使用梦火续刷，已自动关闭".into();
+        save_with_suspects(file, ticket, suspects)?;
+        return Ok(true);
+    }
+    if ticket.origin == BondTicketOrigin::Ordinary {
+        return Ok(false);
+    }
+    if suspects.contains(file, &ticket.id) {
+        ticket.legacy_chapter_suspect = true;
+        return Ok(false);
+    }
+    // Pre-v0.38.5 journals lacked explicit origin provenance. Never auto-cancel
+    // an unprovable ticket on disk (it could belong to an ordinary 1-run battle);
+    // only suppress auto-preview and surface a manual-close hint.
+    let suspect = ticket.route.as_ref().is_some_and(|route| {
+        !route.ember
+            && route.activity.is_none()
+            && !route.token.is_empty()
+            && ticket.maintenance_id.is_none()
+            && ticket.ember_workflow_id.is_none()
+            && ticket.auto_policy.is_none()
+            && !ticket.config.repeat_mission
+            && ticket.config.verify_skill_activation
+            && ticket.config.stop_on_bond_max_level
+            && ticket.config.ap_recovery_items.is_empty()
+            && !ticket.config.use_teapot
+            && !ticket.config.use_storm_pod
+            && ticket.config.storm_pod_restock.is_none()
+            && ticket.config.bond_rotation.is_none()
+            && ticket.config.auto_dreamfire.is_none()
+            && ticket.config.max_mission_runs == Some(1)
+            && ticket.completed_runs == 1
+            && ticket.remaining_runs == Some(0)
+            && file.parent().and_then(Path::parent).is_some_and(|root| {
+                super::cn_chapter_clear::matches_pending_bond_route(
+                    root,
+                    &ticket.config.project_id,
+                    &route.serial,
+                    route.quest_id,
+                    route.ap,
+                    &route.title,
+                )
+            })
+    });
+    if suspect {
+        suspects.insert(file, &ticket.id);
+        ticket.legacy_chapter_suspect = true;
+    }
+    Ok(false)
 }
 
 fn preserve_recovery_budget(
@@ -256,7 +418,19 @@ fn save(path: &Path, state: &BondWorkflow) -> Result<(), String> {
     if state.resume_started {
         super::cn_battle_maintenance::record_dreamfire_resume(path, state)?;
     }
-    write_json_atomic(path, &Some(state), "梦火续刷")
+    let mut disk = state.clone();
+    disk.legacy_chapter_suspect = false;
+    write_json_atomic(path, &Some(&disk), "梦火续刷")
+}
+
+fn save_with_suspects(
+    path: &Path,
+    state: &BondWorkflow,
+    suspects: &LegacyBondTicketSuspects,
+) -> Result<(), String> {
+    save(path, state)?;
+    suspects.sync_saved(path, state);
+    Ok(())
 }
 
 pub(crate) fn capture_bond_stop(
@@ -282,6 +456,13 @@ pub(crate) fn capture_auto_bond_stop(
     capture_stop(app, config, completed, read, route, usage, Some(servant_id))
 }
 
+fn ensure_capture_allowed(config: &RunConfig) -> Result<(), String> {
+    if config.chapter_clear {
+        return Err("0 AP 首通清理不使用梦火续刷".into());
+    }
+    Ok(())
+}
+
 fn capture_stop(
     app: &crate::ProfileApp,
     config: &RunConfig,
@@ -291,6 +472,7 @@ fn capture_stop(
     usage: &crate::runner::BattleRunApRecoveryUsage,
     servant_id: Option<u32>,
 ) -> Result<(), String> {
+    ensure_capture_allowed(config)?;
     let level = read.bond_level_after.ok_or("未能核对牵绊等级")?;
     if !(10..15).contains(&level) {
         return Ok(());
@@ -312,7 +494,9 @@ fn capture_stop(
     preserve_recovery_budget(&mut resumed_config, usage);
     let mut state = BondWorkflow {
         executing: false,
+        legacy_chapter_suspect: false,
         resume_started: false,
+        origin: BondTicketOrigin::Ordinary,
         auto_policy: None,
         servant_id,
         prior_used_for_servant: 0,
@@ -336,25 +520,42 @@ fn capture_stop(
         config: resumed_config,
     };
     let file = path(app);
+    let suspects = app.global().state::<LegacyBondTicketSuspects>();
+    store_capture(
+        &file,
+        |old| reconcile_resume(app, old, true).map(|_| ()),
+        || {
+            if let Some(id) = servant_id {
+                return super::cn_battle_maintenance::bind_dreamfire(app, &mut state, id, |s| {
+                    save_with_suspects(&file, s, suspects.inner())
+                });
+            }
+            save_with_suspects(&file, &state, suspects.inner())
+        },
+    )
+}
+
+// Reconcile and replace under one lock. An opened manual receipt still owns
+// the return route until its explicit cancellation or successful handoff.
+fn store_capture(
+    file: &Path,
+    reconcile: impl FnOnce(&mut BondWorkflow) -> Result<(), String>,
+    store: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let lock = open_lock_file(&file.with_extension("lock")).map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
-    let mut previous: Option<BondWorkflow> = read_json_or_default(&file, "梦火续刷")?;
+    let mut previous: Option<BondWorkflow> = read_json_or_default(file, "梦火续刷")?;
     if let Some(old) = &mut previous {
-        reconcile_resume(app, old, true)?;
+        reconcile(old)?;
     }
     if previous.is_some_and(|p| {
-        matches!(p.phase, BondPhase::Submitted | BondPhase::Resuming)
+        matches!(p.phase, BondPhase::Submitted | BondPhase::Opened | BondPhase::Resuming)
             || (p.auto_policy.is_some()
                 && !matches!(p.phase, BondPhase::Finished | BondPhase::Cancelled))
     }) {
         return Err("上次梦火操作结果待核对，请先处理已保存的任务".into());
     }
-    if let Some(id) = servant_id {
-        return super::cn_battle_maintenance::bind_dreamfire(app, &mut state, id, |s| {
-            save(&file, s)
-        });
-    }
-    save(&file, &state)
+    store()
 }
 
 /// Called only while holding the journal lock. An interrupted return has
@@ -364,7 +565,11 @@ fn reconcile_resume(
     state: &mut BondWorkflow,
     capturing_result: bool,
 ) -> Result<bool, String> {
-    if state.phase != BondPhase::Resuming {
+    let suspects = app.global().state::<LegacyBondTicketSuspects>();
+    if reconcile_chapter_ticket(&path(app), state, suspects.inner())? {
+        return Ok(true);
+    }
+    if state.config.chapter_clear || state.phase != BondPhase::Resuming {
         return Ok(false);
     }
     let run = app
@@ -372,7 +577,7 @@ fn reconcile_resume(
         .lock_or_recover()
         .current
         .clone();
-    reconcile_return(&path(app), state, &run, capturing_result)
+    reconcile_return(&path(app), state, &run, capturing_result, suspects.inner())
 }
 
 fn reconcile_return(
@@ -380,6 +585,7 @@ fn reconcile_return(
     state: &mut BondWorkflow,
     run: &BattleRunHandle,
     capturing_result: bool,
+    suspects: &LegacyBondTicketSuspects,
 ) -> Result<bool, String> {
     // A newly created idle runner has no battle history. Only the durable
     // receipt for the last bound segment can prove a launch after restart.
@@ -390,7 +596,7 @@ fn reconcile_return(
     {
         state.phase = BondPhase::Finished;
         state.message = "已启动新一段战斗，已保留梦火开放记录".into();
-        save(file, state)?;
+        save_with_suspects(file, state, suspects)?;
         return Ok(true);
     }
     state.message = "梦火已开放，返回关卡时中断，请核对当前画面后继续".into();
@@ -436,7 +642,11 @@ pub(crate) fn cancel_cn_bond_workflow(app: crate::ProfileApp, id: String) -> Res
     transaction::close(&mut state, |s| {
         super::cn_battle_maintenance::cancel_dreamfire(&app, s)
     })?;
-    save(&file, &state)?;
+    save_with_suspects(
+        &file,
+        &state,
+        app.global().state::<LegacyBondTicketSuspects>().inner(),
+    )?;
     super::cn_ember_workflow::cancel_ember_after_bond(&app, &state.id)
 }
 

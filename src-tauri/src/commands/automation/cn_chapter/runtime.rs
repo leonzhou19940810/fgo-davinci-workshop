@@ -725,6 +725,9 @@ fn read_free_card(
     view.reward_claimed = progress.reward_claimed;
     view.first_clear_crystal = progress.first_clear_crystal;
     view.evidence = progress.evidence;
+    if progress.reward_conflict {
+        guard.record_reward_conflict()?;
+    }
     let sidecar_ap =
         ApReading::from_sidecar(progress.ap, progress.ap_conflict, progress.ap_observed);
     let mut ap = merge_free_quest_ap(row_ap, sidecar_ap);
@@ -777,8 +780,10 @@ pub(super) struct LiveCardCheck {
     pub(super) measurement: Result<(Point, bool), String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum FreeCardRejection {
+    Danger(String),
+    RewardConflict,
     Conflict,
     Price(u32),
     Claimed,
@@ -788,15 +793,28 @@ enum FreeCardRejection {
 /// read or unfreeze. None means a read-only probe with no entry authorization.
 pub(super) struct FreeCardGuard {
     expected_ap: Option<u32>,
-    confirmed_rejection: std::cell::Cell<Option<FreeCardRejection>>,
+    confirmed_rejection: std::cell::RefCell<Option<FreeCardRejection>>,
 }
 
 impl FreeCardGuard {
     pub(super) fn new(expected_ap: Option<u32>) -> Self {
         Self {
             expected_ap,
-            confirmed_rejection: std::cell::Cell::new(None),
+            confirmed_rejection: std::cell::RefCell::new(None),
         }
+    }
+
+    pub(super) fn record_danger(&self, result: Result<(), String>) -> Result<(), String> {
+        if let Err(reason) = result {
+            *self.confirmed_rejection.borrow_mut() = Some(FreeCardRejection::Danger(reason.clone()));
+            return Err(reason);
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_reward_conflict(&self) -> Result<(), String> {
+        *self.confirmed_rejection.borrow_mut() = Some(FreeCardRejection::RewardConflict);
+        self.check(true)
     }
 
     pub(super) fn record(&self, reading: &ApReading, claimed: Option<bool>) -> Result<(), String> {
@@ -808,13 +826,21 @@ impl FreeCardGuard {
             _ if claimed == Some(true) => FreeCardRejection::Claimed,
             _ => return Ok(()),
         };
-        self.confirmed_rejection.set(Some(rejection));
+        *self.confirmed_rejection.borrow_mut() = Some(rejection);
         self.check(true)
     }
 
+    pub(super) fn has_rejection(&self) -> bool {
+        self.confirmed_rejection.borrow().is_some()
+    }
+
     pub(super) fn check(&self, complete: bool) -> Result<(), String> {
-        match self.confirmed_rejection.get() {
+        match self.confirmed_rejection.borrow().as_ref() {
             None => Ok(()),
+            Some(FreeCardRejection::Danger(reason)) => Err(reason.clone()),
+            Some(FreeCardRejection::RewardConflict) => {
+                Err("首次报酬与已完成读数冲突，请重新核对".into())
+            }
             Some(FreeCardRejection::Conflict) => {
                 Err("当前关卡 AP 读数冲突，请重新核对 AP 后继续".into())
             }
@@ -829,6 +855,44 @@ impl FreeCardGuard {
             }
         }
     }
+}
+
+pub(super) fn free_card_incomplete(view: &ChapterQuestObservation) -> bool {
+    view.reward_claimed != Some(true)
+        && view.first_clear_crystal != Some(false)
+        && (view.reward_claimed.is_none()
+            || view.first_clear_crystal.is_none()
+            || view.ap.is_none()
+            || view.progress.is_none()
+            || view.total.is_none())
+}
+
+/// Bounded read-only reread when a freshly returned or animating free-quest
+/// card has a transiently missing reward/crystal/progress/AP field (e.g.
+/// drawer slide-in or Saint Quartz glint). Confirmed rejections (paid AP,
+/// AP conflict, reward conflict, reward claimed) and danger modals stop immediately.
+pub(super) fn settle_probed_free_card<T>(
+    first: T,
+    guard: &FreeCardGuard,
+    view_of: impl Fn(&T) -> &ChapterQuestObservation,
+    mut observe_again: impl FnMut(&FreeCardGuard) -> Result<Option<T>, String>,
+    mut wait: impl FnMut() -> Result<(), String>,
+) -> Result<T, String> {
+    let mut current = first;
+    for _ in 0..3 {
+        guard.check(true)?;
+        if guard.has_rejection() || !free_card_incomplete(view_of(&current)) {
+            return Ok(current);
+        }
+        wait()?;
+        let next = observe_again(guard);
+        guard.check(next.is_ok())?;
+        if let Some(card) = next? {
+            current = card;
+        }
+    }
+    guard.check(true)?;
+    Ok(current)
 }
 
 /// Only the read-only check may repeat. Modal and capture failures propagate
@@ -911,7 +975,7 @@ pub(in crate::commands::automation) async fn enter_probed_card(
                         true,
                         |complete| guard.check(complete),
                         |cv, frame, size| {
-                            abort_if_dangerous_resource_screen(cv, frame)?;
+                            guard.record_danger(abort_if_dangerous_resource_screen(cv, frame))?;
                             if size != card.size {
                                 return Err("当前关卡列表或 AP 已变化，请重新核对 AP 后继续".into());
                             }
@@ -1036,13 +1100,14 @@ pub(super) async fn chapter_quest_typed(
             let spot_is_ambiguous = spot_name_has_distinct_coords(&map, &spot_names);
             let mut scroller = ListingScroll::default();
             let guard = FreeCardGuard::new(enter_at_ap);
-            let mut fresh = false;
+            let mut fresh = true;
             let card = loop {
                 cancel.check()?;
                 let (rows, empty_banner, observed) = observe_with_recovery_checked(
                     &nav_app, cv, device, cancel, frame, fresh,
                     |complete| guard.check(complete),
                     |cv, frame, size| {
+                        guard.record_danger(abort_if_dangerous_resource_screen(cv, frame))?;
                         let mut rows = read(cv, frame, [0.602, 0.13, 0.27, 0.70])?;
                         let mut view = ChapterQuestObservation {
                             quest_id,
@@ -1075,6 +1140,55 @@ pub(super) async fn chapter_quest_typed(
                 )?;
                 fresh = true;
                 if let Some(card) = observed {
+                    let card = if read_free {
+                        settle_probed_free_card(
+                            card,
+                            &guard,
+                            |c| &c.view,
+                            |guard| {
+                                observe_with_recovery_checked(
+                                    &nav_app,
+                                    cv,
+                                    device,
+                                    cancel,
+                                    frame,
+                                    true,
+                                    |complete| guard.check(complete),
+                                    |cv, frame, size| {
+                                        guard.record_danger(abort_if_dangerous_resource_screen(
+                                            cv, frame,
+                                        ))?;
+                                        let mut rows = read(cv, frame, [0.602, 0.13, 0.27, 0.70])?;
+                                        let mut view = ChapterQuestObservation {
+                                            quest_id,
+                                            title: title.clone(),
+                                            spot: spot.clone(),
+                                            ap: None,
+                                            progress: None,
+                                            total: None,
+                                            reward_claimed: None,
+                                            first_clear_crystal: None,
+                                            evidence: String::new(),
+                                        };
+                                        let point = free_card_title(&rows, &title)?
+                                            .map(|index| {
+                                                read_free_card(
+                                                    cv, frame, &mut rows, index, &mut view, guard,
+                                                )
+                                            })
+                                            .transpose()?;
+                                        Ok(point.map(|point| LocatedCard { view, point, size }))
+                                    },
+                                )
+                            },
+                            || {
+                                cancel.wait(Duration::from_millis(350));
+                                cancel.check()
+                            },
+                        )?
+                    } else {
+                        card
+                    };
                     break card;
                 }
                 match scroller.next(&rows, &empty_banner, &spot, &title) {

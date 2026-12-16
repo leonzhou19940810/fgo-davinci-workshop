@@ -76,7 +76,21 @@ pub(super) fn start_battle_transaction(
         .reserve(DeviceOperation::Automation(AutomationKind::Battle))?;
 
     let started_by_mcp = matches!(start, BattleStart::Mcp { .. });
+    let mut chapter_owner = None;
     let (mut config, mut project, scenes, advanced_scenes) = match start {
+        BattleStart::ChapterClear {
+            mut config,
+            project,
+            owner,
+        } => {
+            cn_battle_maintenance::apply_formation(&mut config, &project);
+            let scenes = crate::runner::sanitize_scenes_for_run_config(
+                &config,
+                load_battle_scenes(app.clone(), project.id.clone())?,
+            );
+            chapter_owner = owner;
+            (config, *project, scenes, Vec::new())
+        }
         // This is the exact project and command snapshot validated before navigation.
         BattleStart::Scheduled { config, snapshot } => (
             config,
@@ -167,8 +181,7 @@ pub(super) fn start_battle_transaction(
         recognition_settings.noble_phantasm_detection_mode
     };
     config.stop_on_bond_level_up = recognition_settings.stop_on_bond_level_up;
-    config.stop_on_bond_max_level =
-        recognition_settings.stop_on_bond_max_level || config.chapter_clear;
+    config.stop_on_bond_max_level = recognition_settings.stop_on_bond_max_level;
     config.auto_capture_bond_level_up = recognition_settings.auto_capture_bond_level_up;
     config.verify_skill_activation =
         resolve_effective_verify_skill_activation(config.chapter_clear, &recognition_settings);
@@ -525,6 +538,7 @@ pub(super) fn start_battle_transaction(
                     return;
                 }
             }
+            runner.chapter_rotation = chapter_owner;
             runner.set_bond_route(bond_route);
             runner.require_maintenance_start_page(maintenance_resume);
             runner.run();

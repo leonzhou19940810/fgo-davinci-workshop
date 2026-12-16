@@ -1,6 +1,10 @@
 //! Execute one durable dreamfire operation while holding its journal lock.
 use super::transaction::{apply, auto_apply, prepare, resume};
-use super::{game, path, reconcile_resume, save, BondPhase, BondWorkflow};
+use super::{
+    game, path, reconcile_resume, save_with_suspects, BondPhase, BondWorkflow,
+    LegacyBondTicketSuspects,
+};
+use tauri::Manager;
 use crate::commands::automation::{cn_battle_maintenance as maintenance, cn_ember_workflow};
 use crate::storage::{open_lock_file, read_json_or_default};
 use std::sync::{atomic::AtomicBool, Arc};
@@ -46,6 +50,7 @@ fn execute_locked(
     }
     let automatic = cancel.is_some();
     let verifying_auto = state.phase == BondPhase::Submitted && state.auto_submitted;
+    let suspects = app.global().state::<LegacyBondTicketSuspects>();
     let result = (|| -> Result<(), String> {
         let mut owned: Vec<_> = state
             .config
@@ -80,7 +85,7 @@ fn execute_locked(
                 // A stop while reading the result leaves Submitted for explicit verification.
                 maintenance::check_dreamfire(app, s, automatic)?;
             }
-            save(&file, s)
+            save_with_suspects(&file, s, suspects.inner())
         };
         match action {
             _ if automatic => auto_apply(&mut state, &mut game, &mut persist)?,
@@ -122,7 +127,7 @@ fn execute_locked(
                 _ => "请手动核对游戏预览",
             };
             saved.message = format!("自动梦火暂停：{error}。{next}");
-            save(&file, &saved)?;
+            save_with_suspects(&file, &saved, suspects.inner())?;
             return Err(saved.message);
         }
         return Err(error);

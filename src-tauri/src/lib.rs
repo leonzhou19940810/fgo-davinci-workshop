@@ -123,6 +123,7 @@ pub fn run() {
             app.manage(profiles);
             app.manage(migration);
             app.manage(device_operation::GameOperationGeneration::default());
+            app.manage(commands::automation::LegacyBondTicketSuspects::default());
             app.manage(profiles::windows::ProfileWindows::default());
             commands::catalog::initialize_catalogs(app.handle());
             platform::configure_app_menu(app)?;
@@ -207,7 +208,9 @@ pub fn run() {
             commands::automation::start_cn_story_list_workflow,
             commands::automation::start_cn_story_chapter_workflow,
             commands::automation::resume_cn_chapter_clear_workflow,
+            commands::automation::continue_cn_chapter_clear_without_rotation,
             commands::automation::skip_current_cn_chapter_clear_quest,
+            commands::automation::skip_current_cn_chapter_clear_chapter,
             commands::automation::retreat_and_retry_cn_chapter_clear_quest,
             commands::automation::stop_cn_chapter_clear_workflow,
             commands::automation::open_cn_servant_enhancement,

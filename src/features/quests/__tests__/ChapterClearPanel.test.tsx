@@ -1,3 +1,4 @@
+import { Theme } from "@radix-ui/themes";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
@@ -89,7 +90,7 @@ beforeEach(() => {
       ? { chapterId: 1, chapterName: "第一特异点", quests: [{ ...plan.quests[0], questId: 1, name: "郊外" }] }
       : structuredClone(plan);
     if (command === "get_cn_chapter_clear_workflow") return structuredClone(state);
-    if (command === "skip_current_cn_chapter_clear_quest" || command === "retreat_and_retry_cn_chapter_clear_quest") {
+    if (command === "continue_cn_chapter_clear_without_rotation" || command === "skip_current_cn_chapter_clear_quest" || command === "retreat_and_retry_cn_chapter_clear_quest") {
       state = { ...state!, stage: "scanning", message: "正在继续" };
       return structuredClone(state);
     }
@@ -741,4 +742,162 @@ it("retries only eligible single-chapter skips, excluding previously claimed rew
   expect(invoke).toHaveBeenCalledWith("retry_skipped_cn_chapter_clear_workflow", { workflowId: "clear-1" });
   expect(await screen.findByText("仅核对锁定关卡")).toBeVisible();
   expect(screen.queryByRole("button", { name: /仅重试跳过关卡/ })).toBeNull();
+});
+
+it.each([
+  [false, false, "未开启（满绊时核对本关后暂停）"],
+  [true, true, "已开启（自动补全）"],
+  [true, false, "已开启（手动候补）"],
+] as const)("shows saved rotation in free quests only (%s, %s)", async (enabled, autoFill, label) => {
+  const user = userEvent.setup();
+  renderWithTheme(<ChapterClearPanel start={{ ...starter(), bondRotationSummary: { enabled, autoFill } }} />);
+  expect(await screen.findByText(`满绊换人：${label}`)).toBeInTheDocument();
+  await user.click(screen.getByRole("radio", { name: "主线物语 0 AP 剧情" }));
+  expect(screen.queryByText(/满绊换人/)).not.toBeInTheDocument();
+});
+
+it.each(["light", "dark"] as const)("keeps a claimed row complete while offering chapter-only bond recovery (%s)", async appearance => {
+  state = {
+    ...structuredClone(initial), mode: "free", stage: "paused", awaitingManualConfirmation: true,
+    battleRuns: 1, completedQuests: 1, message: "本场首通已计入",
+    bondRotation: { enabled: true, mode: "autofill", rotations: 1, needsVerification: false, advice: { a: "保留原礼装" },
+      blocked: "候补用尽", canContinueWithoutRotation: true },
+  };
+  state.quests[0].status = "completed";
+  const edit = vi.fn();
+  renderWithTheme(<ChapterClearPanel start={starter()} onEditTeam={edit} />, {
+    wrapper: ({ children }) => <Theme appearance={appearance}>{children}</Theme>,
+  });
+  const user = userEvent.setup();
+  const proceed = await screen.findByRole("button", { name: "不换人继续" });
+  expect(screen.getByText("已换人 1 次")).toBeInTheDocument();
+  expect(screen.getByText("保留原礼装")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "跳过本关并继续" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "编辑编队" }));
+  expect(edit).toHaveBeenCalledOnce();
+  await user.click(proceed);
+  expect(invoke).toHaveBeenCalledWith("continue_cn_chapter_clear_without_rotation", { workflowId: initial.id });
+  await screen.findByText("正在继续");
+  expect(screen.queryByRole("button", { name: "不换人继续" })).toBeNull();
+});
+
+it.each(["light", "dark"] as const)("keeps a stopped selection locked until verified or explicitly cleared (%s)", async appearance => {
+  const locked = vi.fn();
+  state = {
+    ...structuredClone(initial), stage: "battling",
+    bondRotation: { enabled: true, mode: "listed", rotations: 0, advice: {}, needsVerification: true },
+  };
+  renderWithTheme(<ChapterClearPanel start={starter()} onLockedChange={locked} />, {
+    wrapper: ({ children }) => <Theme appearance={appearance}>{children}</Theme>,
+  });
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "停止清理" }));
+  const resume = await screen.findByRole("button", { name: "重新核对并继续" });
+  expect(locked).toHaveBeenLastCalledWith(true);
+  expect(screen.queryByRole("button", { name: /开始 0 AP 首通清理/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: "不换人继续" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "停止清理" })).toBeNull();
+  expect(screen.getByRole("button", { name: "取消并清除任务" })).toBeEnabled();
+  await user.click(resume);
+  expect(invoke).toHaveBeenCalledWith("resume_cn_chapter_clear_workflow", { workflowId: initial.id });
+  expect(await screen.findByText("重新核对中")).toBeVisible();
+});
+
+it("allows explicit discard when all quests finished before a pending swap could be checked", async () => {
+  state = {
+    ...structuredClone(initial), stage: "completed", completedQuests: initial.totalQuests,
+    quests: initial.quests.map(q => ({ ...q, status: "completed" })),
+    bondRotation: { enabled: true, mode: "listed", rotations: 0, advice: {}, needsVerification: true },
+  };
+  renderWithTheme(<ChapterClearPanel start={starter()} />);
+  const cancel = await screen.findByRole("button", { name: "取消并清除任务" });
+  expect(screen.queryByRole("button", { name: /开始 0 AP 首通清理/ })).toBeNull();
+  await userEvent.setup().click(cancel);
+  expect(invoke).toHaveBeenCalledWith("cancel_cn_chapter_clear_workflow", { workflowId: initial.id });
+});
+
+it("forwards selected overrideProjectId when clicking continue without rotation on a paused freeQueue workflow", async () => {
+  const original = vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "list_projects") {
+      return [
+        { id: "team-1", name: "所长通刷队", advancedMode: false },
+        { id: "team-2", name: "备用速刷队", advancedMode: false },
+      ];
+    }
+    if (command === "continue_cn_chapter_clear_without_rotation") {
+      return { ...state!, stage: "scanning", message: "已切换至「备用速刷队」，重新读取关卡进度后继续" };
+    }
+    return original(command, args);
+  });
+  state = {
+    ...structuredClone(initial),
+    mode: "freeQueue",
+    stage: "paused",
+    awaitingManualConfirmation: true,
+    message: "候补用尽",
+    bondRotation: {
+      enabled: true,
+      mode: "listed",
+      rotations: 1,
+      needsVerification: false,
+      advice: {},
+      blocked: "候补用尽",
+      canContinueWithoutRotation: true,
+    },
+  };
+  const user = userEvent.setup();
+  renderWithTheme(<ChapterClearPanel start={starter()} />);
+  await user.click(await screen.findByRole("combobox", { name: "继续时切换队伍" }));
+  await user.click(screen.getByRole("option", { name: "切换队伍：备用速刷队" }));
+  await user.click(screen.getByRole("button", { name: "不换人继续" }));
+  expect(invoke).toHaveBeenCalledWith("continue_cn_chapter_clear_without_rotation", {
+    workflowId: initial.id,
+    overrideProjectId: "team-2",
+  });
+});
+
+it("offers skipping the current chapter on a paused multi-chapter freeQueue and hides it when paused in battle or backend disallows", async () => {
+  const original = vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "skip_current_cn_chapter_clear_chapter") {
+      return { ...state!, stage: "scanning", message: "已手动跳过本章剩余关卡，继续核对下一章" };
+    }
+    return original(command, args);
+  });
+  const baseFreeQueue: ChapterClearWorkflow = {
+    ...structuredClone(initial),
+    mode: "freeQueue",
+    chapterId: 307,
+    chapterName: "第2部 第5.5章 地狱界曼荼罗 平安京",
+    stage: "paused",
+    pausedByActivityEnd: true,
+    pausedInBattle: false,
+    canSkipCurrentChapter: true,
+    currentQuestId: 30702,
+    quests: [
+      { questId: 30701, chapterId: 307, chapterName: "平安京", title: "侍从池领", spot: "七条四坊", status: "skipped", skipReason: "notZeroAp", completedRuns: 0, message: "21 AP" },
+      { questId: 30702, chapterId: 307, chapterName: "平安京", title: "中川附近", spot: "贵族宅邸", status: "pending", completedRuns: 0, message: "待读取" },
+      { questId: 30801, chapterId: 308, chapterName: "阿瓦隆", title: "康沃尔", spot: "康沃尔", status: "pending", completedRuns: 0, message: "待读取" },
+    ],
+    message: "连续 3 关确认非 0 AP，疑似 0 AP 活动已结束或尚未开启，已暂停以防误跳",
+  };
+  state = structuredClone(baseFreeQueue);
+  const user = userEvent.setup();
+  const first = renderWithTheme(<ChapterClearPanel start={starter()} />);
+  const skipChapterBtn = await screen.findByRole("button", { name: "跳过本章继续下一章" });
+  await user.click(skipChapterBtn);
+  expect(invoke).toHaveBeenCalledWith("skip_current_cn_chapter_clear_chapter", { workflowId: initial.id });
+  first.unmount();
+
+  state = { ...structuredClone(baseFreeQueue), pausedInBattle: true, canSkipCurrentChapter: false };
+  const second = renderWithTheme(<ChapterClearPanel start={starter()} />);
+  await screen.findByRole("button", { name: "跳过本关并继续" });
+  expect(screen.queryByRole("button", { name: /跳过本章/ })).not.toBeInTheDocument();
+  second.unmount();
+
+  state = { ...structuredClone(baseFreeQueue), pausedInBattle: false, canSkipCurrentChapter: false };
+  renderWithTheme(<ChapterClearPanel start={starter()} />);
+  await screen.findByRole("button", { name: "跳过本关并继续" });
+  expect(screen.queryByRole("button", { name: /跳过本章/ })).not.toBeInTheDocument();
 });

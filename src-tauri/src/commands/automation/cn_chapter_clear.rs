@@ -64,6 +64,9 @@ pub(super) fn is_special_story_quest_entry(
 }
 
 mod ledger;
+mod rotation;
+pub(crate) use rotation::ChapterRotationOwner;
+use rotation::ChapterRotationState;
 mod runtime;
 mod story_phase;
 #[cfg(test)]
@@ -173,6 +176,8 @@ pub(crate) struct ChapterClearChapterSummary {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ChapterClearWorkflow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bond_rotation: Option<rotation::RotationSummary>,
     #[serde(default)]
     pub(crate) allow_natural_ap: bool,
     pub(crate) id: String,
@@ -199,6 +204,8 @@ pub(crate) struct ChapterClearWorkflow {
     pub(crate) paused_in_battle: bool,
     #[serde(default)]
     pub(crate) can_safe_retreat_zero_ap: bool,
+    #[serde(default)]
+    pub(crate) can_skip_current_chapter: bool,
     current_quest_id: Option<u32>,
     completed_quests: usize,
     skipped_quests: usize,
@@ -209,6 +216,8 @@ pub(crate) struct ChapterClearWorkflow {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RetryResumeSnapshot {
+    #[serde(default)]
+    pending_bond_observations: Vec<crate::runner::BondLevelUpObservation>,
     pub(super) stage: ChapterClearStage,
     pub(super) message: String,
     pub(super) current_quest_id: Option<u32>,
@@ -222,6 +231,10 @@ pub(super) struct RetryResumeSnapshot {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Saved {
+    #[serde(default)]
+    bond_rotation: Option<ChapterRotationState>,
+    #[serde(default)]
+    pending_bond_observations: Vec<crate::runner::BondLevelUpObservation>,
     #[serde(default)]
     pub(super) skip_team_verification: bool,
     workflow: ChapterClearWorkflow,
@@ -291,7 +304,63 @@ struct Control {
     working: bool,
     generation: u64,
 }
+impl Saved {
+    fn needs_rotation_verification(&self) -> bool {
+        self.bond_rotation
+            .as_ref()
+            .is_some_and(ChapterRotationState::unverified)
+    }
+
+    fn mark_stopped(&mut self) {
+        self.workflow.stage = ChapterClearStage::Stopped;
+        self.workflow.message = if self.needs_rotation_verification() {
+            "已停止章节清理，已保留换人回执。请点「重新核对并继续」核对结果，或「取消并清除任务」"
+                .into()
+        } else {
+            "已停止章节清理；再次继续会先核对游戏进度".into()
+        };
+        refresh_counts(&mut self.workflow);
+        sync_workflow_flags(self);
+    }
+}
+
 impl Control {
+    fn ensure_replaceable(&self) -> Result<(), String> {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(Saved::needs_rotation_verification)
+        {
+            return Err(
+                "上次换人结果尚未核对，请先点「重新核对并继续」或「取消并清除任务」".into(),
+            );
+        }
+        if self.working
+            || self.current.as_ref().is_some_and(|saved| {
+                !matches!(
+                    saved.workflow.stage,
+                    ChapterClearStage::Completed | ChapterClearStage::Stopped
+                )
+            })
+        {
+            return Err("请先继续或停止现有章节清理流程".into());
+        }
+        Ok(())
+    }
+
+    // All four chapter starts check the current receipt under the store lock.
+    fn begin_new(&mut self, saved: Saved, file: &std::path::Path) -> Result<u64, String> {
+        self.ensure_replaceable()?;
+        write_json_atomic(file, &Some(&saved), "章节首通流程")?;
+        self.retreat_authorization = None;
+        self.current = Some(saved);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.working = true;
+        self.battle = None;
+        self.generation += 1;
+        Ok(self.generation)
+    }
+
     fn validate_retreat(
         &mut self,
         serial: Option<&str>,
@@ -335,8 +404,10 @@ impl Control {
     }
 
     fn view(&self) -> Option<ChapterClearWorkflow> {
-        let mut workflow = self.current.as_ref()?.workflow.clone();
+        let saved = self.current.as_ref()?;
+        let mut workflow = saved.workflow.clone();
         workflow.can_safe_retreat_zero_ap = self.retreat_authorization.is_some();
+        workflow.can_skip_current_chapter = workflow::can_skip_current_chapter(saved);
         Some(workflow)
     }
 
@@ -362,12 +433,59 @@ impl ChapterClearWorkflowStore {
 fn path(app: &crate::ProfileApp) -> PathBuf {
     crate::paths::profile_data_dir(app).join("chapter-clear-workflow.json")
 }
+#[cfg(test)]
+pub(super) fn test_rotation_journal(mut project: crate::Project) -> serde_json::Value {
+    project.id = "team".into();
+    serde_json::to_value(ChapterRotationState::new(project, Default::default()).unwrap()).unwrap()
+}
+
+pub(super) fn matches_pending_bond_route(
+    root: &std::path::Path,
+    project: &str,
+    serial: &str,
+    quest: u32,
+    ap: u32,
+    title: &str,
+) -> bool {
+    let Ok(Some(saved)) = read_json_or_default::<Option<Saved>>(
+        &root.join("chapter-clear-workflow.json"),
+        "章节首通流程",
+    ) else {
+        return false;
+    };
+    saved.bond_rotation.is_none()
+        && matches!(
+            saved.workflow.stage,
+            ChapterClearStage::Paused | ChapterClearStage::Interrupted
+        )
+        && saved.awaiting_verification
+        && saved.attempt_id.as_deref().is_some_and(|id| !id.is_empty())
+        && saved.attempt_id != saved.counted_attempt
+        && saved.workflow.current_quest_id == Some(quest)
+        && saved.workflow.project_id == project
+        && saved.config.project_id == project
+        && matches!(
+            saved.workflow.mode,
+            ChapterClearMode::Free | ChapterClearMode::FreeQueue
+        )
+        && saved.serial.as_deref() == Some(serial)
+        && saved
+            .prior
+            .is_some_and(|p| p.quest_id == quest && p.ap == Some(ap) && p.title == title)
+}
+
 fn interrupted(saved: &mut Saved) -> bool {
     if !saved.workflow.stage.active() {
         return false;
     }
+    if let Some(state) = &mut saved.bond_rotation {
+        state.full_scan = true;
+    }
     saved.workflow.stage = ChapterClearStage::Interrupted;
-    saved.workflow.message = "上次章节清理已中断；继续时先重新核对关卡进度，不重放上次出击".into();
+    saved.workflow.message = saved
+        .rotation_blocked()
+        .unwrap_or("上次章节清理已中断；继续时先重新核对关卡进度，不重放上次出击")
+        .into();
     true
 }
 fn load(app: &crate::ProfileApp, state: &mut Control) -> Result<(), String> {
@@ -474,6 +592,7 @@ pub(crate) async fn start_cn_chapter_clear_workflow(
     if project.advanced_mode {
         return Err("请为自由关卡首通选择普通队伍".into());
     }
+    let rotation = ChapterRotationState::load_project(&app, project)?;
     app.state::<DeviceOperationCoordinator>().require_idle()?;
     let plan = load_cn_chapter_clear_plan(&app, &cache, chapter_id).await?;
     if plan.quests.is_empty() {
@@ -485,6 +604,8 @@ pub(crate) async fn start_cn_chapter_clear_workflow(
             .ok_or("未确定目标 ADB 设备（可能未连接或存在多台未选定设备），请先在右上角选择设备后再开始")?,
     );
     let mut saved = new_saved(config, plan, serial);
+    saved.bond_rotation = Some(rotation);
+    sync_workflow_flags(&mut saved);
     saved.workflow.allow_natural_ap = allow_natural_ap.unwrap_or_default();
     preflight_free_queue(&app, &cache, &mut saved).await;
     let workflow = saved.workflow.clone();
@@ -492,24 +613,7 @@ pub(crate) async fn start_cn_chapter_clear_workflow(
         let store = app.state::<ChapterClearWorkflowStore>();
         let mut state = store.0.lock_or_recover();
         load(&app, &mut state)?;
-        if state.working
-            || state.current.as_ref().is_some_and(|s| {
-                !matches!(
-                    s.workflow.stage,
-                    ChapterClearStage::Completed | ChapterClearStage::Stopped
-                )
-            })
-        {
-            return Err("请先继续或停止现有章节清理流程".into());
-        }
-        write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
-        state.retreat_authorization = None;
-        state.current = Some(saved);
-        state.cancel = Arc::new(AtomicBool::new(false));
-        state.working = true;
-        state.battle = None;
-        state.generation += 1;
-        state.generation
+        state.begin_new(saved, &path(&app))?
     };
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
     launch(app, workflow.id.clone(), generation);
@@ -538,6 +642,7 @@ pub(crate) async fn start_cn_chapter_clear_queue_workflow(
     if project.advanced_mode {
         return Err("请为自由关卡首通选择普通队伍".into());
     }
+    let rotation = ChapterRotationState::load_project(&app, project)?;
     app.state::<DeviceOperationCoordinator>().require_idle()?;
     let plans = load_cn_chapter_clear_queue_plans(&app, &cache, &chapter_ids).await?;
     let serial = Some(
@@ -552,6 +657,8 @@ pub(crate) async fn start_cn_chapter_clear_queue_workflow(
         ledger::load_claimed_for_app(&app, serial.as_deref())
     };
     let mut saved = new_free_queue_saved(config, plans, serial, &claimed, ignore)?;
+    saved.bond_rotation = Some(rotation);
+    sync_workflow_flags(&mut saved);
     saved.workflow.allow_natural_ap = allow_natural_ap.unwrap_or_default();
     preflight_free_queue(&app, &cache, &mut saved).await;
     let workflow = saved.workflow.clone();
@@ -559,24 +666,7 @@ pub(crate) async fn start_cn_chapter_clear_queue_workflow(
         let store = app.state::<ChapterClearWorkflowStore>();
         let mut state = store.0.lock_or_recover();
         load(&app, &mut state)?;
-        if state.working
-            || state.current.as_ref().is_some_and(|s| {
-                !matches!(
-                    s.workflow.stage,
-                    ChapterClearStage::Completed | ChapterClearStage::Stopped
-                )
-            })
-        {
-            return Err("请先继续或停止现有章节清理流程".into());
-        }
-        write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
-        state.retreat_authorization = None;
-        state.current = Some(saved);
-        state.cancel = Arc::new(AtomicBool::new(false));
-        state.working = true;
-        state.battle = None;
-        state.generation += 1;
-        state.generation
+        state.begin_new(saved, &path(&app))?
     };
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
     launch(app, workflow.id.clone(), generation);
@@ -617,7 +707,11 @@ pub(crate) fn retry_skipped_cn_chapter_clear_workflow(
             state.retreat_authorization = None;
             return Err("请恢复原区服和设备后继续，或停止后新建清理流程".into());
         }
+        if saved.rotation_blocked().is_some() || saved.needs_rotation_verification() {
+            return Err("请先处理满绊换人提示，再重试跳过关卡".into());
+        }
         let reopened = prepare_retry_skipped(&mut saved)?;
+        saved.sync_project_config(&app, true)?;
         saved.workflow.stage = ChapterClearStage::Scanning;
         saved.workflow.message = format!("仅重新核对 {reopened} 个此前跳过的自由关");
         refresh_counts(&mut saved.workflow);
@@ -672,24 +766,7 @@ pub(crate) async fn start_cn_story_list_workflow(
         let store = app.state::<ChapterClearWorkflowStore>();
         let mut state = store.0.lock_or_recover();
         load(&app, &mut state)?;
-        if state.working
-            || state.current.as_ref().is_some_and(|s| {
-                !matches!(
-                    s.workflow.stage,
-                    ChapterClearStage::Completed | ChapterClearStage::Stopped
-                )
-            })
-        {
-            return Err("请先继续或停止现有章节清理流程".into());
-        }
-        write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
-        state.retreat_authorization = None;
-        state.current = Some(saved);
-        state.cancel = Arc::new(AtomicBool::new(false));
-        state.working = true;
-        state.battle = None;
-        state.generation += 1;
-        state.generation
+        state.begin_new(saved, &path(&app))?
     };
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
     launch(app, workflow.id.clone(), generation);
@@ -751,24 +828,7 @@ pub(crate) async fn start_cn_story_chapter_workflow(
         let store = app.state::<ChapterClearWorkflowStore>();
         let mut state = store.0.lock_or_recover();
         load(&app, &mut state)?;
-        if state.working
-            || state.current.as_ref().is_some_and(|s| {
-                !matches!(
-                    s.workflow.stage,
-                    ChapterClearStage::Completed | ChapterClearStage::Stopped
-                )
-            })
-        {
-            return Err("请先继续或停止现有章节清理流程".into());
-        }
-        write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
-        state.retreat_authorization = None;
-        state.current = Some(saved);
-        state.cancel = Arc::new(AtomicBool::new(false));
-        state.working = true;
-        state.battle = None;
-        state.generation += 1;
-        state.generation
+        state.begin_new(saved, &path(&app))?
     };
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
     launch(app, workflow.id.clone(), generation);
@@ -783,6 +843,14 @@ pub(crate) fn skip_current_cn_chapter_clear_quest(
 }
 
 #[tauri::command]
+pub(crate) fn skip_current_cn_chapter_clear_chapter(
+    app: crate::ProfileApp,
+    workflow_id: String,
+) -> Result<ChapterClearWorkflow, String> {
+    resume_manual(app, workflow_id, None, ManualAction::SkipChapter)
+}
+
+#[tauri::command]
 pub(crate) fn retreat_and_retry_cn_chapter_clear_quest(
     app: crate::ProfileApp,
     workflow_id: String,
@@ -790,9 +858,25 @@ pub(crate) fn retreat_and_retry_cn_chapter_clear_quest(
     resume_manual(app, workflow_id, None, ManualAction::Retreat)
 }
 
+#[tauri::command]
+pub(crate) fn continue_cn_chapter_clear_without_rotation(
+    app: crate::ProfileApp,
+    workflow_id: String,
+    override_project_id: Option<String>,
+) -> Result<ChapterClearWorkflow, String> {
+    resume_manual(
+        app,
+        workflow_id,
+        override_project_id,
+        ManualAction::WithoutRotation,
+    )
+}
+
 enum ManualAction {
+    WithoutRotation,
     Continue,
     Skip,
+    SkipChapter,
     Retreat,
 }
 
@@ -863,9 +947,25 @@ fn resume_manual(
         // Check and consume under the same lock, before changing the paused stage.
         state.refresh_authorization(&app);
         let retreat = match action {
+            ManualAction::WithoutRotation => {
+                if !matches!(
+                    saved.workflow.stage,
+                    ChapterClearStage::Paused | ChapterClearStage::Interrupted
+                ) {
+                    return Err("当前章节清理未因换人暂停".into());
+                }
+                if saved.rotation_blocked().is_none() {
+                    return Err("当前没有待处理的换人提示".into());
+                }
+                None
+            }
             ManualAction::Continue => None,
             ManualAction::Skip => {
                 workflow::skip_current(&mut saved)?;
+                None
+            }
+            ManualAction::SkipChapter => {
+                workflow::skip_current_chapter(&mut saved)?;
                 None
             }
             ManualAction::Retreat => Some(
@@ -875,6 +975,13 @@ fn resume_manual(
                     .ok_or("原暂停的 0 AP 场次授权已失效，请手动处理后再点重新核对并继续")?,
             ),
         };
+        let is_free_mode = matches!(
+            saved.workflow.mode,
+            ChapterClearMode::Free | ChapterClearMode::FreeQueue
+        );
+        if is_free_mode && override_project.is_some() && saved.needs_rotation_verification() {
+            return Err("上次换人结果待核对，请先用原队伍核对后再改队或切换队伍".into());
+        }
         if let Some(qid) = saved.pending_special_quest_id.take() {
             if !saved.confirmed_special_quests.contains(&qid) {
                 saved.confirmed_special_quests.push(qid);
@@ -893,14 +1000,18 @@ fn resume_manual(
                         q.assigned_team_name = Some(proj.name.clone());
                     }
                 } else {
-                    saved.config = RunConfig::from_project(proj);
+                    if !is_free_mode {
+                        saved.config = RunConfig::from_project(proj);
+                    }
                     saved.workflow.project_id = proj.id.clone();
                     if let Some(q) = saved.workflow.quests.iter_mut().find(|q| q.quest_id == qid) {
                         q.assigned_team_name = Some(proj.name.clone());
                     }
                 }
             } else {
-                saved.config = RunConfig::from_project(proj);
+                if !is_free_mode {
+                    saved.config = RunConfig::from_project(proj);
+                }
                 saved.workflow.project_id = proj.id.clone();
             }
         }
@@ -909,7 +1020,9 @@ fn resume_manual(
                 saved.confirmed_special_titles.push(canon);
             }
             if let Some(ref proj) = override_project {
-                saved.config = RunConfig::from_project(proj);
+                if !is_free_mode {
+                    saved.config = RunConfig::from_project(proj);
+                }
                 saved.workflow.project_id = proj.id.clone();
                 if let Some(qid) = saved.workflow.current_quest_id {
                     if let Some(q) = saved.workflow.quests.iter_mut().find(|q| q.quest_id == qid) {
@@ -918,6 +1031,7 @@ fn resume_manual(
                 }
             }
         }
+        saved.sync_project_config(&app, !matches!(action, ManualAction::WithoutRotation))?;
         let was_activity_end_pause = saved.workflow.paused_by_activity_end;
         saved.consecutive_not_zero_ap = 0;
         saved.consecutive_not_zero_ap_spots.clear();
@@ -940,6 +1054,7 @@ fn resume_manual(
         saved.workflow.message = match (action, &override_project) {
             (ManualAction::Retreat, _) => "正在核对战斗画面，撤退后重新核对本关 0 AP".into(),
             (ManualAction::Skip, _) => "已手动跳过本关，继续核对后续关卡".into(),
+            (ManualAction::SkipChapter, _) => "已手动跳过本章剩余关卡，继续核对下一章".into(),
             (_, Some(proj)) => format!("已切换至「{}」，重新读取关卡进度后继续", proj.name),
             (_, None) => "重新读取关卡进度后继续".into(),
         };
@@ -992,6 +1107,8 @@ pub(crate) fn resume_cn_chapter_clear_workflow_auto(
             return Err("请恢复原区服和设备后继续，或停止后新建清理流程".into());
         }
         prepare_auto_resume(&mut saved)?;
+        saved.sync_project_config(&app, true)?;
+        sync_workflow_flags(&mut saved);
         write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
         let workflow = saved.workflow.clone();
         state.retreat_authorization = None;
@@ -1027,7 +1144,8 @@ fn discard_saved(
     if state
         .current
         .as_ref()
-        .is_some_and(|s| s.workflow.stage == ChapterClearStage::Completed)
+        .is_some_and(|s| s.workflow.stage == ChapterClearStage::Completed
+            && (workflow_id.is_none() || !s.needs_rotation_verification()))
     {
         return if workflow_id.is_none() {
             Ok(())
@@ -1094,10 +1212,7 @@ pub(crate) fn stop_cn_chapter_clear_workflow(
         // A stopped workflow rejects the battle callback's subsequent read.
         saved.skip_team_verification |= run.team_verification.lock_or_recover().is_skipped();
     }
-    saved.workflow.stage = ChapterClearStage::Stopped;
-    saved.workflow.message = "已停止章节清理；再次继续会先核对游戏进度".into();
-    refresh_counts(&mut saved.workflow);
-    sync_workflow_flags(&mut saved);
+    saved.mark_stopped();
     write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
     let workflow = saved.workflow.clone();
     state.current = Some(saved);

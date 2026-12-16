@@ -87,6 +87,10 @@ impl InterludeRuntime {
             scroll_page: Vec::new(),
             unchanged_swipes: 0,
             skip_confirm_sent: false,
+            skip_confirm_waits: 0,
+            skip_confirm_attempts: 0,
+            story_skip_stalls: 0,
+            story_choice_taps: 0,
             ap_recovery_before: None,
             unlock_samples: UnlockSamples::default(),
         }
@@ -226,6 +230,11 @@ impl InterludeRuntime {
         self.empty_map_checked = false;
         self.seek_top = true;
         self.scanned_from_top = false;
+        self.skip_confirm_sent = false;
+        self.skip_confirm_waits = 0;
+        self.skip_confirm_attempts = 0;
+        self.story_skip_stalls = 0;
+        self.story_choice_taps = 0;
         self.transition(InterludePhase::List);
     }
 

@@ -2,6 +2,13 @@
 
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InterludeSettlementStep {
+    NotHandled,
+    PromptTapped,
+    DialogueAdvanced,
+}
+
 impl Runner {
     pub(super) fn finish_current_interlude_battle(&mut self, screen: Screen) {
         self.record_quest_battle_completion();
@@ -131,9 +138,11 @@ impl Runner {
         Ok(button.found && self.tap_at(screen, Point::new(button.x, button.y)))
     }
 
-    pub(crate) fn try_continue_interlude_settlement(&mut self) -> AutomationResult<bool> {
+    pub(crate) fn try_continue_interlude_settlement(
+        &mut self,
+    ) -> AutomationResult<InterludeSettlementStep> {
         let Some(mut runtime) = self.interlude.take() else {
-            return Ok(false);
+            return Ok(InterludeSettlementStep::NotHandled);
         };
         let result = self.continue_interlude_settlement(&mut runtime);
         self.interlude = Some(runtime);
@@ -143,34 +152,40 @@ impl Runner {
     pub(super) fn continue_interlude_settlement(
         &mut self,
         runtime: &mut InterludeRuntime,
-    ) -> AutomationResult<bool> {
+    ) -> AutomationResult<InterludeSettlementStep> {
         let Some(attempt) = runtime.attempt else {
-            return Ok(false);
+            return Ok(InterludeSettlementStep::NotHandled);
         };
         let allow_prompt = attempt.can_continue_unclassified_settlement();
         let probe_completion = attempt.can_probe_localized_completion(self.server);
         if !allow_prompt && !probe_completion {
-            return Ok(false);
+            return Ok(InterludeSettlementStep::NotHandled);
         }
 
         let frame = self.capture_interlude_frame()?;
         let path = frame.path().join("interlude.png");
         if self.sidecar().detect(Some(&path))? != Screen::Unknown {
-            return Ok(false);
+            return Ok(InterludeSettlementStep::NotHandled);
         }
         let screen = "InterludeCompletion";
         if allow_prompt && self.tap_interlude_element(&path, screen, "reward_continue")? {
             self.emit(screen, "按结算继续提示推进");
-            return Ok(true);
+            return Ok(InterludeSettlementStep::PromptTapped);
         }
         if !probe_completion || !self.advance_interlude_unlock(runtime, &path)? {
-            return Ok(false);
+            if allow_prompt
+                && self.server == Server::Cn
+                && self.advance_story_clear_dialogue_with_ocr_fallback(true)?
+            {
+                return Ok(InterludeSettlementStep::DialogueAdvanced);
+            }
+            return Ok(InterludeSettlementStep::NotHandled);
         }
         if let Some(attempt) = runtime.attempt.as_mut() {
             attempt.quest_cleared = true;
         }
         self.emit(screen, "已处理幕间通关通知");
-        Ok(true)
+        Ok(InterludeSettlementStep::PromptTapped)
     }
 
     pub(super) fn return_after_interlude_completion(
@@ -221,26 +236,172 @@ impl Runner {
             return Ok(());
         }
         runtime.attempt.as_mut().unwrap().story_seen = true;
-        if self
+        let skip_confirm = self
             .sidecar()
             .find_element_by_name(Some(&path), screen, "skip_confirm")?
-            .found
-        {
-            if !runtime.skip_confirm_sent
-                && self.tap_interlude_element(&path, screen, "skip_yes")?
-            {
-                runtime.skip_confirm_sent = true;
-                runtime.waited = 0;
-                self.emit(screen, "已确认跳过剧情");
-                return Ok(());
-            }
+            .found;
+        let probed_skip_yes = if should_probe_interlude_skip_yes(runtime, skip_confirm) {
+            let m = self
+                .sidecar()
+                .find_element_by_name(Some(&path), screen, "skip_yes")?;
+            Some(m.found.then_some(Point::new(m.x, m.y)))
         } else {
-            runtime.skip_confirm_sent = false;
-            if self.tap_interlude_element(&path, screen, "skip")? {
-                self.emit(screen, "跳过剧情");
+            None
+        };
+        let skip_yes_found = matches!(probed_skip_yes, Some(Some(_)));
+        let skip_yes_prompt = if !skip_confirm && skip_yes_found {
+            let ocr_frags = self
+                .sidecar()
+                .ocr_region_with_min_score(
+                    Some(&path),
+                    STORY_SKIP_CONFIRM_BODY_AREA,
+                    SUPPORT_MODAL_SAFETY_OCR_MIN_SCORE,
+                )
+                .recoverable()?
+                .map(|r| r.fragments)
+                .unwrap_or_default();
+            Some(classify_in_run_story_skip_yes_prompt(&ocr_frags, false))
+        } else {
+            None
+        };
+        let skip_button = if !skip_confirm && !skip_yes_found {
+            let m = self
+                .sidecar()
+                .find_element_by_name(Some(&path), screen, "skip")?;
+            m.found.then_some(Point::new(m.x, m.y))
+        } else {
+            None
+        };
+
+        match decide_interlude_story_step(
+            runtime,
+            skip_confirm,
+            probed_skip_yes,
+            skip_yes_prompt,
+            skip_button,
+        ) {
+            InterludeStoryAction::TapConfirmYes { point, message } => {
+                if self.tap_at(screen, point) {
+                    let first_tap = runtime.skip_confirm_attempts == 0;
+                    runtime.skip_confirm_sent = true;
+                    runtime.skip_confirm_waits = 0;
+                    runtime.skip_confirm_attempts = runtime.skip_confirm_attempts.saturating_add(1);
+                    runtime.story_skip_stalls = 0;
+                    runtime.story_choice_taps = 0;
+                    if first_tap {
+                        runtime.waited = 0;
+                        self.emit(screen, message);
+                        return Ok(());
+                    }
+                    self.emit(screen, message);
+                }
             }
+            InterludeStoryAction::TapChoice(point) => {
+                if self.tap_at(screen, point) {
+                    runtime.story_choice_taps = runtime.story_choice_taps.saturating_add(1);
+                    runtime.story_skip_stalls = 0;
+                    self.emit(screen, "检测到幕间剧情分支选项，自动选择后继续跳过");
+                }
+            }
+            InterludeStoryAction::TapSkip(point) => {
+                if self.tap_at(screen, point) {
+                    runtime.story_skip_stalls = runtime.story_skip_stalls.saturating_add(1);
+                    self.emit(screen, "跳过剧情");
+                }
+            }
+            InterludeStoryAction::Wait => {}
         }
         self.wait_for_interlude(runtime, screen, "等待剧情切换");
         Ok(())
     }
+}
+
+pub(super) const INTERLUDE_SKIP_CONFIRM_RETRY_WAITS: u32 = 3;
+pub(super) const MAX_INTERLUDE_SKIP_CONFIRM_TAPS: u32 = 3;
+pub(super) const INTERLUDE_SKIPS_BEFORE_FALLBACK: u32 = 3;
+pub(super) const MAX_INTERLUDE_CHOICE_TAPS: u32 = 6;
+
+pub(super) fn should_probe_interlude_skip_yes(
+    runtime: &InterludeRuntime,
+    skip_confirm: bool,
+) -> bool {
+    skip_confirm
+        || runtime.skip_confirm_attempts > 0
+        || runtime.story_skip_stalls >= INTERLUDE_SKIPS_BEFORE_FALLBACK
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum InterludeStoryAction {
+    TapConfirmYes { point: Point, message: &'static str },
+    TapChoice(Point),
+    TapSkip(Point),
+    Wait,
+}
+
+pub(super) fn decide_interlude_story_step(
+    runtime: &mut InterludeRuntime,
+    skip_confirm: bool,
+    probed_skip_yes: Option<Option<Point>>,
+    skip_yes_prompt: Option<InRunStoryYesPrompt>,
+    skip_button: Option<Point>,
+) -> InterludeStoryAction {
+    if skip_confirm {
+        runtime.story_skip_stalls = 0;
+        runtime.story_choice_taps = 0;
+        if runtime.skip_confirm_attempts >= MAX_INTERLUDE_SKIP_CONFIRM_TAPS {
+            return InterludeStoryAction::Wait;
+        }
+        if !runtime.skip_confirm_sent
+            || runtime.skip_confirm_waits >= INTERLUDE_SKIP_CONFIRM_RETRY_WAITS
+        {
+            if let Some(Some(point)) = probed_skip_yes {
+                return InterludeStoryAction::TapConfirmYes {
+                    point,
+                    message: "已确认跳过剧情",
+                };
+            }
+        } else {
+            runtime.skip_confirm_waits = runtime.skip_confirm_waits.saturating_add(1);
+        }
+        return InterludeStoryAction::Wait;
+    }
+
+    if let Some(Some(point)) = probed_skip_yes {
+        if skip_yes_prompt != Some(InRunStoryYesPrompt::SkipCutscene) {
+            return InterludeStoryAction::Wait;
+        }
+        if runtime.skip_confirm_attempts >= MAX_INTERLUDE_SKIP_CONFIRM_TAPS {
+            return InterludeStoryAction::Wait;
+        }
+        if !runtime.skip_confirm_sent
+            || runtime.skip_confirm_waits >= INTERLUDE_SKIP_CONFIRM_RETRY_WAITS
+        {
+            return InterludeStoryAction::TapConfirmYes {
+                point,
+                message: "已通过文字核对确认跳过剧情",
+            };
+        }
+        runtime.skip_confirm_waits = runtime.skip_confirm_waits.saturating_add(1);
+        return InterludeStoryAction::Wait;
+    }
+
+    // Only reset confirm-dialog tracking once probing actually confirms skip_yes is gone.
+    if matches!(probed_skip_yes, Some(None)) {
+        runtime.skip_confirm_sent = false;
+        runtime.skip_confirm_waits = 0;
+        runtime.skip_confirm_attempts = 0;
+    }
+
+    if runtime.story_skip_stalls >= INTERLUDE_SKIPS_BEFORE_FALLBACK
+        && runtime.story_choice_taps < MAX_INTERLUDE_CHOICE_TAPS
+    {
+        let option =
+            STORY_CHOICE_POINTS[runtime.story_choice_taps as usize % STORY_CHOICE_POINTS.len()];
+        return InterludeStoryAction::TapChoice(option);
+    }
+
+    if let Some(point) = skip_button {
+        return InterludeStoryAction::TapSkip(point);
+    }
+    InterludeStoryAction::Wait
 }

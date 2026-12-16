@@ -4,11 +4,11 @@ import { InlineError } from "../../components/common/InlineError";
 import { invoke, listen } from "../../tauri";
 import type { CnActiveWorkflows as ActiveWorkflows } from "../../types/activeWorkflows";
 import type { DreamfireReceipt } from "../../types/battleMaintenance";
-import { chapterPauseActions, type ChapterClearStage } from "../../types/chapterClear";
+import { chapterCanDiscard, chapterCanResume, chapterPauseActions, type ChapterClearStage } from "../../types/chapterClear";
 import { formatInvokeError } from "../../utils/formatInvokeError";
 
 type CnActiveWorkflows = ActiveWorkflows & {
-  bond: (NonNullable<ActiveWorkflows["bond"]> & DreamfireReceipt) | null;
+  bond: (NonNullable<ActiveWorkflows["bond"]> & DreamfireReceipt & { config?: { chapterClear?: boolean } }) | null;
 };
 
 const EMPTY: CnActiveWorkflows = {
@@ -56,13 +56,27 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
   const [notices, setNotices] = useState<Partial<Record<keyof CnActiveWorkflows, { id: string; text: string }>>>({});
   const exportRequestSeq = useRef<Partial<Record<keyof CnActiveWorkflows, number>>>({});
   const preparedBondIds = useRef(new Set<string>());
+  const suspectBondIds = useRef(new Set<string>());
   const alive = useRef(true);
 
   const refresh = useCallback(async () => {
     try {
       const value = (await invoke<CnActiveWorkflows | null>("get_cn_active_workflows")) ?? EMPTY;
       if (!alive.current) return;
-      if (value.bond?.phase === "awaitingPreview" && !value.bond.autoPolicy && !preparedBondIds.current.has(value.bond.id)) {
+      if (value.bond?.legacyChapterSuspect) {
+        suspectBondIds.current.add(value.bond.id);
+      }
+      const bondIsLegacySuspect = Boolean(
+        value.bond && (value.bond.legacyChapterSuspect || suspectBondIds.current.has(value.bond.id)),
+      );
+      if (
+        value.bond?.phase === "awaitingPreview"
+        && !value.bond.config?.chapterClear
+        && value.bond.origin !== "chapterClear"
+        && !bondIsLegacySuspect
+        && !value.bond.autoPolicy
+        && !preparedBondIds.current.has(value.bond.id)
+      ) {
         const bondId = value.bond.id;
         preparedBondIds.current.add(bondId);
         setWorkflows(value);
@@ -95,6 +109,7 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
     const unlistenScheduler = listen("cn-scheduler-updated", () => { void refresh(); });
     const unlistenProfile = listen("profile-changed", () => {
       preparedBondIds.current.clear();
+      suspectBondIds.current.clear();
       setDismissed({});
       setExportingKeys({});
       setErrors({});
@@ -112,7 +127,9 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
   }, [refresh]);
 
   const ember = workflows.ember && dismissed.ember !== workflows.ember.id ? workflows.ember : null;
-  const bond = workflows.bond && dismissed.bond !== workflows.bond.id ? workflows.bond : null;
+  const bond = workflows.bond && dismissed.bond !== workflows.bond.id
+    && !(workflows.bond.phase === "cancelled" && (workflows.bond.config?.chapterClear || workflows.bond.origin === "chapterClear"))
+    ? workflows.bond : null;
   const maintenance = workflows.maintenance && dismissed.maintenance !== workflows.maintenance.id ? workflows.maintenance : null;
   const chapterClear = workflows.chapterClear && dismissed.chapterClear !== workflows.chapterClear.id ? workflows.chapterClear : null;
   const scheduler = !hideSchedulerCard && workflows.scheduler && dismissed.scheduler !== `${workflows.scheduler.phase}:${workflows.scheduler.message}` ? workflows.scheduler : null;
@@ -183,14 +200,22 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
   const emberAttention = ember?.stage === "awaitingApproval";
 
   const bondTerminal = bond != null && (bond.phase === "finished" || bond.phase === "cancelled");
+  const bondLegacySuspect = Boolean(bond && (bond.legacyChapterSuspect || suspectBondIds.current.has(bond.id)));
   const interruptedReturn = bond?.phase === "resuming" && !bond.executing && busyKey !== "bond";
-  const bondAttention = bond != null && ((bond.autoPolicy && bond.phase === "awaitingPreview") || bond.phase === "awaitingApproval" || bond.phase === "submitted" || bond.phase === "opened" || interruptedReturn);
+  const bondAttention = bond != null && (
+    (bond.autoPolicy && bond.phase === "awaitingPreview")
+    || (bondLegacySuspect && bond.phase === "awaitingPreview")
+    || bond.phase === "awaitingApproval"
+    || bond.phase === "submitted"
+    || bond.phase === "opened"
+    || interruptedReturn
+  );
 
   const maintenanceTerminal = maintenance != null && (maintenance.phase === "finished" || maintenance.phase === "cancelled");
   const maintenanceAttention = maintenance?.canRetry === true;
 
   const chapterTerminal = chapterClear != null && (chapterClear.stage === "completed" || chapterClear.stage === "stopped");
-  const chapterResumable = chapterClear != null && (chapterClear.stage === "paused" || chapterClear.stage === "interrupted");
+  const chapterResumable = chapterClear != null && chapterCanResume(chapterClear);
   const schedulerAttention = scheduler?.phase === "circuitBroken" || scheduler?.phase === "paused";
   const schedulerActive = scheduler?.phase === "running" || scheduler?.phase === "sleeping";
 
@@ -286,6 +311,11 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
               )}
               {(bond.autoPolicy || bond.phase !== "awaitingApproval" || !bond.quote) && (
                 <Text as="p" size="2" color="gray" role="status" mt="1" mb="0">{bond.message}</Text>
+              )}
+              {bondLegacySuspect && !bondTerminal && (
+                <Text as="p" size="1" color="amber" mt="1" mb="0">
+                  检测到旧版 0 AP 首通留下的疑似满绊提示，已暂停自动预览；若正在清理 0 AP 首通请点「取消梦火续刷」，如确为普通刷本再点「重新读取梦火预览」。
+                </Text>
               )}
               {!bond.route && !bondTerminal && (
                 <Text as="p" size="1" color="gray" mt="1" mb="0">
@@ -500,6 +530,11 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                 </Badge>
               </Flex>
               <Text as="p" size="2" color="gray" role="status" mt="1" mb="0">{chapterClear.message}</Text>
+              {chapterClear.bondRotation && (chapterClear.bondRotation.enabled || chapterClear.bondRotation.rotations > 0) && (
+                <Text as="p" size="1" color="gray" mt="1" mb="0">已换人 {chapterClear.bondRotation.rotations} 次</Text>
+              )}
+              {Object.entries(chapterClear.bondRotation?.advice ?? {}).map(([slot, advice]) =>
+                <Text key={slot} as="p" size="1" color="amber" mt="1" mb="0">{advice}</Text>)}
             </Box>
             <Flex gap="2" wrap="wrap" className="workflow-dock-actions">
               {chapterResumable && (
@@ -543,16 +578,17 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
               {onOpenChapterClear && (
                 <Button size="2" variant="soft" onClick={onOpenChapterClear}>查看清单</Button>
               )}
-              {(chapterResumable || chapterClear.stage === "stopped") && (
+              {chapterCanDiscard(chapterClear) && (
                 <Button size="2" variant="soft" color="red" disabled={busyKey === "chapterClear"}
                   onClick={() => void runAction("chapterClear", async () => {
                     await invoke("cancel_cn_chapter_clear_workflow", { workflowId: chapterClear.id });
                     if (alive.current) dismiss("chapterClear", chapterClear.id);
                   })}>取消并清除任务</Button>
               )}
-              {chapterTerminal ? (
+              {chapterTerminal && !chapterClear.bondRotation?.needsVerification && (
                 <Button size="2" variant="ghost" color="gray" onClick={() => dismiss("chapterClear", chapterClear.id)}>收起</Button>
-              ) : (
+              )}
+              {!chapterTerminal && (
                 <Button
                   size="2"
                   variant="soft"
