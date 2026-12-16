@@ -92,10 +92,12 @@ pub(super) fn authorize_automatically(
         authorization,
         progress,
         &mut |adb_path, serial, cancellation, progress| {
-            let mut clipboard = ClipboardReader::start(adb_path, jar_path, serial, cancellation)
-                .map_err(CopyTokenError::Other)?;
+            let connect = || ClipboardReader::start(adb_path, jar_path, serial, cancellation);
+            let mut clipboard = connect().map_err(CopyTokenError::Other)?;
             super::api_setup::copy_sync_token(adb_path, serial, cancellation, progress)?;
             let started = Instant::now();
+            let mut next_pull = started + Duration::from_millis(300);
+            let focused = || reqable_focused(adb_path, serial);
             loop {
                 cancellation.check().map_err(CopyTokenError::Other)?;
                 if started.elapsed() > Duration::from_secs(30) {
@@ -103,21 +105,19 @@ pub(super) fn authorize_automatically(
                         "未能自动读取 Reqable 专用令牌".into(),
                     ));
                 }
-                let Some(text) = clipboard.next_text().map_err(CopyTokenError::Other)? else {
+                if !pull_due(&mut next_pull, Instant::now()) {
+                    cancellation.wait(Duration::from_millis(100));
+                    continue;
+                }
+                let Some(text) = clipboard
+                    .pull_current_text(focused, cancellation, connect)
+                    .map_err(CopyTokenError::Other)?
+                else {
                     continue;
                 };
                 let Some(key) = candidate(&text) else {
                     continue;
                 };
-                if !check_reqable_focus(&mut |command| {
-                    run_adb(adb_path, &["-s", serial, "shell", command])
-                })
-                .map_err(CopyTokenError::Other)?
-                {
-                    return Err(CopyTokenError::Other(
-                        "Reqable 已离开前台，已取消自动令牌导入".into(),
-                    ));
-                }
                 match validate_saved_key(
                     &mut |timeout| validate_with_timeout(port, key, timeout),
                     &mut || cancellation.wait(Duration::from_millis(250)),
@@ -179,7 +179,7 @@ fn authorize_automatically_with(
         Err(CopyTokenError::Other(error)) => {
             cancellation.check()?;
             let prompt_message = format!(
-                "自动配置 Reqable API 未成功（{error}）。请在模拟器 Reqable「设置 → API服务」中开启服务并创建/复制访问令牌，然后直接粘贴或点此手动输入："
+                "自动配置 Reqable API 未成功（{error}）。请在模拟器保持 Reqable 在前台，开启「设置 → API服务」并点击令牌复制（工房会自动从模拟器剪贴板读取，无需在电脑按 Ctrl+V）；若仍未识别，可开启模拟器剪贴板共享后粘贴，或直接改用页面上的「手动导入抓包」。"
             );
             progress(&format!(
                 "自动配置 Reqable API 未成功（{error}）；请在 Reqable 手动开启「API服务」并复制访问令牌，或手动输入 API key"
@@ -278,13 +278,14 @@ fn authorize_interactive(
         Some(message) => authorization.begin_with_message(serial, cancellation, message),
         None => authorization.begin(serial, cancellation),
     };
-    let mut clipboard = match ClipboardReader::start(adb_path, jar_path, serial, cancellation) {
+    let connect = || ClipboardReader::start(adb_path, jar_path, serial, cancellation);
+    let mut clipboard = match connect() {
         Ok(reader) => Some(reader),
         Err(_) => {
             cancellation.check()?;
-            if initial_prompt.is_none() {
-                session.feedback("自动读取剪贴板不可用，请手动输入 Reqable API key");
-            }
+            session.feedback(
+                "自动读取模拟器剪贴板不可用。请开启 Reqable「设置 → API服务」，手动输入 API key 或开启模拟器剪贴板共享后粘贴，也可改用「手动导入抓包」。",
+            );
             None
         }
     };
@@ -292,6 +293,8 @@ fn authorize_interactive(
         progress("API 服务开启后，请创建 API key 并点击复制，或手动输入");
     }
     let started = Instant::now();
+    let mut next_pull = started + Duration::from_secs(1);
+    let focused = || reqable_focused(adb_path, serial);
     let mut previous_auto = None;
     loop {
         cancellation.check()?;
@@ -301,25 +304,22 @@ fn authorize_interactive(
         let mut text = session.take_key();
         if text.is_none() {
             if let Some(reader) = clipboard.as_mut() {
-                match reader.next_text() {
-                    Ok(Some(value)) if candidate(&value).is_some() => {
-                        match check_reqable_focus(&mut |command| {
-                            run_adb(adb_path, &["-s", serial, "shell", command])
-                        }) {
-                            Ok(true) if previous_auto.as_ref() != Some(&value) => {
-                                previous_auto = Some(value.clone());
-                                text = Some(value);
-                            }
-                            Ok(true) => {}
-                            Ok(false) => {
-                                session.feedback("请切回 Reqable 再次复制，或手动输入 API key")
-                            }
-                            Err(_) => session.feedback("无法确认前台窗口，请手动输入 API key"),
-                        }
+                if !pull_due(&mut next_pull, Instant::now()) {
+                    cancellation.wait(Duration::from_millis(100));
+                    continue;
+                }
+                match reader.pull_current_text(focused, cancellation, connect) {
+                    Ok(Some(value))
+                        if candidate(&value).is_some()
+                            && retry_auto_key(&previous_auto, &value, Instant::now()) =>
+                    {
+                        previous_auto = Some((value.clone(), Instant::now()));
+                        text = Some(value);
                     }
                     Ok(_) => {}
-                    Err(_) => {
-                        session.feedback("剪贴板连接已断开，请手动输入 Reqable API key");
+                    Err(error) => {
+                        cancellation.check()?;
+                        session.feedback(&format!("{error}，请手动输入 Reqable API key"));
                         clipboard = None;
                     }
                 }
@@ -376,6 +376,24 @@ pub(super) fn probe_access(port: u16, cancellation: &OperationCancellation) -> R
     )
 }
 
+fn retry_auto_key(previous: &Option<(String, Instant)>, value: &str, now: Instant) -> bool {
+    previous.as_ref().is_none_or(|(key, last)| {
+        key != value || now.duration_since(*last) >= Duration::from_secs(3)
+    })
+}
+
+fn reqable_focused(adb_path: &Path, serial: &str) -> Result<bool, String> {
+    check_reqable_focus(&mut |command| run_adb(adb_path, &["-s", serial, "shell", command]))
+}
+
+fn pull_due(next: &mut Instant, now: Instant) -> bool {
+    if now < *next {
+        return false;
+    }
+    *next = now + Duration::from_secs(1);
+    true
+}
+
 fn check_reqable_focus(
     shell: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<bool, String> {
@@ -397,11 +415,14 @@ fn reqable_has_focus(window: &[u8]) -> Option<bool> {
     let mut focus = dump
         .lines()
         .filter_map(|line| line.trim().strip_prefix("mCurrentFocus="))
+        .filter(|line| !line.trim().is_empty())
         .peekable();
     focus.peek()?;
-    Some(focus.any(|line| {
-        line.split_whitespace()
-            .any(|part| part.starts_with("com.reqable.android/"))
+    Some(focus.all(|line| {
+        line.split_whitespace().any(|part| {
+            part.starts_with("com.reqable.android/")
+                || part.trim_end_matches('}') == "com.reqable.android"
+        })
     }))
 }
 

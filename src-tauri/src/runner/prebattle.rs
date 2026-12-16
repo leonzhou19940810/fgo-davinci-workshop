@@ -76,6 +76,69 @@ impl Runner {
         Ok(())
     }
 
+    /// Forced formations change the battle strategy even when the user
+    /// skipped checking their own servants, CEs and mystic code.
+    pub(super) fn check_special_story_formation(&mut self, image_path: &Path) -> bool {
+        if !self.config.story_clear || self.config.story_support_only || self.server != Server::Cn {
+            return false;
+        }
+        let is_battle_start = self.story_auto_formation_steps == 0
+            && self
+                .sidecar()
+                .find_element_by_name(
+                    Some(image_path),
+                    CN_TEAM_CONFIRM_BATTLE_START_SCREEN,
+                    CN_TEAM_CONFIRM_BATTLE_START_ELEMENT,
+                )
+                .is_ok_and(|m| m.found);
+        let header_frags = if is_battle_start || self.story_auto_formation_steps > 0 {
+            Vec::new()
+        } else {
+            self.sidecar()
+                .ocr_region(
+                    Some(image_path),
+                    crate::screen::NormRect {
+                        x: 0.34,
+                        y: 0.01,
+                        w: 0.34,
+                        h: 0.11,
+                    },
+                )
+                .map(|r| r.fragments)
+                .unwrap_or_default()
+        };
+        let backline_frags = if is_battle_start || self.story_auto_formation_steps > 0 {
+            Vec::new()
+        } else {
+            self.sidecar()
+                .ocr_region(
+                    Some(image_path),
+                    crate::screen::NormRect {
+                        x: 0.50,
+                        y: 0.42,
+                        w: 0.48,
+                        h: 0.24,
+                    },
+                )
+                .map(|r| r.fragments)
+                .unwrap_or_default()
+        };
+        if !has_cn_special_story_formation_evidence(
+            is_battle_start,
+            &header_frags,
+            &backline_frags,
+            self.story_auto_formation_steps,
+        ) {
+            return false;
+        }
+        self.emit(
+            "TeamConfirm",
+            "检测到剧情特殊/限定编成（战斗开始/仅限先发/限定出击/自动编成），自动切换通用宝具优先打法",
+        );
+        self.enable_story_support_only_mode();
+        true
+    }
+
     fn start_quest(&mut self) -> AutomationResult<()> {
         if !self.maintenance_rotate_before_start()? || self.maintenance_restock_if_needed(false)? {
             return Ok(());
@@ -144,64 +207,8 @@ impl Runner {
                 self.clock.sleep(TEAM_ARTWORK_LOAD_POLL);
                 continue;
             }
-            if self.config.story_clear
-                && !self.config.story_support_only
-                && !result.issues.is_empty()
-                && self.server == Server::Cn
-            {
-                let is_battle_start = self
-                    .sidecar()
-                    .find_element_by_name(
-                        Some(&image_path),
-                        CN_TEAM_CONFIRM_BATTLE_START_SCREEN,
-                        CN_TEAM_CONFIRM_BATTLE_START_ELEMENT,
-                    )
-                    .is_ok_and(|m| m.found);
-                let header_frags = if is_battle_start || self.story_auto_formation_steps > 0 {
-                    Vec::new()
-                } else {
-                    self.sidecar()
-                        .ocr_region(
-                            Some(&image_path),
-                            crate::screen::NormRect {
-                                x: 0.34,
-                                y: 0.01,
-                                w: 0.34,
-                                h: 0.11,
-                            },
-                        )
-                        .map(|r| r.fragments)
-                        .unwrap_or_default()
-                };
-                let backline_frags = if is_battle_start || self.story_auto_formation_steps > 0 {
-                    Vec::new()
-                } else {
-                    self.sidecar()
-                        .ocr_region(
-                            Some(&image_path),
-                            crate::screen::NormRect {
-                                x: 0.50,
-                                y: 0.42,
-                                w: 0.48,
-                                h: 0.24,
-                            },
-                        )
-                        .map(|r| r.fragments)
-                        .unwrap_or_default()
-                };
-                if has_cn_special_story_formation_evidence(
-                    is_battle_start,
-                    &header_frags,
-                    &backline_frags,
-                    self.story_auto_formation_steps,
-                ) {
-                    self.emit(
-                        "TeamConfirm",
-                        "检测到剧情特殊/限定编成（战斗开始/仅限先发/限定出击/自动编成），自动切换通用宝具优先打法",
-                    );
-                    self.enable_story_support_only_mode();
-                    result.issues.clear();
-                }
+            if self.check_special_story_formation(&image_path) {
+                result.issues.clear();
             }
             manual_recovery = if self.config.story_support_only {
                 None

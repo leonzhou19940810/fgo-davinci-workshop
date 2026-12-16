@@ -26,6 +26,8 @@ struct Scenario {
     no_root: bool,
     invisible_on_restart: bool,
     mount_failed: bool,
+    cancel_ca_upload: bool,
+    ca_cleanup_failed: bool,
     vpn_unknown: bool,
     vpn_allowed: bool,
     never_active: bool,
@@ -71,6 +73,7 @@ fn fake_with_debug(
     let mut requests = Vec::new();
     let mut started = s.already_active;
     let mut mounted = false;
+    let mut partial_script = None;
     let mut stopped = false;
     let mut disconnected = false;
     let mut pip_disabled = !s.pip_allowed;
@@ -188,10 +191,36 @@ fn fake_with_debug(
                 _ if command.contains("check_dir()") => Ok(if s.missing_ca && (!mounted || s.invisible_on_restart) {
                     b"MASH_CA_MISSING".to_vec()
                 } else { b"MASH_CA_PRESENT".to_vec() }),
+                _ if command.contains("MASH_CA_INSTALLED") && s.cancel_ca_upload => {
+                    assert!(command.starts_with("shell su -c "));
+                    Err("exit status: 1".into())
+                }
                 _ if command.contains("MASH_CA_INSTALLED") => if s.mount_failed {
                     Err("挂载失败".into())
                 } else { mounted = true; Ok(b"MASH_CA_INSTALLED".to_vec()) },
-                _ if command.contains("id -u") => Ok(if s.no_root { b"2000".to_vec() } else { b"0\n".to_vec() }),
+                _ if command.contains("id -u") => Ok(if s.no_root || (s.cancel_ca_upload && !command.starts_with("shell su -c ")) {
+                    b"2000".to_vec()
+                } else { b"0\n".to_vec() }),
+                _ if s.cancel_ca_upload && command.starts_with("shell umask 077;") => {
+                    partial_script = Some(command.split_whitespace().last().unwrap().to_owned());
+                    Ok(Vec::new())
+                }
+                _ if s.cancel_ca_upload && command.contains("base64 -d >>") => {
+                    assert!(command.ends_with(partial_script.as_ref().unwrap()));
+                    assert!(!cancellation.is_cancelled(), "upload continued after stop");
+                    cancellation.cancel();
+                    Ok(Vec::new())
+                }
+                _ if s.cancel_ca_upload && command.starts_with("shell f=") => {
+                    assert!(cancellation.is_cancelled());
+                    let path = partial_script.as_ref().unwrap();
+                    assert_eq!(command, format!(r#"shell f={path};rm -f "$f""#));
+                    if s.ca_cleanup_failed {
+                        return Err("device offline".into());
+                    }
+                    partial_script = None;
+                    Ok(Vec::new())
+                }
                 _ if command.contains("head -c") => {
                     let mut config = serde_json::json!({
                     "androidApps": if s.unconfigured { vec!["other.app"] } else { vec![s.configured_package.unwrap_or_else(|| s.configured_server.map(target::package).unwrap_or(package))] },
@@ -279,6 +308,7 @@ fn fake_with_debug(
         cancellation,
         debug,
     );
+    assert_eq!(partial_script.is_some(), s.ca_cleanup_failed);
     (result, commands, requests)
 }
 

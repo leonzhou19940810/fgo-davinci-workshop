@@ -477,15 +477,14 @@ fn start_controlled_using(
         return Err("客户端包名与服务器不匹配".into());
     }
     cancellation.check()?;
-    let mut forward = |args: &[&str]| {
-        cancellation.check()?;
-        run(args)
-    };
-    let devices = forward(&["devices", "-l"])?;
+    let devices = run(&["devices", "-l"])?;
     let serial = select_serial(&String::from_utf8_lossy(&devices), selected)?;
     cancellation.bind_device(&serial)?;
     debug(&format!("已绑定抓包设备：{serial}，开始检查 Reqable 配置"));
-    let mut shell = |command: &str| forward(&["-s", &serial, "shell", command]);
+    let mut shell = |command: &str| {
+        cancellation.check()?;
+        run(&["-s", &serial, "shell", command])
+    };
     let root = super::find_root(&mut shell);
     let sdk = shell("getprop ro.build.version.sdk")
         .ok()
@@ -532,10 +531,13 @@ fn start_controlled_using(
             root,
             sdk,
             (path, bytes),
-            &mut shell,
+            run,
+            cancellation,
+            &mut |message| debug(&format!("警告：{message}")),
         )
         .map_err(|error| format!("{MISSING_CA}。{error}"))?;
-        shell("am force-stop com.reqable.android")
+        cancellation.check()?;
+        run(&["-s", &serial, "shell", "am force-stop com.reqable.android"])
             .map_err(|error| format!("系统 CA 已挂载，但无法重启 Reqable：{error}"))?;
         debug("Reqable 系统 CA 证书已重新挂载并验证，正在重新打开 Reqable");
     }
@@ -543,6 +545,10 @@ fn start_controlled_using(
         "Reqable 配置检查完成，版本={version}，提醒数={}",
         warnings.len()
     ));
+    let mut forward = |args: &[&str]| {
+        cancellation.check()?;
+        run(args)
+    };
     let uid = forward(&[
         "-s",
         &serial,

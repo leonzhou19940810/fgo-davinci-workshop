@@ -35,6 +35,7 @@ describe("TeamVerificationDialog", () => {
     const user = userEvent.setup();
     renderWithTheme(<Theme appearance={theme}><TeamVerificationDialog /></Theme>);
     expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
+    expect(screen.getByText(/本次运行（含当前连续清理任务）将不再检查从者、概念礼装和御主礼装/)).toBeInTheDocument();
     expect(screen.getByText(/第 2 位从者：阿尔托莉雅/)).toBeInTheDocument();
     expect(screen.getByText(/第 4 位概念礼装：宝石翁/)).toBeInTheDocument();
     expect(screen.getByText(/御主礼装：迦勒底战斗服/)).toBeInTheDocument();

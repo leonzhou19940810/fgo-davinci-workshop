@@ -32,6 +32,8 @@ pub(crate) use configuration::{configure, CaptureConfiguration};
 pub(crate) use credentials::{ApiKeyStore, AuthorizationPrompt, AuthorizationStore};
 pub(crate) use history::{AutofillSource, CaptureHistoryState, CaptureRecord, HistoryStore};
 pub(crate) use lifecycle::{stop_task, StopIntent};
+#[cfg(test)]
+pub(crate) use preflight::diagnose_using;
 pub(crate) use preflight::{diagnose, CapturePreflight};
 pub(crate) use response::{decode_account_json, AccountCapture, ResponseStatus, ResponseStore};
 pub(crate) use target::{CaptureAppList, CaptureClientContext, CaptureTargetStore};
@@ -70,7 +72,11 @@ pub(crate) fn install(
         package,
         selected,
         &mut |args| run_adb(adb_path, args),
-        &mut |_, _| {},
+        &mut |level, message| {
+            if level == LogLevel::Warn {
+                eprintln!("[packet-capture] {message}");
+            }
+        },
         cancellation,
     )
 }
@@ -159,17 +165,50 @@ fn run_adb(adb_path: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     )
     .map_err(|error| format!("ADB 命令执行失败：{error}"))?;
     if !output.status.success() {
-        return Err(format!(
+        let detail = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
-        )
-        .trim()
-        .chars()
-        .take(1500)
-        .collect());
+        );
+        let detail = detail.trim();
+        return Err(if detail.is_empty() {
+            format!("ADB 命令异常退出（{}）", output.status)
+        } else {
+            detail.chars().take(1500).collect()
+        });
     }
     Ok(output.stdout)
+}
+
+// Match only a bare exit status. Transport and script diagnostics must survive
+// even when they mention the same exit code.
+fn silent_adb_failure(error: &str, expected_code: Option<i32>) -> bool {
+    let error = error.trim();
+    if error.is_empty() {
+        return true;
+    }
+    let status = error
+        .strip_prefix("ADB 命令异常退出（")
+        .and_then(|s| s.strip_suffix('）'))
+        .unwrap_or(error);
+    status
+        .strip_prefix("exit status: ")
+        .or_else(|| status.strip_prefix("exit code: "))
+        .and_then(|code| code.parse::<i32>().ok())
+        .is_some_and(|code| code != 0 && expected_code.is_none_or(|expected| expected == code))
+}
+
+fn reqable_installed(
+    shell: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<bool, String> {
+    match shell("pm path com.reqable.android") {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes)
+            .lines()
+            .any(|line| line.trim().starts_with("package:"))),
+        // Android pm path can exit 1 without diagnostics for an absent package.
+        Err(error) if silent_adb_failure(&error, Some(1)) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn find_root(
@@ -312,8 +351,7 @@ fn install_with_log_using(
             cancellation.check()?;
             run(&["-s", &serial, "shell", script])
         };
-        let package = shell("pm path com.reqable.android")?;
-        if !String::from_utf8_lossy(&package).contains("package:") {
+        if !reqable_installed(&mut shell)? {
             return Err("请先在设备上安装 Reqable".into());
         }
         let sdk = shell("getprop ro.build.version.sdk")?;
@@ -342,7 +380,9 @@ fn install_with_log_using(
         root,
         sdk,
         (source_path, &bytes),
-        &mut shell,
+        run,
+        cancellation,
+        &mut |message| log(LogLevel::Warn, message),
     )
 }
 
@@ -353,9 +393,12 @@ fn install_certificate(
     root: &str,
     sdk: u32,
     (source_path, bytes): (&str, &[u8]),
-    shell: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+    run: &mut AdbCommand<'_>,
+    cancellation: &OperationCancellation,
+    warn: &mut dyn FnMut(&str),
 ) -> Result<CertificateInstallation, String> {
     let cert = certificate::parse(bytes)?;
+    let session_id = uuid::Uuid::new_v4().simple().to_string();
     let script = if sdk >= 34 {
         APEX_INSTALL_SCRIPT
     } else {
@@ -367,9 +410,16 @@ fn install_certificate(
     .replace("__CERT_PATH__", source_path)
     .replace("__SOURCE_SHA256__", &cert.source_sha256)
     .replace("__SUBJECT_HASH__", &cert.subject_hash)
-    .replace("__SESSION_ID__", &uuid::Uuid::new_v4().simple().to_string());
-    let result =
-        shell(&root_shell(root, &script)).map_err(|error| format!("安装系统证书失败：{error}"))?;
+    .replace("__SESSION_ID__", &session_id);
+    let mut shell = |command: &str| run(&["-s", serial, "shell", command]);
+    cancellation.check()?;
+    let result = match shell(&root_shell(root, &script)) {
+        Err(error) if !root.is_empty() && silent_adb_failure(&error, None) => {
+            run_temporary_installer(root, &session_id, &script, &mut shell, cancellation, warn)
+        }
+        result => result,
+    }
+    .map_err(|error| format!("安装系统证书失败：{error}"))?;
     let result = String::from_utf8_lossy(&result);
     let already_installed = match result.trim() {
         "MASH_CA_ALREADY_INSTALLED" => true,
@@ -387,4 +437,66 @@ fn install_certificate(
         }
         .into(),
     })
+}
+
+// Some emulator su implementations silently reject long or multiline arguments.
+// Upload as the ADB user. Only the root-owned copy is verified and executed.
+fn run_temporary_installer(
+    root: &str,
+    session_id: &str,
+    script: &str,
+    shell: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+    cancellation: &OperationCancellation,
+    warn: &mut dyn FnMut(&str),
+) -> Result<Vec<u8>, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use sha2::{Digest, Sha256};
+
+    let path = format!("/data/local/tmp/mash-ca-run-{session_id}.sh");
+    cancellation.check()?;
+    let attempt = (|| {
+        shell(&format!("umask 077; : > {path} && chmod 0700 {path}"))?;
+        let mut forward = |command: &str| {
+            cancellation.check()?;
+            shell(command)
+        };
+        // 444 bytes encode to 592 ASCII bytes, leaving room for the path
+        // and decoder within the emulator's 700-byte command budget.
+        for chunk in script.as_bytes().chunks(444) {
+            let encoded = STANDARD.encode(chunk);
+            forward(&format!("printf %s {encoded} | base64 -d >> {path}"))?;
+        }
+        let digest = Sha256::digest(script.as_bytes());
+        // Keep the directory outside shell-writable tmp so UID 2000 cannot
+        // rename it between sha256sum and sh. Never clean a pre-existing path.
+        let guard = format!(
+            concat!(
+                "set -e;umask 077;f={path};rdir=/data/local/mash-ca-root-{session_id};",
+                r#"mkdir -m 0700 "$rdir";"#,
+                r#"cleanup() {{ rm -f "$rdir/run.sh";rmdir "$rdir";rm -f "$f"; }};"#,
+                r#"trap cleanup EXIT;trap "exit 1" HUP INT TERM;chown 0:0 "$rdir";"#,
+                r#"cp -L "$f" "$rdir/run.sh";chmod 0700 "$rdir/run.sh";rm -f "$f";"#,
+                r#"h=$(sha256sum "$rdir/run.sh");[ "${{h%% *}}" = {digest:x} ];"#,
+                r#"sh "$rdir/run.sh""#
+            ),
+            path = path,
+            session_id = session_id,
+            digest = digest,
+        );
+        forward(&root_shell(root, &guard)).map_err(|error| {
+            if error.trim().is_empty() {
+                "临时脚本校验或执行失败".into()
+            } else if silent_adb_failure(&error, None) {
+                format!("临时脚本校验或执行失败：{error}")
+            } else {
+                error
+            }
+        })
+    })();
+    // Only this session's upload cleanup bypasses cancellation, including
+    // when the upload or the root command failed before its trap could run.
+    if let Err(error) = shell(&format!(r#"f={path};rm -f "$f""#)) {
+        warn(&format!("清理临时证书脚本失败（{path}）：{error}"));
+    }
+    attempt
 }

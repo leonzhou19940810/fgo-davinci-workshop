@@ -81,7 +81,7 @@ export function TeamVerificationDialog() {
       <AlertDialog.Content maxWidth="560px" onEscapeKeyDown={(event) => event.preventDefault()}>
         <AlertDialog.Title>编队检查未通过</AlertDialog.Title>
         <AlertDialog.Description size="2">
-          自动化已暂停，请检查游戏中的编队。跳过后，本次运行将不再检查从者、概念礼装和御主礼装。
+          自动化已暂停，请检查游戏中的编队。跳过后，本次运行（含当前连续清理任务）将不再检查从者、概念礼装和御主礼装。
         </AlertDialog.Description>
         <ul>
           {report?.issues.map((issue, index) => (

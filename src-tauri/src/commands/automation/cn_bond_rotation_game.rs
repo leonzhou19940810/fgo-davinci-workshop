@@ -142,6 +142,31 @@ pub(super) fn unchanged(before: &[Vec<u8>], after: &[Vec<u8>], slot: usize) -> b
             .all(|i| close_signature(&before[i], &after[i]))
 }
 
+fn has_title(rows: &[OcrFragment], title: &str) -> bool {
+    rows.iter()
+        .filter(|r| r.ocr_confidence >= 0.85)
+        .map(|r| compact(&r.text))
+        .collect::<String>()
+        .contains(title)
+}
+
+fn wait_for_page(
+    mut ready: impl FnMut() -> Result<bool, String>,
+    timeout_message: &str,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + Duration::from_millis(4500);
+    loop {
+        if ready()? {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(timeout_message.into());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(300)));
+    }
+}
+
 struct Native<'a> {
     app: &'a crate::ProfileApp,
     project: &'a Project,
@@ -185,22 +210,49 @@ impl Native<'_> {
             (self.cancel)()?;
             std::thread::sleep(Duration::from_millis(100));
         }
-        self.refresh()
+        Ok(())
+    }
+    fn title(&mut self, title: &str) -> Result<bool, String> {
+        Ok(has_title(&self.rows(rect(0.74, 0., 0.26, 0.14))?, title))
+    }
+    fn wait_for_selector(&mut self) -> Result<(), String> {
+        wait_for_page(
+            || {
+                self.refresh()?;
+                self.title("从者选择")
+            },
+            "未识别到从者选择页，已停止轮换",
+        )
+    }
+    fn wait_for_team_page(&mut self, confirm_only: bool, message: &str) -> Result<(), String> {
+        wait_for_page(
+            || {
+                self.refresh()?;
+                if confirm_only {
+                    self.team_confirm()
+                } else {
+                    self.team_page()
+                }
+            },
+            message,
+        )
     }
     fn require_selector(&mut self) -> Result<(), String> {
-        if self.text(rect(0.76, 0., 0.24, 0.12))?.contains("从者选择") {
+        if self.title("从者选择")? {
             Ok(())
         } else {
             Err("未识别到从者选择页，已停止轮换".into())
         }
     }
-    fn team_page(&mut self) -> Result<bool, String> {
+    fn team_confirm(&mut self) -> Result<bool, String> {
         Ok(self
             .cv
             .detect(Some(&self.frame))
             .map_err(|e| e.to_string())?
-            == Screen::TeamConfirm
-            || self.text(rect(0.76, 0., 0.24, 0.12))?.contains("队伍编制"))
+            == Screen::TeamConfirm)
+    }
+    fn team_page(&mut self) -> Result<bool, String> {
+        Ok(self.team_confirm()? || self.title("队伍编制")?)
     }
     fn verify_project(&mut self, project: &Project) -> Result<(), String> {
         if !self.team_page()? {
@@ -243,12 +295,13 @@ impl Native<'_> {
             0.586 + (index - 3) as f64 * 0.157
         };
         self.tap(Point::new(x, 0.40))?;
-        self.require_selector()?;
+        self.wait_for_selector()?;
         if !self
             .text(rect(0.81, 0.13, 0.14, 0.095))?
             .contains("牵绊等级顺序")
         {
             self.tap(Point::new(0.878, 0.18))?;
+            self.refresh()?;
             let rows = self.rows(rect(0.15, 0.20, 0.70, 0.40))?;
             let hits: Vec<_> = rows
                 .iter()
@@ -258,11 +311,12 @@ impl Native<'_> {
                 return Err("未能找到牵绊等级排序，请核对从者列表".into());
             }
             self.tap(center(hits[0].region))?;
+            self.refresh()?;
             if !self.text(rect(0.35, 0.04, 0.3, 0.09))?.contains("筛选设定") {
                 return Err("排序设定页面已变化".into());
             }
             self.tap(Point::new(0.667, 0.883))?;
-            self.require_selector()?;
+            self.wait_for_selector()?;
         }
         Ok(())
     }
@@ -373,36 +427,18 @@ impl Native<'_> {
     fn close_selector(&mut self) -> Result<(), String> {
         self.require_selector()?;
         self.tap(Point::new(0.07, 0.06))?;
-        if self.team_page()? {
-            Ok(())
-        } else {
-            Err("关闭候补列表后未回到编队".into())
-        }
+        self.wait_for_team_page(false, "关闭候补列表后未回到编队")
     }
     fn finish_edit(&mut self) -> Result<(), String> {
-        if self
-            .cv
-            .detect(Some(&self.frame))
-            .map_err(|e| e.to_string())?
-            == Screen::TeamConfirm
-        {
+        if self.team_confirm()? {
             return Ok(());
         }
-        if !self.text(rect(0.76, 0., 0.24, 0.12))?.contains("队伍编制")
-            || self.text(rect(0.84, 0.87, 0.15, 0.12))? != "决定"
-        {
+        if !self.title("队伍编制")? || self.text(rect(0.84, 0.87, 0.15, 0.12))? != "决定" {
             return Err("未识别到安全的编队保存按钮，未继续出击".into());
         }
         self.tap(Point::new(0.91, 0.93))?;
-        if self
-            .cv
-            .detect(Some(&self.frame))
-            .map_err(|e| e.to_string())?
-            != Screen::TeamConfirm
-        {
-            return Err("编队已保存，尚未回到任务确认页；请核对后续跑".into());
-        }
-        Ok(())
+        // The edit page also has a team title. Saving requires the confirmation screen.
+        self.wait_for_team_page(true, "编队已保存，尚未回到任务确认页；请核对后续跑")
     }
 }
 /// Page signature excludes the animated header and scroll handle.
@@ -469,10 +505,7 @@ impl RotationGame for Native<'_> {
         }
         self.tap(card.point)?;
         // No second tap if the selector reports cost/filter problems.
-        if !self.team_page()? {
-            return Err("游戏未接受换人，请核对费用上限或候补条件".into());
-        }
-        Ok(())
+        self.wait_for_team_page(false, "游戏未接受换人，请核对费用上限或候补条件")
     }
     fn verify(&mut self, plan: &RotationPlan) -> Result<(), String> {
         let expected = apply_plan(self.project, plan)?;
@@ -516,8 +549,6 @@ pub(crate) fn rotate_on_team_confirm(
     let defaults = BondRotationSettings::default();
     let settings = config.bond_rotation.as_ref().unwrap_or(&defaults);
     let policy = config.auto_dreamfire.as_ref();
-    let protected = protected_slots(app, project)?;
-    validate_settings(project, settings, &protected)?;
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let mut native = Native {
         app,
@@ -541,6 +572,10 @@ pub(crate) fn rotate_on_team_confirm(
             replacements: vec![record.plan],
         });
     }
+    // A receipt may describe an already completed swap. Inspect it before
+    // applying the rules for new selections, including newly locked slots.
+    let protected = protected_slots(app, project)?;
+    validate_settings(project, settings, &protected)?;
     native.verify_project(project)?;
     native.before = signatures(&native.frame)?;
     let occupied: BTreeSet<_> = project
@@ -678,4 +713,27 @@ pub(crate) fn rotate_on_team_confirm(
         return Err("返回任务页后编队或礼装变化，已停止".into());
     }
     Ok(no_change())
+}
+
+#[test]
+fn selector_waits_through_blank_transition_frames() {
+    let mut frames = 0;
+    wait_for_page(
+        || {
+            frames += 1;
+            let rows = if frames == 3 {
+                vec![OcrFragment {
+                    text: "从者选择".into(),
+                    ocr_confidence: 0.85,
+                    region: rect(0.80, 0.02, 0.16, 0.08),
+                }]
+            } else {
+                vec![]
+            };
+            Ok(has_title(&rows, "从者选择"))
+        },
+        "selector timed out",
+    )
+    .unwrap();
+    assert_eq!(frames, 3);
 }

@@ -62,6 +62,81 @@ fn installation_never_falls_back_from_an_offline_explicit_selection() {
     assert!(select_serial("List of devices attached\na unauthorized\n", None).is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn adb_failure_keeps_output_or_reports_the_exit_status() {
+    let run = |script| run_adb(Path::new("/bin/sh"), &["-c", script]).unwrap_err();
+    assert_eq!(run("exit 1"), "ADB 命令异常退出（exit status: 1）");
+    assert_eq!(run("echo; exit 7"), "ADB 命令异常退出（exit status: 7）");
+    assert_eq!(run("printf out; echo err >&2; exit 1"), "outerr");
+}
+
+#[test]
+fn missing_reqable_is_distinct_from_adb_and_cancellation_errors() {
+    let check = |reply: Result<Vec<u8>, String>| {
+        install_using(Some("device-1"), &mut |args| {
+            if args == ["devices", "-l"] {
+                return Ok(b"List of devices attached\ndevice-1 device\n".to_vec());
+            }
+            assert_eq!(
+                args,
+                ["-s", "device-1", "shell", "pm path com.reqable.android"]
+            );
+            reply.clone()
+        })
+        .unwrap_err()
+    };
+    for reply in [
+        Ok(Vec::new()),
+        Ok(b"unknown package".to_vec()),
+        Err(String::new()),
+        Err("exit status: 1".into()),
+        Err("ADB 命令异常退出（exit status: 1）".into()),
+        Err("ADB 命令异常退出（exit code: 1）".into()),
+    ] {
+        assert_eq!(check(reply), "请先在设备上安装 Reqable");
+    }
+    for error in [
+        "操作已停止",
+        "ADB 命令执行失败：external command timed out",
+        "adb: device offline (exit status: 1)",
+        "ADB 命令异常退出（exit status: 10）",
+        "permission denied",
+    ] {
+        assert_eq!(check(Err(error.into())), error);
+    }
+}
+
+#[test]
+fn direct_install_does_not_retry_diagnostic_errors_or_an_already_root_shell() {
+    for (root, error) in [
+        ("", "ADB 命令异常退出（exit status: 1）"),
+        ("su -c", "mount: permission denied"),
+        ("su -c", "操作已停止"),
+        ("su -c", "device offline (exit status: 1)"),
+        ("su -c", "ADB 命令执行失败：external command timed out"),
+    ] {
+        let mut calls = 0;
+        let result = install_certificate(
+            Server::Cn,
+            target::package(Server::Cn),
+            "device-1",
+            root,
+            28,
+            (CERT_PATHS[0], CA),
+            &mut |args| {
+                calls += 1;
+                assert!(args[3].contains("MASH_CA_INSTALLED"));
+                Err(error.into())
+            },
+            &OperationCancellation::default(),
+            &mut |_| panic!("direct install should not require cleanup"),
+        );
+        assert_eq!(result.unwrap_err(), format!("安装系统证书失败：{error}"));
+        assert_eq!(calls, 1);
+    }
+}
+
 fn fake_install(
     sdk: &str,
     certificate: &[u8],
@@ -82,7 +157,8 @@ fn fake_install_at_path(
     source_path: &str,
 ) -> (Result<CertificateInstallation, String>, Vec<String>) {
     let mut commands = Vec::new();
-    let result = install_using(Some("device-1"), &mut |args| {
+    let cancellation = OperationCancellation::default();
+    let mut run = |args: &[&str]| {
         if args == ["devices", "-l"] {
             return Ok(b"List of devices attached\ndevice-1 device\n".to_vec());
         }
@@ -117,16 +193,71 @@ fn fake_install_at_path(
             assert!(script.contains("hash=c02a2bc8"));
             assert!(script.contains(&format!("source_cert={source_path}")));
             assert!(script.contains(&certificate::parse(certificate).unwrap().source_sha256));
-            if outcome == "failure" {
-                Err("mount: permission denied".into())
-            } else {
-                Ok(outcome.as_bytes().to_vec())
+            match outcome {
+                "failure" => Err("mount: permission denied".into()),
+                "cancel upload" => Err(String::new()),
+                _ => Ok(outcome.as_bytes().to_vec()),
             }
+        } else if outcome == "cancel upload" && script.contains("mash-ca-run-") {
+            if script.contains("base64") {
+                cancellation.cancel();
+            }
+            Ok(Vec::new())
         } else {
             panic!("unexpected command: {script}");
         }
-    });
+    };
+    let result = install_with_log_using(
+        Server::Cn,
+        target::package(Server::Cn),
+        Some("device-1"),
+        &mut run,
+        &mut |_, _| {},
+        &cancellation,
+    );
     (result, commands)
+}
+
+#[test]
+fn cleanup_failure_warns_without_replacing_the_upload_error() {
+    let mut warnings = Vec::new();
+    let result = run_temporary_installer(
+        "su -c",
+        "test",
+        "script",
+        &mut |command| {
+            if command.starts_with("umask ") {
+                Ok(Vec::new())
+            } else if command.contains("base64 -d >>") {
+                Err("upload failed".into())
+            } else {
+                assert_eq!(
+                    command,
+                    r#"f=/data/local/tmp/mash-ca-run-test.sh;rm -f "$f""#
+                );
+                Err("device offline".into())
+            }
+        },
+        &OperationCancellation::default(),
+        &mut |message| warnings.push(message.to_owned()),
+    );
+    assert_eq!(result.unwrap_err(), "upload failed");
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("清理临时证书脚本失败"));
+    assert!(warnings[0].contains("device offline"));
+}
+
+#[test]
+fn cancellation_stops_upload_but_still_removes_the_partial_installer() {
+    let (result, commands) = fake_install("28", CA, "cancel upload");
+    assert!(result.unwrap_err().contains("操作已停止"));
+    let upload: Vec<_> = commands
+        .iter()
+        .filter(|c| c.contains("mash-ca-run-"))
+        .collect();
+    assert_eq!(upload.iter().filter(|c| c.contains("base64")).count(), 1);
+    assert!(!upload.iter().any(|c| c.contains("sha256sum")));
+    assert!(upload.last().unwrap().contains(r#"rm -f "$f""#));
 }
 
 #[test]

@@ -79,6 +79,10 @@ impl TeamVerificationControl {
         &self.run_id
     }
 
+    pub(crate) fn is_skipped(&self) -> bool {
+        self.skipped
+    }
+
     fn block(&mut self, issues: Vec<TeamCheckIssue>) -> TeamVerificationReport {
         self.check_id += 1;
         self.decision = None;
@@ -320,8 +324,9 @@ fn mystic_code_check_failure(
 }
 
 impl Runner {
+    /// Only applies to static loadout checks. Forced formation evidence still affects strategy.
     pub(super) fn team_check_skipped(&self) -> bool {
-        self.team_verification.lock_or_recover().skipped
+        self.config.skip_team_verification || self.team_verification.lock_or_recover().is_skipped()
     }
 
     /// The caller owns the screenshot and the start tap. Collect every problem
@@ -417,6 +422,16 @@ impl Runner {
         }
     }
 
+    fn take_team_verification_decision(&mut self) -> Option<TeamVerificationDecision> {
+        let decision = self.team_verification.lock_or_recover().take_decision()?;
+        // The skill checkpoint hashes RunConfig. Record the same effective
+        // choice here that this workflow will supply when resuming the battle.
+        if self.config.chapter_clear && matches!(decision, TeamVerificationDecision::Skip) {
+            self.config.skip_team_verification = true;
+        }
+        Some(decision)
+    }
+
     pub(super) fn wait_for_team_verification(&mut self, issues: Vec<TeamCheckIssue>) {
         if self.is_cancelled() {
             return;
@@ -429,8 +444,7 @@ impl Runner {
             if self.is_cancelled() {
                 break;
             }
-            let decision = self.team_verification.lock_or_recover().take_decision();
-            if let Some(decision) = decision {
+            if let Some(decision) = self.take_team_verification_decision() {
                 self.battle.resume_after_team_verification(self.clock.now());
                 self.transition_lifecycle(RunnerLifecycleEvent::VerificationResolved);
                 self.emit(

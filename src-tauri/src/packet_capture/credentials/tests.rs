@@ -41,6 +41,16 @@ fn only_reqables_focused_window_can_supply_a_key() {
         b"  mCurrentFocus=Window{abc u0 com.reqable.android/com.reqable.android.MainActivity}\r\n"
     ), Some(true));
     for dump in [
+        "mCurrentFocus=Window{abc u0 com.reqable.android}",
+        "mCurrentFocus=com.reqable.android",
+        "mCurrentFocus=com.reqable.android\nmCurrentFocus=Window{abc u0 com.reqable.android/.Main}",
+        "mCurrentFocus=\nmCurrentFocus=com.reqable.android",
+    ] {
+        assert_eq!(reqable_has_focus(dump.as_bytes()), Some(true));
+    }
+    for dump in [
+        "mCurrentFocus=Window{abc u0 com.reqable.android.fake}",
+        "mCurrentFocus=com.reqable.android\nmCurrentFocus=Window{def u0 other.app/.Main}",
         "mCurrentFocus=Window{abc u0 other.app/.Main}\nWindow{def u0 com.reqable.android/.Main}",
         "mCurrentFocus=null",
         "mCurrentFocus=Window{abc u0 fake.com.reqable.android/.Main}",
@@ -52,6 +62,52 @@ fn only_reqables_focused_window_can_supply_a_key() {
         reqable_has_focus(b"mTopFocusedDisplayId=0\nWindow #0 ..."),
         None
     );
+}
+
+#[test]
+fn conflicting_display_focus_prevents_both_clipboard_request_and_read() {
+    let dump = b"mCurrentFocus=Window{a u0 com.reqable.android/.Main}\nmCurrentFocus=Window{b u0 other.app/.Main}";
+    let mut socket = std::io::Cursor::new(vec![0xff; 10]);
+    let mut reader = ClipboardReader::with_test_socket(&mut socket);
+    let text = reader
+        .pull_current_text(
+            || check_reqable_focus(&mut |_| Ok(dump.to_vec())),
+            &OperationCancellation::default(),
+            || panic!("unfocused clipboard must not reconnect"),
+        )
+        .unwrap();
+    assert_eq!(text, None);
+    drop(reader);
+    assert_eq!(socket.position(), 0);
+    assert_eq!(socket.into_inner(), vec![0xff; 10]);
+}
+
+#[test]
+fn clipboard_polls_are_spaced_after_the_first_request() {
+    let start = Instant::now();
+    let mut next = start + Duration::from_millis(300);
+    let pulls: Vec<_> = [299, 300, 800, 1300, 2300, 3300]
+        .into_iter()
+        .filter(|&ms| pull_due(&mut next, start + Duration::from_millis(ms)))
+        .collect();
+    assert_eq!(pulls, [300, 1300, 2300, 3300]);
+}
+
+#[test]
+fn repeated_token_can_be_verified_again_after_service_recovery() {
+    let now = Instant::now();
+    let last = Some(("test-token".to_owned(), now));
+    assert!(!retry_auto_key(
+        &last,
+        "test-token",
+        now + Duration::from_secs(1)
+    ));
+    assert!(retry_auto_key(&last, "new-token", now));
+    assert!(retry_auto_key(
+        &last,
+        "test-token",
+        now + Duration::from_secs(3)
+    ));
 }
 
 #[test]
@@ -388,6 +444,47 @@ fn cancellation_while_awaiting_manual_input_clears_the_prompt_without_saving_a_k
     assert_eq!(worker.join().unwrap().unwrap_err(), "操作已停止");
     assert!(authorization.prompt().is_none());
     assert!(!saved_path.exists());
+}
+
+#[test]
+fn failed_clipboard_start_explains_manual_fallback_even_with_an_initial_prompt() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("keys.json");
+    let cancellation = OperationCancellation::default();
+    let authorization = AuthorizationStore::default();
+    let worker_cancel = cancellation.clone();
+    let worker_store = authorization.clone();
+    let worker = std::thread::spawn(move || {
+        authorize_interactive(
+            &ApiKeyStore::new(path),
+            Path::new("missing-adb"),
+            Path::new("missing-jar"),
+            "device",
+            1,
+            &worker_cancel,
+            &worker_store,
+            Some("自动配置 Reqable API 未成功"),
+            &mut |_| {},
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let prompt = loop {
+        let prompt = serde_json::to_value(authorization.prompt()).unwrap();
+        if prompt["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("剪贴板不可用"))
+            || Instant::now() >= deadline
+        {
+            break prompt;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    cancellation.cancel();
+    assert_eq!(worker.join().unwrap().unwrap_err(), "操作已停止");
+    assert_eq!(prompt["acceptingInput"], true);
+    assert!(prompt["message"].as_str().is_some_and(|s| {
+        s.contains("剪贴板不可用") && s.contains("手动输入") && s.contains("手动导入抓包")
+    }));
 }
 
 #[test]

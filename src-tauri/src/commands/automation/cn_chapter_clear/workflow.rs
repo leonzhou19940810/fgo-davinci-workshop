@@ -110,6 +110,7 @@ pub(super) fn pause(saved: &mut Saved, message: String) {
 }
 #[derive(Clone)]
 pub(super) struct BattleOutcome {
+    pub(super) team_verification_skipped: bool,
     pub(super) attempt_id: String,
     pub(super) finished: bool,
     pub(super) returned_to_map: bool,

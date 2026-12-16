@@ -2,6 +2,34 @@
 
 use super::*;
 
+fn attack_picks(
+    priority: &[AttackCard],
+    cards: &[CommandCardMatch],
+    nps: &[NoblePhantasmMatch],
+    party_ids: &[Option<u32>; 3],
+    party_supports: &[bool; 3],
+    prefer_crit: bool,
+) -> Vec<Pick> {
+    let actionable = actionable_command_cards(cards);
+    let mut used = HashSet::new();
+    let mut picks = pick_by_priority_with_crit(
+        priority,
+        &actionable,
+        nps,
+        party_ids,
+        party_supports,
+        &mut used,
+        &mut HashSet::new(),
+        prefer_crit,
+    );
+    for pool in [actionable.as_slice(), cards] {
+        if picks.len() < 3 {
+            fill_remaining(&mut picks, pool, &mut used, prefer_crit);
+        }
+    }
+    picks
+}
+
 impl Runner {
     /// Read the bottom NP gauges while the Battle screen is still visible.
     /// A one-second median-sample window avoids treating a transient dialogue
@@ -115,59 +143,26 @@ impl Runner {
     ) -> AutomationResult<()> {
         #[cfg(dev)]
         let decision = battle_span!(self, "battle.card_decision").entered();
-        let mut used_card_slots: HashSet<u32> = HashSet::new();
-        let mut used_np_slots: HashSet<u32> = HashSet::new();
-        let mut picks: Vec<Pick> = Vec::with_capacity(3);
-        let actionable_cards = actionable_command_cards(cards);
-
-        if let Some(priority) = attack_priority_override {
-            picks = pick_by_priority_with_crit(
-                priority,
-                &actionable_cards,
-                nps,
-                party_ids,
-                party_supports,
-                &mut used_card_slots,
-                &mut used_np_slots,
-                self.config.prefer_higher_critical_chance,
-            );
-        } else if let Some(priority) = attack_priority_for_current_scene(
-            self.advanced_mode,
-            self.battle.scene_config_used,
-            &self.scenes,
-            self.battle.current_scene_index,
-            self.battle.current_turn_index,
-        ) {
-            picks = pick_by_priority_with_crit(
-                priority,
-                &actionable_cards,
-                nps,
-                party_ids,
-                party_supports,
-                &mut used_card_slots,
-                &mut used_np_slots,
-                self.config.prefer_higher_critical_chance,
-            );
-        } else {
+        let priority = attack_priority_override.or_else(|| {
+            attack_priority_for_current_scene(
+                self.advanced_mode,
+                self.battle.scene_config_used,
+                &self.scenes,
+                self.battle.current_scene_index,
+                self.battle.current_turn_index,
+            )
+        });
+        if priority.is_none() {
             self.emit("Attack", "场景未变更，按默认顺序补位");
         }
-
-        if picks.len() < 3 {
-            fill_remaining(
-                &mut picks,
-                &actionable_cards,
-                &mut used_card_slots,
-                self.config.prefer_higher_critical_chance,
-            );
-        }
-        if picks.len() < 3 {
-            fill_remaining(
-                &mut picks,
-                cards,
-                &mut used_card_slots,
-                self.config.prefer_higher_critical_chance,
-            );
-        }
+        let picks = attack_picks(
+            priority.unwrap_or_default(),
+            cards,
+            nps,
+            party_ids,
+            party_supports,
+            self.config.prefer_higher_critical_chance,
+        );
 
         if picks.is_empty() {
             self.emit("Attack", "未能选出任何卡，跳过");
@@ -351,31 +346,7 @@ impl Runner {
         &mut self,
     ) -> AutomationResult<Option<Vec<NoblePhantasmMatch>>> {
         Ok(match self.config.noble_phantasm_detection_mode {
-            NoblePhantasmDetectionMode::Card => loop {
-                let mut nps = match battle_step!(
-                    self,
-                    "battle.recognize_np",
-                    self.sidecar().find_noble_phantasms(None, None)
-                )
-                .recoverable()?
-                {
-                    Ok(n) => n,
-                    Err(err) => {
-                        self.fail_action("Attack", "重试时识别宝具卡", err.to_string());
-                        return Ok(None);
-                    }
-                };
-                self.emit_np_recognition_diagnostics("Attack", &nps);
-                apply_np_detection_mode(&mut nps, NoblePhantasmDetectionMode::Card);
-                if np_card_read_complete(&nps) {
-                    return Ok(Some(nps));
-                }
-                if self.is_cancelled() {
-                    return Ok(None);
-                }
-                self.emit("Attack", "重试时宝具卡尚未识别完整，等待卡面稳定后重试");
-                battle_step!(self, "battle.poll_wait", self.clock.sleep(ACTION_DELAY));
-            },
+            NoblePhantasmDetectionMode::Card => self.read_np_cards("重试时识别宝具卡")?,
             NoblePhantasmDetectionMode::Gauge => {
                 self.read_noble_phantasm_gauges("Attack", false)?
             }
@@ -391,6 +362,45 @@ impl Runner {
                 nps
             }
         })
+    }
+
+    pub(crate) fn retry_attack_picks(
+        &self,
+        picks: &[Pick],
+        cards: &[CommandCardMatch],
+        party_ids: &[Option<u32>; 3],
+        nps: &[NoblePhantasmMatch],
+    ) -> Vec<Pick> {
+        let prefer_crit = self.config.prefer_higher_critical_chance;
+        let overtime;
+        let priority = if self.is_story_clear_overtime_turn() {
+            overtime = story_generic_attack_priority("story_overtime");
+            Some(&overtime)
+        } else {
+            normal_turn_for_current_scene(
+                &self.scenes,
+                self.battle.current_scene_index,
+                self.battle.current_turn_index,
+            )
+            .filter(|t| !self.advanced_mode && t.attack_mode == AttackMode::Normal)
+            .map(|t| &t.attack_priority)
+        };
+        if let Some(priority) = priority {
+            let ready = priority
+                .iter()
+                .filter_map(|entry| parse_priority_card(entry.card.as_deref()?))
+                .any(|(pos, kind)| {
+                    kind == "np" && nps.iter().any(|np| np.ready && np.slot as usize == pos - 1)
+                });
+            if ready {
+                // Recovery reopens the same turn, including any order changes.
+                let supports = self
+                    .normal_current_party_members()
+                    .map(|member| member.is_some_and(|m| m.is_support));
+                return attack_picks(priority, cards, nps, party_ids, &supports, prefer_crit);
+            }
+        }
+        refresh_retry_picks_for_np_state(picks, cards, nps, prefer_crit)
     }
 
     /// Recover a chain whose three issued taps left the game on the Attack
@@ -440,12 +450,7 @@ impl Runner {
         let retry_picks = battle_step!(
             self,
             "battle.card_decision",
-            refresh_retry_picks_for_np_state(
-                &plan.picks,
-                &plan.cards,
-                &nps,
-                self.config.prefer_higher_critical_chance,
-            )
+            self.retry_attack_picks(&plan.picks, &plan.cards, &plan.party_ids, &nps)
         );
         if retry_picks.len() < 3 {
             self.fail_action(

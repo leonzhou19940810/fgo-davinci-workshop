@@ -10,10 +10,12 @@ use super::routing::{
     ChapterRoute, ListingAction, ListingRoute, ListingScroll, ListingScrollAction, MenuObservation,
     PanAction, PanPlanner, RouteAction,
 };
-use super::runtime::{read_chapter_header, verify_map_after_pan, MAP_BODY_AREA};
+use super::runtime::{
+    read_chapter_header, verify_map_after_pan, OpenListingOutcome, MAP_BODY_AREA,
+};
 use super::{ChapterQuestObservation, NavError};
 use crate::commands::quest_map::{ChapterMap, MapQuest, MapSpot};
-use crate::screen::{NormRect, OcrFragment, TerminalBannerBadge};
+use crate::screen::{NormRect, OcrFragment, Point, TerminalBannerBadge};
 #[test]
 fn free_entry_requires_fresh_zero_ap_and_unclaimed_crystal() {
     let mut view = ChapterQuestObservation {
@@ -44,18 +46,38 @@ fn free_entry_requires_fresh_zero_ap_and_unclaimed_crystal() {
 #[test]
 fn catalog_spot_aliases_and_unknown_name_match_exactly_without_empty_fallback() {
     let names = vec!["？？？".into(), "千年城游乐园".into()];
-    assert!(spot_point(&[fragment("千年城游乐园")], &names).is_some());
-    assert!(spot_point(&[fragment("???")], &names).is_some());
-    assert!(spot_point(&[fragment("！")], &names).is_none());
-    assert!(spot_point(&[fragment("千年城游乐园"), fragment("???")], &names).is_none());
+    assert!(spot_point(&[fragment("千年城游乐园")], &names, &target_map()).is_some());
+    assert!(spot_point(&[fragment("???")], &names, &target_map()).is_some());
+    assert!(spot_point(&[fragment("！")], &names, &target_map()).is_none());
+    assert!(spot_point(
+        &[fragment("千年城游乐园"), fragment("???")],
+        &names,
+        &target_map()
+    )
+    .is_none());
 }
 #[test]
 fn cjk_variant_spot_and_chapter_labels_match_simplified_catalog() {
     // Regression for LB6 Salisbury where PP-OCRv6 emits traditional `茲` (`索尔茲伯里`).
-    assert!(spot_point(&[fragment("索尔茲伯里")], &["索尔兹伯里".into()]).is_some());
-    assert!(spot_point(&[fragment("梅茲蒂特蘭")], &["梅兹蒂特兰".into()]).is_some());
-    assert!(spot_point(&[fragment("天嶮山脈")], &["天崄山脉".into()]).is_some());
-    assert!(spot_point(&[fragment("特拉特拉烏基")], &["特拉特拉乌基".into()]).is_some());
+    assert!(spot_point(
+        &[fragment("索尔茲伯里")],
+        &["索尔兹伯里".into()],
+        &target_map()
+    )
+    .is_some());
+    assert!(spot_point(
+        &[fragment("梅茲蒂特蘭")],
+        &["梅兹蒂特兰".into()],
+        &target_map()
+    )
+    .is_some());
+    assert!(spot_point(&[fragment("天嶮山脈")], &["天崄山脉".into()], &target_map()).is_some());
+    assert!(spot_point(
+        &[fragment("特拉特拉烏基")],
+        &["特拉特拉乌基".into()],
+        &target_map()
+    )
+    .is_some());
     assert!(chapter_matches(
         &[fragment("妖精圓桌領域阿瓦隆·勒·菲")],
         "Lostbelt No.6",
@@ -180,26 +202,35 @@ fn recorded_old_location_closes_once_before_locating_the_next_quest() {
             Ok(ListingAction::Wait)
         ));
     }
-    assert!(unknown
-        .next(
-            &frame.header,
-            &frame.buttons,
-            &[fragment("未识别地点")],
-            &[],
-            &map,
-            &next
-        )
-        .is_err());
+    assert!(matches!(
+        unknown.next(&frame.header, &frame.buttons, &[], &[], &map, &next),
+        Ok(ListingAction::Close(_))
+    ));
+    assert!(matches!(
+        unknown.next(&frame.header, &[fragment("返回")], &[], &[], &map, &next),
+        Ok(ListingAction::Map)
+    ));
     assert!(unknown
         .next(
             &[fragment("另一章节")],
             &frame.buttons,
-            &frame.locations,
+            &[],
             &[],
             &map,
             &next
         )
         .is_err());
+    for _ in 0..2 {
+        assert!(matches!(
+            unknown.next(&frame.header, &frame.buttons, &[], &[], &map, &next),
+            Ok(ListingAction::Wait)
+        ));
+    }
+    assert!(unknown
+        .next(&frame.header, &frame.buttons, &[], &[], &map, &next)
+        .err()
+        .unwrap()
+        .contains("未能核对当前地点列表"));
 }
 #[test]
 fn closing_an_old_listing_times_out_without_a_second_tap() {
@@ -257,6 +288,7 @@ fn recorded_bright_map_header_matches_official_place_and_retries_without_input()
     let mut rereads = 0;
     verify_map_after_pan(
         &map,
+        &[],
         || {
             attempts += 1;
             Ok((
@@ -280,6 +312,7 @@ fn recorded_bright_map_header_matches_official_place_and_retries_without_input()
     rereads = 0;
     let error = verify_map_after_pan(
         &map,
+        &[],
         || {
             attempts += 1;
             Ok((vec![], frame.buttons.clone(), None))
@@ -691,6 +724,234 @@ fn oc3_sample_map() -> ChapterMap {
 }
 
 #[test]
+fn washed_headers_accept_distinctive_subtitles_but_exclude_shared_prefixes_and_siblings() {
+    for (war, title, visible) in [
+        (
+            "Lostbelt No.3",
+            "Lostbelt No.3\n人智统合真国 SIN",
+            "人智统合真国",
+        ),
+        ("奏章Ⅱ", "奏章Ⅱ 不可逆废弃孔 伊底", "不可逆废弃孔"),
+    ] {
+        assert!(chapter_matches(&[fragment(visible)], war, title));
+    }
+    for title in ["冠位戴冠战 弓兵", "冠位戴冠战 魔术师", "永久常夏祭坛 夏日"]
+    {
+        let prefix = title.split_whitespace().next().unwrap();
+        assert!(!chapter_matches(&[fragment(prefix)], title, title));
+        assert!(!chapter_matches(&[fragment(prefix)], prefix, title));
+    }
+    let both = [fragment("神代巨神海洋"), fragment("星间都市山脉")];
+    for title in ["神代巨神海洋 亚特兰蒂斯", "星间都市山脉 奥林波斯"] {
+        assert!(!chapter_matches(&both, "Lostbelt No.5", title));
+    }
+}
+
+#[test]
+fn short_and_split_names_confirm_the_map_and_locate_the_label_center() {
+    let mut map = oc3_sample_map();
+    map.spots.truncate(2);
+    let at = |text, x, y, confidence| OcrFragment {
+        region: NormRect {
+            x,
+            y,
+            w: 0.08,
+            h: 0.04,
+        },
+        ocr_confidence: confidence,
+        ..fragment(text)
+    };
+    let check = |map: &ChapterMap, rows: &[OcrFragment], name: &str, expected: Point| {
+        let names = [name.to_owned()];
+        for point in [
+            spot_point(rows, &names, map),
+            spot_point_disambiguated(rows, &names, (0., 0.), map, (960., 540.)),
+        ] {
+            let point = point.unwrap();
+            assert!((point.x - expected.x).abs() < 1e-6 && (point.y - expected.y).abs() < 1e-6);
+        }
+    };
+    map.spots[0].aliases.clear();
+    map.spots[1].name = "邻村".into();
+    for name in ["咸阳", "锚点"] {
+        map.spots[0].name = name.into();
+        let rows = [at(name, 0.3, 0.4, 0.85), at("邻村", 0.6, 0.2, 0.84)];
+        assert!(map_spots_confirm_chapter(&rows, &map.spots, &[]));
+        check(&map, &rows, name, Point::new(0.34, 0.42));
+    }
+    map.spots[0].name = "雅嘎·瑟乔夫卡".into();
+    map.spots[1].name = "风穴冰窟".into();
+    let rows = [
+        at("瑟乔夫卡", 0.40, 0.41, 0.93),
+        at("雅嘎", 0.30, 0.40, 0.85),
+        at("风穴冰窟", 0.60, 0.20, 0.97),
+    ];
+    assert!(!map_spots_confirm_chapter(&rows[..2], &map.spots, &[]));
+    assert!(map_spots_confirm_chapter(&rows, &map.spots, &[]));
+    check(&map, &rows, "雅嘎·瑟乔夫卡", Point::new(0.39, 0.425));
+}
+
+fn map_part(text: &str, x: f64, y: f64) -> OcrFragment {
+    OcrFragment {
+        region: NormRect {
+            x,
+            y,
+            w: 0.08,
+            h: 0.04,
+        },
+        ..fragment(text)
+    }
+}
+
+#[test]
+fn shared_dubai_spots_need_a_distinctive_oc3_label_before_navigation() {
+    use super::readings::{map_identity, ChapterCatalog, MapIdentity};
+    let mut oc3 = oc3_sample_map();
+    oc3.spots[1].name = "马里昂酒店".into();
+    let mut dubai = oc3.clone();
+    dubai.war = "幸福累计都市".into();
+    dubai.long_name = "幸福累计都市·迪拜".into();
+    dubai.spots.remove(0);
+    let catalog = ChapterCatalog::new(&[oc3.clone(), dubai], &oc3);
+    let others = &catalog.competitors;
+    let mut rows = vec![
+        map_part("市中心", 0.1, 0.3),
+        map_part("马里昂", 0.3, 0.6),
+        map_part("酒店", 0.4, 0.6),
+    ];
+    assert!(matches!(
+        map_identity(&rows, &oc3.spots, others),
+        MapIdentity::Shared
+    ));
+    assert!(!map_spots_confirm_chapter(&rows, &oc3.spots, others));
+    let mut route = ListingRoute {
+        competitors: others,
+        ..Default::default()
+    };
+    assert!(route
+        .next(&[], &[fragment("返回")], &[], &rows, &oc3, &[])
+        .is_err());
+    let mut waits = 0;
+    assert!(verify_map_after_pan(
+        &oc3,
+        others,
+        || Ok((vec![], vec![fragment("返回")], Some(rows.clone()))),
+        || {
+            waits += 1;
+            Ok(())
+        },
+    )
+    .is_err());
+    assert_eq!(waits, 2);
+    rows.push(map_part("千年城游乐园", 0.5, 0.2));
+    assert!(map_spots_confirm_chapter(&rows, &oc3.spots, others));
+    assert!(matches!(
+        route.next(&[], &[fragment("返回")], &[], &rows, &oc3, &[]),
+        Ok(ListingAction::Map)
+    ));
+}
+
+fn lb7_cornfield() -> (ChapterMap, [OcrFragment; 2]) {
+    let mut map = target_map();
+    map.war = "Lostbelt No.7".into();
+    map.long_name = "Lostbelt No.7 黄金树海纪行 纳维·米克特兰".into();
+    map.spots = ["玉米地", "烤玉米地"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| MapSpot {
+            id: i as u32 + 1,
+            name: name.into(),
+            aliases: vec![],
+            x: 0.,
+            y: 0.,
+            quests: vec![],
+        })
+        .collect();
+    (
+        map,
+        [map_part("玉米地", 0.4, 0.4), map_part("烤", 0.3, 0.4)],
+    )
+}
+
+#[test]
+fn split_lb7_map_prefers_the_longer_name_over_its_whole_suffix() {
+    let (map, rows) = lb7_cornfield();
+    for name in ["玉米地", "烤玉米地"] {
+        let names = [name.to_owned()];
+        for point in [
+            spot_point(&rows, &names, &map),
+            spot_point_disambiguated(&rows, &names, (0., 0.), &map, (960., 540.)),
+        ] {
+            if name == "玉米地" {
+                assert!(point.is_none());
+            } else {
+                let point = point.unwrap();
+                assert!((point.x - 0.39).abs() < 1e-6 && (point.y - 0.42).abs() < 1e-6);
+            }
+        }
+    }
+}
+
+#[test]
+fn split_lb7_drawer_does_not_match_a_shorter_target() {
+    use super::readings::{listing_plaque, ListingPlaque};
+    let (map, rows) = lb7_cornfield();
+    let names = ["玉米地".into()];
+    assert_eq!(
+        listing_plaque(&rows, &map, &names),
+        ListingPlaque::Unique(false)
+    );
+    assert!(matches!(
+        ListingRoute::default().next(
+            &[fragment("黄金树海纪行")],
+            &[fragment("关闭")],
+            &rows,
+            &[],
+            &map,
+            &names
+        ),
+        Ok(ListingAction::Close(_))
+    ));
+}
+
+#[test]
+fn split_lb7_post_tap_verification_reports_the_wrong_spot() {
+    let (map, rows) = lb7_cornfield();
+    let close = Point::new(0.06, 0.04);
+    assert_eq!(
+        super::runtime::verify_open_listing(
+            &map,
+            "玉米地",
+            &["玉米地".into()],
+            |_| Ok(Some((close, rows.to_vec()))),
+            || panic!("wrong spot was confirmed"),
+        )
+        .unwrap(),
+        OpenListingOutcome::WrongSpot(close)
+    );
+}
+
+#[test]
+fn longer_prefix_extensions_win_but_equal_overlapping_names_are_ambiguous() {
+    use super::readings::{listing_plaque, ListingPlaque};
+    let (mut map, _) = lb7_cornfield();
+    let names = ["玉米地".into()];
+    map.spots[1].name = "玉米地村".into();
+    let rows = [map_part("玉米地", 0.2, 0.3), map_part("村", 0.3, 0.3)];
+    assert_eq!(
+        listing_plaque(&rows, &map, &names),
+        ListingPlaque::Unique(false)
+    );
+    let rows = [map_part("烤", 0.1, 0.3), rows[0].clone(), rows[1].clone()];
+    map.spots[0].name = "烤玉米地".into();
+    assert_eq!(
+        listing_plaque(&rows, &map, &names),
+        ListingPlaque::Ambiguous
+    );
+    assert!(spot_point(&rows, &["烤玉米地".into()], &map).is_none());
+}
+
+#[test]
 fn map_spots_confirm_chapter_requires_two_distinct_catalog_spots() {
     let map = oc3_sample_map();
     // Bright OC3 skyscraper capture (`oc3_pan.png`) shows 5 canonical spots at 0.9998+.
@@ -701,30 +962,35 @@ fn map_spots_confirm_chapter_requires_two_distinct_catalog_spots() {
         fragment("市中心"),
         fragment("高扬购物中心"),
     ];
-    assert!(map_spots_confirm_chapter(&bright_spots, &map.spots));
+    assert!(map_spots_confirm_chapter(&bright_spots, &map.spots, &[]));
 
     // Single spot, duplicate identical spot, placeholder `???`, or low confidence must not confirm.
     assert!(!map_spots_confirm_chapter(
         &[fragment("哈利法塔")],
-        &map.spots
+        &map.spots,
+        &[]
     ));
     assert!(!map_spots_confirm_chapter(
         &[fragment("哈利法塔"), fragment("哈利法塔")],
-        &map.spots
+        &map.spots,
+        &[]
     ));
     assert!(!map_spots_confirm_chapter(
         &[fragment("？？？"), fragment("千年城游乐园")],
-        &map.spots
+        &map.spots,
+        &[]
     ));
     let mut low_conf = fragment("商务区");
     low_conf.ocr_confidence = 0.85;
     assert!(!map_spots_confirm_chapter(
         &[fragment("哈利法塔"), low_conf],
-        &map.spots
+        &map.spots,
+        &[]
     ));
     assert!(!map_spots_confirm_chapter(
         &[fragment("暴食区"), fragment("怠惰区")],
-        &map.spots
+        &map.spots,
+        &[]
     ));
 }
 
@@ -791,6 +1057,7 @@ fn bright_background_washed_header_still_confirms_map_in_listing_route_and_pan()
     let mut rereads = 0;
     let cached = verify_map_after_pan(
         &map,
+        &[],
         || {
             Ok((
                 vec![washed_header.clone()],
@@ -1830,7 +2097,7 @@ mod prop_tests {
                 .take(visible_count)
                 .map(|name| fragment(name))
                 .collect();
-            prop_assert_eq!(map_spots_confirm_chapter(&rows, &map.spots), visible_count >= 2);
+            prop_assert_eq!(map_spots_confirm_chapter(&rows, &map.spots, &[]), visible_count >= 2);
         }
 
         /// P2 (14-chapter LB1..OC4 identity mutual exclusion):
@@ -2680,7 +2947,8 @@ fn menu_obscures_tunguska_badge_until_the_third_row_scrolls_up() {
 }
 
 #[test]
-fn short_location_requires_unique_whole_plaque_on_a_confirmed_listing() {
+fn short_location_requires_a_unique_name_on_a_confirmed_listing() {
+    let close = Point::new(0.05, 0.06);
     use super::runtime::verify_open_listing;
     let mut map = target_map();
     map.spots = vec![MapSpot {
@@ -2703,12 +2971,12 @@ fn short_location_requires_unique_whole_plaque_on_a_confirmed_listing() {
             &map,
             name,
             &names,
-            || {
+            |_| {
                 observations += 1;
                 Ok(match observations {
                     1 => None,
-                    2 => Some(vec![at(name, 0.81)]),
-                    _ => Some(vec![at(name, 0.82)]),
+                    2 => Some((close, vec![at(name, 0.81)])),
+                    _ => Some((close, vec![at(name, 0.82)])),
                 })
             },
             || {
@@ -2717,9 +2985,9 @@ fn short_location_requires_unique_whole_plaque_on_a_confirmed_listing() {
             },
         )
         .unwrap();
-        assert!(found);
+        assert_eq!(found, OpenListingOutcome::Matched);
         assert_eq!((observations, waits), (3, 2));
-        assert!(spot_point(&[at(name, 0.89)], &names).is_none());
+        assert!(spot_point(&[at(name, 0.81)], &names, &map).is_none());
         let header = [fragment("三位一体·梅塔特洛尼俄斯")];
         let close = [fragment("关闭")];
         assert!(matches!(
@@ -2741,7 +3009,6 @@ fn short_location_requires_unique_whole_plaque_on_a_confirmed_listing() {
     for (name, rows) in [
         ("自家", vec![at("自家附近", 0.99)]),
         ("自家", vec![at("自家", 0.85), at("学校", 0.98)]),
-        ("自家", vec![at("自家", 0.83), at("自家", 0.97)]),
         ("学校", vec![at("学校", 0.819)]),
         ("旧校舍", vec![at("旧校舍", 0.89)]),
     ] {
@@ -2750,9 +3017,9 @@ fn short_location_requires_unique_whole_plaque_on_a_confirmed_listing() {
             &map,
             name,
             &[name.to_owned()],
-            || {
+            |_| {
                 frames += 1;
-                Ok(Some(rows.clone()))
+                Ok(Some((close, rows.clone())))
             },
             || Ok(())
         )
@@ -2763,8 +3030,702 @@ fn short_location_requires_unique_whole_plaque_on_a_confirmed_listing() {
         &map,
         "学校",
         &["学校".into()],
-        || Ok(None),
+        |_| Ok(None),
         || Err("已停止".into())
     )
     .is_err());
+}
+
+#[test]
+fn split_plaque_requires_adjacent_confident_fragments_and_one_known_spot() {
+    use super::readings::listing_spot_matches;
+    let mut map = target_map();
+    map.spots.push(MapSpot {
+        id: 1,
+        name: "雅嘎·莫斯科".into(),
+        aliases: vec![],
+        x: 0.,
+        y: 0.,
+        quests: vec![],
+    });
+    let names = ["雅嘎·瑟乔夫卡".to_owned()];
+    let part = |text, x, y, confidence| OcrFragment {
+        region: NormRect {
+            x,
+            y,
+            w: 0.08,
+            h: 0.04,
+        },
+        ocr_confidence: confidence,
+        ..fragment(text)
+    };
+    let read = |rows: &[OcrFragment]| listing_spot_matches(rows, &map, &names);
+    for x in [0.17, 0.21] {
+        assert_eq!(
+            read(&[
+                part("瑟乔夫卡", x, 0.41, 0.85),
+                part("雅嘎", 0.10, 0.40, 0.91),
+            ]),
+            Some(true)
+        );
+    }
+    for (x, y, confidence) in [
+        (0.25, 0.4, 0.99),
+        (0.15, 0.4, 0.99),
+        (0.20, 0.43, 0.99),
+        (0.20, 0.4, 0.84),
+    ] {
+        assert_eq!(
+            read(&[
+                part("雅嘎", 0.10, 0.4, 0.99),
+                part("瑟乔夫卡", x, y, confidence),
+            ]),
+            None
+        );
+    }
+    let mut rows = vec![
+        part("雅嘎", 0.10, 0.60, 0.99),
+        part("莫斯科", 0.20, 0.60, 0.99),
+    ];
+    assert_eq!(read(&rows), Some(false));
+    rows.extend([
+        part("雅嘎", 0.10, 0.4, 0.99),
+        part("瑟乔夫卡", 0.20, 0.4, 0.99),
+    ]);
+    assert_eq!(read(&rows), None);
+
+    let mixed = [
+        part("雅嘎·瑟乔夫卡", 0.08, 0.4, 0.99),
+        part("雅嘎", 0.10, 0.6, 0.99),
+        part("·", 0.18, 0.6, 0.21),
+        part("莫斯科", 0.27, 0.6, 0.99),
+    ];
+    assert_eq!(read(&mixed[1..]), Some(false));
+    assert!(matches!(
+        super::readings::listing_plaque(&mixed, &map, &names),
+        super::readings::ListingPlaque::Ambiguous
+    ));
+}
+
+#[test]
+fn listing_deduplicates_the_same_plaque_and_stops_at_the_first_readable_crop() {
+    use super::readings::{listing_plaque, ListingPlaque};
+    use super::runtime::read_listing_plaque;
+    let mut map = oc3_sample_map();
+    map.spots[0].name = "风穴冰窟".into();
+    let names = ["锚点".to_owned()];
+    let foreground = fragment("锚点");
+    let mut background = foreground.clone();
+    background.region.y = 0.59;
+    assert_eq!(
+        listing_plaque(&[foreground.clone(), background], &map, &names),
+        ListingPlaque::Unique(true)
+    );
+    assert_eq!(
+        listing_plaque(&[foreground.clone(), fragment("风穴冰窟")], &map, &names),
+        ListingPlaque::Ambiguous
+    );
+    let core = [0.14, 0.63, 0.27, 0.10];
+    let normal = [0.11, 0.565, 0.33, 0.215];
+    for expected in [vec![core], vec![core, normal]] {
+        let mut areas = vec![];
+        let rows = read_listing_plaque(&map, &names, true, |area| {
+            areas.push(area);
+            Ok(if areas.len() == expected.len() {
+                vec![foreground.clone()]
+            } else {
+                vec![]
+            })
+        })
+        .unwrap();
+        assert_eq!(areas, expected);
+        assert_eq!(
+            listing_plaque(&rows, &map, &names),
+            ListingPlaque::Unique(true)
+        );
+    }
+}
+
+#[test]
+fn wrong_icon_drawer_closes_once_before_one_verified_label_tap() {
+    use super::runtime::{open_spot_at, verify_open_listing};
+    let mut map = oc3_sample_map();
+    map.spots[0].name = "风穴冰窟".into();
+    let target = Point::new(0.45, 0.56);
+    let close = Point::new(0.07, 0.05);
+    for (button, second) in [
+        ("返回", "锚点"),
+        ("返回", "风穴冰窟"),
+        ("返回", ""),
+        ("关闭", "锚点"),
+    ] {
+        let mut taps = vec![];
+        let result = open_spot_at(
+            &mut taps,
+            "锚点",
+            target,
+            |taps, point| {
+                taps.push(point);
+                let plaque = if point == target {
+                    second
+                } else {
+                    "风穴冰窟"
+                };
+                verify_open_listing(
+                    &map,
+                    "锚点",
+                    &["锚点".into()],
+                    |_| Ok(Some((close, vec![fragment(plaque)]))),
+                    || Ok(()),
+                )
+            },
+            |taps, point| {
+                taps.push(point);
+                Ok(vec![fragment(button)])
+            },
+        );
+        let mut expected = vec![spot_tap_point(target), close];
+        if button == "返回" {
+            expected.push(target);
+        }
+        assert_eq!(taps, expected);
+        if button == "返回" && second == "锚点" {
+            assert!(result.unwrap());
+        } else {
+            assert_eq!(
+                result.unwrap_err().into_message(),
+                "未能核对「锚点」的关卡列表，请查看模拟器"
+            );
+        }
+    }
+    for unsafe_target in [Point::new(0.12, 0.88), Point::new(0.50, 0.12)] {
+        assert!(open_spot_at(
+            &mut (),
+            "锚点",
+            unsafe_target,
+            |_, _| Ok(OpenListingOutcome::WrongSpot(close)),
+            |_, _| panic!("unsafe fallback"),
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn only_last_confirmed_drawer_read_can_widen_the_plaque_area() {
+    use super::runtime::{read_listing_plaque, verify_open_listing};
+    let mut map = target_map();
+    map.spots.push(MapSpot {
+        id: 2,
+        name: "其他地点".into(),
+        aliases: vec![],
+        x: 0.,
+        y: 0.,
+        quests: vec![],
+    });
+    let name = "雅嘎·瑟乔夫卡";
+    let names = [name.to_string()];
+    for ambiguous in [false, true] {
+        let mut areas = Vec::new();
+        let result = verify_open_listing(
+            &map,
+            name,
+            &names,
+            |last| {
+                read_listing_plaque(&map, &names, last, |area| {
+                    areas.push(area);
+                    if area == [0.04, 0.24, 0.44, 0.60] {
+                        let mut hits = vec![fragment(name)];
+                        if ambiguous {
+                            hits.push(fragment("其他地点"));
+                        }
+                        return Ok(hits);
+                    }
+                    Ok(vec![])
+                })
+                .map(|rows| Some((Point::new(0.05, 0.06), rows)))
+            },
+            || Ok(()),
+        );
+        assert_eq!(areas.len(), 7);
+        assert_eq!(
+            areas[..6],
+            [[0.14, 0.63, 0.27, 0.10], [0.11, 0.565, 0.33, 0.215]].repeat(3)
+        );
+        assert_eq!(areas[6], [0.04, 0.24, 0.44, 0.60]);
+        if ambiguous {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap(), OpenListingOutcome::Matched);
+        }
+    }
+    for narrow in [
+        vec![fragment("其他地点")],
+        vec![fragment(name), fragment("其他地点")],
+    ] {
+        let mut reads = 0;
+        read_listing_plaque(&map, &names, true, |_| {
+            reads += 1;
+            Ok(narrow.clone())
+        })
+        .unwrap();
+        assert_eq!(reads, 1);
+    }
+    assert_eq!(
+        verify_open_listing(&map, name, &names, |_| Ok(None), || Ok(())).unwrap(),
+        OpenListingOutcome::NotOpened
+    );
+}
+
+#[test]
+fn already_open_listing_checks_wide_plaque_only_on_last_wait_before_closing() {
+    let map = target_map();
+    let names = ["雅嘎·瑟乔夫卡".to_string()];
+    let header = [fragment(&map.long_name)];
+    let close = [fragment("关闭")];
+    let mut route = ListingRoute::default();
+    for attempt in 0..3 {
+        let mut areas = Vec::new();
+        let rows = route
+            .read_plaque(&map, &names, |area| {
+                areas.push(area);
+                if area == [0.04, 0.24, 0.44, 0.60] {
+                    Ok(vec![fragment(&names[0])])
+                } else {
+                    Ok(vec![])
+                }
+            })
+            .unwrap();
+        let action = route
+            .next(&header, &close, &rows, &[], &map, &names)
+            .unwrap();
+        if attempt < 2 {
+            assert_eq!(areas.len(), 2);
+            assert!(matches!(action, ListingAction::Wait));
+        } else {
+            assert_eq!(areas.len(), 3);
+            assert!(matches!(action, ListingAction::Read));
+        }
+        assert!(!route.closing);
+    }
+}
+
+#[test]
+fn free_card_requires_one_confident_canonical_title() {
+    use super::runtime::free_card_title;
+    let mut rows = [fragment("关卡II"), fragment("关卡Ⅲ"), fragment("关卡III")];
+    rows[1].ocr_confidence = 0.90;
+    rows[2].ocr_confidence = 0.89;
+    assert_eq!(free_card_title(&rows, "关卡III").unwrap(), Some(1));
+    rows[2].ocr_confidence = 0.90;
+    assert!(free_card_title(&rows, "关卡III")
+        .unwrap_err()
+        .contains("不唯一"));
+    assert_eq!(free_card_title(&rows, "关卡IV").unwrap(), None);
+}
+
+fn probed_free_quest() -> ChapterQuestObservation {
+    ChapterQuestObservation {
+        quest_id: 1,
+        title: "原关卡".into(),
+        spot: "原地点".into(),
+        ap: Some(0),
+        progress: Some(1),
+        total: Some(3),
+        reward_claimed: Some(false),
+        first_clear_crystal: Some(true),
+        evidence: String::new(),
+    }
+}
+
+fn measured_card(
+    live: ChapterQuestObservation,
+    previous: Point,
+    point: Result<Point, String>,
+    expected_ap: u32,
+) -> super::runtime::LiveCardCheck {
+    use super::runtime::{same_ap_card, same_zero_ap_card, LiveCardCheck};
+    let measurement = point.map(|point| {
+        let row = Some((point, live.ap));
+        let settled = if expected_ap == 0 {
+            same_zero_ap_card(previous, row)
+        } else {
+            same_ap_card(previous, expected_ap, row)
+        };
+        (point, settled)
+    });
+    LiveCardCheck { live, measurement }
+}
+
+#[test]
+fn live_entry_uses_latest_verified_center_after_the_drawer_settles() {
+    use super::runtime::verify_probed_card;
+    let probe = Point::new(0.78, 0.45);
+    for ap in [0, 21] {
+        let mut view = probed_free_quest();
+        view.ap = Some(ap);
+        for frames in [
+            vec![Point::new(0.775, 0.453)],
+            vec![Point::new(0.68, 0.48), Point::new(0.684, 0.476)],
+            vec![
+                Point::new(0.74, 0.45),
+                Point::new(0.71, 0.47),
+                Point::new(0.708, 0.475),
+            ],
+        ] {
+            let mut reads = 0;
+            let mut waits = 0;
+            let point = verify_probed_card(
+                &view,
+                probe,
+                ap,
+                |_, previous| {
+                    let point = frames[reads];
+                    reads += 1;
+                    Ok(measured_card(view.clone(), previous, Ok(point), ap))
+                },
+                || {
+                    waits += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(point, *frames.last().unwrap());
+            assert_eq!((reads, waits), (frames.len(), frames.len() - 1));
+        }
+    }
+}
+
+#[test]
+fn live_entry_rejects_unsettled_or_out_of_bounds_drawer_even_on_matching_ap() {
+    use super::runtime::verify_probed_card;
+    let view = probed_free_quest();
+    let probe = Point::new(0.74, 0.45);
+    for frames in [
+        [
+            Point::new(0.71, 0.45),
+            Point::new(0.68, 0.45),
+            Point::new(0.65, 0.45),
+        ],
+        // Moving back to the probe is not evidence of two stationary frames.
+        [Point::new(0.68, 0.45), probe, Point::new(0.71, 0.45)],
+        [Point::new(0.74, 0.486); 3],
+        [Point::new(0.619, 0.45); 3],
+        // Tiny final motion must not bypass the original probe's row limit.
+        [
+            Point::new(0.74, 0.484),
+            Point::new(0.74, 0.487),
+            Point::new(0.74, 0.487),
+        ],
+    ] {
+        let mut frames = frames.into_iter();
+        let error = verify_probed_card(
+            &view,
+            probe,
+            0,
+            |_, previous| {
+                Ok(measured_card(
+                    view.clone(),
+                    previous,
+                    Ok(frames.next().unwrap()),
+                    0,
+                ))
+            },
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert!(error.contains("当前关卡列表或 AP 已变化"));
+    }
+}
+
+#[test]
+fn live_entry_stops_immediately_on_unsafe_evidence_while_settling() {
+    use super::runtime::verify_probed_card;
+    use crate::commands::automation::cn_daily::ApReading;
+    let view = probed_free_quest();
+    for (danger, reason) in [
+        ("price", "22 AP"),
+        ("conflict", "AP 读数冲突"),
+        ("claimed", "已领取"),
+        ("missing_ap", "未确认 0 AP"),
+        ("reward", "首通圣晶石"),
+        ("crystal", "首通圣晶石"),
+        ("progress", "列表或 AP 已变化"),
+        ("total", "列表或 AP 已变化"),
+        ("title", "标题"),
+    ] {
+        let (mut reads, mut waits) = (0, 0);
+        let error = verify_probed_card(
+            &view,
+            Point::new(0.78, 0.45),
+            0,
+            |guard, previous| {
+                reads += 1;
+                let mut live = view.clone();
+                let mut point = Ok(Point::new(0.71, 0.47));
+                if reads == 2 {
+                    match danger {
+                        "price" => guard.record(&ApReading::Unique(22), Some(false))?,
+                        "conflict" => guard.record(&ApReading::Conflict, Some(false))?,
+                        "claimed" => guard.record(&ApReading::Unique(0), Some(true))?,
+                        "missing_ap" => live.ap = None,
+                        "reward" => live.reward_claimed = None,
+                        "crystal" => live.first_clear_crystal = Some(false),
+                        "progress" => live.progress = Some(2),
+                        "total" => live.total = Some(4),
+                        "title" => point = Err("未能核对自由关标题".into()),
+                        _ => unreachable!(),
+                    }
+                }
+                Ok(measured_card(live, previous, point, 0))
+            },
+            || {
+                waits += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains(reason), "{danger}: {error}");
+        assert_eq!((reads, waits), (2, 1), "{danger}");
+    }
+}
+
+#[test]
+fn live_entry_retries_only_read_failures_and_layout_or_progress_jitter() {
+    use super::runtime::{check_resource_modal, verify_probed_card};
+    use crate::commands::automation::cn_nav::{CnDangerKind, CnModalDecision};
+    let view = probed_free_quest();
+    let probe = Point::new(0.72, 0.45);
+    for jitter in [
+        "ocr",
+        "layout",
+        "progress",
+        "total",
+        "missing_ap",
+        "persistent",
+    ] {
+        let (mut attempts, mut waits) = (0, 0);
+        let result = verify_probed_card(
+            &view,
+            probe,
+            0,
+            |_, previous| {
+                attempts += 1;
+                let mut live = view.clone();
+                let mut point = Ok(probe);
+                match jitter {
+                    "layout" => {
+                        point = Ok(Point::new(if attempts == 1 { 0.78 } else { 0.74 }, probe.y))
+                    }
+                    "ocr" if attempts < 3 => point = Err("无法核对标题".into()),
+                    "progress" if attempts < 3 => live.progress = Some(0),
+                    "total" if attempts < 3 => live.total = Some(4),
+                    "missing_ap" if attempts < 3 => live.ap = None,
+                    "persistent" => live.ap = None,
+                    _ => {}
+                }
+                Ok(measured_card(live, previous, point, 0))
+            },
+            || {
+                waits += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(result.is_ok(), jitter != "persistent");
+        assert_eq!((attempts, waits), (3, 2));
+    }
+
+    for danger in ["modal", "price", "claimed", "claimed_during_ocr_failure"] {
+        let mut reads = 0;
+        let result = verify_probed_card(
+            &view,
+            probe,
+            0,
+            |_, previous| {
+                reads += 1;
+                let mut live = view.clone();
+                match danger {
+                    "modal" => check_resource_modal(CnModalDecision::PauseDanger {
+                        kind: CnDangerKind::ApRecovery,
+                        reason: "行动力回复".into(),
+                    })?,
+                    "price" => live.ap = Some(21),
+                    _ => live.reward_claimed = Some(true),
+                }
+                let point = if danger == "claimed_during_ocr_failure" {
+                    Err("数字识别失败".into())
+                } else {
+                    Ok(probe)
+                };
+                Ok(measured_card(live, previous, point, 0))
+            },
+            || panic!("must stop on confirmed danger"),
+        );
+        assert!(result.is_err());
+        assert_eq!(reads, 1);
+    }
+}
+
+#[test]
+fn live_entry_never_retries_or_taps_after_conflicting_ap() {
+    use super::runtime::verify_probed_card;
+    use crate::commands::automation::cn_daily::{merge_free_quest_ap, ApReading};
+    use crate::commands::automation::cn_nav::observe_with_recovery_core;
+    use std::cell::Cell;
+    let view = ChapterQuestObservation {
+        quest_id: 1,
+        title: "原关卡".into(),
+        spot: "原地点".into(),
+        ap: Some(0),
+        progress: Some(1),
+        total: Some(3),
+        reward_claimed: Some(false),
+        first_clear_crystal: Some(true),
+        evidence: String::new(),
+    };
+    for sidecar in [
+        ApReading::from_sidecar(Some(0), true, vec![]),
+        ApReading::from_sidecar(Some(22), false, vec![22]),
+        ApReading::from_sidecar(None, false, vec![22]),
+    ] {
+        for unfreeze_fails in [false, true] {
+            let healthy = Cell::new(true);
+            let (mut reads, mut restarts, mut waits, mut taps) = (0, 0, 0, 0);
+            let result = verify_probed_card(
+                &view,
+                Point::new(0.72, 0.45),
+                0,
+                |guard, previous| {
+                    observe_with_recovery_core(
+                        || healthy.get(),
+                        || {
+                            restarts += 1;
+                            healthy.set(true);
+                            Ok(true)
+                        },
+                        |complete| guard.check(complete),
+                        || {
+                            reads += 1;
+                            let ap = if reads == 1 {
+                                merge_free_quest_ap(ApReading::Unique(0), sidecar.clone())
+                            } else {
+                                ApReading::Unique(0)
+                            };
+                            let decision = guard.record(&ap, Some(false));
+                            if unfreeze_fails && reads == 1 {
+                                healthy.set(false);
+                                return Err("冻结帧释放失败".into());
+                            }
+                            decision?;
+                            let mut live = view.clone();
+                            live.ap = ap.confirmed();
+                            Ok(measured_card(live, previous, Ok(Point::new(0.72, 0.45)), 0))
+                        },
+                    )
+                },
+                || {
+                    waits += 1;
+                    Ok(())
+                },
+            )
+            .map(|_| taps += 1);
+            assert!(result.unwrap_err().contains("AP 读数冲突"));
+            assert_eq!((reads, restarts, waits, taps), (1, 0, 0, 0));
+            assert_eq!(healthy.get(), !unfreeze_fails);
+        }
+    }
+}
+
+#[test]
+fn confirmed_free_card_rejections_survive_unfreeze_failure_without_recovery_or_clicks() {
+    use super::runtime::{verify_probed_card, FreeCardGuard, LiveCardCheck};
+    use crate::commands::automation::cn_daily::ApReading;
+    use crate::commands::automation::cn_nav::observe_with_recovery_core;
+    use std::cell::Cell;
+
+    let view = ChapterQuestObservation {
+        quest_id: 1,
+        title: "原关卡".into(),
+        spot: "原地点".into(),
+        ap: Some(0),
+        progress: Some(1),
+        total: Some(3),
+        reward_claimed: Some(false),
+        first_clear_crystal: Some(true),
+        evidence: String::new(),
+    };
+    for (reading, claimed, reason) in [
+        (ApReading::Conflict, false, "AP 读数冲突"),
+        (ApReading::Unique(22), false, "22 AP"),
+        (ApReading::Unique(0), true, "已领取"),
+    ] {
+        for recovery_would_fail in [false, true] {
+            for stage in ["probe", "direct_entry", "recheck"] {
+                let (mut reads, mut restarts, mut waits, mut clicks) = (0, 0, 0, 0);
+                let healthy = Cell::new(true);
+                let mut observe = |guard: &FreeCardGuard| {
+                    observe_with_recovery_core(
+                        || healthy.get(),
+                        || {
+                            restarts += 1;
+                            if recovery_would_fail {
+                                return Err("无法重启".into());
+                            }
+                            healthy.set(true);
+                            Ok(true)
+                        },
+                        |complete| guard.check(complete),
+                        || {
+                            reads += 1;
+                            if reads == 1 {
+                                // read_frozen loses both Ok and Err on a failed release.
+                                let _result = guard.record(&reading, Some(claimed));
+                                healthy.set(false);
+                                return Err("冻结帧释放失败".into());
+                            }
+                            guard.record(&ApReading::Unique(0), Some(false))?;
+                            Ok(LiveCardCheck {
+                                live: view.clone(),
+                                measurement: Ok((Point::new(0.72, 0.45), true)),
+                            })
+                        },
+                    )
+                };
+                let result = match stage {
+                    "probe" => observe(&FreeCardGuard::new(None)).map(|_| ()),
+                    "direct_entry" => observe(&FreeCardGuard::new(Some(0))).map(|_| ()),
+                    _ => verify_probed_card(
+                        &view,
+                        Point::new(0.72, 0.45),
+                        0,
+                        |guard, _| observe(guard),
+                        || {
+                            waits += 1;
+                            Ok(())
+                        },
+                    )
+                    .map(|_| ()),
+                }
+                .map(|()| clicks += 1);
+                assert!(result.unwrap_err().contains(reason), "{stage}");
+                assert_eq!((reads, restarts, waits, clicks), (1, 0, 0, 0), "{stage}");
+            }
+        }
+    }
+}
+
+#[test]
+fn intact_probe_preserves_claimed_or_paid_evidence_for_queue_accounting() {
+    use super::runtime::FreeCardGuard;
+    use crate::commands::automation::cn_daily::ApReading;
+    for (ap, claimed) in [(22, false), (0, true)] {
+        let guard = FreeCardGuard::new(None);
+        guard.record(&ApReading::Unique(ap), Some(claimed)).unwrap();
+        assert!(guard.check(true).is_ok());
+        assert!(guard.check(false).is_err());
+    }
+    let authorized = FreeCardGuard::new(Some(22));
+    authorized
+        .record(&ApReading::Unique(22), Some(false))
+        .unwrap();
+    assert!(authorized.check(false).is_ok());
 }

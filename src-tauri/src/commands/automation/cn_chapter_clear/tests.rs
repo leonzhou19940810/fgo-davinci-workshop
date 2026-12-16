@@ -37,6 +37,7 @@ struct Simulation {
     cancelled: bool,
     cancel_at_entry: bool,
     fail_battle: bool,
+    skip_first_check: bool,
     failed_settlement: Option<u32>,
     fatal_diagnosis_after: Option<u32>,
     stop_after: bool,
@@ -44,6 +45,7 @@ struct Simulation {
     disconnect_after_win: bool,
     entered_ap: Option<u32>,
     configs: Vec<serde_json::Value>,
+    skipped_checks: Vec<bool>,
 }
 impl Simulation {
     fn new(count: u32) -> Self {
@@ -105,6 +107,7 @@ impl Simulation {
             cancelled: false,
             cancel_at_entry: false,
             fail_battle: false,
+            skip_first_check: false,
             failed_settlement: None,
             fatal_diagnosis_after: None,
             stop_after: false,
@@ -112,6 +115,7 @@ impl Simulation {
             disconnect_after_win: false,
             entered_ap: None,
             configs: Vec::new(),
+            skipped_checks: Vec::new(),
         }
     }
     fn observation(&self, id: u32) -> ChapterQuestObservation {
@@ -236,6 +240,7 @@ impl Port for Simulation {
         assert!(!config.use_storm_pod);
         assert!(config.ap_recovery_items.is_empty());
         assert!(config.chapter_clear);
+        self.skipped_checks.push(config.skip_team_verification);
         self.configs.push(serde_json::to_value(&config).unwrap());
         self.battle_calls += 1;
         if !self.fail_battle && !self.no_progress {
@@ -256,6 +261,7 @@ impl Port for Simulation {
             return Err("模拟结算返回前断线".into());
         }
         Ok(BattleOutcome {
+            team_verification_skipped: self.skip_first_check && self.battle_calls == 1,
             returned_to_map: false,
             reached_settlement: self.failed_settlement.is_some(),
             attempt_id: attempt,
@@ -266,6 +272,49 @@ impl Port for Simulation {
             error_message: None,
         })
     }
+}
+
+#[test]
+fn saved_team_verification_decision_round_trips_independently_of_battle_config() {
+    let mut saved = Simulation::new(1).saved;
+    saved.skip_team_verification = true;
+    saved.config.skip_team_verification = true;
+    let restored: Saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert!(restored.skip_team_verification);
+    assert!(!restored.config.skip_team_verification);
+}
+
+#[tokio::test]
+async fn skipping_team_check_survives_battles_and_resume_but_not_a_new_workflow() {
+    let mut sim = Simulation::new(2);
+    sim.skip_first_check = true;
+    sim.stop_after = true;
+    sim.execute().await;
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+    assert_eq!(sim.skipped_checks, [false]);
+    sim.reload();
+    assert!(sim.saved.skip_team_verification);
+    sim.stop_after = false;
+    sim.resume();
+    sim.execute().await;
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+    assert_eq!(sim.skipped_checks, [false, true, true, true, true]);
+
+    let mut fresh = Simulation::new(1);
+    assert!(!fresh.saved.skip_team_verification);
+    fresh.execute().await;
+    assert_eq!(fresh.skipped_checks, [false, false]);
+}
+
+#[tokio::test]
+async fn failed_first_battle_still_remembers_skipped_team_check() {
+    let mut sim = Simulation::new(1);
+    sim.skip_first_check = true;
+    sim.fail_battle = true;
+    sim.execute().await;
+    sim.reload();
+    assert!(sim.saved.skip_team_verification);
+    assert_eq!(sim.saved.workflow.battle_runs, 0);
 }
 
 #[test]
@@ -923,6 +972,7 @@ fn duplicate_and_stale_completion_cannot_advance_the_queue() {
     sim.saved.workflow.current_quest_id = Some(93040401);
     sim.saved.attempt_id = Some("attempt-a".into());
     let mut outcome = BattleOutcome {
+        team_verification_skipped: false,
         returned_to_map: false,
         reached_settlement: false,
         attempt_id: "old-attempt".into(),
@@ -1012,6 +1062,8 @@ mod story_mode_tests {
         map_action: Option<crate::screen::StoryMapAction>,
         relocated_headers: Vec<String>,
         observed_route_free_support: Vec<bool>,
+        skip_first_check: bool,
+        skipped_checks: Vec<bool>,
         observed_battle_free_support: Vec<bool>,
     }
 
@@ -1058,6 +1110,8 @@ mod story_mode_tests {
                 map_action: None,
                 relocated_headers: Vec::new(),
                 observed_route_free_support: Vec::new(),
+                skip_first_check: false,
+                skipped_checks: Vec::new(),
                 observed_battle_free_support: Vec::new(),
             }
         }
@@ -1299,11 +1353,13 @@ mod story_mode_tests {
             assert!(config.ap_recovery_items.is_empty());
             assert!(config.chapter_clear);
             assert!(config.story_clear);
+            self.skipped_checks.push(config.skip_team_verification);
             self.observed_battle_free_support
                 .push(config.story_free_prebattle_support);
             self.last_battle_config = Some(config);
             self.battle_calls += 1;
             Ok(BattleOutcome {
+                team_verification_skipped: self.skip_first_check && self.battle_calls == 1,
                 returned_to_map: false,
                 reached_settlement: false,
                 attempt_id: attempt,
@@ -1657,10 +1713,13 @@ mod story_mode_tests {
             // 第1节 phase 1: pure story (false); 第2节 phase 1: battle (true), phase 2: battle (true)
             vec![false, true, true],
         );
+        sim.skip_first_check = true;
         drive_story_list(&mut sim).await.unwrap();
         assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
         assert_eq!(sim.saved.workflow.mode, ChapterClearMode::StoryList);
         assert_eq!(sim.saved.workflow.completed_quests, 2);
+        assert!(sim.saved.skip_team_verification);
+        assert_eq!(sim.skipped_checks, [false, true]);
         assert_eq!(sim.battle_calls, 2);
         assert_eq!(sim.taps, 3);
         // Once the initial list finishes, checks auto_locate_story_list once for a next map spot.
@@ -1801,6 +1860,8 @@ mod story_mode_tests {
         empty_after_first_phase: bool,
         located_ids: Vec<u32>,
         battle_calls: u32,
+        skip_first_check: bool,
+        skipped_checks: Vec<bool>,
         battle_project_ids: Vec<String>,
         override_configs: std::collections::BTreeMap<String, RunConfig>,
         taps: u32,
@@ -1907,6 +1968,8 @@ mod story_mode_tests {
                 empty_after_first_phase: false,
                 located_ids: Vec::new(),
                 battle_calls: 0,
+                skip_first_check: false,
+                skipped_checks: Vec::new(),
                 battle_project_ids: Vec::new(),
                 override_configs: std::collections::BTreeMap::new(),
                 taps: 0,
@@ -2058,9 +2121,11 @@ mod story_mode_tests {
             assert!(config.ap_recovery_items.is_empty());
             assert!(config.chapter_clear);
             assert!(config.story_clear);
+            self.skipped_checks.push(config.skip_team_verification);
             self.battle_project_ids.push(config.project_id.clone());
             self.battle_calls += 1;
             Ok(BattleOutcome {
+                team_verification_skipped: self.skip_first_check && self.battle_calls == 1,
                 returned_to_map: false,
                 reached_settlement: false,
                 attempt_id: attempt,
@@ -2090,6 +2155,7 @@ mod story_mode_tests {
         );
         // Q1 pure story, Q2 two battles, Q3 one battle.
         let mut sim = StoryChapterSim::new(spots, vec![false, true, true, true], None);
+        sim.skip_first_check = true;
         super::super::story_phase::drive_story_chapter(&mut sim)
             .await
             .unwrap();
@@ -2097,6 +2163,8 @@ mod story_mode_tests {
         assert_eq!(sim.saved.workflow.mode, ChapterClearMode::StoryChapter);
         assert_eq!(sim.saved.workflow.completed_quests, 3);
         assert_eq!(sim.saved.workflow.skipped_quests, 0);
+        assert!(sim.saved.skip_team_verification);
+        assert_eq!(sim.skipped_checks, [false, true, true]);
         assert_eq!(sim.battle_calls, 3);
         assert_eq!(sim.located_ids, vec![94071002, 94071003, 94071004]);
         assert_eq!((sim.ap, sim.quartz, sim.apples), (140, 50, 10));
@@ -3060,6 +3128,7 @@ mod free_queue_tests {
             let qid = self.saved.workflow.current_quest_id.unwrap();
             *self.progress.entry(qid).or_default() += 1;
             Ok(BattleOutcome {
+                team_verification_skipped: false,
                 returned_to_map: false,
                 reached_settlement: false,
                 attempt_id: attempt,

@@ -127,6 +127,280 @@ fn all_action_reference_shapes_lock_only_intended_slots() {
     assert!(validate_settings(&p, &settings(), &BTreeSet::from(["a".into()])).is_err());
 }
 #[test]
+fn normal_turn_leaves_czqxdf_slots_three_through_six_available() {
+    let mut p = project();
+    p.slots.swap(0, 2);
+    p.support_servant_id = Some(143); // 恩奇都
+    p.slots[1].owned_grand_mode = true;
+    let members: Vec<_> = p
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(index, slot)| {
+            json!({
+                "slotIndex": index, "memberId": slot.id, "isSupport": index == 0,
+                "servantId": slot.servant_id.or(p.support_servant_id)
+            })
+        })
+        .collect();
+    // Exercise the same serialized defaults as protected_slots.
+    let scenes: Vec<crate::models::BattleScene> = serde_json::from_value(json!([{
+        "id":"scene", "turns":[{
+            "id":"turn", "attackMode":"normal",
+            "attackPriority":[{"id":"np","card":"servant_1_np","isSupport":true}],
+            "criticalStrategy":{"memberPriority":members},
+            "advancedCardStrategy":{"customRules":[
+                {"id":"one","slots":members[2..5]}, {"id":"two","slots":members[5..]}
+            ]}
+        }]
+    }]))
+    .unwrap();
+    let protected = referenced_slots(&p, &serde_json::to_value(scenes).unwrap());
+    assert!(protected.is_empty(), "{protected:?}");
+    assert!(slot_lock_reason(&p, 0, &protected)
+        .unwrap()
+        .contains("助战"));
+    assert!(slot_lock_reason(&p, 1, &protected)
+        .unwrap()
+        .contains("冠位"));
+    for index in 2..6 {
+        assert_eq!(slot_lock_reason(&p, index, &protected), None);
+    }
+}
+
+#[test]
+fn only_active_attack_strategy_and_all_preparation_actions_lock_slots() {
+    let p = project();
+    let mut turn = json!({
+        "preparationActions":[{"servant":"servant_1"}],
+        "attackPriority":[{"card":"servant_2_np"}],
+        "criticalStrategy":{"memberPriority":[{"slotIndex":3}]},
+        "advancedCardStrategy":{"customRules":[{"slots":[{"memberId":"e"}]}]}
+    });
+    assert_eq!(
+        referenced_slots(&p, &turn),
+        BTreeSet::from(["a".into(), "b".into()])
+    );
+    for (mode, slot) in [("normal", "b"), ("critical", "d"), ("advanced", "e")] {
+        turn["attackMode"] = json!(mode);
+        assert_eq!(
+            referenced_slots(&p, &turn),
+            BTreeSet::from(["a".into(), slot.into()]),
+            "{mode}"
+        );
+    }
+    let legacy = json!({
+        "attackMode":"critical",
+        "preparationActions":[{"servantMemberId":"a"}],
+        "servantActions":[{"servant":"servant_2"}],
+        "equipmentActions":[{"orderChange":{"back":"servant_4"}}],
+        "commandSpellActions":[{"targetMemberId":"e"}]
+    });
+    assert_eq!(
+        referenced_slots(&p, &legacy),
+        BTreeSet::from(["a".into(), "b".into(), "d".into(), "e".into()])
+    );
+}
+
+#[test]
+fn critical_priority_locks_only_the_prefix_ahead_of_default_slot_order() {
+    let mut p = project();
+    p.slots.swap(2, 5);
+    for (order, locked) in [
+        (vec![], vec![]),
+        (vec![0, 1, 2], vec![]),
+        (vec![0, 1, 2, 3, 4, 5], vec![]),
+        (vec![1, 0, 2, 3, 4, 5], vec![1]),
+        (vec![4, 0, 1, 2, 3, 5], vec![4]),
+        (vec![2], vec![2]),
+        (vec![0, 2], vec![0, 2]),
+        (vec![4, 2, 0, 1], vec![4, 2]),
+        (vec![5, 0, 1], vec![]),
+    ] {
+        let items: Vec<_> = order.iter().map(|i| json!({"slotIndex":i})).collect();
+        let turn = json!({"attackMode":"critical","criticalStrategy":{"memberPriority":items}});
+        let expected = locked
+            .into_iter()
+            .map(|i: usize| p.slots[i].id.clone())
+            .collect();
+        assert_eq!(referenced_slots(&p, &turn), expected, "{order:?}");
+    }
+    let by_identity = json!({"attackMode":"critical","criticalStrategy":{"memberPriority":[
+        {"memberId":"e","slotIndex":0}, {"memberId":"a","slotIndex":4}
+    ]}});
+    assert_eq!(
+        referenced_slots(&p, &by_identity),
+        BTreeSet::from(["e".into()])
+    );
+    p.support_servant_id = Some(4);
+    let by_card_owner = json!({"attackMode":"critical","criticalStrategy":{"memberPriority":[
+        {"slotIndex":5,"servantId":4,"isSupport":true},
+        {"slotIndex":0,"servantId":4,"isSupport":false}
+    ]}});
+    assert_eq!(
+        referenced_slots(&p, &by_card_owner),
+        BTreeSet::from(["e".into()])
+    );
+}
+
+#[test]
+fn empty_attack_cards_ignore_leftover_identities() {
+    let turn = json!({"attackPriority":[
+        {"card":null,"memberId":"a","servantId":1},
+        {"card":"","memberId":"b","slotIndex":1},
+        {"card":"servant_4_np","memberId":"d"}
+    ]});
+    assert_eq!(
+        referenced_slots(&project(), &turn),
+        BTreeSet::from(["d".into()])
+    );
+}
+
+#[test]
+fn advanced_startup_actions_only_supply_a_missing_first_turn() {
+    let p = project();
+    let mut scene = json!({
+        "turns":[], "startupActions":[{"servantMemberId":"a"}],
+        "controlActions":[{"targetMemberId":"d"}], "mainOutput":{"memberId":"e"}
+    });
+    assert_eq!(
+        referenced_slots(&p, &scene),
+        BTreeSet::from(["a".into(), "d".into(), "e".into()])
+    );
+    scene["turns"] = json!([{"actions":[{"servantMemberId":"b"}]}]);
+    assert_eq!(
+        referenced_slots(&p, &scene),
+        BTreeSet::from(["b".into(), "d".into(), "e".into()])
+    );
+}
+
+fn project_with_grand_rule() -> Project {
+    let mut p = project();
+    p.advanced_mode = true;
+    p.grand_card_strategy = serde_json::from_value(json!({"customRules":[{
+        "id":"project", "slots":[
+            {"memberId":"a","servantId":1,"kind":"np"},
+            {"kind":"any","color":"any"}, {"kind":"any","color":"any"}
+        ]
+    }]}))
+    .unwrap();
+    p
+}
+
+#[test]
+fn inherited_grand_rules_protect_members_even_with_other_turn_overrides() {
+    let p = project_with_grand_rule();
+    for scenes in [
+        json!([{"id":"wave","turns":[{"id":"one","grandCardStrategy":{}},{"id":"two"}]}]),
+        json!([{"id":"wave","turns":[{"id":"one","grandCardStrategy":null}]}]),
+        json!([{"id":"first","turns":[{"id":"one","grandCardStrategy":{}}]},
+               {"id":"legacy","turns":[]}]),
+    ] {
+        let scenes: Vec<crate::models::AdvancedBattleScene> =
+            serde_json::from_value(scenes).unwrap();
+        let protected = referenced_slots(&p, &serde_json::to_value(scenes).unwrap());
+        assert_eq!(protected, BTreeSet::from(["a".into()]));
+        assert!(validate_settings(&p, &settings(), &protected).is_err());
+    }
+}
+
+#[test]
+fn explicit_grand_strategies_on_every_turn_replace_project_rules() {
+    let p = project_with_grand_rule();
+    let scenes = json!([{"id":"wave","turns":[
+        {"id":"one","grandCardStrategy":{}},
+        {"id":"two","grandCardStrategy":{"customRules":[{"id":"turn","slots":[
+            {"memberId":"b","servantId":2,"kind":"np"},
+            {"kind":"any","color":"any"}, {"kind":"any","color":"any"}
+        ]}]}}
+    ]}]);
+    assert_eq!(referenced_slots(&p, &scenes), BTreeSet::from(["b".into()]));
+}
+
+#[test]
+fn only_advanced_mode_with_active_grand_inherits_project_rules_on_missing_waves() {
+    let mut p = project_with_grand_rule();
+    // Without active grand servants, missing waves fall back to ordinary card
+    // order (never project.grand_card_strategy).
+    assert!(referenced_slots(&p, &json!([])).is_empty());
+
+    // With an active grand servant, Wave 1 (empty scenes) AND overflow waves
+    // beyond configured scenes (e.g. Wave 2 when only Wave 1 is configured with
+    // explicit turn overrides) fall back to project.grand_card_strategy.
+    p.grand_servants = serde_json::from_value(json!([
+        {"memberId":"b","slotIndex":1,"servantId":2}
+    ]))
+    .unwrap();
+    assert_eq!(
+        referenced_slots(&p, &json!([])),
+        BTreeSet::from(["a".into()])
+    );
+    let one_wave_overridden = json!([{"id":"wave-1","turns":[
+        {"id":"one","grandCardStrategy":{}}
+    ]}]);
+    assert_eq!(
+        referenced_slots(&p, &one_wave_overridden),
+        BTreeSet::from(["a".into()])
+    );
+
+    // Ordinary mode ignores both grand_servants and project.grand_card_strategy.
+    p.advanced_mode = false;
+    assert!(referenced_slots(&p, &json!([])).is_empty());
+    assert!(referenced_slots(&p, &json!([{"turns":[{"attackMode":"normal"}]}])).is_empty());
+}
+
+#[test]
+fn legacy_rules_only_advanced_scene_does_not_lock_project_grand_strategy() {
+    let p = project_with_grand_rule();
+    let legacy_rules_only = json!([{
+        "id": "wave-1",
+        "turns": [],
+        "rules": [{
+            "id": "legacy-rule",
+            "npConditionGroups": [],
+            "commandConditionGroups": [],
+            "actions": [{
+                "type": "attack",
+                "id": "atk-1",
+                "card": "servant_2_np",
+                "memberId": "b",
+                "servantId": 2,
+                "isSupport": false
+            }]
+        }]
+    }]);
+    let scenes: Vec<crate::models::AdvancedBattleScene> =
+        serde_json::from_value(legacy_rules_only).unwrap();
+    // Only the legacy rule's member ("b") is locked; project-level rule ("a")
+    // is NOT executed on a legacy rules-only scene without active grand fallback.
+    assert_eq!(
+        referenced_slots(&p, &serde_json::to_value(scenes).unwrap()),
+        BTreeSet::from(["b".into()])
+    );
+}
+
+#[test]
+fn only_advanced_mode_uses_grand_roles_but_owned_grand_is_always_locked() {
+    let mut p = project();
+    p.slots[1].owned_grand_mode = true;
+    p.grand_servants = serde_json::from_value(json!([
+        {"memberId":"a","slotIndex":0,"servantId":1},
+        {"slotIndex":3,"servantId":3}
+    ]))
+    .unwrap();
+    let protected = BTreeSet::new();
+    for advanced in [false, true] {
+        p.advanced_mode = advanced;
+        assert!(slot_lock_reason(&p, 1, &protected)
+            .unwrap()
+            .contains("冠位"));
+        for index in [0, 3] {
+            assert_eq!(slot_lock_reason(&p, index, &protected).is_some(), advanced);
+        }
+    }
+}
+
+#[test]
 fn only_servant_changes_ce_support_and_settings_are_unchanged() {
     let p = project();
     let q = apply_plan(&p, &plan()).unwrap();
@@ -186,6 +460,21 @@ impl RotationGame for Fake {
         }
     }
 }
+#[test]
+fn ordinary_receipt_requires_a_candidate_allowed_by_both_task_and_saved_project() {
+    let mut saved = project();
+    saved.bond_rotation = Some(settings());
+    let task = crate::runner::RunConfig::from_project(&saved);
+    let validate = |saved: &Project| {
+        validate_planned_replacement(&project(), &plan(), &task, saved, &BTreeSet::new(), |_| {
+            panic!("listed candidates never use autofill")
+        })
+    };
+    validate(&saved).unwrap();
+    saved.bond_rotation.as_mut().unwrap().slots[0].candidates = vec![7];
+    assert!(validate(&saved).is_err());
+}
+
 #[test]
 fn interrupted_selection_readback_never_repeats_click() {
     let mut r = RotationRecord {
@@ -515,6 +804,33 @@ fn autofill_only_opens_unprotected_due_slots_and_keeps_legacy_defaults() {
 }
 
 #[test]
+fn ordinary_candidates_still_rotate_a_whitelisted_seat_below_fifteen() {
+    let p = project();
+    let settings = BondRotationSettings {
+        enabled: true,
+        slots: vec![BondRotationSlot {
+            slot_id: "b".into(),
+            candidates: vec![6, 7],
+        }],
+        ..Default::default()
+    };
+    let policy = crate::models::AutoDreamfireSettings {
+        enabled: true,
+        whitelist_servant_ids: vec![2],
+        ..Default::default()
+    };
+    let pick = |gauge: Option<&BondGauge>| {
+        selection_for_slot(&p, 1, &settings, Some(&policy), &BTreeSet::new(), gauge)
+    };
+    for gauge in [None, Some(&BondGauge { level: 10, cap: 10 })] {
+        assert_eq!(pick(gauge).unwrap(), Some(Selection::Listed(vec![6, 7])));
+    }
+    assert!(pick(Some(&BondGauge { level: 15, cap: 15 }))
+        .unwrap_err()
+        .contains("15 绊候补"));
+}
+
+#[test]
 fn only_an_authorized_fifteen_cap_can_hand_off_a_fixed_seat() {
     let p = project();
     let s = BondRotationSettings {
@@ -542,8 +858,15 @@ fn only_an_authorized_fifteen_cap_can_hand_off_a_fixed_seat() {
         )
     };
     let empty = BTreeSet::new();
+    let probe = |policy: &crate::models::AutoDreamfireSettings, protected: &BTreeSet<String>| {
+        selection_for_slot(&p, 1, &s, Some(policy), protected, None).unwrap()
+    };
+    let locked = BTreeSet::from(["b".to_owned()]);
+    assert_eq!(probe(&policy, &empty), None);
     assert!(pick(15, 15, &policy, &empty).unwrap_err().contains("候补"));
     policy.replacements = vec![1, 2, 16, 50];
+    assert_eq!(probe(&policy, &locked), None);
+    assert_eq!(probe(&policy, &empty), Some(Selection::Successor(vec![])));
     assert_eq!(pick(14, 15, &policy, &empty).unwrap(), None);
     assert_eq!(
         pick(15, 15, &policy, &empty).unwrap(),

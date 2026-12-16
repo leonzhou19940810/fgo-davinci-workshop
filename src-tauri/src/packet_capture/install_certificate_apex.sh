@@ -84,6 +84,11 @@ cleanup() {
 }
 mkdir -m 0700 "$staging"
 trap cleanup EXIT
+# A failed probe cannot confirm Disabled. Keep diagnostics off the ADB result channel.
+if ! selinux=$(getenforce 2>/dev/null) || test -z "$selinux"; then
+  selinux=Unknown
+  log -p w -t Mash 'getenforce 不可用或执行失败，SELinux 状态未知' >/dev/null 2>&1 || true
+fi
 for pid in $targets; do
   namespace "$pid" > "$staging/$pid.namespace"
   if has_certificate "/proc/$pid/root$trust_dir"; then continue; fi
@@ -100,8 +105,10 @@ for pid in $targets; do
   chown -R 0:0 "$stage"
   chmod 0755 "$stage"
   chmod 0644 "$stage/"*
-  if test "$(getenforce)" != Disabled; then
-    chcon -R u:object_r:system_file:s0 "$stage"
+  if test "$selinux" = Enforcing; then
+    chcon -R u:object_r:system_file:s0 "$stage" || fail '设置系统证书 SELinux 上下文失败'
+  elif test "$selinux" = Permissive; then
+    chcon -R u:object_r:system_file:s0 "$stage" 2>/dev/null || true
   fi
   pending="$pending $pid"
 done

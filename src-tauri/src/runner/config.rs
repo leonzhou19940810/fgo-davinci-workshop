@@ -181,6 +181,10 @@ pub struct RunConfig {
     pub(crate) scheduler_zero_spend: bool,
     #[serde(skip)]
     pub rank_up_quest: Option<RankUpQuestWorkflowConfig>,
+    /// Inherited by battles in the same chapter-clear workflow. Omit the
+    /// default to keep existing skill checkpoint digests unchanged.
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_team_verification: bool,
     /// Internal one-battle chapter workflow; cannot be enabled by incoming IPC.
     #[serde(skip)]
     pub(crate) chapter_clear: bool,
@@ -376,9 +380,19 @@ pub struct RunConfig {
 }
 
 impl RunConfig {
-    pub(crate) fn checks_bond_slots(&self) -> bool {
+    pub(crate) fn handles_post_battle_bond(&self) -> bool {
         self.bond_rotation.as_ref().is_some_and(|s| s.enabled)
-            || self.auto_dreamfire.as_ref().is_some_and(|p| p.enabled && !p.whitelist_servant_ids.is_empty())
+            || self
+                .auto_dreamfire
+                .as_ref()
+                .is_some_and(|p| p.enabled && !p.whitelist_servant_ids.is_empty())
+    }
+
+    pub(crate) fn rotates_bond_slots(&self) -> bool {
+        self.bond_rotation.as_ref().is_some_and(|s| s.enabled)
+            || self.auto_dreamfire.as_ref().is_some_and(|p| {
+                p.enabled && !p.whitelist_servant_ids.is_empty() && !p.replacements.is_empty()
+            })
     }
 
     pub(crate) fn from_project(project: &crate::Project) -> Self {
@@ -410,6 +424,7 @@ impl RunConfig {
             project_id: project.id.clone(),
             scheduler_zero_spend: false,
             rank_up_quest: None,
+            skip_team_verification: false,
             chapter_clear: false,
             story_clear: false,
             story_support_only: false,

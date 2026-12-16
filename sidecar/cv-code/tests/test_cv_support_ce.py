@@ -11,7 +11,10 @@ import pytest
 import mash_cv
 from mash_cv.cv import TemplateLoadError
 from .cv_test_support import (
+    _PROD_CN_TEMPLATES_DIR,
+    _PROD_TEMPLATES_DIR,
     _SUPPORT_FIXTURES_DIR,
+    _TEST_SCREENSHOTS_DIR,
     _build_template_png,
     _ce_target_pixel_size,
     _clear_state,
@@ -21,6 +24,36 @@ from .cv_test_support import (
 
 class TestVerifySupportCE:
     """Offline CE verification with synthetic pairs and checked-in artwork crops."""
+
+    @pytest.mark.parametrize(("fixture", "server", "height", "strips"), [
+        ("support_select.png", "JP", 1440, [(653, 743), (1053, 1143)]),
+        ("support_select.png", "JP", 1080, [(490, 557), (790, 857)]),
+        ("support_score_cn_40_62.png", "CN", 1080, [(471, 538), (771, 838)]),
+        ("support_score_cn_62_1.png", "CN", 1080, [(570, 638), (870, 938)]),
+    ])
+    def test_ordinary_ce_window_encloses_real_strip(self, fixture, server, height, strips):
+        import mash_cv.cv as cv
+
+        cv._set_server(server)
+        cv._load_templates(_PROD_CN_TEMPLATES_DIR if server == "CN" else _PROD_TEMPLATES_DIR)
+        img = cv2.imread(os.path.join(_TEST_SCREENSHOTS_DIR, fixture))
+        assert img is not None
+        if img.shape[0] != height:
+            img = cv2.resize(img, (1920, height), interpolation=cv2.INTER_AREA)
+        anchors = cv._support_find_confirm_button_anchors(img)
+        assert len(anchors) >= len(strips)
+        # Independently measured first and last edges of the two fully visible strips.
+        for anchor, (top, bottom) in zip(anchors, strips):
+            region = {"x": 0.030, "y": anchor["y"] + 0.188 - 0.040, "w": 0.145, "h": 0.080}
+            crop = cv._support_crop(img, region)
+            start = round(region["y"] * height)
+            assert top - start >= 0.007 * height
+            assert start + len(crop) - bottom >= 0.007 * height
+            # Both measured edges must be visible inside the crop itself.
+            gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            for edge in (top - start, bottom - start):
+                delta = cv2.absdiff(gray[edge, :], gray[edge - 1, :])
+                assert delta.mean() > 25, (fixture, edge)
 
     @pytest.mark.parametrize("size", [(2560, 1440), (1920, 1080), (1280, 720)])
     def test_full_match_ignores_event_bonus_and_mlb_on_real_jp_ce(self, size):

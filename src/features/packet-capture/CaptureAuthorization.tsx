@@ -9,10 +9,11 @@ export function CaptureAuthorization({ prompt, submit, open, onOpenChange }: {
   submit: (requestId: string, key: string) => Promise<void>;
 }) {
   const [draft, setDraft] = useState("");
+  const [visible, setVisible] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   return <Dialog.Root open={open} onOpenChange={next => {
-    if (!next) { setDraft(""); setError(null); }
+    if (!next) { setDraft(""); setVisible(false); setError(null); }
     onOpenChange(next);
   }}>
     <Dialog.Content maxWidth="420px">
@@ -21,13 +22,30 @@ export function CaptureAuthorization({ prompt, submit, open, onOpenChange }: {
       <form aria-label="API key 授权" onSubmit={event => {
         event.preventDefault();
         if (pending) return;
+        setVisible(false);
         setPending(true);
         setError(null);
         void submit(prompt.requestId, draft).then(() => setDraft(""))
           .catch(error => setError(String(error))).finally(() => setPending(false));
       }}>
         <Flex direction="column" gap="3">
-          <TextField.Root type="password" aria-label="Reqable API key" autoComplete="off" value={draft} disabled={pending || !prompt.acceptingInput} onChange={event => setDraft(event.target.value)} />
+          <Flex align="center" gap="2">
+            <TextField.Root
+              style={{ flex: 1 }}
+              type={visible ? "text" : "password"}
+              aria-label="Reqable API key"
+              autoComplete="off"
+              spellCheck={false}
+              value={draft}
+              disabled={pending || !prompt.acceptingInput}
+              onChange={event => setDraft(event.target.value)}
+            />
+            <Button type="button" variant="soft" color="gray" disabled={pending}
+              onClick={() => setVisible(value => !value)}>
+              {visible ? "隐藏" : "显示"}
+            </Button>
+          </Flex>
+          <Text size="1" color="gray">自动读取模拟器剪贴板时无需电脑 Ctrl+V，也可选「手动导入抓包」。</Text>
           {error && <Text size="2" color="red" role="alert">{error}</Text>}
           <Flex gap="3" justify="end">
             <Dialog.Close><Button type="button" variant="soft" color="gray">关闭</Button></Dialog.Close>

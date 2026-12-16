@@ -143,6 +143,39 @@ describe("deriveScenePartyServants", () => {
   });
 
 
+  it.each([
+    { priority: [], expected: [] },
+    { priority: [0], expected: [2, 0, 1] },
+    { priority: [2], expected: [4, 0, 1, 2] },
+  ])("relocates critical priority $priority without adding reserves", ({ priority, expected }) => {
+    const previous = [ARASH, MERLIN, MASH, CHLOE, ULTIMATE_ELISABETH, MERLIN].map(
+      (servant, index) => ({ memberId: `slot-${index}`, servant, isSupport: index === 5 })
+    );
+    const next = [1, 4, 0, 3, 2, 5].map((index) => previous[index]);
+    const scene = makeScene({
+      criticalStrategy: {
+        memberPriority: priority.map((slotIndex) => ({
+          memberId: previous[slotIndex].memberId,
+          slotIndex,
+          servantId: previous[slotIndex].servant.id,
+          isSupport: previous[slotIndex].isSupport,
+        })),
+        chainPriority: ["mighty", "buster", "arts", "quick"],
+      },
+    });
+
+    const relocated = relocateBattleSceneMembers(scene, previous, next);
+
+    expect(relocated.turns[0].criticalStrategy?.memberPriority).toEqual(
+      expected.map((slotIndex) => ({
+        memberId: next[slotIndex].memberId,
+        slotIndex,
+        servantId: next[slotIndex].servant.id,
+        isSupport: next[slotIndex].isSupport,
+      }))
+    );
+  });
+
   it("relocates per-turn critical priorities and advanced rules by member identity", () => {
     const previousMembers = [
       { memberId: "slot-a", servant: ARASH, isSupport: false },

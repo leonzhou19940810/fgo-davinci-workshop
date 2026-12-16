@@ -38,6 +38,58 @@ pub(crate) fn build_party_members(config: &RunConfig) -> [Option<PartyMemberRunt
     members
 }
 
+pub(crate) fn resolve_grand_servant_runtime_configs(
+    config: &RunConfig,
+) -> Vec<GrandServantRuntimeConfig> {
+    let full = build_party_members(config);
+    let mut seen = HashSet::new();
+    let mut configs: Vec<_> = config.grand_servants.iter().collect();
+    let roles = grand_strategy(config.grand_class).definition().roles;
+    configs.sort_by_key(|entry| {
+        entry
+            .role
+            .as_deref()
+            .and_then(|role| roles.iter().position(|candidate| candidate.role == role))
+            .unwrap_or(usize::MAX)
+    });
+    configs
+        .into_iter()
+        .filter_map(|entry| {
+            let slot = usize::try_from(entry.slot_index).ok()?;
+            if !seen.insert(slot) {
+                return None;
+            }
+            let member = entry
+                .member_id
+                .as_deref()
+                .and_then(|member_id| {
+                    full.iter()
+                        .flatten()
+                        .find(|member| member.member_id.as_deref() == Some(member_id))
+                })
+                .or_else(|| {
+                    entry.servant_id.and_then(|servant_id| {
+                        full.iter().flatten().find(|member| {
+                            member.servant_id == Some(servant_id)
+                                && member.is_support == entry.is_support
+                        })
+                    })
+                })
+                .or_else(|| full.get(slot).and_then(|member| member.as_ref()))?;
+            let servant_id = member.servant_id?;
+            Some(GrandServantRuntimeConfig {
+                slot_index: slot,
+                servant_id,
+                is_support: member.is_support,
+                np_card: entry.np_card.clone(),
+                priority: entry.priority.clone(),
+                role: entry.role.clone().unwrap_or_default(),
+            })
+        })
+        .take(2)
+        .collect()
+}
+
 impl Runner {
     pub(crate) fn build_party_ids(&self) -> [Option<u32>; 3] {
         let full = self.build_full_party_ids();
@@ -100,53 +152,7 @@ impl Runner {
     }
 
     pub(crate) fn grand_servant_runtime_configs(&self) -> Vec<GrandServantRuntimeConfig> {
-        let full = self.build_full_party_members();
-        let mut seen = HashSet::new();
-        let mut configs: Vec<_> = self.config.grand_servants.iter().collect();
-        let roles = grand_strategy(self.config.grand_class).definition().roles;
-        configs.sort_by_key(|config| {
-            config
-                .role
-                .as_deref()
-                .and_then(|role| roles.iter().position(|candidate| candidate.role == role))
-                .unwrap_or(usize::MAX)
-        });
-        configs
-            .into_iter()
-            .filter_map(|config| {
-                let slot = usize::try_from(config.slot_index).ok()?;
-                if !seen.insert(slot) {
-                    return None;
-                }
-                let member = config
-                    .member_id
-                    .as_deref()
-                    .and_then(|member_id| {
-                        full.iter()
-                            .flatten()
-                            .find(|member| member.member_id.as_deref() == Some(member_id))
-                    })
-                    .or_else(|| {
-                        config.servant_id.and_then(|servant_id| {
-                            full.iter().flatten().find(|member| {
-                                member.servant_id == Some(servant_id)
-                                    && member.is_support == config.is_support
-                            })
-                        })
-                    })
-                    .or_else(|| full.get(slot).and_then(|member| member.as_ref()))?;
-                let servant_id = member.servant_id?;
-                Some(GrandServantRuntimeConfig {
-                    slot_index: slot,
-                    servant_id,
-                    is_support: member.is_support,
-                    np_card: config.np_card.clone(),
-                    priority: config.priority.clone(),
-                    role: config.role.clone().unwrap_or_default(),
-                })
-            })
-            .take(2)
-            .collect()
+        resolve_grand_servant_runtime_configs(&self.config)
     }
 
     pub(crate) fn advanced_party_ids_after_control(

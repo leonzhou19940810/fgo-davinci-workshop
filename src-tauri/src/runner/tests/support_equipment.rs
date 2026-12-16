@@ -9,6 +9,8 @@ fn ce_search_region_uses_fixed_ce_column_and_anchor_y() {
         h: 0.06,
     };
     let out = ce_search_region(anchor);
+    assert!(SUPPORT_CE_CENTER_FROM_BUTTON_TOP_Y - SUPPORT_CE_H / 2.0 < 0.155);
+    approx(out.y - anchor.y, 0.148);
     approx(out.x, SUPPORT_CE_X);
     approx(
         out.y,

@@ -2,6 +2,7 @@
 use super::ChapterQuestObservation;
 use crate::commands::quest_map::{ChapterMap, MapSpot};
 use crate::screen::{OcrFragment, Point, TerminalBannerBadge};
+use std::collections::{HashMap, HashSet};
 
 pub(super) fn canonical(text: &str) -> String {
     let normalized = text
@@ -58,7 +59,7 @@ pub(super) fn contains_whole_token(haystack: &str, needle: &str) -> bool {
 /// never match blank headers or cross-match sibling chapters.
 pub(super) fn distinctive_war_key(war: &str) -> Option<String> {
     let key = canonical(war);
-    if key.is_empty() || key.eq_ignore_ascii_case("LostbeltNo5") {
+    if key.is_empty() || key.eq_ignore_ascii_case("LostbeltNo5") || generic_prefix(&key) {
         None
     } else {
         Some(key)
@@ -88,23 +89,128 @@ pub(super) fn spot_label(text: &str) -> String {
     }
 }
 
-pub(super) fn spot_point(rows: &[OcrFragment], names: &[String]) -> Option<Point> {
-    let labels: Vec<_> = names
-        .iter()
-        .map(|s| spot_label(s))
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut hits = rows
-        .iter()
-        .filter(|r| r.ocr_confidence >= 0.90 && labels.contains(&spot_label(&r.text)));
-    let row = hits.next()?;
-    if hits.next().is_some() {
-        return None;
+fn spot_confidence_threshold(label: &str) -> f64 {
+    if label.chars().count() == 2
+        && label
+            .chars()
+            .all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    {
+        0.82
+    } else {
+        0.90
     }
-    Some(Point::new(
-        row.region.x + row.region.w / 2.,
-        row.region.y + row.region.h / 2.,
-    ))
+}
+
+fn catalog_labels(map: &ChapterMap) -> HashSet<String> {
+    map.spots
+        .iter()
+        .flat_map(|spot| std::iter::once(&spot.name).chain(&spot.aliases))
+        .map(|name| spot_label(name))
+        .collect()
+}
+
+struct SpotSpan {
+    label: String,
+    length: usize,
+    point: Point,
+    parts: Vec<usize>,
+}
+
+/// Resolve whole and split matches together. A known prefix or suffix must
+/// not hide a longer catalog name (e.g. 烤 + 玉米地 on LB7).
+fn spot_hits(rows: &[OcrFragment], known: impl Fn(&str) -> bool) -> Option<Vec<(String, Point)>> {
+    let mut parts: Vec<_> = rows
+        .iter()
+        .map(|row| (row, spot_label(&row.text)))
+        .collect();
+    parts.sort_by(|a, b| a.0.region.x.total_cmp(&b.0.region.x));
+    let confident =
+        |row: &OcrFragment| row.ocr_confidence.is_finite() && row.ocr_confidence >= 0.85;
+    let mut spans = Vec::new();
+    for (index, (first, name)) in parts.iter().enumerate() {
+        if name.is_empty() || !first.ocr_confidence.is_finite() {
+            continue;
+        }
+        let r = first.region;
+        let center = r.y + r.h / 2.;
+        if first.ocr_confidence >= spot_confidence_threshold(name) && known(name) {
+            spans.push(SpotSpan {
+                label: name.clone(),
+                length: name.chars().count(),
+                point: Point::new(r.x + r.w / 2., center),
+                parts: vec![index],
+            });
+        }
+        if !confident(first) {
+            continue;
+        }
+        let mut label = name.clone();
+        let (mut right, mut top, mut bottom) = (r.x + r.w, r.y, r.y + r.h);
+        let mut joined = vec![index];
+        for (i, (next, suffix)) in parts.iter().enumerate().skip(index + 1) {
+            let next_rect = next.region;
+            let gap = next_rect.x - right;
+            if gap > 0.06 {
+                break;
+            }
+            if (next_rect.y + next_rect.h / 2. - center).abs() > 0.025 {
+                continue;
+            }
+            if gap < -0.02 {
+                break;
+            }
+            right = right.max(next_rect.x + next_rect.w);
+            if suffix.is_empty() {
+                continue;
+            }
+            if !confident(next) {
+                break;
+            }
+            top = top.min(next_rect.y);
+            bottom = bottom.max(next_rect.y + next_rect.h);
+            joined.push(i);
+            label.push_str(suffix);
+            if known(&label) {
+                spans.push(SpotSpan {
+                    label: label.clone(),
+                    length: label.chars().count(),
+                    point: Point::new((r.x + right) / 2., (top + bottom) / 2.),
+                    parts: joined.clone(),
+                });
+            }
+        }
+    }
+    spans.sort_by_key(|span| std::cmp::Reverse(span.length));
+    let mut consumed = vec![0; parts.len()];
+    let mut hits = Vec::new();
+    for span in spans {
+        let overlap = span.parts.iter().map(|&i| consumed[i]).max().unwrap_or(0);
+        if overlap > span.length {
+            continue;
+        }
+        if overlap == span.length {
+            // Two equally long overlapping readings have no unique location.
+            return None;
+        }
+        for part in span.parts {
+            consumed[part] = span.length;
+        }
+        hits.push((span.label, span.point));
+    }
+    Some(hits)
+}
+
+pub(super) fn spot_point(
+    rows: &[OcrFragment],
+    names: &[String],
+    map: &ChapterMap,
+) -> Option<Point> {
+    let labels: HashSet<_> = names.iter().map(|s| spot_label(s)).collect();
+    let known = catalog_labels(map);
+    let hits = spot_hits(rows, |s| labels.contains(s) || known.contains(s))?;
+    let mut targets = hits.into_iter().filter(|(label, _)| labels.contains(label));
+    let (_, point) = targets.next()?;
+    targets.next().is_none().then_some(point)
 }
 
 /// Only for the left plaque on a listing with a verified 关闭 button.
@@ -115,25 +221,44 @@ pub(super) fn listing_spot_matches(
     map: &ChapterMap,
     target_names: &[String],
 ) -> Option<bool> {
-    let mut hits = rows.iter().filter_map(|row| {
-        let label = spot_label(&row.text);
-        let short = label.chars().count() == 2
-            && label
-                .chars()
-                .all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
-        let threshold = if short { 0.82 } else { 0.90 };
-        if label.is_empty() || !row.ocr_confidence.is_finite() || row.ocr_confidence < threshold {
-            return None;
+    match listing_plaque(rows, map, target_names) {
+        ListingPlaque::Unique(target) => Some(target),
+        _ => None,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ListingPlaque {
+    Missing,
+    Ambiguous,
+    Unique(bool),
+}
+
+pub(super) fn listing_plaque(
+    rows: &[OcrFragment],
+    map: &ChapterMap,
+    target_names: &[String],
+) -> ListingPlaque {
+    let targets: HashSet<_> = target_names.iter().map(|s| spot_label(s)).collect();
+    let known = catalog_labels(map);
+    let mut hit: Option<(String, bool)> = None;
+    let Some(hits) = spot_hits(rows, |s| targets.contains(s) || known.contains(s)) else {
+        return ListingPlaque::Ambiguous;
+    };
+    for (label, _) in hits {
+        // A dim copy of the foreground plaque can remain visible on the map.
+        if let Some((previous, _)) = &hit {
+            if previous != &label {
+                return ListingPlaque::Ambiguous;
+            }
+        } else {
+            let target = targets.contains(&label);
+            hit = Some((label, target));
         }
-        let target = target_names.iter().any(|s| spot_label(s) == label);
-        let known = target
-            || map.spots.iter().any(|s| {
-                spot_label(&s.name) == label || s.aliases.iter().any(|a| spot_label(a) == label)
-            });
-        known.then_some(target)
-    });
-    let target = hits.next()?;
-    hits.next().is_none().then_some(target)
+    }
+    hit.map_or(ListingPlaque::Missing, |(_, target)| {
+        ListingPlaque::Unique(target)
+    })
 }
 
 /// On CN chapter maps every spot's clickable icon sits directly above its dark
@@ -200,6 +325,17 @@ fn chapter_aliases(war: &str, full: &str) -> &'static [&'static str] {
     }
 }
 
+fn generic_prefix(label: &str) -> bool {
+    matches!(label, "冠位戴冠战" | "永久常夏祭坛")
+}
+
+fn distinctive_segments(subtitle: &str) -> impl Iterator<Item = String> + '_ {
+    subtitle
+        .split_whitespace()
+        .map(canonical)
+        .filter(|label| label.chars().count() >= 4 && !label.is_ascii() && !generic_prefix(label))
+}
+
 pub(super) fn chapter_matches(rows: &[OcrFragment], war: &str, full: &str) -> bool {
     let header: String = rows
         .iter()
@@ -227,8 +363,12 @@ pub(super) fn chapter_matches(rows: &[OcrFragment], war: &str, full: &str) -> bo
         .rev()
         .collect();
     let place = chapter_suffix(war, full);
-    (suffix.chars().count() >= 4 && contains_whole_token(&header, &suffix))
-        || (place.chars().count() >= 4 && contains_whole_token(&header, &place))
+    let matches = |label: &str| {
+        label.chars().count() >= 4 && !generic_prefix(label) && contains_whole_token(&header, label)
+    };
+    matches(&suffix)
+        || matches(&place)
+        || distinctive_segments(subtitle).any(|label| contains_whole_token(&header, &label))
         || distinctive_war_key(war).is_some_and(|w| contains_whole_token(&header, &w))
         || chapter_aliases(war, full)
             .iter()
@@ -357,40 +497,101 @@ pub(super) fn map_geometry_trust(map: &ChapterMap) -> bool {
     true
 }
 
+/// Built once per navigation from the same catalog as the chapter headers.
+/// Merge multiple maps belonging to a single chapter before comparing labels.
+pub(super) struct ChapterCatalog {
+    pub(super) headers: Vec<(String, String)>,
+    pub(super) competitors: Vec<HashSet<String>>,
+}
+
+impl ChapterCatalog {
+    pub(super) fn new(maps: &[ChapterMap], target: &ChapterMap) -> Self {
+        let mut others: HashMap<_, HashSet<String>> = HashMap::new();
+        let mut headers = Vec::with_capacity(maps.len());
+        for map in maps {
+            headers.push((map.war.clone(), map.long_name.clone()));
+            if map.war == target.war && map.long_name == target.long_name {
+                continue;
+            }
+            let labels = others.entry((&map.war, &map.long_name)).or_default();
+            for spot in map.spots.iter().filter(|spot| !is_sentinel_spot(spot)) {
+                labels.extend(
+                    std::iter::once(&spot.name)
+                        .chain(&spot.aliases)
+                        .map(|s| canonical(s)),
+                );
+            }
+        }
+        Self {
+            headers,
+            competitors: others.into_values().collect(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MapIdentity {
+    Confirmed,
+    Shared,
+    Unknown,
+}
+
+pub(super) fn map_spots_confirm_chapter(
+    rows: &[OcrFragment],
+    spots: &[MapSpot],
+    competitors: &[HashSet<String>],
+) -> bool {
+    map_identity(rows, spots, competitors) == MapIdentity::Confirmed
+}
+
 /// Fallback chapter-map identity check when bright map scenery (such as OC3's
 /// white skyscrapers) washes out the white top-right chapter title. Requires
 /// at least two distinct catalog spots with distinct canonical names (`>= 2`
 /// alphanumeric chars, excluding `???` and sentinel placeholders) recognized at
 /// high OCR confidence.
-pub(super) fn map_spots_confirm_chapter(rows: &[OcrFragment], spots: &[MapSpot]) -> bool {
-    let mut matched_spots = std::collections::HashSet::new();
-    let mut matched_labels = std::collections::HashSet::new();
-    for row in rows.iter().filter(|r| r.ocr_confidence >= 0.90) {
-        let observed = canonical(&row.text);
-        if observed.chars().count() < 2 || matched_labels.contains(&observed) {
-            continue;
-        }
-        for (idx, spot) in spots.iter().enumerate() {
-            if matched_spots.contains(&idx) || is_sentinel_spot(spot) {
-                continue;
-            }
-            let matches_spot = std::iter::once(&spot.name)
-                .chain(spot.aliases.iter())
-                .any(|name| {
-                    let expected = canonical(name);
-                    expected.chars().count() >= 2 && expected == observed
-                });
-            if matches_spot {
-                matched_spots.insert(idx);
-                matched_labels.insert(observed);
-                if matched_spots.len() >= 2 {
-                    return true;
-                }
-                break;
+pub(super) fn map_identity(
+    rows: &[OcrFragment],
+    spots: &[MapSpot],
+    competitors: &[HashSet<String>],
+) -> MapIdentity {
+    let mut catalog: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, spot) in spots
+        .iter()
+        .enumerate()
+        .filter(|(_, spot)| !is_sentinel_spot(spot))
+    {
+        for name in std::iter::once(&spot.name).chain(&spot.aliases) {
+            let label = canonical(name);
+            if label.chars().count() >= 2 {
+                catalog.entry(label).or_default().push(idx);
             }
         }
     }
-    false
+    let mut matched_spots = HashSet::new();
+    let mut matched_labels = HashSet::new();
+    let Some(hits) = spot_hits(rows, |s| catalog.contains_key(s)) else {
+        return MapIdentity::Unknown;
+    };
+    for (label, _) in hits {
+        let candidates = &catalog[&label];
+        if !matched_labels.insert(label) {
+            continue;
+        }
+        let Some(&idx) = candidates.iter().find(|&idx| !matched_spots.contains(idx)) else {
+            continue;
+        };
+        matched_spots.insert(idx);
+    }
+    if matched_spots.len() < 2 {
+        MapIdentity::Unknown
+    } else if competitors
+        .iter()
+        .any(|other| matched_labels.is_subset(other))
+    {
+        MapIdentity::Shared
+    } else {
+        MapIdentity::Confirmed
+    }
 }
 
 pub(super) fn chapter_suffix(war: &str, full: &str) -> String {
@@ -655,11 +856,7 @@ pub(super) fn banner_match(rows: &[OcrFragment], war: &str, full: &str) -> Optio
     // CN terminal cards can obscure the place-name line with the story badge.
     // The other long-name segment remains useful only as an exact, confident
     // catalog label; never accept generic Ordeal Call / a partial roman numeral.
-    let mut labels: Vec<_> = subtitle
-        .split_whitespace()
-        .map(canonical)
-        .filter(|label| label.chars().count() >= 4 && !label.chars().all(|c| c.is_ascii()))
-        .collect();
+    let mut labels: Vec<_> = distinctive_segments(subtitle).collect();
     for alias in chapter_aliases(war, full) {
         let canon = canonical(alias);
         if !canon.is_empty() && !labels.contains(&canon) {
@@ -949,15 +1146,13 @@ pub(super) fn spot_point_disambiguated(
     map: &ChapterMap,
     scale: (f64, f64),
 ) -> Option<Point> {
-    let labels: Vec<_> = names
+    let labels: HashSet<_> = names.iter().map(|s| spot_label(s)).collect();
+    let known = catalog_labels(map);
+    let visible = spot_hits(rows, |s| labels.contains(s) || known.contains(s))?;
+    let hits: Vec<_> = visible
         .iter()
-        .map(|s| spot_label(s))
-        .filter(|s| !s.is_empty())
-        .collect();
-    let hits: Vec<Point> = rows
-        .iter()
-        .filter(|r| r.ocr_confidence >= 0.90 && labels.contains(&spot_label(&r.text)))
-        .map(|r| Point::new(r.region.x + r.region.w / 2., r.region.y + r.region.h / 2.))
+        .filter(|(label, _)| labels.contains(label))
+        .map(|(_, point)| *point)
         .collect();
     if hits.is_empty() {
         return None;
@@ -970,32 +1165,21 @@ pub(super) fn spot_point_disambiguated(
         return None;
     }
     // Find a unique non-target anchor fragment on this frame.
-    let mut label_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    for r in rows.iter().filter(|r| r.ocr_confidence >= 0.92) {
-        let lbl = spot_label(&r.text);
-        if !lbl.is_empty() {
-            *label_counts.entry(lbl).or_default() += 1;
-        }
+    let mut label_counts = HashMap::new();
+    for (label, _) in &visible {
+        *label_counts.entry(label).or_insert(0) += 1;
     }
-    let anchor = rows.iter().filter(|r| r.ocr_confidence >= 0.92).find_map(|r| {
-        let lbl = spot_label(&r.text);
-        if labels.contains(&lbl) || label_counts.get(&lbl).copied().unwrap_or(0) != 1 {
+    let (anchor, (anchor_x, anchor_y)) = visible.iter().find_map(|(label, point)| {
+        if labels.contains(label) || label_counts[label] != 1 {
             return None;
         }
-        let coords = resolve_unique_anchor(&map.spots, &lbl)?;
-        if !is_valid_spot_coord(coords.0, coords.1, map) {
-            return None;
-        }
-        Some((
-            Point::new(r.region.x + r.region.w / 2., r.region.y + r.region.h / 2.),
-            coords,
-        ))
+        let coords = resolve_unique_anchor(&map.spots, label)?;
+        is_valid_spot_coord(coords.0, coords.1, map).then_some((*point, coords))
     })?;
     let expected_screen = |xy: (f64, f64)| -> (f64, f64) {
         (
-            anchor.0.x + (xy.0 - anchor.1.0) / scale.0,
-            anchor.0.y + (xy.1 - anchor.1.1) / scale.1,
+            anchor.x + (xy.0 - anchor_x) / scale.0,
+            anchor.y + (xy.1 - anchor_y) / scale.1,
         )
     };
     let (exp_x, exp_y) = expected_screen(target_xy);

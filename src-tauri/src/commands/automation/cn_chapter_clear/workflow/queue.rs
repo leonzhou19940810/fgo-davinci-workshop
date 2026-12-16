@@ -494,12 +494,14 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
 // Fresh entries and verified local continuations share exactly the same
 // accounting, cancellation, error and post-battle verification path.
 async fn run_attempt(port: &mut impl Port, saved: Saved) -> Result<bool, String> {
-    let config = single_battle_config(&saved.config);
+    let mut config = single_battle_config(&saved.config);
+    config.skip_team_verification = saved.skip_team_verification;
     let attempt = saved.attempt_id.clone().ok_or("本场战斗身份缺失")?;
     port.save(saved)?;
     port.release_navigation();
     let outcome = port.battle(config, attempt).await?;
     let mut saved = port.read()?;
+    saved.skip_team_verification |= outcome.team_verification_skipped;
     if !account_battle(&mut saved, &outcome) {
         let in_battle = if outcome.finished {
             false

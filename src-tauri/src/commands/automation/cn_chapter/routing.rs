@@ -148,13 +148,15 @@ pub(super) enum ListingAction {
 }
 
 #[derive(Default)]
-pub(super) struct ListingRoute {
+pub(super) struct ListingRoute<'a> {
+    pub(super) competitors: &'a [std::collections::HashSet<String>],
+    pub(super) closed_unknown_listing: bool,
     pub(super) closing: bool,
     pub(super) waits: usize,
     pub(super) map_seen: bool,
 }
 
-impl ListingRoute {
+impl ListingRoute<'_> {
     pub(super) fn next(
         &mut self,
         header: &[OcrFragment],
@@ -168,10 +170,12 @@ impl ListingRoute {
         let same_chapter = chapter_matches(header, &map.war, &map.long_name)
             || (map_button.is_some()
                 && unique_label(buttons, "关闭").is_none()
-                && map_spots_confirm_chapter(map_spots, &map.spots));
+                && map_spots_confirm_chapter(map_spots, &map.spots, self.competitors));
         if self.closing {
             self.map_seen |= map_button.is_some();
             if same_chapter && map_button.is_some() {
+                self.closing = false;
+                self.waits = 0;
                 return Ok(ListingAction::Map);
             }
             self.waits += 1;
@@ -201,7 +205,13 @@ impl ListingRoute {
             if self.waits < 3 {
                 return Ok(ListingAction::Wait);
             }
-            return Err("未能核对当前地点列表，请手动回到章节地图后重试".into());
+            if self.closed_unknown_listing {
+                return Err("未能核对当前地点列表，请手动回到章节地图后重试".into());
+            }
+            self.closed_unknown_listing = true;
+            self.closing = true;
+            self.waits = 0;
+            return Ok(ListingAction::Close(close));
         }
         if map_button.is_some() {
             return Ok(ListingAction::Map);

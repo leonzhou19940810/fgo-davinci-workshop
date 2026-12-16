@@ -176,18 +176,16 @@ pub(crate) struct QuestGuideCache {
 }
 
 impl QuestGuideCache {
-    pub(crate) async fn chapter_headers(&self) -> Vec<(String, String)> {
-        self.inner
-            .lock()
-            .await
+    pub(crate) async fn with_chapter_maps<T>(
+        &self,
+        build: impl FnOnce(&[ChapterMap]) -> T,
+    ) -> Result<T, String> {
+        let guide = self.inner.lock().await;
+        let maps = guide
             .as_ref()
-            .and_then(|g| g.maps.as_ref())
-            .map(|maps| {
-                maps.iter()
-                    .map(|m| (m.war.clone(), m.long_name.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
+            .and_then(|g| g.maps.as_deref())
+            .ok_or("章节地图资料不可用，请刷新关卡资料")?;
+        Ok(build(maps))
     }
 
     pub(crate) async fn ember_title(&self, id: u32) -> Option<String> {

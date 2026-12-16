@@ -4,6 +4,14 @@ pub(crate) fn np_card_read_complete(nps: &[NoblePhantasmMatch]) -> bool {
     nps.len() == 3 && nps.iter().all(|np| np.card_ready.is_some())
 }
 
+/// Glow can precede the card reveal, but it can also persist under NP seal.
+pub(crate) fn np_card_needs_reveal_retry(nps: &[NoblePhantasmMatch], attempt: u32) -> bool {
+    attempt < 2
+        && nps
+            .iter()
+            .any(|np| np.np_glow_ready == Some(true) && np.card_ready == Some(false))
+}
+
 pub(crate) fn np_gauge_read_complete(nps: &[NoblePhantasmMatch]) -> bool {
     nps.len() == 3 && nps.iter().all(|np| np.np_glow_score.is_some())
 }

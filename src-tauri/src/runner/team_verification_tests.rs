@@ -432,3 +432,101 @@ fn persistent_mismatch_pauses_after_a_bounded_wait_without_lowering_thresholds()
         TeamArtworkLoadGate::Waiting
     );
 }
+
+#[test]
+fn team_verification_skip_is_internal_but_part_of_the_checkpoint_digest() {
+    let mut config = RunConfig::from_project(&project());
+    let original = serde_json::to_value(&config).unwrap();
+    assert!(original.get("skipTeamVerification").is_none());
+    config.skip_team_verification = true;
+    let internal = serde_json::to_value(&config).unwrap();
+    assert_eq!(internal["skipTeamVerification"], true);
+    let incoming: RunConfig = serde_json::from_value(internal).unwrap();
+    assert!(!incoming.skip_team_verification);
+    assert_eq!(serde_json::to_value(incoming).unwrap(), original);
+}
+
+#[test]
+fn new_runner_honors_inherited_skip_without_marking_a_new_decision() {
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Starting, Some(1));
+    let mut config = RunConfig::from_project(&project());
+    assert!(!config.skip_team_verification);
+    config.skip_team_verification = true;
+    config.mystic_code_id = Some(1);
+    let mut runner = Runner::cancel_on_detection(config, &run);
+    assert!(runner.team_check_skipped());
+    assert!(runner.check_team(Path::new("unused")).issues.is_empty());
+    assert!(!run.team_verification.lock_or_recover().is_skipped());
+}
+
+#[test]
+fn stop_during_team_verification_clears_report_and_emits_idle_status() {
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Paused, Some(1));
+    let runner = Runner::cancel_on_detection(RunConfig::from_project(&project()), &run);
+    run.team_verification.lock_or_recover().block(vec![issue()]);
+    // stop_automation signals the shared cancellation flag while paused.
+    run.cancel.store(true, Ordering::Relaxed);
+    let mut events = Vec::new();
+    runner.run_with_terminal_status(|runner, _, _| {
+        assert!(runner.team_verification.lock_or_recover().report.is_none());
+        events.push(runner.state.lock_or_recover().status());
+    });
+    assert_eq!(events, ["idle"]);
+    assert!(run.team_verification.lock_or_recover().report.is_none());
+    assert_eq!(run.state.lock_or_recover().status(), "idle");
+}
+
+#[test]
+fn chapter_skip_keeps_skill_checkpoint_config_stable_when_resuming() {
+    let mut config = RunConfig::from_project(&project());
+    config.chapter_clear = true;
+    assert!(serde_json::to_value(&config)
+        .unwrap()
+        .get("skipTeamVerification")
+        .is_none());
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Paused, Some(1));
+    let mut runner = Runner::cancel_on_detection(config.clone(), &run);
+    let report = run.team_verification.lock_or_recover().block(vec![issue()]);
+    run.team_verification
+        .lock_or_recover()
+        .resolve(
+            &report.run_id,
+            report.check_id,
+            TeamVerificationDecision::Skip,
+        )
+        .unwrap();
+    runner.take_team_verification_decision().unwrap();
+    config.skip_team_verification = run.team_verification.lock_or_recover().is_skipped();
+    assert!(config.skip_team_verification);
+    assert_eq!(
+        serde_json::to_vec(&runner.config).unwrap(),
+        serde_json::to_vec(&config).unwrap()
+    );
+}
+
+#[test]
+fn skipped_story_team_check_still_switches_to_generic_strategy_on_auto_formation() {
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Starting, Some(1));
+    let mut config = RunConfig::from_project(&project());
+    config.story_clear = true;
+    config.skip_team_verification = true;
+    config.mystic_code_id = Some(1);
+    let mut runner = Runner::cancel_on_detection(config, &run);
+    runner.server = Server::Cn;
+    let frame = Path::new("unused");
+    // Without the inherited decision the absent outfit template would pause the run.
+    runner.config.skip_team_verification = false;
+    assert_eq!(runner.check_team(frame).issues.len(), 1);
+    runner.config.skip_team_verification = true;
+    assert!(runner.check_team(frame).issues.is_empty());
+    assert!(!runner.config.story_support_only);
+    runner.story_auto_formation_steps = 1;
+    assert!(runner.check_special_story_formation(frame));
+    assert!(runner.config.story_support_only);
+    assert!(!runner.advanced_mode);
+    assert_eq!(
+        runner.scenes[0].turns[0].attack_priority[0].card.as_deref(),
+        Some("servant_1_np")
+    );
+    assert!(run.team_verification.lock_or_recover().report.is_none());
+}

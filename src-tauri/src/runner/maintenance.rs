@@ -94,7 +94,7 @@ impl Runner {
         else {
             return Ok(maintenance::BondHandling::Ordinary);
         };
-        if !self.config.checks_bond_slots() {
+        if !self.config.handles_post_battle_bond() {
             return Ok(maintenance::BondHandling::Ordinary);
         }
         let Some(level) = read.bond_level_after else {
@@ -132,7 +132,7 @@ impl Runner {
     pub(super) fn maintenance_rotate_before_start(&mut self) -> AutomationResult<bool> {
         if self.maintenance_team_checked
             || self.server != Server::Cn
-            || !self.config.checks_bond_slots()
+            || !self.config.rotates_bond_slots()
         {
             return Ok(true);
         }
@@ -147,10 +147,7 @@ impl Runner {
             // One adapter call replaces at most one owned slot. Save its overlay
             // before examining the next, so a restart cannot forget earlier changes.
             for _ in 0..=5 {
-                let record = maintenance::rotation_record(&app, &id)?
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(|e| format!("轮换回执无法读取：{e}"))?;
+                let record = maintenance::rotation_record(&app, &id)?;
                 let check = || {
                     if cancel.load(Ordering::Relaxed) || stop_after_current.load(Ordering::Relaxed)
                     {
@@ -169,17 +166,12 @@ impl Runner {
                     &host.adb,
                     &check,
                     record.as_ref(),
-                    &mut |record| {
-                        maintenance::persist_rotation(
-                            &app,
-                            &id,
-                            serde_json::to_value(record).map_err(|e| e.to_string())?,
-                        )
-                    },
+                    &mut |record| maintenance::persist_rotation(&app, &id, record),
                 )?;
                 let count = outcome.replacements.len() as u32;
                 project = outcome.project;
-                maintenance::commit_rotation(&app, &id, project.clone(), count)?;
+                self.config.auto_dreamfire =
+                    maintenance::commit_rotation(&app, &id, project.clone(), count)?;
                 maintenance::apply_formation(&mut self.config, &project);
                 self.team_check_targets = build_team_check_targets(
                     &project,

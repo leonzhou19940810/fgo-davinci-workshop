@@ -1,10 +1,11 @@
 //! Read current frames and execute the existing chapter-navigation decisions.
 use super::readings::{
     archive_entry, archive_number, banner_match, canonical, chapter_matches, header_is_empty,
-    is_main_interlude_archive, is_map_hud_zone, listing_spot_matches, map_pan_swipe_endpoints,
-    map_spots_confirm_chapter, pick_uncompleted_main_interlude_banner, spot_label,
-    spot_name_has_distinct_coords, spot_point, spot_tap_point, unique_label, validate_free_entry, validate_free_entry_at,
-    world_header, ARCHIVE_MAIN_INTERLUDE,
+    is_main_interlude_archive, is_map_hud_zone, listing_plaque, map_identity,
+    map_pan_swipe_endpoints, map_spots_confirm_chapter, pick_uncompleted_main_interlude_banner,
+    spot_label, spot_name_has_distinct_coords, spot_point, spot_tap_point, unique_label,
+    validate_free_entry, validate_free_entry_at, world_header, ChapterCatalog, ListingPlaque,
+    MapIdentity, ARCHIVE_MAIN_INTERLUDE,
 };
 use super::routing::{
     ChapterRoute, ListingAction, ListingRoute, ListingScroll, ListingScrollAction, MenuObservation,
@@ -21,7 +22,8 @@ use crate::commands::automation::{
     cn_enhancement_entry::{with_cn_menu_linked, with_cn_menu_session, CnMenuSession},
     cn_nav::{
         capture_frame, dismiss_safe_cn_modal_if_present, input_size_for_frame,
-        observe_with_recovery, probe_cn_modal, tap_and_refresh, CnModalDecision,
+        observe_with_recovery, observe_with_recovery_checked, probe_cn_modal, tap_and_refresh,
+        CnModalDecision,
     },
 };
 use crate::commands::quest_guide::{chapter_map_for, QuestGuideCache};
@@ -41,6 +43,8 @@ use std::{
 // Atlantis 起航点 at x≈0.778, y≈0.878) are read directly, while PanPlanner
 // filters static HUD corners (bottom-left Master HUD & bottom-right 菜单).
 pub(super) const MAP_BODY_AREA: [f64; 4] = [0.025, 0.115, 0.95, 0.835];
+const CORE_LISTING_PLAQUE_AREA: [f64; 4] = [0.14, 0.63, 0.27, 0.10];
+const WIDE_LISTING_PLAQUE_AREA: [f64; 4] = [0.04, 0.24, 0.44, 0.60];
 const LISTING_PLAQUE_AREA: [f64; 4] = [0.11, 0.565, 0.33, 0.215];
 const BUTTON_AREA: [f64; 4] = [0.01, 0.006, 0.126, 0.106];
 // Include x up to 0.97 so the full right-edge orange unread badge (x ~= 0.926..0.958)
@@ -90,37 +94,118 @@ fn observe_map_after_pan(
     Ok((header, buttons, spots))
 }
 
+/// Read the wider area on the same confirmed drawer frame only.
+pub(super) fn read_listing_plaque(
+    map: &ChapterMap,
+    names: &[String],
+    final_attempt: bool,
+    mut observe: impl FnMut([f64; 4]) -> Result<Vec<OcrFragment>, String>,
+) -> Result<Vec<OcrFragment>, String> {
+    let core = observe(CORE_LISTING_PLAQUE_AREA)?;
+    if listing_plaque(&core, map, names) != ListingPlaque::Missing {
+        return Ok(core);
+    }
+    let rows = observe(LISTING_PLAQUE_AREA)?;
+    if final_attempt && listing_plaque(&rows, map, names) == ListingPlaque::Missing {
+        return observe(WIDE_LISTING_PLAQUE_AREA);
+    }
+    Ok(rows)
+}
+
+impl ListingRoute<'_> {
+    pub(super) fn read_plaque(
+        &self,
+        map: &ChapterMap,
+        names: &[String],
+        observe: impl FnMut([f64; 4]) -> Result<Vec<OcrFragment>, String>,
+    ) -> Result<Vec<OcrFragment>, String> {
+        read_listing_plaque(map, names, self.waits >= 2, observe)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum OpenListingOutcome {
+    Matched,
+    NotOpened,
+    WrongSpot(Point),
+}
+
+fn unverified_listing(spot: &str) -> NavError {
+    NavError::Uncertain(format!("未能核对「{spot}」的关卡列表，请查看模拟器"))
+}
+
 pub(super) fn verify_open_listing(
     map: &ChapterMap,
     spot: &str,
     names: &[String],
-    mut observe: impl FnMut() -> Result<Option<Vec<OcrFragment>>, String>,
+    mut observe: impl FnMut(bool) -> Result<Option<(Point, Vec<OcrFragment>)>, String>,
     mut wait: impl FnMut() -> Result<(), String>,
-) -> Result<bool, NavError> {
+) -> Result<OpenListingOutcome, NavError> {
     let mut saw_close = false;
     for attempt in 0..3 {
         if attempt > 0 {
             wait()?;
         }
-        if let Some(rows) = observe()? {
+        if let Some((close, rows)) = observe(attempt == 2)? {
             saw_close = true;
-            if listing_spot_matches(&rows, map, names) == Some(true) {
-                return Ok(true);
+            match listing_plaque(&rows, map, names) {
+                ListingPlaque::Unique(true) => return Ok(OpenListingOutcome::Matched),
+                ListingPlaque::Unique(false) => return Ok(OpenListingOutcome::WrongSpot(close)),
+                ListingPlaque::Missing | ListingPlaque::Ambiguous => {}
             }
         }
     }
     if saw_close {
         // Never re-tap the map through an open or partially animated listing.
-        return Err(NavError::Uncertain(format!(
-            "未能核对「{spot}」的关卡列表，请查看模拟器"
-        )));
+        return Err(unverified_listing(spot));
     }
-    Ok(false)
+    Ok(OpenListingOutcome::NotOpened)
+}
+
+/// Only a dropped tap can trigger a fresh map observation. A confirmed wrong
+/// drawer gets one close and one label tap, never another icon tap.
+pub(super) fn open_spot_at<C>(
+    cv: &mut C,
+    spot: &str,
+    target: Point,
+    mut try_open: impl FnMut(&mut C, Point) -> Result<OpenListingOutcome, NavError>,
+    close_drawer: impl FnOnce(&mut C, Point) -> Result<Vec<OcrFragment>, String>,
+) -> Result<bool, NavError> {
+    use OpenListingOutcome::*;
+    let icon = spot_tap_point(target);
+    let can_retry = (icon.y - target.y).abs() > 1e-6 && !is_map_hud_zone(target);
+    let closed_wrong_spot = match try_open(cv, icon)? {
+        Matched => return Ok(true),
+        NotOpened if !can_retry => return Ok(false),
+        NotOpened => false,
+        WrongSpot(close) => {
+            if !can_retry {
+                return Err(unverified_listing(spot));
+            }
+            let buttons = close_drawer(cv, close)?;
+            let map_button =
+                unique_label(&buttons, "返回").or_else(|| unique_label(&buttons, "管理室"));
+            if map_button.is_none() || buttons.iter().any(|row| canonical(&row.text) == "关闭") {
+                return Err(unverified_listing(spot));
+            }
+            true
+        }
+    };
+    match try_open(cv, target) {
+        Ok(Matched) => Ok(true),
+        Ok(NotOpened) if !closed_wrong_spot => Ok(false),
+        Err(error) if !closed_wrong_spot => Err(error),
+        _ => Err(unverified_listing(spot)),
+    }
 }
 
 pub(super) fn verify_map_after_pan(
     map: &ChapterMap,
-    mut observe: impl FnMut() -> Result<(Vec<OcrFragment>, Vec<OcrFragment>, Option<Vec<OcrFragment>>), String>,
+    competitors: &[std::collections::HashSet<String>],
+    mut observe: impl FnMut() -> Result<
+        (Vec<OcrFragment>, Vec<OcrFragment>, Option<Vec<OcrFragment>>),
+        String,
+    >,
     mut reread: impl FnMut() -> Result<(), String>,
 ) -> Result<Option<Vec<OcrFragment>>, String> {
     for attempt in 0..3 {
@@ -133,7 +218,7 @@ pub(super) fn verify_map_after_pan(
                 return Ok(None);
             }
             if let Some(spots) = spots {
-                if map_spots_confirm_chapter(&spots, &map.spots) {
+                if map_spots_confirm_chapter(&spots, &map.spots, competitors) {
                     return Ok(Some(spots));
                 }
             }
@@ -178,9 +263,12 @@ impl ChapterNavigation<'_> {
     fn reach(
         &mut self,
         map: &ChapterMap,
-        headers: &[(String, String)],
+        catalog: &ChapterCatalog,
+        spot_names: &[String],
         skip_cleared_banner: bool,
     ) -> Result<Arrival, NavError> {
+        let headers = &catalog.headers;
+        let mut shared_reads = 0;
         let mut route = ChapterRoute::with_skip_cleared_banner(skip_cleared_banner);
         let mut need_fresh = false;
         eprintln!(
@@ -189,7 +277,7 @@ impl ChapterNavigation<'_> {
         );
         for _ in 0..96 {
             self.cancel.check()?;
-            let (size, view, map_spots, locations) = observe_with_recovery(
+            let (size, view, map_spots, locations, identity) = observe_with_recovery(
                 self.app,
                 self.cv,
                 self.device,
@@ -226,9 +314,10 @@ impl ChapterNavigation<'_> {
                     } else {
                         None
                     };
-                    let map_spots_confirmed = map_spots
-                        .as_ref()
-                        .is_some_and(|rows| map_spots_confirm_chapter(rows, &map.spots));
+                    let identity = map_spots.as_ref().map_or(MapIdentity::Unknown, |rows| {
+                        map_identity(rows, &map.spots, &catalog.competitors)
+                    });
+                    let map_spots_confirmed = identity == MapIdentity::Confirmed;
                     let banners = if !map_spots_confirmed
                         && (terminal
                             || world_header(&header)
@@ -252,7 +341,7 @@ impl ChapterNavigation<'_> {
                         None
                     };
                     let locations = if !terminal && unique_label(&buttons, "关闭").is_some() {
-                        read(cv, frame, LISTING_PLAQUE_AREA)?
+                        read_listing_plaque(map, spot_names, false, |area| read(cv, frame, area))?
                     } else {
                         Vec::new()
                     };
@@ -269,9 +358,22 @@ impl ChapterNavigation<'_> {
                         },
                         map_spots,
                         locations,
+                        identity,
                     ))
                 },
             )?;
+            if identity == MapIdentity::Shared {
+                shared_reads += 1;
+                if shared_reads >= 3 {
+                    return Err(NavError::Uncertain(
+                        "当前地点同时属于多个章节，请核对章节地图后重试".into(),
+                    ));
+                }
+                self.cancel.wait(Duration::from_millis(350));
+                need_fresh = true;
+                continue;
+            }
+            shared_reads = 0;
             self.size = size;
             need_fresh = false;
             eprintln!(
@@ -347,7 +449,7 @@ fn open_chapter_spot_listing(
     device: &adb::Adb,
     cancel: &OperationCancellation,
     map: &ChapterMap,
-    headers: &[(String, String)],
+    catalog: &ChapterCatalog,
     spot: &str,
     spot_names: &[String],
     target: (f64, f64),
@@ -364,10 +466,13 @@ fn open_chapter_spot_listing(
         cancel,
         size,
     }
-    .reach(map, headers, skip_cleared_banner)?;
+    .reach(map, catalog, spot_names, skip_cleared_banner)?;
 
     let mut arrival = Some(arrival);
-    let mut listing = ListingRoute::default();
+    let mut listing = ListingRoute {
+        competitors: &catalog.competitors,
+        ..Default::default()
+    };
     let mut prefetched_rows: Option<Vec<OcrFragment>> = None;
     let mut need_fresh = false;
     let size = loop {
@@ -393,7 +498,7 @@ fn open_chapter_spot_listing(
                     let buttons = read(cv, frame, button_area)?;
                     let close = unique_label(&buttons, "关闭").is_some();
                     let locations = if close {
-                        read(cv, frame, LISTING_PLAQUE_AREA)?
+                        listing.read_plaque(map, spot_names, |area| read(cv, frame, area))?
                     } else {
                         Vec::new()
                     };
@@ -481,6 +586,7 @@ fn open_chapter_spot_listing(
             };
             prefetched_rows = verify_map_after_pan(
                 map,
+                &catalog.competitors,
                 || {
                     observe_with_recovery(app, cv, device, cancel, frame, true, |cv, frame, _| {
                         observe_map_after_pan(cv, frame, map, button_area)
@@ -494,7 +600,7 @@ fn open_chapter_spot_listing(
         };
         let ambiguous_spot = spot_name_has_distinct_coords(map, spot_names);
         let mut target_point = point;
-        let try_open = |cv: &mut SidecarClient, point| -> Result<bool, NavError> {
+        let try_open = |cv: &mut SidecarClient, point| -> Result<OpenListingOutcome, NavError> {
             cancel.check()?;
             crate::touch::tap_humanized_with_cv(device, cv, size, point)?;
             cancel.wait(Duration::from_millis(850));
@@ -502,13 +608,17 @@ fn open_chapter_spot_listing(
                 map,
                 spot,
                 spot_names,
-                || {
+                |final_attempt| {
                     cancel.check()?;
                     observe_with_recovery(app, cv, device, cancel, frame, true, |cv, frame, _| {
-                        if unique_label(&read(cv, frame, button_area)?, "关闭").is_none() {
+                        let Some(close) = unique_label(&read(cv, frame, button_area)?, "关闭")
+                        else {
                             return Ok(None);
-                        }
-                        read(cv, frame, LISTING_PLAQUE_AREA).map(Some)
+                        };
+                        read_listing_plaque(map, spot_names, final_attempt, |area| {
+                            read(cv, frame, area)
+                        })
+                        .map(|rows| Some((close, rows)))
                     })
                 },
                 || {
@@ -519,14 +629,14 @@ fn open_chapter_spot_listing(
         };
         let mut open = false;
         for attempt in 0..2 {
-            let icon_point = spot_tap_point(target_point);
-            open = try_open(cv, icon_point)?;
-            if !open
-                && (icon_point.y - target_point.y).abs() > 1e-6
-                && !is_map_hud_zone(target_point)
-            {
-                open = try_open(cv, target_point)?;
-            }
+            open = open_spot_at(cv, spot, target_point, try_open, |cv, close| {
+                cancel.check()?;
+                crate::touch::tap_humanized_with_cv(device, cv, size, close)?;
+                cancel.wait(Duration::from_millis(900));
+                observe_with_recovery(app, cv, device, cancel, frame, true, |cv, frame, _| {
+                    read(cv, frame, button_area)
+                })
+            })?;
             if open || attempt > 0 || ambiguous_spot {
                 break;
             }
@@ -536,15 +646,13 @@ fn open_chapter_spot_listing(
                 observe_with_recovery(app, cv, device, cancel, frame, true, |cv, frame, _| {
                     read(cv, frame, MAP_BODY_AREA)
                 })?;
-            let Some(refreshed) = spot_point(&settled_rows, spot_names) else {
+            let Some(refreshed) = spot_point(&settled_rows, spot_names, map) else {
                 break;
             };
             target_point = refreshed;
         }
         if !open {
-            return Err(NavError::Uncertain(format!(
-                "未能核对「{spot}」的关卡列表，请查看模拟器"
-            )));
+            return Err(unverified_listing(spot));
         }
     }
 
@@ -580,40 +688,60 @@ pub(in crate::commands::automation) struct LocatedCard {
     size: (u32, u32),
 }
 
-fn read_free_card(
-    cv: &mut SidecarClient,
-    frame: &Path,
-    rows: &[OcrFragment],
-    view: &mut ChapterQuestObservation,
-) -> Result<(), String> {
-    let title = &view.title;
+pub(super) fn free_card_title(rows: &[OcrFragment], title: &str) -> Result<Option<usize>, String> {
+    let title = canonical(title);
     let mut matched = rows
         .iter()
-        .filter(|r| r.ocr_confidence >= 0.90 && canonical(&r.text) == canonical(title));
-    let row = matched.next().ok_or("未能核对自由关标题")?;
+        .enumerate()
+        .filter(|(_, row)| row.ocr_confidence >= 0.90 && canonical(&row.text) == title);
+    let first = matched.next();
     if matched.next().is_some() {
         return Err("同名自由关列表不唯一，请核对后重试".into());
     }
+    Ok(first.map(|(index, _)| index))
+}
+
+fn read_free_card(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    rows: &mut [OcrFragment],
+    title_index: usize,
+    view: &mut ChapterQuestObservation,
+    guard: &FreeCardGuard,
+) -> Result<Point, String> {
+    // The daily AP readers take the first normalized match. Anchor them to
+    // the exact OCR fragment that passed the chapter's unique title check.
+    rows.swap(0, title_index);
+    let row = &rows[0];
+    let title = &row.text;
+    let row_ap = quest_row_reading(rows, title)
+        .map(|(_, ap)| ap)
+        .unwrap_or(ApReading::Missing);
+    view.ap = row_ap.confirmed();
+    guard.record(&row_ap, None)?;
     let progress = cv.read_cn_free_quest(frame, row.region)?;
     view.progress = progress.progress;
     view.total = progress.total;
     view.reward_claimed = progress.reward_claimed;
     view.first_clear_crystal = progress.first_clear_crystal;
     view.evidence = progress.evidence;
-    let ocr_ap = if let Some(area) = ambiguous_ap_digits_region(rows, title) {
-        let digits = cv.ocr_region(Some(frame), area)?.fragments;
-        quest_row_with_numeric_ap_reading(rows, title, &digits)
-            .map(|(_, ap)| ap)
-            .unwrap_or(ApReading::Missing)
-    } else {
-        quest_row_reading(rows, title)
-            .map(|(_, ap)| ap)
-            .unwrap_or(ApReading::Missing)
-    };
     let sidecar_ap =
         ApReading::from_sidecar(progress.ap, progress.ap_conflict, progress.ap_observed);
-    view.ap = merge_free_quest_ap(ocr_ap, sidecar_ap);
-    Ok(())
+    let mut ap = merge_free_quest_ap(row_ap, sidecar_ap);
+    view.ap = ap.confirmed();
+    guard.record(&ap, view.reward_claimed)?;
+    if let Some(area) = ambiguous_ap_digits_region(rows, title) {
+        let digits = cv.ocr_region(Some(frame), area)?.fragments;
+        if let Some((_, numeric)) = quest_row_with_numeric_ap_reading(rows, title, &digits) {
+            ap = merge_free_quest_ap(numeric, ap);
+            view.ap = ap.confirmed();
+            guard.record(&ap, view.reward_claimed)?;
+        }
+    }
+    Ok(Point::new(
+        row.region.x + row.region.w / 2.,
+        row.region.y + row.region.h / 2.,
+    ))
 }
 
 fn enter_card(
@@ -643,10 +771,120 @@ fn enter_card(
     Err("已点选一次原关卡，未读到助战列表。请核对游戏画面及自然 AP".into())
 }
 
+pub(super) struct LiveCardCheck {
+    pub(super) live: ChapterQuestObservation,
+    /// Verified title center and whether it matches the preceding position.
+    pub(super) measurement: Result<(Point, bool), String>,
+}
+
+#[derive(Clone, Copy)]
+enum FreeCardRejection {
+    Conflict,
+    Price(u32),
+    Claimed,
+}
+
+/// Evidence outlives the frozen frame, including errors from a later digit
+/// read or unfreeze. None means a read-only probe with no entry authorization.
+pub(super) struct FreeCardGuard {
+    expected_ap: Option<u32>,
+    confirmed_rejection: std::cell::Cell<Option<FreeCardRejection>>,
+}
+
+impl FreeCardGuard {
+    pub(super) fn new(expected_ap: Option<u32>) -> Self {
+        Self {
+            expected_ap,
+            confirmed_rejection: std::cell::Cell::new(None),
+        }
+    }
+
+    pub(super) fn record(&self, reading: &ApReading, claimed: Option<bool>) -> Result<(), String> {
+        let rejection = match reading {
+            ApReading::Conflict => FreeCardRejection::Conflict,
+            ApReading::Unique(actual) if *actual != self.expected_ap.unwrap_or(0) => {
+                FreeCardRejection::Price(*actual)
+            }
+            _ if claimed == Some(true) => FreeCardRejection::Claimed,
+            _ => return Ok(()),
+        };
+        self.confirmed_rejection.set(Some(rejection));
+        self.check(true)
+    }
+
+    pub(super) fn check(&self, complete: bool) -> Result<(), String> {
+        match self.confirmed_rejection.get() {
+            None => Ok(()),
+            Some(FreeCardRejection::Conflict) => {
+                Err("当前关卡 AP 读数冲突，请重新核对 AP 后继续".into())
+            }
+            // Only a complete read-only probe may pass the original evidence
+            // to the queue for reward accounting and natural-AP policy.
+            Some(_) if complete && self.expected_ap.is_none() => Ok(()),
+            Some(FreeCardRejection::Price(ap)) => {
+                Err(format!("当前关卡消耗 {ap} AP，请重新核对后继续"))
+            }
+            Some(FreeCardRejection::Claimed) => {
+                Err("当前关卡首通奖励已领取，请重新核对进度".into())
+            }
+        }
+    }
+}
+
+/// Only the read-only check may repeat. Modal and capture failures propagate
+/// immediately, as do confirmed changes to the reward or entry price.
+pub(super) fn verify_probed_card(
+    expected: &ChapterQuestObservation,
+    probe: Point,
+    expected_ap: u32,
+    mut observe: impl FnMut(&FreeCardGuard, Point) -> Result<LiveCardCheck, String>,
+    mut wait: impl FnMut() -> Result<(), String>,
+) -> Result<Point, String> {
+    const CHANGED: &str = "当前关卡列表或 AP 已变化，请重新核对 AP 后继续";
+    validate_free_entry_at(expected, expected_ap)?;
+    let guard = FreeCardGuard::new(Some(expected_ap));
+    let mut retries = 0;
+    let mut settled_candidate = None;
+    loop {
+        let observed = observe(&guard, settled_candidate.unwrap_or(probe));
+        guard.check(observed.is_ok())?;
+        let LiveCardCheck { live, measurement } = observed?;
+        if live.reward_claimed == Some(true) || live.ap.is_some_and(|ap| ap != expected_ap) {
+            validate_free_entry_at(&live, expected_ap)?;
+        }
+        let check = measurement.and_then(|reading| {
+            validate_free_entry_at(&live, expected_ap)?;
+            if (live.progress, live.total) != (expected.progress, expected.total) {
+                return Err(CHANGED.into());
+            }
+            Ok(reading)
+        });
+        match check {
+            Ok((point, settled)) => {
+                // Bound every frame against the probe, even as the drawer decelerates.
+                if (point.y - probe.y).abs() > 0.035 || (point.x - probe.x).abs() > 0.12 {
+                    return Err(CHANGED.into());
+                }
+                if settled {
+                    return Ok(point);
+                }
+                if retries == 2 {
+                    return Err(CHANGED.into());
+                }
+                settled_candidate = Some(point);
+            }
+            Err(error) if settled_candidate.is_some() || retries == 2 => return Err(error),
+            Err(_) => {}
+        }
+        retries += 1;
+        wait()?;
+    }
+}
+
 pub(in crate::commands::automation) async fn enter_probed_card(
     session: &mut Option<CnMenuSession>,
     app: crate::ProfileApp,
-    card: LocatedCard,
+    mut card: LocatedCard,
     expected_ap: u32,
     stop: Arc<AtomicBool>,
 ) -> Result<ChapterQuestObservation, String> {
@@ -659,36 +897,49 @@ pub(in crate::commands::automation) async fn enter_probed_card(
         app.clone(),
         Some(stop.clone()),
         move |cv, frame, device, cancel| {
-            validate_free_entry_at(&card.view, expected_ap)?;
-            // Recheck identity, live price and progress together, even when
-            // the background did not change. Never compare or replay old PNGs.
-            observe_with_recovery(
-                &nav_app,
-                cv,
-                device,
-                cancel,
-                frame,
-                true,
-                |cv, frame, size| {
-                    abort_if_dangerous_resource_screen(cv, frame)?;
-                    let rows = read(cv, frame, [0.602, 0.13, 0.27, 0.70])?;
-                    let mut live = card.view.clone();
-                    read_free_card(cv, frame, &rows, &mut live)?;
-                    let row = quest_row(&rows, &live.title).map(|(point, _)| (point, live.ap));
-                    let same_card = if expected_ap == 0 {
-                        validate_free_entry(&live)?;
-                        same_zero_ap_card(card.point, row)
-                    } else {
-                        validate_free_entry_at(&live, expected_ap)?;
-                        same_ap_card(card.point, expected_ap, row)
-                    };
-                    if size != card.size
-                        || !same_card
-                        || (live.progress, live.total) != (card.view.progress, card.view.total)
-                    {
-                        return Err("当前关卡列表或 AP 已变化，请重新核对 AP 后继续".into());
-                    }
-                    Ok(())
+            card.point = verify_probed_card(
+                &card.view,
+                card.point,
+                expected_ap,
+                |guard, previous| {
+                    observe_with_recovery_checked(
+                        &nav_app,
+                        cv,
+                        device,
+                        cancel,
+                        frame,
+                        true,
+                        |complete| guard.check(complete),
+                        |cv, frame, size| {
+                            abort_if_dangerous_resource_screen(cv, frame)?;
+                            if size != card.size {
+                                return Err("当前关卡列表或 AP 已变化，请重新核对 AP 后继续".into());
+                            }
+                            let mut rows = read(cv, frame, [0.602, 0.13, 0.27, 0.70])?;
+                            let mut live = card.view.clone();
+                            let measurement =
+                                free_card_title(&rows, &live.title).and_then(|index| {
+                                    let index = index.ok_or("未能核对自由关标题")?;
+                                    let point = read_free_card(
+                                        cv, frame, &mut rows, index, &mut live, guard,
+                                    )?;
+                                    let row = Some((point, live.ap));
+                                    let settled = if expected_ap == 0 {
+                                        validate_free_entry(&live)?;
+                                        same_zero_ap_card(previous, row)
+                                    } else {
+                                        validate_free_entry_at(&live, expected_ap)?;
+                                        same_ap_card(previous, expected_ap, row)
+                                    };
+                                    Ok((point, settled))
+                                });
+                            Ok(LiveCardCheck { live, measurement })
+                        },
+                    )
+                },
+                || {
+                    cancel.wait(Duration::from_millis(350));
+                    cancel.check()
                 },
             )?;
             enter_card(&nav_app, cv, frame, device, cancel, &card, Some(&stop))?;
@@ -724,7 +975,9 @@ pub(super) async fn chapter_quest_typed(
     skip_cleared_banner: bool,
 ) -> Result<LocatedCard, NavError> {
     let map = chapter_map_for(app.clone(), cache.clone(), quest_id, true).await?;
-    let headers = cache.chapter_headers().await;
+    let catalog = cache
+        .with_chapter_maps(|maps| ChapterCatalog::new(maps, &map))
+        .await?;
     let (spot, spot_names, title, target) = map
         .spots
         .iter()
@@ -769,7 +1022,7 @@ pub(super) async fn chapter_quest_typed(
                 device,
                 cancel,
                 &map,
-                &headers,
+                &catalog,
                 &spot,
                 &spot_names,
                 target,
@@ -782,37 +1035,52 @@ pub(super) async fn chapter_quest_typed(
 
             let spot_is_ambiguous = spot_name_has_distinct_coords(&map, &spot_names);
             let mut scroller = ListingScroll::default();
+            let guard = FreeCardGuard::new(enter_at_ap);
             let mut fresh = false;
-            let (rows, observed, size) = loop {
+            let card = loop {
                 cancel.check()?;
-                let (rows, empty_banner, observed, observed_size) = observe_with_recovery(
+                let (rows, empty_banner, observed) = observe_with_recovery_checked(
                     &nav_app, cv, device, cancel, frame, fresh,
+                    |complete| guard.check(complete),
                     |cv, frame, size| {
-                        let rows = read(cv, frame, [0.602, 0.13, 0.27, 0.70])?;
-                        let Some((message, ap)) = located(&rows, &title) else {
-                            let empty = read(cv, frame, [0.52, 0.40, 0.44, 0.2])?;
-                            return Ok((rows, empty, None, size));
-                        };
+                        let mut rows = read(cv, frame, [0.602, 0.13, 0.27, 0.70])?;
                         let mut view = ChapterQuestObservation {
                             quest_id,
                             title: title.clone(),
                             spot: spot.clone(),
-                            ap,
+                            ap: None,
                             progress: None,
                             total: None,
                             reward_claimed: None,
                             first_clear_crystal: None,
-                            evidence: message,
+                            evidence: String::new(),
                         };
-                        if read_free {
-                            read_free_card(cv, frame, &rows, &mut view)?;
-                        }
-                        Ok((rows, Vec::new(), Some(view), size))
+                        let point = if read_free {
+                            free_card_title(&rows, &title)?
+                                .map(|index| read_free_card(cv, frame, &mut rows, index, &mut view, &guard))
+                                .transpose()?
+                        } else {
+                            located(&rows, &title).and_then(|(message, ap)| {
+                                view.evidence = message;
+                                view.ap = ap;
+                                quest_row(&rows, &title).map(|(point, _)| point)
+                            })
+                        };
+                        let Some(point) = point else {
+                            let empty = read(cv, frame, [0.52, 0.40, 0.44, 0.2])?;
+                            return Ok((rows, empty, None));
+                        };
+                        Ok((rows, Vec::new(), Some(LocatedCard { view, point, size })))
                     },
                 )?;
                 fresh = true;
+                if let Some(card) = observed {
+                    break card;
+                }
                 match scroller.next(&rows, &empty_banner, &spot, &title) {
-                    ListingScrollAction::Found(_, _) => break (rows, observed, observed_size),
+                    ListingScrollAction::Found(_, _) => {
+                        return Ok(Err(NavError::Uncertain("未能核对自由关标题".into())));
+                    }
                     ListingScrollAction::Locked(msg) => {
                         if spot_is_ambiguous {
                             return Ok(Err(NavError::Uncertain(format!(
@@ -838,20 +1106,11 @@ pub(super) async fn chapter_quest_typed(
                 }
             };
 
-            let Some(view) = observed else {
-                return Ok(Err(NavError::SpotLocked(format!(
-                    "已打开「{spot}」，当前列表未显示「{title}」，请核对开放进度或滚动列表后重试"
-                ))));
-            };
-            let Some((point, ap)) = quest_row(&rows, &title) else {
-                return Ok(Err(NavError::Uncertain("关卡列表已变化，请重新定位".into())));
-            };
-            let card = LocatedCard { view, point, size };
             if let Some(expected) = enter_at_ap {
                 if read_free {
                     validate_free_entry_at(&card.view, expected)?;
                 }
-                if (if read_free { card.view.ap } else { ap }) != Some(expected) {
+                if card.view.ap != Some(expected) {
                     return Ok(Err(NavError::Uncertain(
                         "游戏中的 AP 与原关卡记录不一致，请重新核对后运行".into(),
                     )));
@@ -901,7 +1160,9 @@ pub(super) async fn locate_story_chapter_quest(
     external_cancel: Option<Arc<AtomicBool>>,
 ) -> Result<crate::screen::StoryQuestListView, String> {
     let map = chapter_map_for(app.clone(), cache.clone(), quest_id, true).await?;
-    let headers = cache.chapter_headers().await;
+    let catalog = cache
+        .with_chapter_maps(|maps| ChapterCatalog::new(maps, &map))
+        .await?;
     let (spot, spot_names, title, target) = map
         .spots
         .iter()
@@ -955,7 +1216,7 @@ pub(super) async fn locate_story_chapter_quest(
                     cancel,
                     size,
                 }
-                .reach(&map, &headers, false)
+                .reach(&map, &catalog, &[], false)
                 .is_ok();
                 if reached {
                     let view = observe_with_recovery(&nav_app, cv, device, cancel, frame, false, |cv, frame, _| {
@@ -978,7 +1239,7 @@ pub(super) async fn locate_story_chapter_quest(
                 device,
                 cancel,
                 &map,
-                &headers,
+                &catalog,
                 &spot,
                 &spot_names,
                 target,

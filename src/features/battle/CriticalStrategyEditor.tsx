@@ -219,7 +219,7 @@ export function CriticalStrategyEditor({
     const newIndex = chains.indexOf(overChain);
     if (oldIndex < 0 || newIndex < 0) return;
     onChange({
-      memberPriority: members.map((item) => item.priority),
+      memberPriority: strategy?.memberPriority ?? [],
       chainPriority: arrayMove(chains, oldIndex, newIndex),
     });
   };

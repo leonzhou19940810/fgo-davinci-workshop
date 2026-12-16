@@ -11,24 +11,62 @@ mod battle;
 mod routing;
 mod story;
 
+#[cfg(test)]
+#[path = "tests/cancellation.rs"]
+mod cancellation;
+
 pub(super) use routing::*;
+
+/// A handoff supplies the final status text instead of the generic completion log.
+pub(super) type CompletionMessage = (&'static str, &'static str);
 
 impl Runner {
     // -- main loop -----------------------------------------------------------
 
-    pub fn run(mut self) {
+    pub fn run(self) {
+        self.run_with_terminal_status(Self::emit);
+    }
+
+    pub(super) fn run_with_terminal_status(mut self, emit: impl FnMut(&Self, &str, &str)) {
         let mut support_trace = SupportSearchTrace::default();
         let result = self.run_loop(&mut support_trace);
-        // Every normal/error/cancel return from run_loop preserves this segment's
-        // remaining battles and already-used AP recovery allowance.
+        self.finish_run(result, &mut support_trace, emit);
+    }
+
+    fn finish_run(
+        &mut self,
+        result: AutomationResult<Option<CompletionMessage>>,
+        support_trace: &mut SupportSearchTrace,
+        mut emit: impl FnMut(&Self, &str, &str),
+    ) {
+        // Checkpoint every segment, even when cancel races with a completed run.
         let checkpoint = self.maintenance_checkpoint();
-        let result = result.and(checkpoint);
+        let completion = result.as_ref().ok().copied().flatten();
         let result = if self.is_cancelled() {
-            self.transition_lifecycle(RunnerLifecycleEvent::StopRequested);
             Ok(())
         } else {
-            result
+            result.and(checkpoint)
         };
+        if result.is_ok() {
+            // StopRequested only changes active states. A rejected stop can
+            // mean the last action already finished, even on a cancelled loop.
+            match self
+                .transition_lifecycle(RunnerLifecycleEvent::StopRequested)
+                .next
+            {
+                RunnerState::Idle => {
+                    self.clear_team_verification_report();
+                    emit(self, "", "自动化已停止");
+                }
+                RunnerState::Finished => {
+                    let (screen, message) = completion.unwrap_or(("", "自动化已完成"));
+                    emit(self, screen, message);
+                }
+                // Failed actions publish their own specific error at the failure site.
+                RunnerState::Error { .. } => {}
+                _ => unreachable!("StopRequested resolves all active states"),
+            }
+        }
         if support_trace.is_active() {
             let failed = result.is_err()
                 || matches!(*self.state.lock_or_recover(), RunnerState::Error { .. });
@@ -51,12 +89,15 @@ impl Runner {
             self.transition_lifecycle(RunnerLifecycleEvent::Failed {
                 message: message.to_string(),
             });
-            self.emit("CV", &message.to_string());
+            emit(self, "CV", &message.to_string());
             self.save_recognition_failure(&message.to_string());
         }
     }
 
-    pub(super) fn run_loop(&mut self, support_trace: &mut SupportSearchTrace) -> AutomationResult<()> {
+    pub(super) fn run_loop(
+        &mut self,
+        support_trace: &mut SupportSearchTrace,
+    ) -> AutomationResult<Option<CompletionMessage>> {
         if let Some(host) = self.io.desktop() {
             let cv = host.cv.as_mut().expect("runner sidecar missing");
             if self.interlude.is_some() || self.config.story_clear {
@@ -92,9 +133,7 @@ impl Runner {
 
         loop {
             if self.is_cancelled() {
-                self.transition_lifecycle(RunnerLifecycleEvent::StopRequested);
-                self.emit("", "自动化已停止");
-                return Ok(());
+                return Ok(None);
             }
 
             self.checkpoint_run_statistics_if_due();
@@ -115,7 +154,7 @@ impl Runner {
                 detection
             };
             if self.is_cancelled() {
-                return Ok(());
+                return Ok(None);
             }
             let screen = match detection.recoverable()? {
                 Ok(s) => s,
@@ -125,7 +164,7 @@ impl Runner {
                     });
                     self.emit("", &format!("画面识别失败: {e}"));
                     self.save_recognition_failure(&e.to_string());
-                    return Ok(());
+                    return Ok(None);
                 }
             };
 
@@ -133,7 +172,7 @@ impl Runner {
             let screen =
                 screens.observe(screen, single_chapter, self.clock.now(), settlement_budget)?;
             if !self.maintenance_accept_resume_screen(screen) {
-                return Ok(());
+                return Ok(None);
             }
 
             #[cfg(dev)]
@@ -162,15 +201,13 @@ impl Runner {
             self.resolve_pending_ap_recovery(screen);
 
             if self.handle_interlude_screen(screen)? {
-                let finished = matches!(*self.state.lock_or_recover(), RunnerState::Finished);
-                if finished {
-                    self.emit("", "自动化已完成");
-                    return Ok(());
-                }
                 if self.is_cancelled()
-                    || matches!(*self.state.lock_or_recover(), RunnerState::Error { .. })
+                    || matches!(
+                        *self.state.lock_or_recover(),
+                        RunnerState::Finished | RunnerState::Error { .. }
+                    )
                 {
-                    return Ok(());
+                    return Ok(None);
                 }
                 unknown_count = 0;
                 last_detected_screen = screen;
@@ -189,10 +226,9 @@ impl Runner {
                 screen,
                 self.completed_mission_runs,
             ) {
-                self.finish_story_clear_post_battle_handoff(
+                return Ok(Some(self.finish_story_clear_post_battle_handoff(
                     "本场剧情战斗已结算，交回主线物语流程处理后续剧情与奖励",
-                );
-                return Ok(());
+                )));
             }
 
             // Scripted / zero-drop story fights can skip BattleResult screens and
@@ -203,10 +239,9 @@ impl Runner {
                 && self.completed_mission_runs == 0
                 && screen == Screen::InterludeCompletion
             {
-                self.finish_story_clear_post_battle_handoff(
+                return Ok(Some(self.finish_story_clear_post_battle_handoff(
                     "本场剧情战斗已进入通关奖励页，交回主线物语流程处理",
-                );
-                return Ok(());
+                )));
             }
 
             // `战斗前编队` story quests play an InterludeStory cutscene AFTER
@@ -218,7 +253,7 @@ impl Runner {
             {
                 let paused = self.handle_story_clear_in_run_story()?;
                 if paused || matches!(*self.state.lock_or_recover(), RunnerState::Error { .. }) {
-                    return Ok(());
+                    return Ok(None);
                 }
                 self.battle.resume_after_team_verification(self.clock.now());
                 unknown_count = 0;
@@ -246,7 +281,7 @@ impl Runner {
                         if self.is_cancelled()
                             || matches!(*self.state.lock_or_recover(), RunnerState::Error { .. })
                         {
-                            return Ok(());
+                            return Ok(None);
                         }
                         self.battle.resume_after_team_verification(self.clock.now());
                         unknown_count = 0;
@@ -279,19 +314,19 @@ impl Runner {
                 self.completed_mission_runs,
             ) && self.handle_chapter_clear_reward()?
             {
-                self.emit("", "本场首通奖励已确认，返回核对关卡进度");
-                return Ok(());
+                return Ok(Some(("", "本场首通奖励已确认，返回核对关卡进度")));
             }
 
             if chapter_clear_returned_to_map_probe(
-                self.config.chapter_clear,
+                self.config.chapter_clear && !self.config.story_clear,
                 self.server,
                 effective_post_result,
                 screen,
                 self.completed_mission_runs,
-            ) && self.probe_chapter_clear_map_return()?
-            {
-                return Ok(());
+            ) {
+                if let Some(message) = self.probe_chapter_clear_map_return()? {
+                    return Ok(Some(message));
+                }
             }
 
             if story_clear_returned_to_list_probe(
@@ -300,14 +335,15 @@ impl Runner {
                 effective_post_result,
                 screen,
                 self.completed_mission_runs,
-            ) && self.probe_story_clear_list_return()?
-            {
-                return Ok(());
+            ) {
+                if let Some(message) = self.probe_story_clear_list_return()? {
+                    return Ok(Some(message));
+                }
             }
 
             if matches!(screen, Screen::Battle | Screen::Attack)
                 && self.config.maintenance_id.is_some()
-                && self.config.checks_bond_slots()
+                && self.config.rotates_bond_slots()
                 && !self.maintenance_team_checked
             {
                 self.fail_action(
@@ -315,12 +351,12 @@ impl Runner {
                     "核对候补轮换",
                     "本轮未经过队伍确认，已暂停；请从原关重新进入队伍确认后继续".into(),
                 );
-                return Ok(());
+                return Ok(None);
             }
 
             if self.handle_battle_load_screen(screen)? {
                 if matches!(*self.state.lock_or_recover(), RunnerState::Error { .. }) {
-                    return Ok(());
+                    return Ok(None);
                 }
                 battle_step!(
                     self,
@@ -334,7 +370,7 @@ impl Runner {
             // transient loading frame mis-detected as BattleResult* can never arm
             // `post_result_settlement_seen` before the battle starts.
             if !self.observe_rank_up_quest_screen(screen) {
-                return Ok(());
+                return Ok(None);
             }
 
             // Battle needs an attack-button probe first; other observations
@@ -346,7 +382,7 @@ impl Runner {
                 self.battle.battle_not_actionable_polls = 0;
             }
             if screen != Screen::Battle && !self.skip_attack_animation_if_due(screen, false)? {
-                return Ok(());
+                return Ok(None);
             }
 
             if screen != Screen::BattleResultContinue {
@@ -442,7 +478,7 @@ impl Runner {
                             )?,
                             RankUpCompletionStep::Stopped
                         ) {
-                            return Ok(());
+                            return Ok(None);
                         }
                     }
                     PostResultAttackDecision::PauseSafely => {
@@ -452,7 +488,7 @@ impl Runner {
                             "战后结算期间连续识别到指令卡画面，无法确认是否进入新战斗，已安全暂停，请核对游戏画面"
                                 .into(),
                         );
-                        return Ok(());
+                        return Ok(None);
                     }
                     PostResultAttackDecision::ProceedNormal => {
                         unknown_count = 0;
@@ -533,7 +569,7 @@ impl Runner {
                         && unknown_count % 6 == 2
                         && self.check_chapter_clear_defeat_guard()?
                     {
-                        return Ok(());
+                        return Ok(None);
                     }
                     if self.config.story_clear
                         && self.server == Server::Cn
@@ -543,7 +579,7 @@ impl Runner {
                         && self.try_dismiss_story_info_modal(None)?
                     {
                         if matches!(*self.state.lock_or_recover(), RunnerState::Error { .. }) {
-                            return Ok(());
+                            return Ok(None);
                         }
                         unknown_count = 0;
                         battle_step!(
@@ -559,12 +595,16 @@ impl Runner {
                             || is_battle_result_screen(effective_post_result))
                         && self.completed_mission_runs == 0
                         && screen == Screen::Unknown
-                        && self.probe_story_clear_post_battle_completion(
+                    {
+                        let message = self.probe_story_clear_post_battle_completion(
                             is_battle_result_screen(effective_post_result),
                             unknown_count,
-                        )?
-                    {
-                        return Ok(());
+                        )?;
+                        if message.is_some()
+                            || matches!(*self.state.lock_or_recover(), RunnerState::Error { .. })
+                        {
+                            return Ok(message);
+                        }
                     }
                     if self.config.story_clear
                         && self.server == Server::Cn
@@ -572,9 +612,10 @@ impl Runner {
                         && self.completed_mission_runs == 0
                         && screen == Screen::Unknown
                         && unknown_count >= 2
-                        && self.probe_story_clear_list_return()?
                     {
-                        return Ok(());
+                        if let Some(message) = self.probe_story_clear_list_return()? {
+                            return Ok(Some(message));
+                        }
                     }
                     let budget = unknown_screen_budget(
                         self.config.unknown_screen_timeout_count,
@@ -633,7 +674,7 @@ impl Runner {
                             &stopped,
                         );
                         self.save_recognition_failure(&message);
-                        return Ok(());
+                        return Ok(None);
                     }
                     // Single unified post-result exit for RankUpQuest (covers both
                     // `InQuest` direct rewards and `AwaitingReturn` post-continue
@@ -645,7 +686,7 @@ impl Runner {
                         last_detected_screen,
                         true,
                     )? {
-                        RankUpCompletionStep::Stopped => return Ok(()),
+                        RankUpCompletionStep::Stopped => return Ok(None),
                         RankUpCompletionStep::HandledConfirmed => {
                             unknown_count = 0;
                             unknown_since = None;
@@ -700,14 +741,12 @@ impl Runner {
             }
 
             if self.is_cancelled()
-                || matches!(*self.state.lock_or_recover(), RunnerState::Error { .. })
+                || matches!(
+                    *self.state.lock_or_recover(),
+                    RunnerState::Finished | RunnerState::Error { .. }
+                )
             {
-                return Ok(());
-            }
-
-            if matches!(*self.state.lock_or_recover(), RunnerState::Finished) {
-                self.emit("", "自动化已完成");
-                return Ok(());
+                return Ok(None);
             }
 
             let poll_delay =

@@ -122,4 +122,4 @@ pub(crate) use resolution::*;
 mod replay;
 pub(crate) use replay::*;
 mod runtime;
-pub(crate) use runtime::build_party_members;
+pub(crate) use runtime::{build_party_members, resolve_grand_servant_runtime_configs};

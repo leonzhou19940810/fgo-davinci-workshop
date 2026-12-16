@@ -13,6 +13,7 @@ from mash_cv.cv import TemplateLoadError
 from .cv_test_support import (
     _clear_state,
     _gradient_patch,
+    _load_cn_support_select_assets,
     _make_bgr_image,
     _save_image,
 )
@@ -158,6 +159,45 @@ class TestDetectScreen:
 
         result = mash_cv._detect_screen(img)
         assert result["screen"] == "Attack"
+
+    @pytest.mark.parametrize("screenshot", [
+        "support_score_cn_40_62.png",
+        "grand_support_bond.png",
+        "support_extra_class_filter_cn.png",
+    ])
+    def test_cn_support_select_with_channel_overlay(self, screenshot):
+        _load_cn_support_select_assets()
+        image = cv2.imread(str(Path(__file__).parent / "test_data/screenshots" / screenshot))
+        assert image is not None
+        h, w = image.shape[:2]
+        # Keep the original left anchor usable independently of the new header.
+        without_title = image.copy()
+        without_title[:round(0.12 * h), round(0.78 * w):] = 0
+        assert mash_cv._detect_screen(without_title)["screen"] == "SupportSelect"
+
+        image[round(0.10 * h):round(0.28 * h), :round(0.08 * w)] = 0
+        cv2.circle(
+            image, (round(0.03 * w), round(0.18 * h)), round(0.04 * h),
+            (80, 180, 240), -1,
+        )
+        for frame in (image, cv2.resize(image, (1280, 720), interpolation=cv2.INTER_AREA)):
+            result = mash_cv._detect_screen(frame)
+            assert result["screen"] == "SupportSelect", (frame.shape, result)
+            assert result["score"] >= 0.85
+
+    @pytest.mark.parametrize("screenshot", [
+        "team_confirm_cn_olga.png",
+        "battle_scene_cn.png",
+        "ap_recovery_cn_silver_dialog.png",
+    ])
+    def test_cn_support_select_rejects_other_screens(self, screenshot):
+        _load_cn_support_select_assets()
+        image = cv2.imread(str(Path(__file__).parent / "test_data/screenshots" / screenshot))
+        assert image is not None
+        for frame in (image, cv2.resize(image, (1280, 720), interpolation=cv2.INTER_AREA)):
+            # A higher-scoring correct screen must not hide a false positive.
+            result = mash_cv._detect_screen(frame, ["SupportSelect"])
+            assert result["screen"] == "Unknown", (frame.shape, result)
 
     def test_cn_speed_one_card_screen_detects_as_attack(self):
         repo_root = Path(__file__).resolve().parents[3]

@@ -204,6 +204,7 @@ fn watch_route(
 
 pub(super) fn prepare_return(
     state: &mut MaintenanceTask,
+    projects: impl FnOnce() -> Result<Vec<super::Project>, String>,
     protected_slots: impl FnOnce(&super::Project) -> Result<super::BTreeSet<String>, String>,
     mut shop: impl FnMut(&mut MaintenanceTask) -> Result<(), String>,
     persist: impl FnOnce(&MaintenanceTask) -> Result<(), String>,
@@ -219,15 +220,69 @@ pub(super) fn prepare_return(
         }
         state.restock_requested = false;
     }
-    if let Err(error) = state.recheck_successors(protected_slots) {
-        persist(state)?;
-        return Err(error);
+    if !state.pending_successors.is_empty() && state.rotation_record.is_none() {
+        state.refresh_successor_list(&projects()?)?;
+        if let Err(error) = state.recheck_successors(protected_slots) {
+            persist(state)?;
+            return Err(error);
+        }
     }
     if requires_shop(state) {
         return shop(state);
     }
     state.summary.phase = MaintenancePhase::Returning;
     persist(state)
+}
+
+pub(super) fn prepare_arrived_resume(
+    state: &mut MaintenanceTask,
+    projects: impl FnOnce() -> Result<Vec<super::Project>, String>,
+    protected_slots: impl FnOnce(&super::Project) -> Result<super::BTreeSet<String>, String>,
+    persist: impl FnOnce(&MaintenanceTask) -> Result<(), String>,
+) -> Result<(), String> {
+    if state.summary.remaining_runs == Some(0) {
+        return Err("原定场数已完成".into());
+    }
+    if state.purchase.is_some() || state.summary.phase == MaintenancePhase::Submitted {
+        return Err("存在未核销的补购记录，请重新核对并继续".into());
+    }
+    if state.pending_successors.is_empty()
+        || state.rotation_record.is_some()
+        || state.summary.needs_verification
+    {
+        return Ok(());
+    }
+    let prior_phase = state.summary.phase;
+    state.refresh_successor_list(&projects()?)?;
+    let validation = state.recheck_successors(protected_slots);
+    if validation.is_err() && prior_phase == MaintenancePhase::Returning {
+        // Keep Returning so a subsequent retry after fixing settings still
+        // reuses the arrived support-page token instead of re-entering.
+        state.summary.phase = MaintenancePhase::Returning;
+    }
+    persist(state)?;
+    validation
+}
+
+fn recheck_arrived_successors(
+    app: &crate::ProfileApp,
+    run: &Arc<BattleRunHandle>,
+) -> Result<(), String> {
+    check_run(app, run)?;
+    locked(app, |state| {
+        if state.serial != selected_serial(app)? {
+            return Err("设备与原刷本任务不一致".into());
+        }
+        if state.route.is_none() {
+            return Err("原任务没有关卡返回记录".into());
+        }
+        prepare_arrived_resume(
+            state,
+            || super::read_projects(app),
+            |project| super::rotation::protected_slots(app, project),
+            |task| save(app, task),
+        )
+    })
 }
 
 fn native_transaction(app: &crate::ProfileApp, run: &Arc<BattleRunHandle>) -> Result<(), String> {
@@ -246,6 +301,7 @@ fn native_transaction(app: &crate::ProfileApp, run: &Arc<BattleRunHandle>) -> Re
         }
         prepare_return(
             state,
+            || super::read_projects(app),
             |project| super::rotation::protected_slots(app, project),
             |task| native_shop(app, run, task),
             |task| save(app, task),
@@ -310,6 +366,15 @@ pub(super) fn reuse_arrival(previous: &BondRoute, next: &BondRoute) -> bool {
         && !next.awaiting_entry
         && !next.token.is_empty()
         && previous.token != next.token
+}
+
+pub(super) fn can_reuse_arrival(state: &MaintenanceTask, next: &BondRoute) -> bool {
+    state.purchase.is_none()
+        && state.summary.phase != MaintenancePhase::Submitted
+        && state
+            .route
+            .as_ref()
+            .is_some_and(|prior| reuse_arrival(prior, next))
 }
 
 pub(super) fn should_reenter_route_on_paused_retry(
@@ -406,12 +471,17 @@ pub(super) fn resume_task(
         if before.serial != selected_serial(&app)? {
             return Err("设备与原刷本任务不一致".into());
         }
-        let prior_route = before.route.as_ref().ok_or("原任务没有关卡返回记录")?;
+        if before.route.is_none() {
+            return Err("原任务没有关卡返回记录".into());
+        }
         let arrived = cn_bond_workflow::get_pending_bond_route(app.clone())?
-            .is_some_and(|next| reuse_arrival(prior_route, &next));
+            .is_some_and(|next| can_reuse_arrival(&before, &next));
         // A fresh verified support-page token survives a crash between ingress
-        // and starting the next runner. Never leave and pay that ingress again.
-        if !arrived {
+        // and starting the next runner. Never leave and pay that ingress again,
+        // but still refresh and recheck pending 15-bond seats before resuming.
+        if arrived {
+            recheck_arrived_successors(&app, &run)?;
+        } else {
             native_transaction(&app, &run)?;
         }
         check_run(&app, &run)?;

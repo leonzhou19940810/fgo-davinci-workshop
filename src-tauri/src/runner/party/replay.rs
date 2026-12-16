@@ -103,8 +103,10 @@ pub(crate) fn apply_completed_turn_lineup_changes(
     turn: &BattleTurn,
     np_use_counts: &mut HashMap<PartyMemberRuntime, u32>,
 ) {
-    for card in &turn.attack_priority {
-        apply_attack_card_member_lineup_change(members, card, np_use_counts);
+    if turn.attack_mode == AttackMode::Normal {
+        for card in &turn.attack_priority {
+            apply_attack_card_member_lineup_change(members, card, np_use_counts);
+        }
     }
     for action in turn_preparation_actions(turn) {
         if let Some(resolved) = resolve_available_member_action(members, original_members, action) {
@@ -163,4 +165,26 @@ pub(crate) fn normal_current_party_members_from(
         }
     }
     members
+}
+
+#[test]
+fn only_normal_attack_replays_the_saved_np_after_order_change() {
+    for (mode, expected) in [("normal", 10), ("critical", 16), ("advanced", 16)] {
+        let scenes: Vec<BattleScene> = serde_json::from_value(serde_json::json!([{
+            "id":"wave", "turns":[
+                {"id":"swap", "preparationActions":[{
+                    "type":"equipment", "id":"swap", "skill":"skill_3",
+                    "orderChange":{"front":"servant_1","back":"servant_4"}
+                }], "attackMode":mode, "attackPriority":[{"id":"np","card":"servant_1_np"}]},
+                {"id":"next"}
+            ]
+        }]))
+        .unwrap();
+        let initial = [Some(10), Some(20), Some(30), Some(16), None, None];
+        assert_eq!(
+            normal_current_party_ids_from(initial, &scenes, 0, 1, None),
+            [Some(expected), Some(20), Some(30)],
+            "{mode}"
+        );
+    }
 }

@@ -51,7 +51,7 @@ pub(crate) fn grand_support_ce_ids(config: &RunConfig, index: usize) -> Vec<u32>
 pub(crate) const SUPPORT_CE_X: f64 = 0.030;
 pub(crate) const SUPPORT_CE_W: f64 = 0.145;
 pub(crate) const SUPPORT_CE_H: f64 = 0.080;
-pub(crate) const SUPPORT_CE_CENTER_FROM_BUTTON_TOP_Y: f64 = 0.200;
+pub(crate) const SUPPORT_CE_CENTER_FROM_BUTTON_TOP_Y: f64 = 0.188;
 /// Grand support rows show three CE strips in a fixed left-side column.
 /// Their vertical position tracks the right-side "助战编队确认" panel in
 /// Grand support rows. The panel's top edge is cleaner than the score

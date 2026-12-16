@@ -29,6 +29,47 @@ impl Runner {
         Ok(path)
     }
 
+    pub(super) fn read_np_cards(
+        &mut self,
+        action: &str,
+    ) -> AutomationResult<Option<Vec<NoblePhantasmMatch>>> {
+        let started = self.clock.now();
+        let mut attempt = 0;
+        loop {
+            if self.is_cancelled() || self.attack_read_expired(started, action) {
+                return Ok(None);
+            }
+            let mut nps = match battle_step!(
+                self,
+                "battle.recognize_np",
+                self.sidecar().find_noble_phantasms(None, None)
+            )
+            .recoverable()?
+            {
+                Ok(nps) => nps,
+                Err(err) => {
+                    self.fail_action("Attack", action, err.to_string());
+                    return Ok(None);
+                }
+            };
+            self.emit_np_recognition_diagnostics("Attack", &nps);
+            if !np_card_read_complete(&nps) {
+                self.emit("Attack", "宝具卡尚未识别完整，等待卡面稳定后重试");
+            } else if np_card_needs_reveal_retry(&nps, attempt) {
+                attempt += 1;
+                self.emit("Attack", "宝具条已亮，等待宝具卡显示后重试");
+            } else {
+                apply_np_detection_mode(&mut nps, NoblePhantasmDetectionMode::Card);
+                return Ok(Some(nps));
+            }
+            battle_step!(
+                self,
+                "battle.card_settle_wait",
+                self.clock.sleep(ACTION_DELAY)
+            );
+        }
+    }
+
     pub(crate) fn read_attack_state(
         &mut self,
         party_ids: &[Option<u32>; 3],
@@ -262,45 +303,17 @@ impl Runner {
             }
         }
         let recognize_noble_phantasms = self.current_attack_requires_np_recognition();
-        let np_started = self.clock.now();
         let nps = if !recognize_noble_phantasms {
             self.battle.pre_attack_nps = None;
             Vec::new()
         } else {
             match np_detection_mode {
-                NoblePhantasmDetectionMode::Card => loop {
-                    if self.attack_read_expired(np_started, "识别宝具卡") {
+                NoblePhantasmDetectionMode::Card => {
+                    let Some(nps) = self.read_np_cards("识别宝具卡")? else {
                         return Ok(None);
-                    }
-                    let mut nps = match battle_step!(
-                        self,
-                        "battle.recognize_np",
-                        self.sidecar().find_noble_phantasms(None, None)
-                    )
-                    .recoverable()?
-                    {
-                        Ok(n) => n,
-                        Err(err) => {
-                            self.fail_action("Attack", "识别宝具卡", err.to_string());
-                            return Ok(None);
-                        }
                     };
-                    self.emit_np_recognition_diagnostics("Attack", &nps);
-                    apply_np_detection_mode(&mut nps, np_detection_mode);
-
-                    if np_card_read_complete(&nps) {
-                        break nps;
-                    }
-                    if self.is_cancelled() {
-                        return Ok(None);
-                    }
-                    self.emit("Attack", "宝具卡尚未识别完整，等待卡面稳定后重试");
-                    battle_step!(
-                        self,
-                        "battle.card_settle_wait",
-                        self.clock.sleep(ACTION_DELAY)
-                    );
-                },
+                    nps
+                }
                 NoblePhantasmDetectionMode::Gauge => {
                     let Some(nps) = self.read_noble_phantasm_gauges("Attack", false)? else {
                         return Ok(None);

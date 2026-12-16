@@ -1,4 +1,5 @@
 use super::*;
+use crate::runner::engine::CompletionMessage;
 
 /// Latch the most recent battle-result screen across the post-loot transition
 /// so a single false-positive `Screen::Battle` fade frame between
@@ -177,7 +178,7 @@ impl Runner {
         &mut self,
         after_battle_result: bool,
         unknown_count: u32,
-    ) -> AutomationResult<bool> {
+    ) -> AutomationResult<Option<CompletionMessage>> {
         let has_reward_continue = self
             .observations()
             .element("InterludeCompletion", "reward_continue")
@@ -203,10 +204,10 @@ impl Runner {
             || has_ocr_continue
             || sustained_post_result_unknown)
         {
-            return Ok(false);
+            return Ok(None);
         }
         if self.check_chapter_clear_defeat_guard()? {
-            return Ok(true);
+            return Ok(None);
         }
         let reason = if has_reward_continue || has_ocr_continue {
             "本场剧情战斗已进入通关报酬/继续画面，交回主线物语流程处理"
@@ -215,44 +216,53 @@ impl Runner {
         } else {
             "本场剧情战斗已结算并离开结算页，交回主线物语流程继续处理后续过场与奖励"
         };
-        self.finish_story_clear_post_battle_handoff(reason);
-        Ok(true)
+        Ok(Some(self.finish_story_clear_post_battle_handoff(reason)))
     }
 
     /// Free Quest first-clear stages 1/3 and 2/3 return straight from battle
     /// results to the chapter map without a repeat dialog or crystal popup.
-    pub(crate) fn probe_chapter_clear_map_return(&mut self) -> AutomationResult<bool> {
+    pub(crate) fn probe_chapter_clear_map_return(
+        &mut self,
+    ) -> AutomationResult<Option<CompletionMessage>> {
         let menu = self
             .observations()
             .element("Enhancement", "terminalMenu")?
             .found;
         if !menu {
-            return Ok(false);
+            return Ok(None);
         }
         self.completed_mission_runs = 1;
         self.emit_run_progress();
         self.progress.lock_or_recover().returned_to_map = true;
-        self.emit("ChapterClear", "本场首通已返回关卡地图，交回核对进度");
         self.transition_lifecycle(RunnerLifecycleEvent::Finished);
-        Ok(true)
+        Ok(Some((
+            "ChapterClear",
+            "本场首通已返回关卡地图，交回核对进度",
+        )))
     }
 
-    pub(crate) fn finish_story_clear_post_battle_handoff(&mut self, reason: &str) {
+    pub(crate) fn finish_story_clear_post_battle_handoff(
+        &mut self,
+        reason: &'static str,
+    ) -> CompletionMessage {
         self.completed_mission_runs = 1;
         self.emit_run_progress();
-        self.emit("StoryClear", reason);
         self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+        ("StoryClear", reason)
     }
 
-    pub(crate) fn probe_story_clear_list_return(&mut self) -> AutomationResult<bool> {
+    pub(crate) fn probe_story_clear_list_return(
+        &mut self,
+    ) -> AutomationResult<Option<CompletionMessage>> {
         let menu = self
             .observations()
             .element("Enhancement", "terminalMenu")?
             .found;
         if !menu {
-            return Ok(false);
+            return Ok(None);
         }
-        self.finish_story_clear_post_battle_handoff("本场剧情战斗已返回关卡列表，交回核对进度");
-        Ok(true)
+        Ok(Some(self.finish_story_clear_post_battle_handoff(
+            "本场剧情战斗已返回关卡列表，交回核对进度",
+        )))
     }
 }

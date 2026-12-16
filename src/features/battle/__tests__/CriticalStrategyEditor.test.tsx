@@ -58,10 +58,19 @@ describe("CriticalStrategyEditor", () => {
     }));
   });
 
-  it("reorders chain priority with the horizontal keyboard drag interaction", async () => {
+  it.each([
+    { priority: undefined },
+    { priority: [] },
+    { priority: [{ memberId: "two", slotIndex: 1, servantId: 2, isSupport: true }] },
+  ])("reorders chains by keyboard without expanding servant priority $priority", async ({ priority }) => {
     const onChange = vi.fn();
     renderWithTheme(
-      <CriticalStrategyEditor partyMembers={members} faces={{}} onChange={onChange} />
+      <CriticalStrategyEditor
+        partyMembers={members}
+        faces={{}}
+        strategy={priority && { memberPriority: priority, chainPriority: [] }}
+        onChange={onChange}
+      />
     );
 
     const chainButtons = ["精湛连携", "力击连携", "技击连携", "迅击连携"].map((label) =>
@@ -77,6 +86,7 @@ describe("CriticalStrategyEditor", () => {
     fireEvent.keyDown(document, { key: " ", code: "Space" });
 
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({
+      memberPriority: priority ?? [],
       chainPriority: ["buster", "mighty", "arts", "quick"],
     }));
   });

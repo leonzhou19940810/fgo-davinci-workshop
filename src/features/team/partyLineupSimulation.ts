@@ -267,8 +267,10 @@ function applyTurnLineupChanges(
     applyPreparationAction(members, action, "immediate");
   }
 
-  for (const card of turn.attackPriority) {
-    applyAttackCard(members, card.card, npUseCounts);
+  if ((turn.attackMode ?? "normal") === "normal") {
+    for (const card of turn.attackPriority) {
+      applyAttackCard(members, card.card, npUseCounts);
+    }
   }
 
   for (const action of turn.preparationActions ?? turn.servantActions) {

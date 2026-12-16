@@ -197,16 +197,21 @@ pub(crate) fn recover_sidecar_in_place(
     Ok(true)
 }
 
-fn observe_with_recovery_core<T>(
+pub(super) fn observe_with_recovery_core<T>(
     mut is_healthy: impl FnMut() -> bool,
     mut recover: impl FnMut() -> Result<bool, String>,
+    check_observation: impl Fn(bool) -> Result<(), String>,
     mut observe: impl FnMut() -> Result<T, String>,
 ) -> Result<T, String> {
     loop {
         if !is_healthy() {
+            check_observation(false)?;
             recover()?;
         }
-        match observe() {
+        let observed = observe();
+        // A confirmed refusal survives even if releasing the frozen frame failed.
+        check_observation(observed.is_ok())?;
+        match observed {
             Ok(value) => return Ok(value),
             Err(err) => {
                 if !is_healthy() {
@@ -228,9 +233,31 @@ pub(crate) fn observe_with_recovery<T>(
     cancel: &OperationCancellation,
     frame: &Path,
     require_newer: bool,
+    read_only: impl FnMut(&mut SidecarClient, &Path, (u32, u32)) -> Result<T, String>,
+) -> Result<T, String> {
+    observe_with_recovery_checked(
+        app,
+        cv,
+        device,
+        cancel,
+        frame,
+        require_newer,
+        |_| Ok(()),
+        read_only,
+    )
+}
+
+pub(super) fn observe_with_recovery_checked<T>(
+    app: &crate::ProfileApp,
+    cv: &mut SidecarClient,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    frame: &Path,
+    require_newer: bool,
+    check_observation: impl Fn(bool) -> Result<(), String>,
     mut read_only: impl FnMut(&mut SidecarClient, &Path, (u32, u32)) -> Result<T, String>,
 ) -> Result<T, String> {
-    observe_core(app, cv, device, cancel, |cv| {
+    observe_core(app, cv, device, cancel, check_observation, |cv| {
         cancel.check()?;
         if cv.stream_matches_device(device.serial(), device.display_id()) {
             let wait = if require_newer {
@@ -275,12 +302,14 @@ fn observe_core<T>(
     cv: &mut SidecarClient,
     device: &adb::Adb,
     cancel: &OperationCancellation,
+    check_observation: impl Fn(bool) -> Result<(), String>,
     mut read: impl FnMut(&mut SidecarClient) -> Result<T, String>,
 ) -> Result<T, String> {
     let cv_cell = std::cell::RefCell::new(cv);
     observe_with_recovery_core(
         || cv_cell.borrow().is_healthy(),
         || recover_sidecar_in_place(app, &mut cv_cell.borrow_mut(), device, cancel),
+        check_observation,
         || read(&mut cv_cell.borrow_mut()),
     )
 }
@@ -300,14 +329,21 @@ pub(crate) fn observe_file_with_recovery<T>(
     require_newer: bool,
     mut read_only: impl FnMut(&mut SidecarClient, &Path, (u32, u32)) -> Result<T, String>,
 ) -> Result<T, String> {
-    observe_core(app, cv, device, cancel, |cv| {
-        let decoded = capture_frame_with_size_mode(cv, device, frame, cancel, require_newer)?;
-        read_only(
-            cv,
-            frame,
-            input_size_for_taps(device.cached_screen_size(), decoded),
-        )
-    })
+    observe_core(
+        app,
+        cv,
+        device,
+        cancel,
+        |_| Ok(()),
+        |cv| {
+            let decoded = capture_frame_with_size_mode(cv, device, frame, cancel, require_newer)?;
+            read_only(
+                cv,
+                frame,
+                input_size_for_taps(device.cached_screen_size(), decoded),
+            )
+        },
+    )
 }
 
 /// Capture one consistent lossless PNG snapshot into `frame`, preferring the
@@ -723,6 +759,7 @@ mod tests {
                 restarts += 1;
                 budget.try_record_restart(now).map(|_| true)
             },
+            |_| Ok(()),
             || Err("未找到目标关卡".into()),
         );
         assert_eq!(domain_err.unwrap_err(), "未找到目标关卡");
@@ -739,6 +776,7 @@ mod tests {
                 healthy.set(true);
                 Ok(true)
             },
+            |_| Ok(()),
             || {
                 attempts += 1;
                 if attempts == 1 {
@@ -762,6 +800,7 @@ mod tests {
                 healthy.set(true);
                 Ok(true)
             },
+            |_| Ok(()),
             || {
                 healthy.set(false);
                 Err("sidecar disconnected".into())

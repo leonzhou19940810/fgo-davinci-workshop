@@ -276,3 +276,131 @@ fn unavailable_np_replacements_skip_planned_cards_and_prefer_actionable_cards() 
 
     assert_eq!(pick_labels(&replacements), vec!["C2", "C4", "C0"]);
 }
+
+#[test]
+fn stuck_normal_attack_reselects_newly_ready_np_from_current_turn() {
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+    let config = serde_json::from_value(minimal_run_config_json()).unwrap();
+    let mut runner = Runner::cancel_on_detection(config, &run);
+    let priority = vec![AttackCard {
+        id: "np".into(),
+        card: Some("servant_3_np".into()),
+        member_id: None,
+        servant_id: None,
+        is_support: false,
+    }];
+    runner.scenes = vec![normal_scene(
+        "wave",
+        vec![normal_turn(vec![], vec![]), normal_turn(vec![], priority)],
+    )];
+    runner.battle.current_turn_index = 1;
+    let cards = (0..5)
+        .map(|slot| command_card(slot, None, Some("a"), None))
+        .collect::<Vec<_>>();
+    let mut stale = Vec::new();
+    fill_remaining(&mut stale, &cards, &mut HashSet::new(), false);
+    assert_eq!(pick_labels(&stale), ["C0", "C1", "C2"]);
+    let ids = [Some(10), Some(20), Some(30)];
+    let ready = [np_slot(2, true)];
+    let picks = runner.retry_attack_picks(&stale, &cards, &ids, &ready);
+    assert_eq!(pick_labels(&picks), ["NP2", "C0", "C1"]);
+    let other = runner.retry_attack_picks(&stale, &cards, &ids, &[np_slot(0, true)]);
+    assert_eq!(pick_labels(&other), pick_labels(&stale));
+    runner.advanced_mode = true;
+    let advanced = runner.retry_attack_picks(&stale, &cards, &ids, &ready);
+    assert_eq!(pick_labels(&advanced), pick_labels(&stale));
+}
+
+#[test]
+fn stuck_story_overtime_attack_reuses_all_np_priority() {
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+    let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+    config.story_clear = true;
+    let mut runner = Runner::cancel_on_detection(config, &run);
+    let priority = vec![AttackCard {
+        id: "np3".into(),
+        card: Some("servant_3_np".into()),
+        member_id: None,
+        servant_id: None,
+        is_support: false,
+    }];
+    runner.scenes = vec![normal_scene("wave", vec![normal_turn(vec![], priority)])];
+    runner.battle.current_turn_index = 1;
+    assert!(runner.is_story_clear_overtime_turn());
+    let cards = (0..5)
+        .map(|slot| command_card(slot, None, Some("a"), None))
+        .collect::<Vec<_>>();
+    let mut stale = Vec::new();
+    fill_remaining(&mut stale, &cards, &mut HashSet::new(), false);
+    let ready = [np_slot(0, true), np_slot(2, true)];
+    let picks = runner.retry_attack_picks(&stale, &cards, &[None; 3], &ready);
+    assert_eq!(pick_labels(&picks), ["NP0", "C0", "NP2"]);
+}
+
+#[test]
+fn stuck_attack_after_order_change_distinguishes_support_from_identical_owned_servant() {
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+    let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+    config.servant_selections = [10, 42, 30]
+        .into_iter()
+        .enumerate()
+        .map(|(slot, id)| ServantSlotConfig {
+            slot_index: slot as u32,
+            servant_id: id,
+            member_id: None,
+        })
+        .collect();
+    config.support_servant_id = Some(42);
+    config.support_slot_index = Some(3);
+    let mut runner = Runner::cancel_on_detection(config, &run);
+    let swap = Action::Equipment {
+        id: "swap".into(),
+        skill: Some("skill_3".into()),
+        target: None,
+        target_member_id: None,
+        target_servant_id: None,
+        target_is_support: false,
+        order_change: Some(crate::OrderChangeSelection {
+            front: Some("servant_1".into()),
+            front_member_id: None,
+            front_servant_id: Some(10),
+            front_is_support: false,
+            back: Some("servant_4".into()),
+            back_member_id: None,
+            back_servant_id: Some(42),
+            back_is_support: true,
+        }),
+    };
+    let priority = [
+        ("servant_1_np", true),
+        ("servant_1_arts", true),
+        ("servant_2_arts", false),
+    ]
+    .into_iter()
+    .map(|(card, is_support)| AttackCard {
+        id: card.into(),
+        card: Some(card.into()),
+        member_id: None,
+        servant_id: Some(42),
+        is_support,
+    })
+    .collect();
+    runner.scenes = vec![normal_scene(
+        "wave",
+        vec![normal_turn(vec![swap], priority)],
+    )];
+    runner.battle.executed_turn_key = Some((0, 0));
+    let ids = runner
+        .normal_current_party_members()
+        .map(|m| m.and_then(|m| m.servant_id));
+    assert_eq!(ids, [Some(42), Some(42), Some(30)]);
+    let cards = [
+        command_card_with_support(0, Some(42), false, Some("a"), None),
+        command_card_with_support(1, Some(30), false, Some("b"), None),
+        command_card_with_support(2, Some(42), true, Some("a"), None),
+    ];
+    let mut stale = Vec::new();
+    fill_remaining(&mut stale, &cards, &mut HashSet::new(), false);
+    let picks = runner.retry_attack_picks(&stale, &cards, &ids, &[np_slot(0, true)]);
+    assert_eq!(pick_labels(&picks), ["NP0", "C2", "C0"]);
+}

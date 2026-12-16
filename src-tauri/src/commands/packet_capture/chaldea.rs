@@ -105,6 +105,28 @@ impl ChaldeaSyncStore {
             s.cancellation = None;
         });
     }
+    fn record_preflight_and_prompt_if_needed(
+        &self,
+        generation: u64,
+        report: CapturePreflight,
+        approved: bool,
+    ) -> bool {
+        let prompt = if !report.reqable_installed {
+            Some("模拟器尚未安装 Reqable。请先安装官方 Android 版本，再检测并配置。")
+        } else if report.certificate_installed != Some(true) && !approved {
+            Some("首次同步需要配置模拟器的抓包证书与仅 FGO 的 VPN。确认后继续。")
+        } else {
+            None
+        };
+        self.edit(generation, |s| {
+            s.warnings = report.warnings.clone();
+            s.compatibility = Some(report);
+        });
+        if let Some(message) = prompt {
+            self.enter_setup_required(generation, message);
+        }
+        prompt.is_some()
+    }
     fn commit_if_current<T>(
         &self,
         generation: u64,
@@ -338,24 +360,11 @@ fn synchronize(
         &operation.cancellation,
     )?;
     let needs_setup = report.certificate_installed != Some(true);
-    let approved = allow_setup || has_consent(app, &target)?;
-    let missing_reqable = !report.reqable_installed;
-    let mut ran_setup = false;
-    state.edit(generation, |s| {
-        s.warnings = report.warnings.clone();
-        s.compatibility = Some(report);
-    });
-    if missing_reqable || (needs_setup && !approved) {
-        state.enter_setup_required(
-            generation,
-            if missing_reqable {
-                "模拟器尚未安装 Reqable。请先安装官方 Android 版本，再检测并配置。"
-            } else {
-                "首次同步需要配置模拟器的抓包证书与仅 FGO 的 VPN。确认后继续。"
-            },
-        );
+    let approved = allow_setup || (report.reqable_installed && has_consent(app, &target)?);
+    if state.record_preflight_and_prompt_if_needed(generation, report, approved) {
         return Ok(());
     }
+    let mut ran_setup = false;
     if needs_setup && approved {
         ran_setup = true;
         state.claim_capture(generation)?;
@@ -675,6 +684,37 @@ fn decide_chaldea_capture_config_recovery(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_pm_path_exit_one_prompts_for_reqable_even_with_setup_consent() {
+        for approved in [false, true] {
+            let store = ChaldeaSyncStore::default();
+            let cancellation = OperationCancellation::default();
+            let generation = store.begin(cancellation.clone()).unwrap();
+            let report = packet_capture::diagnose_using(
+                Server::Cn,
+                "com.bilibili.fatego",
+                Some("device"),
+                &cancellation,
+                &mut |args| match args {
+                    ["devices", "-l"] => Ok(b"List of devices attached\ndevice device\n".to_vec()),
+                    [.., "getprop ro.build.version.sdk"] => Ok(b"33".to_vec()),
+                    [.., "pm path com.reqable.android"] => {
+                        Err("ADB 命令异常退出（exit status: 1）".into())
+                    }
+                    [.., script] if script.contains("id -u") => Ok(b"2000".to_vec()),
+                    _ => panic!("unexpected command: {args:?}"),
+                },
+            )
+            .unwrap();
+            assert!(store.record_preflight_and_prompt_if_needed(generation, report, approved));
+            let state = store.0.lock().unwrap();
+            assert_eq!(state.phase, Phase::SetupRequired);
+            assert!(state.message.contains("尚未安装 Reqable"));
+            assert!(!state.compatibility.as_ref().unwrap().reqable_installed);
+            assert!(!state.owns_capture);
+        }
+    }
 
     #[test]
     fn missing_reqable_capture_config_recovers_instead_of_trapping_chaldea_sync() {

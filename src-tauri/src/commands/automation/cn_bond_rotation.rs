@@ -103,6 +103,61 @@ pub(crate) struct RotationOptions {
 /// Scan both legacy and current serialized instruction shapes. Member identity
 /// takes precedence; support references never lock a same-id owned servant.
 pub(crate) fn referenced_slots(project: &Project, scenes: &Value) -> BTreeSet<String> {
+    fn priority_slot(project: &Project, item: &Value) -> Option<usize> {
+        let slots = &project.slots;
+        if item["isSupport"] == true {
+            return slots.iter().position(|slot| slot.kind == "support");
+        }
+        if let Some(id) = item["memberId"].as_str() {
+            if let Some(index) = slots.iter().position(|slot| slot.id == id) {
+                return Some(index);
+            }
+        }
+        // The critical runner can still match the card owner after a reorder.
+        if let Some(id) = item["servantId"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+        {
+            if let Some(index) = slots
+                .iter()
+                .position(|slot| slot.kind == "servant" && slot.servant_id == Some(id))
+            {
+                return Some(index);
+            }
+        }
+        usize::try_from(item["slotIndex"].as_u64()?)
+            .ok()
+            .filter(|&i| i < slots.len())
+    }
+
+    fn critical_priority(project: &Project, items: &[Value], out: &mut BTreeSet<String>) {
+        let mut order = Vec::new();
+        for index in items.iter().filter_map(|item| priority_slot(project, item)) {
+            if !order.contains(&index) {
+                order.push(index);
+            }
+        }
+
+        // member_priority_rank appends omitted slots in index order. Moving the
+        // tail to the front of that fallback must leave the ranking unchanged.
+        let mut first_omitted = (0..project.slots.len())
+            .find(|i| !order.contains(i))
+            .unwrap_or(project.slots.len());
+        while let Some(&last) = order.last() {
+            if last >= first_omitted {
+                break;
+            }
+            first_omitted = last;
+            order.pop();
+        }
+        for index in order {
+            let slot = &project.slots[index];
+            if slot.kind == "servant" {
+                out.insert(slot.id.clone());
+            }
+        }
+    }
+
     fn walk(project: &Project, v: &Value, out: &mut BTreeSet<String>) {
         match v {
             Value::Array(a) => {
@@ -111,6 +166,44 @@ pub(crate) fn referenced_slots(project: &Project, scenes: &Value) -> BTreeSet<St
                 }
             }
             Value::Object(o) => {
+                if o.get("card")
+                    .is_some_and(|card| card.is_null() || card == "")
+                {
+                    return;
+                }
+                if [
+                    "attackMode",
+                    "preparationActions",
+                    "attackPriority",
+                    "criticalStrategy",
+                    "advancedCardStrategy",
+                ]
+                .iter()
+                .any(|key| o.contains_key(*key))
+                {
+                    for key in [
+                        "preparationActions",
+                        "servantActions",
+                        "equipmentActions",
+                        "commandSpellActions",
+                        "turns",
+                    ] {
+                        if let Some(actions) = o.get(key) {
+                            walk(project, actions, out);
+                        }
+                    }
+                    match v["attackMode"].as_str().unwrap_or("normal") {
+                        "critical" => {
+                            if let Some(items) = v["criticalStrategy"]["memberPriority"].as_array()
+                            {
+                                critical_priority(project, items, out);
+                            }
+                        }
+                        "advanced" => walk(project, &v["advancedCardStrategy"], out),
+                        _ => walk(project, &v["attackPriority"], out),
+                    }
+                    return;
+                }
                 for (member, id, position, support) in [
                     (
                         "servantMemberId",
@@ -195,15 +288,61 @@ pub(crate) fn referenced_slots(project: &Project, scenes: &Value) -> BTreeSet<St
                         }
                     }
                 }
-                for value in o.values() {
+                // advanced_turn_actions uses startupActions only as a legacy turn 1.
+                let has_turns = v["turns"].as_array().is_some_and(|turns| !turns.is_empty());
+                for (key, value) in o {
+                    if key == "startupActions" && has_turns {
+                        continue;
+                    }
                     walk(project, value, out);
                 }
             }
             _ => {}
         }
     }
+    // Match handle_advanced_attack and grand_card_strategy_for_attack exactly:
+    // - A legacy rules-only scene (`!rules.is_empty() && !uses_advanced_strategy_flow`)
+    //   never consults `project.grand_card_strategy`.
+    // - When any wave exceeds `advanced_scenes.len()`, Runner falls back to
+    //   `project.grand_card_strategy` iff `resolve_grand_servant_runtime_configs` is non-empty.
+    fn inherits_grand_strategy(scene: &Value) -> bool {
+        if let Ok(parsed) =
+            serde_json::from_value::<crate::models::AdvancedBattleScene>(scene.clone())
+        {
+            if !parsed.rules.is_empty() && !crate::runner::uses_advanced_strategy_flow(&parsed) {
+                return false;
+            }
+            return parsed.turns.is_empty()
+                || parsed
+                    .turns
+                    .iter()
+                    .any(|turn| turn.grand_card_strategy.is_none());
+        }
+        scene["turns"].as_array().is_none_or(|turns| {
+            turns.is_empty() || turns.iter().any(|turn| turn["grandCardStrategy"].is_null())
+        })
+    }
+
     let mut out = BTreeSet::new();
     walk(project, scenes, &mut out);
+    if project.advanced_mode && !project.grand_card_strategy.custom_rules.is_empty() {
+        let missing_scene_uses_project_strategy = !crate::runner::resolve_grand_servant_runtime_configs(
+            &crate::runner::RunConfig::from_project(project),
+        )
+        .is_empty();
+        let inherits = missing_scene_uses_project_strategy
+            || match scenes.as_array() {
+                Some(list) => list.iter().any(inherits_grand_strategy),
+                None => inherits_grand_strategy(scenes),
+            };
+        if inherits {
+            walk(
+                project,
+                &serde_json::json!(project.grand_card_strategy.custom_rules),
+                &mut out,
+            );
+        }
+    }
     out
 }
 
@@ -220,12 +359,13 @@ pub(crate) fn slot_lock_reason(
         return Some("请先选择从者".into());
     }
     if slot.owned_grand_mode
-        || project.grand_servants.iter().any(|g| {
-            !g.is_support
-                && g.member_id
-                    .as_deref()
-                    .map_or(g.slot_index == index as u32, |id| id == slot.id)
-        })
+        || (project.advanced_mode
+            && project.grand_servants.iter().any(|g| {
+                !g.is_support
+                    && g.member_id
+                        .as_deref()
+                        .map_or(g.slot_index == index as u32, |id| id == slot.id)
+            }))
     {
         return Some("冠位／战斗角色已锁定".into());
     }
@@ -541,6 +681,8 @@ pub(crate) fn execute_rotation(
             if record.phase != RotationPhase::Planned {
                 return Err("上次换人结果尚未核对，未重复选择候补，请检查编队".into());
             }
+            // The journal reauthorizes the exact Planned receipt against the
+            // current slot protections and candidates before saving Selecting.
             record.phase = RotationPhase::Selecting;
             persist(record)?;
             game.select(&record.plan)?;
@@ -627,6 +769,59 @@ fn ordinary_selection(
         .map(|e| Selection::Listed(e.candidates.clone()))
 }
 
+/// Validate an untouched plan without opening the selector. The task owns
+/// the formation and authorization, while saved settings can revoke a candidate.
+pub(super) fn validate_planned_replacement(
+    project: &Project,
+    plan: &RotationPlan,
+    config: &crate::runner::RunConfig,
+    saved: &Project,
+    protected: &BTreeSet<String>,
+    autofill_candidate: impl FnOnce(&BondRotationSettings) -> Result<bool, String>,
+) -> Result<(), String> {
+    apply_plan(project, plan)?;
+    let index = plan.slot_index as usize;
+    let id = plan.new_servant_id;
+    let defaults = BondRotationSettings::default();
+    let settings = config.bond_rotation.as_ref().unwrap_or(&defaults);
+    validate_settings(project, settings, protected)?;
+    let choice = selection_for_slot(
+        project,
+        index,
+        settings,
+        config.auto_dreamfire.as_ref(),
+        protected,
+        Some(&plan.source_bond),
+    )?;
+    let current = saved.bond_rotation.as_ref().filter(|s| {
+        s.target_bond_level == plan.target_bond_level
+            && settings.target_bond_level == plan.target_bond_level
+    });
+    let allowed = match (choice, current) {
+        (Some(Selection::Successor(ids)), _) => {
+            plan.target_bond_level == Some(15) && ids.contains(&id)
+        }
+        (Some(Selection::Listed(ids)), Some(current)) if ids.contains(&id) => matches!(
+            ordinary_selection(project, index, current, protected),
+            Some(Selection::Listed(latest)) if latest.contains(&id)
+        ),
+        (Some(Selection::Autofill), Some(current))
+            if ordinary_selection(project, index, current, protected)
+                == Some(Selection::Autofill) =>
+        {
+            autofill_candidate(current)?
+        }
+        _ => false,
+    };
+    if !allowed {
+        return Err(format!(
+            "{} 号位已锁定或原候补已不在可选列表，请核对后重试",
+            index + 1
+        ));
+    }
+    Ok(())
+}
+
 /// Only static exclusions are known at settlement. The selector still has to
 /// verify ownership, selection state and both live gauges on TeamConfirm.
 pub(crate) fn successor_candidates(
@@ -688,14 +883,17 @@ fn selection_for_slot(
     let authorized =
         policy.filter(|p| p.enabled && old > 1 && p.whitelist_servant_ids.contains(&old));
     if let Some(policy) = authorized {
-        if gauge.is_none_or(|g| g.cap >= 15 && g.level >= 15) {
-            // The initial probe opens the slot to learn its actual gauge.
-            let candidates = if gauge.is_some() {
-                successor_candidates(project, index, policy, protected)?
-            } else {
-                Vec::new()
-            };
-            return Ok(Some(Selection::Successor(candidates)));
+        match gauge {
+            None if !policy.replacements.is_empty()
+                && slot_lock_reason(project, index, protected).is_none() =>
+            {
+                return Ok(Some(Selection::Successor(Vec::new())));
+            }
+            Some(g) if g.cap >= 15 && g.level >= 15 => {
+                let candidates = successor_candidates(project, index, policy, protected)?;
+                return Ok(Some(Selection::Successor(candidates)));
+            }
+            _ => {}
         }
     }
     if gauge

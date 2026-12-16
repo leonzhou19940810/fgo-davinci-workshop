@@ -35,7 +35,7 @@ pub(crate) fn diagnose(
     })
 }
 
-fn diagnose_using(
+pub(crate) fn diagnose_using(
     server: Server,
     package: &str,
     selected: Option<&str>,
@@ -62,9 +62,7 @@ fn diagnose_using(
     }
     // Package visibility is an actual device observation, not inferred from
     // an app-data directory left over by a previous installation.
-    let reqable_installed = String::from_utf8_lossy(&shell("pm path com.reqable.android")?)
-        .lines()
-        .any(|line| line.trim().starts_with("package:"));
+    let reqable_installed = super::reqable_installed(&mut shell)?;
     let reqable_version = if reqable_installed {
         shell("dumpsys package com.reqable.android")
             .ok()
@@ -260,6 +258,31 @@ mod tests {
         )
         .unwrap();
         (report, commands)
+    }
+
+    #[test]
+    fn package_probe_preserves_transport_errors_and_cancellation() {
+        for error in [
+            "adb: device offline (exit status: 1)",
+            "permission denied",
+            "ADB 命令执行失败：external command timed out",
+            "操作已停止",
+            "ADB 命令异常退出（exit status: 10）",
+        ] {
+            let result = diagnose_using(
+                Server::Cn,
+                target::package(Server::Cn),
+                Some("device"),
+                &OperationCancellation::default(),
+                &mut |args| match args {
+                    ["devices", "-l"] => Ok(b"List of devices attached\ndevice device\n".to_vec()),
+                    [.., "getprop ro.build.version.sdk"] => Ok(b"33".to_vec()),
+                    [.., "pm path com.reqable.android"] => Err(error.into()),
+                    _ => panic!("unexpected command: {args:?}"),
+                },
+            );
+            assert_eq!(result.unwrap_err(), error);
+        }
     }
 
     #[test]

@@ -338,6 +338,7 @@ function relocateCriticalMemberPriority(
   previousMembers: PartyMember[],
   nextMembers: PartyMember[]
 ): NonNullable<BattleTurn["criticalStrategy"]>["memberPriority"] {
+  if (priority.length === 0) return [];
   const relocated = priority.flatMap((item) => {
     const previous = previousMembers[item.slotIndex] ?? null;
     const memberId = item.memberId ?? previous?.memberId ?? null;
@@ -357,7 +358,7 @@ function relocateCriticalMemberPriority(
       isSupport: next.isSupport,
     }];
   });
-  for (const [slotIndex, member] of nextMembers.entries()) {
+  for (const [slotIndex, member] of nextMembers.slice(0, 3).entries()) {
     if (!member.servant) continue;
     const alreadyIncluded = relocated.some((item) =>
       member.memberId

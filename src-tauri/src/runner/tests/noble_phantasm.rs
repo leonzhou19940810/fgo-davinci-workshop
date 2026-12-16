@@ -27,12 +27,33 @@ fn np_recognition_diagnostics_joins_digit_and_sequence_results() {
 }
 
 #[test]
-fn command_card_presentation_wait_is_skipped_for_card_np_detection() {
+fn command_card_presentation_wait_applies_to_all_np_modes() {
     use crate::commands::settings::NoblePhantasmDetectionMode::{Card, Gauge, GaugeBeforeAttack};
 
-    assert!(!should_wait_for_command_card_presentation(Card));
+    assert!(should_wait_for_command_card_presentation(Card));
     assert!(should_wait_for_command_card_presentation(Gauge));
     assert!(should_wait_for_command_card_presentation(GaugeBeforeAttack));
+}
+
+#[test]
+fn np_card_reveal_only_retries_glowing_unrevealed_slots_twice() {
+    let mut nps = [
+        np_slot_with_detectors(0, false, Some(false), Some(false)),
+        np_slot_with_detectors(1, true, Some(true), Some(true)),
+        np_slot_with_detectors(2, false, Some(true), Some(false)),
+    ];
+    assert!(!np_card_needs_reveal_retry(&nps, 0));
+    nps[2] = np_slot_with_detectors(2, true, Some(false), Some(true));
+    assert!(np_card_needs_reveal_retry(&nps, 0));
+    assert!(np_card_needs_reveal_retry(&nps, 1));
+    assert!(!np_card_needs_reveal_retry(&nps, 2));
+    apply_np_detection_mode(
+        &mut nps,
+        crate::commands::settings::NoblePhantasmDetectionMode::Card,
+    );
+    assert!(!nps[2].ready, "a sealed NP must not be tapped");
+    nps[2].card_ready = Some(true);
+    assert!(!np_card_needs_reveal_retry(&nps, 1));
 }
 
 #[test]

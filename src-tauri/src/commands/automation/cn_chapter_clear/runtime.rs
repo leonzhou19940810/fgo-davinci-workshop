@@ -164,8 +164,10 @@ impl BattleOutcome {
             RunnerState::Error { message } => Some(message.clone()),
             _ => None,
         };
+        let team_verification_skipped = finished.team_verification.lock_or_recover().is_skipped();
         let progress = finished.progress.lock_or_recover();
         BattleOutcome {
+            team_verification_skipped,
             returned_to_map: progress.returned_to_map,
             reached_settlement: progress.reached_settlement || progress.completed_runs > 0,
             attempt_id: attempt,

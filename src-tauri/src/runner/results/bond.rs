@@ -159,7 +159,7 @@ impl Runner {
     }
 
     /// Returns true if the segment ended on this overlay.
-    fn apply_bond_result(
+    pub(in crate::runner) fn apply_bond_result(
         &mut self,
         read: Option<&BondLevelUpReadResult>,
         handling: Result<BondHandling, String>,
@@ -272,6 +272,7 @@ impl Runner {
             self.completed_mission_runs = self.completed_mission_runs.saturating_add(1);
             self.emit_run_progress();
         }
+        // The runner publishes Finished on exit, including a simultaneous stop.
         self.transition_lifecycle(RunnerLifecycleEvent::Finished);
         true
     }

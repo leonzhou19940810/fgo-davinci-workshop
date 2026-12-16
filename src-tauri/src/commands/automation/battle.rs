@@ -10,6 +10,40 @@ pub(super) fn resolve_effective_verify_skill_activation(
     chapter_clear || settings.verify_skill_activation
 }
 
+pub(super) enum RunInstallation {
+    Started,
+    Stopped(Arc<BattleRunHandle>),
+}
+
+/// Called with the same RunnerHandle lock as both stop commands. Persisting a
+/// new segment and replacing its handle must agree on which run owns the UI.
+pub(super) fn install_run(
+    handle: &mut RunnerHandle,
+    previous: Option<Arc<BattleRunHandle>>,
+    run: Arc<BattleRunHandle>,
+    started_by_mcp: bool,
+    persist: impl FnOnce() -> Result<(), String>,
+) -> Result<RunInstallation, String> {
+    if let Some(previous) = previous {
+        if !Arc::ptr_eq(&handle.current, &previous) {
+            return Err("续刷任务已变化".into());
+        }
+        if previous.cancel.load(Ordering::Acquire) {
+            if apply_runner_lifecycle_event(&previous.state, RunnerLifecycleEvent::StopRequested) {
+                return Ok(RunInstallation::Stopped(previous));
+            }
+            // A completed dreamfire segment must never issue a launch receipt for a cancelled run.
+            return Err("任务已停止，未自动续刷".into());
+        }
+        if previous.stop_after_current.load(Ordering::Acquire) {
+            run.stop_after_current.store(true, Ordering::Release);
+        }
+    }
+    persist()?;
+    handle.replace_current(run, started_by_mcp);
+    Ok(RunInstallation::Started)
+}
+
 pub(crate) fn start_battle_with_completion(
     app: &crate::ProfileApp,
     start: BattleStart,
@@ -25,6 +59,17 @@ pub(super) fn start_battle_with_attempt(
     completion: Option<BattleCompletion>,
     route_token: Option<String>,
     attempt: Option<crate::runner::checkpoint::AttemptSession>,
+) -> Result<String, String> {
+    start_battle_transaction(app, start, completion, route_token, attempt, None)
+}
+
+pub(super) fn start_battle_transaction(
+    app: &crate::ProfileApp,
+    start: BattleStart,
+    completion: Option<BattleCompletion>,
+    route_token: Option<String>,
+    attempt: Option<crate::runner::checkpoint::AttemptSession>,
+    manual_retry: Option<cn_battle_maintenance::ManualRetry<'_>>,
 ) -> Result<String, String> {
     let automation_lease = app
         .state::<DeviceOperationCoordinator>()
@@ -154,7 +199,13 @@ pub(super) fn start_battle_with_attempt(
         })
         .unwrap_or_default();
 
-    cn_battle_maintenance::prepare_run(app, &mut config, &mut project, bond_route.clone())?;
+    let previous = cn_battle_maintenance::prepare_run(
+        app,
+        &mut config,
+        &mut project,
+        bond_route.clone(),
+        manual_retry.as_ref(),
+    )?;
     let maintenance_id = config.maintenance_id.clone();
     let team_check_targets = build_team_check_targets(
         &project,
@@ -170,7 +221,6 @@ pub(super) fn start_battle_with_attempt(
             .map(|code| code.name)
     });
     let run_id = uuid::Uuid::new_v4();
-    cn_battle_maintenance::bind_run(app, &config, &run_id.to_string())?;
     let run = Arc::new(BattleRunHandle::new(
         run_id,
         RunnerState::Starting,
@@ -178,6 +228,32 @@ pub(super) fn start_battle_with_attempt(
     ));
     run.maintenance_active
         .store(maintenance_id.is_some(), Ordering::Release);
+    if let Some(id) = maintenance_id.as_deref() {
+        if let RunInstallation::Stopped(previous) = cn_battle_maintenance::bind_run(
+            app,
+            id,
+            previous,
+            manual_retry.as_ref(),
+            run.clone(),
+            started_by_mcp,
+        )? {
+            let previous_id = previous
+                .team_verification
+                .lock_or_recover()
+                .run_id()
+                .to_owned();
+            emit_automation_status(app, &previous.state, "", "自动化已停止");
+            drop(automation_lease);
+            if let Some(done) = completion {
+                done(app.clone(), previous);
+            }
+            return Ok(previous_id);
+        }
+    } else {
+        app.state::<Mutex<RunnerHandle>>()
+            .lock_or_recover()
+            .replace_current(run.clone(), started_by_mcp);
+    }
     let app = app.clone();
     let run_recorder = match BattleRunRecorder::start(&app, config.max_mission_runs, run_id) {
         Ok(recorder) => Some(recorder),
@@ -186,10 +262,6 @@ pub(super) fn start_battle_with_attempt(
             None
         }
     };
-
-    app.state::<Mutex<RunnerHandle>>()
-        .lock_or_recover()
-        .replace_current(run.clone(), started_by_mcp);
 
     if started_by_mcp {
         let _ = app.emit("mcp-battle-started", config.max_mission_runs);
@@ -200,9 +272,10 @@ pub(super) fn start_battle_with_attempt(
         let panic_state = run.state.clone();
         let complete_app = app.clone();
         let complete_run = run.clone();
+        let mut entry_handoff = false;
         crate::sync_util::run_isolated_worker(
             "battle-automation",
-            move || {
+            || {
                 let work = || {
             let automation_lease = automation_lease;
             let _run_finish_guard = BattleRunFinishGuard {
@@ -222,6 +295,7 @@ pub(super) fn start_battle_with_attempt(
                 }
             };
             if entry_preflight {
+                entry_handoff = true;
                 *run.state.lock_or_recover() = RunnerState::Finished;
                 return;
             }
@@ -294,6 +368,7 @@ pub(super) fn start_battle_with_attempt(
                 });
                 match result {
                     Ok(true) => {
+                        entry_handoff = true;
                         *run.state.lock_or_recover() = RunnerState::Finished;
                         return; // Drops Battle lease before existing replenishment continuation.
                     }
@@ -468,15 +543,162 @@ pub(super) fn start_battle_with_attempt(
             "battle-maintenance-complete",
             move || {
                 cn_battle_maintenance::complete_run(
-                    complete_app,
-                    complete_run,
+                    complete_app.clone(),
+                    complete_run.clone(),
                     maintenance_id,
                     completion,
                 );
+                if entry_handoff {
+                    let handle = complete_app.state::<Mutex<RunnerHandle>>();
+                    let handle = handle.lock_or_recover();
+                    if finish_unclaimed_entry(&handle.current, &complete_run) {
+                        emit_automation_status(
+                            &complete_app,
+                            &complete_run.state,
+                            "",
+                            "自动化已停止",
+                        );
+                    }
+                }
             },
             |_| {},
         );
     });
 
     Ok(run_id.to_string())
+}
+
+// A stop between releasing the Battle lease and maintenance's check_run
+// leaves the synthetic Finished marker without a successor or status event.
+fn finish_unclaimed_entry(current: &Arc<BattleRunHandle>, entry: &Arc<BattleRunHandle>) -> bool {
+    if !Arc::ptr_eq(current, entry) {
+        return false;
+    }
+    let mut state = entry.state.lock_or_recover();
+    if *state != RunnerState::Finished {
+        return false;
+    }
+    *state = RunnerState::Idle;
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn cancelled_restock_handoff_only_releases_the_unclaimed_entry() {
+    let entry = Arc::new(BattleRunHandle::new(
+        uuid::Uuid::nil(),
+        RunnerState::Finished,
+        None,
+    ));
+    let next = Arc::new(BattleRunHandle::new(
+        uuid::Uuid::new_v4(),
+        RunnerState::Starting,
+        None,
+    ));
+    entry.cancel.store(true, Ordering::Relaxed);
+    assert!(!finish_unclaimed_entry(&next, &entry));
+    assert_eq!(*next.state.lock_or_recover(), RunnerState::Starting);
+    assert!(finish_unclaimed_entry(&entry, &entry));
+    assert_eq!(entry.state.lock_or_recover().status(), "idle");
+    assert!(!finish_unclaimed_entry(&entry, &entry));
+    assert!(!finish_unclaimed_entry(&next, &next));
+}
+
+#[cfg(test)]
+#[test]
+fn stop_between_restock_binding_and_installation_keeps_previous_idle_and_never_starts() {
+    let mut handle = RunnerHandle::new_idle();
+    let prior = Arc::new(BattleRunHandle::new(
+        uuid::Uuid::new_v4(),
+        RunnerState::Starting,
+        Some(2),
+    ));
+    prior.maintenance_active.store(true, Ordering::Release);
+    handle.replace_current(prior.clone(), false);
+    let handle = Mutex::new(handle);
+    let expected = handle.lock_or_recover().current.clone();
+    let next = Arc::new(BattleRunHandle::new(
+        uuid::Uuid::new_v4(),
+        RunnerState::Starting,
+        Some(2),
+    ));
+    handle
+        .lock_or_recover()
+        .current
+        .cancel
+        .store(true, Ordering::Release);
+    let result = install_run(
+        &mut handle.lock_or_recover(),
+        Some(expected),
+        next,
+        false,
+        || panic!("must not persist the id of a cancelled continuation"),
+    )
+    .unwrap();
+    let RunInstallation::Stopped(stopped) = result else {
+        panic!("launched a cancelled battle")
+    };
+    assert!(Arc::ptr_eq(&handle.lock_or_recover().current, &prior));
+    assert!(Arc::ptr_eq(&stopped, &prior));
+    assert_eq!(stopped.state.lock_or_recover().status(), "idle");
+}
+
+#[cfg(test)]
+#[test]
+fn restock_install_transfers_stop_after_current_only_from_the_expected_run() {
+    let mut handle = RunnerHandle::new_idle();
+    let prior = handle.current.clone();
+    *prior.state.lock_or_recover() = RunnerState::Starting;
+    prior.maintenance_active.store(true, Ordering::Release);
+    let next = Arc::new(BattleRunHandle::new(
+        uuid::Uuid::new_v4(),
+        RunnerState::Starting,
+        Some(2),
+    ));
+    prior.stop_after_current.store(true, Ordering::Release);
+    assert!(matches!(
+        install_run(
+            &mut handle,
+            Some(prior.clone()),
+            next.clone(),
+            false,
+            || Ok(())
+        )
+        .unwrap(),
+        RunInstallation::Started
+    ));
+    assert!(handle.current.stop_after_current.load(Ordering::Acquire));
+    let stale = Arc::new(BattleRunHandle::new(
+        uuid::Uuid::new_v4(),
+        RunnerState::Starting,
+        Some(2),
+    ));
+    assert!(
+        install_run(&mut handle, Some(prior), stale, false, || panic!(
+            "stale run"
+        ))
+        .is_err()
+    );
+    assert!(Arc::ptr_eq(&handle.current, &next));
+}
+
+#[cfg(test)]
+#[test]
+fn cancelled_finished_maintenance_segment_cannot_report_a_successful_relaunch() {
+    let mut handle = RunnerHandle::new_idle();
+    let prior = handle.current.clone();
+    *prior.state.lock_or_recover() = RunnerState::Finished;
+    prior.maintenance_active.store(true, Ordering::Release);
+    prior.cancel.store(true, Ordering::Release);
+    let next = Arc::new(BattleRunHandle::new(
+        uuid::Uuid::new_v4(),
+        RunnerState::Starting,
+        Some(2),
+    ));
+    let result = install_run(&mut handle, Some(prior.clone()), next, false, || {
+        panic!("cancelled continuation must not be recorded")
+    });
+    assert!(result.is_err());
+    assert!(Arc::ptr_eq(&handle.current, &prior));
+    assert_eq!(*prior.state.lock_or_recover(), RunnerState::Finished);
 }

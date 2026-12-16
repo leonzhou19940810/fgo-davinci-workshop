@@ -192,12 +192,13 @@ fn emit_automation_status_with_level(
     );
 }
 
-fn apply_runner_lifecycle_event(state: &Arc<Mutex<RunnerState>>, event: RunnerLifecycleEvent) {
+fn apply_runner_lifecycle_event(state: &Arc<Mutex<RunnerState>>, event: RunnerLifecycleEvent) -> bool {
     let mut guard = state.lock_or_recover();
     let transition = runner_lifecycle_transition(guard.clone(), event);
     if transition.accepted {
         *guard = transition.next;
     }
+    transition.accepted
 }
 
 fn fail_automation_start(
@@ -347,7 +348,7 @@ pub(crate) fn stop_automation(
 ) -> Result<(), String> {
     let handle = handle_state.lock_or_recover();
     let run = &handle.current;
-    run.cancel.store(true, Ordering::Relaxed);
+    run.cancel.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -368,7 +369,7 @@ pub(crate) fn stop_automation_after_current(
 ) -> Result<(), String> {
     let handle = handle_state.lock_or_recover();
     let run = &handle.current;
-    run.stop_after_current.store(true, Ordering::Relaxed);
+    run.stop_after_current.store(true, Ordering::Release);
     Ok(())
 }
 

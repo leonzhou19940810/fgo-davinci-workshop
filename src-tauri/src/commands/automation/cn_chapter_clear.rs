@@ -222,6 +222,8 @@ pub(super) struct RetryResumeSnapshot {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Saved {
+    #[serde(default)]
+    pub(super) skip_team_verification: bool,
     workflow: ChapterClearWorkflow,
     config: RunConfig,
     serial: Option<String>,
@@ -1089,6 +1091,8 @@ pub(crate) fn stop_cn_chapter_clear_workflow(
     state.cancel.store(true, Ordering::Relaxed);
     if let Some(run) = &state.battle {
         run.cancel.store(true, Ordering::Relaxed);
+        // A stopped workflow rejects the battle callback's subsequent read.
+        saved.skip_team_verification |= run.team_verification.lock_or_recover().is_skipped();
     }
     saved.workflow.stage = ChapterClearStage::Stopped;
     saved.workflow.message = "已停止章节清理；再次继续会先核对游戏进度".into();

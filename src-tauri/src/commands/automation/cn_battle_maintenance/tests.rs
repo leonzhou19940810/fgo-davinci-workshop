@@ -1,7 +1,7 @@
 use super::purchase::{purchase_quantity, transact, ShopGame};
 use super::runtime::{
-    claim_activity, requires_shop, resumable_phase, retry_on_current_party, reuse_arrival,
-    should_reenter_route_on_paused_retry,
+    can_reuse_arrival, claim_activity, prepare_arrived_resume, requires_shop, resumable_phase,
+    retry_on_current_party, reuse_arrival, should_reenter_route_on_paused_retry,
 };
 use super::*;
 #[test]
@@ -261,6 +261,73 @@ fn active_worker_blocks_duplicate_resume_through_lease_gaps() {
     task.summary.phase = MaintenancePhase::Running;
     assert!(resumable_phase(&task, "fresh-process"));
     assert!(!resumable_phase(&task, "run"));
+}
+
+#[test]
+fn manual_retry_without_route_after_restart_keeps_its_claim_until_installation() {
+    let mut task = bond_task();
+    task.summary.phase = MaintenancePhase::Paused;
+    task.restock_requested = false;
+    task.route = None;
+    task.run_id = uuid::Uuid::new_v4().to_string();
+
+    let mut handle = RunnerHandle::new_idle();
+    let idle = handle.current.clone();
+    let current_id = idle.team_verification.lock_or_recover().run_id().to_owned();
+    assert_ne!(current_id, task.run_id);
+    assert!(resumable_phase(&task, &current_id));
+    assert!(retry_on_current_party(&task));
+    let claim = claim_activity(&idle).unwrap();
+    let retry = ManualRetry {
+        claim: &claim,
+        saved_run_id: &task.run_id,
+    };
+    // The claim prevents another retry without making the fresh idle handle
+    // the live owner of the persisted segment.
+    let previous = check_continuation(idle.clone(), &task, Some(&retry)).unwrap();
+    assert!(previous.is_none());
+    assert!(claim_activity(&idle).is_err());
+    let mut changed = task.clone();
+    changed.run_id = uuid::Uuid::new_v4().to_string();
+    assert!(retry.check(&idle, &changed).is_err());
+    assert!(retry
+        .check(&RunnerHandle::new_idle().current, &task)
+        .is_err());
+    let next = Arc::new(BattleRunHandle::new(
+        uuid::Uuid::new_v4(),
+        RunnerState::Starting,
+        task.summary.remaining_runs,
+    ));
+    next.maintenance_active.store(true, Ordering::Release);
+    retry.check(&handle.current, &task).unwrap();
+    let installed = battle::install_run(&mut handle, previous, next.clone(), false, || {
+        assert!(claim_activity(&idle).is_err());
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(installed, battle::RunInstallation::Started));
+    drop(claim);
+    assert!(Arc::ptr_eq(&handle.current, &next));
+    assert!(claim_activity(&handle.current).is_err());
+    assert!(!idle.maintenance_active.load(Ordering::Acquire));
+}
+
+#[test]
+fn live_maintenance_continuation_rejects_changed_or_stopped_run() {
+    let mut task = bond_task();
+    task.summary.phase = MaintenancePhase::Paused;
+    task.restock_requested = false;
+    let id = uuid::Uuid::new_v4();
+    let run = Arc::new(BattleRunHandle::new(id, RunnerState::Starting, Some(2)));
+    run.maintenance_active.store(true, Ordering::Release);
+    assert!(check_continuation(run.clone(), &task, None).is_err());
+    task.run_id = id.to_string();
+    let previous = check_continuation(run.clone(), &task, None)
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&previous, &run));
+    run.cancel.store(true, Ordering::Release);
+    assert!(check_continuation(run, &task, None).is_err());
 }
 
 #[test]
@@ -673,10 +740,41 @@ fn target_twelve_routes_ten_cap_when_unauthorized_or_out_of_budget() {
 }
 
 #[test]
+fn dreamfire_without_replacements_only_checks_bond_after_battle() {
+    let mut t = bond_task();
+    t.config
+        .auto_dreamfire
+        .as_mut()
+        .unwrap()
+        .whitelist_servant_ids = vec![426, 450];
+    t.config.bond_rotation = Some(Default::default());
+    assert!(!t.config.rotates_bond_slots());
+    assert!(t.config.handles_post_battle_bond());
+
+    // Use a servant present in the bundled test catalog for name resolution.
+    t.config
+        .auto_dreamfire
+        .as_mut()
+        .unwrap()
+        .whitelist_servant_ids = vec![16];
+    for level in 10..=14 {
+        assert_eq!(
+            t.observed_bond("阿拉什", level, true, |_| Ok(Default::default()))
+                .unwrap(),
+            BondHandling::Dreamfire(16)
+        );
+    }
+    assert!(t
+        .observed_bond("阿拉什", 15, true, |_| Ok(Default::default()))
+        .unwrap_err()
+        .contains("候补"));
+}
+
+#[test]
 fn whitelisted_fifteen_routes_to_formation_even_without_regular_rotation() {
     let mut t = bond_task();
     t.config.auto_dreamfire.as_mut().unwrap().replacements = vec![2];
-    assert!(t.config.checks_bond_slots());
+    assert!(t.config.rotates_bond_slots());
     let mut observe = |name, level| {
         t.observed_bond(name, level, true, |_| Ok(Default::default()))
             .unwrap()
@@ -794,6 +892,7 @@ fn paused_fifteen_terminal_retry_rechecks_before_shop_or_reentry() {
         assert!(purchase_quantity(&retry, &game.quote).unwrap() > 0);
         let result = runtime::prepare_return(
             &mut retry,
+            || Ok(vec![task.project.clone()]),
             |_| Ok(Default::default()),
             |s| transact(s, &mut game, &mut |_| Ok(())),
             |s| {
@@ -813,6 +912,275 @@ fn paused_fifteen_terminal_retry_rechecks_before_shop_or_reentry() {
 }
 
 #[test]
+fn manual_resume_without_return_route_rechecks_saved_fifteen_seat_before_launch() {
+    let mut task = bond_task();
+    task.route = None;
+    task.restock_requested = false;
+    task.run_id = uuid::Uuid::new_v4().to_string();
+    assert!(task
+        .observed_bond("阿拉什", 15, true, |_| Ok(BTreeSet::new()))
+        .is_err());
+    assert_eq!(task.summary.phase, MaintenancePhase::Paused);
+    let saved = serde_json::to_vec(&task).unwrap();
+    for (replacements, protected, allowed) in [
+        (vec![], false, false),
+        (vec![2], true, false),
+        (vec![2], false, true),
+    ] {
+        let mut retry: MaintenanceTask = serde_json::from_slice(&saved).unwrap();
+        assert!(resumable_phase(&retry, "after-restart"));
+        assert!(retry_on_current_party(&retry));
+        assert!(!retry.config.rotates_bond_slots());
+        let mut edited = retry.project.clone();
+        edited.auto_dreamfire = Some(crate::models::AutoDreamfireSettings {
+            replacements,
+            ..Default::default()
+        });
+        let mut launches = 0;
+        let mut disk = Vec::new();
+        let result = retry
+            .prepare_successors_for_retry(
+                || Ok(vec![edited]),
+                |_| {
+                    Ok(if protected {
+                        BTreeSet::from(["a".into()])
+                    } else {
+                        BTreeSet::new()
+                    })
+                },
+                |task| {
+                    disk = serde_json::to_vec(task).unwrap();
+                    Ok(())
+                },
+            )
+            .map(|()| {
+                launches += 1;
+                assert!(retry.config.rotates_bond_slots());
+            });
+        let persisted: MaintenanceTask = serde_json::from_slice(&disk).unwrap();
+        assert_eq!(persisted.pending_successors.get("a"), Some(&16));
+        assert_eq!(launches, usize::from(allowed));
+        if allowed {
+            assert!(persisted.config.rotates_bond_slots());
+            assert_eq!(persisted.config.auto_dreamfire.unwrap().replacements, [2]);
+        } else {
+            assert_eq!(persisted.summary.phase, MaintenancePhase::Paused);
+            assert_eq!(result.unwrap_err(), persisted.summary.message);
+            assert!(persisted.summary.message.contains(if protected {
+                "战斗指令"
+            } else {
+                "候补"
+            }));
+        }
+    }
+}
+
+#[test]
+fn manual_retry_reconciles_outstanding_receipts_before_rechecking_successors() {
+    for purchase in [true, false] {
+        let mut task = bond_task();
+        task.summary.phase = MaintenancePhase::Paused;
+        task.pending_successors.insert("a".into(), 16);
+        task.restock_requested = false;
+        task.summary.needs_verification = true;
+        if purchase {
+            task.purchase = Some(Fake::default().prepare(1).unwrap());
+        } else {
+            task.rotation_record = Some(serde_json::json!({"phase":"planned"}));
+        }
+        task.prepare_successors_for_retry(
+            || panic!("do not replace settings while verifying a receipt"),
+            |_| panic!("receipt must be verified first"),
+            |_| panic!("do not overwrite an outstanding receipt"),
+        )
+        .unwrap();
+        assert_eq!(task.purchase.is_some(), purchase);
+        assert_eq!(task.rotation_record.is_some(), !purchase);
+        assert_eq!(task.pending_successors.get("a"), Some(&16));
+    }
+}
+
+#[derive(Default)]
+struct RotationScreen {
+    replaced: bool,
+    selections: usize,
+    verifications: usize,
+}
+
+impl rotation::RotationGame for RotationScreen {
+    fn position(
+        &mut self,
+        _: &rotation::RotationPlan,
+    ) -> Result<rotation::RotationPosition, String> {
+        Ok(if self.replaced {
+            rotation::RotationPosition::Replaced
+        } else {
+            rotation::RotationPosition::Original
+        })
+    }
+
+    fn select(&mut self, _: &rotation::RotationPlan) -> Result<(), String> {
+        self.selections += 1;
+        self.replaced = true;
+        Ok(())
+    }
+
+    fn verify(&mut self, _: &rotation::RotationPlan) -> Result<(), String> {
+        assert!(self.replaced);
+        self.verifications += 1;
+        Ok(())
+    }
+}
+
+fn planned_successor() -> MaintenanceTask {
+    let mut task = bond_task();
+    task.summary.phase = MaintenancePhase::Running;
+    task.restock_requested = false;
+    task.config.auto_dreamfire.as_mut().unwrap().replacements = vec![2];
+    task.pending_successors.insert("a".into(), 16);
+    let record = rotation::RotationRecord {
+        phase: rotation::RotationPhase::Planned,
+        plan: rotation::RotationPlan {
+            target_bond_level: Some(15),
+            slot_id: "a".into(),
+            slot_index: 0,
+            old_servant_id: 16,
+            new_servant_id: 2,
+            source_bond: rotation::BondGauge { level: 15, cap: 15 },
+            candidate_bond: rotation::BondGauge { level: 9, cap: 10 },
+            equipment_advice: None,
+        },
+        before_signatures: vec![vec![0]; 12],
+    };
+    task.rotation_record = Some(serde_json::to_value(record).unwrap());
+    task.summary.needs_verification = true;
+    serde_json::from_slice(&serde_json::to_vec(&task).unwrap()).unwrap()
+}
+
+fn resume_rotation(
+    task: &mut MaintenanceTask,
+    screen: &mut RotationScreen,
+    saved: &Project,
+    commands: serde_json::Value,
+) -> Result<(), String> {
+    let mut record = task.saved_rotation()?.unwrap();
+    let projects = || Ok(vec![saved.clone()]);
+    let protected = |project: &Project| Ok(rotation::referenced_slots(project, &commands));
+    let mut disk = serde_json::to_vec(task).unwrap();
+    let mut persist = |task: &MaintenanceTask| {
+        disk = serde_json::to_vec(task).unwrap();
+        Ok(())
+    };
+    let result = rotation::execute_rotation(screen, &mut record, &mut |record| {
+        task.stage_rotation(
+            record,
+            projects,
+            protected,
+            |_, _| panic!("not autofill"),
+            &mut persist,
+        )
+    })
+    .and_then(|()| {
+        let project = rotation::apply_plan(&task.project, &record.plan)?;
+        task.settle_rotation(project, 1, projects, protected, &mut persist)
+    });
+    *task = serde_json::from_slice(&disk).unwrap();
+    result
+}
+
+#[test]
+fn original_team_never_selects_a_revoked_planned_successor_after_restart() {
+    let mut task = planned_successor();
+    task.pending_successors.clear(); // Discovered on the first TeamConfirm.
+    let runner = task.config.clone();
+    let mut saved = task.project.clone();
+    saved.auto_dreamfire = Some(crate::models::AutoDreamfireSettings {
+        replacements: vec![3],
+        ..Default::default()
+    });
+    let mut screen = RotationScreen::default();
+    let error = resume_rotation(&mut task, &mut screen, &saved, serde_json::json!([])).unwrap_err();
+    assert!(error.contains("候补"));
+    assert_eq!((screen.selections, screen.verifications), (0, 0));
+    assert_eq!(task.summary.phase, MaintenancePhase::Paused);
+    assert!(!task.summary.needs_verification);
+    assert!(task.rotation_record.is_none());
+    assert_eq!(task.pending_successors.get("a"), Some(&16));
+    task.record_progress(&runner, 0, &Default::default());
+    assert_eq!(task.config.auto_dreamfire.unwrap().replacements, [3]);
+    assert_eq!(task.project.slots[0].servant_id, Some(16));
+}
+
+#[test]
+fn original_team_never_selects_a_newly_command_locked_slot_after_restart() {
+    let mut task = planned_successor();
+    let mut saved = task.project.clone();
+    saved.auto_dreamfire = task.config.auto_dreamfire.clone();
+    let mut screen = RotationScreen::default();
+    let commands = serde_json::json!([{"servantMemberId":"a"}]);
+    let error = resume_rotation(&mut task, &mut screen, &saved, commands).unwrap_err();
+    assert!(error.contains("战斗指令"));
+    assert_eq!((screen.selections, screen.verifications), (0, 0));
+    assert!(task.rotation_record.is_none());
+    assert!(!task.summary.needs_verification);
+    assert_eq!(task.summary.phase, MaintenancePhase::Paused);
+}
+
+#[test]
+fn already_replaced_team_settles_before_checking_remaining_successors() {
+    for other_pending in [false, true] {
+        let mut task = planned_successor();
+        if other_pending {
+            task.pending_successors.insert("b".into(), 50);
+            task.config
+                .auto_dreamfire
+                .as_mut()
+                .unwrap()
+                .whitelist_servant_ids
+                .push(50);
+        }
+        let saved = task.project.clone(); // The saved successor policy was removed.
+        let mut screen = RotationScreen {
+            replaced: true,
+            ..Default::default()
+        };
+        let result = resume_rotation(
+            &mut task,
+            &mut screen,
+            &saved,
+            serde_json::json!([{"servantMemberId":"a"}]),
+        );
+        assert_eq!((screen.selections, screen.verifications), (0, 1));
+        assert_eq!(task.project.slots[0].servant_id, Some(2));
+        assert_eq!(task.summary.rotations, 1);
+        assert!(task.rotation_record.is_none());
+        assert!(!task.summary.needs_verification);
+        assert!(!task.pending_successors.contains_key("a"));
+        assert!(task.config.auto_dreamfire.unwrap().replacements.is_empty());
+        if other_pending {
+            assert_eq!(task.pending_successors.get("b"), Some(&50));
+            assert!(result.unwrap_err().contains("15 绊候补"));
+            assert_eq!(task.summary.phase, MaintenancePhase::Paused);
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn still_authorized_plan_selects_once_and_validates_the_replacement() {
+    let mut task = planned_successor();
+    let mut saved = task.project.clone();
+    saved.auto_dreamfire = task.config.auto_dreamfire.clone();
+    let mut screen = RotationScreen::default();
+    resume_rotation(&mut task, &mut screen, &saved, serde_json::json!([])).unwrap();
+    assert_eq!((screen.selections, screen.verifications), (1, 1));
+    assert!(task.rotation_record.is_none());
+    assert!(task.pending_successors.is_empty());
+    assert_eq!(task.summary.rotations, 1);
+}
+
+#[test]
 fn edited_successors_keep_original_authorization_until_verified_replacement() {
     let mut t = bond_task();
     assert!(t
@@ -826,14 +1194,21 @@ fn edited_successors_keep_original_authorization_until_verified_replacement() {
         max_per_task: 5,
         ..Default::default()
     });
-    t.refresh_successor_list(&[edited]);
+    t.refresh_successor_list(std::slice::from_ref(&edited))
+        .unwrap();
     let policy = t.config.auto_dreamfire.as_ref().unwrap();
     assert_eq!(policy.whitelist_servant_ids, vec![16, 1]);
     assert_eq!(policy.max_per_task, 1);
     assert_eq!(policy.replacements, vec![2]);
     t.restock_requested = false;
     let retry = |t: &mut MaintenanceTask, locked: BTreeSet<String>| {
-        runtime::prepare_return(t, |_| Ok(locked), |_| panic!("no shop"), |_| Ok(()))
+        runtime::prepare_return(
+            t,
+            || Ok(vec![edited.clone()]),
+            |_| Ok(locked),
+            |_| panic!("no shop"),
+            |_| Ok(()),
+        )
     };
     assert!(retry(&mut t, BTreeSet::from(["a".into()]))
         .unwrap_err()
@@ -860,10 +1235,12 @@ fn submitted_exchange_is_reconciled_before_fifteen_retry_without_repurchase() {
     assert!(transact(&mut t, &mut game, &mut |_| Ok(())).is_err());
     assert_eq!(t.summary.phase, MaintenancePhase::Submitted);
     let mut verified = None;
+    let saved = t.project.clone();
     for visible in [false, true, true] {
         game.visible = visible;
         let error = runtime::prepare_return(
             &mut t,
+            || Ok(vec![saved.clone()]),
             |_| Ok(Default::default()),
             |s| {
                 transact(s, &mut game, &mut |receipt| {
@@ -893,6 +1270,7 @@ fn submitted_exchange_is_reconciled_before_fifteen_retry_without_repurchase() {
     assert_eq!(returning.summary.phase, MaintenancePhase::Returning);
     assert!(runtime::prepare_return(
         &mut returning,
+        || Ok(vec![saved]),
         |_| Ok(Default::default()),
         |s| transact(s, &mut game, &mut |_| Ok(())),
         |_| Ok(()),
@@ -901,6 +1279,58 @@ fn submitted_exchange_is_reconciled_before_fifteen_retry_without_repurchase() {
     assert_eq!(returning.summary.phase, MaintenancePhase::Paused);
     assert!(!returning.restock_requested);
     assert_eq!((game.submissions, game.exits), (1, 2));
+}
+
+#[test]
+fn revoked_successor_is_persisted_only_after_the_submitted_purchase_is_settled() {
+    let mut task = bond_task();
+    task.pending_successors.insert("a".into(), 16);
+    task.config.auto_dreamfire.as_mut().unwrap().replacements = vec![2];
+    let mut game = Fake {
+        fail_after: true,
+        ..Default::default()
+    };
+    assert!(transact(&mut task, &mut game, &mut |_| Ok(())).is_err());
+    let mut disk = serde_json::to_vec(&task).unwrap();
+    let mut retry: MaintenanceTask = serde_json::from_slice(&disk).unwrap();
+    let mut edited = retry.project.clone();
+    edited.auto_dreamfire = Some(Default::default());
+    let settled = std::cell::Cell::new(false);
+    let error = runtime::prepare_return(
+        &mut retry,
+        || {
+            assert!(settled.get());
+            Ok(vec![edited])
+        },
+        |_| Ok(Default::default()),
+        |task| {
+            transact(task, &mut game, &mut |_| Ok(()))?;
+            assert!(task.purchase.is_none());
+            assert_eq!(task.summary.purchased, 9);
+            settled.set(true);
+            Ok(())
+        },
+        |task| {
+            disk = serde_json::to_vec(task).unwrap();
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(error.contains("15 绊候补"));
+    assert_eq!((game.submissions, game.exits), (1, 1));
+    let paused: MaintenanceTask = serde_json::from_slice(&disk).unwrap();
+    assert_eq!(paused.summary.phase, MaintenancePhase::Paused);
+    assert_eq!(paused.summary.message, error);
+    assert!(!paused.restock_requested && !paused.summary.needs_verification);
+    assert!(paused.purchase.is_none());
+    assert_eq!(paused.summary.purchased, 9);
+    assert!(paused
+        .config
+        .auto_dreamfire
+        .unwrap()
+        .replacements
+        .is_empty());
+    assert_eq!(paused.pending_successors.get("a"), Some(&16));
 }
 
 #[test]
@@ -980,4 +1410,125 @@ fn check_protected_bond_stop(level: u32, stop_on_level_up: bool) {
         assert_eq!(t.summary.remaining_runs, Some(1));
         assert_eq!(t.config.max_mission_runs, Some(1));
     }
+}
+
+#[test]
+fn returning_arrived_receipt_rechecks_refreshed_successors_and_preserves_arrival_on_pause() {
+    for (label, revoke_replacements, lock_slot) in [
+        ("command_lock", false, true),
+        ("revoked_replacements", true, false),
+    ] {
+        let mut task = bond_task();
+        task.route = Some(route(false, "old-ingress"));
+        task.restock_requested = false;
+        task.summary.phase = MaintenancePhase::Returning;
+        task.config.auto_dreamfire.as_mut().unwrap().replacements = vec![2];
+        task.pending_successors.insert("a".into(), 16);
+        // Simulate crash + restart persistence round-trip before next runner starts.
+        let mut task: MaintenanceTask =
+            serde_json::from_slice(&serde_json::to_vec(&task).unwrap()).unwrap();
+        let arrived_route = route(false, "fresh-support-token");
+        assert!(can_reuse_arrival(&task, &arrived_route), "{label}");
+
+        let mut edited = task.project.clone();
+        edited.auto_dreamfire = task.config.auto_dreamfire.clone();
+        edited.auto_dreamfire.as_mut().unwrap().replacements = if revoke_replacements {
+            vec![]
+        } else {
+            vec![2]
+        };
+        let commands = if lock_slot {
+            serde_json::json!([
+                {"turns":[{"actions":[{"servantMemberId":"a","servantIsSupport":false}]}]}
+            ])
+        } else {
+            serde_json::json!([])
+        };
+        let mut persisted: Option<MaintenanceTask> = None;
+        let err = prepare_arrived_resume(
+            &mut task,
+            || Ok(vec![edited.clone()]),
+            |project| Ok(rotation::referenced_slots(project, &commands)),
+            |saved| {
+                persisted = Some(saved.clone());
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        if lock_slot {
+            assert!(err.contains("战斗指令"), "{label}: {err}");
+        } else {
+            assert!(err.contains("候补"), "{label}: {err}");
+        }
+        let saved = persisted.expect("pause reason and refreshed settings must persist");
+        assert_eq!(saved.summary.phase, MaintenancePhase::Returning, "{label}");
+        assert_eq!(saved.summary.message, err, "{label}");
+        assert_eq!(
+            saved.config.auto_dreamfire.as_ref().unwrap().replacements,
+            edited.auto_dreamfire.as_ref().unwrap().replacements,
+            "{label}"
+        );
+        // Arrived support-page token stays reusable once the user fixes settings.
+        assert!(can_reuse_arrival(&saved, &arrived_route), "{label}");
+        assert!(resumable_phase(&saved, "fresh-run-after-restart"), "{label}");
+
+        // Retry after fixing project settings succeeds and picks up refreshed replacements.
+        let mut repaired = saved.clone();
+        let mut fixed_project = edited;
+        fixed_project.auto_dreamfire.as_mut().unwrap().replacements = vec![244];
+        let mut persisted_ok: Option<MaintenanceTask> = None;
+        prepare_arrived_resume(
+            &mut repaired,
+            || Ok(vec![fixed_project.clone()]),
+            |_| Ok(Default::default()),
+            |saved| {
+                persisted_ok = Some(saved.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            persisted_ok
+                .unwrap()
+                .config
+                .auto_dreamfire
+                .as_ref()
+                .unwrap()
+                .replacements,
+            vec![244],
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn arrived_resume_preserves_outstanding_purchase_and_rotation_receipt_priority() {
+    let arrived_route = route(false, "fresh-support-token");
+
+    let mut purchase_task = bond_task();
+    purchase_task.route = Some(route(false, "old-ingress"));
+    purchase_task.summary.phase = MaintenancePhase::Submitted;
+    purchase_task.purchase = Some(Fake::default().prepare(1).unwrap());
+    purchase_task.pending_successors.insert("a".into(), 16);
+    assert!(!can_reuse_arrival(&purchase_task, &arrived_route));
+    assert!(prepare_arrived_resume(
+        &mut purchase_task,
+        || panic!("must not skip purchase receipt"),
+        |_| panic!("must not skip purchase receipt"),
+        |_| panic!("must not overwrite purchase receipt"),
+    )
+    .is_err());
+
+    let mut rotation_task = planned_successor();
+    rotation_task.route = Some(route(false, "old-ingress"));
+    rotation_task.summary.phase = MaintenancePhase::Returning;
+    assert!(can_reuse_arrival(&rotation_task, &arrived_route));
+    prepare_arrived_resume(
+        &mut rotation_task,
+        || panic!("must reconcile outstanding rotation receipt first"),
+        |_| panic!("must reconcile outstanding rotation receipt first"),
+        |_| panic!("must not overwrite outstanding rotation receipt"),
+    )
+    .unwrap();
+    assert!(rotation_task.rotation_record.is_some());
 }

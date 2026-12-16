@@ -36,9 +36,9 @@ pub(super) enum ApReading {
 }
 
 impl ApReading {
-    pub(super) fn into_option(self) -> Option<u32> {
+    pub(super) fn confirmed(&self) -> Option<u32> {
         match self {
-            Self::Unique(v) => Some(v),
+            Self::Unique(v) => Some(*v),
             Self::Missing | Self::Unconfirmed(_) | Self::Conflict => None,
         }
     }
@@ -65,18 +65,20 @@ impl ApReading {
     }
 }
 
-pub(super) fn merge_free_quest_ap(ocr_ap: ApReading, sidecar_ap: ApReading) -> Option<u32> {
+pub(super) fn merge_free_quest_ap(ocr_ap: ApReading, sidecar_ap: ApReading) -> ApReading {
+    use ApReading::*;
     match (ocr_ap, sidecar_ap) {
-        (ApReading::Conflict, _) | (_, ApReading::Conflict) => None,
-        (ApReading::Unique(a), ApReading::Unique(b)) => (a == b).then_some(a),
-        (ApReading::Unique(a), ApReading::Unconfirmed(obs))
-        | (ApReading::Unconfirmed(obs), ApReading::Unique(a)) => {
-            obs.iter().all(|&v| v == a).then_some(a)
+        (Conflict, _) | (_, Conflict) => Conflict,
+        (Missing, other) | (other, Missing) => other,
+        (Unique(a), Unique(b)) if a == b => Unique(a),
+        (Unique(a), Unconfirmed(obs)) | (Unconfirmed(obs), Unique(a)) => {
+            ApReading::from_sidecar(Some(a), false, obs)
         }
-        (ApReading::Unique(a), ApReading::Missing) | (ApReading::Missing, ApReading::Unique(a)) => {
-            Some(a)
+        (Unconfirmed(mut a), Unconfirmed(b)) => {
+            a.extend(b);
+            ApReading::from_sidecar(None, false, a)
         }
-        _ => None,
+        _ => Conflict,
     }
 }
 
@@ -156,7 +158,7 @@ pub(super) fn quest_row_reading(
 }
 
 pub(super) fn quest_row(fragments: &[OcrFragment], title: &str) -> Option<(Point, Option<u32>)> {
-    quest_row_reading(fragments, title).map(|(p, ap)| (p, ap.into_option()))
+    quest_row_reading(fragments, title).map(|(p, ap)| (p, ap.confirmed()))
 }
 
 // A discounted yellow zero is sometimes OCR'd as the letter O in "APO", split into
@@ -270,8 +272,7 @@ pub(super) fn quest_row_with_numeric_ap(
     title: &str,
     digits: &[OcrFragment],
 ) -> Option<(Point, Option<u32>)> {
-    quest_row_with_numeric_ap_reading(fragments, title, digits)
-        .map(|(p, ap)| (p, ap.into_option()))
+    quest_row_with_numeric_ap_reading(fragments, title, digits).map(|(p, ap)| (p, ap.confirmed()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -708,40 +709,54 @@ mod tests {
         // Conflict on either source MUST NOT be overridden by a fallback `Unique(0)`.
         assert_eq!(
             merge_free_quest_ap(ApReading::Conflict, ApReading::Unique(0)),
-            None
+            ApReading::Conflict
         );
         assert_eq!(
             merge_free_quest_ap(ApReading::Unique(0), ApReading::Conflict),
-            None
+            ApReading::Conflict
         );
         assert_eq!(
             merge_free_quest_ap(ApReading::Unique(22), ApReading::Unique(0)),
-            None
+            ApReading::Conflict
         );
         assert_eq!(
             merge_free_quest_ap(ApReading::Missing, ApReading::Unique(0)),
-            Some(0)
+            ApReading::Unique(0)
         );
         assert_eq!(
             merge_free_quest_ap(ApReading::Unique(0), ApReading::Missing),
-            Some(0)
+            ApReading::Unique(0)
         );
         assert_eq!(
             merge_free_quest_ap(ApReading::Missing, ApReading::Missing),
-            None
+            ApReading::Missing
+        );
+        assert_eq!(
+            merge_free_quest_ap(
+                ApReading::Unconfirmed(vec![0]),
+                ApReading::Unconfirmed(vec![22])
+            ),
+            ApReading::Conflict
+        );
+        assert_eq!(
+            merge_free_quest_ap(
+                ApReading::Unconfirmed(vec![0]),
+                ApReading::Unconfirmed(vec![0])
+            ),
+            ApReading::Unconfirmed(vec![0])
         );
         // Unconfirmed sub-threshold nonzero evidence on either side blocks a 0 fallback.
         assert_eq!(
             merge_free_quest_ap(ApReading::Unique(0), ApReading::Unconfirmed(vec![40])),
-            None
+            ApReading::Conflict
         );
         assert_eq!(
             merge_free_quest_ap(ApReading::Unconfirmed(vec![40]), ApReading::Unique(0)),
-            None
+            ApReading::Conflict
         );
         assert_eq!(
             merge_free_quest_ap(ApReading::Unique(0), ApReading::Unconfirmed(vec![0])),
-            Some(0)
+            ApReading::Unique(0)
         );
         assert_eq!(
             ApReading::from_sidecar(None, false, vec![40]),
@@ -779,7 +794,10 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(reading, ApReading::Unconfirmed(vec![40]));
-        assert_eq!(merge_free_quest_ap(reading, ApReading::Unique(0)), None);
+        assert_eq!(
+            merge_free_quest_ap(reading, ApReading::Unique(0)),
+            ApReading::Conflict
+        );
         // High-conf AP + low-conf split 40@0.87 on row also produces Unconfirmed([40]).
         let split_low = vec![
             frag("幻想巡游", 0.61, 0.20, 0.15, 0.99),

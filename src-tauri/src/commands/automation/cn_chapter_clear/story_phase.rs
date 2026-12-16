@@ -1015,6 +1015,7 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                             };
                             saved.workflow.quests[idx].message = "本阶段战斗中".into();
                             let mut config = single_story_battle_config(&saved.config, support_only);
+                            config.skip_team_verification = saved.skip_team_verification;
                             config.story_free_prebattle_support = allow_verified_free_support;
                             port.save(saved)?;
 
@@ -1029,6 +1030,7 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                                 }
                             };
                             let mut saved = port.read()?;
+                            saved.skip_team_verification |= outcome.team_verification_skipped;
                             saved.attempt_id = None;
                             if !outcome.finished || outcome.completed != 1 || outcome.cancelled {
                                 let detail = outcome
@@ -1411,6 +1413,7 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
                         };
                         saved.workflow.quests[idx].message = "本阶段战斗中".into();
                         let mut config = single_story_battle_config(&base_config, support_only);
+                        config.skip_team_verification = saved.skip_team_verification;
                         config.story_free_prebattle_support = allow_verified_free_support;
                         port.save(saved)?;
 
@@ -1425,6 +1428,7 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
                             }
                         };
                         let mut saved = port.read()?;
+                        saved.skip_team_verification |= outcome.team_verification_skipped;
                         saved.attempt_id = None;
                         if !outcome.finished || outcome.completed != 1 || outcome.cancelled {
                             let detail = outcome

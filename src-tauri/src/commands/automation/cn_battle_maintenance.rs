@@ -132,12 +132,13 @@ pub(crate) fn enabled(config: &RunConfig) -> bool {
 
 /// Apply an existing task's in-memory formation overlay after a replenishment
 /// detour. Original saved parties and battle command documents are untouched.
-pub(crate) fn prepare_run(
+pub(super) fn prepare_run(
     app: &crate::ProfileApp,
     config: &mut RunConfig,
     project: &mut Project,
     route: Option<BondRoute>,
-) -> Result<(), String> {
+    manual_retry: Option<&ManualRetry<'_>>,
+) -> Result<Option<Arc<BattleRunHandle>>, String> {
     if config.chapter_clear
         || config.story_clear
         || config.rank_up_quest.is_some()
@@ -162,7 +163,7 @@ pub(crate) fn prepare_run(
     let policy = config.auto_dreamfire.as_ref().filter(|s| s.enabled);
     if !enabled(config) {
         config.maintenance_id = None;
-        return Ok(());
+        return Ok(None);
     }
     if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
         return Err("自动补购、羁绊轮换和自动梦火使用国服页面".into());
@@ -180,7 +181,12 @@ pub(crate) fn prepare_run(
             if state.pending_auto_dreamfire_workflow_id.is_some() {
                 return Err("请先在梦火卡片核对上次结果".into());
             }
-            check_continuation(app, state)?;
+            let current = app
+                .state::<Mutex<RunnerHandle>>()
+                .lock_or_recover()
+                .current
+                .clone();
+            let previous = check_continuation(current, state, manual_retry)?;
             if state.summary.needs_verification && state.rotation_record.is_none() {
                 return Err("上次购买或换人结果仍待核对".into());
             }
@@ -193,7 +199,8 @@ pub(crate) fn prepare_run(
             if route.is_some() {
                 state.route = route;
             }
-            save(app, state)
+            save(app, state)?;
+            Ok(previous)
         });
     }
     let file = path(app);
@@ -259,7 +266,8 @@ pub(crate) fn prepare_run(
         active_bond_workflow_id: None,
         resumed_run_id: None,
     };
-    save(app, &state)
+    save(app, &state)?;
+    Ok(None)
 }
 
 /// A checked preview may be entered only through the user's enabled replenishment task.
@@ -360,38 +368,68 @@ pub(crate) fn stored_route(app: &crate::ProfileApp, id: &str) -> Result<Option<B
     Ok(task.route)
 }
 
-// Recheck at both ends of startup: route entry and team resolution may have
-// taken place since the last check in the dreamfire adapter.
-fn check_continuation(app: &crate::ProfileApp, state: &MaintenanceTask) -> Result<(), String> {
-    let run = app
-        .state::<Mutex<RunnerHandle>>()
-        .lock_or_recover()
-        .current
-        .clone();
-    if state.summary.phase == MaintenancePhase::Cancelled
-        || (run.maintenance_active.load(Ordering::Acquire)
-            && run.team_verification.lock_or_recover().run_id() == state.run_id
-            && (run.cancel.load(Ordering::Acquire)
-                || run.stop_after_current.load(Ordering::Acquire)))
-    {
-        return Err("任务已停止，未自动续刷".into());
-    }
-    Ok(())
+/// A manual retry owns the current process's claim, but the saved segment
+/// may belong to an earlier process. Keep both identities until installation.
+pub(super) struct ManualRetry<'a> {
+    claim: &'a MaintenanceActivityGuard,
+    saved_run_id: &'a str,
 }
 
-pub(crate) fn bind_run(
+impl ManualRetry<'_> {
+    fn check(&self, current: &Arc<BattleRunHandle>, task: &MaintenanceTask) -> Result<(), String> {
+        if !Arc::ptr_eq(current, &self.claim.0) || task.run_id != self.saved_run_id {
+            return Err("续刷任务已变化".into());
+        }
+        Ok(())
+    }
+}
+
+fn check_continuation(
+    run: Arc<BattleRunHandle>,
+    state: &MaintenanceTask,
+    manual_retry: Option<&ManualRetry<'_>>,
+) -> Result<Option<Arc<BattleRunHandle>>, String> {
+    if state.summary.phase == MaintenancePhase::Cancelled {
+        return Err("任务已停止，未自动续刷".into());
+    }
+    if let Some(retry) = manual_retry {
+        retry.check(&run, state)?;
+        return Ok(None);
+    }
+    // Only a live continuation inherits the prior worker's stop requests.
+    if state.run_id.is_empty() || !run.maintenance_active.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    if run.team_verification.lock_or_recover().run_id() != state.run_id {
+        return Err("续刷任务已变化".into());
+    }
+    if run.cancel.load(Ordering::Acquire) || run.stop_after_current.load(Ordering::Acquire) {
+        return Err("任务已停止，未自动续刷".into());
+    }
+    Ok(Some(run))
+}
+
+pub(super) fn bind_run(
     app: &crate::ProfileApp,
-    config: &RunConfig,
-    run_id: &str,
-) -> Result<(), String> {
-    let Some(id) = config.maintenance_id.as_deref() else {
-        return Ok(());
-    };
+    id: &str,
+    previous: Option<Arc<BattleRunHandle>>,
+    manual_retry: Option<&ManualRetry<'_>>,
+    run: Arc<BattleRunHandle>,
+    started_by_mcp: bool,
+) -> Result<battle::RunInstallation, String> {
     locked(app, |s| {
         if s.summary.id != id {
             return Err("补给任务已变化".into());
         }
-        check_continuation(app, s)?;
+        if s.summary.phase == MaintenancePhase::Cancelled {
+            return Err("任务已停止，未自动续刷".into());
+        }
+        if previous
+            .as_ref()
+            .is_some_and(|prior| prior.team_verification.lock_or_recover().run_id() != s.run_id)
+        {
+            return Err("续刷任务已变化".into());
+        }
         if !s.run_id.is_empty() {
             s.summary.phase = if s.restock_requested {
                 MaintenancePhase::RestockPending
@@ -400,8 +438,15 @@ pub(crate) fn bind_run(
             };
             s.summary.message = "继续原任务".into();
         }
-        s.run_id = run_id.into();
-        save(app, s)
+        let run_id = run.team_verification.lock_or_recover().run_id().to_owned();
+        // Commit the binding only when the same continuation can be installed.
+        let handle = app.state::<Mutex<RunnerHandle>>();
+        let mut handle = handle.lock_or_recover();
+        if let Some(retry) = manual_retry {
+            retry.check(&handle.current, s)?;
+        }
+        s.run_id = run_id;
+        battle::install_run(&mut handle, previous, run, started_by_mcp, || save(app, s))
     })
 }
 pub(crate) fn runtime_project(app: &crate::ProfileApp, id: &str) -> Result<Project, String> {
@@ -413,50 +458,151 @@ pub(crate) fn runtime_project(app: &crate::ProfileApp, id: &str) -> Result<Proje
 pub(crate) fn rotation_record(
     app: &crate::ProfileApp,
     id: &str,
-) -> Result<Option<serde_json::Value>, String> {
-    Ok(read(app)?
+) -> Result<Option<rotation::RotationRecord>, String> {
+    read(app)?
         .filter(|s| s.summary.id == id)
         .ok_or("轮换任务已变化")?
-        .rotation_record)
+        .saved_rotation()
 }
 pub(crate) fn persist_rotation(
     app: &crate::ProfileApp,
     id: &str,
-    record: serde_json::Value,
+    record: &rotation::RotationRecord,
 ) -> Result<(), String> {
     locked(app, |s| {
         if s.summary.id != id {
             return Err("轮换任务已变化".into());
         }
-        if let Some(plan) = record.get("plan") {
-            if let Some(slot) = plan["slotId"].as_str() {
-                if let Some(advice) = plan["equipmentAdvice"].as_str() {
-                    s.summary.rotation_advice.insert(slot.into(), advice.into());
-                } else {
-                    s.summary.rotation_advice.remove(slot);
-                }
-            }
-        }
-        s.rotation_record = Some(record);
-        s.summary.needs_verification = true;
-        save(app, s)
+        s.stage_rotation(
+            record,
+            || read_projects(app),
+            |project| rotation::protected_slots(app, project),
+            |project, settings| {
+                let mut choices = crate::commands::projects::autofill::rotation_choices(
+                    app,
+                    project,
+                    record.plan.slot_index as usize,
+                    settings,
+                )?;
+                Ok(std::iter::from_fn(|| choices.next())
+                    .any(|(id, _)| id == record.plan.new_servant_id))
+            },
+            |state| save(app, state),
+        )
     })
 }
+
+impl MaintenanceTask {
+    fn saved_rotation(&self) -> Result<Option<rotation::RotationRecord>, String> {
+        self.rotation_record
+            .as_ref()
+            .map(rotation::RotationRecord::deserialize)
+            .transpose()
+            .map_err(|e| format!("轮换回执无法读取：{e}"))
+    }
+
+    fn stage_rotation(
+        &mut self,
+        record: &rotation::RotationRecord,
+        projects: impl FnOnce() -> Result<Vec<Project>, String>,
+        protected_slots: impl FnOnce(&Project) -> Result<BTreeSet<String>, String>,
+        autofill_candidate: impl FnOnce(
+            &Project,
+            &crate::models::BondRotationSettings,
+        ) -> Result<bool, String>,
+        persist: impl FnOnce(&Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        use rotation::RotationPhase;
+        let plan = &record.plan;
+        if record.phase == RotationPhase::Selecting {
+            // execute_rotation reaches this edge only after proving Original.
+            // Match the durable intent under the same lock as the Selecting write.
+            if !self.saved_rotation()?.is_some_and(|planned| {
+                planned.phase == RotationPhase::Planned
+                    && planned.plan == *plan
+                    && planned.before_signatures == record.before_signatures
+            }) {
+                return Err("待执行的轮换回执已变化，请重新核对".into());
+            }
+            let projects = projects()?;
+            let saved = self.refresh_successor_list(&projects)?;
+            let protected = protected_slots(&self.project)?;
+            if let Err(error) = rotation::validate_planned_replacement(
+                &self.project,
+                plan,
+                &self.config,
+                saved,
+                &protected,
+                |settings| autofill_candidate(&self.project, settings),
+            ) {
+                self.rotation_record = None;
+                self.summary.needs_verification = self.purchase.is_some();
+                self.summary.rotation_advice.remove(&plan.slot_id);
+                // A first TeamConfirm probe can discover a capped servant
+                // without a preceding settlement. Keep that seat due on retry.
+                if plan.target_bond_level == Some(15) {
+                    self.pending_successors
+                        .insert(plan.slot_id.clone(), plan.old_servant_id);
+                }
+                self.summary.phase = MaintenancePhase::Paused;
+                self.summary.message = format!("原换人计划已取消，未选择候补：{error}");
+                persist(self)?;
+                return Err(self.summary.message.clone());
+            }
+        }
+        if let Some(advice) = &plan.equipment_advice {
+            self.summary
+                .rotation_advice
+                .insert(plan.slot_id.clone(), advice.clone());
+        } else {
+            self.summary.rotation_advice.remove(&plan.slot_id);
+        }
+        self.rotation_record = Some(serde_json::to_value(record).map_err(|e| e.to_string())?);
+        self.summary.needs_verification = true;
+        persist(self)
+    }
+
+    fn settle_rotation(
+        &mut self,
+        project: Project,
+        rotations: u32,
+        projects: impl FnOnce() -> Result<Vec<Project>, String>,
+        protected_slots: impl FnOnce(&Project) -> Result<BTreeSet<String>, String>,
+        persist: impl FnOnce(&Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.accept_formation(project);
+        self.summary.rotations = self.summary.rotations.saturating_add(rotations);
+        if self.rotation_record.take().is_none() {
+            return persist(self);
+        }
+        self.summary.needs_verification = self.purchase.is_some();
+        if self.config.auto_dreamfire.is_some() {
+            self.refresh_successor_list(&projects()?)?;
+        }
+        let validation = self.recheck_successors(protected_slots);
+        persist(self)?;
+        validation
+    }
+}
+
 pub(crate) fn commit_rotation(
     app: &crate::ProfileApp,
     id: &str,
     project: Project,
     rotations: u32,
-) -> Result<(), String> {
+) -> Result<Option<crate::models::AutoDreamfireSettings>, String> {
     locked(app, |s| {
         if s.summary.id != id {
             return Err("轮换任务已变化".into());
         }
-        s.accept_formation(project);
-        s.summary.rotations = s.summary.rotations.saturating_add(rotations);
-        s.rotation_record = None;
-        s.summary.needs_verification = false;
-        save(app, s)
+        s.settle_rotation(
+            project,
+            rotations,
+            || read_projects(app),
+            |project| rotation::protected_slots(app, project),
+            |state| save(app, state),
+        )?;
+        Ok(s.config.auto_dreamfire.clone())
     })
 }
 
@@ -507,7 +653,11 @@ impl MaintenanceTask {
     ) {
         self.summary.completed_runs = self.segment_base.saturating_add(completed);
         self.summary.remaining_runs = remaining_missions(config, completed);
+        // A final checkpoint can follow a failed rotation. The journal may
+        // already contain a newer successor list than this runner snapshot.
+        let policy = self.config.auto_dreamfire.take();
         self.config = config.clone();
+        self.config.auto_dreamfire = policy;
         self.config.max_mission_runs = self.summary.remaining_runs;
         subtract_recovery(&mut self.config, usage);
     }
@@ -607,7 +757,7 @@ pub(crate) fn retry_cn_battle_maintenance(
         .lock_or_recover()
         .current
         .clone();
-    let _claim = claim_activity(&previous)?;
+    let claim = claim_activity(&previous)?;
     if !current_run(&app, &previous) {
         return Err("当前运行已变化，请重新读取任务".into());
     }
@@ -626,14 +776,11 @@ pub(crate) fn retry_cn_battle_maintenance(
         if state.serial != selected_serial(&app)? {
             return Err("设备与原刷本任务不一致".into());
         }
-        if state.summary.phase == MaintenancePhase::Paused
-            && !state.pending_successors.is_empty()
-            && !state.summary.needs_verification
-            && state.purchase.is_none()
-        {
-            state.refresh_successor_list(&read_projects(&app)?);
-            save(&app, state)?;
-        }
+        state.prepare_successors_for_retry(
+            || read_projects(&app),
+            |project| rotation::protected_slots(&app, project),
+            |state| save(&app, state),
+        )?;
         Ok(state.clone())
     })?;
     if retry_on_current_party(&task) {
@@ -641,8 +788,18 @@ pub(crate) fn retry_cn_battle_maintenance(
         config.maintenance_id = Some(id.clone());
         config.max_mission_runs = task.summary.remaining_runs;
         if task.route.is_none() {
-            return start_battle_with_completion(&app, BattleStart::Desktop(config), None, None)
-                .map(|_| ());
+            return battle::start_battle_transaction(
+                &app,
+                BattleStart::Desktop(config),
+                None,
+                None,
+                None,
+                Some(ManualRetry {
+                    claim: &claim,
+                    saved_run_id: &task.run_id,
+                }),
+            )
+            .map(|_| ());
         }
         let run_id = uuid::Uuid::new_v4();
         let run = locked(&app, |state| {
@@ -731,11 +888,10 @@ pub(crate) fn cancel_cn_battle_maintenance(
     app: crate::ProfileApp,
     id: String,
 ) -> Result<(), String> {
-    let run = app
-        .state::<Mutex<RunnerHandle>>()
-        .lock_or_recover()
-        .current
-        .clone();
+    // Read the binding and signal its owner under the installation lock.
+    let handle = app.state::<Mutex<RunnerHandle>>();
+    let handle = handle.lock_or_recover();
+    let run = &handle.current;
     let task = read(&app)?
         .filter(|s| s.summary.id == id)
         .ok_or("刷本任务已变化")?;
@@ -748,6 +904,7 @@ pub(crate) fn cancel_cn_battle_maintenance(
     if task.run_id == run.team_verification.lock_or_recover().run_id() {
         run.cancel.store(true, Ordering::Release);
     }
+    drop(handle);
     // When a transaction holds the journal lock, its watcher stops inputs and
     // leaves the last persisted receipt for a later read-only verification.
     match locked(&app, |s| {
@@ -891,16 +1048,48 @@ pub(crate) fn bond_handling(
 }
 
 impl MaintenanceTask {
-    fn refresh_successor_list(&mut self, projects: &[Project]) {
-        // An explicit retry may pick up an edited list, never a new whitelist,
-        // budget or formation in place of the original task's authorization.
+    fn prepare_successors_for_retry(
+        &mut self,
+        projects: impl FnOnce() -> Result<Vec<Project>, String>,
+        protected_slots: impl FnOnce(&Project) -> Result<BTreeSet<String>, String>,
+        persist: impl FnOnce(&Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        // Outstanding purchase and formation receipts must be reconciled first.
+        if self.pending_successors.is_empty()
+            || self.purchase.is_some()
+            || self.rotation_record.is_some()
+            || self.summary.needs_verification
+        {
+            return Ok(());
+        }
+        if !retry_on_current_party(self) {
+            // prepare_return refreshes after settling any shop receipt.
+            return Ok(());
+        }
+        self.refresh_successor_list(&projects()?)?;
+        let validation = self.recheck_successors(protected_slots);
+        persist(self)?;
+        validation
+    }
+
+    fn refresh_successor_list<'a>(
+        &mut self,
+        projects: &'a [Project],
+    ) -> Result<&'a Project, String> {
+        // Only the successor list is editable. Removing the saved policy also
+        // revokes its list, without changing task budgets, whitelist or party.
         let saved = projects
             .iter()
             .find(|p| p.id == self.project.id)
-            .and_then(|p| p.auto_dreamfire.as_ref());
-        if let (Some(policy), Some(saved)) = (&mut self.config.auto_dreamfire, saved) {
-            policy.replacements.clone_from(&saved.replacements);
+            .ok_or("未找到原编队项目，无法核对候补")?;
+        if let Some(policy) = &mut self.config.auto_dreamfire {
+            policy.replacements = saved
+                .auto_dreamfire
+                .as_ref()
+                .map(|p| p.replacements.clone())
+                .unwrap_or_default();
         }
+        Ok(saved)
     }
 
     fn accept_formation(&mut self, project: Project) {

@@ -1,6 +1,39 @@
 // Cancellation: kept in the parent test module to preserve test names and access.
 
 #[test]
+fn cancelled_ca_remount_only_cleans_its_partial_script_and_warns_on_cleanup_failure() {
+    for ca_cleanup_failed in [false, true] {
+        let mut logs = Vec::new();
+        let (result, commands, requests) = fake_with_debug(
+            Scenario {
+                missing_ca: true,
+                cancel_ca_upload: true,
+                ca_cleanup_failed,
+                ..Default::default()
+            },
+            &OperationCancellation::default(),
+            &mut |message| logs.push(message.to_owned()),
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("操作已停止"), "{error}");
+        assert!(!error.contains("device offline"));
+        assert!(requests.is_empty());
+        let chunk = commands
+            .iter()
+            .position(|c| c.contains("base64 -d >>"))
+            .unwrap();
+        assert_eq!(commands.len(), chunk + 2);
+        assert!(commands[chunk + 1].contains(r#"rm -f "$f""#));
+        assert_eq!(
+            logs.iter().any(
+                |line| line.contains("清理临时证书脚本失败") && line.contains("device offline")
+            ),
+            ca_cleanup_failed
+        );
+    }
+}
+
+#[test]
 fn preserving_game_does_not_bypass_vpn_scope_or_cancellation_cleanup() {
     for scenario in [
         Scenario {
