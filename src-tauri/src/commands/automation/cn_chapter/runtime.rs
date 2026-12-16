@@ -3,9 +3,9 @@ use super::readings::{
     archive_entry, archive_number, banner_match, canonical, chapter_matches, header_is_empty,
     is_main_interlude_archive, is_map_hud_zone, listing_plaque, map_identity,
     map_pan_swipe_endpoints, map_spots_confirm_chapter, pick_uncompleted_main_interlude_banner,
-    spot_label, spot_name_has_distinct_coords, spot_point, spot_tap_point, unique_label,
-    validate_free_entry, validate_free_entry_at, world_header, ChapterCatalog, ListingPlaque,
-    MapIdentity, ARCHIVE_MAIN_INTERLUDE,
+    resolve_free_card_title, spot_label, spot_name_has_distinct_coords, spot_point, spot_tap_point,
+    unique_label, validate_free_entry, validate_free_entry_at, world_header, ChapterCatalog,
+    ListingPlaque, MapIdentity, ARCHIVE_MAIN_INTERLUDE,
 };
 use super::routing::{
     ChapterRoute, ListingAction, ListingRoute, ListingScroll, ListingScrollAction, MenuObservation,
@@ -47,6 +47,9 @@ const CORE_LISTING_PLAQUE_AREA: [f64; 4] = [0.14, 0.63, 0.27, 0.10];
 const WIDE_LISTING_PLAQUE_AREA: [f64; 4] = [0.04, 0.24, 0.44, 0.60];
 const LISTING_PLAQUE_AREA: [f64; 4] = [0.11, 0.565, 0.33, 0.215];
 const BUTTON_AREA: [f64; 4] = [0.01, 0.006, 0.126, 0.106];
+// Right-hand free-quest card title + AP column; starts at 0.596 (strictly right of
+// the green 自由关卡 badge) and spans to 0.881 for long titles & slight aspect drift.
+const FREE_LISTING_AREA: [f64; 4] = [0.596, 0.13, 0.285, 0.70];
 // Include x up to 0.97 so the full right-edge orange unread badge (x ~= 0.926..0.958)
 // is read cleanly while staying strictly left of the scrollbar (x >= 0.973).
 const BANNER_AREA: [f64; 4] = [0.5, 0.13, 0.47, 0.82];
@@ -375,7 +378,6 @@ impl ChapterNavigation<'_> {
             }
             shared_reads = 0;
             self.size = size;
-            need_fresh = false;
             eprintln!(
                 "[chapter route] menu={} terminal={} map_spots_confirmed={} header={:?} banners={:?}",
                 view.menu,
@@ -400,7 +402,9 @@ impl ChapterNavigation<'_> {
                         locations,
                     })
                 }
-                RouteAction::Wait => {}
+                RouteAction::Wait => {
+                    need_fresh = true;
+                }
                 RouteAction::Tap(point) => {
                     eprintln!("[chapter route] tap {:.3},{:.3}", point.x, point.y);
                     self.cancel.check()?;
@@ -688,19 +692,6 @@ pub(in crate::commands::automation) struct LocatedCard {
     size: (u32, u32),
 }
 
-pub(super) fn free_card_title(rows: &[OcrFragment], title: &str) -> Result<Option<usize>, String> {
-    let title = canonical(title);
-    let mut matched = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| row.ocr_confidence >= 0.90 && canonical(&row.text) == title);
-    let first = matched.next();
-    if matched.next().is_some() {
-        return Err("同名自由关列表不唯一，请核对后重试".into());
-    }
-    Ok(first.map(|(index, _)| index))
-}
-
 fn read_free_card(
     cv: &mut SidecarClient,
     frame: &Path,
@@ -709,12 +700,14 @@ fn read_free_card(
     view: &mut ChapterQuestObservation,
     guard: &FreeCardGuard,
 ) -> Result<Point, String> {
-    // The daily AP readers take the first normalized match. Anchor them to
-    // the exact OCR fragment that passed the chapter's unique title check.
+    // The daily AP readers take the first normalized match at >= 0.90. Anchor them
+    // to the exact OCR fragment (or merged same-line title) verified by resolve_free_card_title.
     rows.swap(0, title_index);
-    let row = &rows[0];
+    let mut anchored = rows.to_vec();
+    anchored[0].ocr_confidence = anchored[0].ocr_confidence.max(0.90);
+    let row = &anchored[0];
     let title = &row.text;
-    let row_ap = quest_row_reading(rows, title)
+    let row_ap = quest_row_reading(&anchored, title)
         .map(|(_, ap)| ap)
         .unwrap_or(ApReading::Missing);
     view.ap = row_ap.confirmed();
@@ -733,9 +726,9 @@ fn read_free_card(
     let mut ap = merge_free_quest_ap(row_ap, sidecar_ap);
     view.ap = ap.confirmed();
     guard.record(&ap, view.reward_claimed)?;
-    if let Some(area) = ambiguous_ap_digits_region(rows, title) {
+    if let Some(area) = ambiguous_ap_digits_region(&anchored, title) {
         let digits = cv.ocr_region(Some(frame), area)?.fragments;
-        if let Some((_, numeric)) = quest_row_with_numeric_ap_reading(rows, title, &digits) {
+        if let Some((_, numeric)) = quest_row_with_numeric_ap_reading(&anchored, title, &digits) {
             ap = merge_free_quest_ap(numeric, ap);
             view.ap = ap.confirmed();
             guard.record(&ap, view.reward_claimed)?;
@@ -979,11 +972,20 @@ pub(in crate::commands::automation) async fn enter_probed_card(
                             if size != card.size {
                                 return Err("当前关卡列表或 AP 已变化，请重新核对 AP 后继续".into());
                             }
-                            let mut rows = read(cv, frame, [0.602, 0.13, 0.27, 0.70])?;
+                            let mut rows = read(cv, frame, FREE_LISTING_AREA)?;
                             let mut live = card.view.clone();
                             let measurement =
-                                free_card_title(&rows, &live.title).and_then(|index| {
-                                    let index = index.ok_or("未能核对自由关标题")?;
+                                resolve_free_card_title(&mut rows, &live.title).and_then(|index| {
+                                    let Some(index) = index else {
+                                        eprintln!(
+                                            "[cn_chapter] enter_free_card title miss target={:?} rows={:?}",
+                                            live.title,
+                                            rows.iter()
+                                                .map(|r| (&r.text, (r.ocr_confidence * 1000.0).round() / 1000.0, (r.region.x * 1000.0).round() / 1000.0, (r.region.y * 1000.0).round() / 1000.0))
+                                                .collect::<Vec<_>>()
+                                        );
+                                        return Err("未能核对自由关标题".into());
+                                    };
                                     let point = read_free_card(
                                         cv, frame, &mut rows, index, &mut live, guard,
                                     )?;
@@ -1108,7 +1110,7 @@ pub(super) async fn chapter_quest_typed(
                     |complete| guard.check(complete),
                     |cv, frame, size| {
                         guard.record_danger(abort_if_dangerous_resource_screen(cv, frame))?;
-                        let mut rows = read(cv, frame, [0.602, 0.13, 0.27, 0.70])?;
+                        let mut rows = read(cv, frame, FREE_LISTING_AREA)?;
                         let mut view = ChapterQuestObservation {
                             quest_id,
                             title: title.clone(),
@@ -1121,14 +1123,20 @@ pub(super) async fn chapter_quest_typed(
                             evidence: String::new(),
                         };
                         let point = if read_free {
-                            free_card_title(&rows, &title)?
+                            resolve_free_card_title(&mut rows, &title)?
                                 .map(|index| read_free_card(cv, frame, &mut rows, index, &mut view, &guard))
                                 .transpose()?
                         } else {
-                            located(&rows, &title).and_then(|(message, ap)| {
-                                view.evidence = message;
-                                view.ap = ap;
-                                quest_row(&rows, &title).map(|(point, _)| point)
+                            resolve_free_card_title(&mut rows, &title)?.and_then(|index| {
+                                rows.swap(0, index);
+                                let mut anchored = rows.clone();
+                                anchored[0].ocr_confidence = anchored[0].ocr_confidence.max(0.90);
+                                let anchor_title = anchored[0].text.clone();
+                                located(&anchored, &anchor_title).and_then(|(message, ap)| {
+                                    view.evidence = message;
+                                    view.ap = ap;
+                                    quest_row(&anchored, &anchor_title).map(|(point, _)| point)
+                                })
                             })
                         };
                         let Some(point) = point else {
@@ -1158,7 +1166,7 @@ pub(super) async fn chapter_quest_typed(
                                         guard.record_danger(abort_if_dangerous_resource_screen(
                                             cv, frame,
                                         ))?;
-                                        let mut rows = read(cv, frame, [0.602, 0.13, 0.27, 0.70])?;
+                                        let mut rows = read(cv, frame, FREE_LISTING_AREA)?;
                                         let mut view = ChapterQuestObservation {
                                             quest_id,
                                             title: title.clone(),
@@ -1170,7 +1178,7 @@ pub(super) async fn chapter_quest_typed(
                                             first_clear_crystal: None,
                                             evidence: String::new(),
                                         };
-                                        let point = free_card_title(&rows, &title)?
+                                        let point = resolve_free_card_title(&mut rows, &title)?
                                             .map(|index| {
                                                 read_free_card(
                                                     cv, frame, &mut rows, index, &mut view, guard,
@@ -1193,9 +1201,22 @@ pub(super) async fn chapter_quest_typed(
                 }
                 match scroller.next(&rows, &empty_banner, &spot, &title) {
                     ListingScrollAction::Found(_, _) => {
+                        eprintln!(
+                            "[cn_chapter] scroller matched title while probe missed target={:?} rows={:?}",
+                            title,
+                            rows.iter()
+                                .map(|r| (&r.text, (r.ocr_confidence * 1000.0).round() / 1000.0, (r.region.x * 1000.0).round() / 1000.0, (r.region.y * 1000.0).round() / 1000.0))
+                                .collect::<Vec<_>>()
+                        );
                         return Ok(Err(NavError::Uncertain("未能核对自由关标题".into())));
                     }
                     ListingScrollAction::Locked(msg) => {
+                        eprintln!(
+                            "[cn_chapter] listing scroll locked spot={spot:?} target={title:?} rows={:?}",
+                            rows.iter()
+                                .map(|r| (&r.text, (r.ocr_confidence * 1000.0).round() / 1000.0, (r.region.x * 1000.0).round() / 1000.0, (r.region.y * 1000.0).round() / 1000.0))
+                                .collect::<Vec<_>>()
+                        );
                         if spot_is_ambiguous {
                             return Ok(Err(NavError::Uncertain(format!(
                                 "同名地点「{spot}」列表中未见「{title}」，无法确认是否进入对应地点或尚未开放，请核对模拟器"
@@ -1204,6 +1225,12 @@ pub(super) async fn chapter_quest_typed(
                         return Ok(Err(NavError::SpotLocked(msg)));
                     }
                     ListingScrollAction::Uncertain(msg) => {
+                        eprintln!(
+                            "[cn_chapter] listing scroll uncertain spot={spot:?} target={title:?} msg={msg:?} rows={:?}",
+                            rows.iter()
+                                .map(|r| (&r.text, (r.ocr_confidence * 1000.0).round() / 1000.0, (r.region.x * 1000.0).round() / 1000.0, (r.region.y * 1000.0).round() / 1000.0))
+                                .collect::<Vec<_>>()
+                        );
                         return Ok(Err(NavError::Uncertain(msg)));
                     }
                     ListingScrollAction::Wait => {

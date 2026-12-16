@@ -261,6 +261,21 @@ export function checkImplementation(root) {
     /runtime\.skip_confirm_attempts >= MAX_INTERLUDE_SKIP_CONFIRM_TAPS/.test(interludeSettlement) &&
     /InterludeSettlementStep::PromptTapped => true,/.test(rust("runner/engine")),
     "Interlude story skip fallback must keep probing skip_yes across confirm retries, cap retries, and preserve Unknown timeout on PromptTapped.");
+  const chapterRouting = rust("commands/automation/cn_chapter/routing");
+  const chapterReadings = rust("commands/automation/cn_chapter/readings");
+  const chapterTests = rust("commands/automation/cn_chapter/tests");
+  requireCheck(/let has_top_left_control =[\s\S]*if has_top_left_control[\s\S]*RouteAction::Arrived[\s\S]*self\.unsettled_ui_frames < 8/.test(chapterRouting) &&
+    /self\.button_waits \+= 1;\s*if self\.button_waits < 6 \{\s*return Ok\(ListingAction::Wait\);/.test(chapterRouting) &&
+    /RouteAction::Wait => \{\s*need_fresh = true;\s*\}/.test(freeRuntime) &&
+    chapterTests.includes("fn chapter_entry_waits_for_top_left_control_slide_in_before_arriving_or_failing"),
+    "Chapter entry routing must wait for top-left control slide-in, require a fresh frame after RouteAction::Wait, and keep ListingRoute bounded.");
+  requireCheck(/resolve_free_card_title\(&mut scratch, title\)/.test(chapterRouting) &&
+    /const FREE_LISTING_AREA:\s*\[f64;\s*4\]\s*=\s*\[0\.596,\s*0\.13,\s*0\.285,\s*0\.70\];/.test(freeRuntime) &&
+    (freeRuntime.match(/resolve_free_card_title\(&mut rows,/g) || []).length >= 4 &&
+    /canonical_title\.chars\(\)\.count\(\) >= 6 && canonical_title\.chars\(\)\.all\(is_cjk_ideograph\)/.test(chapterReadings) &&
+    /let window = &line\[start\.\.start \+ win_len\];/.test(chapterReadings) &&
+    chapterTests.includes("fn free_card_title_merges_same_line_splits_and_aligns_with_listing_scroll"),
+    "Free-quest title matching must unify resolve_free_card_title across probe/settle/entry/ListingScroll, restrict 0.84 to pure >=6 CJK titles, and merge only contiguous same-line windows.");
   return errors;
 }
 

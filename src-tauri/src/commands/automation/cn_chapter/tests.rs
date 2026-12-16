@@ -3311,16 +3311,16 @@ fn already_open_listing_checks_wide_plaque_only_on_last_wait_before_closing() {
 
 #[test]
 fn free_card_requires_one_confident_canonical_title() {
-    use super::runtime::free_card_title;
-    let mut rows = [fragment("关卡II"), fragment("关卡Ⅲ"), fragment("关卡III")];
+    use super::readings::resolve_free_card_title;
+    let mut rows = vec![fragment("关卡II"), fragment("关卡Ⅲ"), fragment("关卡III")];
     rows[1].ocr_confidence = 0.90;
     rows[2].ocr_confidence = 0.89;
-    assert_eq!(free_card_title(&rows, "关卡III").unwrap(), Some(1));
+    assert_eq!(resolve_free_card_title(&mut rows, "关卡III").unwrap(), Some(1));
     rows[2].ocr_confidence = 0.90;
-    assert!(free_card_title(&rows, "关卡III")
+    assert!(resolve_free_card_title(&mut rows, "关卡III")
         .unwrap_err()
         .contains("不唯一"));
-    assert_eq!(free_card_title(&rows, "关卡IV").unwrap(), None);
+    assert_eq!(resolve_free_card_title(&mut rows, "关卡IV").unwrap(), None);
 }
 
 fn probed_free_quest() -> ChapterQuestObservation {
@@ -3953,4 +3953,207 @@ fn danger_modal_and_reward_conflict_survive_unfreeze_failure_without_sidecar_rec
             assert_eq!((reads, restarts, waits, clicks), (1, 0, 0, 0), "{stage}");
         }
     }
+}
+
+#[test]
+fn chapter_entry_waits_for_top_left_control_slide_in_before_arriving_or_failing() {
+    let mut map = target_map();
+    map.war = "Lostbelt No.6".into();
+    map.long_name = "Lostbelt No.6 妖精圆桌领域 阿瓦隆·勒·菲".into();
+    let header = vec![fragment("妖精圆桌领域"), fragment("阿瓦隆勒"), fragment("菲")];
+    let sliding_in = MenuObservation {
+        header: header.clone(),
+        buttons: vec![],
+        banners: vec![],
+        menu: true,
+        terminal: false,
+        map_spots_confirmed: false,
+        terminal_badges: None,
+    };
+    let settled = MenuObservation {
+        header: header.clone(),
+        buttons: vec![fragment("管理室")],
+        banners: vec![],
+        menu: true,
+        terminal: false,
+        map_spots_confirmed: false,
+        terminal_badges: None,
+    };
+
+    // ChapterRoute waits while top-left control is still sliding in, then arrives cleanly.
+    let mut route = ChapterRoute::default();
+    for _ in 0..3 {
+        assert!(matches!(
+            route.next(&sliding_in, &map, &[]).unwrap(),
+            RouteAction::Wait
+        ));
+    }
+    assert!(matches!(
+        route.next(&settled, &map, &[]).unwrap(),
+        RouteAction::Arrived
+    ));
+
+    // ChapterRoute fails closed if the top-left control never appears across 8 frames.
+    let mut stuck_route = ChapterRoute::default();
+    for _ in 0..7 {
+        assert!(matches!(
+            stuck_route.next(&sliding_in, &map, &[]).unwrap(),
+            RouteAction::Wait
+        ));
+    }
+    match stuck_route.next(&sliding_in, &map, &[]) {
+        Err(msg) => assert!(msg.contains("未能核对章节地图或地点列表")),
+        Ok(_) => panic!("expected ChapterRoute to fail closed after 8 missing-button frames"),
+    }
+
+    // ListingRoute independently waits up to 5 frames for the top-left button to settle,
+    // proceeds immediately once `管理室` appears, and fails closed on the 6th empty frame.
+    let target = vec!["雾之海岸".into()];
+    let mut listing = ListingRoute::default();
+    for _ in 0..3 {
+        assert!(matches!(
+            listing
+                .next(&header, &[], &[], &[], &map, &target)
+                .unwrap(),
+            ListingAction::Wait
+        ));
+    }
+    assert!(matches!(
+        listing
+            .next(&header, &[fragment("管理室")], &[], &[], &map, &target)
+            .unwrap(),
+        ListingAction::Map
+    ));
+
+    let mut stuck_listing = ListingRoute::default();
+    for _ in 0..5 {
+        assert!(matches!(
+            stuck_listing
+                .next(&header, &[], &[], &[], &map, &target)
+                .unwrap(),
+            ListingAction::Wait
+        ));
+    }
+    match stuck_listing.next(&header, &[], &[], &[], &map, &target) {
+        Err(msg) => assert!(msg.contains("未能核对章节地图或地点列表")),
+        Ok(_) => panic!("expected ListingRoute to fail closed after 6 missing-button frames"),
+    }
+}
+
+#[test]
+fn free_card_title_merges_same_line_splits_and_aligns_with_listing_scroll() {
+    use super::readings::resolve_free_card_title;
+    let frag = |text: &str, x: f64, y: f64, w: f64, conf: f64| OcrFragment {
+        text: text.into(),
+        ocr_confidence: conf,
+        region: NormRect { x, y, w, h: 0.032 },
+    };
+
+    // 1. Same-line horizontal split of 8-char LB3 title (`不入虎穴` + `焉得虎子`) merges cleanly
+    //    and matches both resolve_free_card_title and ListingScroll::next.
+    let mut split_rows = vec![
+        frag("不入虎穴", 0.606, 0.220, 0.062, 0.96),
+        frag("焉得虎子", 0.674, 0.221, 0.062, 0.87),
+        frag("AP0", 0.612, 0.285, 0.042, 0.99),
+    ];
+    let idx = resolve_free_card_title(&mut split_rows, "不入虎穴焉得虎子")
+        .unwrap()
+        .expect("split same-line title must match");
+    assert_eq!(split_rows[idx].text, "不入虎穴焉得虎子");
+    assert!((split_rows[idx].region.x - 0.606).abs() < 1e-6);
+    assert!((split_rows[idx].region.w - (0.674 + 0.062 - 0.606)).abs() < 1e-6);
+
+    let mut scroller = ListingScroll::default();
+    assert!(matches!(
+        scroller.next(&split_rows[..3], &[], "冰冷窟", "不入虎穴焉得虎子"),
+        ListingScrollAction::Found(_, Some(0))
+    ));
+
+    // 2. Long 6+ CJK exact canonical match accepts >= 0.84 (and CJK variant `毀 -> 毁`),
+    //    while short titles (< 6 CJK chars) still strictly enforce >= 0.90.
+    let mut variant_rows = vec![
+        frag("埋入雪中的烧毀废墟", 0.606, 0.220, 0.14, 0.86),
+        frag("AP0", 0.612, 0.285, 0.042, 0.99),
+    ];
+    assert_eq!(
+        resolve_free_card_title(&mut variant_rows, "埋入雪中的烧毁废墟").unwrap(),
+        Some(0)
+    );
+    let mut variant_scroller = ListingScroll::default();
+    assert!(matches!(
+        variant_scroller.next(&variant_rows, &[], "烧光的村庄", "埋入雪中的烧毁废墟"),
+        ListingScrollAction::Found(_, Some(0))
+    ));
+
+    let mut short_low = vec![frag("雏芥子之园", 0.606, 0.220, 0.08, 0.88)];
+    assert_eq!(
+        resolve_free_card_title(&mut short_low, "雏芥子之园").unwrap(),
+        None
+    );
+
+    // 3. Fragments on different rows never merge.
+    let mut different_lines = vec![
+        frag("不入虎穴", 0.606, 0.220, 0.062, 0.99),
+        frag("焉得虎子", 0.674, 0.440, 0.062, 0.99),
+    ];
+    assert_eq!(
+        resolve_free_card_title(&mut different_lines, "不入虎穴焉得虎子").unwrap(),
+        None
+    );
+
+    // 4. Duplicate card (one single + one split on another row) is rejected as non-unique.
+    let mut duplicate = vec![
+        frag("不入虎穴焉得虎子", 0.606, 0.200, 0.13, 0.99),
+        frag("不入虎穴", 0.606, 0.450, 0.062, 0.99),
+        frag("焉得虎子", 0.674, 0.451, 0.062, 0.99),
+    ];
+    assert!(resolve_free_card_title(&mut duplicate, "不入虎穴焉得虎子")
+        .unwrap_err()
+        .contains("不唯一"));
+
+    // 5. Mixed digit / ASCII / Roman titles with >=6 CJK chars must stay at >= 0.90 (never 0.84).
+    for (mixed_title, mixed_ocr) in [
+        ("太阳王的晚餐（1/2）", "太阳王的晚餐（1/2）"),
+        ("奥尔加玛丽关卡_１", "奥尔加玛丽关卡_１"),
+        ("不入虎穴焉得虎子II", "不入虎穴焉得虎子Ⅱ"),
+        ("测试纯中文标题ABC", "测试纯中文标题ABC"),
+    ] {
+        let mut low_mixed = vec![frag(mixed_ocr, 0.606, 0.220, 0.16, 0.89)];
+        assert_eq!(
+            resolve_free_card_title(&mut low_mixed, mixed_title).unwrap(),
+            None,
+            "mixed title {mixed_title} must reject 0.89"
+        );
+        let mut high_mixed = vec![frag(mixed_ocr, 0.606, 0.220, 0.16, 0.90)];
+        assert_eq!(
+            resolve_free_card_title(&mut high_mixed, mixed_title).unwrap(),
+            Some(0),
+            "mixed title {mixed_title} must accept 0.90"
+        );
+    }
+
+    // 6. Intervening text on the same horizontal line must NEVER be skipped over
+    //    (even if the intervening fragment is short or lower confidence).
+    for intervening_conf in [0.99, 0.65] {
+        let mut gapped_with_middle = vec![
+            frag("不入虎穴", 0.606, 0.220, 0.050, 0.99),
+            frag("改", 0.658, 0.220, 0.015, intervening_conf),
+            frag("焉得虎子", 0.675, 0.220, 0.050, 0.99),
+        ];
+        assert_eq!(
+            resolve_free_card_title(&mut gapped_with_middle, "不入虎穴焉得虎子").unwrap(),
+            None
+        );
+    }
+
+    // 7. `杀` never silently aliases `暗` inside ListingScroll (`杀戮剧场` vs `暗戮剧场`).
+    let mut kill_scroller = ListingScroll::default();
+    let kill_rows = vec![
+        frag("暗戮剧场", 0.606, 0.220, 0.08, 0.99),
+        frag("AP0", 0.612, 0.285, 0.042, 0.99),
+    ];
+    assert_eq!(
+        kill_scroller.next(&kill_rows, &[], "新达灵顿", "杀戮剧场"),
+        ListingScrollAction::Scroll { upward: false }
+    );
 }

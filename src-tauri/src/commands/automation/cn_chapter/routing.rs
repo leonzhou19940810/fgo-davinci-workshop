@@ -4,9 +4,9 @@ use super::readings::{
     evaluate_banner_clear_status, fallback_archive_for, is_bottom_left_map_hud,
     is_bottom_right_map_hud, is_lb7_map, is_main_interlude_archive, is_map_hud_zone,
     lb7_layer_tab_point, lb7_preferred_layer, map_drag_scaled, map_geometry_trust,
-    listing_spot_matches, map_spots_confirm_chapter, spot_label, spot_name_has_distinct_coords,
-    spot_point_disambiguated, unique_label, world_header, BannerClearVerdict,
-    ARCHIVE_MAIN_INTERLUDE,
+    listing_spot_matches, map_spots_confirm_chapter, resolve_free_card_title, spot_label,
+    spot_name_has_distinct_coords, spot_point_disambiguated, unique_label, world_header,
+    BannerClearVerdict, ARCHIVE_MAIN_INTERLUDE,
 };
 use super::NavError;
 use crate::commands::automation::cn_daily::quest_row;
@@ -153,6 +153,7 @@ pub(super) struct ListingRoute<'a> {
     pub(super) closed_unknown_listing: bool,
     pub(super) closing: bool,
     pub(super) waits: usize,
+    pub(super) button_waits: usize,
     pub(super) map_seen: bool,
 }
 
@@ -193,6 +194,7 @@ impl ListingRoute<'_> {
             return Err("未能读清当前章节，请待画面稳定后重新定位".into());
         }
         if let Some(close) = unique_label(buttons, "关闭") {
+            self.button_waits = 0;
             if let Some(target) = listing_spot_matches(locations, map, target_names) {
                 if target && !spot_name_has_distinct_coords(map, target_names) {
                     return Ok(ListingAction::Read);
@@ -214,7 +216,14 @@ impl ListingRoute<'_> {
             return Ok(ListingAction::Close(close));
         }
         if map_button.is_some() {
+            self.button_waits = 0;
             return Ok(ListingAction::Map);
+        }
+        // Wait through transient chapter-entry animations where the top-right header
+        // fades in before the top-left `管理室`/`返回`/`关闭` button finishes sliding in.
+        self.button_waits += 1;
+        if self.button_waits < 6 {
+            return Ok(ListingAction::Wait);
         }
         Err("未能核对章节地图或地点列表，请重新定位".into())
     }
@@ -301,8 +310,24 @@ impl ChapterRoute {
             && (chapter_matches(&view.header, &map.war, &map.long_name)
                 || view.map_spots_confirmed)
         {
-            self.unsettled_ui_frames = 0;
-            return Ok(RouteAction::Arrived);
+            let has_top_left_control = unique_label(&view.buttons, "关闭").is_some()
+                || unique_label(&view.buttons, "返回").is_some()
+                || unique_label(&view.buttons, "管理室").is_some();
+            if has_top_left_control {
+                self.unsettled_ui_frames = 0;
+                return Ok(RouteAction::Arrived);
+            }
+            // During chapter-entry transitions (e.g. LB6 Avalon), FGO can fade in the
+            // bottom-right `菜单` and top-right chapter header before the top-left
+            // `管理室`/`返回`/`关闭` button finishes sliding in. Wait for it instead of
+            // returning an incomplete Arrival that immediately fails ListingRoute.
+            self.unsettled_ui_frames += 1;
+            if self.unsettled_ui_frames < 8 {
+                return Ok(RouteAction::Wait);
+            }
+            return Err(NavError::Uncertain(
+                "未能核对章节地图或地点列表，请重新定位".into(),
+            ));
         }
         // When returning to CN Terminal (or switching between maps), FGO renders
         // the bottom-right `菜单` button ~0.3-0.6s BEFORE top-left `通知`/`返回`
@@ -837,8 +862,18 @@ impl ListingScroll {
         spot: &str,
         title: &str,
     ) -> ListingScrollAction {
-        if let Some((point, ap)) = quest_row(rows, title) {
-            return ListingScrollAction::Found(point, ap);
+        let mut scratch = rows.to_vec();
+        match resolve_free_card_title(&mut scratch, title) {
+            Ok(Some(idx)) => {
+                scratch.swap(0, idx);
+                scratch[0].ocr_confidence = scratch[0].ocr_confidence.max(0.90);
+                let anchor_title = scratch[0].text.clone();
+                if let Some((point, ap)) = quest_row(&scratch, &anchor_title) {
+                    return ListingScrollAction::Found(point, ap);
+                }
+            }
+            Ok(None) => {}
+            Err(msg) => return ListingScrollAction::Uncertain(msg),
         }
         if empty_banner
             .iter()

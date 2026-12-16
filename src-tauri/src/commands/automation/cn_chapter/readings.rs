@@ -1321,3 +1321,173 @@ pub(super) fn validate_free_entry_at(view: &ChapterQuestObservation, expected_ap
     }
     Ok(())
 }
+
+fn is_cjk_ideograph(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF)
+}
+
+fn free_card_title_min_confidence(canonical_title: &str) -> f64 {
+    if canonical_title.chars().count() >= 6 && canonical_title.chars().all(is_cjk_ideograph) {
+        0.84
+    } else {
+        0.90
+    }
+}
+
+fn merge_title_fragments(parts: &[&OcrFragment]) -> OcrFragment {
+    let x0 = parts
+        .iter()
+        .map(|f| f.region.x)
+        .fold(f64::INFINITY, f64::min);
+    let y0 = parts
+        .iter()
+        .map(|f| f.region.y)
+        .fold(f64::INFINITY, f64::min);
+    let x1 = parts
+        .iter()
+        .map(|f| f.region.x + f.region.w)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let y1 = parts
+        .iter()
+        .map(|f| f.region.y + f.region.h)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_conf = parts
+        .iter()
+        .map(|f| f.ocr_confidence)
+        .fold(f64::INFINITY, f64::min);
+    let text = parts.iter().map(|f| f.text.as_str()).collect::<String>();
+    OcrFragment {
+        text,
+        region: crate::screen::NormRect {
+            x: x0,
+            y: y0,
+            w: (x1 - x0).max(0.0),
+            h: (y1 - y0).max(0.0),
+        },
+        ocr_confidence: min_conf,
+    }
+}
+
+/// Resolve a unique free-quest card title from `rows`, supporting both single OCR
+/// fragments and strictly contiguous same-line horizontal splits (2–3 adjacent
+/// fragments on the same line, never skipping over intervening same-line text).
+/// Enforces uniqueness across both single and merged matches.
+pub(super) fn resolve_free_card_title(
+    rows: &mut Vec<OcrFragment>,
+    title: &str,
+) -> Result<Option<usize>, String> {
+    let target = canonical(title);
+    if target.is_empty() {
+        return Ok(None);
+    }
+    let min_conf = free_card_title_min_confidence(&target);
+    let single_indices: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.ocr_confidence >= min_conf && canonical(&row.text) == target)
+        .map(|(i, _)| i)
+        .collect();
+    if single_indices.len() > 1 {
+        return Err("同名自由关列表不唯一，请核对后重试".into());
+    }
+
+    // Group ALL non-empty fragments on each horizontal line (including lower-confidence
+    // fragments) so an intervening token on the same line can never be skipped over.
+    let mut non_empty: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| !canonical(&row.text).is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    non_empty.sort_by(|&a, &b| {
+        let acy = rows[a].region.y + rows[a].region.h * 0.5;
+        let bcy = rows[b].region.y + rows[b].region.h * 0.5;
+        acy.total_cmp(&bcy)
+            .then_with(|| rows[a].region.x.total_cmp(&rows[b].region.x))
+    });
+
+    let same_line_pair = |left: &OcrFragment, right: &OcrFragment| -> bool {
+        let lcy = left.region.y + left.region.h * 0.5;
+        let rcy = right.region.y + right.region.h * 0.5;
+        let max_h = left.region.h.max(right.region.h);
+        let min_h = left.region.h.min(right.region.h);
+        if max_h > 0.0 && min_h > 0.0 && max_h / min_h > 2.2 {
+            return false;
+        }
+        let y_tol = (max_h * 0.65).clamp(0.010, 0.022);
+        (lcy - rcy).abs() <= y_tol
+    };
+    let same_line_adjacent = |left: &OcrFragment, right: &OcrFragment| -> bool {
+        if !same_line_pair(left, right) {
+            return false;
+        }
+        let gap = right.region.x - (left.region.x + left.region.w);
+        (-0.015..=0.055).contains(&gap)
+    };
+
+    let mut lines: Vec<Vec<usize>> = Vec::new();
+    for idx in non_empty {
+        if let Some(line) = lines
+            .iter_mut()
+            .find(|line| same_line_pair(&rows[line[0]], &rows[idx]))
+        {
+            line.push(idx);
+        } else {
+            lines.push(vec![idx]);
+        }
+    }
+
+    let mut merged_matches: Vec<OcrFragment> = Vec::new();
+    let mut used_in_merge = vec![false; rows.len()];
+    for line in &mut lines {
+        line.sort_by(|&a, &b| {
+            rows[a]
+                .region
+                .x
+                .total_cmp(&rows[b].region.x)
+                .then_with(|| rows[a].region.y.total_cmp(&rows[b].region.y))
+        });
+        for start in 0..line.len() {
+            for win_len in [2usize, 3usize] {
+                if start + win_len > line.len() {
+                    continue;
+                }
+                let window = &line[start..start + win_len];
+                if window.iter().any(|&idx| {
+                    single_indices.contains(&idx)
+                        || used_in_merge[idx]
+                        || rows[idx].ocr_confidence < min_conf
+                }) {
+                    continue;
+                }
+                if !window
+                    .windows(2)
+                    .all(|pair| same_line_adjacent(&rows[pair[0]], &rows[pair[1]]))
+                {
+                    continue;
+                }
+                let joined: String = window.iter().map(|&idx| canonical(&rows[idx].text)).collect();
+                if joined == target {
+                    let parts: Vec<&OcrFragment> = window.iter().map(|&idx| &rows[idx]).collect();
+                    merged_matches.push(merge_title_fragments(&parts));
+                    for &idx in window {
+                        used_in_merge[idx] = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if single_indices.len() + merged_matches.len() > 1 {
+        return Err("同名自由关列表不唯一，请核对后重试".into());
+    }
+    if let Some(&idx) = single_indices.first() {
+        return Ok(Some(idx));
+    }
+    if let Some(merged) = merged_matches.into_iter().next() {
+        rows.push(merged);
+        return Ok(Some(rows.len() - 1));
+    }
+    Ok(None)
+}
