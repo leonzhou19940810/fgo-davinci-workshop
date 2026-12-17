@@ -1,12 +1,13 @@
 use super::engine::{
     ap_recovery_ready_at, apply_task_outcome, compute_safe_cycle_runs, evaluate_task_readiness,
-    mark_interrupted_on_load, next_cn_daily_reset, pick_next_decision, projected_ap,
+    mark_interrupted_on_load, next_cn_daily_reset, next_cn_midnight_reset, pick_next_decision, projected_ap,
     SchedulerDecision, TaskOutcome, TaskReadiness,
 };
 use super::model::{
     ScheduledTaskKind, SchedulerPhase, SchedulerPolicy, SchedulerState, TaskStatus,
     TerminalHudSnapshot, HUD_FRESHNESS_SECS, SECONDS_PER_AP,
 };
+use super::runtime::{cn_daily_friend_summon::DailyResult, friend_summon_outcome};
 use crate::screen::TerminalHudReading;
 
 fn make_hud(captured_at: i64, ap: u32, max: u32, pods: Option<u32>) -> TerminalHudSnapshot {
@@ -1171,15 +1172,13 @@ fn scheduler_fresh_missing_ap_and_pods_allows_two_lower_priority_rounds() {
 }
 
 #[test]
-fn friend_summon_off_home_defers_without_tripping_global_breaker_and_syncs_pod_wait_reason() {
+fn friend_summon_inventory_defers_without_tripping_global_breaker_and_syncs_pod_wait_reason() {
     use super::engine::sync_waiting_task_messages;
-    use super::runtime::map_friend_summon_error;
 
     let now = 1_797_480_800i64;
-    let outcome = map_friend_summon_error(
-        "启动失败：无法稳定记录目标主页，请停留在国服友情点抽取主页后重试".into(),
-        now,
-    );
+    let outcome = friend_summon_outcome(Ok(DailyResult::InventoryFull { return_error: None }), now);
+    assert!(matches!(&outcome, TaskOutcome::Deferred { wake_at, reason }
+        if *wake_at == now + 3600 && reason.contains("仓库已满") && reason.contains("1 小时")));
     let mut state = SchedulerState::default();
     state.phase = SchedulerPhase::Running;
     state.hud = Some(TerminalHudSnapshot {
@@ -1204,20 +1203,234 @@ fn friend_summon_off_home_defers_without_tripping_global_breaker_and_syncs_pod_w
         pod.config.activity_storm_pods = Some(1);
     }
 
+    state.tasks.iter_mut().find(|t| t.id == "daily_friend_summon").unwrap().enabled = true;
     apply_task_outcome(&mut state, "daily_friend_summon", outcome, now);
     assert_eq!(state.consecutive_global_failures, 0);
     assert_eq!(state.phase, SchedulerPhase::Running);
     let summon = state.tasks.iter().find(|t| t.id == "daily_friend_summon").unwrap();
     assert_eq!(summon.consecutive_failures, 0);
-    assert!(summon.last_message.contains("友情点抽取主页"));
+    assert_eq!(summon.next_run_at, Some(now + 3600));
 
     sync_waiting_task_messages(&mut state, now);
+    let summon = state.tasks.iter().find(|t| t.id == "daily_friend_summon").unwrap();
+    assert!(summon.last_message.contains("仓库已满"));
     let pod = state.tasks.iter().find(|t| t.id == "storm_pod_clear").unwrap();
     assert!(pod.last_message.contains("风暴罐"), "unexpected pod message: {}", pod.last_message);
     let hud_task = state.tasks.iter().find(|t| t.id == "terminal_hud_check").unwrap();
     assert_eq!(hud_task.last_message, "终端 HUD：AP 150/150");
 
     // Genuine device/transport error still counts as Failed.
-    let fatal = map_friend_summon_error("ADB 设备已断开".into(), now);
+    let fatal = friend_summon_outcome(Err("ADB 设备已断开".into()), now);
     assert!(matches!(fatal, TaskOutcome::Failed { .. }));
+}
+
+#[test]
+fn free_friend_reset_is_strictly_next_0005_in_utc8() {
+    let at = |s| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+    let today = at("2026-12-08T00:05:00+08:00");
+    let tomorrow = at("2026-12-09T00:05:00+08:00");
+    for now in [
+        at("2026-12-07T23:59:00+08:00"),
+        at("2026-12-08T00:01:00+08:00"),
+        today - 1,
+    ] {
+        assert_eq!(next_cn_midnight_reset(now), today);
+    }
+    for now in [today, at("2026-12-08T00:06:00+08:00")] {
+        assert_eq!(next_cn_midnight_reset(now), tomorrow);
+    }
+}
+
+#[test]
+fn free_friend_success_sleeps_until_reset_and_failures_do_not_claim_success() {
+    let now = 1_797_480_800;
+    for (claimed, already_claimed, expected) in [
+        (2, 0, "已领取 2 个"),
+        (0, 2, "均已领取"),
+        (1, 1, "另有 1 个"),
+    ] {
+        let outcome = friend_summon_outcome(
+            Ok(DailyResult::Completed {
+                claimed,
+                already_claimed,
+            }),
+            now,
+        );
+        let reset = next_cn_midnight_reset(now);
+        assert!(
+            matches!(&outcome, TaskOutcome::Succeeded { message, next_run_at }
+            if message.contains(expected) && message.contains("00:05") && *next_run_at == Some(reset))
+        );
+        let mut state = SchedulerState::default();
+        state.phase = SchedulerPhase::Running;
+        for task in &mut state.tasks {
+            task.enabled = task.kind == ScheduledTaskKind::DailyFriendSummon;
+        }
+        apply_task_outcome(&mut state, "daily_friend_summon", outcome, now);
+        assert!(matches!(pick_next_decision(&state, reset - 1, None),
+            SchedulerDecision::SleepUntil { wake_at, .. } if wake_at == reset));
+        assert_eq!(
+            pick_next_decision(&state, reset, None),
+            SchedulerDecision::RunNow {
+                task_id: "daily_friend_summon".into(),
+                manual: false
+            }
+        );
+    }
+    for failed in [
+        Ok(DailyResult::Completed {
+            claimed: 0,
+            already_claimed: 0,
+        }),
+        Err("请确认游戏位于终端或召唤页".into()),
+        Err("操作已停止".into()),
+    ] {
+        assert!(matches!(
+            friend_summon_outcome(failed, now),
+            TaskOutcome::Failed { .. }
+        ));
+    }
+}
+
+#[test]
+fn free_friend_normalization_migrates_only_exact_legacy_copy() {
+    fn task(state: &mut SchedulerState) -> &mut super::model::ScheduledTaskEntry {
+        state
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == "daily_friend_summon")
+            .unwrap()
+    }
+    let mut state = SchedulerState::default();
+    let defaults = task(&mut state).clone();
+    assert!(
+        defaults.description.contains("终端")
+            && defaults.description.contains("限时")
+            && defaults.description.contains("免费 10 连")
+            && defaults.description.contains("零花石")
+    );
+    assert!(defaults.last_message.contains("00:05"));
+    let old = task(&mut state);
+    old.enabled = true;
+    old.next_run_at = Some(12345);
+    old.description =
+        "停留在国服友情点抽取主页时执行（为防误触圣晶石卡池，不从终端自动进入召唤页）".into();
+    old.last_message = "需停留在国服友情点抽取主页后执行".into();
+    state.normalize();
+    let migrated = task(&mut state);
+    assert_eq!(migrated.description, defaults.description);
+    assert_eq!(migrated.last_message, defaults.last_message);
+    assert!(migrated.enabled);
+    assert_eq!(migrated.next_run_at, Some(12345));
+
+    migrated.description = "每日 04:00（UTC+8）刷新后自动运行一次友情点召唤流程".into();
+    migrated.last_message = "启用后按国服每日 04:00 刷新排程".into();
+    state.normalize();
+    assert_eq!(task(&mut state).description, defaults.description);
+    assert_eq!(task(&mut state).last_message, defaults.last_message);
+    task(&mut state).last_message =
+        "当前不在友情点抽取主页（为防误触圣晶石卡池，请手动进入友情点页面后点「立即执行」）".into();
+    state.normalize();
+    assert_eq!(task(&mut state).last_message, defaults.last_message);
+    task(&mut state).last_message = "每日友情点召唤已完成，等待次日 04:00 刷新".into();
+    state.normalize();
+    assert!(!task(&mut state).last_message.contains("04:00"));
+
+    task(&mut state).description = "自定义友情点抽取主页说明".into();
+    task(&mut state).last_message = "需停留在国服友情点抽取主页后执行（历史记录）".into();
+    state.normalize();
+    assert_eq!(task(&mut state).description, "自定义友情点抽取主页说明");
+    assert_eq!(
+        task(&mut state).last_message,
+        "需停留在国服友情点抽取主页后执行（历史记录）"
+    );
+}
+
+#[test]
+fn friend_summon_unconfirmed_inventory_exit_pauses_before_the_next_hud_check() {
+    let now = 1_797_480_800;
+    let mut state = SchedulerState::default();
+    state.phase = SchedulerPhase::Running;
+    let p10 = "terminal_hud_check";
+    let p50 = "daily_friend_summon";
+    for task in &mut state.tasks {
+        task.enabled = task.id == p10 || task.id == p50;
+        if task.id == p50 {
+            task.status = TaskStatus::Running;
+        }
+    }
+    state.active_task_id = Some(p50.into());
+    let next_hud = SchedulerDecision::RunNow {
+        task_id: p10.into(),
+        manual: false,
+    };
+    assert_eq!(pick_next_decision(&state, now, None), next_hud);
+    let mut safe_exit = state.clone();
+    let deferred =
+        friend_summon_outcome(Ok(DailyResult::InventoryFull { return_error: None }), now);
+    apply_task_outcome(&mut safe_exit, p50, deferred, now);
+    assert_eq!(pick_next_decision(&safe_exit, now + 1, None), next_hud);
+
+    let outcome = friend_summon_outcome(
+        Ok(DailyResult::InventoryFull {
+            return_error: Some("未能定位仓库提示的「关闭」".into()),
+        }),
+        now,
+    );
+    assert!(matches!(&outcome, TaskOutcome::FatalSafetyPause { reason }
+        if reason.contains("仓库已满") && reason.contains("返回终端") && reason.contains("关闭")));
+    apply_task_outcome(&mut state, p50, outcome, now);
+    // Safety pauses share the stopped phase with the failure breaker but
+    // bypass its failure counters and prevent the next P10 dispatch.
+    assert_eq!(state.active_task_id, None);
+    assert_eq!(state.next_wake_at, None);
+    assert_eq!(state.consecutive_global_failures, 0);
+    assert!(state.message.contains("安全闸") && !state.message.contains("连续失败"));
+    for at in [now + 1, now + 3600] {
+        assert!(matches!(
+            pick_next_decision(&state, at, None),
+            SchedulerDecision::CircuitBroken(_)
+        ));
+    }
+    for task in state.tasks.iter().filter(|t| t.id == p10 || t.id == p50) {
+        assert_eq!(task.consecutive_failures, 0);
+        assert!(task.enabled);
+        if task.id == p10 {
+            assert_eq!(task.last_run_at, None);
+        }
+    }
+}
+
+#[test]
+fn p50_submits_one_gesture_under_the_same_lock_as_scheduler_stop() {
+    use crate::device_operation::OperationCancellation;
+    use std::sync::atomic::Ordering;
+    let store = super::SchedulerStore::default();
+    let lease = OperationCancellation::default();
+    let stop = store.0.lock().unwrap().cancel.clone();
+    let mut taps = 0;
+    store
+        .input_if_active(&stop, &lease, || {
+            assert!(matches!(
+                store.0.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            taps += 1;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .0
+        .lock()
+        .unwrap()
+        .cancel
+        .store(true, Ordering::Relaxed);
+    assert!(!lease.is_cancelled());
+    assert!(store
+        .input_if_active(&stop, &lease, || {
+            taps += 1;
+            Ok(())
+        })
+        .is_err());
+    assert_eq!(taps, 1);
 }

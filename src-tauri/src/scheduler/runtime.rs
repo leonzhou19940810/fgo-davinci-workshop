@@ -1,9 +1,14 @@
 //! Async runtime loop, device adapters, and optional webhook alerts for FGO-Alas Scheduler.
 
+// Private to P50. The independent batch runner has its own IPC and lifecycle.
+#[path = "../commands/automation/cn_daily_friend_summon.rs"]
+pub(super) mod cn_daily_friend_summon;
+
+use cn_daily_friend_summon::DailyResult;
 use crate::sync_util::MutexExt;
 use super::engine::{
     apply_task_outcome, compute_safe_cycle_runs, hud_is_fresh, next_cn_daily_reset,
-    pick_next_decision, projected_ap, recovers_activity, sync_waiting_task_messages,
+    next_cn_midnight_reset, pick_next_decision, projected_ap, recovers_activity, sync_waiting_task_messages,
     SchedulerDecision, TaskOutcome,
 };
 use super::model::{
@@ -21,10 +26,7 @@ use crate::commands::quest_guide::{
     activity_quest_for, resolve_cn_activity_quest_rollover, ActivityQuest, ActivityQuestRollover,
     QuestGuideCache,
 };
-use crate::device_operation::DeviceOperationCoordinator;
-use crate::friend_point_summon_runner::{
-    FriendPointSummonRunnerHandle, FriendPointSummonRunnerState,
-};
+use crate::device_operation::{DeviceOperationCoordinator, OperationCancellation};
 use crate::models::{Action, AdvancedAction};
 use crate::runner::{
     advanced_turn_actions, uses_advanced_strategy_flow, RunConfig, RunnerHandle, RunnerState,
@@ -34,6 +36,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::Manager;
+
+impl SchedulerStore {
+    /// Both scheduler stop paths set the original flag while holding this lock.
+    /// Serialize only the final input submission with stop, never OCR or waits.
+    pub(crate) fn input_if_active(
+        &self,
+        stop: &AtomicBool,
+        lease: &OperationCancellation,
+        submit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _guard = self.0.lock_or_recover();
+        if stop.load(Ordering::Acquire) || lease.cancel_flag().load(Ordering::Acquire) {
+            return Err("操作已停止".into());
+        }
+        submit()
+    }
+}
 
 pub(crate) async fn read_live_terminal_hud(
     app: crate::ProfileApp,
@@ -54,17 +73,35 @@ pub(crate) async fn read_live_terminal_hud(
     ))
 }
 
-pub(super) fn map_friend_summon_error(message: String, now_ts: i64) -> TaskOutcome {
-    if message.contains("无法稳定记录目标主页") || message.contains("请停留在国服友情点抽取主页") {
-        // Never trip the global scheduler breaker when P50 is left enabled while
-        // the game is on Terminal; avoid auto-navigating into SQ summon banners.
-        return TaskOutcome::Deferred {
-            wake_at: now_ts + 15 * 60,
-            reason: "当前不在友情点抽取主页（为防误触圣晶石卡池，请手动进入友情点页面后点「立即执行」）"
-                .into(),
-        };
+pub(super) fn friend_summon_outcome(result: Result<DailyResult, String>, now: i64) -> TaskOutcome {
+    match result {
+        Ok(DailyResult::Completed {
+            claimed,
+            already_claimed,
+        }) => {
+            let message = if claimed > 0 {
+                format!("已领取 {claimed} 个友情池的免费 10 连，另有 {already_claimed} 个已领取")
+            } else if already_claimed > 0 {
+                format!("今日检查的 {already_claimed} 个友情池均已领取免费 10 连")
+            } else {
+                return TaskOutcome::Failed {
+                    reason: "未核实任何友情点召唤池".into(),
+                };
+            };
+            TaskOutcome::Succeeded {
+                message: format!("{message}，已返回终端，下次检查时间为国服 00:05"),
+                next_run_at: Some(next_cn_midnight_reset(now)),
+            }
+        }
+        Ok(DailyResult::InventoryFull { return_error: None }) => TaskOutcome::Deferred {
+            wake_at: now + 3600,
+            reason: "仓库已满，已返回终端。请清理仓库，1 小时后重试每日免费友情点召唤".into(),
+        },
+        Ok(DailyResult::InventoryFull { return_error: Some(error) }) => TaskOutcome::FatalSafetyPause {
+            reason: format!("仓库已满，未能确认返回终端（{error}）。已暂停全部调度，请清理仓库并手动返回终端后恢复"),
+        },
+        Err(reason) => TaskOutcome::Failed { reason },
     }
-    TaskOutcome::Failed { reason: message }
 }
 
 fn is_safety_fatal_error(msg: &str) -> bool {
@@ -905,54 +942,8 @@ async fn run_task_once(
         }
 
         ScheduledTaskKind::DailyFriendSummon => {
-            let started = automation::start_friend_point_summon_automation(
-                app.clone(),
-                app.command_state(),
-                app.command_state(),
-                app.command_state(),
-            );
-            if let Err(reason) = started {
-                return (TaskOutcome::Failed { reason }, None);
-            }
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = automation::stop_friend_point_summon_automation(app.command_state());
-                    return (TaskOutcome::Failed { reason: "调度已停止".into() }, None);
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                let state = {
-                    let handle = app.state::<Mutex<FriendPointSummonRunnerHandle>>();
-                    let locked = handle.lock_or_recover();
-                    let s = locked.state.lock_or_recover().clone();
-                    s
-                };
-                match state {
-                    FriendPointSummonRunnerState::Finished => {
-                        return (
-                            TaskOutcome::Succeeded {
-                                message: "每日友情点召唤已完成，等待次日 04:00 刷新".into(),
-                                next_run_at: Some(next_cn_daily_reset(chrono::Utc::now().timestamp())),
-                            },
-                            None,
-                        );
-                    }
-                    FriendPointSummonRunnerState::Error { message } => {
-                        return (
-                            map_friend_summon_error(message, chrono::Utc::now().timestamp()),
-                            None,
-                        );
-                    }
-                    FriendPointSummonRunnerState::Idle => {
-                        return (
-                            TaskOutcome::Failed {
-                                reason: "友情点召唤未完成即退出".into(),
-                            },
-                            None,
-                        );
-                    }
-                    _ => {}
-                }
-            }
+            let result = cn_daily_friend_summon::run_daily_free_friend_summon(app, cancel).await;
+            (friend_summon_outcome(result, chrono::Utc::now().timestamp()), None)
         }
     }
 }

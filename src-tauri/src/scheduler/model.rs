@@ -366,6 +366,26 @@ impl SchedulerState {
                     {
                         existing.title = template.title;
                     }
+                    if existing.id == "daily_friend_summon" {
+                        if matches!(
+                            existing.description.as_str(),
+                            "每日 04:00（UTC+8）刷新后自动运行一次友情点召唤流程"
+                                | "停留在国服友情点抽取主页时执行（为防误触圣晶石卡池，不从终端自动进入召唤页）"
+                        ) {
+                            existing.description = template.description;
+                        }
+                        match existing.last_message.as_str() {
+                            "启用后按国服每日 04:00 刷新排程"
+                            | "需停留在国服友情点抽取主页后执行"
+                            | "当前不在友情点抽取主页（为防误触圣晶石卡池，请手动进入友情点页面后点「立即执行」）" => {
+                                existing.last_message = template.last_message;
+                            }
+                            "每日友情点召唤已完成，等待次日 04:00 刷新" => {
+                                existing.last_message = "每日友情点召唤已完成，等待下次排程".into();
+                            }
+                            _ => {}
+                        }
+                    }
                 } else {
                     self.tasks.push(template);
                 }
@@ -513,7 +533,7 @@ pub(crate) fn default_tasks() -> Vec<ScheduledTaskEntry> {
             id: "daily_friend_summon".into(),
             kind: ScheduledTaskKind::DailyFriendSummon,
             title: "每日友情点召唤".into(),
-            description: "停留在国服友情点抽取主页时执行（为防误触圣晶石卡池，不从终端自动进入召唤页）".into(),
+            description: "从国服终端自动进入召唤页，逐池领取常驻和限时友情池的每日免费 10 连后返回终端。零花石保护，不消耗呼符或友情点".into(),
             enabled: false,
             priority: 50,
             resume_policy: ResumePolicy::Restart,
@@ -525,7 +545,7 @@ pub(crate) fn default_tasks() -> Vec<ScheduledTaskEntry> {
             status: TaskStatus::Idle,
             next_run_at: None,
             last_run_at: None,
-            last_message: "需停留在国服友情点抽取主页后执行".into(),
+            last_message: "可从国服终端或召唤页启动，仅领取每日免费 10 连，完成后于国服 00:05 再检查".into(),
             consecutive_failures: 0,
             total_runs: 0,
             manual_run_requested: false,

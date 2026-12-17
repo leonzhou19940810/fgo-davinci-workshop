@@ -115,7 +115,7 @@ function summarizeTaskConfig(task: ScheduledTaskEntry, projectNames: Map<string,
       parts.push(task.config.chapterLabel || `章节 #${task.config.chapterId}`);
     }
   } else if (task.kind === "dailyFriendSummon") {
-    parts.push("每日国服 04:00 刷新触发");
+    parts.push("每日国服 00:05 免费 10 连触发");
   }
   return parts.join(" · ");
 }

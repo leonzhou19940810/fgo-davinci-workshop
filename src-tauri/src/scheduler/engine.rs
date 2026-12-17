@@ -11,9 +11,18 @@ const DAY_SECS: i64 = 86_400;
 
 /// Next FGO CN daily reset at 04:00 UTC+8 (20:00 UTC), strictly greater than `now_ts`.
 pub(crate) fn next_cn_daily_reset(now_ts: i64) -> i64 {
+    next_cn_reset_at(now_ts, CN_DAILY_RESET_SECS_IN_DAY)
+}
+
+/// Daily free friend summons refresh at midnight. Allow five minutes for rollover.
+pub(crate) fn next_cn_midnight_reset(now_ts: i64) -> i64 {
+    next_cn_reset_at(now_ts, 5 * 60)
+}
+
+fn next_cn_reset_at(now_ts: i64, seconds_in_day: i64) -> i64 {
     let cst = now_ts + CN_UTC_OFFSET_SECS;
     let day_start_cst = cst.div_euclid(DAY_SECS) * DAY_SECS;
-    let today_reset_cst = day_start_cst + CN_DAILY_RESET_SECS_IN_DAY;
+    let today_reset_cst = day_start_cst + seconds_in_day;
     let next_reset_cst = if cst < today_reset_cst {
         today_reset_cst
     } else {
@@ -117,7 +126,15 @@ pub(crate) fn evaluate_task_readiness(
         if now_ts < next_at {
             return TaskReadiness::WaitUntil {
                 wake_at: next_at,
-                reason: format!("「{}」等待排程时间到达", task.title),
+                // Keep P50's receipt or inventory warning visible while sleeping.
+                reason: if task.kind == ScheduledTaskKind::DailyFriendSummon
+                    && task.status == TaskStatus::Waiting
+                    && !task.last_message.is_empty()
+                {
+                    task.last_message.clone()
+                } else {
+                    format!("「{}」等待排程时间到达", task.title)
+                },
             };
         }
     }
