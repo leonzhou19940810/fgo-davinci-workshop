@@ -185,6 +185,13 @@ describe("App active project restore", () => {
 
   it("starts a natural AP push from the current map with the active project only after clicking start", async () => {
     installAppMock("project-1", { server: "CN" });
+    const original = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "get_cn_scheduler_snapshot" && args && "defaultsOnly" in args && args.defaultsOnly) {
+        return { tasks: [{ kind: "storyPush", config: { storyUniversalAuto: true, pauseOnSpecialQuests: true } }] };
+      }
+      return original(cmd, args);
+    });
     const user = userEvent.setup();
     renderWithTheme(<App theme="light" themePreference="system" onThemeChange={vi.fn()} />);
     await user.click(await screen.findByRole("button", { name: "推图" }));

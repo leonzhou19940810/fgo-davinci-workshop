@@ -135,6 +135,14 @@ impl Default for TaskConfig {
 }
 
 impl TaskConfig {
+    pub(crate) fn story_push() -> Self {
+        Self {
+            story_universal_auto: true,
+            pause_on_special_quests: Some(true),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn normalize_farm_inputs(&mut self, kind: ScheduledTaskKind) {
         if !matches!(
             kind,
@@ -221,6 +229,10 @@ impl ScheduledTaskEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TerminalHudSnapshot {
+    #[serde(default)]
+    pub serial: Option<String>,
+    #[serde(default)]
+    pub selection_revision: Option<u64>,
     pub captured_at: i64,
     pub on_terminal: bool,
     pub ap_current: Option<u32>,
@@ -236,7 +248,17 @@ pub(crate) struct TerminalHudSnapshot {
 }
 
 impl TerminalHudSnapshot {
-    pub(crate) fn from_reading(reading: TerminalHudReading, now_ts: i64) -> Self {
+    pub(crate) fn matches_device(&self, serial: Option<&str>, revision: u64) -> bool {
+        serial.is_some_and(|s| !s.is_empty() && self.serial.as_deref() == Some(s))
+            && self.selection_revision == Some(revision)
+    }
+
+    pub(crate) fn from_reading(
+        reading: TerminalHudReading,
+        now_ts: i64,
+        serial: String,
+        selection_revision: u64,
+    ) -> Self {
         let estimated_ap_full_at = match (reading.ap_current, reading.ap_max) {
             (Some(cur), Some(cap)) if cur < cap => {
                 Some(now_ts + i64::from(cap - cur) * SECONDS_PER_AP)
@@ -245,6 +267,8 @@ impl TerminalHudSnapshot {
             _ => None,
         };
         Self {
+            serial: Some(serial),
+            selection_revision: Some(selection_revision),
             captured_at: now_ts,
             on_terminal: reading.on_terminal,
             ap_current: reading.ap_current,
@@ -347,6 +371,8 @@ pub(crate) struct SchedulerState {
     pub logs: Vec<SchedulerLogEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<String>,
+    #[serde(skip)]
+    pub selection_revision: u64,
 }
 
 impl Default for SchedulerState {
@@ -362,11 +388,31 @@ impl Default for SchedulerState {
             tasks: default_tasks(),
             logs: Vec::new(),
             serial: None,
+            selection_revision: 0,
         }
     }
 }
 
 impl SchedulerState {
+    pub(super) fn select_device(&mut self, serial: Option<String>, revision: u64) {
+        self.serial = serial;
+        self.selection_revision = revision;
+        if self
+            .hud
+            .as_ref()
+            .is_some_and(|hud| !hud.matches_device(self.serial.as_deref(), revision))
+        {
+            self.hud = None;
+        }
+    }
+
+    pub(super) fn story_hud(&self, now: i64) -> Option<&TerminalHudSnapshot> {
+        self.hud.as_ref().filter(|hud| {
+            hud.matches_device(self.serial.as_deref(), self.selection_revision)
+                && super::engine::hud_is_fresh(hud, now)
+        })
+    }
+
     pub(crate) fn normalize(&mut self) {
         self.policy.enforce_safety();
         if self.tasks.is_empty() {
@@ -404,7 +450,16 @@ impl SchedulerState {
                 }
             }
         }
-        self.tasks.sort_by(|a, b| a.priority.cmp(&b.priority).then(a.id.cmp(&b.id)));
+        for task in &mut self.tasks {
+            if task.kind == ScheduledTaskKind::StoryPush
+                && task.config.pause_on_special_quests.is_none()
+            {
+                task.config.pause_on_special_quests =
+                    TaskConfig::story_push().pause_on_special_quests;
+            }
+        }
+        self.tasks
+            .sort_by(|a, b| a.priority.cmp(&b.priority).then(a.id.cmp(&b.id)));
     }
 
     pub(crate) fn push_log(
@@ -505,7 +560,7 @@ pub(crate) fn default_tasks() -> Vec<ScheduledTaskEntry> {
             enabled: false,
             priority: 25,
             resume_policy: ResumePolicy::Restart,
-            config: TaskConfig::default(),
+            config: TaskConfig::story_push(),
             status: TaskStatus::Idle,
             next_run_at: None,
             last_run_at: None,

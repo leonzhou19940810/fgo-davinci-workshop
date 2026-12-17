@@ -173,7 +173,7 @@ describe("SchedulerPage", () => {
     current.tasks = [{
       ...farm, id: "main_story_push", kind: "storyPush", title: "主线剧情推进（自然体）", priority: 25,
       description: "使用自然体推进主线", lastMessage: "请先配置队伍与主线章节后启用",
-      config: { ...farm.config, storyUniversalAuto: false },
+      config: { ...farm.config, storyUniversalAuto: true, pauseOnSpecialQuests: true },
     }];
     const previous = vi.mocked(invoke).getMockImplementation()!;
     vi.mocked(invoke).mockImplementation(async (cmd, args) => {
@@ -191,6 +191,22 @@ describe("SchedulerPage", () => {
     });
     return current.tasks[0];
   }
+
+  it.each([false, null])("keeps auto off without a team or chapter (pause %s)", async pause => {
+    const task = showStoryTask();
+    task.config.storyUniversalAuto = false;
+    task.config.pauseOnSpecialQuests = pause;
+    renderWithTheme(<SchedulerPage onBack={vi.fn()} projects={sampleProjects} />);
+    await userEvent.click(await screen.findByRole("button", { name: "配置" }));
+    expect(screen.getByRole("switch", { name: /主线通用/ })).not.toBeChecked();
+    expect(screen.getByRole("switch", { name: /高难/ })).toHaveAttribute("aria-checked", String(pause !== false));
+    await userEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    expect(invoke).toHaveBeenCalledWith("update_cn_scheduler_task", {
+      patch: expect.objectContaining({ config: expect.objectContaining({
+        storyUniversalAuto: false, pauseOnSpecialQuests: pause,
+      }) }),
+    });
+  });
 
   it.each([true, false])("configures P25 inside the dialog and persists both story options (%s)", async enabled => {
     showStoryTask();
@@ -255,7 +271,7 @@ describe("SchedulerPage", () => {
 
   it("shows a bound P25 task waiting for natural AP and its next run", async () => {
     const task = showStoryTask();
-    task.config = { ...task.config, projectId: "team-1", chapterId: 108, chapterLabel: "终局特异点", apReserve: 8 };
+    task.config = { ...task.config, projectId: "team-1", chapterId: 108, chapterLabel: "终局特异点", storyUniversalAuto: false, apReserve: 8 };
     task.status = "waiting";
     task.lastMessage = "自然体不足";
     task.nextRunAt = new Date(2026, 11, 17, 13, 45).getTime() / 1000;

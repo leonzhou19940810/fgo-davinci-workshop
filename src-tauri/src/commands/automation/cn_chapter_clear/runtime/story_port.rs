@@ -1,7 +1,56 @@
 use super::super::story_phase::{map_target, verified_map_tap};
 use super::*;
-use super::super::StoryApPolicy;
+use super::super::{StoryApPolicy, StoryDevice};
 use crate::screen::{StoryMapAction, StoryMapKind};
+
+fn submit_on_story_device(
+    expected: &StoryDevice,
+    settings: &Mutex<AdbDeviceSettings>,
+    lease: &crate::device_operation::OperationCancellation,
+    submit: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    // Keep selection stable from the last comparison through this single input.
+    let settings = settings.lock_or_recover();
+    expected.check(&settings, lease.device().as_deref())?;
+    lease.check()?;
+    submit()
+}
+
+// The device lease is also linked by a polling adapter. Serialize the last
+// check and submission with scheduler stop so that polling is never authority.
+fn chapter_input(
+    app: &crate::ProfileApp,
+    chapter: &Arc<std::sync::atomic::AtomicBool>,
+    lease: &crate::device_operation::OperationCancellation,
+    submit: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let (owner, expected) = {
+        let store = app.state::<ChapterClearWorkflowStore>();
+        let state = store.0.lock_or_recover();
+        if !Arc::ptr_eq(chapter, &state.cancel) {
+            return Err("章节清理已变化".into());
+        }
+        (state.bound_scheduler().cloned(), state.story_device.clone())
+    };
+    let checked = || {
+        lease.check()?;
+        if chapter.load(Ordering::Acquire) {
+            return Err("操作已停止".into());
+        }
+        if let Some(expected) = &expected {
+            let settings = app.state::<Mutex<AdbDeviceSettings>>();
+            submit_on_story_device(expected, &settings, lease, submit)
+        } else {
+            submit()
+        }
+    };
+    if let Some(stop) = owner {
+        app.state::<crate::scheduler::SchedulerStore>()
+            .input_if_active(&stop, lease, checked)
+    } else {
+        checked()
+    }
+}
 
 fn read_map_frame(
     app: &crate::ProfileApp,
@@ -33,9 +82,19 @@ fn verified_story_tap(
     catalog_ap: Option<u32>,
 ) -> Result<(Point, u32), String> {
     validate_story_row_eligible(expected, policy, catalog_ap)?;
-    if policy != StoryApPolicy::ZeroOnly && super::super::story_phase::blocked_story_push_view(live)
+    if policy != StoryApPolicy::ZeroOnly
+        && super::super::story_phase::blocked_story_push_view(
+            live,
+            matches!(
+                policy,
+                StoryApPolicy::NaturalAp {
+                    max_ap_per_phase: Some(_),
+                    ..
+                }
+            ),
+        )
     {
-        return Err("当前地图涉及机关、非主线关卡或 LB7，未点击剧情关卡".into());
+        return Err("当前地图标题不清或涉及机关、非主线关卡、LB7，未点击剧情关卡".into());
     }
     if let Some(action) = &live.map_action {
         return Err(format!(
@@ -85,10 +144,12 @@ impl DevicePort {
     pub(super) async fn check_ap_recovery(&self) -> Result<bool, String> {
         use crate::commands::automation::cn_nav::{probe_cn_modal, CnModalDecision, CnDangerKind};
         self.checked()?;
+        let chapter = self.cancel_handle();
+        let app = self.app.clone();
         with_cn_menu_linked(
             self.app.clone(),
-            Some(self.cancel_handle()),
-            |cv, frame, device, cancel| {
+            Some(chapter.clone()),
+            move |cv, frame, device, cancel| {
                 if !matches!(
                     probe_cn_modal(cv, frame, None)?,
                     CnModalDecision::PauseDanger {
@@ -111,7 +172,9 @@ impl DevicePort {
                 {
                     cancel.check()?;
                     if let Ok(size) = tap_size(device, frame) {
-                        let _ = crate::touch::tap_humanized_with_cv(device, cv, size, exit);
+                        let _ = chapter_input(&app, &chapter, cancel, || {
+                            crate::touch::tap_humanized_with_cv(device, cv, size, exit)
+                        });
                         cancel.wait(Duration::from_millis(650));
                     }
                 }
@@ -202,15 +265,17 @@ impl StoryPort for DevicePort {
     async fn advance_map(&mut self, target: &StoryMapAction) -> Result<StoryQuestListView, String> {
         self.checked()?;
         let target = target.clone();
+        let chapter = self.cancel_handle();
         let app = self.app.clone();
         with_cn_menu_linked(
             self.app.clone(),
-            Some(self.cancel_handle()),
+            Some(chapter.clone()),
             move |cv, frame, device, cancel| {
                 let (size, live) = read_map_frame(&app, cv, frame, device, cancel)?;
                 let point = verified_map_tap(&target, &live)?;
-                cancel.check()?;
-                crate::touch::tap_humanized_with_cv(device, cv, size, point)?;
+                chapter_input(&app, &chapter, cancel, || {
+                    crate::touch::tap_humanized_with_cv(device, cv, size, point)
+                })?;
                 cancel.wait(Duration::from_millis(950));
                 let (_, mut after) = read_map_frame(&app, cv, frame, device, cancel)?;
                 if target.kind == StoryMapKind::SonarCell
@@ -222,8 +287,9 @@ impl StoryPort for DevicePort {
                     let confirm = map_target(&after, true)?;
                     let (size, fresh) = read_map_frame(&app, cv, frame, device, cancel)?;
                     let point = verified_map_tap(confirm, &fresh)?;
-                    cancel.check()?;
-                    crate::touch::tap_humanized_with_cv(device, cv, size, point)?;
+                    chapter_input(&app, &chapter, cancel, || {
+                        crate::touch::tap_humanized_with_cv(device, cv, size, point)
+                    })?;
                     cancel.wait(Duration::from_millis(950));
                     after = read_map_frame(&app, cv, frame, device, cancel)?.1;
                 }
@@ -246,16 +312,19 @@ impl StoryPort for DevicePort {
     }
     async fn scroll_list_down(&mut self) -> Result<(), String> {
         self.checked()?;
-        let cancel = self.cancel_handle();
+        let chapter = self.cancel_handle();
+        let app = self.app.clone();
         with_cn_menu_linked(
             self.app.clone(),
-            Some(cancel),
-            |cv, frame, device, cancel| {
+            Some(chapter.clone()),
+            move |cv, frame, device, cancel| {
                 cancel.check()?;
                 let (w, h) = tap_size(device, frame)?;
                 let from = Point::new(0.74, 0.76).to_physical(w, h);
                 let to = Point::new(0.74, 0.28).to_physical(w, h);
-                crate::touch::swipe_settled_with_cv(device, cv, (w, h), from, to, 420, 240)?;
+                chapter_input(&app, &chapter, cancel, || {
+                    crate::touch::swipe_settled_with_cv(device, cv, (w, h), from, to, 420, 240)
+                })?;
                 cancel.wait(Duration::from_millis(750));
                 cancel.check()?;
                 Ok(())
@@ -282,6 +351,7 @@ impl StoryPort for DevicePort {
         let target = row_to_tap.cloned();
         let mut route_state = route.clone();
         let app_for_loop = self.app.clone();
+        let chapter = cancel.clone();
         let (outcome, updated_route, repriced) = with_cn_menu_linked(
             self.app.clone(),
             Some(cancel),
@@ -319,8 +389,9 @@ impl StoryPort for DevicePort {
                         Ok(point)
                     });
                     if let Some(paused) = submit_story_tap(decision, |tap| {
-                        cancel.check()?;
-                        crate::touch::tap_humanized_with_cv(device, cv, size, tap)
+                        chapter_input(&app_for_loop, &chapter, cancel, || {
+                            crate::touch::tap_humanized_with_cv(device, cv, size, tap)
+                        })
                     })? {
                         return Ok((paused, route_state, repriced));
                     }
@@ -359,8 +430,9 @@ impl StoryPort for DevicePort {
                     };
                     match action {
                         StoryPhaseAction::Tap { point, .. } => {
-                            cancel.check()?;
-                            crate::touch::tap_humanized_with_cv(device, cv, size, point)?;
+                            chapter_input(&app_for_loop, &chapter, cancel, || {
+                                crate::touch::tap_humanized_with_cv(device, cv, size, point)
+                            })?;
                             need_fresh = true;
                             cancel.wait(Duration::from_millis(550));
                         }
@@ -368,6 +440,8 @@ impl StoryPort for DevicePort {
                             cancel.wait(Duration::from_millis(500));
                         }
                         StoryPhaseAction::HandOffBattle { direct_battle } => {
+                            // Check the actual navigation lease before releasing it.
+                            chapter_input(&app_for_loop, &chapter, cancel, || Ok(()))?;
                             return Ok((
                                 PhaseSegmentOutcome::HandOffBattle { direct_battle },
                                 route_state,
@@ -416,8 +490,28 @@ impl StoryPort for DevicePort {
         config: RunConfig,
         attempt: String,
     ) -> Result<BattleOutcome, String> {
-        self.checked()?;
-        self.run_battle_inner(config, attempt, None).await
+        use std::future::{poll_fn, Future};
+        let saved = self.checked()?;
+        let app = self.app.clone();
+        let store = app.state::<ChapterClearWorkflowStore>();
+        let expected = store.0.lock_or_recover().story_device.clone();
+        let Some(expected) = expected else {
+            return self.run_battle_inner(config, attempt, None).await;
+        };
+        let chapter = self.cancel_handle();
+        let mut battle = std::pin::pin!(self.run_battle_inner(config, attempt, None));
+        // The launcher captures the selected serial and installs the battle handle
+        // synchronously, then awaits completion. Never hold the gate while waiting.
+        poll_fn(|cx| {
+            let _handoff = store.1.lock_or_recover();
+            let settings = app.state::<Mutex<AdbDeviceSettings>>();
+            expected.check(&settings.lock_or_recover(), saved.serial.as_deref())?;
+            if chapter.load(Ordering::Acquire) {
+                return std::task::Poll::Ready(Err("章节清理已停止".into()));
+            }
+            battle.as_mut().poll(cx)
+        })
+        .await
     }
 }
 
@@ -487,6 +581,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dispatched_story_checks_budget_lease_and_selection_at_submission() {
+        use super::super::super::{workflow, ChapterDispatch, Control, DEVICE_CHANGED};
+        let project =
+            crate::commands::projects::new_project("主线".into(), false, Default::default());
+        let mut saved = workflow::new_story_list_saved(
+            RunConfig::from_project(&project),
+            108,
+            "终局".into(),
+            Some("A".into()),
+        );
+        saved.enable_story_push(None, Some((80, 5)));
+        let dispatch = ChapterDispatch {
+            serial: saved.serial.clone(),
+            revision: 7,
+            cancel: Default::default(),
+            own_id: None,
+            peer_id: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut control = Control::default();
+        control
+            .begin_bound(
+                saved,
+                &dir.path().join("chapter.json"),
+                Some(&dispatch),
+                false,
+            )
+            .unwrap();
+        let expected = control.story_device.as_ref().unwrap();
+        let mut taps = 0;
+        for (selected, revision, transport) in [
+            ("B", 8, "B"),
+            ("B", 8, "A"),
+            ("A", 9, "A"),
+            ("A", 7, "B"),
+            ("A", 7, "A"),
+        ] {
+            let lease = crate::device_operation::OperationCancellation::default();
+            lease.bind_device(transport).unwrap();
+            let settings = Mutex::new(AdbDeviceSettings {
+                selected_adb_serial: Some(selected.into()),
+                selection_revision: revision,
+                ..Default::default()
+            });
+            let result = submit_on_story_device(expected, &settings, &lease, || {
+                taps += 1;
+                Ok(())
+            });
+            if (selected, revision, transport) == ("A", 7, "A") {
+                result.unwrap();
+                assert_eq!(taps, 1);
+            } else {
+                assert_eq!(result.unwrap_err(), DEVICE_CHANGED);
+                assert_eq!(taps, 0);
+            }
+        }
+    }
+
+    #[test]
     fn story_push_rechecks_live_price_and_only_recognizes_safe_recovery_exits() {
         let fragment = |text: &str| OcrFragment {
             text: text.into(),
@@ -545,6 +698,16 @@ mod tests {
         assert!(verified_story_tap(&row, &view, policy, Some(20)).is_ok());
         view.chapter_header = "黄金树海纪行".into();
         assert!(verified_story_tap(&row, &view, policy, Some(20)).is_err());
+        view.chapter_header.clear();
+        let quick = StoryApPolicy::NaturalAp {
+            max_ap_per_phase: Some(40),
+            reserve: 0,
+        };
+        assert!(verified_story_tap(&row, &view, quick, None).is_err());
+        view.chapter_header = "终局特异点".into();
+        assert!(verified_story_tap(&row, &view, quick, None).is_ok());
+        view.chapter_header = "米克特".into();
+        assert!(verified_story_tap(&row, &view, quick, None).is_err());
         view.chapter_header.clear();
         view.rows[0].item_cost = true;
         assert!(verified_story_tap(&row, &view, policy, Some(20)).is_err());

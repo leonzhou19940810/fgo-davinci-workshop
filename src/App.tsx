@@ -633,8 +633,8 @@ function App({
                     chapterId: options.chapterId,
                     startFromQuestId: options.startFromQuestId ?? null,
                     questTeamOverrides: options.questTeamOverrides ?? {},
-                    pauseOnSpecialQuests: options.pauseOnSpecialQuests ?? true,
-                    storyUniversalAuto: options.storyUniversalAuto ?? true,
+                    pauseOnSpecialQuests: options.pauseOnSpecialQuests,
+                    storyUniversalAuto: options.storyUniversalAuto,
                   }),
                   startStoryList: async (options) => invoke<ChapterClearWorkflow>("start_cn_story_list_workflow", {
                     config: await loadFreshChapterConfig(),

@@ -51,6 +51,8 @@ export interface ScheduledTaskEntry {
 }
 
 export interface TerminalHudSnapshot {
+  serial?: string | null;
+  selectionRevision?: number | null;
   capturedAt: number;
   onTerminal: boolean;
   apCurrent: number | null;

@@ -150,7 +150,8 @@ Python 子进程负责 OpenCV / OCR 识别和 scrcpy 视频流处理，通过标
 | 梦火工单 | `cn_bond_workflow.rs` | 保留模型、持久化、路线绑定及六个命令；`transaction.rs` 管理报价校验、提交和结果核对，`runtime.rs` 协调工单锁与原生执行 |
 | 梦火游戏页面 | `cn_bond_game.rs` | 保留原生状态及设备辅助；`readings.rs` 读取数字、名称与确认／结果提示，`runtime.rs` 承载完整 `BondGame` 实现 |
 | 种火连续强化 | `cn_ember_workflow.rs` | 保留模型、工单及四个命令；`engine.rs` 管理补刷、多批强化、预算累计与读回，`runtime.rs` 连接设备和战斗回调，`bond.rs` 衔接满绊暂停及梦火续接 |
-| 首通清理队列 | `cn_chapter_clear.rs` | 保留工单、模型及四个命令；`workflow.rs` 负责逐关核对、单场运行与进度推进，`runtime.rs` 连接设备、奖励页和战斗结束回调 |
+| 主线推进和调度交接 | `scheduler.rs`、`scheduler/{model,engine,runtime}.rs` | Rust 维护 P25 默认配置、终端设备身份、派发和延后。P25 与 P40 各自绑定工作流 ID，在章节存档中交换挂起快照。见[主线推进与自然回体](state-machines/chapter-navigation.md#主线推进与自然回体storypush--p25) |
+| 首通清理队列 | `cn_chapter_clear.rs` | 保存任务、挂起进度和取消绑定。`story_phase.rs` 负责费用策略和回体，`runtime/story_port.rs` 在提交前复核画面与取消信号。`workflow.rs` 负责逐关核对、单场运行与进度推进，`runtime.rs` 连接设备、奖励页和战斗结束回调 |
 | 跨章节导航 | `cn_chapter.rs` | 保留观察结果类型、三个命令及原导航接口；`readings.rs` 负责标题／地点／费用和地图几何，`routing.rs` 决定下一步，`runtime.rs` 执行实际页面读取与导航 |
 
 各目录的 `tests.rs` 保留原测试；种火另外保留 `simulation.rs`、`combined_simulation.rs` 的资源及跨流程模拟。`cn_bond_game.rs` 继续挂在梦火工作流的 `game` 模块路径下，移动实现不会改变外部调用路径。

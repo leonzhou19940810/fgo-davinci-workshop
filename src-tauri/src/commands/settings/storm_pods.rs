@@ -49,14 +49,6 @@ impl PodEvidence {
         };
         Some(Self::new(state, PodSource::TerminalHud))
     }
-
-    pub(crate) fn verified_locked(self) -> bool {
-        self.state == PodUnlock::Locked
-            && matches!(
-                self.source,
-                Some(PodSource::TerminalHud | PodSource::ManualConfirmed)
-            )
-    }
 }
 
 impl AdbDeviceSettings {
@@ -158,14 +150,17 @@ mod tests {
         assert!(state.update_pod("b", quiet));
         let value = serde_json::to_value(&state).unwrap();
         let mut state = super::super::adb_device_settings_from_value(&value);
-        assert!(state.pod_evidence("a").verified_locked());
-        assert!(!state.pod_evidence("b").verified_locked());
+        assert_eq!(state.pod_evidence("a"), manual);
+        assert_eq!(state.pod_evidence("b"), quiet);
         assert_eq!(state.pod_evidence("c"), PodEvidence::default());
         let mut hud: TerminalHudReading =
             serde_json::from_str(r#"{"onTerminal":true,"evidence":""}"#).unwrap();
         assert_eq!(PodEvidence::from_hud(&hud), None);
         hud.storm_pods_slot_state = StormPodsSlotState::Absent;
-        assert!(PodEvidence::from_hud(&hud).unwrap().verified_locked());
+        assert_eq!(
+            PodEvidence::from_hud(&hud).unwrap().state,
+            PodUnlock::Locked
+        );
         hud.storm_pods = Some(0);
         assert!(state.update_pod("a", PodEvidence::from_hud(&hud).unwrap()));
         assert!(!state.update_pod("a", quiet));

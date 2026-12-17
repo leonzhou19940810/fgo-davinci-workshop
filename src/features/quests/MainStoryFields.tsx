@@ -101,7 +101,7 @@ export function MainStoryFields({
       <Flex direction="column" gap="2">
         <Text as="label" size="2">
           <Flex as="span" align="center" gap="2">
-            <Toggle checked={draft.storyUniversalAuto} disabled={disabled}
+            <Toggle checked={draft.storyUniversalAuto === true} disabled={disabled}
               onCheckedChange={value => onOptionChange("storyUniversalAuto", value === true)} />
             主线通用自动打法（自动开技能 + 宝具优先）
           </Flex>
@@ -109,7 +109,7 @@ export function MainStoryFields({
         {!scheduled && <Text size="1" color="gray">保留当前队伍与助战筛选，无需手写 3T 指令</Text>}
         <Text as="label" size="2">
           <Flex as="span" align="center" gap="2">
-            <Toggle checked={draft.pauseOnSpecialQuests ?? true} disabled={disabled}
+            <Toggle checked={draft.pauseOnSpecialQuests !== false} disabled={disabled}
               onCheckedChange={value => onOptionChange("pauseOnSpecialQuests", value === true)} />
             高难 / 特殊战进入前暂停
           </Flex>

@@ -289,11 +289,15 @@ impl CnMenuSession {
             .state::<DeviceOperationCoordinator>()
             .reserve(DeviceOperation::NavigateMenus)?;
         let cancel = lease.cancellation();
-        let link = crate::device_operation::CancellationLink::new(external_cancel, cancel.clone());
+        let link = crate::device_operation::CancellationLink::new(external_cancel.clone(), cancel.clone());
         cancel.check()?;
         let mut device = adb::Adb::new(app, serial);
         device.connect_for_game()?;
         lease.bind_device(device.serial().ok_or("ADB 尚未连接")?)?;
+        if let Some(external) = &external_cancel {
+            app.state::<super::ChapterClearWorkflowStore>()
+                .check_story_lease(app, external, &cancel)?;
+        }
         let mut cv = super::cn_nav::CnSidecarGuard::acquire(app, &device, &cancel)?;
         let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let frame = temp.path().join("enhancement.png");

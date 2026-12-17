@@ -124,15 +124,30 @@ pub(super) fn validate_story_row_eligible(
     }
 }
 
-pub(super) fn blocked_story_push_view(view: &StoryQuestListView) -> bool {
-    let header = canonical_title(&view.chapter_header).to_ascii_lowercase();
-    view.map_action.is_some()
+pub(super) fn blocked_story_push_view(view: &StoryQuestListView, quick: bool) -> bool {
+    // The sidecar omits header fragments below 0.85. Empty maps still need
+    // their Next marker, but an actionable row must carry a readable title.
+    let header = canonical_title(&view.chapter_header)
+        .to_ascii_lowercase()
+        .replace('７', "7")
+        .replace('樹', "树")
+        .replace("返回", "")
+        .replace("主线关卡", "")
+        .replace("主线", "");
+    let uncertain = quick
+        && !view.rows.is_empty()
+        && (header.chars().count() < 2
+            || matches!(header.as_str(), "lb" | "lostbelt" | "lostbeltno")
+            || "lostbeltno7黄金树海纪行纳维米克特兰".contains(&header)
+            || "纳维米克特朗".contains(&header));
+    uncertain
+        || view.map_action.is_some()
         || !view.point_gate_text.is_empty()
         || view
             .rows
             .iter()
             .any(|r| is_non_story_activity_title(&r.title))
-        || ["黄金树海", "米克特兰", "米克特朗", "lostbeltno7", "lb7"]
+        || ["黄金树", "树海纪", "米克特", "lostbeltno7", "lostbelt7", "lb7"]
             .iter()
             .any(|kw| header.contains(kw))
 }
@@ -792,6 +807,43 @@ fn upsert_story_quest_progress(
 }
 
 impl Saved {
+    // A wake time is an appointment to measure AP again, never a balance.
+    pub(super) fn recheck_story_balance(
+        &mut self,
+        balance: Option<u32>,
+        reserve: u32,
+        changing_team: bool,
+    ) -> Result<bool, String> {
+        let needed = self.workflow.waiting_ap.as_ref().map(|w| w.needed_ap);
+        if reserve > 0
+            && !balance.is_some_and(|ap| {
+                ap.checked_sub(reserve)
+                    .is_some_and(|available| available >= needed.unwrap_or(0))
+            })
+        {
+            // Returning an IPC error also keeps the user's unsubmitted team selection.
+            if self.workflow.stage != ChapterClearStage::WaitingAp
+                || self.needs_manual_confirmation()
+                || changing_team
+            {
+                return Err(format!(
+                    "未能核实同设备可用体力（需保留 {reserve} AP），已保留原任务和队伍选择。请返回终端核对体力后重试"
+                ));
+            }
+            self.story_ap_balance = balance;
+            self.story_phase_ap = needed;
+            self.workflow.ap_policy = StoryApPolicy::NaturalAp {
+                max_ap_per_phase: (self.workflow.chapter_id == 0).then_some(40),
+                reserve,
+            };
+            self.wait_for_ap(balance);
+            return Ok(false);
+        }
+        self.story_ap_balance = balance;
+        self.story_phase_ap = None;
+        Ok(true)
+    }
+
     pub(super) fn wait_for_ap(&mut self, observed: Option<u32>) {
         let cost = self
             .story_phase_ap
@@ -802,7 +854,12 @@ impl Saved {
             _ => 0,
         };
         let missing = observed.map_or(cost, |ap| cost.saturating_add(reserve).saturating_sub(ap));
-        let reason = format!("自然体不足，本阶段需要 {cost} AP，保留 {reserve} AP。等待自然恢复，或手动点「重新核对并继续」");
+        let status = if observed.is_none() && reserve > 0 {
+            "未能核实同设备实时体力，请返回终端"
+        } else {
+            "自然体不足"
+        };
+        let reason = format!("{status}，本阶段需要 {cost} AP，保留 {reserve} AP。等待自然恢复，或手动点「重新核对并继续」");
         pause(self, reason.clone());
         self.workflow.stage = ChapterClearStage::WaitingAp;
         self.workflow.waiting_ap = Some(WaitingApStatus {
@@ -832,12 +889,18 @@ impl Saved {
         let previous = self.story_phase_ap.replace(actual).unwrap_or_default();
         if let Some(balance) = self.story_ap_balance {
             let available = balance.saturating_add(previous);
-            if actual > available.saturating_sub(reserve) {
+            if available
+                .checked_sub(reserve)
+                .is_none_or(|spendable| actual > spendable)
+            {
                 self.story_ap_balance = Some(available);
                 self.wait_for_ap(Some(available));
                 return false;
             }
             self.story_ap_balance = Some(available - actual);
+        } else if reserve > 0 {
+            self.wait_for_ap(None);
+            return false;
         }
         true
     }
@@ -917,10 +980,10 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
         first_scan = false;
         saved = port.read()?;
 
-        if push && blocked_story_push_view(&view) {
+        if push && blocked_story_push_view(&view, true) {
             pause(
                 &mut saved,
-                "当前地图涉及机关、非主线关卡或 LB7，请手动核对后继续".into(),
+                "当前地图标题不清或涉及机关、非主线关卡、LB7，请手动核对后继续".into(),
             );
             return port.save(saved);
         }

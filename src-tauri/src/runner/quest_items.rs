@@ -2,10 +2,7 @@
 use super::prebattle::StoryFormationFrame;
 use super::*;
 use crate::commands::automation::cn_nav::capture_original_frame_until;
-use crate::commands::settings::{
-    storm_pods::{self, PodEvidence, PodSource, PodUnlock},
-    AdbDeviceSettings,
-};
+use crate::commands::settings::storm_pods::{self, PodEvidence, PodSource, PodUnlock};
 use crate::screen::{NormRect, OcrFragment, QuestItems, TeapotState};
 use crate::sync_util::MutexExt;
 
@@ -69,6 +66,17 @@ struct ItemCheck {
 }
 
 impl ItemCheck {
+    fn observe_icon(&mut self, controls: &QuestItems) -> Option<PodEvidence> {
+        if !pod_visible(controls) {
+            return None;
+        }
+        self.seen = true;
+        Some(PodEvidence::new(
+            PodUnlock::Unlocked,
+            PodSource::TeamConfirm,
+        ))
+    }
+
     fn observe(
         &mut self,
         state: TeapotState,
@@ -131,9 +139,26 @@ impl ItemCheck {
 #[derive(Default)]
 struct SingleTeapot {
     off_since: Option<(Point, Instant)>,
+    absent_since: Option<Instant>,
 }
 
 impl SingleTeapot {
+    // Do not use the age of the page as the age of an observation. A fade,
+    // an icon, or a switch transition starts a new window.
+    fn confirmed_absence(&mut self, controls: &QuestItems, now: Instant) -> bool {
+        if pod_visible(controls)
+            || !matches!(controls.storm_pod, TeapotState::Absent)
+            || !matches!(
+                controls.teapot,
+                TeapotState::Absent | TeapotState::On { .. }
+            )
+        {
+            self.absent_since = None;
+            return false;
+        }
+        now.duration_since(*self.absent_since.get_or_insert(now)) >= ROTATION
+    }
+
     fn observe(&mut self, controls: &QuestItems, now: Instant) -> bool {
         let TeapotState::Off { point } = controls.teapot else {
             self.off_since = None;
@@ -189,18 +214,6 @@ fn failure_hint(pending: &str, requested: bool) -> String {
 }
 
 impl Runner {
-    fn pod_locked(&mut self) -> bool {
-        self.io.desktop().is_some_and(|host| {
-            host.adb.serial().is_some_and(|serial| {
-                host.app
-                    .state::<std::sync::Mutex<AdbDeviceSettings>>()
-                    .lock_or_recover()
-                    .pod_evidence(serial)
-                    .verified_locked()
-            })
-        })
-    }
-
     fn record_pod(&mut self, evidence: PodEvidence) {
         if let Some(host) = self.io.desktop() {
             if let Some(serial) = host.adb.serial() {
@@ -217,9 +230,8 @@ impl Runner {
     }
 
     fn observe_pod_icon(&mut self, controls: &QuestItems, pod: &mut ItemCheck) {
-        if pod_visible(controls) {
-            self.record_visible_pod();
-            pod.seen = true;
+        if let Some(evidence) = pod.observe_icon(controls) {
+            self.record_pod(evidence);
         }
     }
 
@@ -427,6 +439,7 @@ impl Runner {
             self.observe_pod_icon(&controls, &mut checks[1]);
             let now = self.clock.now();
             let non_rotating = !repeat && tea.observe(&controls, now);
+            let pod_absent = !repeat && tea.confirmed_absence(&controls, now);
             // On TeamConfirm, tapping the rotating item button can open the translucent
             // `道具自动使用设定` modal while `战斗开始` still matches `Screen::TeamConfirm`,
             // darkening the bottom bar so `read_quest_items` sees `Unknown`. Probe the
@@ -525,16 +538,15 @@ impl Runner {
                     } else {
                         ROTATION
                     };
-                ready[i] = !unknown && checks[i].ready(wanted[i], absent && stable);
+                let allow_absence = absent && stable && (repeat || i != 1 || pod_absent);
+                ready[i] = !unknown && checks[i].ready(wanted[i], allow_absence);
             }
-            let locked = !ready[1] && !wanted[1] && !checks[1].seen && self.pod_locked();
-            if !ready[1] && can_omit_pod(&checks[1], wanted[1], ready[0], locked || non_rotating) {
-                if non_rotating && !locked {
-                    self.record_pod(PodEvidence::new(
-                        PodUnlock::Locked,
-                        PodSource::TeamConfirmNonRotating,
-                    ));
-                }
+            // A saved lock describes an older frame. Only this visit can prove absence.
+            if !ready[1] && can_omit_pod(&checks[1], wanted[1], ready[0], non_rotating) {
+                self.record_pod(PodEvidence::new(
+                    PodUnlock::Locked,
+                    PodSource::TeamConfirmNonRotating,
+                ));
                 ready[1] = true;
             }
             if special_story
@@ -560,7 +572,7 @@ impl Runner {
                         );
                         let still_off = tea.observe(&raw, self.clock.now());
                         ready[1] = self.clock.now() < deadline
-                            && story_pod_verified(&raw, &checks[1], locked || still_off);
+                            && story_pod_verified(&raw, &checks[1], still_off);
                         self.observe_pod_icon(&raw, &mut checks[1]);
                         if ready[1] && still_off {
                             self.record_pod(PodEvidence::new(
@@ -705,6 +717,53 @@ mod tests {
         pod.tapped = false;
         pod.observe(On { point }, false, false, now + ROTATION);
         assert!(!story_pod_verified(&raw(Off { point }), &pod, false));
+    }
+
+    #[test]
+    fn old_lock_then_tea_off_then_rotating_pod_on_requires_an_explicit_off() {
+        use TeapotState::*;
+        let point = Point::new(0.69, 0.94);
+        for first in [Absent, Unknown] {
+            let start = Instant::now();
+            let mut tea = SingleTeapot::default();
+            let mut pod = ItemCheck::default();
+            let mut evidence = PodEvidence::new(PodUnlock::Locked, PodSource::ManualConfirmed);
+            let mut frame = |state, elapsed| {
+                let now = start + elapsed;
+                let items = QuestItems {
+                    teapot: Off { point },
+                    storm_pod: state,
+                    storm_pod_icon_visible: false,
+                };
+                if let Some(live) = pod.observe_icon(&items) {
+                    evidence = live;
+                }
+                let quiet = tea.observe(&items, now);
+                let absent = tea.confirmed_absence(&items, now);
+                let tap = pod.observe(items.storm_pod, false, false, now);
+                (
+                    pod.ready(false, absent) || can_omit_pod(&pod, false, true, quiet),
+                    evidence.state,
+                    tap.is_some(),
+                )
+            };
+            assert_eq!(
+                frame(first, Duration::ZERO),
+                (false, PodUnlock::Locked, false)
+            );
+            assert!(!frame(Absent, POLL).0);
+            assert!(!frame(Absent, ROTATION).0);
+            assert_eq!(
+                frame(On { point }, ROTATION + POLL),
+                (false, PodUnlock::Unlocked, true)
+            );
+            assert!(!frame(Absent, ROTATION + 2 * POLL).0);
+            assert!(!frame(Absent, 3 * ROTATION).0);
+            assert_eq!(
+                frame(Off { point }, 3 * ROTATION + POLL),
+                (true, PodUnlock::Unlocked, false)
+            );
+        }
     }
 
     #[test]

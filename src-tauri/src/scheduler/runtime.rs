@@ -58,23 +58,35 @@ pub(crate) async fn read_live_terminal_hud(
     app: crate::ProfileApp,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<TerminalHudSnapshot, String> {
-    let reading = cn_enhancement_entry::with_cn_menu_linked(
+    crate::commands::adb::resolve_effective_adb_serial(&app).await;
+    let (selected, revision) = super::selected_device(&app);
+    let reader = app.clone();
+    let (reading, serial) = cn_enhancement_entry::with_cn_menu_linked(
         app.clone(),
         cancel,
         move |cv, frame, device, op_cancel| {
             use crate::commands::settings::storm_pods::{observe, PodEvidence};
             op_cancel.check()?;
-            let hud = cv.read_cn_terminal_hud(frame).map_err(|e| e.to_string())?;
-            if let (Some(serial), Some(evidence)) = (device.serial(), PodEvidence::from_hud(&hud)) {
-                observe(&app, serial, evidence);
+            let serial = device.serial().ok_or("无法核实终端设备")?;
+            if selected.as_deref() != Some(serial) {
+                return Err("设备已切换，请重新读取终端体力".into());
             }
-            Ok(hud)
+            let hud = cv.read_cn_terminal_hud(frame).map_err(|e| e.to_string())?;
+            if let Some(evidence) = PodEvidence::from_hud(&hud) {
+                observe(&reader, serial, evidence);
+            }
+            Ok((hud, serial.to_owned()))
         },
     )
     .await?;
+    if super::selected_device(&app) != (Some(serial.clone()), revision) {
+        return Err("设备已切换，请重新读取终端体力".into());
+    }
     Ok(TerminalHudSnapshot::from_reading(
         reading,
         chrono::Utc::now().timestamp(),
+        serial,
+        revision,
     ))
 }
 
@@ -153,12 +165,23 @@ pub(super) fn can_resume_existing_chapter_workflow(
     }
 }
 
-pub(super) fn bound_story_push(task: &ScheduledTaskEntry, wf: &ChapterClearWorkflow) -> bool {
+pub(super) fn bound_story_push(
+    task: &ScheduledTaskEntry,
+    view: &cn_chapter_clear::ScheduledView,
+) -> bool {
+    let wf = &view.workflow;
     task.kind == ScheduledTaskKind::StoryPush
         && wf.mode == ChapterClearMode::StoryPush
         && task.active_workflow_id.as_ref() == Some(&wf.id)
         && task.config.project_id.as_ref() == Some(&wf.project_id)
         && task.config.chapter_id == Some(wf.chapter_id)
+        && task.config.start_from_quest_id == view.start_from_quest_id
+        && task.config.story_universal_auto == view.story_universal_auto
+        && task
+            .config
+            .pause_on_special_quests
+            .or(super::model::TaskConfig::story_push().pause_on_special_quests)
+            == Some(view.pause_on_special_quests)
         && wf.chapter_id != 0
         && crate::commands::quest_guide::validate_story_push_chapter(wf.chapter_id).is_ok()
 }
@@ -169,9 +192,10 @@ async fn story_next_cost(app: &crate::ProfileApp, task: &ScheduledTaskEntry) -> 
     if task.config.project_id.as_deref().is_none_or(str::is_empty) {
         return None;
     }
-    if let Ok(Some(wf)) = cn_chapter_clear::get_cn_chapter_clear_workflow(app.clone()) {
+    if let Ok(Some(wf)) = cn_chapter_clear::scheduled_view(app, task.active_workflow_id.as_deref())
+    {
         if bound_story_push(task, &wf) {
-            return wf.next_story_ap();
+            return wf.workflow.next_story_ap();
         }
     }
     let global = app.global().clone();
@@ -192,9 +216,23 @@ async fn story_next_cost(app: &crate::ProfileApp, task: &ScheduledTaskEntry) -> 
         .ap
 }
 
-fn set_task_active_workflow_id(app: &crate::ProfileApp, task_id: &str, wf_id: Option<String>) {
+fn set_task_active_workflow_id(
+    app: &crate::ProfileApp,
+    cancel: &Arc<AtomicBool>,
+    task_id: &str,
+    wf_id: Option<String>,
+) {
     let store = app.state::<SchedulerStore>();
     let mut ctrl = store.0.lock_or_recover();
+    if !Arc::ptr_eq(cancel, &ctrl.cancel) || cancel.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(id) = wf_id.as_deref() {
+        // A full device reset may have discarded the journal just after launch.
+        if !matches!(cn_chapter_clear::scheduled_view(app, Some(id)), Ok(Some(_))) {
+            return;
+        }
+    }
     if let Some(entry) = ctrl.state.tasks.iter_mut().find(|t| t.id == task_id) {
         if entry.active_workflow_id != wf_id {
             entry.active_workflow_id = wf_id;
@@ -203,10 +241,36 @@ fn set_task_active_workflow_id(app: &crate::ProfileApp, task_id: &str, wf_id: Op
     }
 }
 
+pub(super) fn chapter_start_error(reason: String, now: i64) -> TaskOutcome {
+    match reason.as_str() {
+        cn_chapter_clear::CHAPTER_BUSY | cn_chapter_clear::DEVICE_CHANGED => {
+            TaskOutcome::Deferred {
+                wake_at: now + 10,
+                reason,
+            }
+        }
+        _ => TaskOutcome::Failed { reason },
+    }
+}
+
 pub(super) fn map_chapter_clear_pause_outcome(
     workflow: &ChapterClearWorkflow,
     now_ts: i64,
 ) -> TaskOutcome {
+    if let Some(reason) = workflow
+        .bond_rotation
+        .as_ref()
+        .and_then(|b| b.blocked.as_ref())
+    {
+        return TaskOutcome::FatalSafetyPause {
+            reason: reason.clone(),
+        };
+    }
+    if workflow.awaiting_manual_confirmation {
+        return TaskOutcome::FatalSafetyPause {
+            reason: format!("章节任务等待人工确认。{}", workflow.message),
+        };
+    }
     if workflow.mode == ChapterClearMode::StoryPush {
         if let Some(wait) = workflow
             .waiting_ap
@@ -224,15 +288,6 @@ pub(super) fn map_chapter_clear_pause_outcome(
             reason: format!("主线推进已暂停，需手动核对。{}", workflow.message),
         };
     }
-    if let Some(reason) = workflow
-        .bond_rotation
-        .as_ref()
-        .and_then(|b| b.blocked.as_ref())
-    {
-        return TaskOutcome::FatalSafetyPause {
-            reason: reason.clone(),
-        };
-    }
     if workflow.paused_by_activity_end {
         return TaskOutcome::Deferred {
             wake_at: next_cn_daily_reset(now_ts),
@@ -247,6 +302,26 @@ pub(super) fn map_chapter_clear_pause_outcome(
     TaskOutcome::Failed {
         reason: workflow.message.clone(),
     }
+}
+
+// An old journal can contain both a pending special quest and a wake time.
+// Resolve the human decision before requesting a P10 read or spending P25's budget.
+fn story_safety_pause(
+    app: &crate::ProfileApp,
+    task: &ScheduledTaskEntry,
+    now: i64,
+) -> Option<TaskOutcome> {
+    let id = task.active_workflow_id.as_deref()?;
+    let wf = cn_chapter_clear::scheduled_view(app, Some(id))
+        .ok()??
+        .workflow;
+    (wf.mode == ChapterClearMode::StoryPush
+        && (wf.awaiting_manual_confirmation
+            || matches!(
+                wf.stage,
+                ChapterClearStage::Paused | ChapterClearStage::Interrupted
+            )))
+    .then(|| map_chapter_clear_pause_outcome(&wf, now))
 }
 
 async fn send_webhook_if_configured(url: Option<String>, message: String) {
@@ -845,6 +920,9 @@ async fn run_task_once(
         ScheduledTaskKind::StoryPush | ScheduledTaskKind::ZeroApChapterClear => {
             let push = task.kind == ScheduledTaskKind::StoryPush;
             let budget = if push {
+                if let Some(pause) = story_safety_pause(app, task, now) {
+                    return (pause, None);
+                }
                 let Some(id) = task.config.chapter_id.filter(|id| *id > 0) else {
                     return (
                         TaskOutcome::Failed {
@@ -856,16 +934,29 @@ async fn run_task_once(
                 if let Err(reason) = crate::commands::quest_guide::validate_story_push_chapter(id) {
                     return (TaskOutcome::FatalSafetyPause { reason }, None);
                 }
-                let Some((ap, _)) = snapshot
-                    .hud
+                let fresh = if task.config.ap_reserve > 0 || snapshot.story_hud(now).is_none() {
+                    // Neither projected regeneration nor another task's estimate funds a reserve.
+                    read_live_terminal_hud(app.clone(), Some(cancel.clone()))
+                        .await
+                        .ok()
+                } else {
+                    snapshot.story_hud(now).cloned()
+                };
+                let (serial, revision) = super::selected_device(app);
+                let ap = fresh
                     .as_ref()
-                    .filter(|hud| hud_is_fresh(hud, now))
-                    .and_then(|hud| projected_ap(hud, now))
-                else {
+                    .filter(|hud| {
+                        serial == snapshot.serial
+                            && revision == snapshot.selection_revision
+                            && hud.matches_device(serial.as_deref(), revision)
+                            && hud_is_fresh(hud, chrono::Utc::now().timestamp())
+                    })
+                    .and_then(|hud| hud.ap_current);
+                let Some(ap) = ap else {
                     return (
                         TaskOutcome::Deferred {
-                            wake_at: now + 1,
-                            reason: "主线等待终端体力核对".into(),
+                            wake_at: now + 10,
+                            reason: "主线等待同设备终端体力核对".into(),
                         },
                         None,
                     );
@@ -887,9 +978,24 @@ async fn run_task_once(
                 Some("storyList") => ChapterClearMode::StoryList,
                 _ => ChapterClearMode::StoryChapter,
             }};
-            let existing = cn_chapter_clear::get_cn_chapter_clear_workflow(app.clone())
-                .ok()
-                .flatten();
+            let peer_kind = if push { ScheduledTaskKind::ZeroApChapterClear } else { ScheduledTaskKind::StoryPush };
+            let dispatch = cn_chapter_clear::ChapterDispatch {
+                cancel: cancel.clone(),
+                serial: snapshot.serial.clone(),
+                revision: snapshot.selection_revision,
+                own_id: task.active_workflow_id.clone(),
+                peer_id: snapshot
+                    .tasks
+                    .iter()
+                    .find(|t| t.kind == peer_kind)
+                    .and_then(|t| t.active_workflow_id.clone()),
+            };
+            let existing = match cn_chapter_clear::scheduled_view(app, dispatch.own_id.as_deref()) {
+                Ok(view) => view
+                    .filter(|view| !push || bound_story_push(task, view))
+                    .map(|view| view.workflow),
+                Err(reason) => return (TaskOutcome::Failed { reason }, None),
+            };
             if let Some(prev) = existing.as_ref().filter(|wf| {
                 task.active_workflow_id.as_ref() == Some(&wf.id)
                     && matches!(
@@ -906,7 +1012,7 @@ async fn run_task_once(
                     None,
                 );
             }
-            if let Some(prev) = existing.as_ref().filter(|wf| bound_story_push(task, wf)) {
+            if let Some(prev) = existing.as_ref().filter(|_| push) {
                 if matches!(
                     prev.stage,
                     ChapterClearStage::Paused | ChapterClearStage::Interrupted
@@ -917,8 +1023,7 @@ async fn run_task_once(
             }
             let started = if let Some(prev) = existing.filter(|wf| {
                 if push {
-                    return bound_story_push(task, wf)
-                        && wf.stage == ChapterClearStage::WaitingAp
+                    return wf.stage == ChapterClearStage::WaitingAp
                         && wf.waiting_ap.is_some()
                         && !wf.awaiting_manual_confirmation;
                 }
@@ -933,7 +1038,7 @@ async fn run_task_once(
                 )
             }) {
                 cn_chapter_clear::resume_cn_chapter_clear_workflow_auto(app.clone(), prev.id,
-                    budget.map(|(ap, reserve)| (ap, reserve, task.config.story_universal_auto, task.config.pause_on_special_quests)))
+                    budget.map(|(ap, reserve)| (ap, reserve, task.config.story_universal_auto, task.config.pause_on_special_quests)), &dispatch)
             } else {
                 let global = app.global().clone();
                 let cache = global.state::<QuestGuideCache>();
@@ -948,6 +1053,7 @@ async fn run_task_once(
                             Default::default(),
                             task.config.pause_on_special_quests,
                             budget,
+                            Some(&dispatch),
                         )
                         .await
                     }
@@ -955,12 +1061,13 @@ async fn run_task_once(
                         let Some(chapter_id) = task.config.chapter_id else {
                             return (TaskOutcome::Failed { reason: "未指定自由关首通章节".into() }, None);
                         };
-                        cn_chapter_clear::start_cn_chapter_clear_workflow(
+                        cn_chapter_clear::begin_chapter_clear(
                             app.clone(),
                             cache,
                             config,
                             chapter_id,
                             None,
+                            Some(&dispatch),
                         )
                         .await
                     }
@@ -968,13 +1075,14 @@ async fn run_task_once(
                         if task.config.chapter_ids.is_empty() {
                             return (TaskOutcome::Failed { reason: "未指定多章首通队列".into() }, None);
                         }
-                        cn_chapter_clear::start_cn_chapter_clear_queue_workflow(
+                        cn_chapter_clear::begin_chapter_clear_queue(
                             app.clone(),
                             cache,
                             config,
                             task.config.chapter_ids.clone(),
                             Some(task.config.ignore_ledger),
                             None,
+                            Some(&dispatch),
                         )
                         .await
                     }
@@ -982,53 +1090,81 @@ async fn run_task_once(
                         let Some(chapter_id) = task.config.chapter_id else {
                             return (TaskOutcome::Failed { reason: "未指定主线物语章节".into() }, None);
                         };
-                        cn_chapter_clear::start_cn_story_chapter_workflow(
+                        cn_chapter_clear::begin_story_chapter(
                             app.clone(),
                             cache,
                             config,
                             chapter_id,
                             task.config.start_from_quest_id,
                             None,
+                            Some(&dispatch),
                         )
                         .await
                     }
                     ChapterClearMode::StoryList => {
-                        cn_chapter_clear::start_cn_story_list_workflow(
+                        cn_chapter_clear::begin_story_list(
                             app.clone(),
                             config,
                             task.config.chapter_id,
                             task.config.chapter_label.clone(),
                             None,
+                            Some(&dispatch),
                         )
                         .await
                     }
                 }
             };
             let workflow = match started {
+                Ok(wf) if wf.stage == ChapterClearStage::WaitingAp => {
+                    return (map_chapter_clear_pause_outcome(&wf, now), None);
+                }
                 Ok(wf) => wf,
-                Err(reason) => return (TaskOutcome::Failed { reason }, None),
+                Err(reason) => {
+                    // A manual lease may have started after the loop's idle check.
+                    let occupied = app
+                        .state::<DeviceOperationCoordinator>()
+                        .require_idle()
+                        .is_err()
+                        || app.state::<ChapterClearWorkflowStore>().is_running();
+                    let reason = if occupied {
+                        cn_chapter_clear::CHAPTER_BUSY.into()
+                    } else {
+                        reason
+                    };
+                    return (chapter_start_error(reason, now), None);
+                }
             };
             let wf_id = workflow.id.clone();
-            set_task_active_workflow_id(app, &task.id, Some(wf_id.clone()));
+            set_task_active_workflow_id(app, &cancel, &task.id, Some(wf_id.clone()));
 
             loop {
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = cn_chapter_clear::stop_cn_chapter_clear_workflow(
-                        app.clone(),
-                        wf_id.clone(),
-                    );
-                    set_task_active_workflow_id(app, &task.id, None);
-                    return (TaskOutcome::Failed { reason: "调度已停止".into() }, None);
-                }
                 tokio::time::sleep(Duration::from_secs(1)).await;
+                if cancel.load(Ordering::Acquire) {
+                    return (
+                        TaskOutcome::Deferred {
+                            wake_at: now,
+                            reason: "调度已停止".into(),
+                        },
+                        None,
+                    );
+                }
                 let store = app.state::<ChapterClearWorkflowStore>();
                 let still_running = store.is_running();
-                let current = cn_chapter_clear::get_cn_chapter_clear_workflow(app.clone())
+                let current = cn_chapter_clear::scheduled_view(app, Some(&wf_id))
                     .ok()
-                    .flatten();
+                    .flatten()
+                    .map(|view| view.workflow);
                 let Some(cur) = current.filter(|w| w.id == wf_id) else {
+                    if cn_chapter_clear::get_cn_chapter_clear_workflow(app.clone())
+                        .is_ok_and(|other| other.is_some_and(|wf| wf.id != wf_id))
+                    {
+                        return (chapter_start_error(
+                            cn_chapter_clear::CHAPTER_BUSY.into(),
+                            chrono::Utc::now().timestamp(),
+                        ), None);
+                    }
                     if !still_running {
-                        set_task_active_workflow_id(app, &task.id, None);
+                        set_task_active_workflow_id(app, &cancel, &task.id, None);
                         return (
                             TaskOutcome::Failed {
                                 reason: "章节清理任务状态丢失".into(),
@@ -1041,10 +1177,14 @@ async fn run_task_once(
                 if still_running {
                     continue;
                 }
+                if cur.awaiting_manual_confirmation {
+                    return (map_chapter_clear_pause_outcome(&cur, now), None);
+                }
                 let yields_to_scheduler = matches!(
                     cur.stage,
                     ChapterClearStage::Completed | ChapterClearStage::WaitingAp
-                );
+                ) || (cur.stage == ChapterClearStage::Paused
+                    && cur.paused_by_activity_end);
                 let p25_waiting = snapshot.tasks.iter().any(|t| {
                     t.kind == ScheduledTaskKind::StoryPush
                         && t.enabled
@@ -1069,7 +1209,7 @@ async fn run_task_once(
                 }
                 match cur.stage {
                     ChapterClearStage::Completed => {
-                        set_task_active_workflow_id(app, &task.id, None);
+                        set_task_active_workflow_id(app, &cancel, &task.id, None);
                         return (
                             TaskOutcome::Succeeded {
                                 message: cur.message,
@@ -1090,7 +1230,15 @@ async fn run_task_once(
                         );
                     }
                     ChapterClearStage::Stopped => {
-                        set_task_active_workflow_id(app, &task.id, None);
+                        set_task_active_workflow_id(app, &cancel, &task.id, None);
+                        if !push && dispatch.peer_id.is_some() {
+                            // Keep the original five-minute retry delay without tripping
+                            // the global breaker while the waiting P25 regains its slot.
+                            return (TaskOutcome::Deferred {
+                                wake_at: chrono::Utc::now().timestamp() + 300,
+                                reason: cur.message,
+                            }, None);
+                        }
                         return (TaskOutcome::Failed { reason: cur.message }, None);
                     }
                     _ => {}
@@ -1114,7 +1262,8 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
             let now = chrono::Utc::now().timestamp();
             let mut snapshot = {
                 let store = app.state::<SchedulerStore>();
-                let state = store.0.lock_or_recover();
+                let mut state = store.0.lock_or_recover();
+                super::sync_device(&app, &mut state.state);
                 if state.generation != generation {
                     break;
                 }
@@ -1124,8 +1273,21 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
             if let Some(task) = snapshot.tasks.iter_mut().find(|t| {
                 t.kind == ScheduledTaskKind::StoryPush && (t.enabled || t.manual_run_requested)
             }) {
-                if let Err(error) = cn_chapter_clear::restore_waiting_story(&app) {
-                    eprintln!("[scheduler] 无法恢复主线等待记录：{error}");
+                if let Some(pause) = story_safety_pause(&app, task, now) {
+                    let store = app.state::<SchedulerStore>();
+                    let mut ctrl = store.0.lock_or_recover();
+                    if ctrl.generation != generation {
+                        break;
+                    }
+                    if !ctrl.state.tasks.iter().any(|live| {
+                        live.id == task.id && live.active_workflow_id == task.active_workflow_id
+                            && (live.enabled || live.manual_run_requested)
+                    }) {
+                        continue;
+                    }
+                    apply_task_outcome(&mut ctrl.state, &task.id, pause, now);
+                    let _ = persist_and_emit(&app, &ctrl.state);
+                    break;
                 }
                 task.story_next_ap = story_next_cost(&app, task).await;
                 if cancel.load(Ordering::Relaxed) {
@@ -1227,6 +1389,12 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                         if ctrl.generation != generation {
                             break;
                         }
+                        super::sync_device(&app, &mut ctrl.state);
+                        if (snapshot.serial.as_ref(), snapshot.selection_revision)
+                            != (ctrl.state.serial.as_ref(), ctrl.state.selection_revision)
+                        {
+                            continue;
+                        }
                         let Some(task) = ctrl.state.tasks.iter_mut().find(|t| t.id == task_id)
                         else {
                             continue;
@@ -1276,6 +1444,7 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                         if let Some(hud) = updated_hud {
                             ctrl.state.hud = Some(hud);
                         }
+                        super::sync_device(&app, &mut ctrl.state);
                         apply_task_outcome(
                             &mut ctrl.state,
                             &task_id,

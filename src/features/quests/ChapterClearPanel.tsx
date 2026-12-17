@@ -19,6 +19,7 @@ import type {
   ZeroApQueuePreset,
 } from "../../types/chapterClear";
 import { chapterCanDiscard, chapterCanResume, chapterPauseActions } from "../../types/chapterClear";
+import type { SchedulerState } from "../../types/scheduler";
 import type { Project } from "../../types/project";
 import { formatInvokeError } from "../../utils/formatInvokeError";
 import { MainStoryFields } from "./MainStoryFields";
@@ -59,7 +60,6 @@ const storyQuestLabels: Record<ChapterClearQuestStatus, string> = {
 type PanelTab = "storyPush" | "story" | "free";
 const initialPush: MainStoryPushOptions = {
   chapterId: 0, startFromQuestId: null, questTeamOverrides: {},
-  pauseOnSpecialQuests: true, storyUniversalAuto: true,
 };
 const unfinished = (value: ChapterClearWorkflow | null) =>
   value != null && (value.bondRotation?.needsVerification === true
@@ -88,7 +88,22 @@ export function ChapterClearPanel({
   onLockedChange?: (locked: boolean) => void;
 }) {
   const [tab, setTab] = useState<PanelTab>("storyPush");
-  const [push, setPush] = useState(initialPush);
+  const [pushDraft, setPush] = useState(initialPush);
+  const [pushDefaults, setPushDefaults] = useState<Pick<MainStoryPushOptions, "pauseOnSpecialQuests" | "storyUniversalAuto">>({});
+  const push = { ...pushDefaults, ...pushDraft };
+  useEffect(() => {
+    let active = true;
+    void invoke<SchedulerState>("get_cn_scheduler_snapshot", { defaultsOnly: true }).then(({ tasks }) => {
+      const storyPushDefaults = tasks.find(task => task.kind === "storyPush")?.config;
+      if (active && storyPushDefaults) setPushDefaults({
+        pauseOnSpecialQuests: storyPushDefaults.pauseOnSpecialQuests ?? undefined,
+        storyUniversalAuto: storyPushDefaults.storyUniversalAuto,
+      });
+    }).catch(error => {
+      if (active) setActionError(formatInvokeError(error));
+    });
+    return () => { active = false; };
+  }, []);
   const [catalog, setCatalog] = useState<FreeChapterCatalog | null>(null);
   const [chapterId, setChapterId] = useState<number>();
   const [queuePreset, setQueuePreset] = useState<ZeroApQueuePreset | null>(null);

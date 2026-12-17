@@ -375,9 +375,13 @@ pub(crate) async fn select_adb_device(
     if !devices.iter().any(|device| device.serial == serial) {
         return Err(format!("ADB 设备不在线: {serial}"));
     }
-    let changed = update_selected_serial(&state, &serial, None, |next| {
-        save_adb_device_settings(&app, next)
+    let chapters = app.state::<crate::commands::automation::ChapterClearWorkflowStore>();
+    let changed = chapters.select_device(&app, || {
+        update_selected_serial(&state, &serial, None, |next| {
+            save_adb_device_settings(&app, next)
+        })
     })?;
+    crate::scheduler::device_changed(&app);
     if changed {
         let _ = app.emit("packet-capture-context-changed", ());
         stop_debug_stream(&debug_state);
@@ -538,6 +542,7 @@ fn reset_profile_selection(app: &crate::ProfileApp) -> Result<(), String> {
         emulator::reset_selection(app)?;
         save_adb_device_settings(app, next)
     })?;
+    crate::scheduler::device_changed(app);
     stop_debug_stream(&app.state::<DebugSidecar>());
     let _ = app.emit("packet-capture-context-changed", ());
     let _ = app.emit("adb-selection-cleared", ());

@@ -101,6 +101,9 @@ beforeEach(() => {
   });
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === "list_cn_free_chapters") return structuredClone(catalog);
+    if (command === "get_cn_scheduler_snapshot") return {
+      tasks: [{ kind: "storyPush", config: { storyUniversalAuto: true, pauseOnSpecialQuests: true } }],
+    };
     if (command === "list_cn_main_story_chapters") return structuredClone(mainStory);
     if (command === "get_cn_main_story_plan") return structuredClone(storyPlan);
     if (command === "list_cn_main_interludes") return structuredClone(mainInterludes);
@@ -1004,6 +1007,20 @@ it("uses the catalog's special flags, selected start, team and pause overrides o
   expect(await screen.findByText("核对主线进度")).toBeVisible();
   expect(screen.getAllByText("待推进")).toHaveLength(3);
   expect(start.startStoryChapter).not.toHaveBeenCalled();
+});
+
+it("renders manual story options from Rust independently of the scheduled task", async () => {
+  const start = starter();
+  const original = vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => cmd === "get_cn_scheduler_snapshot"
+    ? { tasks: [{ kind: "storyPush", config: { storyUniversalAuto: false, pauseOnSpecialQuests: false } }] }
+    : original(cmd, args));
+  renderWithTheme(<ChapterClearPanel start={start} />);
+  await userEvent.click(await screen.findByRole("button", { name: /开始主线推进/ }));
+  expect(invoke).toHaveBeenCalledWith("get_cn_scheduler_snapshot", { defaultsOnly: true });
+  expect(start.startStoryPush).toHaveBeenCalledWith(expect.objectContaining({
+    storyUniversalAuto: false, pauseOnSpecialQuests: false,
+  }));
 });
 
 it("clears the old starting section and overrides when switching to a quick push", async () => {

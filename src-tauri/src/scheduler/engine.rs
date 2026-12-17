@@ -98,7 +98,7 @@ pub(crate) enum TaskOutcome {
 }
 
 pub(super) fn hud_is_fresh(hud: &TerminalHudSnapshot, now_ts: i64) -> bool {
-    hud.on_terminal && now_ts.saturating_sub(hud.captured_at) <= HUD_FRESHNESS_SECS
+    hud.on_terminal && (0..=HUD_FRESHNESS_SECS).contains(&now_ts.saturating_sub(hud.captured_at))
 }
 
 fn wait_for_reading(hud: &TerminalHudSnapshot, field: &str) -> TaskReadiness {
@@ -197,7 +197,7 @@ pub(crate) fn evaluate_task_readiness(
             TaskReadiness::Ready
         }
         ScheduledTaskKind::StoryPush => {
-            let Some(hud) = state.hud.as_ref().filter(|h| hud_is_fresh(h, now_ts)) else {
+            let Some(hud) = state.story_hud(now_ts) else {
                 return TaskReadiness::NeedsHudRefresh;
             };
             let Some((ap, _)) = projected_ap(hud, now_ts) else {
@@ -303,10 +303,7 @@ pub(crate) fn pick_next_decision(
         .find(|t| t.manual_run_requested && t.status != TaskStatus::DisabledByBreaker)
     {
         if manual.kind == ScheduledTaskKind::StoryPush
-            && !state
-                .hud
-                .as_ref()
-                .is_some_and(|hud| hud_is_fresh(hud, now_ts))
+            && state.story_hud(now_ts).is_none()
         {
             if let Some(hud) = state.tasks.iter().find(|t| {
                 t.kind == ScheduledTaskKind::TerminalHudCheck

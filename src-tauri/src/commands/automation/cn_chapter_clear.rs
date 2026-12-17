@@ -266,9 +266,15 @@ pub(super) struct RetryResumeSnapshot {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Saved {
-    // The scheduler can lend the chapter slot to P40 while P25 sleeps.
+    // Exactly one inactive peer in the same atomic journal. Read legacy P25 loans too.
+    #[serde(
+        default,
+        alias = "waitingStory",
+        skip_serializing_if = "Option::is_none"
+    )]
+    suspended: Option<Box<Saved>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    waiting_story: Option<Box<Saved>>,
+    start_from_quest_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     story_ap_balance: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -342,6 +348,8 @@ struct Control {
     loaded: bool,
     current: Option<Saved>,
     cancel: Arc<AtomicBool>,
+    scheduler_binding: Option<(String, Arc<AtomicBool>)>,
+    story_device: Option<StoryDevice>,
     battle: Option<Arc<BattleRunHandle>>,
     working: bool,
     generation: u64,
@@ -385,7 +393,117 @@ impl Saved {
     }
 }
 
+pub(crate) const CHAPTER_BUSY: &str = "请先继续或停止现有章节清理流程";
+pub(crate) const DEVICE_CHANGED: &str = "设备已切换，请重新读取终端体力";
+
+// A budget belongs only to this worker. Never restore its revision from disk.
+#[derive(Clone)]
+struct StoryDevice {
+    serial: String,
+    revision: u64,
+}
+
+impl StoryDevice {
+    fn check(&self, settings: &AdbDeviceSettings, actual: Option<&str>) -> Result<(), String> {
+        if actual != Some(self.serial.as_str())
+            || settings.selected_adb_serial.as_deref() != actual
+            || settings.selection_revision != self.revision
+        {
+            return Err(DEVICE_CHANGED.into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct ChapterDispatch {
+    pub cancel: Arc<AtomicBool>,
+    pub serial: Option<String>,
+    pub revision: u64,
+    pub own_id: Option<String>,
+    pub peer_id: Option<String>,
+}
+
+impl ChapterDispatch {
+    fn device(&self) -> Result<StoryDevice, String> {
+        Ok(StoryDevice {
+            serial: self.serial.clone().ok_or(DEVICE_CHANGED)?,
+            revision: self.revision,
+        })
+    }
+
+    fn check(&self, app: &crate::ProfileApp, saved: &Saved) -> Result<(), String> {
+        let settings = app.state::<Mutex<AdbDeviceSettings>>();
+        let settings = settings.lock_or_recover();
+        self.device()?.check(&settings, saved.serial.as_deref())?;
+        if self.cancel.load(Ordering::Acquire) {
+            return Err("调度已停止".into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct ScheduledView {
+    pub workflow: ChapterClearWorkflow,
+    pub start_from_quest_id: Option<u32>,
+    pub story_universal_auto: bool,
+    pub pause_on_special_quests: bool,
+}
+
+impl Saved {
+    fn needs_manual_confirmation(&self) -> bool {
+        self.workflow.awaiting_manual_confirmation
+            || self.pending_special_quest_id.is_some()
+            || self.pending_special_title.is_some()
+    }
+
+    fn scheduled_view(&self) -> ScheduledView {
+        let mut workflow = self.workflow.clone();
+        workflow.awaiting_manual_confirmation = self.needs_manual_confirmation();
+        ScheduledView {
+            workflow,
+            // Older journals persisted only the leading UserStart skips.
+            start_from_quest_id: self.start_from_quest_id.or_else(|| {
+                let mut rows = self.workflow.quests.iter();
+                if rows.next()?.skip_reason != Some(ChapterClearSkipReason::UserStart) {
+                    return None;
+                }
+                rows.find(|q| q.skip_reason != Some(ChapterClearSkipReason::UserStart))
+                    .map(|q| q.quest_id)
+            }),
+            story_universal_auto: self.config.story_universal_auto,
+            pause_on_special_quests: self.pause_on_special_quests,
+        }
+    }
+
+    fn can_yield(&self) -> bool {
+        let wf = &self.workflow;
+        !self.needs_rotation_verification()
+            && !self.needs_manual_confirmation()
+            && !wf.paused_in_battle
+            && self.rotation_blocked().is_none()
+            && match wf.mode {
+                ChapterClearMode::StoryPush => {
+                    wf.stage == ChapterClearStage::WaitingAp && wf.waiting_ap.is_some()
+                }
+                _ => {
+                    !wf.allow_natural_ap
+                        && wf.stage == ChapterClearStage::Paused
+                        && wf.paused_by_activity_end
+                }
+            }
+    }
+}
+
 impl Control {
+    fn find_bound(&self, id: &str) -> Option<&Saved> {
+        let current = self.current.as_ref()?;
+        if current.workflow.id == id {
+            Some(current)
+        } else {
+            current.suspended.as_deref().filter(|s| s.workflow.id == id)
+        }
+    }
+
     fn ensure_replaceable(&self) -> Result<(), String> {
         if self
             .current
@@ -404,37 +522,166 @@ impl Control {
                 )
             })
         {
-            return Err("请先继续或停止现有章节清理流程".into());
+            return Err(CHAPTER_BUSY.into());
         }
         Ok(())
     }
 
-    // Preserve the original P25 journal atomically while scheduled P40 uses the device.
-    fn begin_new(&mut self, mut saved: Saved, file: &std::path::Path) -> Result<u64, String> {
-        if !self.working
-            && saved.config.scheduler_zero_spend
-            && !saved.workflow.allow_natural_ap
-            && self.current.as_ref().is_some_and(|prev| {
-                prev.workflow.mode == ChapterClearMode::StoryPush
-                    && prev.workflow.stage == ChapterClearStage::WaitingAp
-                    && prev.story_ap_balance.is_some()
-                    && prev.serial == saved.serial
-                    && !prev.needs_rotation_verification()
-            })
-        {
-            saved.waiting_story = self.current.clone().map(Box::new);
+    // Select the inactive peer without altering either journal before the atomic write.
+    fn peer_for(
+        &self,
+        dispatch: &ChapterDispatch,
+        push: bool,
+    ) -> Result<Option<Box<Saved>>, String> {
+        if self.working {
+            return Err(CHAPTER_BUSY.into());
+        }
+        let Some(current) = self.current.as_ref() else {
+            return Ok(None);
+        };
+        let wf = &current.workflow;
+        if current.needs_rotation_verification() {
+            return Err(CHAPTER_BUSY.into());
+        }
+        let suspended_p40 = current
+            .suspended
+            .as_deref()
+            .filter(|old| !push && old.workflow.mode != ChapterClearMode::StoryPush);
+        if let Some(old) = suspended_p40 {
+            if dispatch.own_id.as_ref() != Some(&old.workflow.id)
+                || old.serial != dispatch.serial
+                || old.workflow.allow_natural_ap
+                || old.needs_rotation_verification()
+                || old.needs_manual_confirmation()
+            {
+                return Err(CHAPTER_BUSY.into());
+            }
+        }
+        if matches!(
+            wf.stage,
+            ChapterClearStage::Completed | ChapterClearStage::Stopped
+        ) {
+            if suspended_p40.is_some() && wf.mode == ChapterClearMode::StoryPush {
+                // P25 may already have released its scheduler ID on completion.
+                let mut peer = current.clone();
+                peer.suspended = None;
+                return Ok(Some(Box::new(peer)));
+            }
+            return Ok(current
+                .suspended
+                .clone()
+                .filter(|s| (s.workflow.mode == ChapterClearMode::StoryPush) != push));
+        }
+        if current.serial != dispatch.serial {
+            return Err(CHAPTER_BUSY.into());
+        }
+        if (wf.mode == ChapterClearMode::StoryPush) == push {
+            if dispatch.own_id.as_ref() != Some(&wf.id) {
+                return Err(CHAPTER_BUSY.into());
+            }
+            return Ok(current.suspended.clone());
+        }
+        if dispatch.peer_id.as_ref() != Some(&wf.id) || !current.can_yield() {
+            return Err(CHAPTER_BUSY.into());
+        }
+        let mut peer = current.clone();
+        peer.suspended = None;
+        Ok(Some(Box::new(peer)))
+    }
+
+    #[cfg(test)]
+    fn begin_new(&mut self, saved: Saved, file: &std::path::Path) -> Result<u64, String> {
+        self.begin_bound(saved, file, None, false)
+    }
+
+    fn begin_bound(
+        &mut self,
+        mut saved: Saved,
+        file: &std::path::Path,
+        dispatch: Option<&ChapterDispatch>,
+        resuming: bool,
+    ) -> Result<u64, String> {
+        if let Some(dispatch) = dispatch {
+            let push = saved.workflow.mode == ChapterClearMode::StoryPush;
+            saved.suspended = self.peer_for(dispatch, push)?;
+            if !resuming {
+                if let Some(old) = dispatch
+                    .own_id
+                    .as_deref()
+                    .and_then(|id| self.find_bound(id))
+                {
+                    let finished = matches!(
+                        old.workflow.stage,
+                        ChapterClearStage::Completed | ChapterClearStage::Stopped
+                    );
+                    if (old.workflow.mode == ChapterClearMode::StoryPush) != push
+                        || old.needs_rotation_verification()
+                        || old.needs_manual_confirmation()
+                        || !(finished || (old.can_yield() && old.serial == saved.serial))
+                    {
+                        return Err(CHAPTER_BUSY.into());
+                    }
+                }
+            }
+            if dispatch.cancel.load(Ordering::Acquire) {
+                return Err("调度已停止".into());
+            }
         } else {
             self.ensure_replaceable()?;
-            saved.waiting_story = self.current.as_ref().and_then(|s| s.waiting_story.clone());
+            saved.suspended = self.current.as_ref().and_then(|s| s.suspended.clone());
         }
+        let story_device = dispatch
+            .filter(|_| saved.workflow.mode == ChapterClearMode::StoryPush)
+            .map(ChapterDispatch::device)
+            .transpose()?;
         write_json_atomic(file, &Some(&saved), "章节首通流程")?;
         self.retreat_authorization = None;
+        self.story_device = story_device;
+        self.scheduler_binding = dispatch.map(|d| (saved.workflow.id.clone(), d.cancel.clone()));
         self.current = Some(saved);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.working = true;
         self.battle = None;
         self.generation += 1;
         Ok(self.generation)
+    }
+
+    fn save_waiting(&mut self, saved: Saved, file: &std::path::Path) -> Result<(), String> {
+        let mut current = self.current.clone().ok_or(CHAPTER_BUSY)?;
+        if saved.workflow.id == current.workflow.id {
+            current = saved;
+        } else if current
+            .suspended
+            .as_ref()
+            .is_some_and(|s| s.workflow.id == saved.workflow.id)
+        {
+            current.suspended = Some(Box::new(saved));
+        } else {
+            return Err(CHAPTER_BUSY.into());
+        }
+        write_json_atomic(file, &Some(&current), "章节首通流程")?;
+        self.current = Some(current);
+        Ok(())
+    }
+
+    fn bound_scheduler(&self) -> Option<&Arc<AtomicBool>> {
+        let (id, owner) = self.scheduler_binding.as_ref()?;
+        (self.working && self.current.as_ref().is_some_and(|s| &s.workflow.id == id))
+            .then_some(owner)
+    }
+
+    fn cancel_bound(&mut self, scheduler: &Arc<AtomicBool>) -> bool {
+        if !self
+            .bound_scheduler()
+            .is_some_and(|owner| Arc::ptr_eq(owner, scheduler))
+        {
+            return false;
+        }
+        self.cancel.store(true, Ordering::Release);
+        if let Some(run) = &self.battle {
+            run.cancel.store(true, Ordering::Release);
+        }
+        true
     }
 
     fn validate_retreat(
@@ -494,8 +741,65 @@ impl Control {
 }
 
 #[derive(Default)]
-pub(crate) struct ChapterClearWorkflowStore(Mutex<Control>);
+pub(crate) struct ChapterClearWorkflowStore(
+    Mutex<Control>,
+    // Serialize device selection with the synchronous launch of a budgeted battle.
+    Mutex<()>,
+);
 impl ChapterClearWorkflowStore {
+    pub(crate) fn select_device(
+        &self,
+        app: &crate::ProfileApp,
+        select: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        let _handoff = self.1.lock_or_recover();
+        let changed = select()?;
+        // Even a manual re-selection of the same serial advances the revision.
+        let mut state = self.0.lock_or_recover();
+        if state.working
+            && state.story_device.as_ref().is_some_and(|expected| {
+                let settings = app.state::<Mutex<AdbDeviceSettings>>();
+                let settings = settings.lock_or_recover();
+                expected
+                    .check(
+                        &settings,
+                        state.current.as_ref().and_then(|s| s.serial.as_deref()),
+                    )
+                    .is_err()
+            })
+        {
+            state.cancel.store(true, Ordering::Release);
+            if let Some(run) = &state.battle {
+                run.cancel.store(true, Ordering::Release);
+            }
+            if let Some(saved) = state.current.as_mut().filter(|s| s.workflow.stage.active()) {
+                workflow::pause(saved, DEVICE_CHANGED.into());
+                if let Err(error) = write_json_atomic(&path(app), &Some(&saved), "章节首通流程")
+                {
+                    eprintln!("[chapter] 设备切换后保存暂停状态失败：{error}");
+                }
+                let _ = app.emit("cn-chapter-clear-workflow", &saved.workflow);
+            }
+        }
+        Ok(changed)
+    }
+
+    pub(super) fn check_story_lease(
+        &self,
+        app: &crate::ProfileApp,
+        external: &Arc<AtomicBool>,
+        lease: &crate::device_operation::OperationCancellation,
+    ) -> Result<(), String> {
+        let state = self.0.lock_or_recover();
+        if state.working && Arc::ptr_eq(external, &state.cancel) {
+            if let Some(expected) = &state.story_device {
+                let settings = app.state::<Mutex<AdbDeviceSettings>>();
+                expected.check(&settings.lock_or_recover(), lease.device().as_deref())?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn is_running(&self) -> bool {
         let state = self.0.lock_or_recover();
         state.working
@@ -658,6 +962,17 @@ pub(crate) async fn start_cn_chapter_clear_workflow(
     chapter_id: u32,
     allow_natural_ap: Option<bool>,
 ) -> Result<ChapterClearWorkflow, String> {
+    begin_chapter_clear(app, cache, config, chapter_id, allow_natural_ap, None).await
+}
+
+pub(crate) async fn begin_chapter_clear(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    config: RunConfig,
+    chapter_id: u32,
+    allow_natural_ap: Option<bool>,
+    dispatch: Option<&ChapterDispatch>,
+) -> Result<ChapterClearWorkflow, String> {
     if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
         return Err("章节首通清理使用国服关卡".into());
     }
@@ -689,7 +1004,10 @@ pub(crate) async fn start_cn_chapter_clear_workflow(
         let store = app.state::<ChapterClearWorkflowStore>();
         let mut state = store.0.lock_or_recover();
         load(&app, &mut state)?;
-        state.begin_new(saved, &path(&app))?
+        if let Some(dispatch) = dispatch {
+            dispatch.check(&app, &saved)?;
+        }
+        state.begin_bound(saved, &path(&app), dispatch, false)?
     };
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
     launch(app, workflow.id.clone(), generation);
@@ -704,6 +1022,27 @@ pub(crate) async fn start_cn_chapter_clear_queue_workflow(
     chapter_ids: Vec<u32>,
     ignore_ledger: Option<bool>,
     allow_natural_ap: Option<bool>,
+) -> Result<ChapterClearWorkflow, String> {
+    begin_chapter_clear_queue(
+        app,
+        cache,
+        config,
+        chapter_ids,
+        ignore_ledger,
+        allow_natural_ap,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn begin_chapter_clear_queue(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    config: RunConfig,
+    chapter_ids: Vec<u32>,
+    ignore_ledger: Option<bool>,
+    allow_natural_ap: Option<bool>,
+    dispatch: Option<&ChapterDispatch>,
 ) -> Result<ChapterClearWorkflow, String> {
     if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
         return Err("章节首通清理使用国服关卡".into());
@@ -742,7 +1081,10 @@ pub(crate) async fn start_cn_chapter_clear_queue_workflow(
         let store = app.state::<ChapterClearWorkflowStore>();
         let mut state = store.0.lock_or_recover();
         load(&app, &mut state)?;
-        state.begin_new(saved, &path(&app))?
+        if let Some(dispatch) = dispatch {
+            dispatch.check(&app, &saved)?;
+        }
+        state.begin_bound(saved, &path(&app), dispatch, false)?
     };
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
     launch(app, workflow.id.clone(), generation);
@@ -796,6 +1138,8 @@ pub(crate) fn retry_skipped_cn_chapter_clear_workflow(
         let workflow = saved.workflow.clone();
         state.retreat_authorization = None;
         state.current = Some(saved);
+        state.scheduler_binding = None;
+        state.story_device = None;
         state.cancel = Arc::new(AtomicBool::new(false));
         state.working = true;
         state.battle = None;
@@ -814,6 +1158,25 @@ pub(crate) async fn start_cn_story_list_workflow(
     chapter_id: Option<u32>,
     chapter_name: Option<String>,
     pause_on_special_quests: Option<bool>,
+) -> Result<ChapterClearWorkflow, String> {
+    begin_story_list(
+        app,
+        config,
+        chapter_id,
+        chapter_name,
+        pause_on_special_quests,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn begin_story_list(
+    app: crate::ProfileApp,
+    config: RunConfig,
+    chapter_id: Option<u32>,
+    chapter_name: Option<String>,
+    pause_on_special_quests: Option<bool>,
+    dispatch: Option<&ChapterDispatch>,
 ) -> Result<ChapterClearWorkflow, String> {
     if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
         return Err("主线物语 0 AP 剧情推进仅支持国服".into());
@@ -842,7 +1205,10 @@ pub(crate) async fn start_cn_story_list_workflow(
         let store = app.state::<ChapterClearWorkflowStore>();
         let mut state = store.0.lock_or_recover();
         load(&app, &mut state)?;
-        state.begin_new(saved, &path(&app))?
+        if let Some(dispatch) = dispatch {
+            dispatch.check(&app, &saved)?;
+        }
+        state.begin_bound(saved, &path(&app), dispatch, false)?
     };
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
     launch(app, workflow.id.clone(), generation);
@@ -857,6 +1223,27 @@ pub(crate) async fn start_cn_story_chapter_workflow(
     chapter_id: u32,
     start_from_quest_id: Option<u32>,
     quest_team_overrides: Option<BTreeMap<u32, String>>,
+) -> Result<ChapterClearWorkflow, String> {
+    begin_story_chapter(
+        app,
+        cache,
+        config,
+        chapter_id,
+        start_from_quest_id,
+        quest_team_overrides,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn begin_story_chapter(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    config: RunConfig,
+    chapter_id: u32,
+    start_from_quest_id: Option<u32>,
+    quest_team_overrides: Option<BTreeMap<u32, String>>,
+    dispatch: Option<&ChapterDispatch>,
 ) -> Result<ChapterClearWorkflow, String> {
     if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
         return Err("主线物语全自动章节推进仅支持国服".into());
@@ -883,7 +1270,10 @@ pub(crate) async fn start_cn_story_chapter_workflow(
         let store = app.state::<ChapterClearWorkflowStore>();
         let mut state = store.0.lock_or_recover();
         load(&app, &mut state)?;
-        state.begin_new(saved, &path(&app))?
+        if let Some(dispatch) = dispatch {
+            dispatch.check(&app, &saved)?;
+        }
+        state.begin_bound(saved, &path(&app), dispatch, false)?
     };
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
     launch(app, workflow.id.clone(), generation);
@@ -930,7 +1320,8 @@ pub(crate) async fn start_cn_main_story_push_workflow(
     pause_on_special_quests: Option<bool>,
     story_universal_auto: Option<bool>,
 ) -> Result<ChapterClearWorkflow, String> {
-    config.story_universal_auto = story_universal_auto.unwrap_or(config.story_universal_auto);
+    config.story_universal_auto = story_universal_auto
+        .unwrap_or_else(|| crate::scheduler::model::TaskConfig::story_push().story_universal_auto);
     start_story_push(
         app,
         cache,
@@ -939,6 +1330,7 @@ pub(crate) async fn start_cn_main_story_push_workflow(
         start_from_quest_id,
         quest_team_overrides.unwrap_or_default(),
         pause_on_special_quests,
+        None,
         None,
     )
     .await
@@ -953,6 +1345,7 @@ pub(crate) async fn start_story_push(
     overrides: BTreeMap<u32, String>,
     pause_on_special_quests: Option<bool>,
     budget: Option<(u32, u32)>,
+    dispatch: Option<&ChapterDispatch>,
 ) -> Result<ChapterClearWorkflow, String> {
     use crate::commands::quest_guide::{
         validate_story_push_chapter, get_cn_main_story_plan, ChapterClearPlan,
@@ -997,7 +1390,10 @@ pub(crate) async fn start_story_push(
         let store = app.state::<ChapterClearWorkflowStore>();
         let mut state = store.0.lock_or_recover();
         load(&app, &mut state)?;
-        state.begin_new(saved, &path(&app))?
+        if let Some(dispatch) = dispatch {
+            dispatch.check(&app, &saved)?;
+        }
+        state.begin_bound(saved, &path(&app), dispatch, false)?
     };
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
     launch(app, workflow.id.clone(), generation);
@@ -1014,11 +1410,13 @@ impl Saved {
         };
         self.story_ap_balance = budget.map(|(ap, _)| ap);
         self.workflow.message = "正在核对主线进度与自然体消耗".into();
-        self.pause_on_special_quests = pause_special.unwrap_or(true);
+        self.pause_on_special_quests = pause_special
+            .or(crate::scheduler::model::TaskConfig::story_push().pause_on_special_quests)
+            .unwrap_or_default();
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn skip_current_cn_chapter_clear_quest(
     app: crate::ProfileApp,
     workflow_id: String,
@@ -1026,7 +1424,7 @@ pub(crate) fn skip_current_cn_chapter_clear_quest(
     resume_manual(app, workflow_id, None, ManualAction::Skip)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn skip_current_cn_chapter_clear_chapter(
     app: crate::ProfileApp,
     workflow_id: String,
@@ -1034,7 +1432,7 @@ pub(crate) fn skip_current_cn_chapter_clear_chapter(
     resume_manual(app, workflow_id, None, ManualAction::SkipChapter)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn retreat_and_retry_cn_chapter_clear_quest(
     app: crate::ProfileApp,
     workflow_id: String,
@@ -1042,7 +1440,7 @@ pub(crate) fn retreat_and_retry_cn_chapter_clear_quest(
     resume_manual(app, workflow_id, None, ManualAction::Retreat)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn continue_cn_chapter_clear_without_rotation(
     app: crate::ProfileApp,
     workflow_id: String,
@@ -1064,7 +1462,7 @@ enum ManualAction {
     Retreat,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn resume_cn_chapter_clear_workflow(
     app: crate::ProfileApp,
     workflow_id: String,
@@ -1085,6 +1483,38 @@ fn resume_manual(
     action: ManualAction,
 ) -> Result<ChapterClearWorkflow, String> {
     app.state::<DeviceOperationCoordinator>().require_idle()?;
+    // HUD acquisition takes a device lease. Never hold the journal across it.
+    let (generation_before_read, stage_before_read, needs_read) = {
+        let store = app.state::<ChapterClearWorkflowStore>();
+        let mut state = store.0.lock_or_recover();
+        load(&app, &mut state)?;
+        if state.working {
+            return Err("上一段操作仍在退出，请稍后重试".into());
+        }
+        let saved = state
+            .current
+            .as_ref()
+            .filter(|s| s.workflow.id == workflow_id)
+            .ok_or("章节清理已变化")?;
+        (
+            state.generation,
+            saved.workflow.stage,
+            saved.workflow.stage != ChapterClearStage::Completed
+                && matches!(saved.workflow.story_policy(), StoryApPolicy::NaturalAp { reserve, .. } if reserve > 0),
+        )
+    };
+    let hud = if needs_read {
+        // Keep the synchronous startup caller and run IPC on the async command pool.
+        tokio::task::block_in_place(|| {
+            tauri::async_runtime::block_on(crate::scheduler::read_live_terminal_hud(
+                app.clone(),
+                None,
+            ))
+        })
+        .ok()
+    } else {
+        None
+    };
     let override_project = match override_project_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -1105,7 +1535,7 @@ fn resume_manual(
         let store = app.state::<ChapterClearWorkflowStore>();
         let mut state = store.0.lock_or_recover();
         load(&app, &mut state)?;
-        if state.working {
+        if state.working || state.generation != generation_before_read {
             return Err("上一段操作仍在退出，请稍后重试".into());
         }
         let mut saved = state
@@ -1113,6 +1543,9 @@ fn resume_manual(
             .clone()
             .filter(|s| s.workflow.id == workflow_id)
             .ok_or("章节清理已变化")?;
+        if saved.workflow.stage != stage_before_read {
+            return Err("章节清理已变化".into());
+        }
         if matches!(action, ManualAction::Continue)
             && saved.workflow.stage == ChapterClearStage::Completed
         {
@@ -1127,6 +1560,32 @@ fn resume_manual(
         {
             state.retreat_authorization = None;
             return Err("请恢复原区服和设备后继续，或停止后新建清理流程".into());
+        }
+        let mut story_device = None;
+        if let StoryApPolicy::NaturalAp { reserve, .. } = saved.workflow.story_policy() {
+            let revision = app
+                .state::<Mutex<AdbDeviceSettings>>()
+                .lock_or_recover()
+                .selection_revision;
+            let balance = hud
+                .as_ref()
+                .filter(|hud| {
+                    hud.on_terminal && hud.matches_device(saved.serial.as_deref(), revision)
+                })
+                .and_then(|hud| hud.ap_current);
+            if !saved.recheck_story_balance(balance, reserve, override_project.is_some())? {
+                let workflow = saved.workflow.clone();
+                state.save_waiting(saved, &path(&app))?;
+                drop(state);
+                let _ = app.emit("cn-chapter-clear-workflow", &workflow);
+                return Ok(workflow);
+            }
+            if reserve > 0 {
+                story_device = Some(StoryDevice {
+                    serial: saved.serial.clone().ok_or(DEVICE_CHANGED)?,
+                    revision,
+                });
+            }
         }
         // Check and consume under the same lock, before changing the paused stage.
         state.refresh_authorization(&app);
@@ -1223,22 +1682,6 @@ fn resume_manual(
         if saved.workflow.mode == ChapterClearMode::StoryPush {
             crate::commands::quest_guide::validate_story_push_chapter(saved.workflow.chapter_id)?;
             saved.config.story_universal_auto = universal;
-            // A manual recheck runs against the current game screen, not a stale
-            // scheduler balance from the previous outing.
-            if let Some(wait) = saved.workflow.waiting_ap.as_ref() {
-                if let StoryApPolicy::NaturalAp { reserve, .. } = saved.workflow.ap_policy {
-                    saved.story_ap_balance = if reserve == 0 {
-                        None
-                    } else {
-                        wait.wake_at.map(|wake| {
-                            let remaining = (wake - chrono::Utc::now().timestamp()).max(0);
-                            wait.needed_ap
-                                .saturating_add(reserve)
-                                .saturating_sub(((remaining + 299) / 300) as u32)
-                        })
-                    };
-                }
-            }
         }
         saved.workflow.waiting_ap = None;
         saved.sync_project_config(&app, !matches!(action, ManualAction::WithoutRotation))?;
@@ -1274,6 +1717,8 @@ fn resume_manual(
         let workflow = saved.workflow.clone();
         state.retreat_authorization = None;
         state.current = Some(saved);
+        state.scheduler_binding = None;
+        state.story_device = story_device;
         state.cancel = Arc::new(AtomicBool::new(false));
         state.working = true;
         state.generation += 1;
@@ -1290,20 +1735,24 @@ pub(crate) fn resume_cn_chapter_clear_workflow_auto(
     app: crate::ProfileApp,
     workflow_id: String,
     story_budget: Option<(u32, u32, bool, Option<bool>)>,
+    dispatch: &ChapterDispatch,
 ) -> Result<ChapterClearWorkflow, String> {
     app.state::<DeviceOperationCoordinator>().require_idle()?;
     let (workflow, generation) = {
         let store = app.state::<ChapterClearWorkflowStore>();
         let mut state = store.0.lock_or_recover();
         load(&app, &mut state)?;
-        if state.working {
-            return Err("上一段操作仍在退出，请稍后重试".into());
+        if state.working || dispatch.own_id.as_ref() != Some(&workflow_id) {
+            return Err(CHAPTER_BUSY.into());
         }
         let mut saved = state
-            .current
-            .clone()
-            .filter(|s| s.workflow.id == workflow_id)
-            .ok_or("章节清理已变化")?;
+            .find_bound(&workflow_id)
+            .cloned()
+            .ok_or(CHAPTER_BUSY)?;
+        dispatch.check(&app, &saved)?;
+        if saved.needs_manual_confirmation() {
+            return Err("当前章节流程正等待人工确认，调度器不会代为确认".into());
+        }
         if saved.workflow.stage == ChapterClearStage::Completed {
             return Ok(saved.workflow);
         }
@@ -1321,53 +1770,58 @@ pub(crate) fn resume_cn_chapter_clear_workflow_auto(
             crate::commands::quest_guide::validate_story_push_chapter(saved.workflow.chapter_id)?;
             let (ap, reserve, universal, pause_special) =
                 story_budget.ok_or("主线调度缺少自然体读数")?;
+            if !saved.recheck_story_balance(Some(ap), reserve, false)? {
+                let workflow = saved.workflow.clone();
+                state.save_waiting(saved, &path(&app))?;
+                return Ok(workflow);
+            }
             saved.enable_story_push(pause_special, Some((ap, reserve)));
             saved.config.story_universal_auto = universal;
         }
         prepare_auto_resume(&mut saved)?;
         saved.sync_project_config(&app, true)?;
         sync_workflow_flags(&mut saved);
-        write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
         let workflow = saved.workflow.clone();
-        state.retreat_authorization = None;
-        state.current = Some(saved);
-        state.cancel = Arc::new(AtomicBool::new(false));
-        state.working = true;
-        state.generation += 1;
-        (workflow, state.generation)
+        let generation = state.begin_bound(saved, &path(&app), Some(dispatch), true)?;
+        (workflow, generation)
     };
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
     launch(app, workflow_id, generation);
     Ok(workflow)
 }
 
-pub(crate) fn restore_waiting_story(app: &crate::ProfileApp) -> Result<(), String> {
+pub(crate) fn scheduled_view(
+    app: &crate::ProfileApp,
+    id: Option<&str>,
+) -> Result<Option<ScheduledView>, String> {
     let store = app.state::<ChapterClearWorkflowStore>();
     let mut state = store.0.lock_or_recover();
     load(app, &mut state)?;
-    if state.working {
-        return Ok(());
+    Ok(id
+        .and_then(|id| state.find_bound(id))
+        .map(Saved::scheduled_view))
+}
+
+pub(crate) fn stop_scheduled_chapter(app: &crate::ProfileApp, scheduler: &Arc<AtomicBool>) {
+    let store = app.state::<ChapterClearWorkflowStore>();
+    let mut state = store.0.lock_or_recover();
+    if !state.cancel_bound(scheduler) {
+        return;
     }
-    let Some(current) = state.current.as_ref() else {
-        return Ok(());
-    };
-    if !matches!(
-        current.workflow.stage,
-        ChapterClearStage::Completed | ChapterClearStage::Stopped
-    ) || current.needs_rotation_verification()
-    {
-        return Ok(());
+    let skipped = state
+        .battle
+        .as_ref()
+        .is_some_and(|run| run.team_verification.lock_or_recover().is_skipped());
+    if let Some(saved) = state.current.as_mut() {
+        if saved.workflow.stage.active() {
+            saved.skip_team_verification |= skipped;
+            saved.mark_stopped();
+            if let Err(error) = write_json_atomic(&path(app), &Some(&saved), "章节首通流程") {
+                eprintln!("[scheduler] 停止章节任务后保存失败：{error}");
+            }
+            let _ = app.emit("cn-chapter-clear-workflow", &saved.workflow);
+        }
     }
-    let Some(waiting) = current.waiting_story.as_deref().cloned() else {
-        return Ok(());
-    };
-    write_json_atomic(&path(app), &Some(&waiting), "恢复回体中的主线流程")?;
-    let workflow = waiting.workflow.clone();
-    state.current = Some(waiting);
-    state.retreat_authorization = None;
-    drop(state);
-    let _ = app.emit("cn-chapter-clear-workflow", workflow);
-    Ok(())
 }
 
 fn discard_saved(
@@ -1388,17 +1842,12 @@ fn discard_saved(
             return Err("章节清理已变化，请刷新后重试".into());
         }
     }
-    if state
-        .current
-        .as_ref()
-        .is_some_and(|s| s.workflow.stage == ChapterClearStage::Completed
-            && (workflow_id.is_none() || !s.needs_rotation_verification()))
+    if workflow_id.is_some()
+        && state.current.as_ref().is_some_and(|s| {
+            s.workflow.stage == ChapterClearStage::Completed && !s.needs_rotation_verification()
+        })
     {
-        return if workflow_id.is_none() {
-            Ok(())
-        } else {
-            Err("章节清理已完成".into())
-        };
+        return Err("章节清理已完成".into());
     }
     let attempt = file.with_file_name("chapter-clear-attempt.json");
     if let Err(e) = std::fs::remove_file(attempt) {
@@ -1406,15 +1855,16 @@ fn discard_saved(
             return Err(format!("清除章节临时记录失败：{e}"));
         }
     }
-    let waiting = state
-        .current
-        .as_ref()
-        .and_then(|s| s.waiting_story.as_deref())
+    let waiting = workflow_id
+        .and(state.current.as_ref())
+        .and_then(|s| s.suspended.as_deref())
         .cloned();
     write_json_atomic(file, &waiting, "章节首通流程")?;
     state.cancel.store(true, Ordering::Relaxed);
     state.generation = state.generation.wrapping_add(1);
     state.retreat_authorization = None;
+    state.scheduler_binding = None;
+    state.story_device = None;
     state.current = waiting;
     state.battle = None;
     Ok(())
@@ -1424,14 +1874,21 @@ pub(crate) fn discard_chapter_task(
     app: &crate::ProfileApp,
     id: Option<&str>,
 ) -> Result<(), String> {
-    let store = app.state::<ChapterClearWorkflowStore>();
-    let mut state = store.0.lock_or_recover();
-    load(app, &mut state)?;
-    discard_saved(&mut state, id, &path(app))?;
-    let restored = state.view();
-    drop(state);
-    let _ = app.emit("cn-chapter-clear-workflow", restored);
-    Ok(())
+    let discard = || {
+        let store = app.state::<ChapterClearWorkflowStore>();
+        let mut state = store.0.lock_or_recover();
+        load(app, &mut state)?;
+        discard_saved(&mut state, id, &path(app))?;
+        let restored = state.view();
+        drop(state);
+        let _ = app.emit("cn-chapter-clear-workflow", restored);
+        Ok(())
+    };
+    if id.is_none() {
+        crate::scheduler::reset_chapter_tasks(app, discard)
+    } else {
+        discard()
+    }
 }
 
 #[tauri::command]

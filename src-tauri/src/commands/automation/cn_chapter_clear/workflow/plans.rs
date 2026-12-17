@@ -9,7 +9,8 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_saved(
     let chapter_id = plan.chapter_id;
     let chapter_name = plan.chapter_name.clone();
     Saved {
-        waiting_story: None,
+        suspended: None,
+        start_from_quest_id: None,
         story_ap_balance: None,
         story_phase_ap: None,
         bond_rotation: None,
@@ -162,7 +163,8 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_free_queue_saved(
     };
     refresh_counts(&mut workflow);
     Ok(Saved {
-        waiting_story: None,
+        suspended: None,
+        start_from_quest_id: None,
         story_ap_balance: None,
         story_phase_ap: None,
         bond_rotation: None,
@@ -196,7 +198,8 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_list_saved(
     serial: Option<String>,
 ) -> Saved {
     Saved {
-        waiting_story: None,
+        suspended: None,
+        start_from_quest_id: None,
         story_ap_balance: None,
         story_phase_ap: None,
         bond_rotation: None,
@@ -395,7 +398,8 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_queue(
     };
     refresh_counts(&mut workflow);
     Ok(Saved {
-        waiting_story: None,
+        suspended: None,
+        start_from_quest_id,
         story_ap_balance: None,
         story_phase_ap: None,
         bond_rotation: None,

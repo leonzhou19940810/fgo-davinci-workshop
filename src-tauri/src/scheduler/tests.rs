@@ -24,6 +24,8 @@ fn make_hud(captured_at: i64, ap: u32, max: u32, pods: Option<u32>) -> TerminalH
             evidence: format!("AP {ap}/{max}"),
         },
         captured_at,
+        "A".into(),
+        1,
     )
 }
 
@@ -1183,6 +1185,8 @@ fn friend_summon_inventory_defers_without_tripping_global_breaker_and_syncs_pod_
     let mut state = SchedulerState::default();
     state.phase = SchedulerPhase::Running;
     state.hud = Some(TerminalHudSnapshot {
+        serial: Some("A".into()),
+        selection_revision: Some(1),
         captured_at: now,
         on_terminal: true,
         ap_current: Some(150),
@@ -1472,7 +1476,9 @@ fn p25_migration_priority_and_waiting_leave_p40_and_p50_runnable() {
     );
     let mut task = state.tasks[2].clone();
     assert_eq!(task.id, "main_story_push");
-    assert!(!task.enabled && !task.config.story_universal_auto);
+    assert!(!task.enabled && task.config.story_universal_auto);
+    assert_eq!(task.config.pause_on_special_quests, Some(true));
+    state.select_device(Some("A".into()), 1);
     task.enabled = true;
     assert!(matches!(
         evaluate_task_readiness(&task, &state, now),
@@ -1557,7 +1563,22 @@ fn p25_waiting_workflow_identity_and_defer_are_independent_of_p40_and_breakers()
     task.config.project_id = Some("team".into());
     task.config.chapter_id = Some(108);
     task.consecutive_failures = 2;
-    assert!(bound_story_push(task, &wf));
+    let view = |workflow| crate::commands::automation::cn_chapter_clear::ScheduledView {
+        workflow,
+        start_from_quest_id: None,
+        story_universal_auto: true,
+        pause_on_special_quests: true,
+    };
+    assert!(bound_story_push(task, &view(wf.clone())));
+    task.config.start_from_quest_id = Some(10802);
+    assert!(!bound_story_push(task, &view(wf.clone())));
+    task.config.start_from_quest_id = None;
+    task.config.story_universal_auto = false;
+    assert!(!bound_story_push(task, &view(wf.clone())));
+    task.config.story_universal_auto = true;
+    task.config.pause_on_special_quests = Some(false);
+    assert!(!bound_story_push(task, &view(wf.clone())));
+    task.config.pause_on_special_quests = Some(true);
     for field in ["id", "chapterId", "projectId", "mode"] {
         let mut wrong = serde_json::to_value(&wf).unwrap();
         wrong[field] = match field {
@@ -1567,10 +1588,10 @@ fn p25_waiting_workflow_identity_and_defer_are_independent_of_p40_and_breakers()
         };
         assert!(!bound_story_push(
             task,
-            &serde_json::from_value(wrong).unwrap()
+            &view(serde_json::from_value(wrong).unwrap())
         ));
     }
-    assert!(!bound_story_push(&state.tasks[4], &wf));
+    assert!(!bound_story_push(&state.tasks[4], &view(wf.clone())));
     let outcome = map_chapter_clear_pause_outcome(&wf, now);
     assert!(matches!(outcome, TaskOutcome::Deferred { wake_at, .. } if wake_at == now+1500));
     apply_task_outcome(&mut state, "main_story_push", outcome, now);
@@ -1584,4 +1605,86 @@ fn p25_waiting_workflow_identity_and_defer_are_independent_of_p40_and_breakers()
         map_chapter_clear_pause_outcome(&wf, now),
         TaskOutcome::FatalSafetyPause { .. }
     ));
+}
+
+#[test]
+fn p25_on_device_b_requires_a_new_hud_even_for_run_now_or_an_aba_switch() {
+    let now = 1_796_700_000;
+    let mut state = SchedulerState::default();
+    state.tasks[0].next_run_at = Some(now + 3600);
+    let task = &mut state.tasks[2];
+    task.enabled = true;
+    task.config.project_id = Some("team".into());
+    task.config.chapter_id = Some(108);
+    task.story_next_ap = Some(15);
+    state.select_device(Some("A".into()), 1);
+    let a = make_hud(now, 80, 144, None);
+    state.hud = Some(a.clone());
+    assert_eq!(
+        evaluate_task_readiness(&state.tasks[2], &state, now),
+        TaskReadiness::Ready
+    );
+    for (serial, revision) in [("B", 2), ("A", 3)] {
+        state.select_device(Some(serial.into()), revision);
+        assert!(state.hud.is_none());
+        state.hud = Some(a.clone()); // a late result from the old selection
+        for manual in [false, true] {
+            state.tasks[2].manual_run_requested = manual;
+            assert_eq!(
+                pick_next_decision(&state, now, None),
+                SchedulerDecision::RunNow {
+                    task_id: "terminal_hud_check".into(),
+                    manual: false,
+                }
+            );
+            assert!(state.story_hud(now).is_none());
+        }
+    }
+    let mut legacy = serde_json::to_value(&a).unwrap();
+    legacy.as_object_mut().unwrap().remove("serial");
+    legacy.as_object_mut().unwrap().remove("selectionRevision");
+    state.hud = Some(serde_json::from_value(legacy).unwrap());
+    state.select_device(Some("A".into()), 1);
+    assert!(state.hud.is_none());
+}
+
+#[test]
+fn p25_normalizes_only_missing_special_pause_and_preserves_explicit_opt_out() {
+    let mut state = SchedulerState::default();
+    assert!(state.tasks[2].config.story_universal_auto);
+    assert_eq!(state.tasks[2].config.pause_on_special_quests, Some(true));
+    state.tasks[2].config.story_universal_auto = false;
+    state.tasks[2].config.pause_on_special_quests = Some(false);
+    let mut loaded: SchedulerState =
+        serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+    loaded.normalize();
+    loaded.normalize();
+    assert!(!loaded.tasks[2].config.story_universal_auto);
+    assert_eq!(loaded.tasks[2].config.pause_on_special_quests, Some(false));
+    let mut legacy = serde_json::to_value(&loaded).unwrap();
+    legacy["tasks"][2]["config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pauseOnSpecialQuests");
+    let mut migrated: SchedulerState = serde_json::from_value(legacy).unwrap();
+    migrated.normalize();
+    assert_eq!(migrated.tasks[2].config.pause_on_special_quests, Some(true));
+    assert!(!migrated.tasks[2].config.story_universal_auto);
+    assert_eq!(migrated.tasks[4].config.pause_on_special_quests, None);
+}
+
+#[test]
+fn foreground_chapter_ownership_defers_without_counting_business_failures() {
+    let mut state = SchedulerState::default();
+    for now in 1..=8 {
+        let outcome = super::runtime::chapter_start_error(
+            crate::commands::automation::cn_chapter_clear::CHAPTER_BUSY.into(),
+            now,
+        );
+        assert!(matches!(outcome, TaskOutcome::Deferred { .. }));
+        apply_task_outcome(&mut state, "main_story_push", outcome, now);
+    }
+    assert_eq!(state.tasks[2].consecutive_failures, 0);
+    assert_eq!(state.consecutive_global_failures, 0);
+    assert_eq!(state.tasks[2].status, TaskStatus::Waiting);
 }

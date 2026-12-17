@@ -87,16 +87,6 @@ function formatCountdown(ts?: number | null): string {
   return m > 0 ? `约 ${h} 小时 ${m} 分后（${formatClock(ts)}）` : `约 ${h} 小时后（${formatClock(ts)}）`;
 }
 
-function storyDraft(config: SchedulerTaskConfig): SchedulerTaskConfig {
-  // Rust serializes false even for a new, unconfigured task. Preserve saved opt-outs.
-  const fresh = !config.projectId && !config.chapterId && config.pauseOnSpecialQuests == null;
-  return {
-    ...config,
-    storyUniversalAuto: fresh || (config.storyUniversalAuto ?? true),
-    pauseOnSpecialQuests: config.pauseOnSpecialQuests ?? true,
-  };
-}
-
 function summarizeTaskConfig(task: ScheduledTaskEntry, projectNames: Map<string, string>): string {
   const parts: string[] = [];
   if (task.config.projectId) {
@@ -112,7 +102,7 @@ function summarizeTaskConfig(task: ScheduledTaskEntry, projectNames: Map<string,
     if (task.config.questId) parts.push(`关卡 ${task.config.questLabel || `#${task.config.questId}`}`);
     parts.push(`单场 ${task.config.apCost} AP · 阈值 ${task.config.minApToStart} AP${task.config.apReserve > 0 ? `（预留 ${task.config.apReserve}）` : ""} · 单轮上限 ${task.config.maxRunsPerCycle} 场`);
   } else if (task.kind === "storyPush") {
-    const config = storyDraft(task.config);
+    const config = task.config;
     if (!config.projectId) parts.push("未绑定队伍");
     parts.push(config.chapterId ? config.chapterLabel || `主线章节 #${config.chapterId}` : "未选择主线章节");
     parts.push(config.storyUniversalAuto ? "通用自动打法开启" : "通用自动打法关闭");
@@ -518,7 +508,7 @@ function TaskConfigDialog({
 }) {
   const [priority, setPriority] = useState(String(task.priority));
   const isStory = task.kind === "storyPush";
-  const [config, setConfig] = useState<SchedulerTaskConfig>(() => isStory ? storyDraft(task.config) : { ...task.config });
+  const [config, setConfig] = useState<SchedulerTaskConfig>(() => ({ ...task.config }));
   const mainStory = useMainStory(isStory, config.chapterId);
   const [saving, setSaving] = useState(false);
   const [dialogContainer, setDialogContainer] = useState<HTMLDivElement | null>(null);

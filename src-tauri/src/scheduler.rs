@@ -9,17 +9,32 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(test)]
+pub(crate) fn apply_chapter_pause(
+    state: &mut SchedulerState,
+    task: &str,
+    workflow: &crate::commands::automation::ChapterClearWorkflow,
+    now: i64,
+) {
+    engine::apply_task_outcome(
+        state,
+        task,
+        runtime::map_chapter_clear_pause_outcome(workflow, now),
+        now,
+    );
+}
+
 mod engine;
 pub(crate) mod model;
 mod runtime;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use runtime::check_scheduled_commands;
 pub(crate) use model::{
     PolicyPatch, SchedulerDockSummary, SchedulerPhase, SchedulerState, TaskPatch, TaskStatus,
     TerminalHudSnapshot,
 };
+pub(crate) use runtime::{check_scheduled_commands, read_live_terminal_hud};
 
 #[derive(Default)]
 struct Control {
@@ -38,18 +53,76 @@ fn state_path(app: &crate::ProfileApp) -> PathBuf {
     crate::paths::profile_data_dir(app).join("scheduler.json")
 }
 
+fn selected_device(app: &crate::ProfileApp) -> (Option<String>, u64) {
+    let settings = app.state::<Mutex<AdbDeviceSettings>>();
+    let settings = settings.lock_or_recover();
+    (
+        settings.selected_adb_serial.clone(),
+        settings.selection_revision,
+    )
+}
+
+fn sync_device(app: &crate::ProfileApp, state: &mut SchedulerState) {
+    let (serial, revision) = selected_device(app);
+    state.select_device(serial, revision);
+}
+
+pub(crate) fn device_changed(app: &crate::ProfileApp) {
+    let store = app.state::<SchedulerStore>();
+    let mut ctrl = store.0.lock_or_recover();
+    if ctrl.loaded {
+        sync_device(app, &mut ctrl.state);
+        ctrl.wake_nonce = ctrl.wake_nonce.wrapping_add(1);
+        if let Err(error) = persist_and_emit(app, &ctrl.state) {
+            eprintln!("[scheduler] 设备切换后保存巡检状态失败：{error}");
+        }
+    }
+}
+
+pub(crate) fn reset_chapter_journals(
+    state: &mut SchedulerState,
+    discard: impl FnOnce() -> Result<(), String>,
+    persist: impl FnOnce(&SchedulerState) -> Result<(), String>,
+) -> Result<(), String> {
+    discard()?;
+    for task in &mut state.tasks {
+        if matches!(
+            task.kind,
+            model::ScheduledTaskKind::StoryPush | model::ScheduledTaskKind::ZeroApChapterClear
+        ) {
+            task.active_workflow_id = None;
+            task.story_next_ap = None;
+        }
+    }
+    persist(state)
+}
+
+pub(crate) fn reset_chapter_tasks(
+    app: &crate::ProfileApp,
+    discard: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    // Keep the scheduler -> chapter lock order shared with stop and dispatch.
+    let store = app.state::<SchedulerStore>();
+    let mut ctrl = store.0.lock_or_recover();
+    ensure_loaded(app, &mut ctrl)?;
+    reset_chapter_journals(&mut ctrl.state, discard, |state| persist_and_emit(app, state))
+}
+
 fn ensure_loaded(app: &crate::ProfileApp, ctrl: &mut Control) -> Result<(), String> {
     if !ctrl.loaded {
         let mut loaded: SchedulerState =
             read_json_or_default::<Option<SchedulerState>>(&state_path(app), "自动调度状态")?
                 .unwrap_or_default();
         loaded.normalize();
+        // A selection revision is local to a running profile.
+        loaded.hud = None;
         if engine::mark_interrupted_on_load(&mut loaded) {
             write_json_atomic(&state_path(app), &loaded, "自动调度状态")?;
         }
         ctrl.state = loaded;
         ctrl.loaded = true;
     }
+    sync_device(app, &mut ctrl.state);
     Ok(())
 }
 
@@ -75,7 +148,8 @@ pub(crate) fn stop_for_profile(app: &crate::ProfileApp) {
     if ensure_loaded(app, &mut ctrl).is_err() {
         return;
     }
-    ctrl.cancel.store(true, Ordering::Relaxed);
+    ctrl.cancel.store(true, Ordering::Release);
+    crate::commands::automation::cn_chapter_clear::stop_scheduled_chapter(app, &ctrl.cancel);
     ctrl.generation += 1;
     ctrl.working = false;
     if ctrl.state.phase.active() {
@@ -94,7 +168,14 @@ pub(crate) fn stop_for_profile(app: &crate::ProfileApp) {
 }
 
 #[tauri::command]
-pub(crate) fn get_cn_scheduler_snapshot(app: crate::ProfileApp) -> Result<SchedulerState, String> {
+pub(crate) fn get_cn_scheduler_snapshot(
+    app: crate::ProfileApp,
+    defaults_only: Option<bool>,
+) -> Result<SchedulerState, String> {
+    // A manual push uses the same template, independent of the saved P25 settings.
+    if defaults_only == Some(true) {
+        return Ok(SchedulerState::default());
+    }
     let store = app.state::<SchedulerStore>();
     let mut ctrl = store.0.lock_or_recover();
     ensure_loaded(&app, &mut ctrl)?;
@@ -106,11 +187,6 @@ pub(crate) fn start_cn_scheduler(app: crate::ProfileApp) -> Result<SchedulerStat
     if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
         return Err("FGO 自动调度器目前仅支持国服".into());
     }
-    let serial = app
-        .state::<Mutex<AdbDeviceSettings>>()
-        .lock_or_recover()
-        .selected_adb_serial
-        .clone();
     let (snapshot, generation, cancel) = {
         let store = app.state::<SchedulerStore>();
         let mut ctrl = store.0.lock_or_recover();
@@ -120,7 +196,6 @@ pub(crate) fn start_cn_scheduler(app: crate::ProfileApp) -> Result<SchedulerStat
         }
         ctrl.state.phase = SchedulerPhase::Running;
         ctrl.state.consecutive_global_failures = 0;
-        ctrl.state.serial = serial;
         ctrl.state.message = "调度器已启动，正在评估队列与终端体力".into();
         ctrl.state.push_log(
             chrono::Utc::now().timestamp(),
@@ -143,7 +218,8 @@ pub(crate) fn stop_cn_scheduler(app: crate::ProfileApp) -> Result<SchedulerState
     let store = app.state::<SchedulerStore>();
     let mut ctrl = store.0.lock_or_recover();
     ensure_loaded(&app, &mut ctrl)?;
-    ctrl.cancel.store(true, Ordering::Relaxed);
+    ctrl.cancel.store(true, Ordering::Release);
+    crate::commands::automation::cn_chapter_clear::stop_scheduled_chapter(&app, &ctrl.cancel);
     ctrl.generation += 1;
     ctrl.working = false;
     ctrl.state.phase = SchedulerPhase::Stopped;
@@ -362,6 +438,9 @@ pub(crate) async fn probe_cn_terminal_hud(
     let store = app.state::<SchedulerStore>();
     let mut ctrl = store.0.lock_or_recover();
     ensure_loaded(&app, &mut ctrl)?;
+    if !hud.matches_device(ctrl.state.serial.as_deref(), ctrl.state.selection_revision) {
+        return Err("设备已切换，请重新读取终端体力".into());
+    }
     ctrl.state.hud = Some(hud.clone());
     ctrl.wake_nonce = ctrl.wake_nonce.wrapping_add(1);
     if let Some(task) = ctrl

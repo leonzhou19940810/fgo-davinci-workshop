@@ -2245,6 +2245,120 @@ mod story_mode_tests {
     }
 
     #[tokio::test]
+    async fn quick_story_never_enters_lb7_with_partial_or_filtered_header() {
+        // Same wire contract as read_cn_story_list: low confidence text is omitted.
+        for (title, confidence) in [
+            ("", 1.0),
+            ("黄金树海纪行", 0.84),
+            ("主线", 0.96),
+            ("返回 黄金", 0.98),
+            ("返回 主线关卡", 0.99),
+            ("黄金树", 0.98),
+            ("纳维·米", 0.99),
+            ("纪行 纳维", 0.99),
+            ("树海纪行", 0.98),
+            ("米克特", 0.99),
+            ("Lostbelt No.", 0.99),
+            ("Lostbelt No.７", 0.98),
+            ("LB7", 1.0),
+        ] {
+            let mut sim = StorySim::new(
+                vec![make_row("第1节", Some(12), 0, 1, false, false)],
+                vec![],
+            );
+            sim.saved.workflow.chapter_id = 0;
+            sim.saved.enable_story_push(None, None);
+            sim.chapter_header = if confidence >= 0.85 {
+                title.into()
+            } else {
+                String::new()
+            };
+            drive_story_list(&mut sim).await.unwrap();
+            assert_eq!((sim.taps, sim.battle_calls), (0, 0), "{title}");
+            assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        }
+    }
+
+    #[test]
+    fn reserved_story_hud_failure_preserves_manual_pause_and_team_choice() {
+        use crate::scheduler::{apply_chapter_pause, SchedulerPhase, SchedulerState};
+        for special in [true, false] {
+            let mut saved = StorySim::new(vec![], vec![]).saved;
+            saved.enable_story_push(Some(true), Some((30, 5)));
+            saved.workflow.current_quest_id = Some(10802);
+            saved.pending_special_quest_id = special.then_some(10802);
+            saved.quest_team_overrides.insert(10802, "original".into());
+            pause(
+                &mut saved,
+                if special {
+                    "高难待确认"
+                } else {
+                    "战败，禁止续关"
+                }
+                .into(),
+            );
+            let before = serde_json::to_value(&saved).unwrap();
+            for changing_team in [false, true] {
+                for balance in [None, Some(4)] {
+                    let error = saved
+                        .recheck_story_balance(balance, 5, changing_team)
+                        .unwrap_err();
+                    assert!(error.contains("重试"));
+                    assert_eq!(serde_json::to_value(&saved).unwrap(), before);
+                    assert_eq!(saved.workflow.stage, ChapterClearStage::Paused);
+                    assert_eq!(saved.workflow.awaiting_manual_confirmation, special);
+                }
+            }
+            // An old waiting record must not mask a pending special-quest decision.
+            if special {
+                saved.wait_for_ap(None);
+                saved.workflow.awaiting_manual_confirmation = false;
+                assert!(saved.recheck_story_balance(None, 5, false).is_err());
+            }
+            let mut scheduler = SchedulerState::default();
+            apply_chapter_pause(
+                &mut scheduler,
+                "main_story_push",
+                &saved.scheduled_view().workflow,
+                1,
+            );
+            assert_eq!(scheduler.phase, SchedulerPhase::CircuitBroken);
+            assert_eq!(scheduler.next_wake_at, None);
+            assert_eq!(scheduler.consecutive_global_failures, 0);
+        }
+    }
+
+    #[test]
+    fn overdue_reserved_story_requires_a_measured_balance_before_resuming() {
+        for balance in [None, Some(0), Some(19), Some(20)] {
+            let mut saved = StorySim::new(vec![], vec![]).saved;
+            saved.enable_story_push(None, Some((4, 5)));
+            saved.story_phase_ap = Some(15);
+            saved.wait_for_ap(Some(4));
+            saved.workflow.waiting_ap.as_mut().unwrap().wake_at = Some(1);
+            let mut saved: Saved =
+                serde_json::from_value(serde_json::to_value(saved).unwrap()).unwrap();
+            let ready = saved.recheck_story_balance(balance, 5, false).unwrap();
+            assert_eq!(ready, balance == Some(20));
+            if ready {
+                super::super::prepare_auto_resume(&mut saved).unwrap();
+                assert!(saved.reprice_story_entry(15));
+                assert_eq!(saved.story_ap_balance, Some(5));
+            } else {
+                assert_eq!(saved.workflow.stage, ChapterClearStage::WaitingAp);
+                let wait = saved.workflow.waiting_ap.unwrap();
+                assert_eq!((wait.needed_ap, wait.observed_ap), (15, balance));
+                assert!(wait.wake_at.unwrap() > 1);
+            }
+        }
+        let mut saved = StorySim::new(vec![], vec![]).saved;
+        saved.enable_story_push(None, Some((4, 5)));
+        assert!(!saved.reprice_story_entry(0));
+        saved.story_ap_balance = None;
+        assert!(!saved.reprice_story_entry(15));
+    }
+
+    #[tokio::test]
     async fn story_push_ap_recovery_waits_without_spending_and_defeat_never_resumes() {
         for defeat in [false, true] {
             let mut sim = StorySim::new(
@@ -2252,6 +2366,7 @@ mod story_mode_tests {
                 vec![],
             );
             sim.saved.workflow.chapter_id = 0;
+            sim.chapter_header = "终局特异点".into();
             sim.saved.enable_story_push(None, None);
             sim.inject_ap_recovery = !defeat;
             sim.inject_defeat = defeat;
@@ -2290,7 +2405,7 @@ mod story_mode_tests {
             (31, Some(false), 40, ChapterClearStage::Paused),
             (15, Some(false), 17, ChapterClearStage::WaitingAp),
             (15, Some(false), 18, ChapterClearStage::Completed),
-            (0, Some(false), 0, ChapterClearStage::Completed),
+            (0, Some(false), 3, ChapterClearStage::Completed),
         ] {
             let row = make_row("第3节 追求永恒者", Some(actual), 0, 1, false, false);
             let mut sim =
@@ -2423,6 +2538,162 @@ mod story_mode_tests {
     }
 
     #[test]
+    fn scheduled_stop_is_synchronous_and_specific_to_the_bound_run_and_id() {
+        use super::super::{ChapterDispatch, Control};
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("chapter-clear-workflow.json");
+        let mut store = Control::default();
+        let saved = StorySim::new(vec![], vec![]).saved;
+        let dispatch = ChapterDispatch {
+            cancel: Default::default(),
+            serial: saved.serial.clone(),
+            revision: 1,
+            own_id: None,
+            peer_id: None,
+        };
+        store
+            .begin_bound(saved, &file, Some(&dispatch), false)
+            .unwrap();
+        let chapter = store.cancel.clone();
+        assert!(!store.cancel_bound(&Default::default()));
+        assert!(!chapter.load(Ordering::Acquire));
+        let bound = store.current.take().unwrap();
+        store.current = Some(StorySim::new(vec![], vec![]).saved);
+        assert!(!store.cancel_bound(&dispatch.cancel));
+        assert!(!chapter.load(Ordering::Acquire));
+        store.current = Some(bound);
+        dispatch.cancel.store(true, Ordering::Release);
+        assert!(store.cancel_bound(&dispatch.cancel));
+        assert!(chapter.load(Ordering::Acquire));
+        let scheduler = crate::scheduler::SchedulerStore::default();
+        let lease = crate::device_operation::OperationCancellation::default();
+        assert!(scheduler
+            .input_if_active(&chapter, &lease, || panic!("late tap"))
+            .is_err());
+        assert!(!lease.is_cancelled());
+        store.working = false;
+        store.current.as_mut().unwrap().mark_stopped();
+        store
+            .begin_new(StorySim::new(vec![], vec![]).saved, &file)
+            .unwrap();
+        assert!(!store.cancel_bound(&dispatch.cancel));
+        assert!(!store.cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn waiting_push_can_replace_its_start_or_return_after_the_peer_finishes() {
+        use super::super::{ChapterDispatch, Control, CHAPTER_BUSY};
+        for stage in [
+            ChapterClearStage::Completed,
+            ChapterClearStage::Stopped,
+            ChapterClearStage::Paused,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("chapter-clear-workflow.json");
+            let mut old = StorySim::new(vec![], vec![]).saved;
+            old.enable_story_push(None, Some((3, 1)));
+            old.start_from_quest_id = Some(10801);
+            old.story_phase_ap = Some(15);
+            old.wait_for_ap(Some(3));
+            let mut peer = StorySim::new(vec![], vec![]).saved;
+            peer.workflow.stage = stage;
+            peer.suspended = Some(Box::new(old.clone()));
+            let dispatch = ChapterDispatch {
+                cancel: Default::default(),
+                serial: old.serial.clone(),
+                revision: 0,
+                own_id: Some(old.workflow.id.clone()),
+                peer_id: Some(peer.workflow.id.clone()),
+            };
+            let mut store = Control {
+                current: Some(peer),
+                ..Default::default()
+            };
+            let mut returning = old.clone();
+            assert!(returning.recheck_story_balance(Some(16), 1, false).unwrap());
+            super::super::prepare_auto_resume(&mut returning).unwrap();
+            let result = store.begin_bound(returning, &file, Some(&dispatch), true);
+            if stage == ChapterClearStage::Paused {
+                assert_eq!(result.unwrap_err(), CHAPTER_BUSY);
+                assert_eq!(
+                    store.find_bound(&old.workflow.id).unwrap().workflow.stage,
+                    ChapterClearStage::WaitingAp
+                );
+                continue;
+            }
+            result.unwrap();
+            assert_eq!(store.view().unwrap().id, old.workflow.id);
+            store.current = Some(old);
+            store.working = false;
+            let mut replacement = StorySim::new(vec![], vec![]).saved;
+            replacement.start_from_quest_id = Some(10802);
+            replacement.enable_story_push(None, Some((30, 1)));
+            let new_id = replacement.workflow.id.clone();
+            store
+                .begin_bound(replacement, &file, Some(&dispatch), false)
+                .unwrap();
+            assert_eq!(store.view().unwrap().id, new_id);
+            assert_eq!(store.current.unwrap().start_from_quest_id, Some(10802));
+        }
+    }
+
+    #[test]
+    fn full_reset_clears_both_chapter_slots_and_scheduler_ids_on_disk() {
+        use super::super::{discard_saved, Control};
+        use crate::scheduler::{reset_chapter_journals, SchedulerState};
+        use crate::storage::{read_json_or_default, write_json_atomic};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("chapter-clear-workflow.json");
+        let schedule = dir.path().join("scheduler.json");
+        for completed in [false, true] {
+            let mut story = StorySim::new(vec![], vec![]).saved;
+            story.enable_story_push(None, Some((5, 1)));
+            story.wait_for_ap(Some(5));
+            let mut free = StorySim::new(vec![], vec![]).saved;
+            free.workflow.stage = ChapterClearStage::Paused;
+            free.workflow.paused_by_activity_end = true;
+            let mut scheduler = SchedulerState::default();
+            scheduler.tasks[2].active_workflow_id = Some(story.workflow.id.clone());
+            scheduler.tasks[4].active_workflow_id = Some(free.workflow.id.clone());
+            scheduler.tasks[2].story_next_ap = Some(15);
+            let current = if completed {
+                story.workflow.stage = ChapterClearStage::Completed;
+                story.workflow.waiting_ap = None;
+                story.suspended = Some(Box::new(free));
+                story
+            } else {
+                free.suspended = Some(Box::new(story));
+                free
+            };
+            write_json_atomic(&file, &current, "test").unwrap();
+            write_json_atomic(&schedule, &scheduler, "test").unwrap();
+            let mut control = Control {
+                current: read_json_or_default(&file, "test").unwrap(),
+                ..Default::default()
+            };
+            assert!(control.current.as_ref().unwrap().suspended.is_some());
+            reset_chapter_journals(
+                &mut scheduler,
+                || discard_saved(&mut control, None, &file),
+                |state| write_json_atomic(&schedule, state, "test"),
+            )
+            .unwrap();
+            assert!(control.current.is_none());
+            assert!(read_json_or_default::<Option<Saved>>(&file, "test")
+                .unwrap()
+                .is_none());
+            assert!(scheduler.tasks[2].story_next_ap.is_none());
+            let disk: SchedulerState =
+                serde_json::from_slice(&std::fs::read(&schedule).unwrap()).unwrap();
+            for state in [&disk, &scheduler] {
+                assert!(state.tasks[2].active_workflow_id.is_none());
+                assert!(state.tasks[4].active_workflow_id.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn p40_can_borrow_the_slot_without_losing_waiting_story_identity() {
         use super::super::{Control, discard_saved};
         let dir = tempfile::tempdir().unwrap();
@@ -2440,9 +2711,18 @@ mod story_mode_tests {
         assert!(store.begin_new(filler.clone(), &path).is_err());
         filler.config.scheduler_zero_spend = true;
         let filler_id = filler.workflow.id.clone();
-        store.begin_new(filler, &path).unwrap();
+        let dispatch = super::super::ChapterDispatch {
+            cancel: Default::default(),
+            own_id: None,
+            peer_id: Some(id.clone()),
+            serial: filler.serial.clone(),
+            revision: 0,
+        };
+        store
+            .begin_bound(filler, &path, Some(&dispatch), false)
+            .unwrap();
         let restored: Saved = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(restored.waiting_story.as_ref().unwrap().workflow.id, id);
+        assert_eq!(restored.suspended.as_ref().unwrap().workflow.id, id);
         store.working = false;
         store.current.as_mut().unwrap().workflow.stage = ChapterClearStage::Paused;
         discard_saved(&mut store, Some(&filler_id), &path).unwrap();
@@ -3856,6 +4136,227 @@ mod free_queue_tests {
         assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
         assert!(!sim.saved.workflow.paused_by_activity_end);
         assert!(sim.saved.workflow.message.contains("AP"));
+    }
+
+    #[tokio::test]
+    async fn changed_p40_replaces_its_activity_end_slot_after_p25_completes() {
+        use super::super::{ChapterDispatch, Control, CHAPTER_BUSY};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("chapter-clear-workflow.json");
+        let mut queue = QueueSim::new(
+            vec![mk_plan(
+                405,
+                "奏章",
+                &[
+                    (1, "关1", "点A"),
+                    (2, "关2", "点B"),
+                    (3, "关3", "点C"),
+                    (4, "关4", "点D"),
+                ],
+            )],
+            (1..=3)
+                .map(|id| (id, QuestBehavior::NonZeroAp(21)))
+                .collect(),
+            &HashSet::new(),
+            false,
+        );
+        drive(&mut queue).await.unwrap();
+        assert_eq!(queue.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(queue.saved.workflow.paused_by_activity_end);
+        let old_id = queue.saved.workflow.id.clone();
+        let mut story = super::super::workflow::new_story_queue(
+            queue.saved.config.clone(),
+            mk_plan(108, "终局", &[(10801, "第1节", "点A")]),
+            None,
+            queue.saved.serial.clone(),
+            Default::default(),
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        story.enable_story_push(None, Some((20, 5)));
+        story.workflow.stage = ChapterClearStage::Completed;
+        story.workflow.quests[0].status = ChapterClearQuestStatus::Completed;
+        story.workflow.completed_quests = 1;
+        let story_id = story.workflow.id.clone();
+        story.suspended = Some(Box::new(queue.saved));
+        let mut dispatch = ChapterDispatch {
+            serial: story.serial.clone(),
+            revision: 1,
+            cancel: Default::default(),
+            own_id: None,
+            peer_id: None,
+        };
+        let next = QueueSim::new(
+            vec![mk_plan(406, "新章", &[(5, "新关", "点E")])],
+            BTreeMap::new(),
+            &HashSet::from([5]),
+            true,
+        )
+        .saved;
+        let mut control = Control {
+            current: Some(story),
+            ..Default::default()
+        };
+        assert_eq!(
+            control
+                .begin_bound(next.clone(), &file, Some(&dispatch), false)
+                .unwrap_err(),
+            CHAPTER_BUSY
+        );
+        dispatch.own_id = Some(old_id.clone());
+        let mut rotation = super::super::test_rotation_journal(
+            crate::commands::projects::new_project("原队".into(), false, Default::default()),
+        );
+        rotation["record"] = serde_json::json!({
+            "phase":"selecting",
+            "plan":{
+                "slotId":"a", "slotIndex":0, "oldServantId":1, "newServantId":2,
+                "sourceBond":{"level":10,"cap":10}, "candidateBond":{"level":1,"cap":10}
+            }
+        });
+        let mut blocked = control.current.clone().unwrap();
+        blocked.suspended.as_mut().unwrap().bond_rotation =
+            Some(serde_json::from_value(rotation).unwrap());
+        let mut pending = Control {
+            current: Some(blocked),
+            ..Default::default()
+        };
+        assert_eq!(
+            pending
+                .begin_bound(next.clone(), &file, Some(&dispatch), false)
+                .unwrap_err(),
+            CHAPTER_BUSY
+        );
+        assert!(pending
+            .find_bound(&old_id)
+            .unwrap()
+            .needs_rotation_verification());
+        control
+            .begin_bound(next.clone(), &file, Some(&dispatch), false)
+            .unwrap();
+        let restored: Saved = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(restored.workflow.id, next.workflow.id);
+        assert_eq!(restored.workflow.queued_chapter_ids, [406]);
+        assert_eq!(restored.workflow.project_id, next.workflow.project_id);
+        assert!(restored.ignore_ledger);
+        assert_eq!(
+            restored.workflow.quests[0].status,
+            ChapterClearQuestStatus::Pending
+        );
+        assert!(control.find_bound(&old_id).is_none());
+        let peer = restored.suspended.unwrap();
+        assert_eq!(peer.workflow.id, story_id);
+        assert_eq!(peer.workflow.completed_quests, 1);
+        assert!(peer.suspended.is_none());
+    }
+
+    #[tokio::test]
+    async fn p25_and_p40_swap_durable_slots_after_activity_end_without_a_failure() {
+        use super::super::{ChapterDispatch, Control};
+        use crate::scheduler::{apply_chapter_pause, SchedulerState};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("chapter-clear-workflow.json");
+        let mut queue = QueueSim::new(
+            vec![mk_plan(
+                405,
+                "奏章Ⅳ",
+                &[
+                    (1, "关1", "点A"),
+                    (2, "关2", "点B"),
+                    (3, "关3", "点C"),
+                    (4, "关4", "点D"),
+                ],
+            )],
+            (1..=3)
+                .map(|id| (id, QuestBehavior::NonZeroAp(21)))
+                .collect(),
+            &HashSet::new(),
+            false,
+        );
+        let mut story = super::super::workflow::new_story_queue(
+            queue.saved.config.clone(),
+            mk_plan(108, "终局特异点", &[(10801, "第1节", "点A")]),
+            Some(10801),
+            queue.saved.serial.clone(),
+            Default::default(),
+            &Default::default(),
+            Some(&[(10801, Some(15))].into()),
+        )
+        .unwrap();
+        story.enable_story_push(Some(false), Some((10, 5)));
+        assert!(!story.reprice_story_entry(15));
+        let p25_id = story.workflow.id.clone();
+        let p40_id = queue.saved.workflow.id.clone();
+        let mut scheduler = SchedulerState::default();
+        let wake = story.workflow.waiting_ap.as_ref().unwrap().wake_at.unwrap();
+        apply_chapter_pause(
+            &mut scheduler,
+            "main_story_push",
+            &story.workflow,
+            wake - 3000,
+        );
+        assert_eq!(scheduler.tasks[2].next_run_at, Some(wake));
+        let mut store = Control {
+            current: Some(story),
+            ..Default::default()
+        };
+        let mut dispatch = ChapterDispatch {
+            cancel: Default::default(),
+            own_id: None,
+            peer_id: Some(p25_id.clone()),
+            serial: queue.saved.serial.clone(),
+            revision: 1,
+        };
+        store
+            .begin_bound(queue.saved, &file, Some(&dispatch), false)
+            .unwrap();
+        queue.saved = store.current.take().unwrap();
+        drive(&mut queue).await.unwrap();
+        assert!(queue.saved.workflow.paused_by_activity_end);
+        assert_eq!(queue.saved.workflow.stage, ChapterClearStage::Paused);
+        apply_chapter_pause(
+            &mut scheduler,
+            "zero_ap_chapter_clear",
+            &queue.saved.workflow,
+            wake - 2800,
+        );
+        write_json_atomic(&file, &Some(&queue.saved), "test").unwrap();
+        store.current = read_json_or_default(&file, "test").unwrap();
+        store.working = false;
+        dispatch.own_id = Some(p25_id.clone());
+        dispatch.peer_id = Some(p40_id.clone());
+        let mut resumed = store.find_bound(&p25_id).unwrap().clone();
+        assert_eq!(resumed.start_from_quest_id, Some(10801));
+        assert!(resumed.recheck_story_balance(Some(20), 5, false).unwrap());
+        prepare_auto_resume(&mut resumed).unwrap();
+        store
+            .begin_bound(resumed, &file, Some(&dispatch), true)
+            .unwrap();
+        assert_eq!(store.view().unwrap().stage, ChapterClearStage::Scanning);
+        assert_eq!(store.view().unwrap().id, p25_id);
+        assert!(store.current.as_mut().unwrap().reprice_story_entry(15));
+        assert_eq!(store.current.as_ref().unwrap().story_ap_balance, Some(5));
+        assert_eq!(scheduler.tasks[2].consecutive_failures, 0);
+        assert_eq!(scheduler.tasks[4].consecutive_failures, 0);
+        assert_eq!(scheduler.consecutive_global_failures, 0);
+
+        // P40 keeps its exact cursor and can take the slot again.
+        store.current.as_mut().unwrap().wait_for_ap(Some(5));
+        store.working = false;
+        std::mem::swap(&mut dispatch.own_id, &mut dispatch.peer_id);
+        let mut resumed = store.find_bound(&p40_id).unwrap().clone();
+        assert!(resumed.workflow.paused_by_activity_end);
+        assert_eq!(resumed.workflow.current_quest_id, Some(4));
+        prepare_auto_resume(&mut resumed).unwrap();
+        store
+            .begin_bound(resumed, &file, Some(&dispatch), true)
+            .unwrap();
+        let on_disk: Saved = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(on_disk.workflow.id, p40_id);
+        let peer = on_disk.suspended.unwrap();
+        assert_eq!(peer.workflow.id, p25_id);
+        assert!(peer.suspended.is_none());
     }
 
     #[tokio::test]
