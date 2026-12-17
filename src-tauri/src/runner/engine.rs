@@ -120,6 +120,7 @@ impl Runner {
 
         let mut unknown_count: u32 = 0;
         let mut unknown_since = None;
+        let mut network_retry = battle::NetworkRetry::default();
         let mut last_detected_screen = Screen::Unknown;
         let mut screens = debouncer::ScreenDebouncer::default();
         let single_chapter = self.config.chapter_clear && self.config.max_mission_runs == Some(1);
@@ -199,6 +200,24 @@ impl Runner {
             }
 
             self.resolve_pending_ap_recovery(screen);
+
+            // Keep detecting recovery, but don't send story, animation or
+            // settlement fallback taps through a confirmed connection dialog.
+            if screen == Screen::Unknown && network_retry.cooling_down(self.clock.now()) {
+                // Even during cooldown an Unknown breaks consecutive
+                // TeamConfirm observations in the load gate.
+                if !self.handle_battle_load_screen(screen, &mut network_retry)? {
+                    observe_unknown(&mut unknown_count, &mut unknown_since, self.clock.now());
+                } else if matches!(*self.state.lock_or_recover(), RunnerState::Error { .. }) {
+                    return Ok(None);
+                }
+                battle_step!(
+                    self,
+                    "battle.poll_wait",
+                    support_trace.wait_for_poll(self.clock.as_ref(), POLL_INTERVAL)
+                );
+                continue;
+            }
 
             if self.handle_interlude_screen(screen)? {
                 if self.is_cancelled()
@@ -354,10 +373,12 @@ impl Runner {
                 return Ok(None);
             }
 
-            if self.handle_battle_load_screen(screen)? {
+            if self.handle_battle_load_screen(screen, &mut network_retry)? {
                 if matches!(*self.state.lock_or_recover(), RunnerState::Error { .. }) {
                     return Ok(None);
                 }
+                unknown_count = 0;
+                unknown_since = None;
                 battle_step!(
                     self,
                     "battle.poll_wait",
@@ -373,15 +394,17 @@ impl Runner {
                 return Ok(None);
             }
 
-            // Battle needs an attack-button probe first; other observations
-            // either keep animation skips running (Unknown) or stop them.
+            // Battle needs an attack-button probe first. On Unknown, give
+            // the network dialog priority over a due animation skip below.
             if !matches!(screen, Screen::Battle | Screen::Unknown) {
                 self.battle.inactive_since = None;
             }
             if screen != Screen::Battle {
                 self.battle.battle_not_actionable_polls = 0;
             }
-            if screen != Screen::Battle && !self.skip_attack_animation_if_due(screen, false)? {
+            if !matches!(screen, Screen::Battle | Screen::Unknown)
+                && !self.skip_attack_animation_if_due(screen, false)?
+            {
                 return Ok(None);
             }
 
@@ -557,10 +580,42 @@ impl Runner {
                 | Screen::InterludeMap
                 | Screen::InterludeStory
                 | Screen::InterludeCompletion => {
-                    if unknown_count == 0 {
-                        unknown_since = Some(self.clock.now());
+                    use click_firewall::NetworkRetryAction;
+                    observe_unknown(&mut unknown_count, &mut unknown_since, self.clock.now());
+                    let budget = unknown_screen_budget(
+                        self.config.unknown_screen_timeout_count,
+                        is_battle_result_screen(effective_post_result),
+                        self.config.chapter_clear,
+                    );
+                    if unknown_count >= 2 {
+                        let action = self.handle_network_retry(screen, &mut network_retry)?;
+                        if action != NetworkRetryAction::NoMatch {
+                            if action == NetworkRetryAction::Tapped {
+                                unknown_count = 0;
+                                unknown_since = None;
+                            } else if self
+                                .clock
+                                .elapsed(unknown_since.expect("first unknown observed"))
+                                >= budget
+                            {
+                                // Repeated stale candidates cannot extend the deadline.
+                                return Err("无法识别当前画面".into());
+                            }
+                            // Reobserve discards this poll, including every fallback tap.
+                            battle_step!(
+                                self,
+                                "battle.poll_wait",
+                                support_trace.wait_for_poll(self.clock.as_ref(), POLL_INTERVAL)
+                            );
+                            continue;
+                        }
                     }
-                    unknown_count = unknown_count.saturating_add(1);
+                    if self.is_cancelled()
+                        || (screen == Screen::Unknown
+                            && !self.skip_attack_animation_if_due(screen, false)?)
+                    {
+                        return Ok(None);
+                    }
                     if (self.config.chapter_clear || self.config.story_clear)
                         && self.server == Server::Cn
                         && screen == Screen::Unknown
@@ -617,11 +672,6 @@ impl Runner {
                             return Ok(Some(message));
                         }
                     }
-                    let budget = unknown_screen_budget(
-                        self.config.unknown_screen_timeout_count,
-                        is_battle_result_screen(effective_post_result),
-                        self.config.chapter_clear,
-                    );
                     let elapsed = self
                         .clock
                         .elapsed(unknown_since.expect("first unknown observed"));
@@ -769,6 +819,13 @@ impl Runner {
             );
         }
     }
+}
+
+fn observe_unknown(count: &mut u32, since: &mut Option<Instant>, now: Instant) {
+    if *count == 0 {
+        *since = Some(now);
+    }
+    *count = count.saturating_add(1);
 }
 
 fn apply_interlude_settlement_step(

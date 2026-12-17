@@ -3,6 +3,16 @@
 use super::*;
 use crate::touch::TouchTiming;
 
+mod network_retry;
+pub(super) use network_retry::NetworkRetryAction;
+
+const DIALOG_AREA: NormRect = NormRect {
+    x: 0.12,
+    y: 0.10,
+    w: 0.76,
+    h: 0.80,
+};
+
 pub(super) enum Gesture {
     Tap(Point),
     Swipe(Point, Point, u32, Option<u32>),
@@ -126,12 +136,7 @@ impl ClickFirewall {
         // Do not trust a Battle label behind a newly opened dialog. Re-read
         // immediately before dispatch, including on retries and long presses.
         let body = port
-            .ocr(NormRect {
-                x: 0.12,
-                y: 0.10,
-                w: 0.76,
-                h: 0.80,
-            })
+            .ocr(DIALOG_AREA)
             .map_err(|err| format!("未能核对资源弹窗，已暂停点击：{err}"))?;
         let rows = &body.fragments;
         if contains_ap_recovery_prompt(rows) && !recovery {

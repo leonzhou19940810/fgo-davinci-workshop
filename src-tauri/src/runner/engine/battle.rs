@@ -1,5 +1,18 @@
 use super::*;
 
+#[derive(Default)]
+pub(super) struct NetworkRetry {
+    attempts: u8,
+    probe_after_miss: Option<Instant>,
+    cooldown_until: Option<Instant>,
+}
+
+impl NetworkRetry {
+    pub(super) fn cooling_down(&self, now: Instant) -> bool {
+        self.cooldown_until.is_some_and(|at| now < at)
+    }
+}
+
 impl Runner {
     // -- battle screen handlers ----------------------------------------------
 
@@ -48,21 +61,93 @@ impl Runner {
         ))
     }
 
+    /// Both routes share one budget. A miss neither spends a retry nor
+    /// extends the existing recognition deadline.
+    pub(super) fn handle_network_retry(
+        &mut self,
+        screen: Screen,
+        retry: &mut NetworkRetry,
+    ) -> AutomationResult<click_firewall::NetworkRetryAction> {
+        use click_firewall::NetworkRetryAction;
+        const LIMIT: u8 = 6;
+        if self.server != Server::Cn
+            || screen != Screen::Unknown
+            || self.is_cancelled()
+            || self.resume_pending()
+            || retry.cooling_down(self.clock.now())
+            || retry
+                .probe_after_miss
+                .is_some_and(|at| self.clock.now() < at)
+        {
+            return Ok(NetworkRetryAction::NoMatch);
+        }
+        let action =
+            self.touch
+                .try_network_retry(self.io.port(), &self.cancel, retry.attempts >= LIMIT)?;
+        let now = self.clock.now();
+        match action {
+            NetworkRetryAction::NoMatch => {
+                retry.probe_after_miss = Some(now + 3 * POLL_INTERVAL);
+            }
+            NetworkRetryAction::Reobserve => {}
+            NetworkRetryAction::Tapped => {
+                retry.attempts += 1;
+                let cooldown = if retry.attempts <= 3 { 3 } else { 5 };
+                retry.cooldown_until = Some(now + Duration::from_secs(cooldown));
+                self.battle.resume_after_team_verification(now);
+                self.emit(
+                    "Unknown",
+                    &format!(
+                        "检测到网络连接失败弹窗，自动点击「重试」（第 {}/{LIMIT} 次）",
+                        retry.attempts
+                    ),
+                );
+            }
+            // finish_run publishes Failed and saves recognition diagnostics once.
+            NetworkRetryAction::Exhausted => {
+                return Err(format!(
+                    "连续检测到网络连接失败弹窗（已自动重试 {LIMIT} 次仍未恢复），请检查网络后继续"
+                )
+                .into())
+            }
+        }
+        Ok(action)
+    }
+
     /// Consume transient screen observations after a successful start tap.
     /// Keep the normal screen router from treating them as fresh setup pages.
-    pub(super) fn handle_battle_load_screen(&mut self, screen: Screen) -> AutomationResult<bool> {
+    pub(super) fn handle_battle_load_screen(
+        &mut self,
+        screen: Screen,
+        retry: &mut NetworkRetry,
+    ) -> AutomationResult<bool> {
+        let observation = self.battle.battle_load_observation(
+            screen,
+            self.clock.now(),
+            self.config.unknown_screen_timeout_count,
+        );
         Ok(
             match self
-                .transition_battle_flow(self.battle.battle_load_observation(
-                    screen,
-                    self.clock.now(),
-                    self.config.unknown_screen_timeout_count,
-                ))
+                .transition_battle_flow(observation)
                 .battle_load_gate
                 .unwrap_or(BattleLoadGate::NotWaiting)
             {
-                BattleLoadGate::NotWaiting => false,
+                BattleLoadGate::NotWaiting => {
+                    // Setup labels swallowed by Waiting/RetryStart cannot
+                    // establish recovery, even if they alternate with Unknown.
+                    if screen != Screen::Unknown {
+                        *retry = NetworkRetry::default();
+                    }
+                    false
+                }
                 BattleLoadGate::Waiting => {
+                    if matches!(observation, BattleFlowEvent::BattleLoadObserved { elapsed, .. }
+                        if elapsed >= Duration::from_secs(3))
+                        && self.handle_network_retry(screen, retry)?
+                            != click_firewall::NetworkRetryAction::NoMatch
+                    {
+                        return Ok(true);
+                    }
                     self.emit("TeamConfirm", "等待进入战斗页面…");
                     true
                 }

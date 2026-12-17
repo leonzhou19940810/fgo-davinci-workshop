@@ -48,6 +48,27 @@ pub(crate) enum StreamFrameSaveOutcome {
     StreamDead(String),
 }
 
+// A live decoder can also report an unrelated failure. Only the explicit
+// negative reply from _freeze_stream_frame proves that the head is unchanged.
+fn unchanged_frozen_frame(reply: &serde_json::Value) -> bool {
+    reply["ok"] == false
+        && reply["streamAlive"] == true
+        && reply["error"] == "no newer frame available yet"
+}
+
+#[test]
+fn a_live_stream_error_is_not_proof_of_an_unchanged_frame() {
+    use serde_json::json;
+    let mut reply = json!({"ok":false,"streamAlive":true,"error":"no newer frame available yet"});
+    assert!(unchanged_frozen_frame(&reply));
+    reply["streamAlive"] = json!(false);
+    assert!(!unchanged_frozen_frame(&reply));
+    reply["streamAlive"] = json!(true);
+    reply["error"] = json!("frame read failed");
+    assert!(!unchanged_frozen_frame(&reply));
+    assert!(!unchanged_frozen_frame(&json!({"streamAlive":true})));
+}
+
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SkillStateSample {
@@ -825,7 +846,7 @@ impl SidecarClient {
             }
         };
         if resp["ok"] != true {
-            if require_newer && resp["streamAlive"] == true {
+            if require_newer && unchanged_frozen_frame(&resp) {
                 return Ok(StreamFrameSaveOutcome::StaticScreenNoNewerFrame);
             }
             return Ok(StreamFrameSaveOutcome::StreamDead(

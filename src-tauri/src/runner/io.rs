@@ -21,7 +21,21 @@ pub(crate) struct SkillFrame {
     pub dialog_probe: Option<SkillUseDialogProbe>,
 }
 
+/// Read-only stream access for a dialog whose target must still be current
+/// after OCR. None is a live, unchanged stream head, never a failed read.
+pub(crate) trait DialogStream: ObservationPort {
+    fn read_frame(
+        &mut self,
+        after: Option<u64>,
+        inspect: &mut dyn FnMut(&mut dyn DialogStream) -> Reading<()>,
+    ) -> Reading<Option<u64>>;
+    fn luma(&mut self, area: NormRect) -> Reading<f64>;
+}
+
 pub(crate) trait ObservationPort: Send {
+    fn dialog_stream(&mut self) -> Option<&mut dyn DialogStream> {
+        None
+    }
     fn battle_ready(&mut self) -> Reading<(bool, bool)> {
         Ok((
             self.element(BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT)?.found,
@@ -111,7 +125,49 @@ fn debug_capture_propagates_dead_stream_including_after_static_frame() {
     .unwrap());
 }
 
+impl DialogStream for SidecarClient {
+    fn read_frame(
+        &mut self,
+        after: Option<u64>,
+        inspect: &mut dyn FnMut(&mut dyn DialogStream) -> Reading<()>,
+    ) -> Reading<Option<u64>> {
+        use crate::screen::StreamFrameSaveOutcome::*;
+        if !self.is_healthy()
+            || self.stream_size().is_none()
+            || (after.is_some() && self.stream_frame_id() != after)
+        {
+            return Err("无法确认弹窗画面所属的视频帧".into());
+        }
+        // The sidecar checks the decoder head under its frame lock. In
+        // particular, stream_frame_id() alone is only our last cached ID.
+        match self.freeze_stream_frame(None, 0.0, after.is_some())? {
+            StaticScreenNoNewerFrame if after.is_some() => Ok(None),
+            StaticScreenNoNewerFrame => Err("没有可用的弹窗画面".into()),
+            StreamDead(reason) => Err(reason.into()),
+            Saved { .. } => {
+                let id = self.read_frozen(|cv| -> Reading<u64> {
+                    let id = cv.stream_frame_id().ok_or("弹窗画面缺少帧号")?;
+                    inspect(cv)?;
+                    Ok(id)
+                })?;
+                if !self.is_healthy() {
+                    return Err("释放弹窗快照失败".into());
+                }
+                Ok(Some(id))
+            }
+        }
+    }
+
+    fn luma(&mut self, area: NormRect) -> Reading<f64> {
+        self.read_region_luma(None, area)
+    }
+}
+
 impl ObservationPort for SidecarClient {
+    fn dialog_stream(&mut self) -> Option<&mut dyn DialogStream> {
+        Some(self)
+    }
+
     fn battle_ready(&mut self) -> Reading<(bool, bool)> {
         self.probe_battle_ready()
     }
