@@ -203,10 +203,15 @@ pub(super) fn reset_not_zero_ap_streak(saved: &mut Saved) {
 pub(in crate::commands::automation::cn_chapter_clear) fn prepare_auto_resume(
     saved: &mut Saved,
 ) -> Result<(), String> {
-    if !matches!(
-        saved.workflow.stage,
-        ChapterClearStage::Paused | ChapterClearStage::Interrupted
-    ) {
+    let resumable = if saved.workflow.mode == ChapterClearMode::StoryPush {
+        saved.workflow.stage == ChapterClearStage::WaitingAp && saved.workflow.waiting_ap.is_some()
+    } else {
+        matches!(
+            saved.workflow.stage,
+            ChapterClearStage::Paused | ChapterClearStage::Interrupted
+        )
+    };
+    if !resumable {
         return Err("当前章节清理流程已停止或状态已变化，调度器不再自动恢复".into());
     }
     if let Some(reason) = saved.rotation_blocked() {
@@ -215,6 +220,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn prepare_auto_resume(
     if saved.pending_special_quest_id.is_some() || saved.pending_special_title.is_some() {
         return Err("当前章节流程正等待人工确认特殊/高难关卡，自动调度不会代为确认".into());
     }
+    saved.workflow.waiting_ap = None;
     let was_activity_end_pause = saved.workflow.paused_by_activity_end;
     reset_not_zero_ap_streak(saved);
     saved.workflow.paused_by_activity_end = false;

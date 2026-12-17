@@ -87,7 +87,61 @@ export interface ZeroApQueuePreset {
   chapters: ZeroApQueuePresetChapter[];
 }
 
-export type ChapterClearMode = "free" | "freeQueue" | "storyList" | "storyChapter";
+export type MainStoryEra = "part1" | "part15" | "part2" | "ordealCall";
+export type MainStoryRouteMode = "singleMap" | "listOnly" | "manualOnly";
+
+export interface MainStorySummary {
+  era: MainStoryEra;
+  id: number;
+  name: string;
+  questCount: number;
+  totalAp: number;
+  specialCount: number;
+  routeMode: MainStoryRouteMode;
+  gimmickNote: string;
+}
+
+export interface MainStoryCatalog {
+  chapters: MainStorySummary[];
+  updated: number;
+  dataPack: DataPackStatus | null;
+}
+
+export interface MainStoryQuest extends ChapterClearQuest {
+  ap: number | null;
+  specialQuest: boolean;
+  manualOnly: boolean;
+}
+
+export interface MainStoryPlan {
+  chapterId: number;
+  chapterName: string;
+  era: MainStoryEra;
+  routeMode: MainStoryRouteMode;
+  gimmickNote: string;
+  quests: MainStoryQuest[];
+}
+
+export type StoryApPolicy =
+  | { kind: "zeroOnly" }
+  | { kind: "naturalAp"; maxApPerPhase: number | null; reserve: number };
+
+export interface WaitingApStatus {
+  neededAp: number;
+  observedAp: number | null;
+  wakeAt: number | null;
+  reason: string;
+}
+
+export interface MainStoryPushOptions {
+  chapterId: number;
+  startFromQuestId?: number | null;
+  questTeamOverrides?: Record<number, string>;
+  pauseOnSpecialQuests?: boolean;
+  storyUniversalAuto?: boolean;
+}
+
+export type ChapterClearMode = "free" | "freeQueue" | "storyList" | "storyChapter" | "storyPush";
 export type ChapterClearSkipReason =
   | "alreadyClaimed"
   | "claimedLedger"
@@ -96,7 +150,7 @@ export type ChapterClearSkipReason =
   | "chapterNotFound"
   | "userStart"
   | "userSkipped";
-export type ChapterClearStage = "scanning" | "entering" | "battling" | "verifying" | "completed" | "paused" | "stopped" | "interrupted";
+export type ChapterClearStage = "scanning" | "entering" | "battling" | "verifying" | "waitingAp" | "completed" | "paused" | "stopped" | "interrupted";
 export type ChapterClearQuestStatus = "pending" | "running" | "completed" | "skipped" | "paused";
 
 export interface ChapterClearChapterSummary {
@@ -124,6 +178,8 @@ export interface ChapterClearWorkflow {
     readonly canContinueWithoutRotation?: boolean;
   };
   allowNaturalAp?: boolean;
+  apPolicy?: StoryApPolicy;
+  waitingAp?: WaitingApStatus | null;
   id: string;
   mode?: ChapterClearMode;
   chapterId: number;
@@ -143,6 +199,8 @@ export interface ChapterClearWorkflow {
     message: string;
     skipReason?: ChapterClearSkipReason | null;
     specialQuest?: boolean;
+    catalogAp?: number | null;
+    specialReason?: string | null;
     assignedTeamName?: string | null;
   }[];
   chapters?: ChapterClearChapterSummary[];
@@ -163,12 +221,12 @@ export interface ChapterClearWorkflow {
 }
 
 export function chapterCanResume(workflow: ChapterClearWorkflow) {
-  return workflow.stage === "paused" || workflow.stage === "interrupted"
+  return workflow.stage === "waitingAp" || workflow.stage === "paused" || workflow.stage === "interrupted"
     || (workflow.stage === "stopped" && workflow.bondRotation?.needsVerification === true);
 }
 
 export function chapterCanDiscard(workflow: ChapterClearWorkflow) {
-  return workflow.stage === "paused" || workflow.stage === "interrupted" || workflow.stage === "stopped"
+  return workflow.stage === "waitingAp" || workflow.stage === "paused" || workflow.stage === "interrupted" || workflow.stage === "stopped"
     || (workflow.stage === "completed" && workflow.bondRotation?.needsVerification === true);
 }
 
@@ -213,6 +271,7 @@ export interface ChapterClearStart {
     chapterIds: number[];
     ignoreLedger?: boolean;
   }) => Promise<ChapterClearWorkflow>;
+  startStoryPush?: (options: MainStoryPushOptions) => Promise<ChapterClearWorkflow>;
   startStoryList?: (options?: {
     chapterId?: number;
     chapterName?: string;

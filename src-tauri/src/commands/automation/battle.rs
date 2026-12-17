@@ -103,8 +103,8 @@ pub(super) fn start_battle_transaction(
                 .into_iter()
                 .find(|project| project.id == config.project_id)
                 .ok_or("未找到当前编队项目")?;
-            let (scenes, advanced_scenes) = if config.story_support_only {
-                (crate::runner::story_support_only_scenes(), Vec::new())
+            let (scenes, advanced_scenes) = if let Some(scenes) = config.story_auto_scenes() {
+                (scenes, Vec::new())
             } else if project.advanced_mode {
                 validate_grand_lineup(&mut config)?;
                 (
@@ -166,7 +166,7 @@ pub(super) fn start_battle_transaction(
         .lock_or_recover()
         .selected_adb_serial
         .clone();
-    let advanced_mode = !config.story_support_only && project.advanced_mode;
+    let advanced_mode = !config.story_auto_battle() && project.advanced_mode;
     let recognition_settings = effective_recognition_settings(
         *app.state::<Mutex<RecognitionSettings>>().lock_or_recover(),
         project.recognition_settings,
@@ -175,7 +175,7 @@ pub(super) fn start_battle_transaction(
     config.support_ce_full_gate_threshold = recognition_settings.support_ce_full_gate_threshold;
     config.support_mlb_icon_threshold = recognition_settings.support_mlb_icon_threshold;
     config.support_bond_icon_threshold = recognition_settings.support_bond_icon_threshold;
-    config.noble_phantasm_detection_mode = if config.story_support_only {
+    config.noble_phantasm_detection_mode = if config.story_auto_battle() {
         crate::commands::settings::NoblePhantasmDetectionMode::Card
     } else {
         recognition_settings.noble_phantasm_detection_mode
@@ -204,7 +204,7 @@ pub(super) fn start_battle_transaction(
     config.auto_capture_unrecognized_critical_chance =
         debug_settings.auto_capture_unrecognized_critical_chance;
     config.prefer_higher_critical_chance =
-        !config.story_support_only && project.prefer_higher_critical_chance;
+        !config.story_auto_battle() && project.prefer_higher_critical_chance;
     let mystic_code_item_templates = config
         .mystic_code_id
         .and_then(|id| {

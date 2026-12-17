@@ -48,6 +48,7 @@ pub(crate) enum TaskStatus {
 pub(crate) enum ScheduledTaskKind {
     TerminalHudCheck,
     StormPodClear,
+    StoryPush,
     NaturalApFarm,
     ZeroApChapterClear,
     DailyFriendSummon,
@@ -77,6 +78,10 @@ pub(crate) struct TaskConfig {
     pub ignore_ledger: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_from_quest_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_on_special_quests: Option<bool>,
+    #[serde(default)]
+    pub story_universal_auto: bool,
     #[serde(default = "default_ap_cost")]
     pub ap_cost: u32,
     #[serde(default)]
@@ -117,6 +122,8 @@ impl Default for TaskConfig {
             chapter_clear_mode: None,
             ignore_ledger: false,
             start_from_quest_id: None,
+            pause_on_special_quests: None,
+            story_universal_auto: false,
             ap_cost: default_ap_cost(),
             ap_reserve: 0,
             min_ap_to_start: default_ap_cost(),
@@ -182,6 +189,9 @@ pub(crate) struct ScheduledTaskEntry {
     pub manual_run_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_workflow_id: Option<String>,
+    /// From the bound chapter journal, never overrides the user's configured fallback.
+    #[serde(skip)]
+    pub story_next_ap: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -460,6 +470,7 @@ pub(crate) fn default_tasks() -> Vec<ScheduledTaskEntry> {
             total_runs: 0,
             manual_run_requested: false,
             active_workflow_id: None,
+            story_next_ap: None,
         },
         ScheduledTaskEntry {
             id: "storm_pod_clear".into(),
@@ -484,6 +495,26 @@ pub(crate) fn default_tasks() -> Vec<ScheduledTaskEntry> {
             total_runs: 0,
             manual_run_requested: false,
             active_workflow_id: None,
+            story_next_ap: None,
+        },
+        ScheduledTaskEntry {
+            id: "main_story_push".into(),
+            kind: ScheduledTaskKind::StoryPush,
+            title: "主线剧情推进（自然体）".into(),
+            description: "按自然体自动推进已选主线章节（禁苹果/禁石/禁令咒），高难默认暂停，回体后自动续推".into(),
+            enabled: false,
+            priority: 25,
+            resume_policy: ResumePolicy::Restart,
+            config: TaskConfig::default(),
+            status: TaskStatus::Idle,
+            next_run_at: None,
+            last_run_at: None,
+            last_message: "请先配置队伍与主线章节后启用".into(),
+            consecutive_failures: 0,
+            total_runs: 0,
+            manual_run_requested: false,
+            active_workflow_id: None,
+            story_next_ap: None,
         },
         ScheduledTaskEntry {
             id: "natural_ap_farm".into(),
@@ -508,6 +539,7 @@ pub(crate) fn default_tasks() -> Vec<ScheduledTaskEntry> {
             total_runs: 0,
             manual_run_requested: false,
             active_workflow_id: None,
+            story_next_ap: None,
         },
         ScheduledTaskEntry {
             id: "zero_ap_chapter_clear".into(),
@@ -531,6 +563,7 @@ pub(crate) fn default_tasks() -> Vec<ScheduledTaskEntry> {
             total_runs: 0,
             manual_run_requested: false,
             active_workflow_id: None,
+            story_next_ap: None,
         },
         ScheduledTaskEntry {
             id: "daily_friend_summon".into(),
@@ -553,6 +586,7 @@ pub(crate) fn default_tasks() -> Vec<ScheduledTaskEntry> {
             total_runs: 0,
             manual_run_requested: false,
             active_workflow_id: None,
+            story_next_ap: None,
         },
     ]
 }

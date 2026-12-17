@@ -44,6 +44,7 @@ function projectApRecoveryLimits(project: Project): BattleApRecoveryLimits {
 }
 
 export interface ProjectRunConfigOptions {
+  storyUniversalAuto?: boolean;
   repeatMission?: boolean;
   maxMissionRuns?: number | null;
   apRecoveryItems?: BattleApRecoveryItem[];
@@ -81,6 +82,7 @@ export function buildProjectRunConfig(
 
   return {
     projectId: project.id,
+    ...(options.storyUniversalAuto == null ? {} : { storyUniversalAuto: options.storyUniversalAuto }),
     activityQuest: project.activityQuest ?? null,
     useTeapot: project.useTeapot ?? false,
     useStormPod: project.useStormPod ?? false,

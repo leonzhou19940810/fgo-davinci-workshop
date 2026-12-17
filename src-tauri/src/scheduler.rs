@@ -244,6 +244,17 @@ pub(crate) fn update_cn_scheduler_task(
                     task.config.project_id.as_deref().is_some_and(|s| !s.is_empty())
                         && task.config.quest_id.is_some()
                 }
+                model::ScheduledTaskKind::StoryPush => {
+                    task.config
+                        .project_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        && task.config.chapter_id.is_some_and(|id| {
+                            id > 0
+                                && crate::commands::quest_guide::validate_story_push_chapter(id)
+                                    .is_ok()
+                        })
+                }
                 model::ScheduledTaskKind::ZeroApChapterClear => {
                     task.config.project_id.as_deref().is_some_and(|s| !s.is_empty())
                         && (task.config.chapter_id.is_some()

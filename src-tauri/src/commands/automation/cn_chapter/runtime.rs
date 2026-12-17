@@ -1367,6 +1367,43 @@ pub(super) async fn chapter_quest_typed(
     Ok(result)
 }
 
+/// Leave only verified chapter/list menus so the scheduler can refresh the
+/// terminal HUD and run other tasks while P25 waits. Never dismiss a modal here.
+pub(crate) async fn return_story_to_terminal(
+    app: crate::ProfileApp,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), String> {
+    with_cn_menu_linked(app, Some(cancel), |cv, frame, device, cancel| {
+        let size = input_size_for_frame(device, frame)?;
+        for _ in 0..10 {
+            cancel.check()?;
+            if !matches!(probe_cn_modal(cv, frame, None)?, CnModalDecision::None) {
+                return Err("存在未处理弹窗，未自动返回终端".into());
+            }
+            let buttons = read(cv, frame, BUTTON_AREA)?;
+            let menu = cv
+                .find_element_by_name(Some(frame), "Enhancement", "terminalMenu")?
+                .found;
+            let title = cv
+                .find_element_by_name(Some(frame), "Enhancement", "terminalTitle")?
+                .found;
+            if is_cn_terminal(title, menu, &buttons) {
+                return Ok(());
+            }
+            if !menu {
+                return Err("未核实章节菜单，请手动返回终端".into());
+            }
+            let back = unique_label(&buttons, "关闭")
+                .or_else(|| unique_label(&buttons, "返回"))
+                .or_else(|| unique_label(&buttons, "管理室"))
+                .ok_or("未核实返回按钮，请手动返回终端")?;
+            tap_and_refresh(cv, device, frame, cancel, size, back, 950)?;
+        }
+        Err("尚未回到终端，请手动核对".into())
+    })
+    .await
+}
+
 fn view_matches_any_chapter_title(
     view: &crate::screen::StoryQuestListView,
     chapter_quest_titles: &[String],
@@ -1390,11 +1427,33 @@ fn view_matches_any_chapter_title(
     })
 }
 
+fn verified_next_story_spot(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    map: &ChapterMap,
+    chapter_quest_titles: &[String],
+) -> Result<Option<crate::screen::StoryQuestListView>, String> {
+    capture_frame(cv, device, frame, cancel)?;
+    abort_if_dangerous_resource_screen(cv, frame)?;
+    let header = read_chapter_header(map, |area| read(cv, frame, area))?;
+    if !chapter_matches(&header, &map.war, &map.long_name) {
+        return Ok(None);
+    }
+    let size = input_size_for_frame(device, frame)?;
+    Ok(
+        try_open_next_map_spot(cv, frame, device, cancel, size, 6, true)?
+            .filter(|view| view_matches_any_chapter_title(view, chapter_quest_titles)),
+    )
+}
+
 pub(super) async fn locate_story_chapter_quest(
     app: crate::ProfileApp,
     cache: tauri::State<'_, QuestGuideCache>,
     quest_id: u32,
     chapter_quest_titles: Vec<String>,
+    story_push: bool,
     external_cancel: Option<Arc<AtomicBool>>,
 ) -> Result<crate::screen::StoryQuestListView, String> {
     let map = chapter_map_for(app.clone(), cache.clone(), quest_id, true).await?;
@@ -1440,6 +1499,13 @@ pub(super) async fn locate_story_chapter_quest(
                 {
                     return Ok(current_view);
                 }
+                if story_push && is_offmap_sentinel {
+                    if let Some(view) = verified_next_story_spot(
+                        cv, frame, device, cancel, &map, &chapter_quest_titles,
+                    )? {
+                        return Ok(view);
+                    }
+                }
                 if is_offmap_sentinel {
                     return Err(format!(
                         "「{title}」无固定地图地点，请先在游戏内打开该节列表后点「重新核对并继续」，或在清单中选择其他起始节次"
@@ -1470,7 +1536,7 @@ pub(super) async fn locate_story_chapter_quest(
                 ));
             }
 
-            let _ = open_chapter_spot_listing(
+            let opened = open_chapter_spot_listing(
                 &nav_app,
                 cv,
                 frame,
@@ -1485,8 +1551,16 @@ pub(super) async fn locate_story_chapter_quest(
                     "当前地图未找到地点「{spot}」；若「{title}」已通关，请在清单中选择当前实际进度节次重新启动，否则请核对前置解锁进度"
                 ),
                 false,
-            )
-            .map_err(NavError::into_message)?;
+            );
+            if let Err(err) = opened {
+                if !story_push { return Err(err.into_message()); }
+                if let Some(view) = verified_next_story_spot(
+                    cv, frame, device, cancel, &map, &chapter_quest_titles,
+                )? {
+                    return Ok(view);
+                }
+                return Err(format!("{}，未能核实本章「下一个」地点", err.into_message()));
+            }
             observe_with_recovery(&nav_app, cv, device, cancel, frame, false, |cv, frame, _| {
                 cv.read_cn_story_list(frame).map_err(|e| e.to_string())
             })
@@ -1603,6 +1677,7 @@ fn probe_map_spot_candidate(
     tap_x: f64,
     tap_y: f64,
     fallback_tap_y: f64,
+    story_push: bool,
 ) -> Result<Option<crate::screen::StoryQuestListView>, String> {
     tap_and_refresh(cv, device, frame, cancel, size, Point::new(tap_x, tap_y), 950)?;
 
@@ -1643,6 +1718,9 @@ fn probe_map_spot_candidate(
                 .collect::<Vec<_>>()
                 .join(" | ")
         );
+        if story_push && !opened_view.rows.is_empty() {
+            return Ok(Some(opened_view));
+        }
         if let Some(list) = opened_view.into_story_map_list() {
             return Ok(Some(list));
         }
@@ -1674,6 +1752,7 @@ fn try_open_next_map_spot(
     cancel: &OperationCancellation,
     size: (u32, u32),
     settle_polls: usize,
+    story_push: bool,
 ) -> Result<Option<crate::screen::StoryQuestListView>, String> {
     let mut map_ready = false;
     for attempt in 0..settle_polls.max(1) {
@@ -1682,7 +1761,11 @@ fn try_open_next_map_spot(
         let buttons = read(cv, frame, BUTTON_AREA)?;
         if unique_label(&buttons, "关闭").is_some() {
             let view = cv.read_cn_story_list(frame).map_err(|e| e.to_string())?;
-            return Ok(view.into_story_map_list());
+            return Ok(if story_push {
+                Some(view)
+            } else {
+                view.into_story_map_list()
+            });
         }
         let on_open_map = unique_label(&buttons, "返回")
             .or_else(|| unique_label(&buttons, "管理室"))
@@ -1805,7 +1888,7 @@ fn try_open_next_map_spot(
             if marker.found {
                 candidates.push(("下一个", marker.tap_x, marker.tap_y, marker.fallback_tap_y));
             }
-            for badge in &marker.spot_badges {
+            for badge in marker.spot_badges.iter().filter(|_| !story_push) {
                 let dup = candidates.iter().any(|(_, cx, cy, _)| {
                     (*cx - badge.tap_x).abs() < 0.065 && (*cy - badge.tap_y).abs() < 0.085
                 });
@@ -1837,7 +1920,7 @@ fn try_open_next_map_spot(
                 "[story auto] pan={pan_idx} probe={probe_idx} map {kind} fresh_tap=({tx:.3},{ty:.3})"
             );
             if let Some(view) =
-                probe_map_spot_candidate(cv, frame, device, cancel, size, tx, ty, fb_y)?
+                probe_map_spot_candidate(cv, frame, device, cancel, size, tx, ty, fb_y, story_push)?
             {
                 return Ok(Some(view));
             }
@@ -1856,6 +1939,7 @@ fn try_open_next_map_spot(
 pub(super) async fn open_main_interlude_story_list(
     app: crate::ProfileApp,
     external_cancel: Option<Arc<AtomicBool>>,
+    current_map_only: bool,
 ) -> Result<Option<crate::screen::StoryQuestListView>, String> {
     with_cn_menu_linked(
         app,
@@ -1923,6 +2007,7 @@ pub(super) async fn open_main_interlude_story_list(
                     if let Some(close) = close_btn {
                         if !maybe_archive && archive_number(&post_close_header).is_none() {
                             let current = cv.read_cn_story_list(frame).map_err(|e| e.to_string())?;
+                            if current_map_only && has_uncleared_story_row(&current) { return Ok(Some(current)); }
                             if let Some(list) = current.into_story_map_list() {
                                 return Ok(Some(list));
                             }
@@ -1931,13 +2016,15 @@ pub(super) async fn open_main_interlude_story_list(
                         }
                     }
                     if !is_non_story_activity_chrome(cv, frame, &post_close_header) {
-                        if let Some(view) = try_open_next_map_spot(cv, frame, device, cancel, size, 8)?
+                        if let Some(view) = try_open_next_map_spot(cv, frame, device, cancel, size, 8, current_map_only)?
                         {
                             return Ok(Some(view));
                         }
                     }
                 }
             }
+
+            if current_map_only { return Ok(None); }
 
             // Phase 1: Reach the 主线物语 archive from any menu/map/list page.
             let mut terminal_states: Vec<Vec<(String, i32)>> = Vec::new();
@@ -2123,7 +2210,7 @@ pub(super) async fn open_main_interlude_story_list(
                         .is_some()
                     && !is_non_story_activity_chrome(cv, frame, &header)
                 {
-                    if let Some(view) = try_open_next_map_spot(cv, frame, device, cancel, size, 6)?
+                    if let Some(view) = try_open_next_map_spot(cv, frame, device, cancel, size, 6, false)?
                     {
                         return Ok(Some(view));
                     }
@@ -2244,7 +2331,7 @@ pub(super) async fn open_main_interlude_story_list(
                     if !opened_view.point_gate_text.is_empty() || has_uncleared_story_row(&opened_view) {
                         return Ok(Some(opened_view));
                     }
-                    if let Some(view) = try_open_next_map_spot(cv, frame, device, cancel, size, 14)?
+                    if let Some(view) = try_open_next_map_spot(cv, frame, device, cancel, size, 14, false)?
                     {
                         return Ok(Some(view));
                     }

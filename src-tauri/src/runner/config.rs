@@ -162,6 +162,9 @@ pub struct BattleRunProgressEvent {
     pub(crate) returned_to_map: bool,
     #[serde(skip)]
     pub(crate) reached_settlement: bool,
+    /// Retain the runner's observation even if the next frame is unavailable.
+    #[serde(skip)]
+    pub(crate) ap_recovery_seen: bool,
     pub completed_runs: u32,
     pub max_runs: Option<u32>,
     pub ap_recovery_usage: BattleRunApRecoveryUsage,
@@ -207,6 +210,9 @@ pub struct RunConfig {
     /// skip own-party TeamVerification, and fight with safe NP-first card auto.
     #[serde(skip)]
     pub(crate) story_support_only: bool,
+    /// Use generic battle actions without changing the player's party or support.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub story_universal_auto: bool,
     /// Internal marker enabled ONLY for verified permanent zero-cost pre-battle
     /// support Main Interludes (currently CN chapter 9145 虚数大海战); cannot be
     /// enabled by incoming IPC.
@@ -438,6 +444,7 @@ impl RunConfig {
             chapter_clear: false,
             story_clear: false,
             story_support_only: false,
+            story_universal_auto: false,
             story_free_prebattle_support: false,
             interlude: None,
             mystic_code_id: project.mystic_code_id,
@@ -828,6 +835,24 @@ impl RunnerHandle {
             self.latest_mcp = Some(run.clone());
         }
         self.current = run;
+    }
+}
+
+impl RunConfig {
+    pub(crate) fn story_auto_battle(&self) -> bool {
+        self.story_support_only || (self.story_clear && self.story_universal_auto)
+    }
+
+    pub(crate) fn story_auto_scenes(&self) -> Option<Vec<crate::BattleScene>> {
+        self.story_auto_battle().then(story_support_only_scenes)
+    }
+
+    pub(crate) fn story_cast_on_turn(&self, turn: usize, overtime: bool) -> bool {
+        if self.story_support_only {
+            turn % 2 == 0
+        } else {
+            (self.story_clear && self.story_universal_auto) || (overtime && turn % 2 == 1)
+        }
     }
 }
 

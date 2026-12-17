@@ -9,7 +9,7 @@ use crate::sync_util::MutexExt;
 use super::engine::{
     apply_task_outcome, compute_safe_cycle_runs, hud_is_fresh, next_cn_daily_reset,
     next_cn_midnight_reset, pick_next_decision, projected_ap, recovers_activity, sync_waiting_task_messages,
-    SchedulerDecision, TaskOutcome,
+    evaluate_task_readiness, SchedulerDecision, TaskOutcome, TaskReadiness,
 };
 use super::model::{
     BattleRoute, ScheduledTaskEntry, ScheduledTaskKind, SchedulerPhase, SchedulerState, TaskStatus,
@@ -126,7 +126,9 @@ pub(super) fn can_resume_existing_chapter_workflow(
     chapter_ids: &[u32],
     ignore_ledger: bool,
 ) -> bool {
-    if bound_workflow_id != Some(existing.id.as_str())
+    if existing.allow_natural_ap
+        || mode == ChapterClearMode::StoryPush
+        || bound_workflow_id != Some(existing.id.as_str())
         || existing.mode != mode
         || existing.project_id != project_id
         || existing.awaiting_manual_confirmation
@@ -147,7 +149,47 @@ pub(super) fn can_resume_existing_chapter_workflow(
             chapter_id.is_some() && Some(existing.chapter_id) == chapter_id
         }
         ChapterClearMode::StoryList => true,
+        ChapterClearMode::StoryPush => false,
     }
+}
+
+pub(super) fn bound_story_push(task: &ScheduledTaskEntry, wf: &ChapterClearWorkflow) -> bool {
+    task.kind == ScheduledTaskKind::StoryPush
+        && wf.mode == ChapterClearMode::StoryPush
+        && task.active_workflow_id.as_ref() == Some(&wf.id)
+        && task.config.project_id.as_ref() == Some(&wf.project_id)
+        && task.config.chapter_id == Some(wf.chapter_id)
+        && wf.chapter_id != 0
+        && crate::commands::quest_guide::validate_story_push_chapter(wf.chapter_id).is_ok()
+}
+
+async fn story_next_cost(app: &crate::ProfileApp, task: &ScheduledTaskEntry) -> Option<u32> {
+    let chapter = task.config.chapter_id.filter(|id| *id != 0)?;
+    crate::commands::quest_guide::validate_story_push_chapter(chapter).ok()?;
+    if task.config.project_id.as_deref().is_none_or(str::is_empty) {
+        return None;
+    }
+    if let Ok(Some(wf)) = cn_chapter_clear::get_cn_chapter_clear_workflow(app.clone()) {
+        if bound_story_push(task, &wf) {
+            return wf.next_story_ap();
+        }
+    }
+    let global = app.global().clone();
+    let plan = crate::commands::quest_guide::get_cn_main_story_plan(
+        app.clone(),
+        global.state::<QuestGuideCache>(),
+        chapter,
+    )
+    .await
+    .ok()?;
+    plan.quests
+        .iter()
+        .find(|q| {
+            task.config
+                .start_from_quest_id
+                .is_none_or(|id| q.quest.quest_id == id)
+        })?
+        .ap
 }
 
 fn set_task_active_workflow_id(app: &crate::ProfileApp, task_id: &str, wf_id: Option<String>) {
@@ -165,6 +207,23 @@ pub(super) fn map_chapter_clear_pause_outcome(
     workflow: &ChapterClearWorkflow,
     now_ts: i64,
 ) -> TaskOutcome {
+    if workflow.mode == ChapterClearMode::StoryPush {
+        if let Some(wait) = workflow
+            .waiting_ap
+            .as_ref()
+            .filter(|_| workflow.stage == ChapterClearStage::WaitingAp)
+        {
+            return TaskOutcome::Deferred {
+                wake_at: wait
+                    .wake_at
+                    .unwrap_or(now_ts + i64::from(wait.needed_ap) * SECONDS_PER_AP),
+                reason: wait.reason.clone(),
+            };
+        }
+        return TaskOutcome::FatalSafetyPause {
+            reason: format!("主线推进已暂停，需手动核对。{}", workflow.message),
+        };
+    }
     if let Some(reason) = workflow
         .bond_rotation
         .as_ref()
@@ -260,6 +319,8 @@ pub(super) fn build_scheduled_battle_config(
     config.chapter_clear = false;
     config.story_clear = false;
     config.story_support_only = false;
+    config.story_universal_auto =
+        task.kind == ScheduledTaskKind::StoryPush && task.config.story_universal_auto;
     Ok(config)
 }
 
@@ -781,7 +842,38 @@ async fn run_task_once(
             }
         }
 
-        ScheduledTaskKind::ZeroApChapterClear => {
+        ScheduledTaskKind::StoryPush | ScheduledTaskKind::ZeroApChapterClear => {
+            let push = task.kind == ScheduledTaskKind::StoryPush;
+            let budget = if push {
+                let Some(id) = task.config.chapter_id.filter(|id| *id > 0) else {
+                    return (
+                        TaskOutcome::Failed {
+                            reason: "未选择主线章节".into(),
+                        },
+                        None,
+                    );
+                };
+                if let Err(reason) = crate::commands::quest_guide::validate_story_push_chapter(id) {
+                    return (TaskOutcome::FatalSafetyPause { reason }, None);
+                }
+                let Some((ap, _)) = snapshot
+                    .hud
+                    .as_ref()
+                    .filter(|hud| hud_is_fresh(hud, now))
+                    .and_then(|hud| projected_ap(hud, now))
+                else {
+                    return (
+                        TaskOutcome::Deferred {
+                            wake_at: now + 1,
+                            reason: "主线等待终端体力核对".into(),
+                        },
+                        None,
+                    );
+                };
+                Some((ap, task.config.ap_reserve))
+            } else {
+                None
+            };
             let Some(project_id) = task.config.project_id.as_deref() else {
                 return (TaskOutcome::Failed { reason: "未配置清理队伍".into() }, None);
             };
@@ -789,12 +881,12 @@ async fn run_task_once(
                 Ok(c) => c,
                 Err(reason) => return (TaskOutcome::Failed { reason }, None),
             };
-            let mode = match task.config.chapter_clear_mode.as_deref() {
+            let mode = if push { ChapterClearMode::StoryPush } else { match task.config.chapter_clear_mode.as_deref() {
                 Some("free") => ChapterClearMode::Free,
                 Some("freeQueue") => ChapterClearMode::FreeQueue,
                 Some("storyList") => ChapterClearMode::StoryList,
                 _ => ChapterClearMode::StoryChapter,
-            };
+            }};
             let existing = cn_chapter_clear::get_cn_chapter_clear_workflow(app.clone())
                 .ok()
                 .flatten();
@@ -814,7 +906,22 @@ async fn run_task_once(
                     None,
                 );
             }
+            if let Some(prev) = existing.as_ref().filter(|wf| bound_story_push(task, wf)) {
+                if matches!(
+                    prev.stage,
+                    ChapterClearStage::Paused | ChapterClearStage::Interrupted
+                ) || prev.awaiting_manual_confirmation
+                {
+                    return (map_chapter_clear_pause_outcome(prev, now), None);
+                }
+            }
             let started = if let Some(prev) = existing.filter(|wf| {
+                if push {
+                    return bound_story_push(task, wf)
+                        && wf.stage == ChapterClearStage::WaitingAp
+                        && wf.waiting_ap.is_some()
+                        && !wf.awaiting_manual_confirmation;
+                }
                 !wf.allow_natural_ap && can_resume_existing_chapter_workflow(
                     wf,
                     task.active_workflow_id.as_deref(),
@@ -825,11 +932,25 @@ async fn run_task_once(
                     task.config.ignore_ledger,
                 )
             }) {
-                cn_chapter_clear::resume_cn_chapter_clear_workflow_auto(app.clone(), prev.id)
+                cn_chapter_clear::resume_cn_chapter_clear_workflow_auto(app.clone(), prev.id,
+                    budget.map(|(ap, reserve)| (ap, reserve, task.config.story_universal_auto, task.config.pause_on_special_quests)))
             } else {
                 let global = app.global().clone();
                 let cache = global.state::<QuestGuideCache>();
                 match mode {
+                    ChapterClearMode::StoryPush => {
+                        cn_chapter_clear::start_story_push(
+                            app.clone(),
+                            cache,
+                            config,
+                            task.config.chapter_id.unwrap_or_default(),
+                            task.config.start_from_quest_id,
+                            Default::default(),
+                            task.config.pause_on_special_quests,
+                            budget,
+                        )
+                        .await
+                    }
                     ChapterClearMode::Free => {
                         let Some(chapter_id) = task.config.chapter_id else {
                             return (TaskOutcome::Failed { reason: "未指定自由关首通章节".into() }, None);
@@ -917,6 +1038,35 @@ async fn run_task_once(
                     }
                     continue;
                 };
+                if still_running {
+                    continue;
+                }
+                let yields_to_scheduler = matches!(
+                    cur.stage,
+                    ChapterClearStage::Completed | ChapterClearStage::WaitingAp
+                );
+                let p25_waiting = snapshot.tasks.iter().any(|t| {
+                    t.kind == ScheduledTaskKind::StoryPush
+                        && t.enabled
+                        && matches!(
+                            evaluate_task_readiness(t, snapshot, now),
+                            TaskReadiness::WaitUntil { .. }
+                        )
+                });
+                if yields_to_scheduler && (push || p25_waiting) {
+                    if let Err(error) =
+                        cn_chapter::return_story_to_terminal(app.clone(), cancel.clone()).await
+                    {
+                        let store = app.state::<SchedulerStore>();
+                        let mut ctrl = store.0.lock_or_recover();
+                        ctrl.state.push_log(
+                            chrono::Utc::now().timestamp(),
+                            "warn",
+                            Some(&task.id),
+                            format!("下一次巡检前请核对终端画面。{error}"),
+                        );
+                    }
+                }
                 match cur.stage {
                     ChapterClearStage::Completed => {
                         set_task_active_workflow_id(app, &task.id, None);
@@ -928,7 +1078,9 @@ async fn run_task_once(
                             None,
                         );
                     }
-                    ChapterClearStage::Paused | ChapterClearStage::Interrupted => {
+                    ChapterClearStage::WaitingAp
+                    | ChapterClearStage::Paused
+                    | ChapterClearStage::Interrupted => {
                         return (
                             map_chapter_clear_pause_outcome(
                                 &cur,
@@ -960,7 +1112,7 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                 break;
             }
             let now = chrono::Utc::now().timestamp();
-            let snapshot = {
+            let mut snapshot = {
                 let store = app.state::<SchedulerStore>();
                 let state = store.0.lock_or_recover();
                 if state.generation != generation {
@@ -969,6 +1121,30 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                 state.state.clone()
             };
 
+            if let Some(task) = snapshot.tasks.iter_mut().find(|t| {
+                t.kind == ScheduledTaskKind::StoryPush && (t.enabled || t.manual_run_requested)
+            }) {
+                if let Err(error) = cn_chapter_clear::restore_waiting_story(&app) {
+                    eprintln!("[scheduler] 无法恢复主线等待记录：{error}");
+                }
+                task.story_next_ap = story_next_cost(&app, task).await;
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let store = app.state::<SchedulerStore>();
+                let mut ctrl = store.0.lock_or_recover();
+                if ctrl.generation != generation {
+                    break;
+                }
+                if let Some(live) = ctrl.state.tasks.iter_mut().find(|live| live.id == task.id) {
+                    if live.config != task.config
+                        || live.active_workflow_id != task.active_workflow_id
+                    {
+                        continue;
+                    }
+                    live.story_next_ap = task.story_next_ap;
+                }
+            }
             let pending = cn_activity::pending_scheduled_quest(&app).ok().flatten();
             match pick_next_decision(&snapshot, now, pending) {
                 SchedulerDecision::CircuitBroken(_) => break,
@@ -1092,6 +1268,10 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                         let mut ctrl = store.0.lock_or_recover();
                         if ctrl.generation != generation {
                             break;
+                        }
+                        if task_entry.kind == ScheduledTaskKind::StoryPush {
+                            // The queue may have consumed several phases at different discounts.
+                            ctrl.state.hud = None;
                         }
                         if let Some(hud) = updated_hud {
                             ctrl.state.hud = Some(hud);

@@ -93,6 +93,7 @@ pub(crate) enum BondResultStopAction {
 
 impl BattleRunProgressEvent {
     pub(crate) fn observe_battle_screen(&mut self, screen: Screen) {
+        self.ap_recovery_seen |= screen == Screen::APRecovery;
         self.reached_settlement |= is_battle_result_screen(screen) || self.completed_runs > 0;
     }
 }

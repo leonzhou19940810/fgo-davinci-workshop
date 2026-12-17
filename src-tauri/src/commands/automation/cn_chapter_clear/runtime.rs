@@ -64,6 +64,7 @@ struct DevicePort {
     failed_attempt: Option<FailedAttempt>,
     attempt_session: Option<AttemptSession>,
     pending_retreat: Option<RetreatAuthorization>,
+    battle_ap_recovery: bool,
 }
 
 impl Drop for DevicePort {
@@ -174,6 +175,7 @@ impl DevicePort {
         let finished = rx
             .await
             .map_err(|_| "本场运行结果未返回，请重新核对游戏画面")?;
+        self.battle_ap_recovery = finished.progress.lock_or_recover().ap_recovery_seen;
         Ok(BattleOutcome::from_run(&finished, attempt))
     }
 }
@@ -589,6 +591,7 @@ pub(super) fn launch_manual(
             failed_attempt: None,
             attempt_session: None,
             pending_retreat: None,
+            battle_ap_recovery: false,
         };
         let mode = port
             .checked()
@@ -605,9 +608,34 @@ pub(super) fn launch_manual(
                     Err(err) => Err(err),
                 }
             }
+            ChapterClearMode::StoryPush
+                if port.checked().is_ok_and(|s| s.workflow.chapter_id == 0) =>
+            {
+                drive_story_list(&mut port).await
+            }
             ChapterClearMode::StoryList => drive_story_list(&mut port).await,
-            ChapterClearMode::StoryChapter => drive_story_chapter(&mut port).await,
+            ChapterClearMode::StoryChapter | ChapterClearMode::StoryPush => {
+                drive_story_chapter(&mut port).await
+            }
         };
+        let mut result = result;
+        if mode == ChapterClearMode::StoryPush {
+            if let Ok(mut saved) = port.checked() {
+                let recheck = result.is_err()
+                    || matches!(
+                        saved.workflow.stage,
+                        super::ChapterClearStage::Paused | super::ChapterClearStage::WaitingAp
+                    );
+                if recheck
+                    && !saved.workflow.awaiting_manual_confirmation
+                    && (port.check_ap_recovery().await.unwrap_or(false) || port.battle_ap_recovery)
+                {
+                    saved.attempt_id = None;
+                    saved.wait_for_ap(None);
+                    result = Port::save(&mut port, saved);
+                }
+            }
+        }
         drop(port);
         if let Err(error) = result {
             let store = app.state::<ChapterClearWorkflowStore>();

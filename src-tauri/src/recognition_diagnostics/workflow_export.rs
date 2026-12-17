@@ -83,8 +83,39 @@ pub(super) fn read_persisted_workflows_readonly(profile_dir: &Path) -> Value {
         }
     }
 
+    let chapter = read_optional_json_readonly(&profile_dir.join("chapter-clear-workflow.json"));
+    let settings = read_optional_json_readonly(&profile_dir.join("adb_settings.json"));
+    let snapshot = |saved: &Value| {
+        let wf = &saved["workflow"];
+        if wf.is_null() {
+            return Value::Null;
+        }
+        let current = wf["quests"]
+            .as_array()
+            .and_then(|quests| quests.iter().find(|q| q["questId"] == wf["currentQuestId"]))
+            .unwrap_or(&Value::Null);
+        let pod = saved["serial"]
+            .as_str()
+            .or_else(|| settings["selectedAdbSerial"].as_str())
+            .and_then(|serial| settings["stormPods"].get(serial))
+            .unwrap_or(&Value::Null);
+        json!({
+            "mode": wf["mode"].as_str().unwrap_or("free"),
+            "apPolicy": wf.get("apPolicy").cloned().unwrap_or_else(|| json!({"kind": "zeroOnly"})),
+            "waitingAp": wf["waitingAp"],
+            "chapterId": wf["chapterId"],
+            "currentQuestId": wf["currentQuestId"],
+            "currentQuestTitle": current["title"],
+            "catalogAp": current["catalogAp"],
+            "observedPhaseAp": saved["storyPhaseAp"],
+            "stormPodUnlock": pod["state"].as_str().unwrap_or("unknown"),
+            "stormPodSource": pod["source"],
+        })
+    };
     json!({
-        "chapterClear": read_optional_json_readonly(&profile_dir.join("chapter-clear-workflow.json")),
+        "chapterDiagnostics": snapshot(&chapter),
+        "waitingStoryDiagnostics": snapshot(&chapter["waitingStory"]),
+        "chapterClear": chapter,
         "ember": read_optional_json_readonly(&profile_dir.join("ember-workflow.json")),
         "scheduler": read_optional_json_readonly(&profile_dir.join("scheduler.json")),
         "workflows": workflows_map,
@@ -298,6 +329,41 @@ pub(crate) async fn export_workflow_diagnostic_bundle(
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn story_diagnostic_pairs_catalog_cost_and_pod_evidence_with_the_workflow_device() {
+        let profile = tempfile::tempdir().unwrap();
+        fs::write(profile.path().join("chapter-clear-workflow.json"), json!({
+            "serial": "original", "workflow": {
+                "chapterId": 108, "mode": "storyPush", "currentQuestId": 2,
+                "apPolicy": {"kind":"naturalAp","reserve":3},
+                "waitingAp": {"neededAp": 15}, "quests": [
+                    {"questId": 1, "catalogAp": 0}, {"questId": 2, "title": "未来", "catalogAp": 30}
+                ]
+            }
+        }).to_string()).unwrap();
+        fs::write(
+            profile.path().join("adb_settings.json"),
+            json!({
+                "selectedAdbSerial": "other", "stormPods": {
+                    "original": {"state": "locked", "source": "terminalHud"},
+                    "other": {"state": "unlocked", "source": "teamConfirm"}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let snapshot = read_persisted_workflows_readonly(profile.path());
+        let d = &snapshot["chapterDiagnostics"];
+        assert_eq!(d["mode"], "storyPush");
+        assert_eq!(d["catalogAp"], 30);
+        assert_eq!(d["currentQuestTitle"], "未来");
+        assert_eq!(d["apPolicy"]["reserve"], 3);
+        assert_eq!(d["waitingAp"]["neededAp"], 15);
+        assert_eq!(d["stormPodUnlock"], "locked");
+        assert_eq!(d["stormPodSource"], "terminalHud");
+        assert!(!d.to_string().contains("original"));
+    }
 
     #[test]
     fn workflow_diagnostic_zip_redacts_offline_usb_serials_across_all_files_and_verifies_sha256() {

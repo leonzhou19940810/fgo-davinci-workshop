@@ -17,6 +17,7 @@ impl Runner {
 
     pub(crate) fn enable_story_support_only_mode(&mut self) {
         self.config.story_support_only = true;
+        self.config.story_universal_auto = false;
         self.config.noble_phantasm_detection_mode =
             crate::commands::settings::NoblePhantasmDetectionMode::Card;
         self.config.prefer_higher_critical_chance = false;
@@ -136,7 +137,7 @@ impl Runner {
     }
 
     pub(super) fn auto_cast_story_support_only_skills(&mut self) -> AutomationResult<()> {
-        self.emit("Battle", "固定剧情编队：自动施放可用从者技能");
+        self.emit("Battle", "剧情战斗自动施放可用从者技能");
         for slot in 1..=3usize {
             let servant_key = format!("servant_{slot}");
             for skill_idx in 1..=3usize {

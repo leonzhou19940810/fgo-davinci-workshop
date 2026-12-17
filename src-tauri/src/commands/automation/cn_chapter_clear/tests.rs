@@ -556,8 +556,10 @@ fn retreat_requires_matching_persisted_free_zero_ap_and_battle_pause_even_with_a
         ChapterClearMode::FreeQueue,
         ChapterClearMode::StoryList,
         ChapterClearMode::StoryChapter,
+        ChapterClearMode::StoryPush,
     ] {
         for stage in [
+            ChapterClearStage::WaitingAp,
             ChapterClearStage::Paused,
             ChapterClearStage::Stopped,
             ChapterClearStage::Interrupted,
@@ -1227,7 +1229,14 @@ mod story_mode_tests {
             _label: &str,
         ) -> Result<PhaseSegmentOutcome, String> {
             if let Some(target) = row_to_tap {
-                assert_eq!(target.ap, Some(0), "must never tap non-0 AP row");
+                if self.saved.workflow.mode == ChapterClearMode::StoryPush {
+                    assert!(
+                        target.ap.is_some_and(|ap| ap <= 40),
+                        "quick map must respect its AP cap"
+                    );
+                } else {
+                    assert_eq!(target.ap, Some(0), "must never tap non-0 AP row");
+                }
                 assert!(!target.item_cost, "must never tap an item-cost row");
                 assert!(!target.is_free_quest, "must never tap Free Quest row");
                 self.taps += 1;
@@ -1497,7 +1506,13 @@ mod story_mode_tests {
         assert_eq!(only_item.saved.workflow.completed_quests, 0);
         assert!(only_item.saved.workflow.message.contains("活动专属道具"));
         let previous = make_row("冰冷的走廊", Some(0), 0, 1, false, false);
-        assert!(verify_story_progress_advanced(&previous, &only_item.view()).is_err());
+        assert!(verify_story_progress_advanced(
+            &previous,
+            &only_item.view(),
+            super::super::StoryApPolicy::ZeroOnly,
+            None
+        )
+        .is_err());
     }
 
     #[test]
@@ -1507,12 +1522,17 @@ mod story_mode_tests {
         assert_eq!(json["itemCost"], false);
         json.as_object_mut().unwrap().remove("itemCost");
         assert_eq!(serde_json::from_value::<StoryQuestRow>(json.clone()).unwrap(), row);
-        let reason = super::super::story_phase::validate_story_row_eligible(&row).unwrap_err();
+        let reason = super::super::story_phase::validate_story_row_eligible(&row, Default::default(), None).unwrap_err();
         assert!(reason.contains("未能读清") && !reason.contains("道具"));
         json["itemCost"] = true.into();
         json["ap"] = 0.into();
         let inconsistent: StoryQuestRow = serde_json::from_value(json).unwrap();
-        assert!(super::super::story_phase::validate_story_row_eligible(&inconsistent).is_err());
+        assert!(super::super::story_phase::validate_story_row_eligible(
+            &inconsistent,
+            Default::default(),
+            None
+        )
+        .is_err());
     }
 
     #[tokio::test]
@@ -1590,7 +1610,13 @@ mod story_mode_tests {
                 ap: None,
                 no_item_cost: false,
             });
-            assert!(verify_story_progress_advanced(&prior, &view).is_err());
+            assert!(verify_story_progress_advanced(
+                &prior,
+                &view,
+                super::super::StoryApPolicy::ZeroOnly,
+                None
+            )
+            .is_err());
         }
     }
 
@@ -2202,6 +2228,228 @@ mod story_mode_tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn prop_story_push_live_ap_never_exceeds_catalog_or_quick_map_cap(
+            actual in 0u32..=1100, catalog in 0u32..999,
+        ) {
+            use super::super::{story_phase::validate_story_row_eligible, StoryApPolicy};
+            let mut row = make_row("主线测试", Some(actual), 0, 1, false, false);
+            let natural = StoryApPolicy::NaturalAp { max_ap_per_phase: None, reserve: 0 };
+            proptest::prop_assert_eq!(validate_story_row_eligible(&row, natural, Some(catalog)).is_ok(), actual <= catalog);
+            proptest::prop_assert_eq!(validate_story_row_eligible(&row, natural, None).is_ok(), actual <= 40);
+            proptest::prop_assert_eq!(validate_story_row_eligible(&row, StoryApPolicy::ZeroOnly, Some(catalog)).is_ok(), actual == 0);
+            row.item_cost = true;
+            proptest::prop_assert!(validate_story_row_eligible(&row, natural, Some(catalog)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn story_push_ap_recovery_waits_without_spending_and_defeat_never_resumes() {
+        for defeat in [false, true] {
+            let mut sim = StorySim::new(
+                vec![make_row("第1节", Some(17), 0, 1, false, false)],
+                vec![],
+            );
+            sim.saved.workflow.chapter_id = 0;
+            sim.saved.enable_story_push(None, None);
+            sim.inject_ap_recovery = !defeat;
+            sim.inject_defeat = defeat;
+            let now = chrono::Utc::now().timestamp();
+            drive_story_list(&mut sim).await.unwrap();
+            assert_eq!((sim.taps, sim.apples, sim.quartz), (1, 10, 50));
+            assert!(!sim.saved.workflow.can_safe_retreat_zero_ap);
+            assert_eq!(
+                super::super::workflow::safe_retreat_target(&sim.saved),
+                None
+            );
+            if defeat {
+                assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+                assert!(super::super::prepare_auto_resume(&mut sim.saved).is_err());
+            } else {
+                assert_eq!(sim.saved.workflow.stage, ChapterClearStage::WaitingAp);
+                let wait = sim.saved.workflow.waiting_ap.as_ref().unwrap();
+                assert_eq!(wait.needed_ap, 17);
+                assert_eq!(wait.observed_ap, None);
+                assert!(wait.wake_at.unwrap() >= now + 17 * 300);
+                let raw = serde_json::to_value(&sim.saved).unwrap();
+                assert_eq!(raw["workflow"]["apPolicy"]["kind"], "naturalAp");
+                assert_eq!(raw["workflow"]["apPolicy"]["maxApPerPhase"], 40);
+                let mut loaded: Saved = serde_json::from_value(raw).unwrap();
+                super::super::prepare_auto_resume(&mut loaded).unwrap();
+                assert!(loaded.workflow.waiting_ap.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn story_push_catalog_guards_boss_cost_and_reserve_before_tap() {
+        use super::super::story_phase::drive_story_chapter;
+        for (actual, pause, balance, expected) in [
+            (15, None, 40, ChapterClearStage::Paused),
+            (31, Some(false), 40, ChapterClearStage::Paused),
+            (15, Some(false), 17, ChapterClearStage::WaitingAp),
+            (15, Some(false), 18, ChapterClearStage::Completed),
+            (0, Some(false), 0, ChapterClearStage::Completed),
+        ] {
+            let row = make_row("第3节 追求永恒者", Some(actual), 0, 1, false, false);
+            let mut sim =
+                StoryChapterSim::new([(94071004, vec![row])].into(), vec![false], Some(94071004));
+            let plan = StoryChapterSim::sample_plan(
+                crate::commands::quest_guide::MainInterludeRouteMode::SingleMap,
+            );
+            sim.saved = super::super::workflow::new_story_queue(
+                sim.saved.config,
+                crate::commands::quest_guide::ChapterClearPlan {
+                    chapter_id: 108,
+                    chapter_name: "终局特异点".into(),
+                    quests: plan.quests,
+                },
+                Some(94071004),
+                sim.saved.serial,
+                Default::default(),
+                &Default::default(),
+                Some(&[(94071004, Some(30))].into()),
+            )
+            .unwrap();
+            sim.saved.enable_story_push(pause, Some((balance, 3)));
+            drive_story_chapter(&mut sim).await.unwrap();
+            assert_eq!(sim.saved.workflow.stage, expected);
+            assert_eq!(
+                sim.taps,
+                u32::from(expected == ChapterClearStage::Completed)
+            );
+            if pause.is_none() {
+                assert!(sim.saved.workflow.message.contains("追求永恒者"));
+                assert!(sim.saved.workflow.message.contains("禁续关"));
+                assert_eq!(sim.saved.pending_special_quest_id, Some(94071004));
+                assert!(super::super::prepare_auto_resume(&mut sim.saved).is_err());
+            }
+            if expected == ChapterClearStage::WaitingAp {
+                let wait = sim.saved.workflow.waiting_ap.unwrap();
+                assert_eq!((wait.needed_ap, wait.observed_ap), (15, Some(17)));
+            }
+        }
+    }
+
+    #[test]
+    fn story_push_applies_final_quoted_price_once_and_preserves_reserve() {
+        let mut saved = StorySim::new(vec![], vec![]).saved;
+        saved.enable_story_push(None, Some((20, 5)));
+        assert!(saved.reprice_story_entry(12));
+        assert_eq!(saved.story_ap_balance, Some(8));
+        assert!(saved.reprice_story_entry(15));
+        assert_eq!(saved.story_ap_balance, Some(5));
+        assert!(saved.reprice_story_entry(0));
+        assert_eq!(saved.story_ap_balance, Some(20));
+        assert!(!saved.reprice_story_entry(16));
+        assert_eq!(saved.workflow.waiting_ap.unwrap().observed_ap, Some(20));
+    }
+
+    #[test]
+    fn story_push_rechecks_cost_when_zero_ap_story_unlocks_paid_phase() {
+        use super::super::StoryApPolicy;
+        let before = make_row("第2节 大碰撞", Some(0), 0, 2, false, false);
+        let after = StorySim::new(
+            vec![make_row("第2节 大碰撞", Some(12), 1, 2, false, false)],
+            vec![],
+        )
+        .view();
+        let natural = StoryApPolicy::NaturalAp {
+            max_ap_per_phase: None,
+            reserve: 0,
+        };
+        assert_eq!(
+            verify_story_progress_advanced(&before, &after, natural, Some(15)),
+            Ok(false)
+        );
+        assert!(verify_story_progress_advanced(&before, &after, natural, Some(10)).is_err());
+        assert!(
+            verify_story_progress_advanced(&before, &after, StoryApPolicy::ZeroOnly, None).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn story_push_skips_absent_target_only_for_open_later_section() {
+        for locked in [true, false] {
+            let mut later = make_row("第3节 追求永恒者", Some(15), 0, 1, false, false);
+            later.locked = locked;
+            let mut sim = StoryChapterSim::new(
+                [(94071003, vec![later.clone()]), (94071004, vec![later])].into(),
+                vec![],
+                Some(94071003),
+            );
+            sim.saved.enable_story_push(None, None);
+            super::super::story_phase::drive_story_chapter(&mut sim)
+                .await
+                .unwrap();
+            assert_eq!(sim.taps, 0);
+            assert_eq!(
+                sim.saved.workflow.quests[1].status == super::super::ChapterClearQuestStatus::Skipped,
+                !locked
+            );
+            assert_eq!(
+                sim.saved.workflow.current_quest_id,
+                Some(if locked { 94071003 } else { 94071004 })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_story_journals_cannot_opt_into_paid_taps_even_with_stale_flags() {
+        let row = make_row("第3节 追求永恒者", Some(1), 0, 1, false, false);
+        let mut list = StorySim::new(vec![row.clone()], vec![]);
+        let mut old = serde_json::to_value(&list.saved).unwrap();
+        old["workflow"].as_object_mut().unwrap().remove("apPolicy");
+        list.saved = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            list.saved.workflow.ap_policy,
+            super::super::StoryApPolicy::ZeroOnly
+        );
+        drive_story_list(&mut list).await.unwrap();
+        assert_eq!(list.taps, 0);
+        let mut chapter =
+            StoryChapterSim::new([(94071004, vec![row])].into(), vec![], Some(94071004));
+        chapter.saved.workflow.allow_natural_ap = true;
+        chapter.saved.workflow.ap_policy = super::super::StoryApPolicy::NaturalAp {
+            max_ap_per_phase: None,
+            reserve: 0,
+        };
+        super::super::story_phase::drive_story_chapter(&mut chapter)
+            .await
+            .unwrap();
+        assert_eq!(chapter.taps, 0);
+        assert_eq!(chapter.saved.workflow.stage, ChapterClearStage::Paused);
+    }
+
+    #[test]
+    fn p40_can_borrow_the_slot_without_losing_waiting_story_identity() {
+        use super::super::{Control, discard_saved};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chapter-clear-workflow.json");
+        let mut story = StorySim::new(vec![], vec![]).saved;
+        story.enable_story_push(None, Some((5, 1)));
+        story.story_phase_ap = Some(18);
+        story.wait_for_ap(Some(5));
+        let id = story.workflow.id.clone();
+        let mut store = Control {
+            current: Some(story),
+            ..Default::default()
+        };
+        let mut filler = StorySim::new(vec![], vec![]).saved;
+        assert!(store.begin_new(filler.clone(), &path).is_err());
+        filler.config.scheduler_zero_spend = true;
+        let filler_id = filler.workflow.id.clone();
+        store.begin_new(filler, &path).unwrap();
+        let restored: Saved = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(restored.waiting_story.as_ref().unwrap().workflow.id, id);
+        store.working = false;
+        store.current.as_mut().unwrap().workflow.stage = ChapterClearStage::Paused;
+        discard_saved(&mut store, Some(&filler_id), &path).unwrap();
+        assert_eq!(store.view().unwrap().id, id);
+        assert_eq!(store.view().unwrap().next_story_ap(), Some(18));
+    }
+
     #[tokio::test]
     async fn story_chapter_routes_across_spots_and_clears_all_quests_with_zero_spending() {
         let mut spots = std::collections::BTreeMap::new();
@@ -2432,7 +2680,20 @@ mod story_mode_tests {
         assert!(!normal.use_teapot);
         assert!(!normal.use_storm_pod);
 
+        base.story_universal_auto = true;
+        let universal = super::super::workflow::single_story_battle_config(&base, false);
+        assert!(universal.story_auto_battle() && !universal.story_support_only);
+        assert!(!universal.skip_team_verification);
+        assert_eq!(universal.support_servant_id, base.support_servant_id);
+        assert_eq!(universal.support_class_filter, base.support_class_filter);
+        assert_eq!(
+            universal.support_craft_essence_ids,
+            base.support_craft_essence_ids
+        );
+        assert_eq!(universal.mystic_code_id, base.mystic_code_id);
+        assert!(universal.ap_recovery_items.is_empty());
         let npc_only = super::super::workflow::single_story_battle_config(&base, true);
+        assert!(!npc_only.story_universal_auto);
         assert!(npc_only.story_clear);
         assert!(npc_only.story_support_only);
         assert!(npc_only.support_craft_essence_ids.is_empty());
@@ -2721,7 +2982,13 @@ mod story_mode_tests {
             point_gate_text: String::new(),
             map_action: None,
         };
-        assert!(verify_story_progress_advanced(&base, &ambig_view).is_err());
+        assert!(verify_story_progress_advanced(
+            &base,
+            &ambig_view,
+            super::super::StoryApPolicy::ZeroOnly,
+            None
+        )
+        .is_err());
 
         // End-to-end persistence check: ambiguous post-phase list MUST PAUSE and NEVER mark Completed.
         let mut sim = StorySim::new(vec![base], vec![false]);

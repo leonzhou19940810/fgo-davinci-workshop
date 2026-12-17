@@ -23,14 +23,17 @@ import { formatInvokeError } from "../../utils/formatInvokeError";
 import { QuestBattleIntelSummary } from "./QuestBattleIntelSummary";
 
 const freeStageLabels: Record<ChapterClearStage, string> = {
+  waitingAp: "等待自然回体",
   scanning: "核对首通状态", entering: "进入关卡", battling: "战斗中", verifying: "核对首通奖励",
   completed: "清理完成", paused: "已暂停", stopped: "已停止", interrupted: "等待恢复",
 };
 const storyStageLabels: Record<ChapterClearStage, string> = {
+  waitingAp: "等待自然回体",
   scanning: "扫描剧情列表", entering: "推进剧情", battling: "战斗中", verifying: "核对阶段进度",
   completed: "当前列表完成", paused: "已暂停", stopped: "已停止", interrupted: "等待恢复",
 };
 const storyChapterStageLabels: Record<ChapterClearStage, string> = {
+  waitingAp: "等待自然回体",
   scanning: "自动寻路核对", entering: "推进剧情", battling: "战斗中", verifying: "核对阶段进度",
   completed: "章节推进完成", paused: "已暂停", stopped: "已停止", interrupted: "等待恢复",
 };

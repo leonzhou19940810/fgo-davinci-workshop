@@ -151,7 +151,8 @@ pub fn run() {
                     if let Some(profile_app) = focused {
                         match commands::automation::get_cn_chapter_clear_workflow(profile_app.clone()) {
                             Ok(Some(wf))
-                                if matches!(wf.stage, commands::automation::ChapterClearStage::Paused | commands::automation::ChapterClearStage::Interrupted) =>
+                                if wf.mode != commands::automation::ChapterClearMode::StoryPush
+                                    && matches!(wf.stage, commands::automation::ChapterClearStage::Paused | commands::automation::ChapterClearStage::Interrupted) =>
                             {
                                 eprintln!(
                                     "[startup] auto-resuming chapter-clear workflow {} (stage={:?})",
@@ -197,6 +198,9 @@ pub fn run() {
             commands::quest_guide::list_cn_free_chapters,
             commands::quest_guide::get_cn_chapter_clear_plan,
             commands::quest_guide::get_cn_zero_ap_queue_preset,
+            commands::quest_guide::list_cn_main_story_chapters,
+            commands::quest_guide::get_cn_main_story_plan,
+            commands::automation::start_cn_main_story_push_workflow,
             commands::quest_guide::list_cn_main_interludes,
             commands::quest_guide::get_cn_main_interlude_plan,
             commands::quest_guide::get_cn_quest_battle_intel,

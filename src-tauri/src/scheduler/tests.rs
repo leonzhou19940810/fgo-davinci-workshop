@@ -1436,3 +1436,152 @@ fn p50_submits_one_gesture_under_the_same_lock_as_scheduler_stop() {
         .is_err());
     assert_eq!(taps, 1);
 }
+
+#[test]
+fn p25_migration_priority_and_waiting_leave_p40_and_p50_runnable() {
+    let now = 1_796_700_000;
+    let mut old = SchedulerState::default();
+    old.tasks.retain(|t| t.kind != ScheduledTaskKind::StoryPush);
+    old.tasks[1].config.project_id = Some("original".into());
+    old.tasks[1].total_runs = 42;
+    old.tasks[1].consecutive_failures = 2;
+    let mut raw = serde_json::to_value(old).unwrap();
+    for task in raw["tasks"].as_array_mut().unwrap() {
+        task["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("storyUniversalAuto");
+    }
+    let mut state: SchedulerState = serde_json::from_value(raw).unwrap();
+    state.normalize();
+    state.normalize();
+    assert_eq!(
+        state.tasks.iter().map(|t| t.priority).collect::<Vec<_>>(),
+        [10, 20, 25, 30, 40, 50]
+    );
+    assert_eq!(
+        state.tasks[1].config.project_id.as_deref(),
+        Some("original")
+    );
+    assert_eq!(
+        (
+            state.tasks[1].total_runs,
+            state.tasks[1].consecutive_failures
+        ),
+        (42, 2)
+    );
+    let mut task = state.tasks[2].clone();
+    assert_eq!(task.id, "main_story_push");
+    assert!(!task.enabled && !task.config.story_universal_auto);
+    task.enabled = true;
+    assert!(matches!(
+        evaluate_task_readiness(&task, &state, now),
+        TaskReadiness::Blocked(_)
+    ));
+    task.config.project_id = Some("team".into());
+    for chapter in [None, Some(0), Some(311), Some(9000)] {
+        task.config.chapter_id = chapter;
+        assert!(matches!(
+            evaluate_task_readiness(&task, &state, now),
+            TaskReadiness::Blocked(_)
+        ));
+    }
+    task.config.chapter_id = Some(108);
+    task.config.ap_reserve = 5;
+    task.story_next_ap = Some(15);
+    assert_eq!(
+        evaluate_task_readiness(&task, &state, now),
+        TaskReadiness::NeedsHudRefresh
+    );
+    state.tasks[0].next_run_at = Some(now + 3600);
+    state.tasks[2] = task;
+    state.tasks[2].manual_run_requested = true;
+    assert_eq!(
+        pick_next_decision(&state, now, None),
+        SchedulerDecision::RunNow {
+            task_id: state.tasks[0].id.clone(),
+            manual: false,
+        }
+    );
+    state.tasks[2].manual_run_requested = false;
+    state.tasks[3].enabled = true;
+    state.tasks[3].config.project_id = Some("farm".into());
+    state.tasks[3].config.quest_id = Some(1);
+    state.tasks[4].enabled = true;
+    state.tasks[4].config.project_id = Some("clean".into());
+    state.tasks[4].config.chapter_id = Some(9135);
+    state.tasks[5].enabled = true;
+    state.hud = Some(make_hud(now, 50, 144, Some(0)));
+    let run = |id: &str| SchedulerDecision::RunNow {
+        task_id: id.into(),
+        manual: false,
+    };
+    assert_eq!(
+        pick_next_decision(&state, now, None),
+        run("main_story_push")
+    );
+    state.hud = Some(make_hud(now, 16, 144, Some(0)));
+    assert!(
+        matches!(evaluate_task_readiness(&state.tasks[2], &state, now + 390),
+        TaskReadiness::WaitUntil { wake_at, .. } if wake_at == now + 1200)
+    );
+    assert_eq!(
+        pick_next_decision(&state, now, None),
+        run("zero_ap_chapter_clear")
+    );
+    state.tasks[4].next_run_at = Some(now + 2000);
+    assert_eq!(
+        pick_next_decision(&state, now, None),
+        run("daily_friend_summon")
+    );
+    assert_eq!(
+        evaluate_task_readiness(&state.tasks[2], &state, now + 1200),
+        TaskReadiness::NeedsHudRefresh
+    );
+}
+
+#[test]
+fn p25_waiting_workflow_identity_and_defer_are_independent_of_p40_and_breakers() {
+    use crate::commands::automation::{ChapterClearWorkflow, ChapterClearStage};
+    use super::runtime::{bound_story_push, map_chapter_clear_pause_outcome};
+    let mut state = SchedulerState::default();
+    let now = 1_796_700_000;
+    let mut wf: ChapterClearWorkflow = serde_json::from_value(serde_json::json!({
+        "mode":"storyPush", "id":"bound", "chapterId":108, "chapterName":"终局",
+        "stage":"waitingAp", "projectId":"team", "allowNaturalAp":true, "quests":[],
+        "waitingAp":{"neededAp":15,"observedAp":10,"wakeAt":now+1500,"reason":"等体力"},
+        "currentQuestId":null,"completedQuests":0,"skippedQuests":0,"totalQuests":0,"battleRuns":0,"message":"等体力"
+    })).unwrap();
+    let task = &mut state.tasks[2];
+    task.active_workflow_id = Some("bound".into());
+    task.config.project_id = Some("team".into());
+    task.config.chapter_id = Some(108);
+    task.consecutive_failures = 2;
+    assert!(bound_story_push(task, &wf));
+    for field in ["id", "chapterId", "projectId", "mode"] {
+        let mut wrong = serde_json::to_value(&wf).unwrap();
+        wrong[field] = match field {
+            "mode" => "storyChapter".into(),
+            "chapterId" => 107.into(),
+            _ => "other".into(),
+        };
+        assert!(!bound_story_push(
+            task,
+            &serde_json::from_value(wrong).unwrap()
+        ));
+    }
+    assert!(!bound_story_push(&state.tasks[4], &wf));
+    let outcome = map_chapter_clear_pause_outcome(&wf, now);
+    assert!(matches!(outcome, TaskOutcome::Deferred { wake_at, .. } if wake_at == now+1500));
+    apply_task_outcome(&mut state, "main_story_push", outcome, now);
+    assert_eq!(state.tasks[2].consecutive_failures, 2);
+    assert_eq!(state.consecutive_global_failures, 0);
+    assert_eq!(state.tasks[2].status, TaskStatus::Waiting);
+    assert_ne!(state.phase, SchedulerPhase::CircuitBroken);
+    wf.stage = ChapterClearStage::Paused;
+    wf.message = "败北，禁止续关".into();
+    assert!(matches!(
+        map_chapter_clear_pause_outcome(&wf, now),
+        TaskOutcome::FatalSafetyPause { .. }
+    ));
+}

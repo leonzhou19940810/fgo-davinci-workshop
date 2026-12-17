@@ -386,3 +386,193 @@ pub(super) async fn ensure_clear_catalog(
 ) -> Result<Option<pack::DataPackStatus>, String> {
     pack::ensure_loaded_guide(app, cache, refresh, 3).await
 }
+
+const LB7_NOTE: &str = "LB7 黄金树海纪行含 132 关禁续关，涉及特殊远征与昼夜机制，仅支持手动推进";
+
+fn story_era(id: u32) -> Option<MainStoryEra> {
+    match id {
+        100..=108 => Some(MainStoryEra::Part1),
+        201..=204 => Some(MainStoryEra::Part15),
+        300..=311 => Some(MainStoryEra::Part2),
+        400..=405 => Some(MainStoryEra::OrdealCall),
+        _ => None,
+    }
+}
+
+pub(crate) fn validate_story_push_chapter(id: u32) -> Result<(), String> {
+    match id {
+        311 => Err(LB7_NOTE.into()),
+        0 => Ok(()),
+        _ if story_era(id).is_some() => Ok(()),
+        _ => Err("不支持自动推进该主线章节".into()),
+    }
+}
+
+impl Guide {
+    pub(super) fn main_story_chapters(&self) -> Result<MainStoryCatalog, String> {
+        let mut chapters = Vec::new();
+        let ids: std::collections::BTreeSet<_> = self
+            .quests
+            .iter()
+            .filter(|q| story_era(q.chapter_id).is_some() && q.kind == "main")
+            .map(|q| q.chapter_id)
+            .collect();
+        for id in ids {
+            let Some(plan) = self.open_story_plan(id)? else {
+                continue;
+            };
+            chapters.push(MainStorySummary {
+                era: plan.era,
+                id,
+                name: plan.chapter_name,
+                quest_count: plan.quests.len(),
+                total_ap: plan.quests.iter().filter_map(|q| q.ap).sum(),
+                special_count: plan.quests.iter().filter(|q| q.special_quest).count(),
+                route_mode: plan.route_mode,
+                gimmick_note: plan.gimmick_note,
+            });
+        }
+        Ok(MainStoryCatalog {
+            chapters,
+            updated: self.updated,
+            data_pack: None,
+        })
+    }
+
+    pub(super) fn main_story_plan(&self, id: u32) -> Result<MainStoryPlan, String> {
+        self.open_story_plan(id)?
+            .ok_or_else(|| "未找到当前开放的主线剧情关，请刷新目录".into())
+    }
+
+    fn open_story_plan(&self, id: u32) -> Result<Option<MainStoryPlan>, String> {
+        let era = story_era(id).ok_or("该章节不在主线推进目录内")?;
+        let now = chrono::Utc::now().timestamp();
+        let rows: Vec<_> = self
+            .quests
+            .iter()
+            .filter(|q| {
+                q.chapter_id == id
+                    && q.kind == "main"
+                    && q.ap.is_some_and(|ap| ap < 999)
+                    && q.opened_at <= now
+                    && (q.closed_at <= 0 || now < q.closed_at)
+                    && !q.clear_dependencies.contains(&q.id)
+            })
+            .collect();
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
+        let map = self.map_for_quest(first.id);
+        let chapter_name = chapter_display_name(id, &first.war, map.map(|m| m.long_name.as_str()));
+        let (route_mode, note) = match id {
+            311 => (MainStoryRouteMode::ManualOnly, LB7_NOTE),
+            108 => (
+                MainStoryRouteMode::SingleMap,
+                "终局特异点含魔神柱与盖提亚高难战，请提前确认专用队伍",
+            ),
+            _ if map.is_none_or(|m| m.width == 0 && m.height == 0) => (
+                MainStoryRouteMode::ListOnly,
+                "列表章节，请在对应剧情列表核对节次",
+            ),
+            _ => (
+                MainStoryRouteMode::SingleMap,
+                "按目录地点寻路，无法确认时请手动打开目标列表",
+            ),
+        };
+        let dependencies = rows
+            .iter()
+            .map(|q| (q.id, q.clear_dependencies.as_slice()))
+            .collect();
+        let costs: HashMap<_, _> = rows.iter().map(|q| (q.id, q.ap)).collect();
+        let quests = rows
+            .into_iter()
+            .map(|q| ChapterClearQuest {
+                quest_id: q.id,
+                clear_dependencies: q
+                    .clear_dependencies
+                    .iter()
+                    .copied()
+                    .filter(|d| costs.contains_key(d))
+                    .collect(),
+                name: q.name.clone(),
+                spot: q.spot.clone(),
+                phase_count: q.phase_count,
+                reward_count: q.reward_count,
+                recommend_lv: q.recommend_lv,
+                no_battle: q.no_battle,
+                no_continue: q.no_continue,
+                battle_intel: q.battle_intel.clone(),
+            })
+            .collect();
+        let quests = sort_quests_by_dependencies(quests, &dependencies)?
+            .into_iter()
+            .map(|quest| MainStoryQuest {
+                ap: costs[&quest.quest_id],
+                special_quest: crate::commands::automation::is_special_story_quest_entry(&quest),
+                manual_only: route_mode == MainStoryRouteMode::ManualOnly,
+                quest,
+            })
+            .collect();
+        Ok(Some(MainStoryPlan {
+            chapter_id: id,
+            chapter_name,
+            era,
+            route_mode,
+            gimmick_note: note.into(),
+            quests,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod main_story_tests {
+    use super::*;
+
+    #[test]
+    fn bundled_story_catalog_matches_approved_eras_and_open_dependency_order() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/data-pack");
+        let (guide, _) = pack::verify_and_decode_pack(&dir).unwrap();
+        let catalog = guide.main_story_chapters().unwrap();
+        let expected: Vec<_> = (100..=108)
+            .chain(201..=204)
+            .chain(300..=311)
+            .chain(400..=405)
+            .collect();
+        assert_eq!(
+            catalog.chapters.iter().map(|s| s.id).collect::<Vec<_>>(),
+            expected
+        );
+        for summary in catalog.chapters {
+            let plan = guide.main_story_plan(summary.id).unwrap();
+            assert_eq!(summary.quest_count, plan.quests.len());
+            let mut seen = std::collections::HashSet::new();
+            for entry in &plan.quests {
+                assert!(entry.ap.is_some_and(|ap| ap < 999));
+                assert_eq!(entry.manual_only, summary.id == 311);
+                assert!(entry
+                    .quest
+                    .clear_dependencies
+                    .iter()
+                    .all(|d| seen.contains(d)));
+                assert!(seen.insert(entry.quest.quest_id));
+                assert!(guide
+                    .quests
+                    .iter()
+                    .any(|q| q.id == entry.quest.quest_id && q.kind == "main"));
+            }
+            if summary.id == 108 {
+                assert!(summary.gimmick_note.contains("盖提亚"));
+            }
+            if summary.id == 311 {
+                assert_eq!(summary.route_mode, MainStoryRouteMode::ManualOnly);
+                assert!(summary.gimmick_note.contains("132"));
+                assert!(validate_story_push_chapter(311).is_err());
+            } else {
+                validate_story_push_chapter(summary.id).unwrap();
+            }
+        }
+        assert!(validate_story_push_chapter(0).is_ok());
+        assert!(guide.main_story_plan(9135).is_err());
+        assert!(guide.main_interlude_plan(100).is_err());
+    }
+}

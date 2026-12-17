@@ -20,6 +20,7 @@ const EMPTY: CnActiveWorkflows = {
 };
 
 const CHAPTER_STAGE_LABELS: Record<ChapterClearStage, string> = {
+  waitingAp: "等待自然回体",
   scanning: "核对首通状态",
   entering: "进入关卡",
   battling: "战斗中",
@@ -30,6 +31,7 @@ const CHAPTER_STAGE_LABELS: Record<ChapterClearStage, string> = {
   interrupted: "等待恢复",
 };
 const STORY_CHAPTER_STAGE_LABELS: Record<ChapterClearStage, string> = {
+  waitingAp: "等待自然回体",
   scanning: "自动寻路核对",
   entering: "推进剧情",
   battling: "战斗中",

@@ -9,9 +9,14 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_saved(
     let chapter_id = plan.chapter_id;
     let chapter_name = plan.chapter_name.clone();
     Saved {
+        waiting_story: None,
+        story_ap_balance: None,
+        story_phase_ap: None,
         bond_rotation: None,
         pending_bond_observations: Vec::new(),
         workflow: ChapterClearWorkflow {
+            ap_policy: Default::default(),
+            waiting_ap: None,
             bond_rotation: None,
             allow_natural_ap: false,
             id: uuid::Uuid::new_v4().to_string(),
@@ -24,6 +29,8 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_saved(
                 .quests
                 .into_iter()
                 .map(|q| ChapterClearQuestProgress {
+                    catalog_ap: None,
+                    special_reason: None,
                     clear_dependencies: q.clear_dependencies,
                     quest_id: q.quest_id,
                     chapter_id,
@@ -96,6 +103,8 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_free_queue_saved(
         for q in plan.quests {
             let pre_skipped = !ignore_ledger && claimed_ledger.contains(&q.quest_id);
             quests.push(ChapterClearQuestProgress {
+                catalog_ap: None,
+                special_reason: None,
                 clear_dependencies: q.clear_dependencies,
                 quest_id: q.quest_id,
                 chapter_id: cid,
@@ -124,6 +133,8 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_free_queue_saved(
         return Err("所选章节没有可清理的自由关卡".into());
     }
     let mut workflow = ChapterClearWorkflow {
+        ap_policy: Default::default(),
+        waiting_ap: None,
         bond_rotation: None,
         allow_natural_ap: false,
         id: uuid::Uuid::new_v4().to_string(),
@@ -151,6 +162,9 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_free_queue_saved(
     };
     refresh_counts(&mut workflow);
     Ok(Saved {
+        waiting_story: None,
+        story_ap_balance: None,
+        story_phase_ap: None,
         bond_rotation: None,
         pending_bond_observations: Vec::new(),
         workflow,
@@ -182,9 +196,14 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_list_saved(
     serial: Option<String>,
 ) -> Saved {
     Saved {
+        waiting_story: None,
+        story_ap_balance: None,
+        story_phase_ap: None,
         bond_rotation: None,
         pending_bond_observations: Vec::new(),
         workflow: ChapterClearWorkflow {
+            ap_policy: Default::default(),
+            waiting_ap: None,
             bond_rotation: None,
             allow_natural_ap: false,
             id: uuid::Uuid::new_v4().to_string(),
@@ -248,17 +267,47 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_chapter_saved
     if plan.quests.is_empty() {
         return Err("该主线物语清单为空，请刷新目录".into());
     }
+    new_story_queue(
+        config,
+        ChapterClearPlan {
+            chapter_id: plan.chapter_id,
+            chapter_name: plan.chapter_name,
+            quests: plan.quests,
+        },
+        start_from_quest_id,
+        serial,
+        quest_team_overrides,
+        team_names,
+        None,
+    )
+}
+
+pub(in crate::commands::automation::cn_chapter_clear) fn new_story_queue(
+    config: RunConfig,
+    plan: ChapterClearPlan,
+    start_from_quest_id: Option<u32>,
+    serial: Option<String>,
+    quest_team_overrides: BTreeMap<u32, String>,
+    team_names: &BTreeMap<String, String>,
+    costs: Option<&BTreeMap<u32, Option<u32>>>,
+) -> Result<Saved, String> {
     let start_idx = match start_from_quest_id {
         Some(target) => plan
             .quests
             .iter()
             .position(|q| q.quest_id == target)
-            .ok_or("所选起始节次不在该主线物语清单中")?,
+            .ok_or(if costs.is_some() {
+                "所选起始节次不在该章主线清单中"
+            } else {
+                "所选起始节次不在该主线物语清单中"
+            })?,
         None => 0,
     };
     let chapter_id = plan.chapter_id;
     let chapter_name = plan.chapter_name.clone();
     let mut workflow = ChapterClearWorkflow {
+        ap_policy: Default::default(),
+        waiting_ap: None,
         bond_rotation: None,
         allow_natural_ap: false,
         id: uuid::Uuid::new_v4().to_string(),
@@ -282,6 +331,24 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_chapter_saved
                     }
                 });
                 ChapterClearQuestProgress {
+                    catalog_ap: costs.and_then(|m| m.get(&q.quest_id).copied().flatten()),
+                    special_reason: (costs.is_some() && special).then(|| {
+                        let mut reasons = q
+                            .battle_intel
+                            .as_ref()
+                            .map(|i| i.special_reasons.clone())
+                            .unwrap_or_default();
+                        if q.no_continue {
+                            reasons.push("禁续关".into());
+                        }
+                        if let Some(lv) = q.recommend_lv.filter(|lv| *lv >= 90) {
+                            reasons.push(format!("推荐等级 {lv}"));
+                        }
+                        if reasons.is_empty() {
+                            reasons.push("关卡名称含高难战关键词".into());
+                        }
+                        reasons.join("、")
+                    }),
                     clear_dependencies: q.clear_dependencies,
                     quest_id: q.quest_id,
                     chapter_id,
@@ -328,6 +395,9 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_chapter_saved
     };
     refresh_counts(&mut workflow);
     Ok(Saved {
+        waiting_story: None,
+        story_ap_balance: None,
+        story_phase_ap: None,
         bond_rotation: None,
         pending_bond_observations: Vec::new(),
         workflow,

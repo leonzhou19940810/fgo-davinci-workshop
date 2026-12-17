@@ -1,13 +1,14 @@
-//! Pure decision engine and workflow loop for CN 0 AP story / Main Interlude clearing.
+//! CN Main Interlude (zero AP) and main story (natural AP) workflow.
 //!
 //! Operates directly on the currently open quest list in BlueStacks:
 //! 1. Scans visible story rows (skipping Free Quests and cleared rows).
-//! 2. Re-verifies AP == 0 and no formation restriction before every single tap.
+//! 2. Re-verifies the mode-specific AP ceiling and item price before every entry.
 //! 3. Drives each phase through start-confirm, story skip, optional single battle,
 //!    post-battle story skip, and completion notices back to the quest list.
 //! 4. Verifies live progress advancement after every phase; immediately pauses on
-//!    non-0 AP, formation restrictions, defeat/revive prompts, APRecovery, or unknown screens.
+//!    unsafe costs, defeat/revive prompts or unknown screens. StoryPush can wait for natural AP.
 
+use super::{ChapterClearMode, StoryApPolicy, WaitingApStatus};
 use super::workflow::{pause, single_story_battle_config, BattleOutcome};
 use super::{
     is_non_story_activity_title, is_special_story_quest, ChapterClearQuestProgress,
@@ -58,7 +59,11 @@ pub(super) enum StoryListDecision {
     Pause(String),
 }
 
-pub(super) fn validate_story_row_eligible(row: &StoryQuestRow) -> Result<(), String> {
+pub(super) fn validate_story_row_eligible(
+    row: &StoryQuestRow,
+    policy: StoryApPolicy,
+    catalog_ap: Option<u32>,
+) -> Result<(), String> {
     let label = display_title(row);
     // An AP discount does not waive an event currency price.
     if row.item_cost {
@@ -80,6 +85,21 @@ pub(super) fn validate_story_row_eligible(row: &StoryQuestRow) -> Result<(), Str
     }
     match row.ap {
         Some(0) => {}
+        Some(ap) if matches!(policy, StoryApPolicy::NaturalAp { .. }) => {
+            let ceiling = catalog_ap.filter(|&cost| cost < 999).unwrap_or(40);
+            let ceiling = match policy {
+                StoryApPolicy::NaturalAp {
+                    max_ap_per_phase: Some(limit),
+                    ..
+                } => ceiling.min(limit),
+                _ => ceiling,
+            };
+            if ap > ceiling {
+                return Err(format!(
+                    "「{label}」实测 {ap} AP 超过预期上限 {ceiling} AP，已安全暂停，请核对关卡"
+                ));
+            }
+        }
         Some(ap) => {
             return Err(format!(
                 "关卡「{label}」当前消耗 {ap} AP，已安全暂停；仅推进 0 AP 剧情关卡"
@@ -102,6 +122,19 @@ pub(super) fn validate_story_row_eligible(row: &StoryQuestRow) -> Result<(), Str
             "未能读清关卡「{label}」的剩余阶段数，请核对画面后重试"
         )),
     }
+}
+
+pub(super) fn blocked_story_push_view(view: &StoryQuestListView) -> bool {
+    let header = canonical_title(&view.chapter_header).to_ascii_lowercase();
+    view.map_action.is_some()
+        || !view.point_gate_text.is_empty()
+        || view
+            .rows
+            .iter()
+            .any(|r| is_non_story_activity_title(&r.title))
+        || ["黄金树海", "米克特兰", "米克特朗", "lostbeltno7", "lb7"]
+            .iter()
+            .any(|kw| header.contains(kw))
 }
 
 pub(super) fn is_non_story_activity_screen(view: &StoryQuestListView) -> bool {
@@ -207,6 +240,15 @@ pub(super) fn select_next_story_row(
     active_title: Option<&str>,
     visited_scrolls: &[Vec<(String, i32)>],
 ) -> StoryListDecision {
+    select_story_row_with_policy(view, active_title, visited_scrolls, StoryApPolicy::ZeroOnly)
+}
+
+fn select_story_row_with_policy(
+    view: &StoryQuestListView,
+    active_title: Option<&str>,
+    visited_scrolls: &[Vec<(String, i32)>],
+    policy: StoryApPolicy,
+) -> StoryListDecision {
     let candidates = view.rows.iter().filter(|r| {
         !r.is_free_quest && (!r.locked || r.item_cost) && r.cleared != Some(true)
     });
@@ -218,12 +260,13 @@ pub(super) fn select_next_story_row(
     let picked = candidates
         .filter(|r| {
             (pending_item.is_none() && gate.is_none())
-                || (!is_non_story_activity_title(&r.title) && validate_story_row_eligible(r).is_ok())
+                || (!is_non_story_activity_title(&r.title)
+                    && validate_story_row_eligible(r, policy, None).is_ok())
         })
         .min_by_key(|r| !active.is_some_and(|title| story_titles_fuzzy_same(&r.title, title)))
         .or(pending_item);
     if let Some(row) = picked {
-        return match validate_story_row_eligible(row) {
+        return match validate_story_row_eligible(row, policy, None) {
             Ok(()) => StoryListDecision::Enter(row.clone()),
             Err(reason) => StoryListDecision::Pause(reason),
         };
@@ -235,7 +278,12 @@ pub(super) fn select_next_story_row(
     let sig = scroll_signature(view);
     if view.rows.is_empty() && visited_scrolls.is_empty() {
         return StoryListDecision::Pause(
-            "当前画面未识别到剧情关卡列表，请先在游戏内打开主线物语的章节或地点列表后继续".into(),
+            if policy == StoryApPolicy::ZeroOnly {
+                "当前画面未识别到剧情关卡列表，请先在游戏内打开主线物语的章节或地点列表后继续"
+            } else {
+                "未能核实当前地图的下一关，请打开主线地点列表后继续"
+            }
+            .into(),
         );
     }
     if view.at_bottom || visited_scrolls.len() >= 10 || visited_scrolls.contains(&sig) {
@@ -329,6 +377,8 @@ pub(super) fn find_matching_story_row<'a>(
 pub(super) fn verify_story_progress_advanced(
     before: &StoryQuestRow,
     after: &StoryQuestListView,
+    policy: StoryApPolicy,
+    catalog_ap: Option<u32>,
 ) -> Result<bool, String> {
     // A modal can hide the card. Its disappearance in that frame does not
     // prove the previous quest was completed.
@@ -354,9 +404,20 @@ pub(super) fn verify_story_progress_advanced(
         return Ok(true);
     }
     if row.item_cost {
-        validate_story_row_eligible(row)?;
+        validate_story_row_eligible(row, StoryApPolicy::ZeroOnly, None)?;
     }
     if row.ap != before.ap {
+        // A zero-cost story phase may unlock a paid battle under the same title.
+        if policy != StoryApPolicy::ZeroOnly
+            && before.total == row.total
+            && before
+                .progress
+                .zip(row.progress)
+                .is_some_and(|(prev, curr)| curr > prev)
+        {
+            validate_story_row_eligible(row, policy, catalog_ap)?;
+            return Ok(false);
+        }
         // For adjacent ordinary same-title quests with different AP, the
         // previous one can be complete only if it was on its final phase.
         if before
@@ -408,6 +469,7 @@ pub(super) enum StoryPhaseAction {
 
 #[derive(Default, Clone, Debug)]
 pub(super) struct StoryPhaseRoute {
+    ap_recovery_seen: bool,
     start_confirm_taps: u8,
     story_seen: bool,
     battle_started: bool,
@@ -505,6 +567,7 @@ impl StoryPhaseRoute {
             );
         }
         if obs.screen == Screen::APRecovery {
+            self.ap_recovery_seen = true;
             return StoryPhaseAction::Pause(
                 "出现 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石".into(),
             );
@@ -709,6 +772,8 @@ fn upsert_story_quest_progress(
     }
     let special_quest = is_special_story_quest(&title, false, false, None);
     saved.workflow.quests.push(ChapterClearQuestProgress {
+        catalog_ap: None,
+        special_reason: None,
         clear_dependencies: Vec::new(),
         quest_id: key,
         chapter_id: saved.workflow.chapter_id,
@@ -724,6 +789,69 @@ fn upsert_story_quest_progress(
         assigned_team_name: None,
     });
     saved.workflow.quests.len() - 1
+}
+
+impl Saved {
+    pub(super) fn wait_for_ap(&mut self, observed: Option<u32>) {
+        let cost = self
+            .story_phase_ap
+            .or_else(|| self.workflow.next_story_ap())
+            .unwrap_or(40);
+        let reserve = match self.workflow.story_policy() {
+            StoryApPolicy::NaturalAp { reserve, .. } => reserve,
+            _ => 0,
+        };
+        let missing = observed.map_or(cost, |ap| cost.saturating_add(reserve).saturating_sub(ap));
+        let reason = format!("自然体不足，本阶段需要 {cost} AP，保留 {reserve} AP。等待自然恢复，或手动点「重新核对并继续」");
+        pause(self, reason.clone());
+        self.workflow.stage = ChapterClearStage::WaitingAp;
+        self.workflow.waiting_ap = Some(WaitingApStatus {
+            needed_ap: cost,
+            observed_ap: observed,
+            wake_at: Some(chrono::Utc::now().timestamp() + i64::from(missing) * 300),
+            reason,
+        });
+    }
+
+    // Reserve against the verified phase price once, never per battle in a multi-fight phase.
+    fn prepare_story_entry(&mut self, row: &StoryQuestRow) -> bool {
+        if self.workflow.story_policy() == StoryApPolicy::ZeroOnly {
+            return true;
+        }
+        self.story_phase_ap = None;
+        row.ap
+            .is_some_and(|actual| self.reprice_story_entry(actual))
+    }
+
+    // A discount can change between the scan and the final pre-tap frame.
+    // Replace the provisional debit instead of charging the same phase twice.
+    pub(super) fn reprice_story_entry(&mut self, actual: u32) -> bool {
+        let StoryApPolicy::NaturalAp { reserve, .. } = self.workflow.story_policy() else {
+            return actual == 0;
+        };
+        let previous = self.story_phase_ap.replace(actual).unwrap_or_default();
+        if let Some(balance) = self.story_ap_balance {
+            let available = balance.saturating_add(previous);
+            if actual > available.saturating_sub(reserve) {
+                self.story_ap_balance = Some(available);
+                self.wait_for_ap(Some(available));
+                return false;
+            }
+            self.story_ap_balance = Some(available - actual);
+        }
+        true
+    }
+
+    fn story_segment_pause(&mut self, route: &StoryPhaseRoute, reason: String) {
+        if self.workflow.stage == ChapterClearStage::WaitingAp {
+            return;
+        }
+        if route.ap_recovery_seen && self.workflow.mode == ChapterClearMode::StoryPush {
+            self.wait_for_ap(None);
+        } else {
+            pause(self, reason);
+        }
+    }
 }
 
 pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), String> {
@@ -773,7 +901,13 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
     loop {
         let mut saved = port.read()?;
         saved.workflow.stage = ChapterClearStage::Scanning;
-        saved.workflow.message = "正在扫描当前画面的 0 AP 剧情关卡".into();
+        let push = saved.workflow.mode == ChapterClearMode::StoryPush;
+        saved.workflow.message = if push {
+            "正在扫描当前地图的主线剧情关卡"
+        } else {
+            "正在扫描当前画面的 0 AP 剧情关卡"
+        }
+        .into();
         port.save(saved)?;
 
         let view = match prefetched_view.take() {
@@ -783,7 +917,23 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
         first_scan = false;
         saved = port.read()?;
 
-        let decision = select_next_story_row(&view, active_title.as_deref(), &visited_scrolls);
+        if push && blocked_story_push_view(&view) {
+            pause(
+                &mut saved,
+                "当前地图涉及机关、非主线关卡或 LB7，请手动核对后继续".into(),
+            );
+            return port.save(saved);
+        }
+        let decision = if push {
+            select_story_row_with_policy(
+                &view,
+                active_title.as_deref(),
+                &visited_scrolls,
+                saved.workflow.story_policy(),
+            )
+        } else {
+            select_next_story_row(&view, active_title.as_deref(), &visited_scrolls)
+        };
         if view.map_action.is_some()
             && (!matches!(decision, StoryListDecision::Enter(_))
                 || view.map_action.as_ref().is_some_and(|a| {
@@ -815,7 +965,7 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
             let has_battle = after
                 .rows
                 .iter()
-                .any(|r| validate_story_row_eligible(r).is_ok());
+                .any(|r| validate_story_row_eligible(r, StoryApPolicy::ZeroOnly, None).is_ok());
             if next.kind == StoryMapKind::SonarCell
                 && !has_battle
                 && after.map_action.is_none()
@@ -875,9 +1025,12 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                     active_title = None;
                     saved.workflow.chapter_id = 0;
                     saved.workflow.stage = ChapterClearStage::Scanning;
-                    saved.workflow.message =
+                    saved.workflow.message = if push {
+                        "当前列表已无待推剧情关，正在寻找当前地图的「下一个」指引"
+                    } else {
                         "当前列表已无待推剧情关，正在自动寻找地图「下一个」指引或下一章主线物语…"
-                            .into();
+                    }
+                    .into();
                     port.save(saved)?;
                     if let Some(relocated) = port.auto_locate_story_list().await? {
                         prefetched_view = Some(relocated);
@@ -887,7 +1040,9 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                 }
                 saved.workflow.stage = ChapterClearStage::Completed;
                 saved.workflow.current_quest_id = None;
-                saved.workflow.message = if saved.workflow.quests.is_empty() {
+                saved.workflow.message = if push {
+                    "当前地图未发现更多可推进的主线关卡".into()
+                } else if saved.workflow.quests.is_empty() {
                     "当前没有可推进的未通关主线物语 0 AP 剧情关卡".into()
                 } else {
                     "主线物语可推进的 0 AP 剧情关卡已全部完成".into()
@@ -912,16 +1067,19 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                     active_title = None;
                     saved.workflow.chapter_id = 0;
                     saved.workflow.stage = ChapterClearStage::Scanning;
-                    saved.workflow.message =
+                    saved.workflow.message = if push {
+                        "正在核对当前主线地图的「下一个」指引"
+                    } else {
                         "当前处于地图或非列表页，正在自动点「下一个」指引或进入「主线物语」…"
-                            .into();
+                    }
+                    .into();
                     port.save(saved)?;
                     if let Some(relocated) = port.auto_locate_story_list().await? {
                         prefetched_view = Some(relocated);
                         continue;
                     }
                     saved = port.read()?;
-                    if !saved.workflow.quests.is_empty() {
+                    if !push && !saved.workflow.quests.is_empty() {
                         saved.workflow.stage = ChapterClearStage::Completed;
                         saved.workflow.current_quest_id = None;
                         saved.workflow.message = "主线物语可推进的 0 AP 剧情关卡已全部完成".into();
@@ -975,11 +1133,16 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                     &mut saved,
                     &row,
                     ChapterClearQuestStatus::Running,
-                    format!("核对 0 AP 后进入（{}）", row.evidence),
+                    format!(
+                        "核对 {} AP 后进入（{}）",
+                        row.ap.unwrap_or_default(),
+                        row.evidence
+                    ),
                 );
                 saved.workflow.current_quest_id = Some(saved.workflow.quests[idx].quest_id);
                 saved.workflow.stage = ChapterClearStage::Entering;
-                saved.workflow.message = format!("进入「{label}」的 0 AP 剧情阶段");
+                if !saved.prepare_story_entry(&row) { return port.save(saved); }
+                saved.workflow.message = format!("进入「{label}」的 {} AP 剧情阶段", row.ap.unwrap_or_default());
                 let visible_titles: Vec<&str> = view.rows.iter().map(|r| r.title.as_str()).collect();
                 let allow_verified_free_support =
                     crate::runner::story_list_verifies_free_prebattle_support(
@@ -1003,7 +1166,7 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                         PhaseSegmentOutcome::Settled(after_view) => break after_view,
                         PhaseSegmentOutcome::Paused(reason) => {
                             let mut saved = port.read()?;
-                            pause(&mut saved, reason);
+                            saved.story_segment_pause(&route, reason);
                             return port.save(saved);
                         }
                         PhaseSegmentOutcome::HandOffBattle { direct_battle } => {
@@ -1027,7 +1190,7 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                             };
                             saved.workflow.quests[idx].message = "本阶段战斗中".into();
                             let mut config = single_story_battle_config(&saved.config, support_only);
-                            config.skip_team_verification = saved.skip_team_verification;
+                            config.skip_team_verification = !push && saved.skip_team_verification;
                             config.story_free_prebattle_support = allow_verified_free_support;
                             port.save(saved)?;
 
@@ -1082,7 +1245,12 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                 port.save(saved)?;
 
                 saved = port.read()?;
-                match verify_story_progress_advanced(&row, &after) {
+                match verify_story_progress_advanced(
+                    &row,
+                    &after,
+                    saved.workflow.story_policy(),
+                    None,
+                ) {
                     Ok(quest_completed) => {
                         explored.clear();
                         relocations_since_progress = 0;
@@ -1238,10 +1406,19 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
         let Some(idx) = saved.workflow.quests.iter().position(|q| !q.status.done()) else {
             saved.workflow.stage = ChapterClearStage::Completed;
             saved.workflow.current_quest_id = None;
-            saved.workflow.message = "本章主线物语队列已完成（已通关或跳过的节次已略过）".into();
+            saved.workflow.message = if saved.workflow.mode == ChapterClearMode::StoryPush {
+                "本章主线剧情队列已完成"
+            } else {
+                "本章主线物语队列已完成（已通关或跳过的节次已略过）"
+            }
+            .into();
             return port.save(saved);
         };
 
+        let push = saved.workflow.mode == ChapterClearMode::StoryPush;
+        let policy = saved.workflow.story_policy();
+        let catalog_ap = saved.workflow.quests[idx].catalog_ap;
+        saved.story_phase_ap = None;
         let quest_id = saved.workflow.quests[idx].quest_id;
         let target_title = saved.workflow.quests[idx].title.clone();
         let target_spot = saved.workflow.quests[idx].spot.clone();
@@ -1292,9 +1469,15 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
             if let Some(row) = find_story_row_for_catalog_title(&view.rows, &target_title, &other_titles) {
                 break Some(row.clone());
             }
-            if view_shows_later_quest(&view.rows, &later_titles, &non_later_titles) {
-                saw_later_quest = true;
-            }
+            saw_later_quest |= if push {
+                later_titles.iter().any(|title| {
+                    !non_later_titles.contains(title)
+                        && find_story_row_for_catalog_title(&view.rows, title, &non_later_titles)
+                            .is_some_and(|r| !r.locked && r.cleared == Some(false))
+                })
+            } else {
+                view_shows_later_quest(&view.rows, &later_titles, &non_later_titles)
+            };
             let sig = scroll_signature(&view);
             if view.at_bottom || visited_scrolls.len() >= 10 || visited_scrolls.contains(&sig) {
                 break None;
@@ -1338,38 +1521,53 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
         let mut quest_battles: u32 = 0;
         {
             let mut saved = port.read()?;
-            if saved
-                .quest_team_overrides
-                .get(&quest_id)
-                .is_some_and(|v| v == SPECIAL_QUEST_PAUSE_TOKEN)
+            let assignment = saved.quest_team_overrides.get(&quest_id);
+            let special =
+                push && saved.pause_on_special_quests && saved.workflow.quests[idx].special_quest;
+            if (assignment.is_some_and(|v| v == SPECIAL_QUEST_PAUSE_TOKEN)
+                || (special && assignment.is_none()))
                 && !saved.confirmed_special_quests.contains(&quest_id)
             {
                 saved.pending_special_quest_id = Some(quest_id);
-                pause(
-                    &mut saved,
-                    format!(
-                        "即将进入特殊关卡「{target_title}」，已按设置暂停；请确认或切换专用队伍后点「重新核对并继续」"
-                    ),
-                );
+                let reason = saved.workflow.quests[idx]
+                    .special_reason
+                    .as_deref()
+                    .unwrap_or("按设置暂停");
+                let message = if push {
+                    format!("高难关卡「{target_title}」（{reason}），请手动通关或切换专用队伍后点「重新核对并继续」")
+                } else {
+                    format!("即将进入特殊关卡「{target_title}」，已按设置暂停；请确认或切换专用队伍后点「重新核对并继续」")
+                };
+                pause(&mut saved, message);
                 return port.save(saved);
             }
         }
         loop {
-            if let Err(reason) = validate_story_row_eligible(&active_row) {
+            if let Err(reason) = validate_story_row_eligible(&active_row, policy, catalog_ap) {
                 let mut saved = port.read()?;
                 pause(&mut saved, reason);
                 return port.save(saved);
             }
 
             let mut saved = port.read()?;
+            if !saved.prepare_story_entry(&active_row) {
+                return port.save(saved);
+            }
             let remaining = active_row
                 .progress
                 .zip(active_row.total)
                 .and_then(|(p, t)| (p <= t).then_some(t - p));
             saved.workflow.stage = ChapterClearStage::Entering;
             saved.workflow.quests[idx].observed_remaining = remaining;
-            saved.workflow.quests[idx].message = format!("核对 0 AP 后进入（{}）", active_row.evidence);
-            saved.workflow.message = format!("进入「{target_title}」的 0 AP 剧情阶段");
+            saved.workflow.quests[idx].message = format!(
+                "核对 {} AP 后进入（{}）",
+                active_row.ap.unwrap_or_default(),
+                active_row.evidence
+            );
+            saved.workflow.message = format!(
+                "进入「{target_title}」的 {} AP 剧情阶段",
+                active_row.ap.unwrap_or_default()
+            );
             let allow_verified_free_support =
                 crate::runner::chapter_has_verified_free_prebattle_support(
                     saved.workflow.chapter_id,
@@ -1387,7 +1585,7 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
                     PhaseSegmentOutcome::Settled(after_view) => break after_view,
                     PhaseSegmentOutcome::Paused(reason) => {
                         let mut saved = port.read()?;
-                        pause(&mut saved, reason);
+                        saved.story_segment_pause(&route, reason);
                         return port.save(saved);
                     }
                     PhaseSegmentOutcome::HandOffBattle { direct_battle } => {
@@ -1401,10 +1599,11 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
                             .get(&quest_id)
                             .filter(|pid| pid.as_str() != SPECIAL_QUEST_PAUSE_TOKEN)
                             .cloned();
-                        let base_config = match override_pid.as_deref() {
+                        let mut base_config = match override_pid.as_deref() {
                             Some(pid) => port.resolve_project_config(pid)?,
                             None => saved.config.clone(),
                         };
+                        base_config.story_universal_auto = saved.config.story_universal_auto;
                         let assigned_label = saved.workflow.quests[idx].assigned_team_name.clone();
                         saved.workflow.message = if support_only {
                             format!(
@@ -1425,7 +1624,7 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
                         };
                         saved.workflow.quests[idx].message = "本阶段战斗中".into();
                         let mut config = single_story_battle_config(&base_config, support_only);
-                        config.skip_team_verification = saved.skip_team_verification;
+                        config.skip_team_verification = !push && saved.skip_team_verification;
                         config.story_free_prebattle_support = allow_verified_free_support;
                         port.save(saved)?;
 
@@ -1491,7 +1690,7 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
             }
 
             let mut saved = port.read()?;
-            match verify_story_progress_advanced(&active_row, &after) {
+            match verify_story_progress_advanced(&active_row, &after, policy, catalog_ap) {
                 Ok(quest_completed) => {
                     if quest_completed {
                         saved.workflow.quests[idx].status = ChapterClearQuestStatus::Completed;

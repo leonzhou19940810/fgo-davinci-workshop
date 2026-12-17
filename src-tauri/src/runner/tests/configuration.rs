@@ -16,6 +16,7 @@ fn battle_run_progress_serializes_all_recovery_counts() {
         bond_observations: vec![],
         returned_to_map: false,
         reached_settlement: true,
+        ap_recovery_seen: true,
         completed_runs: 15,
         max_runs: Some(30),
         ap_recovery_usage: usage,
@@ -23,6 +24,7 @@ fn battle_run_progress_serializes_all_recovery_counts() {
     .unwrap();
 
     assert!(value.get("reachedSettlement").is_none());
+    assert!(value.get("apRecoverySeen").is_none());
     assert!(value.get("returnedToMap").is_none());
     assert_eq!(value["completedRuns"], 15);
     assert_eq!(value["maxRuns"], 30);
@@ -437,5 +439,75 @@ fn project_run_respects_repeat_modes_and_legacy_repeat_flag() {
         let run = RunConfig::from_project(&normalized);
         assert_eq!(run.repeat_mission, expected_repeat);
         assert_eq!(run.max_mission_runs, None);
+    }
+}
+
+#[test]
+fn story_push_battle_keeps_ap_recovery_evidence_across_frame_changes() {
+    let mut progress = BattleRunProgressEvent::default();
+    progress.observe_battle_screen(Screen::TeamConfirm);
+    assert!(!progress.ap_recovery_seen);
+    progress.observe_battle_screen(Screen::APRecovery);
+    progress.observe_battle_screen(Screen::Unknown);
+    assert!(progress.ap_recovery_seen);
+    assert!(!progress.reached_settlement);
+    assert_eq!(
+        progress.ap_recovery_usage,
+        BattleRunApRecoveryUsage::default()
+    );
+}
+
+#[test]
+fn story_universal_auto_keeps_team_and_support_and_uses_np_first_every_turn() {
+    let mut base: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+    assert!(!base.story_universal_auto);
+    assert!(base.story_auto_scenes().is_none());
+    assert!(!base.story_cast_on_turn(0, false));
+    base.story_universal_auto = true;
+    assert!(
+        !base.story_auto_battle(),
+        "ordinary farming must not use the story switch"
+    );
+    base.story_clear = true;
+    base.support_servant_id = Some(100100);
+    base.support_class_filter = Some("caster".into());
+    base.mystic_code_id = Some(200);
+    base.servant_selections = vec![ServantSlotConfig {
+        slot_index: 0,
+        servant_id: 333,
+        member_id: Some("own".into()),
+    }];
+    assert!(base.story_auto_battle());
+    for turn in 0..6 {
+        assert!(base.story_cast_on_turn(turn, turn > 0));
+    }
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+    let mut runner = Runner::cancel_on_detection(base, &run);
+    runner.scenes = runner.config.story_auto_scenes().unwrap();
+    assert!(!runner.config.story_support_only);
+    assert_eq!(runner.config.support_servant_id, Some(100100));
+    assert_eq!(
+        runner.config.support_class_filter.as_deref(),
+        Some("caster")
+    );
+    assert_eq!(runner.config.mystic_code_id, Some(200));
+    assert_eq!(runner.config.servant_selections[0].servant_id, 333);
+    for wave in &runner.scenes {
+        let turn = &wave.turns[0];
+        assert!(turn.preparation_actions.is_empty() && turn.command_spell_actions.is_empty());
+        assert_eq!(
+            turn.attack_priority
+                .iter()
+                .filter_map(|c| c.card.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                "servant_1_np",
+                "servant_2_np",
+                "servant_3_np",
+                "any_buster",
+                "any_arts",
+                "any_quick"
+            ]
+        );
     }
 }

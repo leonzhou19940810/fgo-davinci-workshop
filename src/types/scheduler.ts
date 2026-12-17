@@ -4,6 +4,7 @@ export type TaskStatus = "idle" | "ready" | "running" | "waiting" | "completed" 
 export type ScheduledTaskKind =
   | "terminalHudCheck"
   | "stormPodClear"
+  | "storyPush"
   | "naturalApFarm"
   | "zeroApChapterClear"
   | "dailyFriendSummon";
@@ -20,6 +21,8 @@ export interface SchedulerTaskConfig {
   chapterClearMode?: string | null;
   ignoreLedger?: boolean;
   startFromQuestId?: number | null;
+  pauseOnSpecialQuests?: boolean | null;
+  storyUniversalAuto?: boolean;
   apCost: number;
   apReserve: number;
   minApToStart: number;

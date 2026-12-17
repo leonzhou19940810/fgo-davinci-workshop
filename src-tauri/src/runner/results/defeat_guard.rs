@@ -292,6 +292,7 @@ impl Runner {
             h: 0.76,
         })?;
         if contains_ap_recovery_prompt(&ocr.fragments) {
+            self.progress.lock_or_recover().ap_recovery_seen = true;
             let message = "检测到 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石";
             self.transition_lifecycle(RunnerLifecycleEvent::Failed {
                 message: message.into(),

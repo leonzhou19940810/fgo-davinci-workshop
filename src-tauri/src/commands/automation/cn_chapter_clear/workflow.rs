@@ -36,6 +36,7 @@ pub(super) fn single_battle_config(config: &RunConfig) -> RunConfig {
     config.chapter_clear = true;
     config.story_clear = false;
     config.story_support_only = false;
+    config.story_universal_auto = false;
     config.story_free_prebattle_support = false;
     // Unattended multi-battle chapter clearing must retry once if a Wave-1
     // intro settle frame or transient emulator touch drops a skill tap.
@@ -44,7 +45,9 @@ pub(super) fn single_battle_config(config: &RunConfig) -> RunConfig {
 }
 
 pub(super) fn single_story_battle_config(config: &RunConfig, support_only: bool) -> RunConfig {
+    let universal = config.story_universal_auto && !support_only;
     let mut config = single_battle_config(config);
+    config.story_universal_auto = universal;
     config.story_clear = true;
     config.story_support_only = support_only;
     if support_only {

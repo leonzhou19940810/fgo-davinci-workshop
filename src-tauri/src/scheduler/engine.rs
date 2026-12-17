@@ -119,7 +119,22 @@ pub(crate) fn evaluate_task_readiness(
     if task.status == TaskStatus::DisabledByBreaker {
         return TaskReadiness::Blocked("任务连续失败已熔断，请检查后重置".into());
     }
-    if task.manual_run_requested {
+    if task.kind == ScheduledTaskKind::StoryPush {
+        if task
+            .config
+            .project_id
+            .as_deref()
+            .is_none_or(|p| p.trim().is_empty())
+        {
+            return TaskReadiness::Blocked("未绑定主线队伍".into());
+        }
+        let Some(chapter) = task.config.chapter_id.filter(|id| *id > 0) else {
+            return TaskReadiness::Blocked("未选择主线章节".into());
+        };
+        if let Err(reason) = crate::commands::quest_guide::validate_story_push_chapter(chapter) {
+            return TaskReadiness::Blocked(reason);
+        }
+    } else if task.manual_run_requested {
         return TaskReadiness::Ready;
     }
     if let Some(next_at) = task.next_run_at {
@@ -127,7 +142,7 @@ pub(crate) fn evaluate_task_readiness(
             return TaskReadiness::WaitUntil {
                 wake_at: next_at,
                 // Keep P50's receipt or inventory warning visible while sleeping.
-                reason: if task.kind == ScheduledTaskKind::DailyFriendSummon
+                reason: if matches!(task.kind, ScheduledTaskKind::DailyFriendSummon | ScheduledTaskKind::StoryPush)
                     && task.status == TaskStatus::Waiting
                     && !task.last_message.is_empty()
                 {
@@ -176,6 +191,31 @@ pub(crate) fn evaluate_task_readiness(
                     wake_at,
                     reason: format!(
                         "自然体 {ap_cur} 不足 {needed_ap} AP，按 5 分钟/点休眠等待回体"
+                    ),
+                };
+            }
+            TaskReadiness::Ready
+        }
+        ScheduledTaskKind::StoryPush => {
+            let Some(hud) = state.hud.as_ref().filter(|h| hud_is_fresh(h, now_ts)) else {
+                return TaskReadiness::NeedsHudRefresh;
+            };
+            let Some((ap, _)) = projected_ap(hud, now_ts) else {
+                return wait_for_reading(hud, "自然体");
+            };
+            let needed = task
+                .story_next_ap
+                .unwrap_or(task.config.ap_cost)
+                .saturating_add(task.config.ap_reserve);
+            // Preserve the partial recovery interval since the last HUD observation.
+            let elapsed = (now_ts - hud.captured_at).max(0);
+            let tick = now_ts - elapsed % SECONDS_PER_AP;
+            if let Some(wake_at) = ap_recovery_ready_at(tick, ap, needed) {
+                return TaskReadiness::WaitUntil {
+                    wake_at,
+                    reason: format!(
+                        "主线自然体 {ap} 不足 {needed} AP（含预留 {}），等待回体",
+                        task.config.ap_reserve
                     ),
                 };
             }
@@ -262,6 +302,22 @@ pub(crate) fn pick_next_decision(
         .iter()
         .find(|t| t.manual_run_requested && t.status != TaskStatus::DisabledByBreaker)
     {
+        if manual.kind == ScheduledTaskKind::StoryPush
+            && !state
+                .hud
+                .as_ref()
+                .is_some_and(|hud| hud_is_fresh(hud, now_ts))
+        {
+            if let Some(hud) = state.tasks.iter().find(|t| {
+                t.kind == ScheduledTaskKind::TerminalHudCheck
+                    && t.status != TaskStatus::DisabledByBreaker
+            }) {
+                return SchedulerDecision::RunNow {
+                    task_id: hud.id.clone(),
+                    manual: false,
+                };
+            }
+        }
         return SchedulerDecision::RunNow {
             task_id: manual.id.clone(),
             manual: true,

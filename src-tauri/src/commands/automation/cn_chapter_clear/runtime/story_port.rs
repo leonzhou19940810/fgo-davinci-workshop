@@ -1,5 +1,6 @@
 use super::super::story_phase::{map_target, verified_map_tap};
 use super::*;
+use super::super::StoryApPolicy;
 use crate::screen::{StoryMapAction, StoryMapKind};
 
 fn read_map_frame(
@@ -28,8 +29,14 @@ fn read_map_frame(
 fn verified_story_tap(
     expected: &StoryQuestRow,
     live: &StoryQuestListView,
-) -> Result<Point, String> {
-    validate_story_row_eligible(expected)?;
+    policy: StoryApPolicy,
+    catalog_ap: Option<u32>,
+) -> Result<(Point, u32), String> {
+    validate_story_row_eligible(expected, policy, catalog_ap)?;
+    if policy != StoryApPolicy::ZeroOnly && super::super::story_phase::blocked_story_push_view(live)
+    {
+        return Err("当前地图涉及机关、非主线关卡或 LB7，未点击剧情关卡".into());
+    }
     if let Some(action) = &live.map_action {
         return Err(format!(
             "地图状态已变化（{}），未点击剧情关卡",
@@ -38,8 +45,13 @@ fn verified_story_tap(
     }
     let fresh = find_matching_story_row(&live.rows, expected)
         .ok_or("当前剧情列表已变化，请重新核对后继续")?;
-    validate_story_row_eligible(fresh)?;
-    Ok(fresh.tap)
+    validate_story_row_eligible(fresh, policy, catalog_ap)?;
+    if policy != StoryApPolicy::ZeroOnly
+        && (fresh.progress != expected.progress || fresh.total != expected.total)
+    {
+        return Err("主线阶段已变化，请重新核对后继续".into());
+    }
+    Ok((fresh.tap, fresh.ap.ok_or("未能核实关卡 AP")?))
 }
 
 // Keep the input outside observe_with_recovery so a tap error cannot replay it.
@@ -50,6 +62,63 @@ fn submit_story_tap(
     match decision {
         Ok(point) => tap(point).map(|()| None),
         Err(reason) => Ok(Some(PhaseSegmentOutcome::Paused(reason))),
+    }
+}
+
+fn recovery_exit(fragments: &[OcrFragment]) -> Option<Point> {
+    let mut exits = fragments.iter().filter_map(|f| {
+        let p = Point::new(f.region.x + f.region.w / 2., f.region.y + f.region.h / 2.);
+        let label = f.text.replace(' ', "");
+        (f.ocr_confidence >= 0.92
+            && matches!(label.as_str(), "关闭" | "取消")
+            && (0.20..=0.58).contains(&p.x)
+            && (0.68..=0.98).contains(&p.y))
+        .then_some(p)
+    });
+    let point = exits.next()?;
+    exits.next().is_none().then_some(point)
+}
+
+impl DevicePort {
+    // Also handles APRecovery observed by the battle runner or at startup.
+    // A missed close is harmless. Never fall back to a coordinate or affirmative action.
+    pub(super) async fn check_ap_recovery(&self) -> Result<bool, String> {
+        use crate::commands::automation::cn_nav::{probe_cn_modal, CnModalDecision, CnDangerKind};
+        self.checked()?;
+        with_cn_menu_linked(
+            self.app.clone(),
+            Some(self.cancel_handle()),
+            |cv, frame, device, cancel| {
+                if !matches!(
+                    probe_cn_modal(cv, frame, None)?,
+                    CnModalDecision::PauseDanger {
+                        kind: CnDangerKind::ApRecovery,
+                        ..
+                    }
+                ) {
+                    return Ok(false);
+                }
+                let area = NormRect {
+                    x: 0.15,
+                    y: 0.66,
+                    w: 0.50,
+                    h: 0.34,
+                };
+                if let Some(exit) = cv
+                    .ocr_region(Some(frame), area)
+                    .ok()
+                    .and_then(|ocr| recovery_exit(&ocr.fragments))
+                {
+                    cancel.check()?;
+                    if let Ok(size) = tap_size(device, frame) {
+                        let _ = crate::touch::tap_humanized_with_cv(device, cv, size, exit);
+                        cancel.wait(Duration::from_millis(650));
+                    }
+                }
+                Ok(true)
+            },
+        )
+        .await
     }
 }
 
@@ -166,6 +235,13 @@ impl StoryPort for DevicePort {
     async fn auto_locate_story_list(&mut self) -> Result<Option<StoryQuestListView>, String> {
         self.checked()?;
         let cancel = self.cancel_handle();
+        if self.checked()?.workflow.mode == ChapterClearMode::StoryPush {
+            return crate::commands::automation::cn_chapter::open_current_story_map(
+                self.app.clone(),
+                cancel,
+            )
+            .await;
+        }
         open_cn_main_interlude_story_list(self.app.clone(), cancel).await
     }
     async fn scroll_list_down(&mut self) -> Result<(), String> {
@@ -195,14 +271,23 @@ impl StoryPort for DevicePort {
     ) -> Result<PhaseSegmentOutcome, String> {
         self.checked()?;
         let cancel = self.cancel_handle();
+        let mut saved = self.checked()?;
+        let policy = saved.workflow.story_policy();
+        let catalog_ap = saved
+            .workflow
+            .quests
+            .iter()
+            .find(|q| Some(q.quest_id) == saved.workflow.current_quest_id)
+            .and_then(|q| q.catalog_ap);
         let target = row_to_tap.cloned();
         let mut route_state = route.clone();
         let app_for_loop = self.app.clone();
-        let (outcome, updated_route) = with_cn_menu_linked(
+        let (outcome, updated_route, repriced) = with_cn_menu_linked(
             self.app.clone(),
             Some(cancel),
             move |cv, frame, device, cancel| {
                 let mut need_fresh = false;
+                let mut repriced = None;
                 if let Some(ref expected) = target {
                     cancel.check()?;
                     // A live item price overrides AP 0. Return the decision separately
@@ -220,14 +305,24 @@ impl StoryPort for DevicePort {
                                 return Ok((size, Err(reason)));
                             }
                             let live = cv.read_cn_story_list(frame).map_err(|e| e.to_string())?;
-                            Ok((size, verified_story_tap(expected, &live)))
+                            Ok((size, verified_story_tap(expected, &live, policy, catalog_ap)))
                         },
                     )?;
+                    let decision = decision.and_then(|(point, actual)| {
+                        if expected.ap != Some(actual) {
+                            let ready = saved.reprice_story_entry(actual);
+                            repriced = Some(saved);
+                            if !ready {
+                                return Err("实测体力不足，等待自然恢复".into());
+                            }
+                        }
+                        Ok(point)
+                    });
                     if let Some(paused) = submit_story_tap(decision, |tap| {
                         cancel.check()?;
                         crate::touch::tap_humanized_with_cv(device, cv, size, tap)
                     })? {
-                        return Ok((paused, route_state));
+                        return Ok((paused, route_state, repriced));
                     }
                     cancel.wait(Duration::from_millis(650));
                     need_fresh = true;
@@ -276,10 +371,15 @@ impl StoryPort for DevicePort {
                             return Ok((
                                 PhaseSegmentOutcome::HandOffBattle { direct_battle },
                                 route_state,
+                                repriced,
                             ));
                         }
                         StoryPhaseAction::Pause(reason) => {
-                            return Ok((PhaseSegmentOutcome::Paused(reason), route_state));
+                            return Ok((
+                                PhaseSegmentOutcome::Paused(reason),
+                                route_state,
+                                repriced,
+                            ));
                         }
                         StoryPhaseAction::Settled => {
                             cancel.wait(Duration::from_millis(450));
@@ -294,13 +394,20 @@ impl StoryPort for DevicePort {
                                     cv.read_cn_story_list(frame).map_err(|e| e.to_string())
                                 },
                             )?;
-                            return Ok((PhaseSegmentOutcome::Settled(after), route_state));
+                            return Ok((
+                                PhaseSegmentOutcome::Settled(after),
+                                route_state,
+                                repriced,
+                            ));
                         }
                     }
                 }
             },
         )
         .await?;
+        if let Some(updated) = repriced {
+            Port::save(self, updated)?;
+        }
         *route = updated_route;
         Ok(outcome)
     }
@@ -347,6 +454,7 @@ impl StoryChapterPort for DevicePort {
             self.app.clone(),
             quest_id,
             chapter_quest_titles.to_vec(),
+            self.checked()?.workflow.mode == ChapterClearMode::StoryPush,
             cancel,
         )
         .await
@@ -379,7 +487,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn story_push_rechecks_live_price_and_only_recognizes_safe_recovery_exits() {
+        let fragment = |text: &str| OcrFragment {
+            text: text.into(),
+            ocr_confidence: 0.99,
+            region: NormRect {
+                x: 0.4,
+                y: 0.8,
+                w: 0.1,
+                h: 0.05,
+            },
+        };
+        for label in [
+            "苹果",
+            "圣晶石",
+            "令咒",
+            "确认",
+            "恢复",
+            "续关",
+            "是",
+            "取消并恢复",
+        ] {
+            assert!(recovery_exit(&[fragment(label)]).is_none());
+        }
+        assert!(recovery_exit(&[fragment("关闭")]).is_some());
+        assert!(recovery_exit(&[fragment("取消"), fragment("关闭")]).is_none());
+        let mut row: StoryQuestRow = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../sidecar/cv-code/tests/test_data/cn_story_mixed_item_cost_row.json"
+        )))
+        .unwrap();
+        row.item_cost = false;
+        row.ap = Some(10);
+        let policy = StoryApPolicy::NaturalAp {
+            max_ap_per_phase: None,
+            reserve: 0,
+        };
+        let mut view = StoryQuestListView {
+            rows: vec![row.clone()],
+            at_top: true,
+            at_bottom: true,
+            chapter_header: String::new(),
+            point_gate_text: String::new(),
+            map_action: None,
+        };
+        assert!(verified_story_tap(&row, &view, policy, Some(20)).is_ok());
+        view.rows[0].ap = Some(20);
+        assert_eq!(
+            verified_story_tap(&row, &view, policy, Some(20)).unwrap().1,
+            20
+        );
+        for cost in [None, Some(21), Some(999)] {
+            view.rows[0].ap = cost;
+            assert!(verified_story_tap(&row, &view, policy, Some(20)).is_err());
+        }
+        view.rows[0].ap = Some(0);
+        assert!(verified_story_tap(&row, &view, policy, Some(20)).is_ok());
+        view.chapter_header = "黄金树海纪行".into();
+        assert!(verified_story_tap(&row, &view, policy, Some(20)).is_err());
+        view.chapter_header.clear();
+        view.rows[0].item_cost = true;
+        assert!(verified_story_tap(&row, &view, policy, Some(20)).is_err());
+    }
+
+    #[test]
     fn pre_tap_checks_both_prices_and_only_returns_a_verified_live_point() {
+        let verified_story_tap = |expected: &StoryQuestRow, live: &StoryQuestListView| {
+            super::verified_story_tap(expected, live, StoryApPolicy::ZeroOnly, None)
+                .map(|(point, _)| point)
+        };
         let mut rows: Vec<StoryQuestRow> = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../sidecar/cv-code/tests/test_data/cn_story_item_cost_rows.json"

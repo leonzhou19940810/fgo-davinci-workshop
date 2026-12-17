@@ -19,13 +19,22 @@
 | **P7** | macOS Packaging, Signing & Runtime Hygiene | Any `*.app/Contents/Resources` bundle path strictly prefers bundled ADB/resources ahead of development checkout paths (preventing macOS TCC Documents prompts). |
 | **P8** | Concurrency, Crash Isolation & Bounded Memory | Zero production `.lock().unwrap()` calls (`MutexExt::lock_or_recover` enforced by hard guard test); `BoundedLruCache` strictly respects `len <= maxsize` across arbitrary operation traces; frontend battle-turn normalizers are idempotent and slot parsers reject malformed inputs. |
 
-## Property-Based Test Suites (27 Generative Properties)
+## 主线剧情推进回归守卫（v0.39.0 Batch 2）
 
-- **Rust (`proptest`, 18 properties)**:
+| 范围 | 必须保持的行为 | 可执行测试 |
+| --- | --- | --- |
+| P1 目录与入场 | 只排开放的主线节点，前置节优先。311 只展示。旧列表与主线物语始终锁定 0 AP。自然体按目录原价封顶，当前地图上限 40 AP。道具价格始终优先拒绝。 | `bundled_story_catalog_matches_approved_eras_and_open_dependency_order`、`legacy_story_journals_cannot_opt_into_paid_taps_even_with_stale_flags`、`prop_story_push_live_ap_never_exceeds_catalog_or_quick_map_cap` |
+| P1、P3 等待与暂停 | 进场前复核实测价格、进度与预留。恢复框只可点唯一识别的关闭或取消，绝不确认恢复或续关。自然体不足记录等待，败北与高难不得由调度器代为确认。只有已验证的 0 AP 自由关原场次可授权撤退。 | `story_push_rechecks_live_price_and_only_recognizes_safe_recovery_exits`、`story_push_ap_recovery_waits_without_spending_and_defeat_never_resumes`、`story_push_catalog_guards_boss_cost_and_reserve_before_tap`、`retreat_requires_matching_persisted_free_zero_ap_and_battle_pause_even_with_a_stale_true_flag` |
+| P4 战斗 | 通用自动打法保留队伍、助战筛选及编队核对，局内自动开技能并优先宝具，随后红、蓝、绿。固定助战独立处理。 | `story_universal_auto_keeps_team_and_support_and_uses_np_first_every_turn`、`support_only_story_config_clears_support_and_party_constraints` |
+| P8 调度与存档 | 旧排程按优先级补入默认关闭的 P25。回体延后不累计失败，P40 和 P50 仍可运行。恢复时核对模式、工作流、队伍与章节。 | `p25_migration_priority_and_waiting_leave_p40_and_p50_runnable`、`p25_waiting_workflow_identity_and_defer_are_independent_of_p40_and_breakers`、`p40_can_borrow_the_slot_without_losing_waiting_story_identity` |
+
+## Property-Based Test Suites (28 Generative Properties)
+
+- **Rust (`proptest`, 19 properties)**:
   - `src-tauri/src/property_invariants.rs` (11 properties)
   - `src-tauri/src/commands/automation/cn_activity/tests.rs` (1 property)
   - `src-tauri/src/commands/automation/cn_storm_pod_shop/tests.rs` (2 properties)
-  - `src-tauri/src/commands/automation/cn_chapter_clear/tests.rs` (3 properties)
+  - `src-tauri/src/commands/automation/cn_chapter_clear/tests.rs` (4 properties)
   - `src-tauri/src/commands/automation/cn_chapter/tests.rs` (1 property)
 - **Python CV Sidecar (`hypothesis`, 6 properties)**:
   - `sidecar/cv-code/tests/test_property_invariants.py` (6 properties)

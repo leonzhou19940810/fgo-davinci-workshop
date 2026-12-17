@@ -12,6 +12,7 @@ use runtime::{
     chapter_quest, chapter_quest_typed, locate_story_chapter_quest, open_main_interlude_story_list,
 };
 pub(super) use runtime::{enter_probed_card, LocatedCard};
+pub(crate) use runtime::return_story_to_terminal;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NavError {
@@ -172,16 +173,32 @@ pub(crate) async fn locate_cn_story_chapter_quest(
     app: crate::ProfileApp,
     quest_id: u32,
     chapter_quest_titles: Vec<String>,
+    story_push: bool,
     cancel: Arc<AtomicBool>,
 ) -> Result<crate::screen::StoryQuestListView, String> {
     let global = app.global().clone();
     let cache = tauri::Manager::state::<QuestGuideCache>(&global);
-    locate_story_chapter_quest(app, cache, quest_id, chapter_quest_titles, Some(cancel)).await
+    locate_story_chapter_quest(
+        app,
+        cache,
+        quest_id,
+        chapter_quest_titles,
+        story_push,
+        Some(cancel),
+    )
+    .await
+}
+
+pub(crate) async fn open_current_story_map(
+    app: crate::ProfileApp,
+    cancel: Arc<AtomicBool>,
+) -> Result<Option<crate::screen::StoryQuestListView>, String> {
+    runtime::open_main_interlude_story_list(app, Some(cancel), true).await
 }
 
 pub(crate) async fn open_cn_main_interlude_story_list(
     app: crate::ProfileApp,
     cancel: Arc<AtomicBool>,
 ) -> Result<Option<crate::screen::StoryQuestListView>, String> {
-    open_main_interlude_story_list(app, Some(cancel)).await
+    open_main_interlude_story_list(app, Some(cancel), false).await
 }

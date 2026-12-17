@@ -501,6 +501,99 @@ pub(crate) struct MainInterludePlan {
     pub quests: Vec<ChapterClearQuest>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum MainStoryEra {
+    Part1,
+    Part15,
+    Part2,
+    OrdealCall,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum MainStoryRouteMode {
+    SingleMap,
+    ListOnly,
+    ManualOnly,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MainStorySummary {
+    pub era: MainStoryEra,
+    pub id: u32,
+    pub name: String,
+    pub quest_count: usize,
+    pub total_ap: u32,
+    pub special_count: usize,
+    pub route_mode: MainStoryRouteMode,
+    pub gimmick_note: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MainStoryCatalog {
+    pub chapters: Vec<MainStorySummary>,
+    pub updated: i64,
+    pub data_pack: Option<pack::DataPackStatus>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MainStoryQuest {
+    #[serde(flatten)]
+    pub quest: ChapterClearQuest,
+    pub ap: Option<u32>,
+    pub special_quest: bool,
+    pub manual_only: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MainStoryPlan {
+    pub chapter_id: u32,
+    pub chapter_name: String,
+    pub era: MainStoryEra,
+    pub route_mode: MainStoryRouteMode,
+    pub gimmick_note: String,
+    pub quests: Vec<MainStoryQuest>,
+}
+
+#[tauri::command]
+pub(crate) async fn list_cn_main_story_chapters(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    refresh: Option<bool>,
+) -> Result<MainStoryCatalog, String> {
+    let status = ensure_clear_catalog(&app, &cache, refresh.unwrap_or(false)).await?;
+    let mut catalog = cache
+        .inner
+        .lock()
+        .await
+        .as_ref()
+        .ok_or("关卡目录未加载")?
+        .main_story_chapters()?;
+    catalog.data_pack = status;
+    Ok(catalog)
+}
+
+#[tauri::command]
+pub(crate) async fn get_cn_main_story_plan(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    chapter_id: u32,
+) -> Result<MainStoryPlan, String> {
+    ensure_clear_catalog(&app, &cache, false).await?;
+    cache
+        .inner
+        .lock()
+        .await
+        .as_ref()
+        .ok_or("关卡目录未加载")?
+        .main_story_plan(chapter_id)
+}
+
 pub(crate) async fn load_cn_main_interlude_plan(
     app: &crate::ProfileApp,
     cache: &QuestGuideCache,
@@ -702,6 +795,7 @@ mod search;
 use search::*;
 mod chapters;
 use chapters::*;
+pub(crate) use chapters::validate_story_push_chapter;
 
 pub(crate) async fn bond_quest_labels(
     app: &crate::ProfileApp,

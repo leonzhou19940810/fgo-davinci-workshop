@@ -271,7 +271,7 @@ impl Runner {
         };
         let now = self.clock.now();
         let requires_initial_scene =
-            !self.advanced_mode && !self.scenes.is_empty() && !self.config.story_support_only;
+            !self.advanced_mode && !self.scenes.is_empty() && !self.config.story_auto_battle();
         match self
             .battle
             .initial_hud_read_gate(requires_initial_scene, screen_scene, now)
@@ -454,7 +454,7 @@ impl Runner {
         }
 
         let story_overtime = self.is_story_clear_overtime_turn();
-        if (self.config.story_support_only || story_overtime) && !self.advanced_mode {
+        if (self.config.story_auto_battle() || story_overtime) && !self.advanced_mode {
             let turn_key = (
                 self.battle.current_scene_index,
                 self.battle.current_turn_index,
@@ -475,11 +475,9 @@ impl Runner {
                     return Ok(());
                 }
             }
-            let should_cast = if self.config.story_support_only {
-                self.battle.current_turn_index % 2 == 0
-            } else {
-                self.battle.current_turn_index % 2 == 1
-            };
+            let should_cast = self
+                .config
+                .story_cast_on_turn(self.battle.current_turn_index, story_overtime);
             if should_cast && self.battle.story_auto_skill_turn_key != Some(turn_key) {
                 self.auto_cast_story_support_only_skills()?;
                 self.battle.story_auto_skill_turn_key = Some(turn_key);
