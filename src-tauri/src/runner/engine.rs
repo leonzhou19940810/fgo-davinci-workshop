@@ -710,7 +710,7 @@ impl Runner {
                             && last_detected_screen == Screen::Unknown
                             && self.completed_mission_runs == 0;
                         if single_quest_start {
-                            stopped.push_str("。若当前在终端主页，单本连刷需先进入助战页或编队界面。自动寻路请使用「0 AP 清理」或选定戴冠关卡。");
+                            stopped.push_str("。若当前在终端主页，单本连刷需先进入助战页或编队界面。自动寻路请使用「推图」或选定戴冠关卡。");
                         }
                         let message = if single_quest_start { stopped.clone() } else { message };
                         self.transition_lifecycle(RunnerLifecycleEvent::Failed {

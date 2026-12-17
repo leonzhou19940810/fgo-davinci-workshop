@@ -183,3 +183,8 @@
 .ember-batch-summary > div { display: flex; justify-content: space-between; gap: 12px; padding-block: 3px; }
 .ember-batch-summary dt { color: var(--gray-11); }
 .ember-batch-summary dd { margin: 0; font-variant-numeric: tabular-nums; }
+
+.quest-story-menu {
+  max-height: min(320px, var(--radix-select-content-available-height, 320px));
+  min-width: var(--radix-select-trigger-width);
+}

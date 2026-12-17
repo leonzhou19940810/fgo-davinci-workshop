@@ -441,7 +441,7 @@ fn firewall_single_quest_start_timeout_explains_terminal_without_tapping() {
         "终端主页",
         "助战",
         "编队",
-        "0 AP 清理",
+        "推图",
         "戴冠关卡",
     ] {
         assert!(message.contains(hint), "{message}");

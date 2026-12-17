@@ -229,7 +229,7 @@ export function HomePage({
             <GuideStep number={1} done={connected}>连接模拟器</GuideStep>
             <GuideStep number={2} done={!!teamName}>选择周回队伍</GuideStep>
             <GuideStep number={3} done={cn ? complete : isBattleRunActive(battleRunStatus)}>
-              {cn ? "一键清 0 AP" : "确认出击设置"}
+              {cn ? "选择推图模式" : "确认出击设置"}
             </GuideStep>
           </ol>
           <IconButton aria-label="收起新手引导" title="收起新手引导" color="gray" variant="ghost" disabled={guideSaving} onClick={toggleGuide}>
@@ -243,14 +243,14 @@ export function HomePage({
           <section className="workshop-glass home-mission">
             <Astrolabe />
             <div className="mission-heading">
-              <h1>{cn ? "0 AP 首通连清" : "当前编队 · 自动出击"}</h1>
-              {cn && <span className="mission-safety"><LockClosedIcon />0 AP 核对 · 禁圣晶石/令咒/苹果</span>}
+              <h1>{cn ? "推图" : "当前编队 · 自动出击"}</h1>
+              {cn && <span className="mission-safety"><LockClosedIcon />禁苹果 · 禁石 · 禁令咒</span>}
             </div>
             {cn ? (
               <>
                 <p>第 2 部第 1 章 → 奏章Ⅳ{total != null && <> · {total} 关</>}</p>
                 <div className="mission-progress">
-                  <div>首通进度 <strong>{claimed ?? "--"} / {total ?? "--"}</strong></div>
+                  <div>自由关首通进度 <strong>{claimed ?? "--"} / {total ?? "--"}</strong></div>
                   {total != null && total > 0 && claimed != null && (
                     <progress aria-label="首通进度" value={claimed} max={total} />
                   )}
@@ -262,7 +262,7 @@ export function HomePage({
             <div className="mission-team"><PersonIcon /><span title={team}>当前队伍 · {team}</span></div>
             <div className="mission-actions">
               <Button size="3" onClick={cn ? onOpenChapterClear : onOpenTeam}>
-                {cn ? "一键清理 0 AP" : "前往编队"}<ArrowRightIcon />
+                {cn ? "前往推图" : "前往编队"}<ArrowRightIcon />
               </Button>
               {cn && <Button variant="outline" size="3" onClick={onOpenTeam}>切换编队</Button>}
             </div>

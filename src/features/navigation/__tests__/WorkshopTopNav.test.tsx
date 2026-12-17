@@ -9,7 +9,7 @@ it.each(["JP", "TW", null] as const)("keeps CN tools discoverable on %s", async 
   const onNavigate = vi.fn();
   const props = { view: "home" as const, navigationLocked: false, onNavigate, onOpenSettings: vi.fn() };
   const page = renderWithTheme(<WorkshopTopNav {...props} server={server} />);
-  for (const name of ["0 AP 清理", "自动排程"]) {
+  for (const name of ["推图", "自动排程"]) {
     const entry = screen.getByRole("button", { name });
     expect(entry).toBeDisabled();
     expect(entry).toHaveAttribute("title", "仅国服可用，请点右上角设置切换到国服");
@@ -18,8 +18,10 @@ it.each(["JP", "TW", null] as const)("keeps CN tools discoverable on %s", async 
   }
   expect(onNavigate).not.toHaveBeenCalled();
   page.rerender(<WorkshopTopNav {...props} server="CN" />);
+  await user.click(screen.getByRole("button", { name: "推图" }));
+  expect(onNavigate).toHaveBeenCalledWith("questGuide");
   await user.click(screen.getByRole("button", { name: "自动排程" }));
   expect(onNavigate).toHaveBeenCalledWith("scheduler");
   page.rerender(<WorkshopTopNav {...props} server="CN" navigationLocked />);
-  expect(screen.getByRole("button", { name: "0 AP 清理" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "推图" })).toBeDisabled();
 });

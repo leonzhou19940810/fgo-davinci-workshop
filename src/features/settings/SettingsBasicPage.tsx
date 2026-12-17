@@ -538,7 +538,7 @@ export function SettingsBasicPage({
         <section className="settings-basic-group" aria-label="运行">
           <Heading as="h3" size="3" className="settings-basic-group-title">运行</Heading>
           {server && (
-            <SettingsRow label="游戏区服" description="0 AP 清理和自动排程仅国服可用">
+            <SettingsRow label="游戏区服" description="推图和自动排程仅国服可用">
               <Select.Root value={server} disabled={saving} onValueChange={value => {
                 setSaving(true);
                 setError(null);

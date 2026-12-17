@@ -10,6 +10,9 @@ import type {
   FreeChapterCatalog,
   MainInterludeCatalog,
   MainInterludePlan,
+  MainStoryCatalog,
+  MainStoryPlan,
+  MainStoryPushOptions,
 } from "../../../types/chapterClear";
 import { ChapterClearPanel } from "../ChapterClearPanel";
 import { QuestGuide } from "../QuestGuide";
@@ -71,6 +74,22 @@ const ookuPlan: MainInterludePlan = {
     { questId: 94071902, name: "第一幕 「德川的邀请」", spot: "御锭口", phaseCount: 3, rewardCount: 1, recommendLv: 80, noBattle: false, noContinue: false },
   ],
 };
+const mainStory: MainStoryCatalog = {
+  updated: 1, dataPack: null,
+  chapters: [
+    { era: "part1", id: 108, name: "终局特异点", questCount: 3, totalAp: 42, specialCount: 2, routeMode: "singleMap", gimmickNote: "请核对魔神柱专队" },
+    { era: "part15", id: 201, name: "新宿", questCount: 1, totalAp: 18, specialCount: 0, routeMode: "listOnly", gimmickNote: "打开剧情列表" },
+    { era: "part2", id: 311, name: "LB7 黄金树海纪行", questCount: 132, totalAp: 850, specialCount: 30, routeMode: "manualOnly", gimmickNote: "涉及特殊远征与昼夜机制" },
+    { era: "ordealCall", id: 404, name: "奏章Ⅲ", questCount: 3, totalAp: 35, specialCount: 1, routeMode: "singleMap", gimmickNote: "" },
+  ],
+};
+const storyPlan: MainStoryPlan = {
+  chapterId: 108, chapterName: "终局特异点", era: "part1", routeMode: "singleMap", gimmickNote: "请核对魔神柱专队",
+  quests: ["第1节 序幕", "第2节 交锋", "第3节 终幕"].map((name, i) => ({
+    ...plan.quests[i], name, questId: 10801 + i, ap: 14, specialQuest: i > 0, manualOnly: false,
+  })),
+};
+const openFreeQuests = () => userEvent.click(screen.getByRole("radio", { name: "自由关首通" }));
 let state: ChapterClearWorkflow | null;
 let listeners: Map<string, () => void>;
 let unsubscribed: string[];
@@ -82,6 +101,8 @@ beforeEach(() => {
   });
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === "list_cn_free_chapters") return structuredClone(catalog);
+    if (command === "list_cn_main_story_chapters") return structuredClone(mainStory);
+    if (command === "get_cn_main_story_plan") return structuredClone(storyPlan);
     if (command === "list_cn_main_interludes") return structuredClone(mainInterludes);
     if (command === "get_cn_main_interlude_plan") return args?.chapterId === 9136
       ? structuredClone(ookuPlan)
@@ -109,6 +130,10 @@ function starter() {
     teamName: "预配置队伍",
     start: vi.fn(async (chapterId: number) => {
       state = { ...structuredClone(initial), chapterId };
+      return structuredClone(state);
+    }),
+    startStoryPush: vi.fn(async (options: MainStoryPushOptions) => {
+      state = { ...initial, mode: "storyPush", chapterId: options.chapterId, chapterName: "终局特异点", message: "正在核对主线" };
       return structuredClone(state);
     }),
     startStoryList: vi.fn(async (options?: { chapterId?: number; chapterName?: string }) => {
@@ -161,6 +186,7 @@ function starter() {
 it("requires an explicit natural AP opt-in and keeps resource safeguards visible", async () => {
   const user = userEvent.setup(), start = starter();
   renderWithTheme(<ChapterClearPanel start={start} />);
+  await openFreeQuests();
   await screen.findByText("月球之巅");
   const toggle = screen.getByRole("checkbox", { name: "允许使用自然体力清理非 0 AP 自由关" });
   expect(toggle).not.toBeChecked();
@@ -174,6 +200,7 @@ it("requires an explicit natural AP opt-in and keeps resource safeguards visible
 it("prioritizes Ordeal Call III and starts only after an explicit click with the configured team", async () => {
   const user = userEvent.setup(), start = starter();
   renderWithTheme(<ChapterClearPanel start={start} />);
+  await openFreeQuests();
   expect(await screen.findByText("月球之巅")).toBeVisible();
   expect(screen.getByRole("combobox", { name: "首通章节" })).toHaveTextContent("奏章Ⅲ");
   expect(screen.getAllByText("待核对")).toHaveLength(3);
@@ -189,6 +216,7 @@ it("prioritizes Ordeal Call III and starts only after an explicit click with the
 it("allows chapter selection and never presents catalog phases as player progress", async () => {
   const user = userEvent.setup();
   renderWithTheme(<ChapterClearPanel />);
+  await openFreeQuests();
   await screen.findByText("月球之巅");
   expect(screen.getByText("先在编队配置队伍与战斗指令，再开始首通清理。")).toBeVisible();
   expect(screen.queryByText(/剩余 3 个进行度/)).not.toBeInTheDocument();
@@ -243,6 +271,7 @@ it("hides free quest actions during a special quest confirmation", async () => {
 
 it("refreshes authoritative state on events instead of trusting their payload", async () => {
   const view = renderWithTheme(<ChapterClearPanel />);
+  await openFreeQuests();
   await screen.findByText("月球之巅");
   state = { ...structuredClone(initial), stage: "interrupted", message: "连接中断，继续前重新核对" };
   await act(async () => listeners.get("cn-chapter-clear-workflow")?.());
@@ -264,6 +293,7 @@ it("keeps failed reads retryable without suggesting the chapter is finished", as
     return original(command, args);
   });
   const user = userEvent.setup();renderWithTheme(<ChapterClearPanel start={starter()} />);
+  await openFreeQuests();
   expect(await screen.findByRole("alert")).toHaveTextContent("章节读取失败：网络未连接");
   expect(screen.queryByText("清理完成")).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: /开始 0 AP 首通清理/ })).toBeDisabled();
@@ -299,6 +329,7 @@ it("ignores an old profile read that resolves after the new profile", async () =
     return original(command, args);
   });
   renderWithTheme(<ChapterClearPanel />);
+  await openFreeQuests();
   await screen.findByText("月球之巅");
   await act(async () => listeners.get("profile-changed")?.());
   await act(async () => finishOld({ ...initial, stage: "battling", message: "旧配置战斗" }));
@@ -309,8 +340,9 @@ it("ignores an old profile read that resolves after the new profile", async () =
 it("opens the chapter flow from the quest guide and retains the query when returning", async () => {
   const user = userEvent.setup();renderWithTheme(<QuestGuide onBack={vi.fn()} chapterClear={starter()} />);
   await user.type(screen.getByRole("textbox", { name: "搜索关卡" }), "奏章");
-  await user.click(screen.getByRole("tab", { name: "章节首通清理" }));
-  const panel = await screen.findByRole("region", { name: "章节首通清理" });
+  await user.click(screen.getByRole("tab", { name: "推图" }));
+  const panel = await screen.findByRole("region", { name: "推图" });
+  await openFreeQuests();
   expect(await within(panel).findByText("幻想巡游")).toBeVisible();
   expect(screen.queryByRole("button", { name: "下一页" })).not.toBeInTheDocument();
   await user.click(screen.getByRole("tab", { name: "关卡查询" }));
@@ -321,6 +353,7 @@ it("lets players jump to team formation editing from chapter clear with or witho
   const user = userEvent.setup();
   const onEditTeam = vi.fn();
   const { rerender } = renderWithTheme(<ChapterClearPanel start={starter()} onEditTeam={onEditTeam} />);
+  await openFreeQuests();
   await screen.findByText("月球之巅");
   await user.click(screen.getByRole("button", { name: "编辑编队" }));
   expect(onEditTeam).toHaveBeenCalledTimes(1);
@@ -334,10 +367,11 @@ it("switches to Main Interlude 0 AP story mode, previews whitelisted chapters, s
   const user = userEvent.setup();
   const start = starter();
   renderWithTheme(<ChapterClearPanel start={start} />);
+  await openFreeQuests();
   expect(await screen.findByText("月球之巅")).toBeVisible();
   expect(screen.getByText("离线包 2026.12.08")).toBeVisible();
 
-  await user.click(screen.getByRole("radio", { name: "主线物语 0 AP 剧情" }));
+  await user.click(screen.getByRole("radio", { name: "主线物语 0 AP" }));
   expect(await screen.findByText("圣诞节2018（冥界的圣诞快乐）")).toBeVisible();
   expect(screen.getByText("德川回天迷宫 大奥")).toBeVisible();
   // Stale data pack (>14d) shows non-blocking badge without disabling start buttons.
@@ -387,12 +421,13 @@ it("labels special story quests, lets players assign per-quest teams or pause be
   const user = userEvent.setup();
   const start = starter();
   renderWithTheme(<ChapterClearPanel start={start} />);
+  await openFreeQuests();
   await screen.findByText("月球之巅");
   // Both free-quest (`chapter_clear`) and story (`story_clear`) modes forbid Command Spells.
   expect(screen.getByText("0 AP · 禁石 · 禁令咒")).toBeVisible();
   expect(screen.getByText("禁苹果/茶壶/风暴罐")).toBeVisible();
 
-  await user.click(screen.getByRole("radio", { name: "主线物语 0 AP 剧情" }));
+  await user.click(screen.getByRole("radio", { name: "主线物语 0 AP" }));
   await screen.findByText("圣诞节2018（冥界的圣诞快乐）");
 
   // Toggle pause-on-special-quests in StoryList mode and verify payload.
@@ -434,8 +469,7 @@ it("labels special story quests, lets players assign per-quest teams or pause be
   };
   await act(async () => listeners.get("cn-chapter-clear-workflow")?.());
   expect(await screen.findByText("特殊关卡")).toBeVisible();
-  expect(screen.getByText("0 AP · 禁石 · 禁令咒")).toBeVisible();
-  expect(screen.getByText("禁苹果/茶壶/风暴罐")).toBeVisible();
+  expect(screen.getByText("0 AP · 禁石 · 禁令咒 · 禁苹果")).toBeVisible();
   expect(screen.getByRole("button", { name: "导出脱敏诊断包" })).toBeEnabled();
   await user.click(screen.getByRole("combobox", { name: "继续时切换队伍" }));
   expect(screen.queryByRole("option", { name: /术冠/ })).not.toBeInTheDocument();
@@ -568,8 +602,8 @@ it("displays Chaldea/Atlas battle intel (Break bars, classes, traits, CN restric
   expect(invoke).toHaveBeenCalledWith("get_cn_quest_battle_intel", { questId: 93040150 });
 
   // Pre-bundled battle intel flags Lv.50 forced-support Dubai boss as special in ChapterClearPanel
-  await user.click(screen.getByRole("tab", { name: "章节首通清理" }));
-  await user.click(screen.getByRole("radio", { name: "主线物语 0 AP 剧情" }));
+  await user.click(screen.getByRole("tab", { name: "推图" }));
+  await user.click(screen.getByRole("radio", { name: "主线物语 0 AP" }));
   await user.click((await screen.findAllByRole("button", { name: "查看清单" }))[0]);
   expect(await screen.findByText("特殊关卡 · 固定助战")).toBeVisible();
   expect(screen.getByText("Break 2管")).toBeVisible();
@@ -674,6 +708,7 @@ it("supports one-click Part 2 to OC4 multi-chapter queue selection, grouped prog
     <ChapterClearPanel start={{ teamName: "所长通刷队", start: vi.fn(), startQueue }} />,
   );
 
+  await openFreeQuests();
   const presetBtn = await screen.findByRole("button", { name: /一键勾选 第2部 第1章 → 奏章Ⅳ/ });
   await user.click(presetBtn);
   await user.click(screen.getByRole("checkbox", { name: /忽略已领台账/ }));
@@ -721,6 +756,7 @@ it("uses startQueue even when only 1 chapter is checked in the custom multi-chap
     <ChapterClearPanel start={{ teamName: "所长通刷队", start: startSingle, startQueue }} />,
   );
 
+  await openFreeQuests();
   // Dropdown defaults to 404; open custom picker and check ONLY 301 -> must invoke startQueue([301]), NOT start(404)!
   await user.click(await screen.findByRole("button", { name: "自定义多章勾选" }));
   await user.click(screen.getByRole("checkbox", { name: /Lostbelt No\.1 永久冻土帝国/ }));
@@ -738,6 +774,7 @@ it("retries only eligible single-chapter skips, excluding previously claimed rew
     { ...initial.quests[2], status: "completed" },
   ] };
   renderWithTheme(<ChapterClearPanel />);
+  await openFreeQuests();
   await userEvent.setup().click(await screen.findByRole("button", { name: "仅重试跳过关卡（1）" }));
   expect(invoke).toHaveBeenCalledWith("retry_skipped_cn_chapter_clear_workflow", { workflowId: "clear-1" });
   expect(await screen.findByText("仅核对锁定关卡")).toBeVisible();
@@ -751,8 +788,9 @@ it.each([
 ] as const)("shows saved rotation in free quests only (%s, %s)", async (enabled, autoFill, label) => {
   const user = userEvent.setup();
   renderWithTheme(<ChapterClearPanel start={{ ...starter(), bondRotationSummary: { enabled, autoFill } }} />);
+  await openFreeQuests();
   expect(await screen.findByText(`满绊换人：${label}`)).toBeInTheDocument();
-  await user.click(screen.getByRole("radio", { name: "主线物语 0 AP 剧情" }));
+  await user.click(screen.getByRole("radio", { name: "主线物语 0 AP" }));
   expect(screen.queryByText(/满绊换人/)).not.toBeInTheDocument();
 });
 
@@ -900,4 +938,168 @@ it("offers skipping the current chapter on a paused multi-chapter freeQueue and 
   renderWithTheme(<ChapterClearPanel start={starter()} />);
   await screen.findByRole("button", { name: "跳过本关并继续" });
   expect(screen.queryByRole("button", { name: /跳过本章/ })).not.toBeInTheDocument();
+});
+
+it("separates the three modes and only permits manual progression for LB7", async () => {
+  const start = starter(), user = userEvent.setup();
+  renderWithTheme(<ChapterClearPanel start={start} />);
+  const tabs = screen.getAllByRole("radio");
+  expect(tabs).toHaveLength(3);
+  ["主线推进", "主线物语 0 AP", "自由关首通"].forEach((name, i) => expect(tabs[i]).toHaveAccessibleName(name));
+  expect(screen.getByText("消耗自然体力")).toBeVisible();
+  expect(screen.getByText("禁苹果 · 禁石 · 禁令咒")).toBeVisible();
+  expect(screen.queryByText(/^0 AP/)).toBeNull();
+  const chapter = screen.getByRole("combobox", { name: "主线章节" });
+  expect(chapter).toHaveTextContent("当前地图快速续推（原地按「下一个」与当前列表推进）");
+  await user.click(chapter);
+  for (const era of ["第 1 部", "1.5 部", "第 2 部", "奏章"]) expect(screen.getByText(era)).toBeVisible();
+  expect(screen.getAllByRole("option")[0]).toHaveTextContent("当前地图快速续推");
+  await user.click(screen.getByRole("option", { name: /LB7 黄金树海纪行/ }));
+  expect(screen.getByText("仅支持手动推进")).toBeVisible();
+  expect(screen.getByText("涉及特殊远征与昼夜机制")).toBeVisible();
+  expect(screen.getByRole("button", { name: /开始主线推进/ })).toBeDisabled();
+  expect(invoke).not.toHaveBeenCalledWith("get_cn_main_story_plan", expect.anything());
+  await user.click(screen.getByRole("radio", { name: "主线物语 0 AP" }));
+  expect(screen.getByText("0 AP · 禁石 · 禁令咒 · 禁苹果")).toBeVisible();
+  expect(screen.queryByText("消耗自然体力")).toBeNull();
+  await openFreeQuests();
+  expect(screen.getByRole("checkbox", { name: /允许使用自然体力/ })).not.toBeChecked();
+  expect(start.startStoryPush).not.toHaveBeenCalled();
+});
+
+it("uses the catalog's special flags, selected start, team and pause overrides only for the chosen story", async () => {
+  const user = userEvent.setup(), start = starter();
+  const original = vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => cmd === "list_projects"
+    ? [{ id: "boss", name: "专队" }, { id: "grand", name: "冠位队", advancedMode: true }]
+    : original(cmd, args));
+  renderWithTheme(<ChapterClearPanel start={start} />);
+  await user.click(screen.getByRole("combobox", { name: "主线章节" }));
+  await user.click(screen.getByRole("option", { name: "终局特异点" }));
+  expect(invoke).toHaveBeenCalledWith("get_cn_main_story_plan", { chapterId: 108 });
+  expect(screen.getByText("3 节 · 预计总 AP 42 · 高难 2 节")).toBeVisible();
+  expect(screen.getByText("请核对魔神柱专队")).toBeVisible();
+  expect(screen.getByText("保留当前队伍与助战筛选，无需手写 3T 指令")).toBeVisible();
+  const auto = screen.getByRole("checkbox", { name: "主线通用自动打法（自动开技能 + 宝具优先）" });
+  const pause = screen.getByRole("checkbox", { name: "高难 / 特殊战进入前暂停" });
+  expect(auto).toBeChecked();
+  expect(pause).toBeChecked();
+  await user.click(auto);
+  await user.click(pause);
+  const from = screen.getByRole("combobox", { name: "起始节次" });
+  expect(from).toHaveTextContent("从首节开始");
+  await user.click(from);
+  await user.click(screen.getByRole("option", { name: /第2节 交锋/ }));
+  expect(screen.queryByRole("combobox", { name: /第1节 序幕 队伍/ })).toBeNull();
+  await user.click(screen.getByRole("combobox", { name: "第2节 交锋 队伍" }));
+  expect(screen.queryByRole("option", { name: /冠位队/ })).toBeNull();
+  await user.click(screen.getByRole("option", { name: "指定：专队" }));
+  await user.click(screen.getByRole("combobox", { name: "第3节 终幕 队伍" }));
+  await user.click(screen.getByRole("option", { name: "到本关暂停选队" }));
+  await user.click(screen.getByRole("button", { name: /开始主线推进/ }));
+  expect(start.startStoryPush).toHaveBeenCalledExactlyOnceWith({
+    chapterId: 108, startFromQuestId: 10802, questTeamOverrides: { 10802: "boss", 10803: "__pause__" },
+    storyUniversalAuto: false, pauseOnSpecialQuests: false,
+  });
+  expect(await screen.findByText("核对主线进度")).toBeVisible();
+  expect(screen.getAllByText("待推进")).toHaveLength(3);
+  expect(start.startStoryChapter).not.toHaveBeenCalled();
+});
+
+it("clears the old starting section and overrides when switching to a quick push", async () => {
+  const user = userEvent.setup(), start = starter();
+  renderWithTheme(<ChapterClearPanel start={start} />);
+  const chapter = screen.getByRole("combobox", { name: "主线章节" });
+  await user.click(chapter);
+  await user.click(screen.getByRole("option", { name: "终局特异点" }));
+  await user.click(screen.getByRole("combobox", { name: "起始节次" }));
+  await user.click(screen.getByRole("option", { name: /第3节/ }));
+  await user.click(screen.getByRole("combobox", { name: "第3节 终幕 队伍" }));
+  await user.click(screen.getByRole("option", { name: "到本关暂停选队" }));
+  await user.click(chapter);
+  await user.click(screen.getByRole("option", { name: /当前地图快速续推/ }));
+  expect(screen.queryByRole("combobox", { name: "起始节次" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: /开始主线推进/ }));
+  expect(start.startStoryPush).toHaveBeenCalledExactlyOnceWith({
+    chapterId: 0, startFromQuestId: null, questTeamOverrides: {}, storyUniversalAuto: true, pauseOnSpecialQuests: true,
+  });
+});
+
+it.each([
+  ["free", "自由关首通"], ["freeQueue", "自由关首通"], ["storyList", "主线物语 0 AP"],
+  ["storyChapter", "主线物语 0 AP"], ["storyPush", "主线推进"],
+] as const)("restores the %s workflow to its own tab", async (mode, tab) => {
+  renderWithTheme(<ChapterClearPanel start={starter()} />);
+  await openFreeQuests();
+  state = { ...initial, mode, stage: "paused", message: "核对暂停进度" };
+  await act(async () => listeners.get("cn-chapter-clear-workflow")?.());
+  expect(await screen.findByText("核对暂停进度")).toBeVisible();
+  expect(screen.getByRole("radio", { name: tab })).toBeChecked();
+  expect(screen.getByRole("button", { name: "重新核对并继续" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: /开始主线推进/ })).toBeNull();
+});
+
+it("displays observed AP and local wake time and resumes or stops the same waiting push", async () => {
+  const wakeAt = new Date(2026, 11, 17, 15, 42).getTime() / 1000;
+  state = { ...initial, mode: "storyPush", stage: "waitingAp", message: "自然体不足",
+    waitingAp: { neededAp: 21, observedAp: 7, wakeAt, reason: "自然体不足" } };
+  const user = userEvent.setup();
+  renderWithTheme(<ChapterClearPanel start={starter()} />);
+  expect(await screen.findByText("等待回体")).toBeVisible();
+  expect(screen.getByText(/本节需要 21 AP · 当前实测 7 AP · 预计回体完成 .*15:42/)).toBeVisible();
+  expect(screen.queryByText(/^0 AP/)).toBeNull();
+  expect(screen.queryByRole("button", { name: /跳过本关/ })).toBeNull();
+  expect(screen.getByRole("button", { name: "停止" })).toBeEnabled();
+  await user.click(screen.getByRole("button", { name: "重新核对并继续" }));
+  expect(invoke).toHaveBeenCalledWith("resume_cn_chapter_clear_workflow", { workflowId: initial.id });
+  expect(await screen.findByText("核对主线进度")).toBeVisible();
+  expect(screen.queryByText(/预计回体完成/)).toBeNull();
+  await user.click(screen.getByRole("button", { name: "停止" }));
+  expect(invoke).toHaveBeenCalledWith("stop_cn_chapter_clear_workflow", { workflowId: initial.id });
+});
+
+it("keeps the current map available if the chapter catalog fails and can retry the catalog", async () => {
+  const user = userEvent.setup(), start = starter();
+  const original = vi.mocked(invoke).getMockImplementation()!;
+  let offline = true;
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+    if (cmd === "list_cn_main_story_chapters" && offline) throw new Error("离线包未就绪");
+    return original(cmd, args);
+  });
+  renderWithTheme(<ChapterClearPanel start={start} />);
+  expect(await screen.findByRole("alert")).toHaveTextContent("离线包未就绪");
+  expect(screen.getByRole("button", { name: /开始主线推进/ })).toBeEnabled();
+  offline = false;
+  await user.click(screen.getByRole("button", { name: "刷新清单与进度" }));
+  expect(screen.queryByRole("alert")).toBeNull();
+  await user.click(screen.getByRole("combobox", { name: "主线章节" }));
+  expect(screen.getByRole("option", { name: "终局特异点" })).toBeVisible();
+});
+
+it("ignores a late plan after switching to a manual chapter", async () => {
+  const user = userEvent.setup();
+  const original = vi.mocked(invoke).getMockImplementation()!;
+  let resolvePlan!: (value: MainStoryPlan) => void;
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => cmd === "get_cn_main_story_plan"
+    ? new Promise<MainStoryPlan>(resolve => { resolvePlan = resolve; })
+    : original(cmd, args));
+  renderWithTheme(<ChapterClearPanel start={starter()} />);
+  const chapter = screen.getByRole("combobox", { name: "主线章节" });
+  await user.click(chapter);
+  await user.click(screen.getByRole("option", { name: "终局特异点" }));
+  expect(screen.getByText("正在读取节次…")).toBeVisible();
+  await user.click(chapter);
+  await user.click(screen.getByRole("option", { name: /LB7/ }));
+  await act(async () => resolvePlan(storyPlan));
+  expect(screen.queryByText("第1节 序幕")).toBeNull();
+  expect(screen.queryByRole("combobox", { name: "起始节次" })).toBeNull();
+  expect(screen.getByRole("button", { name: /开始主线推进/ })).toBeDisabled();
+});
+
+it.each(["light", "dark"] as const)("does not invent an AP balance or wake time in %s mode", async appearance => {
+  state = { ...initial, mode: "storyPush", stage: "waitingAp", quests: [],
+    waitingAp: { neededAp: 23, observedAp: null, wakeAt: null, reason: "待核对" } };
+  renderWithTheme(<Theme appearance={appearance}><ChapterClearPanel start={starter()} /></Theme>);
+  expect(await screen.findByText(/本节需要 23 AP · 当前实测 未知 · 预计回体完成 待核对/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "重新核对并继续" })).toBeEnabled();
 });

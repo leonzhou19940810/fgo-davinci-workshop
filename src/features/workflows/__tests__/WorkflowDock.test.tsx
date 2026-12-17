@@ -403,7 +403,7 @@ describe("WorkflowDock", () => {
 
     const user = userEvent.setup();
     renderWithTheme(<WorkflowDock onOpenChapterClear={onOpenChapterClear} />);
-    const region = await screen.findByRole("region", { name: "章节首通清理进度" });
+    const region = await screen.findByRole("region", { name: "推图进度" });
     expect(region).toHaveTextContent("奏章Ⅲ");
     expect(region).toHaveTextContent("待你确认");
     expect(region).toHaveTextContent(allowNaturalAp ? "自然体 · 禁苹果/石/令咒" : "0 AP · 禁石 · 禁令咒 · 禁苹果/茶壶/风暴罐");
@@ -436,8 +436,8 @@ describe("WorkflowDock", () => {
     });
 
     renderWithTheme(<WorkflowDock />);
-    const region = await screen.findByRole("region", { name: "章节首通清理进度" });
-    expect(region).toHaveTextContent("主线物语 0 AP 剧情 · 圣诞节2018（冥界的圣诞快乐）");
+    const region = await screen.findByRole("region", { name: "推图进度" });
+    expect(region).toHaveTextContent("主线物语 0 AP · 圣诞节2018（冥界的圣诞快乐）");
     expect(region).toHaveTextContent("已完成 3 节 · 累计 2 场战斗");
   });
 
@@ -477,7 +477,7 @@ describe("WorkflowDock", () => {
     });
 
     renderWithTheme(<WorkflowDock />);
-    const region = await screen.findByRole("region", { name: "章节首通清理进度" });
+    const region = await screen.findByRole("region", { name: "推图进度" });
     expect(region).toHaveTextContent("多章 0 AP 首通 · 第 7/14 章 · 第2部 第5.5章 地狱界曼荼罗 平安京");
     expect(region).toHaveTextContent("首通 5 · 已领 5 · 非0AP 2 · 缺/锁 1 · 共 178 关");
   });
@@ -504,7 +504,7 @@ describe("WorkflowDock", () => {
     });
 
     renderWithTheme(<WorkflowDock />);
-    const region = await screen.findByRole("region", { name: "章节首通清理进度" });
+    const region = await screen.findByRole("region", { name: "推图进度" });
     expect(region).toHaveTextContent("自动寻路核对");
     expect(region).toHaveTextContent("主线物语自动推进 · 非灵长生存圈 通古斯卡·圣域");
     expect(region).toHaveTextContent("已完成 2 节 · 跳过 1 节 · 共 19 节");
@@ -598,7 +598,7 @@ describe("WorkflowDock", () => {
 
     const user = userEvent.setup();
     renderWithTheme(<WorkflowDock />);
-    const chapterRegion = await screen.findByRole("region", { name: "章节首通清理进度" });
+    const chapterRegion = await screen.findByRole("region", { name: "推图进度" });
     expect(chapterRegion).toHaveTextContent("0 AP · 禁石 · 禁令咒");
     const maintenanceRegion = screen.getByRole("region", { name: "自动续刷进度" });
     expect(maintenanceRegion).toHaveTextContent("绿方块上限 90");
@@ -684,3 +684,31 @@ it.each(["重新返回原关卡续刷", "已手动返回，继续", "关闭续�
     expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).not.toContain("apply_cn_bond_workflow");
   },
 );
+
+it.each(["scanning", "paused", "waitingAp"] as const)("shows a natural AP push in the dock (%s)", async stage => {
+  const user = userEvent.setup();
+  const chapterClear = {
+    id: "main-1", mode: "storyPush" as const, stage, chapterId: 108, chapterName: "终局特异点",
+    projectId: "p1", quests: [], currentQuestId: 10802, completedQuests: 1, skippedQuests: 0,
+    totalQuests: 4, battleRuns: 2, message: "核对主线任务",
+    waitingAp: { neededAp: 17, observedAp: 5, wakeAt: new Date(2026, 11, 17, 19, 23).getTime() / 1000, reason: "自然体不足" },
+  };
+  vi.mocked(invoke).mockImplementation(async cmd => cmd === "get_cn_active_workflows"
+    ? emptyWorkflows({ chapterClear }) : { ...chapterClear, stage: "stopped" });
+  renderWithTheme(<WorkflowDock />);
+  const region = await screen.findByRole("region", { name: "推图进度" });
+  expect(region).toHaveTextContent("主线推进 · 终局特异点");
+  expect(region).toHaveTextContent("已完成 1 节 · 跳过 0 节 · 共 4 节");
+  expect(region).toHaveTextContent("消耗自然体力");
+  expect(region).toHaveTextContent("禁苹果 · 禁石 · 禁令咒");
+  expect(region).not.toHaveTextContent(/0 AP|storyPush|waitingAp|首通/);
+  expect(region).toHaveTextContent({ scanning: "核对主线进度", paused: "已暂停", waitingAp: "等待回体" }[stage]);
+  if (stage === "waitingAp") {
+    expect(region).toHaveTextContent(/本节需要 17 AP · 当前实测 5 AP · 预计回体完成 .*19:23/);
+    expect(screen.getByRole("button", { name: "重新核对并继续" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    expect(invoke).toHaveBeenCalledWith("stop_cn_chapter_clear_workflow", { workflowId: "main-1" });
+  } else {
+    expect(region).not.toHaveTextContent(/预计回体完成/);
+  }
+});

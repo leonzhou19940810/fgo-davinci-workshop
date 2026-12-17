@@ -5,6 +5,7 @@ import { invoke, listen } from "../../tauri";
 import type { CnActiveWorkflows as ActiveWorkflows } from "../../types/activeWorkflows";
 import type { DreamfireReceipt } from "../../types/battleMaintenance";
 import { chapterCanDiscard, chapterCanResume, chapterPauseActions, type ChapterClearStage } from "../../types/chapterClear";
+import { StoryPushSafety, StoryPushStatus } from "../quests/StoryPushStatus";
 import { formatInvokeError } from "../../utils/formatInvokeError";
 
 type CnActiveWorkflows = ActiveWorkflows & {
@@ -216,6 +217,7 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
   const maintenanceTerminal = maintenance != null && (maintenance.phase === "finished" || maintenance.phase === "cancelled");
   const maintenanceAttention = maintenance?.canRetry === true;
 
+  const storyPush = chapterClear?.mode === "storyPush";
   const chapterTerminal = chapterClear != null && (chapterClear.stage === "completed" || chapterClear.stage === "stopped");
   const chapterResumable = chapterClear != null && chapterCanResume(chapterClear);
   const schedulerAttention = scheduler?.phase === "circuitBroken" || scheduler?.phase === "paused";
@@ -489,31 +491,32 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
         <Box
           className={`workflow-dock-card${chapterResumable ? " workflow-dock-card--attention" : ""}`}
           role="region"
-          aria-label="章节首通清理进度"
+          aria-label="推图进度"
         >
           <Flex align="center" justify="between" gap="3" wrap="wrap">
             <Box className="workflow-dock-main">
               <Flex align="center" gap="2" wrap="wrap">
-                <Badge color={chapterResumable ? "amber" : "gray"} variant="soft">
-                  {chapterResumable
-                    ? "待你确认"
-                    : chapterClear.mode === "storyChapter"
-                      ? STORY_CHAPTER_STAGE_LABELS[chapterClear.stage]
-                      : CHAPTER_STAGE_LABELS[chapterClear.stage]}
-                </Badge>
+                {storyPush ? <StoryPushStatus workflow={chapterClear} /> : (
+                  <Badge color={chapterResumable ? "amber" : "gray"} variant="soft">
+                    {chapterResumable
+                      ? "待你确认"
+                      : chapterClear.mode === "storyChapter"
+                        ? STORY_CHAPTER_STAGE_LABELS[chapterClear.stage]
+                        : CHAPTER_STAGE_LABELS[chapterClear.stage]}
+                  </Badge>
+                )}
                 <Text size="2" weight="bold">
-                  {chapterClear.mode === "storyChapter"
-                    ? "主线物语自动推进"
-                    : chapterClear.mode === "storyList"
-                      ? "主线物语 0 AP 剧情"
-                      : chapterClear.mode === "freeQueue"
-                        ? `多章 ${chapterClear.allowNaturalAp ? "自然体" : "0 AP"} 首通 · 第 ${(chapterClear.currentChapterIndex ?? 0) + 1}/${chapterClear.chapters?.length || chapterClear.queuedChapterIds?.length || 1} 章`
-                        : "章节首通清理"} · {chapterClear.chapterName}
+                  {storyPush ? "主线推进"
+                    : chapterClear.mode === "storyChapter" ? "主线物语自动推进"
+                    : chapterClear.mode === "storyList" ? "主线物语 0 AP"
+                    : chapterClear.mode === "freeQueue"
+                      ? `多章 ${chapterClear.allowNaturalAp ? "自然体" : "0 AP"} 首通 · 第 ${(chapterClear.currentChapterIndex ?? 0) + 1}/${chapterClear.chapters?.length || chapterClear.queuedChapterIds?.length || 1} 章`
+                      : "自由关首通"} · {chapterClear.chapterName}
                 </Text>
                 <Text size="1" color="gray">
-                  {chapterClear.mode === "storyChapter"
+                  {chapterClear.mode === "storyChapter" || (storyPush && chapterClear.chapterId > 0)
                     ? `已完成 ${chapterClear.completedQuests} 节 · 跳过 ${chapterClear.skippedQuests} 节 · 共 ${chapterClear.totalQuests} 节`
-                    : chapterClear.mode === "storyList"
+                    : chapterClear.mode === "storyList" || storyPush
                       ? `已完成 ${chapterClear.completedQuests} 节 · 累计 ${chapterClear.battleRuns} 场战斗`
                       : chapterClear.mode === "freeQueue"
                         ? (() => {
@@ -525,11 +528,13 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                           })()
                         : `首通 ${chapterClear.completedQuests} 关 · 跳过 ${chapterClear.skippedQuests} 关 · 共 ${chapterClear.totalQuests} 关`}
                 </Text>
-                <Badge size="1" color="teal" variant="soft">
-                  {chapterClear.mode === "storyList" || chapterClear.mode === "storyChapter"
-                    ? "0 AP · 禁石 · 禁令咒"
-                    : chapterClear.allowNaturalAp ? "自然体 · 禁苹果/石/令咒" : "0 AP · 禁石 · 禁令咒 · 禁苹果/茶壶/风暴罐"}
-                </Badge>
+                {storyPush ? <StoryPushSafety /> : (
+                  <Badge size="1" color="teal" variant="soft">
+                    {chapterClear.mode === "storyList" || chapterClear.mode === "storyChapter"
+                      ? "0 AP · 禁石 · 禁令咒 · 禁苹果"
+                      : chapterClear.allowNaturalAp ? "自然体 · 禁苹果/石/令咒" : "0 AP · 禁石 · 禁令咒 · 禁苹果/茶壶/风暴罐"}
+                  </Badge>
+                )}
               </Flex>
               <Text as="p" size="2" color="gray" role="status" mt="1" mb="0">{chapterClear.message}</Text>
               {chapterClear.bondRotation && (chapterClear.bondRotation.enabled || chapterClear.bondRotation.rotations > 0) && (
@@ -601,7 +606,7 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                     if (alive.current) setWorkflows((current) => ({ ...current, chapterClear: updated }));
                   })}
                 >
-                  停止清理
+                  {storyPush ? "停止" : "停止清理"}
                 </Button>
               )}
             </Flex>

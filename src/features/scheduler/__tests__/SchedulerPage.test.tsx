@@ -155,6 +155,149 @@ describe("SchedulerPage", () => {
     });
   });
 
+  it("previews an unconfigured, disabled P25 between the storm pod and natural AP tasks", async () => {
+    const { invokeDevMock } = await import("../../../devMock");
+    current = await invokeDevMock<SchedulerState>("get_cn_scheduler_snapshot");
+    const task = current.tasks.find(entry => entry.id === "main_story_push");
+    expect(task).toMatchObject({ kind: "storyPush", priority: 25, enabled: false, config: { apReserve: 0 } });
+    renderWithTheme(<SchedulerPage onBack={vi.fn()} projects={sampleProjects} />);
+    const toggle = await screen.findByRole("switch", { name: "启用 主线剧情推进（自然体）" });
+    expect(toggle).not.toBeChecked();
+    const switches = screen.getAllByRole("switch");
+    expect(switches[switches.indexOf(toggle) - 1]).toHaveAccessibleName(/风暴罐清理/);
+    expect(switches[switches.indexOf(toggle) + 1]).toHaveAccessibleName(/日常自然体清体/);
+  });
+
+  function showStoryTask() {
+    const farm = current.tasks[1];
+    current.tasks = [{
+      ...farm, id: "main_story_push", kind: "storyPush", title: "主线剧情推进（自然体）", priority: 25,
+      description: "使用自然体推进主线", lastMessage: "请先配置队伍与主线章节后启用",
+      config: { ...farm.config, storyUniversalAuto: false },
+    }];
+    const previous = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "list_cn_main_story_chapters") return { chapters: [
+        { id: 108, era: "part1", name: "终局特异点", routeMode: "singleMap" },
+        { id: 201, era: "part15", name: "新宿", routeMode: "listOnly" },
+        { id: 311, era: "part2", name: "LB7 黄金树海纪行", routeMode: "manualOnly" },
+      ] };
+      if (cmd === "get_cn_main_story_plan") return {
+        chapterId: args?.chapterId, quests: [
+          { questId: 10801, name: "第1节 序幕" }, { questId: 10802, name: "第2节 攻略战", specialQuest: true },
+        ],
+      };
+      return previous(cmd, args);
+    });
+    return current.tasks[0];
+  }
+
+  it.each([true, false])("configures P25 inside the dialog and persists both story options (%s)", async enabled => {
+    showStoryTask();
+    const user = userEvent.setup();
+    renderWithTheme(<Theme appearance={enabled ? "light" : "dark"}>
+      <SchedulerPage onBack={vi.fn()} projects={sampleProjects} />
+    </Theme>);
+    expect(await screen.findByText("P25")).toBeVisible();
+    expect(screen.getByText("主线剧情推进（自然体）")).toBeVisible();
+    expect(screen.getByText("未配置")).toBeVisible();
+    expect(screen.getByText(/未绑定队伍 · 未选择主线章节/)).toBeVisible();
+    expect(invoke).not.toHaveBeenCalledWith("list_cn_main_story_chapters");
+    await user.click(screen.getByRole("button", { name: "配置" }));
+    const dialog = screen.getByRole("dialog");
+    const open = async (name: string) => {
+      await user.click(screen.getByRole("combobox", { name }));
+      expect(dialog).toContainElement(screen.getByRole("listbox"));
+    };
+    expect(screen.queryByRole("textbox", { name: "目标关卡 ID" })).toBeNull();
+    expect(screen.getByRole("textbox", { name: "预留自然体力" })).toHaveValue("0");
+    const auto = screen.getByRole("switch", { name: "主线通用自动打法（自动开技能 + 宝具优先）" });
+    const pause = screen.getByRole("switch", { name: "高难 / 特殊战进入前暂停" });
+    expect(auto).toBeChecked();
+    expect(pause).toBeChecked();
+    await open("绑定队伍");
+    expect(screen.queryByRole("option", { name: /术冠/ })).toBeNull();
+    await user.click(screen.getByRole("option", { name: "白纸化泛用队" }));
+    await open("主线章节");
+    expect(screen.queryByRole("option", { name: /当前地图/ })).toBeNull();
+    expect(screen.getByRole("option", { name: /LB7 黄金树海纪行（仅手动）/ })).toHaveAttribute("aria-disabled", "true");
+    await user.click(screen.getByRole("option", { name: "终局特异点" }));
+    expect(invoke).toHaveBeenCalledWith("get_cn_main_story_plan", { chapterId: 108 });
+    expect(screen.getByRole("combobox", { name: "起始节次" })).toHaveTextContent("从首节开始");
+    await open("起始节次");
+    await user.click(screen.getByRole("option", { name: /第2节 攻略战/ }));
+    await user.type(screen.getByRole("textbox", { name: "预留自然体力" }), "17");
+    if (!enabled) {
+      await user.click(auto);
+      await user.click(pause);
+    }
+    await user.click(screen.getByRole("button", { name: "保存配置" }));
+    expect(invoke).toHaveBeenCalledWith("update_cn_scheduler_task", {
+      patch: { taskId: "main_story_push", priority: 25, resetBreaker: false,
+        config: expect.objectContaining({
+          projectId: "team-1", chapterId: 108, chapterLabel: "终局特异点", startFromQuestId: 10802,
+          apReserve: 17, storyUniversalAuto: enabled, pauseOnSpecialQuests: enabled,
+        }),
+      },
+    });
+    const text = enabled ? "开启" : "关闭";
+    expect(await screen.findByText(`队伍：白纸化泛用队 · 终局特异点 · 通用自动打法${text} · 高难暂停${text} · 预留 17 AP`)).toBeVisible();
+    expect(screen.queryByText("未配置")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "配置" }));
+    expect(screen.getByRole("switch", { name: /主线通用自动打法/ })).toHaveAttribute("aria-checked", String(enabled));
+    expect(screen.getByRole("switch", { name: /高难/ })).toHaveAttribute("aria-checked", String(enabled));
+    expect(screen.getByRole("combobox", { name: "起始节次" })).toHaveTextContent("第2节");
+    await user.click(screen.getByRole("combobox", { name: "主线章节" }));
+    await user.click(screen.getByRole("option", { name: "新宿" }));
+    await user.click(screen.getByRole("button", { name: "保存配置" }));
+    expect(current.tasks[0].config).toMatchObject({ chapterId: 201, startFromQuestId: null });
+  });
+
+  it("shows a bound P25 task waiting for natural AP and its next run", async () => {
+    const task = showStoryTask();
+    task.config = { ...task.config, projectId: "team-1", chapterId: 108, chapterLabel: "终局特异点", apReserve: 8 };
+    task.status = "waiting";
+    task.lastMessage = "自然体不足";
+    task.nextRunAt = new Date(2026, 11, 17, 13, 45).getTime() / 1000;
+    renderWithTheme(<SchedulerPage onBack={vi.fn()} projects={sampleProjects} />);
+    expect(await screen.findByText("等待回体")).toBeVisible();
+    expect(screen.getByText("自然体不足 · 下次 13:45")).toBeVisible();
+    expect(screen.getByText(/白纸化泛用队 · 终局特异点 · 通用自动打法关闭 · 高难暂停开启 · 预留 8 AP/)).toBeVisible();
+  });
+
+  it.each(["主线等待终端体力核对", "设备未连接"])("keeps non-AP waits distinct on P25 (%s)", async reason => {
+    const task = showStoryTask();
+    task.config = { ...task.config, projectId: "team-1", chapterId: 108 };
+    task.status = "waiting";
+    task.lastMessage = reason;
+    renderWithTheme(<SchedulerPage onBack={vi.fn()} projects={sampleProjects} />);
+    expect(await screen.findByText(reason)).toBeVisible();
+    expect(screen.getByText("等待排程")).toBeVisible();
+    expect(screen.queryByText("等待回体")).toBeNull();
+  });
+
+  it("keeps the last section reachable by keyboard in a long P25 menu", async () => {
+    const task = showStoryTask();
+    task.config = { ...task.config, projectId: "team-1", chapterId: 108 };
+    const previous = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => cmd === "get_cn_main_story_plan"
+      ? { chapterId: 108, quests: Array.from({ length: 80 }, (_, i) => ({ questId: 10801 + i, name: `第${i + 1}节` })) }
+      : previous(cmd, args));
+    const user = userEvent.setup();
+    renderWithTheme(<SchedulerPage onBack={vi.fn()} projects={sampleProjects} />);
+    await user.click(await screen.findByRole("button", { name: "配置" }));
+    const dialog = screen.getByRole("dialog");
+    const start = await screen.findByRole("combobox", { name: "起始节次" });
+    await user.click(start);
+    expect(dialog).toContainElement(screen.getByRole("listbox"));
+    await user.keyboard("{End}");
+    await waitFor(() => expect(screen.getByRole("option", { name: "第80节" })).toHaveFocus());
+    await user.keyboard("{Enter}");
+    expect(start).toHaveTextContent("第80节");
+    await user.click(screen.getByRole("button", { name: "保存配置" }));
+    expect(current.tasks[0].config.startFromQuestId).toBe(10880);
+  });
+
   function showPodTask() {
     const farm = current.tasks[1];
     current.tasks = [{

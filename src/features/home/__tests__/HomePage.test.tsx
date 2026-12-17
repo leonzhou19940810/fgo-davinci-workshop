@@ -98,14 +98,15 @@ describe("HomePage", () => {
     expect(await screen.findByText("16 / 173")).toBeVisible();
     expect(screen.getByText("第 2 部第 1 章 → 奏章Ⅳ · 173 关")).toBeVisible();
     expect(screen.getByRole("progressbar", { name: "首通进度" })).toHaveValue(16);
-    expect(screen.getByText("0 AP 核对 · 禁圣晶石/令咒/苹果")).toBeVisible();
+    expect(screen.getByRole("heading", { name: "推图" })).toBeVisible();
+    expect(screen.getByText("禁苹果 · 禁石 · 禁令咒")).toBeVisible();
     expect(screen.getByText("当前队伍 · 周回一队")).toBeVisible();
     expect(screen.getAllByLabelText("已完成")).toHaveLength(2);
     expect(screen.getByText("待确认")).toBeVisible();
     const ledger = within(screen.getByRole("region", { name: "迦勒底概览" }));
     expect(ledger.getAllByRole("definition").map(item => item.textContent)).toEqual(["47", "0", "123,456", "5"]);
     expect(clear).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "一键清理 0 AP" }));
+    await user.click(screen.getByRole("button", { name: "前往推图" }));
     await user.click(screen.getByRole("button", { name: "切换编队" }));
     expect(clear).toHaveBeenCalledOnce();
     expect(team).toHaveBeenCalledOnce();
@@ -143,7 +144,7 @@ describe("HomePage", () => {
     expect(screen.getByText("-- / --")).toBeVisible();
     expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "同步迦勒底账本 →" })).toBeEnabled();
-    await userEvent.setup().click(screen.getByRole("button", { name: "一键清理 0 AP" }));
+    await userEvent.setup().click(screen.getByRole("button", { name: "前往推图" }));
     expect(clear).toHaveBeenCalledOnce();
   });
 

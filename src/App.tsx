@@ -628,6 +628,14 @@ function App({
                     ignoreLedger: options.ignoreLedger ?? false,
                     allowNaturalAp: options.allowNaturalAp,
                   }),
+                  startStoryPush: async (options) => invoke<ChapterClearWorkflow>("start_cn_main_story_push_workflow", {
+                    config: await loadFreshChapterConfig(),
+                    chapterId: options.chapterId,
+                    startFromQuestId: options.startFromQuestId ?? null,
+                    questTeamOverrides: options.questTeamOverrides ?? {},
+                    pauseOnSpecialQuests: options.pauseOnSpecialQuests ?? true,
+                    storyUniversalAuto: options.storyUniversalAuto ?? true,
+                  }),
                   startStoryList: async (options) => invoke<ChapterClearWorkflow>("start_cn_story_list_workflow", {
                     config: await loadFreshChapterConfig(),
                     chapterId: options?.chapterId ?? null,

@@ -28,6 +28,7 @@ describe("新手教程与功能指南", () => {
     for (const heading of ["环境与多开连接", "关卡与养成", "迦勒底同步与羁绊计算", "任务调度与自动更新提醒"]) {
       expect(dialog.getByText(heading)).toBeVisible();
     }
+    expect(dialog.getByText(/国服「推图」.*自然体力.*主线物语 0 AP.*自由关首通/)).toBeVisible();
     await user.click(dialog.getByRole("button", { name: "打开完整图文指南 ↗" }));
     expect(openExternalUrl).toHaveBeenCalledWith("https://github.com/leonzhou19940810/fgo-davinci-workshop/blob/main/docs/user-guide.md");
     await user.click(dialog.getByRole("button", { name: "观看 B 站视频教程 ↗" }));

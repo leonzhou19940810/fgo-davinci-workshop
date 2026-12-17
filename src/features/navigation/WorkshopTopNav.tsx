@@ -8,7 +8,7 @@ type Destination = Extract<View, "home" | "questGuide" | "team" | "scheduler" | 
 
 const destinations: { view: Destination; label: string; cnOnly?: boolean }[] = [
   { view: "home", label: "工坊总览" },
-  { view: "questGuide", label: "0 AP 清理", cnOnly: true },
+  { view: "questGuide", label: "推图", cnOnly: true },
   { view: "team", label: "编队出击" },
   { view: "scheduler", label: "自动排程", cnOnly: true },
   { view: "chaldea", label: "迦勒底同步" },

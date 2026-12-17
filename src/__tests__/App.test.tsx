@@ -168,19 +168,36 @@ describe("App active project restore", () => {
     renderWithTheme(<App theme="light" themePreference="system" onThemeChange={vi.fn()} />);
     const nav = within(await screen.findByRole("navigation", { name: "工坊导航" }));
     expect(nav.getAllByRole("button").map(button => button.textContent)).toEqual([
-      "工坊总览", "0 AP 清理", "编队出击", "自动排程", "迦勒底同步",
+      "工坊总览", "推图", "编队出击", "自动排程", "迦勒底同步",
     ]);
-    await user.click(await screen.findByRole("button", { name: "一键清理 0 AP" }));
-    expect(await screen.findByRole("tab", { name: "章节首通清理", selected: true })).toBeVisible();
+    await user.click(await screen.findByRole("button", { name: "前往推图" }));
+    expect(await screen.findByRole("tab", { name: "推图", selected: true })).toBeVisible();
     await user.click(screen.getByRole("tab", { name: "关卡查询" }));
-    await user.click(nav.getByRole("button", { name: "0 AP 清理" }));
-    expect(await screen.findByRole("tab", { name: "章节首通清理", selected: true })).toBeVisible();
+    await user.click(nav.getByRole("button", { name: "推图" }));
+    expect(await screen.findByRole("tab", { name: "推图", selected: true })).toBeVisible();
     await user.click(screen.getByRole("button", { name: "达·芬奇工房" }));
     await user.click(screen.getByRole("button", { name: "国服关卡资料与种火" }));
     expect(await screen.findByRole("tab", { name: "关卡查询", selected: true })).toBeVisible();
     expect(invoke).not.toHaveBeenCalledWith("start_cn_chapter_clear_queue_workflow", expect.anything());
-    await user.click(nav.getByRole("button", { name: "0 AP 清理" }));
-    expect(await screen.findByRole("tab", { name: "章节首通清理", selected: true })).toBeVisible();
+    await user.click(nav.getByRole("button", { name: "推图" }));
+    expect(await screen.findByRole("tab", { name: "推图", selected: true })).toBeVisible();
+  });
+
+  it("starts a natural AP push from the current map with the active project only after clicking start", async () => {
+    installAppMock("project-1", { server: "CN" });
+    const user = userEvent.setup();
+    renderWithTheme(<App theme="light" themePreference="system" onThemeChange={vi.fn()} />);
+    await user.click(await screen.findByRole("button", { name: "推图" }));
+    expect(await screen.findByRole("radio", { name: "主线推进" })).toBeChecked();
+    const start = await screen.findByRole("button", { name: /开始主线推进/ });
+    await waitFor(() => expect(start).toBeEnabled());
+    expect(invoke).not.toHaveBeenCalledWith("start_cn_main_story_push_workflow", expect.anything());
+    await user.click(start);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_cn_main_story_push_workflow", {
+      config: expect.objectContaining({ projectId: "project-1" }),
+      chapterId: 0, startFromQuestId: null, questTeamOverrides: {},
+      storyUniversalAuto: true, pauseOnSpecialQuests: true,
+    }));
   });
 
   it("retains custom chapters and ledger choice across repeated 0 AP requests and quest lookup", async () => {
@@ -198,8 +215,9 @@ describe("App active project restore", () => {
     const user = userEvent.setup();
     renderWithTheme(<App theme="light" themePreference="system" onThemeChange={vi.fn()} />);
     await screen.findByText("第一套");
-    const clear = screen.getByRole("button", { name: "0 AP 清理" });
+    const clear = screen.getByRole("button", { name: "推图" });
     await user.click(clear);
+    await user.click(await screen.findByRole("radio", { name: "自由关首通" }));
     await user.click(await screen.findByRole("button", { name: "自定义多章勾选" }));
     const checkbox = (name: RegExp) => screen.getByRole("checkbox", { name });
     await user.click(checkbox(/第1章/));
@@ -218,7 +236,7 @@ describe("App active project restore", () => {
     await user.click(screen.getByRole("tab", { name: "关卡查询" }));
     expect(screen.queryByRole("checkbox", { name: /忽略已领台账/ })).not.toBeInTheDocument();
     await user.click(clear);
-    expect(screen.getByRole("tab", { name: "章节首通清理", selected: true })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "推图", selected: true })).toBeVisible();
     expectSelection();
   });
 
@@ -373,7 +391,7 @@ describe("App active project restore", () => {
     expect(await screen.findByText(message)).toBeInTheDocument();
     await waitFor(() => {
       for (const name of ["工坊总览", "编队出击", "迦勒底同步"]) expect(nav.getByRole("button", { name })).toBeEnabled();
-      for (const name of ["0 AP 清理", "自动排程"]) expect(nav.getByRole("button", { name })).toBeDisabled();
+      for (const name of ["推图", "自动排程"]) expect(nav.getByRole("button", { name })).toBeDisabled();
       expect(screen.getByRole("button", { name: "打开设置" })).toBeEnabled();
       for (const name of ["返回", "CV 调试"]) expect(screen.getByRole("button", { name })).toBeEnabled();
     });

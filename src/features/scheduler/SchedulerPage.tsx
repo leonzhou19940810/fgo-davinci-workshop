@@ -33,6 +33,8 @@ import type {
   SchedulerTaskPatch,
   TaskStatus,
 } from "../../types/scheduler";
+import { MainStoryFields } from "../quests/MainStoryFields";
+import { useMainStory } from "../quests/useMainStory";
 import { formatInvokeError } from "../../utils/formatInvokeError";
 
 const PHASE_LABELS: Record<SchedulerPhase, { text: string; color: "gray" | "green" | "blue" | "amber" | "red" }> = {
@@ -85,6 +87,16 @@ function formatCountdown(ts?: number | null): string {
   return m > 0 ? `约 ${h} 小时 ${m} 分后（${formatClock(ts)}）` : `约 ${h} 小时后（${formatClock(ts)}）`;
 }
 
+function storyDraft(config: SchedulerTaskConfig): SchedulerTaskConfig {
+  // Rust serializes false even for a new, unconfigured task. Preserve saved opt-outs.
+  const fresh = !config.projectId && !config.chapterId && config.pauseOnSpecialQuests == null;
+  return {
+    ...config,
+    storyUniversalAuto: fresh || (config.storyUniversalAuto ?? true),
+    pauseOnSpecialQuests: config.pauseOnSpecialQuests ?? true,
+  };
+}
+
 function summarizeTaskConfig(task: ScheduledTaskEntry, projectNames: Map<string, string>): string {
   const parts: string[] = [];
   if (task.config.projectId) {
@@ -99,6 +111,13 @@ function summarizeTaskConfig(task: ScheduledTaskEntry, projectNames: Map<string,
   } else if (task.kind === "naturalApFarm") {
     if (task.config.questId) parts.push(`关卡 ${task.config.questLabel || `#${task.config.questId}`}`);
     parts.push(`单场 ${task.config.apCost} AP · 阈值 ${task.config.minApToStart} AP${task.config.apReserve > 0 ? `（预留 ${task.config.apReserve}）` : ""} · 单轮上限 ${task.config.maxRunsPerCycle} 场`);
+  } else if (task.kind === "storyPush") {
+    const config = storyDraft(task.config);
+    if (!config.projectId) parts.push("未绑定队伍");
+    parts.push(config.chapterId ? config.chapterLabel || `主线章节 #${config.chapterId}` : "未选择主线章节");
+    parts.push(config.storyUniversalAuto ? "通用自动打法开启" : "通用自动打法关闭");
+    parts.push(config.pauseOnSpecialQuests ? "高难暂停开启" : "高难暂停关闭");
+    parts.push(`预留 ${config.apReserve} AP`);
   } else if (task.kind === "zeroApChapterClear") {
     const modeText = task.config.chapterClearMode === "freeQueue"
       ? "多章自由关连清"
@@ -373,6 +392,11 @@ export function SchedulerPage({
           <Box className="scheduler-task-list">
             {state?.tasks.map((task) => {
               const statusInfo = TASK_STATUS_LABELS[task.status];
+              const isStory = task.kind === "storyPush";
+              const unconfigured = isStory && (!task.config.projectId || !task.config.chapterId);
+              // Waiting also covers HUD checks and retries. Only label confirmed recovery.
+              const waitingAp = isStory && !unconfigured && task.status === "waiting"
+                && /回体|自然恢复|自然体力?不足|AP 不足/.test(task.lastMessage);
               return (
                 <Flex
                   key={task.id}
@@ -393,7 +417,8 @@ export function SchedulerPage({
                       <Flex align="center" gap="2" wrap="wrap">
                         <Badge size="1" color="gray" variant="surface">P{task.priority}</Badge>
                         <Text size="2" weight="medium">{task.title}</Text>
-                        <Badge size="1" color={statusInfo.color} variant="soft">{statusInfo.text}</Badge>
+                        <Badge size="1" color={statusInfo.color} variant="soft">{waitingAp ? "等待回体" : statusInfo.text}</Badge>
+                        {unconfigured && <Badge size="1" color="amber">未配置</Badge>}
                         <Badge size="1" color="gray" variant="soft">
                           {task.resumePolicy === "restart" ? "边界可重启" : "人工核对"}
                         </Badge>
@@ -492,7 +517,9 @@ function TaskConfigDialog({
   onSave: (patch: SchedulerTaskPatch) => Promise<void>;
 }) {
   const [priority, setPriority] = useState(String(task.priority));
-  const [config, setConfig] = useState<SchedulerTaskConfig>({ ...task.config });
+  const isStory = task.kind === "storyPush";
+  const [config, setConfig] = useState<SchedulerTaskConfig>(() => isStory ? storyDraft(task.config) : { ...task.config });
+  const mainStory = useMainStory(isStory, config.chapterId);
   const [saving, setSaving] = useState(false);
   const [dialogContainer, setDialogContainer] = useState<HTMLDivElement | null>(null);
   const [chapterOptions, setChapterOptions] = useState<ChapterPresetOption[]>(STATIC_STORY_PRESETS);
@@ -524,7 +551,7 @@ function TaskConfigDialog({
   }, [activities, grandWar, isActivity, config.questId]);
   const needsQuest = isPodTask || task.kind === "naturalApFarm";
   const needsChapter = task.kind === "zeroApChapterClear";
-  const needsTeam = needsQuest || needsChapter;
+  const needsTeam = needsQuest || needsChapter || isStory;
 
   useEffect(() => {
     if (!isPodTask) return;
@@ -558,7 +585,7 @@ function TaskConfigDialog({
     }
   }
 
-  function editNumber(field: "apCost" | "minApToStart" | "maxRunsPerCycle" | "minStormPods", value: string) {
+  function editNumber(field: "apReserve" | "apCost" | "minApToStart" | "maxRunsPerCycle" | "minStormPods", value: string) {
     if (/^\d*$/.test(value)) setConfig((c) => ({ ...c, [field]: Number(value) }));
   }
 
@@ -798,6 +825,26 @@ function TaskConfigDialog({
                 </Box>
               )}
             </>
+          )}
+
+          {isStory && (
+            <MainStoryFields
+              story={mainStory}
+              draft={config}
+              disabled={saving}
+              dialogContainer={dialogContainer}
+              onChapterChange={(chapterId, chapterLabel) => setConfig(c => ({
+                ...c, chapterId, chapterLabel, startFromQuestId: null,
+              }))}
+              onStartChange={id => setConfig(c => ({ ...c, startFromQuestId: id }))}
+              onOptionChange={(field, value) => setConfig(c => ({ ...c, [field]: value }))}
+            >
+              <Box className="scheduler-field-row">
+                <Text size="1" weight="medium">预留自然体力（AP）</Text>
+                <TextField.Root aria-label="预留自然体力" inputMode="numeric" value={String(config.apReserve)}
+                  onChange={event => editNumber("apReserve", event.target.value)} />
+              </Box>
+            </MainStoryFields>
           )}
 
           {needsChapter && (

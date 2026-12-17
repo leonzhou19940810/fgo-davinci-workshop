@@ -464,7 +464,7 @@ export function QuestGuide({
         >
           <Tabs.List aria-label="国服关卡模式">
             <Tabs.Trigger value="search" aria-label="关卡查询">关卡查询</Tabs.Trigger>
-            <Tabs.Trigger value="chapterClear" aria-label="章节首通清理">章节首通清理</Tabs.Trigger>
+            <Tabs.Trigger value="chapterClear" aria-label="推图">推图</Tabs.Trigger>
           </Tabs.List>
           <Tabs.Content value="search" className="quest-guide-tab-panel">
             <Flex gap="2" align="center" wrap="wrap">

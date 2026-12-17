@@ -196,11 +196,14 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "get_cn_zero_ap_queue_preset":
     case "list_cn_main_interludes":
     case "get_cn_main_interlude_plan":
+    case "list_cn_main_story_chapters":
+    case "get_cn_main_story_plan":
     case "start_cn_chapter_clear_workflow":
     case "start_cn_chapter_clear_queue_workflow":
     case "retry_skipped_cn_chapter_clear_workflow":
     case "start_cn_story_list_workflow":
     case "start_cn_story_chapter_workflow":
+    case "start_cn_main_story_push_workflow":
     case "resume_cn_chapter_clear_workflow":
     case "stop_cn_chapter_clear_workflow":
     case "get_pending_bond_route":

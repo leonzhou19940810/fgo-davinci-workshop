@@ -15,11 +15,15 @@ import type {
   FreeChapterCatalog,
   MainInterludeCatalog,
   MainInterludePlan,
+  MainStoryPushOptions,
   ZeroApQueuePreset,
 } from "../../types/chapterClear";
 import { chapterCanDiscard, chapterCanResume, chapterPauseActions } from "../../types/chapterClear";
 import type { Project } from "../../types/project";
 import { formatInvokeError } from "../../utils/formatInvokeError";
+import { MainStoryFields } from "./MainStoryFields";
+import { StoryPushSafety, StoryPushStatus } from "./StoryPushStatus";
+import { useMainStory } from "./useMainStory";
 import { QuestBattleIntelSummary } from "./QuestBattleIntelSummary";
 
 const freeStageLabels: Record<ChapterClearStage, string> = {
@@ -52,20 +56,17 @@ const skipReasonLabels: Record<ChapterClearSkipReason, string> = {
 const storyQuestLabels: Record<ChapterClearQuestStatus, string> = {
   pending: "待推进", running: "推进中", completed: "本节完成", skipped: "已跳过", paused: "已暂停",
 };
-type PanelTab = "free" | "story";
+type PanelTab = "storyPush" | "story" | "free";
+const initialPush: MainStoryPushOptions = {
+  chapterId: 0, startFromQuestId: null, questTeamOverrides: {},
+  pauseOnSpecialQuests: true, storyUniversalAuto: true,
+};
 const unfinished = (value: ChapterClearWorkflow | null) =>
   value != null && (value.bondRotation?.needsVerification === true
     || (value.stage !== "completed" && value.stage !== "stopped"));
-const workflowMode = (value: ChapterClearWorkflow | null): ChapterClearMode =>
-  value?.mode === "freeQueue"
-    ? "freeQueue"
-    : value?.mode === "storyChapter"
-      ? "storyChapter"
-      : value?.mode === "storyList"
-        ? "storyList"
-        : "free";
+const workflowMode = (value: ChapterClearWorkflow | null): ChapterClearMode => value?.mode ?? "free";
 const modeToTab = (mode: ChapterClearMode): PanelTab =>
-  mode === "free" || mode === "freeQueue" ? "free" : "story";
+  mode === "storyPush" ? "storyPush" : mode === "free" || mode === "freeQueue" ? "free" : "story";
 const SPECIAL_QUEST_PAUSE_TOKEN = "__pause__";
 const DEFAULT_TEAM_VALUE = "__default__";
 const isSpecialStoryQuest = (quest: ChapterClearQuest): boolean => {
@@ -86,7 +87,8 @@ export function ChapterClearPanel({
   onEditTeam?: () => void;
   onLockedChange?: (locked: boolean) => void;
 }) {
-  const [tab, setTab] = useState<PanelTab>("free");
+  const [tab, setTab] = useState<PanelTab>("storyPush");
+  const [push, setPush] = useState(initialPush);
   const [catalog, setCatalog] = useState<FreeChapterCatalog | null>(null);
   const [chapterId, setChapterId] = useState<number>();
   const [queuePreset, setQueuePreset] = useState<ZeroApQueuePreset | null>(null);
@@ -128,6 +130,16 @@ export function ChapterClearPanel({
   const diagnosticRequest = useRef(0);
   const actionBusy = useRef(false);
 
+  const showWorkflow = useCallback((value: ChapterClearWorkflow) => {
+    const nextTab = modeToTab(workflowMode(value));
+    setTab(nextTab);
+    if (nextTab === "free") setChapterId(value.chapterId);
+    if (nextTab === "story") setStoryChapterId(value.chapterId);
+    if (nextTab === "storyPush") {
+      setPush(current => current.chapterId === value.chapterId ? current : { ...initialPush, chapterId: value.chapterId });
+    }
+  }, []);
+
   const refreshWorkflow = useCallback(async () => {
     if (actionBusy.current) return;
     const request = ++workflowRequest.current;
@@ -137,19 +149,11 @@ export function ChapterClearPanel({
       setWorkflow(value);
       setWorkflowLoaded(true);
       setWorkflowError("");
-      if (unfinished(value)) {
-        const nextMode = workflowMode(value);
-        setTab(modeToTab(nextMode));
-        if (nextMode === "free" || nextMode === "freeQueue") {
-          setChapterId(value!.chapterId);
-        } else {
-          setStoryChapterId(value!.chapterId);
-        }
-      }
+      if (value && unfinished(value)) showWorkflow(value);
     } catch (error) {
       if (alive.current && request === workflowRequest.current) setWorkflowError(formatInvokeError(error));
     }
-  }, []);
+  }, [showWorkflow]);
 
   useEffect(() => {
     alive.current = true;
@@ -158,7 +162,7 @@ export function ChapterClearPanel({
     const profiles = listen("profile-changed", () => {
       workflowRequest.current++;
       setWorkflow(null); setWorkflowLoaded(false); setActionError("");
-      setQuestTeamOverrides({}); setResumeTeamOverride("");
+      setQuestTeamOverrides({}); setResumeTeamOverride(""); setPush(initialPush);
       setReloadCatalog(n => n + 1);
       void refreshWorkflow();
     });
@@ -251,14 +255,7 @@ export function ChapterClearPanel({
       const value = await action();
       if (alive.current && request === workflowRequest.current) {
         setWorkflow(value); setWorkflowLoaded(true); setWorkflowError("");
-        if (!value) return;
-        const nextMode = workflowMode(value);
-        setTab(modeToTab(nextMode));
-        if (nextMode === "free" || nextMode === "freeQueue") {
-          setChapterId(value.chapterId);
-        } else {
-          setStoryChapterId(value.chapterId);
-        }
+        if (value) showWorkflow(value);
       }
     } catch (error) {
       if (alive.current && request === workflowRequest.current) setActionError(formatInvokeError(error));
@@ -274,9 +271,10 @@ export function ChapterClearPanel({
   }, [locked, onLockedChange]);
   useEffect(() => () => onLockedChange?.(false), [onLockedChange]);
 
-  const selectedWorkflow = tab === "free"
-    ? (workflow && (workflowMode(workflow) === "freeQueue" || (workflowMode(workflow) === "free" && workflow.chapterId === chapterId)) ? workflow : null)
-    : (workflow && workflowMode(workflow) !== "free" && workflowMode(workflow) !== "freeQueue" && (unfinished(workflow) || workflow.chapterId === storyChapterId) ? workflow : null);
+  const mainStory = useMainStory(tab === "storyPush" && !locked, push.chapterId, reloadCatalog);
+  const selectedChapterId = tab === "free" ? chapterId : tab === "storyPush" ? push.chapterId : storyChapterId;
+  const selectedWorkflow = workflow && modeToTab(workflowMode(workflow)) === tab
+    && (locked || workflow.mode === "freeQueue" || workflow.chapterId === selectedChapterId) ? workflow : null;
   const natural = tab === "free" && (locked ? selectedWorkflow?.allowNaturalAp === true : allowNaturalAp);
   const apMode = natural ? "自然体" : "0 AP";
   const selectedWorkflowMode = workflowMode(selectedWorkflow);
@@ -305,7 +303,7 @@ export function ChapterClearPanel({
   const stageLabels = selectedWorkflowMode === "storyChapter"
     ? storyChapterStageLabels
     : tab === "story" ? storyStageLabels : freeStageLabels;
-  const rowStatusLabels = tab === "story" ? storyQuestLabels : questLabels;
+  const rowStatusLabels = tab === "free" ? questLabels : storyQuestLabels;
   const selectedMainInterlude = storyCatalog?.chapters.find(chapter => chapter.id === storyChapterId) ?? null;
   const autoRouteMode = storyPlan?.autoRouteMode ?? selectedMainInterlude?.autoRouteMode ?? "listOnly";
   const canAutoRoute = storyChapterId > 0 && (autoRouteMode === "gateList" || autoRouteMode === "singleMap");
@@ -315,7 +313,8 @@ export function ChapterClearPanel({
     .map(quest => quest.questId);
   const allSpecialPaused = specialQuestIds.length > 0
     && specialQuestIds.every(id => questTeamOverrides[id] === SPECIAL_QUEST_PAUSE_TOKEN);
-  const activeDataPack = (tab === "story" ? storyCatalog?.dataPack : catalog?.dataPack) ?? catalog?.dataPack ?? storyCatalog?.dataPack ?? null;
+  const activeDataPack = tab === "storyPush" ? mainStory.catalog?.dataPack
+    : (tab === "story" ? storyCatalog?.dataPack : catalog?.dataPack) ?? catalog?.dataPack ?? storyCatalog?.dataPack ?? null;
 
   useEffect(() => {
     setResumeTeamOverride("");
@@ -355,7 +354,7 @@ export function ChapterClearPanel({
     }
   }
 
-  return <Flex direction="column" gap="3" minHeight="0" flexGrow="1" role="region" aria-label="章节首通清理">
+  return <Flex direction="column" gap="3" minHeight="0" flexGrow="1" role="region" aria-label="推图">
     <Flex gap="3" align="center" wrap="wrap">
       <SegmentedControl.Root
         size="2"
@@ -368,8 +367,9 @@ export function ChapterClearPanel({
           setActionError("");
         }}
       >
-        <SegmentedControl.Item value="free">主线自由关首通</SegmentedControl.Item>
-        <SegmentedControl.Item value="story">主线物语 0 AP 剧情</SegmentedControl.Item>
+        <SegmentedControl.Item value="storyPush">主线推进</SegmentedControl.Item>
+        <SegmentedControl.Item value="story">主线物语 0 AP</SegmentedControl.Item>
+        <SegmentedControl.Item value="free">自由关首通</SegmentedControl.Item>
       </SegmentedControl.Root>
 
       <Button size="1" color="gray" variant="ghost" disabled={catalogBusy || storyCatalogBusy || busy} onClick={() => {
@@ -403,7 +403,21 @@ export function ChapterClearPanel({
       )}
     </Flex>
 
-    {tab === "free" ? (
+    {tab === "storyPush" ? (
+      locked ? <Text size="2" weight="medium">{selectedWorkflow?.chapterName}</Text> : (
+        <MainStoryFields
+          story={mainStory}
+          draft={push}
+          disabled={busy}
+          onChapterChange={id => {
+            setPush(current => ({ ...current, chapterId: id, startFromQuestId: null, questTeamOverrides: {} }));
+            setActionError("");
+          }}
+          onStartChange={id => setPush(current => ({ ...current, startFromQuestId: id }))}
+          onOptionChange={(field, value) => setPush(current => ({ ...current, [field]: value }))}
+        />
+      )
+    ) : tab === "free" ? (
       <>
         <Flex gap="2" align="center" wrap="wrap">
           <Select.Root value={chapterId?.toString() ?? ""} disabled={catalogBusy || busy || locked}
@@ -631,7 +645,9 @@ export function ChapterClearPanel({
     )}
 
     <Flex gap="2" align="center" wrap="wrap" aria-label="安全护栏">
-      {natural ? <>
+      {tab === "storyPush" ? <StoryPushSafety /> : tab === "story" ? (
+        <Badge size="1" color="teal" variant="soft">0 AP · 禁石 · 禁令咒 · 禁苹果</Badge>
+      ) : natural ? <>
         <Badge size="1" color="amber" variant="soft">自然体 · 禁苹果/石/令咒</Badge>
         <Badge size="1" color="teal" variant="soft">禁茶壶/风暴罐</Badge>
       </> : <>
@@ -648,13 +664,15 @@ export function ChapterClearPanel({
 
     <Flex gap="3" align="center" wrap="wrap">
       {selectedWorkflow && <>
-        <Badge color={resumable ? "amber" : "gray"}>{stageLabels[selectedWorkflow.stage]}</Badge>
-        {selectedWorkflowMode === "storyChapter" ? (
+        {selectedWorkflowMode === "storyPush"
+          ? <StoryPushStatus workflow={selectedWorkflow} />
+          : <Badge color={resumable ? "amber" : "gray"}>{stageLabels[selectedWorkflow.stage]}</Badge>}
+        {selectedWorkflowMode === "storyChapter" || (selectedWorkflowMode === "storyPush" && selectedWorkflow.chapterId > 0) ? (
           <>
             <Text size="2">已完成 {selectedWorkflow.completedQuests} 节 · 已跳过 {selectedWorkflow.skippedQuests} 节 · 共 {selectedWorkflow.totalQuests} 节</Text>
             <Text size="1" color="gray">累计完成 {selectedWorkflow.battleRuns} 场战斗</Text>
           </>
-        ) : selectedWorkflowMode === "storyList" ? (
+        ) : selectedWorkflowMode === "storyList" || selectedWorkflowMode === "storyPush" ? (
           <Text size="2">已完成 {selectedWorkflow.completedQuests} 节 · 累计完成 {selectedWorkflow.battleRuns} 场战斗</Text>
         ) : selectedWorkflowMode === "freeQueue" ? (
           <>
@@ -671,6 +689,14 @@ export function ChapterClearPanel({
           </>
         )}
       </>}
+
+      {!locked && start && tab === "storyPush" && (
+        <Button size="2"
+          disabled={busy || !workflowLoaded || !start.startStoryPush || mainStory.chapter?.routeMode === "manualOnly"}
+          onClick={() => void act(() => start.startStoryPush!(push))}>
+          用「{start.teamName}」开始主线推进
+        </Button>
+      )}
 
       {!locked && start && tab === "free" && hasQueueSelection && start.startQueue && (
         <Button
@@ -729,7 +755,7 @@ export function ChapterClearPanel({
 
       {!locked && !start && (
         <Flex align="center" gap="2" wrap="wrap">
-          <Text size="2" color="gray">先在编队配置队伍与战斗指令，再开始首通清理。</Text>
+          <Text size="2" color="gray">{tab === "storyPush" ? "请先选择出击队伍。" : "先在编队配置队伍与战斗指令，再开始首通清理。"}</Text>
           {onEditTeam && (
             <Button type="button" size="1" variant="soft" onClick={onEditTeam}>
               <Pencil1Icon />前往编队
@@ -808,7 +834,7 @@ export function ChapterClearPanel({
       )}
       {(running || (resumable && selectedWorkflow.stage !== "stopped")) && (
         <Button size="2" color="gray" variant="soft" disabled={busy} onClick={() => void act(() => invoke<ChapterClearWorkflow>("stop_cn_chapter_clear_workflow", { workflowId: selectedWorkflow.id }))}>
-          停止清理
+          {tab === "storyPush" ? "停止" : "停止清理"}
         </Button>
       )}
       {!running && retryableSkippedCount > 0 && selectedWorkflow && !selectedWorkflow.bondRotation?.blocked && !selectedWorkflow.bondRotation?.needsVerification && (
@@ -901,7 +927,7 @@ export function ChapterClearPanel({
     )}
 
     <Box className="quest-scroll-list">
-      {selectedWorkflow ? (
+      {selectedWorkflow && (locked || tab !== "storyPush") ? (
         visibleWorkflowQuests.length > 0 ? visibleWorkflowQuests.map(quest => (
           <Flex key={quest.questId} gap="3" align="center" justify="between" py="2" className="quest-list-row">
             <Box className="quest-list-row-main">
@@ -940,13 +966,15 @@ export function ChapterClearPanel({
         )) : (
           <Box py="3">
             <Text as="div" size="2" color="gray">
-              {resumable
-                ? "当前已暂停，核对游戏画面后可点上方「重新核对并继续」"
-                : selectedWorkflow.stage === "stopped"
-                  ? "当前流程已停止，可重新选择章节开始推进"
-                  : selectedWorkflow.stage === "completed"
-                    ? "当前列表推进已完成"
-                    : "正在读取当前游戏画面的剧情关卡列表…"}
+              {selectedWorkflow.stage === "waitingAp"
+                ? "回体后可重新核对并继续"
+                : resumable
+                  ? "当前已暂停，核对游戏画面后可点上方「重新核对并继续」"
+                  : selectedWorkflow.stage === "stopped"
+                    ? "当前流程已停止，可重新选择章节开始推进"
+                    : selectedWorkflow.stage === "completed"
+                      ? "当前列表推进已完成"
+                      : "正在读取当前游戏画面的剧情关卡列表…"}
             </Text>
           </Box>
         )
@@ -960,6 +988,30 @@ export function ChapterClearPanel({
               </Text>
             </Box>
             <Badge color="gray" className="quest-list-row-badge">待核对</Badge>
+          </Flex>
+        ))
+      ) : tab === "storyPush" ? (
+        mainStory.plan?.quests.map(quest => (
+          <Flex key={quest.questId} gap="3" align="center" justify="between" py="2" wrap="wrap" className="quest-list-row">
+            <Box className="quest-list-row-main">
+              <Flex align="center" gap="2" wrap="wrap">
+                <Text size="2" weight="medium">{quest.name}</Text>
+                {quest.specialQuest && <Badge color="amber">高难 / 特殊战</Badge>}
+                {quest.questId === (push.startFromQuestId ?? mainStory.plan?.quests[0]?.questId) && (
+                  <Badge color="purple">起始节次</Badge>
+                )}
+              </Flex>
+              <Text as="div" size="1" color="gray">
+                {quest.ap == null ? "AP 待核对" : `预计 ${quest.ap} AP`}{quest.spot && ` · ${quest.spot}`}
+              </Text>
+              {quest.battleIntel && <QuestBattleIntelSummary intel={quest.battleIntel} compact />}
+            </Box>
+            {quest.specialQuest && (
+              <StoryTeamOverride quest={quest} teams={savedNormalTeams} busy={busy}
+                defaultLabel={push.pauseOnSpecialQuests ? "默认暂停" : "默认队伍"}
+                overrides={push.questTeamOverrides ?? {}}
+                onChange={overrides => setPush(current => ({ ...current, questTeamOverrides: overrides }))} />
+            )}
           </Flex>
         ))
       ) : storyChapterId > 0 ? (
@@ -997,31 +1049,8 @@ export function ChapterClearPanel({
               </Box>
               <Flex align="center" gap="2" wrap="wrap" justify="end">
                 {canAutoRoute && special && (
-                  <Select.Root
-                    size="1"
-                    value={questTeamOverrides[quest.questId] ?? DEFAULT_TEAM_VALUE}
-                    disabled={busy}
-                    onValueChange={value => {
-                      setQuestTeamOverrides(prev => {
-                        const next = { ...prev };
-                        if (value === DEFAULT_TEAM_VALUE) {
-                          delete next[quest.questId];
-                        } else {
-                          next[quest.questId] = value;
-                        }
-                        return next;
-                      });
-                    }}
-                  >
-                    <Select.Trigger aria-label={`${quest.name} 队伍`} style={{ maxWidth: 168 }} />
-                    <Select.Content>
-                      <Select.Item value={DEFAULT_TEAM_VALUE}>默认队伍</Select.Item>
-                      <Select.Item value={SPECIAL_QUEST_PAUSE_TOKEN}>到本关暂停选队</Select.Item>
-                      {savedNormalTeams.map(team => (
-                        <Select.Item key={team.id} value={team.id}>指定：{team.name}</Select.Item>
-                      ))}
-                    </Select.Content>
-                  </Select.Root>
+                  <StoryTeamOverride quest={quest} teams={savedNormalTeams} busy={busy}
+                    overrides={questTeamOverrides} onChange={setQuestTeamOverrides} />
                 )}
                 {canAutoRoute ? (
                   isStart ? (
@@ -1061,4 +1090,32 @@ export function ChapterClearPanel({
       )}
     </Box>
   </Flex>;
+}
+
+function StoryTeamOverride({ quest, teams, busy, overrides, onChange, defaultLabel = "默认队伍" }: {
+  quest: ChapterClearQuest;
+  teams: Project[];
+  busy: boolean;
+  overrides: Record<number, string>;
+  onChange: (value: Record<number, string>) => void;
+  defaultLabel?: string;
+}) {
+  return (
+    <Select.Root size="1" value={overrides[quest.questId] ?? DEFAULT_TEAM_VALUE} disabled={busy}
+      onValueChange={value => {
+        const next = { ...overrides };
+        if (value === DEFAULT_TEAM_VALUE) delete next[quest.questId];
+        else next[quest.questId] = value;
+        onChange(next);
+      }}>
+      <Select.Trigger aria-label={`${quest.name} 队伍`} style={{ maxWidth: 168 }} />
+      <Select.Content position="popper" className="quest-story-menu">
+        <Select.Item value={DEFAULT_TEAM_VALUE}>{defaultLabel}</Select.Item>
+        <Select.Item value={SPECIAL_QUEST_PAUSE_TOKEN}>到本关暂停选队</Select.Item>
+        {teams.map(team => (
+          <Select.Item key={team.id} value={team.id}>指定：{team.name}</Select.Item>
+        ))}
+      </Select.Content>
+    </Select.Root>
+  );
 }

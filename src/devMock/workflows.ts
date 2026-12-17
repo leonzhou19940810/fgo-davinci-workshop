@@ -15,7 +15,7 @@ const devSchedulerState: SchedulerState = {
   phase: "sleeping",
   activeTaskId: null,
   nextWakeAt: devNow + 18 * 60,
-  message: "白纸化风暴罐已清空，自然体 36/149，按 5 分钟/点休眠等待回体（期间自动 0 AP 清理待命）",
+  message: "白纸化风暴罐已清空，自然体 36/149，按 5 分钟/点休眠等待回体（期间可清理 0 AP 自由关）",
   consecutiveGlobalFailures: 0,
   policy: {
     allowApRecovery: false,
@@ -70,6 +70,21 @@ const devSchedulerState: SchedulerState = {
       lastMessage: "风暴罐 3/9 与自然体充足，待命执行",
       consecutiveFailures: 0,
       totalRuns: 2,
+      manualRunRequested: false,
+    },
+    {
+      id: "main_story_push",
+      kind: "storyPush",
+      title: "主线剧情推进（自然体）",
+      description: "消耗自然体力推进主线，回体后自动续推。禁苹果、禁石、禁令咒。",
+      enabled: false,
+      priority: 25,
+      resumePolicy: "restart",
+      config: { apCost: 40, apReserve: 0, minApToStart: 40, minStormPods: 1, maxRunsPerCycle: 3, intervalMinutes: 15, storyUniversalAuto: true, pauseOnSpecialQuests: true },
+      status: "idle",
+      lastMessage: "请先配置队伍与主线章节后启用",
+      consecutiveFailures: 0,
+      totalRuns: 0,
       manualRunRequested: false,
     },
     {
@@ -261,6 +276,39 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
         ],
       } as T;
     }
+    case "list_cn_main_story_chapters":
+      return {
+        chapters: [
+          { era: "part1", id: 100, name: "特异点F 燃烧污染都市 冬木", questCount: 12, totalAp: 126, specialCount: 0, routeMode: "singleMap", gimmickNote: "按自然体顺序推进，绝不消耗苹果或圣晶石" },
+          { era: "part2", id: 308, name: "Lostbelt No.6 妖精圆桌领域 阿瓦隆·勒·菲", questCount: 44, totalAp: 2340, specialCount: 24, routeMode: "singleMap", gimmickNote: "高难关键战默认进入前暂停交玩家手打" },
+          { era: "part2", id: 311, name: "Lostbelt No.7 黄金树海纪行 纳维·米克特兰", questCount: 159, totalAp: 5200, specialCount: 142, routeMode: "manualOnly", gimmickNote: "含 132 关禁续关及昼夜/总力战机制，仅支持手动推进" },
+          { era: "ordealCall", id: 402, name: "奏章Ⅰ 虚数罗针内界 平面之月", questCount: 18, totalAp: 960, specialCount: 4, routeMode: "singleMap", gimmickNote: "非高难主线自动推进，高难节点默认暂停" },
+        ],
+        updated: 1796680000,
+        dataPack: {
+          origin: "bundled",
+          dataVersion: "2026.12.10",
+          builtAt: 1796680000,
+          updatedAt: 1796680000,
+          questCount: 15353,
+          mapCount: 299,
+          staleDays: 0,
+        },
+      } as T;
+    case "get_cn_main_story_plan": {
+      const id = Number(args.chapterId ?? 100);
+      return {
+        chapterId: id,
+        chapterName: id === 308 ? "Lostbelt No.6 妖精圆桌领域 阿瓦隆·勒·菲" : "特异点F 燃烧污染都市 冬木",
+        era: id === 308 ? "part2" : "part1",
+        routeMode: id === 311 ? "manualOnly" : "singleMap",
+        gimmickNote: id === 311 ? "含 132 关禁续关及特殊机制，仅支持手动推进" : "按自然体顺序推进，高难默认暂停",
+        quests: [
+          { questId: 1000001, name: "第1节 燃烧的街道", spot: "燃烧的街道", phaseCount: 2, rewardCount: 1, ap: 5, recommendLv: 1, noBattle: false, noContinue: false, specialQuest: false, manualOnly: false },
+          { questId: 1000002, name: "第2节 决战", spot: "变动坐标点0号", phaseCount: 3, rewardCount: 1, ap: 8, recommendLv: 90, noBattle: false, noContinue: true, specialQuest: true, manualOnly: false },
+        ],
+      } as T;
+    }
     case "get_cn_zero_ap_queue_preset": {
       const chapters = [
         { id: 301, name: "Lostbelt No.1 永久冻土帝国 阿纳斯塔西娅", questCount: 14, claimedCount: 0, group: "part2" as const },
@@ -293,10 +341,11 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
     case "retry_skipped_cn_chapter_clear_workflow":
     case "start_cn_story_list_workflow":
     case "start_cn_story_chapter_workflow":
+    case "start_cn_main_story_push_workflow":
     case "continue_cn_chapter_clear_without_rotation":
     case "resume_cn_chapter_clear_workflow":
     case "stop_cn_chapter_clear_workflow":
-      throw new Error("请在桌面版使用章节首通清理");
+      throw new Error("请在桌面版使用推图");
     case "get_cn_active_workflows":
       return {
         ember: null,
@@ -349,7 +398,12 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
       if (target) {
         if (patch.enabled != null) target.enabled = patch.enabled;
         if (patch.priority != null) target.priority = patch.priority;
-        if (patch.config) target.config = { ...patch.config };
+        if (patch.config) {
+          target.config = { ...patch.config };
+          if (target.kind === "storyPush" && target.config.projectId && target.config.chapterId) {
+            target.lastMessage = "主线推进已配置";
+          }
+        }
         if (patch.resetBreaker) { target.consecutiveFailures = 0; target.status = "idle"; }
       }
       devSchedulerState.tasks.sort((a, b) => a.priority - b.priority);
