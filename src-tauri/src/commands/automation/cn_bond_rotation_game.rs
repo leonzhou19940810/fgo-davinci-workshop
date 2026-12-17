@@ -174,6 +174,16 @@ pub(super) fn unchanged(before: &[Vec<u8>], after: &[Vec<u8>], slot: usize) -> b
             .all(|i| close_signature(&before[i], &after[i]))
 }
 
+// Before opening a selector the initial TeamConfirm frame can still be
+// loading support art or CE strips not covered by the project's templates.
+// Only this pre-action baseline may settle. A journal or a post-edit check
+// must always compare against the original baseline.
+fn settled_baseline(previous: &mut Vec<Vec<u8>>, frame: Vec<Vec<u8>>) -> bool {
+    let stable = unchanged(previous, &frame, usize::MAX);
+    *previous = frame;
+    stable
+}
+
 fn has_title(rows: &[OcrFragment], title: &str) -> bool {
     rows.iter()
         .filter(|r| r.ocr_confidence >= 0.85)
@@ -323,6 +333,56 @@ impl Native<'_> {
         }
         Err("游戏编队与任务的从者／礼装不一致，未继续出击".into())
     }
+    fn capture_baseline(&mut self) -> Result<(), String> {
+        self.refresh()?;
+        self.verify_project(self.project)?;
+        let mut previous = if self.team_confirm()? {
+            signatures(&self.frame)?
+        } else {
+            Vec::new()
+        };
+        wait_for_page(
+            || {
+                self.refresh()?;
+                if !self.team_confirm()? {
+                    previous.clear();
+                    return Ok(false);
+                }
+                self.verify_project(self.project)?;
+                if !self.team_confirm()? {
+                    previous.clear();
+                    return Ok(false);
+                }
+                Ok(settled_baseline(&mut previous, signatures(&self.frame)?))
+            },
+            "队伍确认页的编队或礼装尚未稳定，请核对后重试",
+        )?;
+        self.before = previous;
+        Ok(())
+    }
+
+    fn verify_returned_team(
+        &mut self,
+        expected: &Project,
+        slot: usize,
+        message: &str,
+    ) -> Result<(), String> {
+        wait_for_page(
+            || {
+                self.refresh()?;
+                if !self.team_confirm()? {
+                    return Ok(false);
+                }
+                self.verify_project(expected)?;
+                Ok(
+                    self.team_confirm()?
+                        && unchanged(&self.before, &signatures(&self.frame)?, slot),
+                )
+            },
+            message,
+        )
+    }
+
     fn open_slot(&mut self, index: usize) -> Result<(), String> {
         if !self.team_page()? {
             return Err("打开候补前页面已变化".into());
@@ -557,16 +617,11 @@ impl RotationGame for Native<'_> {
             return Err("非轮换位置或礼装发生变化，请核对全队后续跑".into());
         }
         self.finish_edit()?;
-        self.refresh()?;
-        self.verify_project(&expected)?;
-        if !unchanged(
-            &self.before,
-            &signatures(&self.frame)?,
+        self.verify_returned_team(
+            &expected,
             plan.slot_index as usize,
-        ) {
-            return Err("保存后全队或礼装核对未通过".into());
-        }
-        Ok(())
+            "保存后全队或礼装核对未通过",
+        )
     }
 }
 
@@ -604,7 +659,6 @@ pub(crate) fn rotate_on_team_confirm(
         before: Vec::new(),
         chapter_clear: config.chapter_clear,
     };
-    native.refresh()?;
     if let Some(previous) = &check.record {
         *current_slot = Some(previous.plan.slot_id.clone());
         if previous.before_signatures.len() != 12 {
@@ -622,8 +676,7 @@ pub(crate) fn rotate_on_team_confirm(
     // applying the rules for new selections, including newly locked slots.
     let protected = protected_slots(app, project)?;
     validate_settings(project, settings, &protected)?;
-    native.verify_project(project)?;
-    native.before = signatures(&native.frame)?;
+    native.capture_baseline()?;
     let occupied: BTreeSet<_> = project
         .slots
         .iter()
@@ -755,11 +808,7 @@ pub(crate) fn rotate_on_team_confirm(
         return Err("读取羁绊后编队画面变化，请核对再继续".into());
     }
     native.finish_edit()?;
-    native.refresh()?;
-    native.verify_project(project)?;
-    if !unchanged(&native.before, &signatures(&native.frame)?, usize::MAX) {
-        return Err("返回任务页后编队或礼装变化，已停止".into());
-    }
+    native.verify_returned_team(project, usize::MAX, "返回任务页后编队或礼装变化，已停止")?;
     Ok(no_change())
 }
 
@@ -784,4 +833,67 @@ fn selector_waits_through_blank_transition_frames() {
     )
     .unwrap();
     assert_eq!(frames, 3);
+}
+
+#[test]
+fn team_confirm_waits_for_support_and_ce_art_but_never_rebases_after_edit() {
+    let loaded = vec![vec![140; 432]; 12];
+    let mut loading = loaded.clone();
+    loading[2].fill(20);
+    loading[8].fill(0);
+    let mut previous = Vec::new();
+    assert!(!settled_baseline(&mut previous, loading.clone()));
+    assert!(!settled_baseline(&mut previous, loaded.clone()));
+    assert!(settled_baseline(&mut previous, loaded.clone()));
+    let baseline = previous;
+    let mut frames = [loading, loaded.clone()].into_iter();
+    wait_for_page(
+        || Ok(unchanged(&baseline, &frames.next().unwrap(), usize::MAX)),
+        "未恢复",
+    )
+    .unwrap();
+    for index in 0..12 {
+        let mut changed = loaded.clone();
+        changed[index].fill(10);
+        assert!(!unchanged(&baseline, &changed, usize::MAX));
+        assert_eq!(unchanged(&baseline, &changed, 3), index == 3);
+    }
+}
+
+#[test]
+fn protected_front_support_and_empty_back_do_not_open_any_rotation_selector() {
+    let project: Project = serde_json::from_value(serde_json::json!({
+        "id":"rotation-confirm", "name":"test",
+        "slots":[
+            {"id":"slot-0","type":"servant","servantId":426},
+            {"id":"slot-1","type":"servant","servantId":450},
+            {"id":"slot-2","type":"support","craftEssenceId":910},
+            {"id":"slot-3","type":"servant"},
+            {"id":"slot-4","type":"servant"},
+            {"id":"slot-5","type":"servant"}
+        ],
+        "bondRotation":{"autoFill":true,"enabled":true,"targetBondLevel":9},
+        "autoDreamfire":{"enabled":true,"whitelistServantIds":[426,450]}
+    }))
+    .unwrap();
+    let check = RotationCheck {
+        record: None,
+        scope: RotationScope::All,
+        excluded: BTreeSet::new(),
+    };
+    let protected = BTreeSet::from(["slot-0".to_owned(), "slot-1".to_owned()]);
+    let settings = project.bond_rotation.as_ref().unwrap();
+    assert_eq!(check.slots(&project).count(), 6);
+    for (index, _) in check.slots(&project) {
+        assert!(selection_for_slot(
+            &project,
+            index,
+            settings,
+            project.auto_dreamfire.as_ref(),
+            &protected,
+            None,
+        )
+        .unwrap()
+        .is_none());
+    }
 }

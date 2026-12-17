@@ -326,7 +326,7 @@ fn chapter_aliases(war: &str, full: &str) -> &'static [&'static str] {
 }
 
 fn generic_prefix(label: &str) -> bool {
-    matches!(label, "冠位戴冠战" | "永久常夏祭坛")
+    matches!(label, "亚种特异点" | "冠位戴冠战" | "永久常夏祭坛")
 }
 
 fn distinctive_segments(subtitle: &str) -> impl Iterator<Item = String> + '_ {
@@ -336,12 +336,15 @@ fn distinctive_segments(subtitle: &str) -> impl Iterator<Item = String> + '_ {
         .filter(|label| label.chars().count() >= 4 && !label.is_ascii() && !generic_prefix(label))
 }
 
-pub(super) fn chapter_matches(rows: &[OcrFragment], war: &str, full: &str) -> bool {
-    let header: String = rows
-        .iter()
+pub(super) fn chapter_header_text(rows: &[OcrFragment]) -> String {
+    rows.iter()
         .filter(|r| r.ocr_confidence >= 0.90)
         .map(|r| canonical(&r.text))
-        .collect();
+        .collect()
+}
+
+pub(super) fn chapter_matches(rows: &[OcrFragment], war: &str, full: &str) -> bool {
+    let header = chapter_header_text(rows);
     if header.is_empty() {
         return false;
     }

@@ -58,7 +58,7 @@ const devSchedulerState: SchedulerState = {
     {
       id: "storm_pod_clear",
       kind: "stormPodClear",
-      title: "白纸化风暴罐日常清理",
+      title: "白纸化 / 冠位戴冠战（风暴罐清理）",
       description: "当风暴罐与自然体充足时自动刷白纸化/戴冠本；耗尽后休眠至次日 04:00 刷新",
       enabled: true,
       priority: 20,

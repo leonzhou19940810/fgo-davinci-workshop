@@ -451,12 +451,25 @@ fn unstructured_display_errors_cannot_identify_mumu() {
 #[test]
 fn sdk_verification_rejects_untrusted_and_accepts_verified_dll() {
     let sdk = std::path::PathBuf::from("external_renderer_ipc.dll");
-    assert!(verify_sdk_with::<()>(None, |_| Some(())).is_err());
-    assert!(verify_sdk_with::<()>(Some(sdk.clone()), |_| None)
+    use crate::platform::publisher::VerificationError::*;
+    assert!(verify_sdk_with::<()>(None, |_| Ok(())).is_err());
+    for (failure, reason) in [
+        (Timeout, "超时"),
+        (Spawn, "无法启动系统 PowerShell"),
+        (ExitFailed, "PowerShell 验签进程异常退出"),
+        (Image, "锁定"),
+        (InvalidResponse, "完整"),
+    ] {
+        let message = verify_sdk_with::<()>(Some(sdk.clone()), |_| Err(failure)).unwrap_err();
+        assert!(message.contains(reason) && !message.contains("签名校验未通过"));
+    }
+    assert!(verify_sdk_with::<()>(Some(sdk.clone()), |_| Err(Untrusted))
         .unwrap_err()
         .contains("签名校验未通过"));
     let (verified_path, token) = verify_sdk_with(Some(sdk.clone()), |path| {
-        (path == sdk.as_path()).then_some("verified-handle")
+        (path == sdk.as_path())
+            .then_some("verified-handle")
+            .ok_or(Untrusted)
     })
     .unwrap();
     assert_eq!(verified_path, sdk);

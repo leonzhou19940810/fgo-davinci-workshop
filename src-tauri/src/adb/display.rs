@@ -3,7 +3,10 @@
 
 use super::{adb_command, Adb};
 use crate::sync_util::MutexExt;
-use std::time::Duration;
+use std::io::{self, Read, Seek};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct PixelSize {
@@ -81,6 +84,27 @@ impl Adb {
     }
 
     pub(crate) fn screenshot_png(&self) -> Result<Vec<u8>, String> {
+        self.screenshot_png_with(|command, limit| match limit {
+            Some(timeout) => crate::platform::output_with_timeout(command, timeout),
+            None => command.output(),
+        })
+    }
+
+    pub(crate) fn screenshot_png_until(
+        &self,
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, String> {
+        self.screenshot_png_with(|command, limit| {
+            let end = limit.map_or(deadline, |limit| deadline.min(Instant::now() + limit));
+            capture_output_until(command, cancel, end)
+        })
+    }
+
+    fn screenshot_png_with(
+        &self,
+        mut run: impl FnMut(&mut Command, Option<Duration>) -> io::Result<Output>,
+    ) -> Result<Vec<u8>, String> {
         let mut args = self.base_args();
         args.extend(["exec-out".into(), "screencap".into(), "-p".into()]);
         if self.display_id() != 0 {
@@ -88,7 +112,7 @@ impl Adb {
             command
                 .args(self.base_args())
                 .args(["shell", "dumpsys", "display"]);
-            let output = crate::platform::output_with_timeout(&mut command, Duration::from_secs(2))
+            let output = run(&mut command, Some(Duration::from_secs(2)))
                 .map_err(|error| format!("查询截图显示屏失败: {error}"))?;
             let physical = output
                 .status
@@ -105,9 +129,7 @@ impl Adb {
                 })?;
             args.extend(["-d".into(), physical.to_string()]);
         }
-        let output = adb_command(self.path())
-            .args(args)
-            .output()
+        let output = run(adb_command(self.path()).args(args), None)
             .map_err(|error| format!("adb screencap failed: {error}"))?;
         if !output.status.success() || output.stdout.is_empty() {
             return Err(format!(
@@ -127,6 +149,59 @@ impl Adb {
         }
         args
     }
+}
+
+// Like platform::output_with_timeout, avoid pipes: a large PNG can fill
+// stdout while we poll, and an inherited writer can keep EOF pending.
+fn capture_output_until(
+    command: &mut Command,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<Output> {
+    let check = || {
+        if cancel.load(Ordering::Acquire) {
+            Err(io::Error::new(io::ErrorKind::Interrupted, "截图已取消"))
+        } else if Instant::now() >= deadline {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "截图超时"))
+        } else {
+            Ok(())
+        }
+    };
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    check()?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()?;
+    let status = loop {
+        match check().and_then(|_| child.try_wait()) {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(
+                Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())),
+            ),
+            Err(error) => {
+                let _ = child.kill();
+                child.wait()?;
+                return Err(error);
+            }
+        }
+    };
+    let read_output = |file: &mut std::fs::File| -> io::Result<Vec<u8>> {
+        file.rewind()?;
+        let size = file.metadata()?.len();
+        let mut bytes = Vec::new();
+        file.take(size).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let output = Output {
+        status,
+        stdout: read_output(&mut stdout)?,
+        stderr: read_output(&mut stderr)?,
+    };
+    check()?;
+    Ok(output)
 }
 
 fn parse_physical_display_id(output: &str, logical_id: u32) -> Option<u64> {
@@ -268,6 +343,89 @@ esac
         assert_eq!(parse_physical_display_id(dump, 4), None);
         assert_eq!(parse_physical_display_id("Display 2:\n mPrimaryDisplayDevice=virtual:app\nDisplay 3:\n mPrimaryDisplayDevice=screen(local:123)", 2), None);
         assert_eq!(parse_physical_display_id("Display 2:\n mBaseDisplayInfo=DisplayInfo{uniqueId \"local:123\", app 1440 x 2560}", 2), Some(123));
+    }
+
+    #[cfg(unix)]
+    fn capture_device(script: &str) -> (tempfile::TempDir, Adb) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut adb = Adb::test_device("emulator-5554");
+        adb.adb_path = dir.path().join("adb");
+        std::fs::write(adb.path(), format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(adb.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, adb)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_screenshot_preserves_display_serial_and_binary_output() {
+        let (_dir, mut adb) = capture_device(
+            r#"
+case "$*" in
+  '-s emulator-5554 shell dumpsys display') printf 'Display 2:\n mPrimaryDisplayDevice=mumu(local:9876543210)\n';;
+  '-s emulator-5554 exec-out screencap -p -d 9876543210') printf '\211PNG\r\n\032\n\000';;
+  *) exit 3;;
+esac"#,
+        );
+        adb.display_id = 2;
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            adb.screenshot_png_until(&cancel, deadline).unwrap(),
+            b"\x89PNG\r\n\x1a\n\0"
+        );
+        adb.display_id = 3;
+        assert!(adb
+            .screenshot_png_until(&cancel, deadline)
+            .unwrap_err()
+            .contains("显示屏 3"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_screenshot_reaps_stalled_capture_and_display_query() {
+        for display in [0, 2] {
+            for interrupt in [true, false] {
+                let (dir, mut adb) = capture_device("echo $$ > \"$0.pid\"\nexec sleep 30");
+                adb.display_id = display;
+                let pid = dir.path().join("adb.pid");
+                let cancel = AtomicBool::new(false);
+                let start = Instant::now();
+                let timeout = if interrupt {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::from_millis(500)
+                };
+                let err = std::thread::scope(|scope| {
+                    if interrupt {
+                        scope.spawn(|| {
+                            while !pid.exists() && start.elapsed() < Duration::from_secs(2) {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            cancel.store(true, Ordering::Release);
+                        });
+                    }
+                    adb.screenshot_png_until(&cancel, start + timeout)
+                        .unwrap_err()
+                });
+                assert!(
+                    err.contains(if interrupt {
+                        "截图已取消"
+                    } else {
+                        "截图超时"
+                    }),
+                    "{err}"
+                );
+                assert!(start.elapsed() < Duration::from_secs(3));
+                let child = std::fs::read_to_string(pid).unwrap();
+                assert!(!adb_command("kill")
+                    .args(["-0", child.trim()])
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success());
+            }
+        }
     }
 
     #[test]

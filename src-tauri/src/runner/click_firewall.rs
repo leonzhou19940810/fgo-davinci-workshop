@@ -67,9 +67,9 @@ impl ClickFirewall {
         self.backend.name()
     }
 
-    fn check(
+    fn check<P: io::ObservationPort + ?Sized>(
         &self,
-        port: &mut dyn io::ObservationPort,
+        port: &mut P,
         intent: Intent,
         gesture: &Gesture,
     ) -> Result<Option<RecoverySpend>, String> {
@@ -199,12 +199,12 @@ impl ClickFirewall {
 
     /// Verification must run after the potentially slow OCR round trip.
     /// A late receipt vetoes the retry without crossing the input boundary.
-    pub(super) fn retry_tap_if(
+    pub(super) fn retry_tap_if<P: io::ObservationPort + ?Sized>(
         &mut self,
-        port: &mut dyn io::ObservationPort,
+        port: &mut P,
         cancel: &AtomicBool,
         point: Point,
-        still_needed: impl FnOnce(&mut dyn io::ObservationPort) -> AutomationResult<bool>,
+        still_needed: impl FnOnce(&mut P) -> AutomationResult<bool>,
     ) -> AutomationResult<bool> {
         if cancel.load(Ordering::Acquire) {
             return Err("操作已取消".into());

@@ -542,6 +542,7 @@ fn old_scheduler_json_stays_on_chapter_route_and_zero_pod_activity_round_trips()
         .iter_mut()
         .find(|t| t.id == "storm_pod_clear")
         .unwrap();
+    assert_eq!(task.title, "清罐");
     assert_eq!(task.battle_route(), BattleRoute::Chapter);
     assert_eq!(task.pods_per_run(), 1);
     for storm_pods in [0, 1] {
@@ -552,6 +553,25 @@ fn old_scheduler_json_stays_on_chapter_route_and_zero_pod_activity_round_trips()
         assert_eq!(saved.battle_route(), BattleRoute::Activity { storm_pods });
         assert_eq!(saved.pods_per_run(), storm_pods);
     }
+}
+
+#[test]
+fn legacy_storm_pod_task_title_upgrades_to_grand_duel_label_on_normalize() {
+    let mut state: SchedulerState = serde_json::from_value(serde_json::json!({
+        "tasks": [{
+            "id": "storm_pod_clear", "kind": "stormPodClear", "title": "白纸化风暴罐日常清理",
+            "description": "", "enabled": false, "priority": 20, "resumePolicy": "restart",
+            "config": {}
+        }]
+    }))
+    .unwrap();
+    state.normalize();
+    let task = state
+        .tasks
+        .iter()
+        .find(|t| t.id == "storm_pod_clear")
+        .unwrap();
+    assert_eq!(task.title, "白纸化 / 冠位戴冠战（风暴罐清理）");
 }
 
 #[test]

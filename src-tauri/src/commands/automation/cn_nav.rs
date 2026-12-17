@@ -404,13 +404,28 @@ fn capture_adb_frame(
     cancel: &OperationCancellation,
 ) -> Result<(u32, u32), String> {
     cancel.check()?;
-    let bytes = device.screenshot_png()?;
-    let size = png::Decoder::new(bytes.as_slice())
+    write_adb_frame(frame, &device.screenshot_png()?)
+}
+
+/// Recheck a glyph lost in the encoded stream on the original display PNG.
+/// Display lookup and screencap share the caller's remaining observation time.
+pub(crate) fn capture_original_frame_until(
+    device: &adb::Adb,
+    frame: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    deadline: Instant,
+) -> Result<(), String> {
+    let bytes = device.screenshot_png_until(cancel, deadline)?;
+    write_adb_frame(frame, &bytes).map(|_| ())
+}
+
+fn write_adb_frame(frame: &Path, bytes: &[u8]) -> Result<(u32, u32), String> {
+    let size = png::Decoder::new(bytes)
         .read_info()
         .map_err(|e| e.to_string())?
         .info()
         .size();
-    std::fs::write(frame, &bytes).map_err(|e| e.to_string())?;
+    std::fs::write(frame, bytes).map_err(|e| e.to_string())?;
     Ok(size)
 }
 
@@ -1144,10 +1159,19 @@ mod tests {
     /// calling raw `device.screenshot_png()` directly.
     #[test]
     fn cn_automation_uses_unified_capture_frame_not_raw_screenshot_png() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/commands/automation");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands/automation");
         let mut scanned = 0usize;
         let mut violations = Vec::new();
+        fn check(path: &Path, rel: &str, violations: &mut Vec<String>) {
+            let content = std::fs::read_to_string(path).unwrap();
+            let prod_part = content.split("#[cfg(test)]").next().unwrap_or(&content);
+            for (idx, line) in prod_part.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                if code.contains("screenshot_png") {
+                    violations.push(format!("{rel}:{}", idx + 1));
+                }
+            }
+        }
         fn visit(root: &Path, current: &Path, scanned: &mut usize, violations: &mut Vec<String>) {
             for entry in std::fs::read_dir(current).unwrap() {
                 let path = entry.unwrap().path();
@@ -1161,7 +1185,11 @@ mod tests {
                 if path.extension().and_then(|e| e.to_str()) != Some("rs") {
                     continue;
                 }
-                let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 if !rel.starts_with("cn_") || rel == "cn_nav.rs" {
                     continue;
                 }
@@ -1169,17 +1197,18 @@ mod tests {
                     continue;
                 }
                 *scanned += 1;
-                let content = std::fs::read_to_string(&path).unwrap();
-                let prod_part = content.split("#[cfg(test)]").next().unwrap_or(&content);
-                for (idx, line) in prod_part.lines().enumerate() {
-                    let code = line.split("//").next().unwrap_or("");
-                    if code.contains("screenshot_png(") {
-                        violations.push(format!("{rel}:{}", idx + 1));
-                    }
-                }
+                check(&path, &rel, violations);
             }
         }
         visit(&dir, &dir, &mut scanned, &mut violations);
+        let items = "runner/quest_items.rs";
+        check(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join(items),
+            items,
+            &mut violations,
+        );
         assert!(
             scanned >= 10,
             "expected at least 10 CN automation production modules, scanned {scanned}"

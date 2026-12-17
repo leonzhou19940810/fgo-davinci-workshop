@@ -155,6 +155,98 @@ impl SkillWait {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SlotPoll {
+    Wait,
+    Retry,
+    Confirmed,
+    TimedOut,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OrderChangeFrame {
+    id: u64,
+    // A missing dialog is not an unselected slot.
+    selected: Option<bool>,
+}
+
+fn order_change_frame(
+    cv: &mut SidecarClient,
+    probe: Point,
+    server: Server,
+) -> io::Reading<OrderChangeFrame> {
+    cv.read_live_snapshot(|cv| {
+        let id = cv.stream_frame_id().ok_or("换人画面缺少帧号")?;
+        let open = cv
+            .find_element_by_name(None, BATTLE_SCREEN, ORDER_CHANGE_CLOSE_BUTTON_ELEMENT)?
+            .found;
+        let selected = if open {
+            Some(
+                cv.probe_order_change_selection(None, probe.x, probe.y, server)?
+                    .selected,
+            )
+        } else {
+            None
+        };
+        Ok(OrderChangeFrame { id, selected })
+    })
+}
+
+#[derive(Default)]
+struct OrderChangePoll {
+    last_frame: Option<u64>,
+    missed: bool,
+    retried: bool,
+}
+
+impl OrderChangePoll {
+    fn observe(&mut self, elapsed: Duration, frame: Option<OrderChangeFrame>) -> SlotPoll {
+        let fresh = frame.filter(|f| self.last_frame.is_none_or(|prev| f.id > prev));
+        if let Some(f) = fresh {
+            self.last_frame = Some(f.id);
+        }
+        let selected = fresh.and_then(|f| f.selected);
+        if selected == Some(true) {
+            return SlotPoll::Confirmed;
+        }
+        if elapsed >= SKILL_WAIT_TIMEOUT {
+            return SlotPoll::TimedOut;
+        }
+        let consecutive = self.missed && selected == Some(false);
+        self.missed = selected == Some(false);
+        if !self.retried && consecutive && elapsed >= ORDER_CHANGE_SELECTION_TIMEOUT {
+            SlotPoll::Retry
+        } else {
+            SlotPoll::Wait
+        }
+    }
+
+    fn retry<P: io::ObservationPort>(
+        &mut self,
+        touch: &mut click_firewall::ClickFirewall,
+        port: &mut P,
+        cancel: &AtomicBool,
+        point: Point,
+        recheck: impl FnOnce(&mut P) -> AutomationResult<(Duration, Option<OrderChangeFrame>)>,
+    ) -> AutomationResult<SlotPoll> {
+        let mut outcome = SlotPoll::Wait;
+        let sent = touch.retry_tap_if(port, cancel, point, |port| {
+            // The firewall's OCR may outlast SELECT's entrance animation.
+            // Require another strictly newer, still-open, unselected frame.
+            let (elapsed, frame) = recheck(port)?;
+            outcome = self.observe(elapsed, frame);
+            Ok(outcome == SlotPoll::Retry)
+        });
+        if cancel.load(Ordering::Acquire) {
+            return Ok(SlotPoll::Wait);
+        }
+        if sent? {
+            self.retried = true;
+        }
+        Ok(outcome)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SkillActivationProbe {
     previous_frame_id: Option<u64>,
@@ -328,14 +420,16 @@ impl Runner {
         probe_pos: Point,
     ) -> AutomationResult<bool> {
         let start = self.clock.now();
-        loop {
-            if self.is_cancelled() {
-                return Ok(false);
-            }
-            self.emit_skill_tap_debug("点击换人槽位", tap_pos);
-            if !self.tap_at("Battle", tap_pos) {
-                return Ok(false);
-            }
+        let mut poll = OrderChangePoll::default();
+        let server = self.server;
+        if self.is_cancelled() {
+            return Ok(false);
+        }
+        self.emit_skill_tap_debug("点击换人槽位", tap_pos);
+        if !self.tap_at("Battle", tap_pos) {
+            return Ok(false);
+        }
+        while !self.is_cancelled() {
             battle_step!(
                 self,
                 "battle.poll_wait",
@@ -344,45 +438,63 @@ impl Runner {
             if self.is_cancelled() {
                 return Ok(false);
             }
-
-            let server = self.server;
-            match self
-                .sidecar()
-                .probe_order_change_selection(None, probe_pos.x, probe_pos.y, server)
-                .recoverable()?
-            {
-                Ok(probe) => {
-                    self.emit_local_debug(
+            let frame = match order_change_frame(self.sidecar(), probe_pos, server).recoverable()? {
+                Ok(frame) => {
+                    self.emit_debug(
                         "Battle",
-                        &format!(
-                            "Order Change {line}选择 probe: selected={}, brightCount={}, sampleLumas={:?}",
-                            probe.selected, probe.bright_count, probe.sample_lumas
-                        ),
+                        &format!("Order Change {line}选择 probe: {frame:?}"),
                     );
-                    if probe.selected {
-                        return Ok(true);
-                    }
+                    Some(frame)
                 }
                 Err(err) => {
-                    self.emit_local_debug(
+                    self.emit_debug(
                         "Battle",
                         &format!("Order Change {line}选择 probe 失败: {err}"),
                     );
+                    None
                 }
-            }
-
-            if self.clock.elapsed(start) >= ORDER_CHANGE_SELECTION_TIMEOUT {
-                self.emit_warn(
-                    "Battle",
-                    &format!("Order Change {line}选择未确认，已超过确认时间"),
-                );
+            };
+            if self.is_cancelled() {
                 return Ok(false);
             }
-            self.emit_warn(
-                "Battle",
-                &format!("Order Change {line}选择未确认，重新点击"),
-            );
+            let mut outcome = poll.observe(self.clock.elapsed(start), frame);
+            if outcome == SlotPoll::Retry {
+                if self.resume_pending() {
+                    return Err(checkpoint::UNPROVEN.into());
+                }
+                let clock = &self.clock;
+                let cv = self
+                    .io
+                    .desktop()
+                    .and_then(|host| host.cv.as_mut())
+                    .ok_or("图像识别尚未就绪")?;
+                outcome = poll.retry(&mut self.touch, cv, &self.cancel, tap_pos, |cv| {
+                    let frame = order_change_frame(cv, probe_pos, server)
+                        .recoverable()?
+                        .ok();
+                    Ok((clock.elapsed(start), frame))
+                })?;
+                if self.is_cancelled() {
+                    return Ok(false);
+                }
+            }
+            match outcome {
+                SlotPoll::Confirmed => return Ok(true),
+                SlotPoll::TimedOut => {
+                    self.emit_warn(
+                        "Battle",
+                        &format!("Order Change {line}选择未确认，已超过确认时间"),
+                    );
+                    return Ok(false);
+                }
+                SlotPoll::Retry => self.emit_warn(
+                    "Battle",
+                    &format!("Order Change {line}选择未确认，已补点一次"),
+                ),
+                SlotPoll::Wait => {}
+            }
         }
+        Ok(false)
     }
 
     /// Tap the in-game "skip animation" button so the cut-in / buff
@@ -650,3 +762,219 @@ pub(crate) use helpers::*;
 mod execution;
 mod receipt;
 mod spell;
+
+#[cfg(test)]
+mod order_change_tests {
+    use super::*;
+    use crate::runner::io::{ObservationPort, Reading, SkillSample};
+    use crate::screen::{ElementMatch, OcrRegionResult};
+    use std::sync::atomic::AtomicUsize;
+    use SlotPoll::*;
+
+    fn frame(id: u64, selected: Option<bool>) -> Option<OrderChangeFrame> {
+        Some(OrderChangeFrame { id, selected })
+    }
+
+    #[test]
+    fn order_change_polls_through_late_front_and_slow_first_back_probe_without_toggling() {
+        for times in [
+            &[550, 1116, 1681][..],
+            &[560, 1113, 1666, 2232],
+            &[3886, 4440],
+            &[3681, 4235],
+        ] {
+            let mut poll = OrderChangePoll::default();
+            for &ms in &times[..times.len() - 1] {
+                assert_eq!(
+                    poll.observe(Duration::from_millis(ms), frame(ms, Some(false))),
+                    Wait
+                );
+            }
+            let ms = *times.last().unwrap();
+            assert_eq!(
+                poll.observe(Duration::from_millis(ms), frame(ms, Some(true))),
+                Confirmed
+            );
+        }
+    }
+
+    #[test]
+    fn order_change_retry_requires_open_dialog_and_two_fresh_misses() {
+        let mut poll = OrderChangePoll::default();
+        for (sec, sample, expected) in [
+            (1, frame(1, Some(false)), Wait),
+            (2, frame(2, Some(false)), Wait),
+            (3, None, Wait),
+            (4, frame(4, Some(false)), Wait),
+            (5, frame(5, None), Wait),
+            (6, frame(6, Some(false)), Wait),
+            (7, frame(6, Some(false)), Wait),
+            (8, frame(5, Some(false)), Wait),
+            (9, frame(7, Some(false)), Wait),
+            (10, frame(8, Some(false)), Retry),
+            (15, frame(9, Some(false)), TimedOut),
+        ] {
+            assert_eq!(poll.observe(Duration::from_secs(sec), sample), expected);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum DuringOcr {
+        LateSelect,
+        SameFrame,
+        Closed,
+        Unknown,
+        Timeout,
+        Cancel,
+        CancelAfterProbe,
+        StillMissed,
+    }
+
+    struct Camera {
+        during: DuringOcr,
+        checked: bool,
+        cancel: Arc<AtomicBool>,
+    }
+
+    impl ObservationPort for Camera {
+        fn ocr(&mut self, _: NormRect) -> Reading<OcrRegionResult> {
+            self.checked = true;
+            if matches!(self.during, DuringOcr::Cancel) {
+                self.cancel.store(true, Ordering::Release);
+            }
+            Ok(OcrRegionResult {
+                fragments: vec![],
+                full_text: String::new(),
+            })
+        }
+        fn screen(&mut self) -> Reading<Screen> {
+            unreachable!()
+        }
+        fn battle_frame(&mut self, _: &[Point]) -> Reading<checkpoint::BattleFrame> {
+            unreachable!()
+        }
+        fn label(&mut self) -> Reading<(String, f64)> {
+            unreachable!()
+        }
+        fn element(&mut self, _: &str, _: &str) -> Reading<ElementMatch> {
+            unreachable!()
+        }
+        fn scene(&mut self) -> Reading<Option<(u32, u32)>> {
+            unreachable!()
+        }
+        fn slot_luma(&mut self, _: Point) -> Reading<f64> {
+            unreachable!()
+        }
+        fn skill_sample(
+            &mut self,
+            _: Option<Point>,
+            _: &mut Option<tempfile::TempDir>,
+        ) -> AutomationResult<SkillSample> {
+            unreachable!()
+        }
+        fn skill_dialog(&mut self, _: Option<&Path>) -> Reading<SkillUseDialogProbe> {
+            unreachable!()
+        }
+        fn cards(
+            &mut self,
+            _: &[u32],
+            _: Option<&Path>,
+            _: bool,
+            _: bool,
+        ) -> Reading<Vec<CommandCardMatch>> {
+            unreachable!()
+        }
+    }
+
+    struct Taps(Arc<AtomicUsize>);
+    impl TouchBackend for Taps {
+        fn name(&self) -> &'static str {
+            "record-only"
+        }
+        fn tap(&mut self, x: u32, y: u32) -> Result<(), String> {
+            assert_eq!((x, y), ORDER_CHANGE_SLOTS[1].to_physical(1920, 1080));
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn swipe(&mut self, _: (u32, u32), _: (u32, u32), _: u32) -> Result<(), String> {
+            unreachable!()
+        }
+        fn swipe_with_settle(
+            &mut self,
+            _: (u32, u32),
+            _: (u32, u32),
+            _: u32,
+            _: u32,
+        ) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn order_change_rechecks_after_firewall_ocr_and_never_taps_after_cancel() {
+        use DuringOcr::*;
+        let project =
+            crate::commands::projects::new_project("换人".into(), false, Default::default());
+        for (during, expected, count) in [
+            (LateSelect, Confirmed, 0),
+            (SameFrame, Wait, 0),
+            (Closed, Wait, 0),
+            (Unknown, Wait, 0),
+            (Timeout, TimedOut, 0),
+            (Cancel, Wait, 0),
+            (CancelAfterProbe, Wait, 0),
+            (StillMissed, Retry, 1),
+        ] {
+            let mut poll = OrderChangePoll::default();
+            let elapsed = Duration::from_secs(4);
+            assert_eq!(poll.observe(elapsed, frame(41, Some(false))), Wait);
+            assert_eq!(poll.observe(elapsed, frame(42, Some(false))), Retry);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut camera = Camera {
+                during,
+                checked: false,
+                cancel: cancel.clone(),
+            };
+            let taps = Arc::new(AtomicUsize::new(0));
+            let mut firewall = click_firewall::ClickFirewall::new(
+                Box::new(Taps(taps.clone())),
+                (1920, 1080),
+                Server::Cn,
+                &RunConfig::from_project(&project),
+            );
+            let outcome = poll
+                .retry(
+                    &mut firewall,
+                    &mut camera,
+                    &cancel,
+                    ORDER_CHANGE_SLOTS[1],
+                    |cam| {
+                        assert!(cam.checked, "SELECT must be checked after the resource OCR");
+                        let sample = match cam.during {
+                            LateSelect => frame(43, Some(true)),
+                            SameFrame => frame(42, Some(false)),
+                            Closed => frame(43, None),
+                            Unknown => None,
+                            Timeout => return Ok((SKILL_WAIT_TIMEOUT, frame(43, Some(false)))),
+                            Cancel => panic!("cancelled during OCR"),
+                            CancelAfterProbe => {
+                                cam.cancel.store(true, Ordering::Release);
+                                frame(43, Some(false))
+                            }
+                            StillMissed => frame(43, Some(false)),
+                        };
+                        Ok((elapsed, sample))
+                    },
+                )
+                .unwrap();
+            assert!(camera.checked);
+            assert_eq!(outcome, expected);
+            assert_eq!(taps.load(Ordering::Relaxed), count);
+            if count == 1 {
+                for id in 44..=47 {
+                    assert_eq!(poll.observe(elapsed, frame(id, Some(false))), Wait);
+                }
+            }
+        }
+    }
+}

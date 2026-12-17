@@ -159,7 +159,7 @@ describe("SchedulerPage", () => {
     const farm = current.tasks[1];
     current.tasks = [{
       ...farm, id: "storm_pod_clear", kind: "stormPodClear", priority: 20,
-      title: "白纸化风暴罐日常清理", config: { ...farm.config, minStormPods: 1 },
+      title: "白纸化 / 冠位戴冠战（风暴罐清理）", config: { ...farm.config, minStormPods: 1 },
     }];
   }
 

@@ -1,8 +1,11 @@
 //! Reconcile CN quest consumables before the runner enters the next battle.
-use crate::sync_util::MutexExt;
+use super::prebattle::StoryFormationFrame;
 use super::*;
-use crate::screen::{NormRect, OcrFragment, TeapotState};
+use crate::commands::automation::cn_nav::capture_original_frame_until;
+use crate::screen::{NormRect, OcrFragment, QuestItems, TeapotState};
+use crate::sync_util::MutexExt;
 
+const ITEM_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const ROTATION: Duration = Duration::from_secs(8);
 const FRESH_WINDOW: Duration = Duration::from_millis(1200);
 const POLL: Duration = Duration::from_millis(140);
@@ -121,7 +124,50 @@ impl ItemCheck {
     }
 }
 
+// A special formation can have a dimmed (but still present) switch. Never
+// infer OFF from its disabled appearance, the battle strategy, or Unknown.
+fn story_pod_verified(raw: &QuestItems, pod: &ItemCheck) -> bool {
+    !pod.seen
+        && !pod.tapped
+        && matches!(raw.teapot, TeapotState::Absent | TeapotState::Off { .. })
+        && matches!(raw.storm_pod, TeapotState::Off { .. })
+}
+
 impl Runner {
+    // Use the same icon, colour and glyph checks on an uncompressed frame.
+    // The stream can lose the glyph on a translucent story control.
+    fn read_special_story_items(
+        &mut self,
+        deadline: Instant,
+    ) -> AutomationResult<Option<QuestItems>> {
+        let Some(host) = self.io.desktop() else {
+            return Ok(None);
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("story-team.png");
+        capture_original_frame_until(&host.adb, &path, &self.cancel, deadline)?;
+        if self.is_cancelled()
+            || self.clock.now() >= deadline
+            || self.sidecar().detect(Some(&path))? != Screen::TeamConfirm
+        {
+            return Ok(None);
+        }
+        let formation = StoryFormationFrame::read(self.sidecar(), &path);
+        self.read_items_on_story_frame(&path, deadline, formation)
+    }
+
+    fn read_items_on_story_frame(
+        &mut self,
+        path: &Path,
+        deadline: Instant,
+        formation: StoryFormationFrame,
+    ) -> AutomationResult<Option<QuestItems>> {
+        if !formation.visible_on_frame() || self.is_cancelled() || self.clock.now() >= deadline {
+            return Ok(None);
+        }
+        Ok(Some(self.sidecar().read_quest_items(Some(path), false)?))
+    }
+
     fn probe_cn_quest_items_dialog(&mut self) -> AutomationResult<Option<Point>> {
         let title = self
             .sidecar()
@@ -246,6 +292,13 @@ impl Runner {
         let mut unknown_since: Option<Instant> = None;
         let mut tapped_any = false;
         let mut probed_dialog_ocr = false;
+        let special_story = !repeat
+            && self.config.chapter_clear
+            && self.config.story_clear
+            && self.config.story_support_only
+            && wanted == [false, false];
+        let mut empty_since = None;
+        let mut last_raw_probe = start;
         while !self.is_cancelled() {
             let detected = self.sidecar().detect(None)?;
             if detected != screen {
@@ -284,6 +337,15 @@ impl Runner {
             // quest-items settings modal FIRST before ever considering a story info modal,
             // and require sustained `Unknown` so brief teapot/storm-pod crossfades never
             // stall on OCR and starve the `FRESH_WINDOW` tap opportunity.
+            // A full empty cycle may trigger a raw recheck, never clearance.
+            let empty_for = if matches!(controls.teapot, TeapotState::Absent)
+                && matches!(controls.storm_pod, TeapotState::Absent)
+            {
+                now.duration_since(*empty_since.get_or_insert(now))
+            } else {
+                empty_since = None;
+                Duration::ZERO
+            };
             let any_unknown = matches!(controls.teapot, TeapotState::Unknown)
                 || matches!(controls.storm_pod, TeapotState::Unknown);
             let unknown_elapsed = if any_unknown {
@@ -329,6 +391,8 @@ impl Runner {
                     last_tap = start;
                     last_dialog_probe = start;
                     last_story_modal_probe = start;
+                    last_raw_probe = start;
+                    empty_since = None;
                     unknown_since = None;
                     tapped_any = false;
                     self.clock.sleep(Duration::from_millis(350));
@@ -364,6 +428,52 @@ impl Runner {
                     };
                 ready[i] = !unknown && checks[i].ready(wanted[i], absent && stable);
             }
+            if special_story
+                && !tapped_any
+                && ready == [true, false]
+                && !checks[1].seen
+                && checks[1].uncertain_since.is_some()
+                && (any_unknown || empty_for >= ROTATION)
+                && now.duration_since(last_raw_probe) >= ROTATION
+                && !self.is_cancelled()
+            {
+                last_raw_probe = now;
+                probed_dialog_ocr = true;
+                let deadline = start + ITEM_CHECK_TIMEOUT;
+                match self.read_special_story_items(deadline).recoverable()? {
+                    Ok(Some(raw)) => {
+                        self.emit_debug(
+                            tag,
+                            &format!(
+                                "限定编成原图复核：茶壶 {:?}，风暴罐 {:?}",
+                                raw.teapot, raw.storm_pod
+                            ),
+                        );
+                        ready[1] =
+                            self.clock.now() < deadline && story_pod_verified(&raw, &checks[1]);
+                        // A live ON seen on either input must never disappear
+                        // into a later sequence of absent frames.
+                        for (check, state) in checks.iter_mut().zip([raw.teapot, raw.storm_pod]) {
+                            match state {
+                                TeapotState::On { .. } => {
+                                    check.seen = true;
+                                    check.matched = false;
+                                }
+                                TeapotState::Unknown => {
+                                    check.uncertain_since = Some(now);
+                                    empty_since = None;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => self.emit_debug(tag, &format!("限定编成原图复核失败：{err}")),
+                }
+                if self.is_cancelled() {
+                    break;
+                }
+            }
             if let Some((i, point)) = change {
                 if self.is_cancelled() || !self.tap_at(tag, point) {
                     if probed_dialog_ocr {
@@ -387,7 +497,7 @@ impl Runner {
                     self.release_support_ocr()?;
                 }
                 return Ok(true);
-            } else if now.duration_since(start) >= Duration::from_secs(30) {
+            } else if self.clock.elapsed(start) >= ITEM_CHECK_TIMEOUT {
                 let pending = (0..2)
                     .filter(|&i| !ready[i])
                     .map(|i| names[i])
@@ -415,6 +525,68 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_story_items_reject_an_unrestricted_frame_after_auto_formation() {
+        let project =
+            crate::commands::projects::new_project("test".into(), false, Default::default());
+        let mut config = RunConfig::from_project(&project);
+        config.chapter_clear = true;
+        config.story_clear = true;
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let mut runner = Runner::cancel_on_detection(config, &run);
+        runner.story_auto_formation_steps = 1;
+        let path = Path::new("story-team.png");
+        assert!(runner.check_special_story_formation(path));
+        assert!(runner.config.story_support_only);
+        assert!(runner.story_auto_formation_steps > 0);
+        assert!(!runner.is_cancelled());
+        let deadline = runner.clock.now() + ITEM_CHECK_TIMEOUT;
+        let frame = StoryFormationFrame::Text {
+            header: vec![],
+            backline: vec![],
+        };
+        // An offline runner has no sidecar. Reading items here would also fail the test.
+        assert!(runner
+            .read_items_on_story_frame(path, deadline, frame)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn limited_story_requires_explicit_pod_off_even_after_a_full_empty_cycle() {
+        use TeapotState::*;
+        let point = Point::new(0.69, 0.94);
+        let now = Instant::now();
+        let mut pod = ItemCheck::default();
+        pod.observe(Unknown, false, false, now);
+        pod.observe(Absent, false, false, now + POLL);
+        pod.observe_rotating_absence(now + ROTATION, false);
+        assert!(!pod.ready(false, true)); // ordinary quest remains blocked
+        let raw = |storm_pod| QuestItems {
+            teapot: Absent,
+            storm_pod,
+        };
+        assert!(story_pod_verified(&raw(Off { point }), &pod));
+        for state in [Absent, Unknown, On { point }] {
+            assert!(!story_pod_verified(&raw(state), &pod));
+        }
+        for teapot in [Unknown, On { point }] {
+            assert!(!story_pod_verified(
+                &QuestItems {
+                    teapot,
+                    storm_pod: Off { point }
+                },
+                &pod
+            ));
+        }
+        pod.tapped = true;
+        assert!(!story_pod_verified(&raw(Off { point }), &pod));
+        pod.tapped = false;
+        pod.observe(On { point }, false, false, now + ROTATION);
+        assert!(!story_pod_verified(&raw(Off { point }), &pod));
+    }
+
     #[test]
     fn rotating_item_waits_for_its_turn_and_verifies_without_a_second_tap() {
         let t = Instant::now();

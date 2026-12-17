@@ -203,10 +203,10 @@ fn display_kind(output: &str) -> Result<bool, String> {
 #[cfg(any(windows, test))]
 fn verify_sdk_with<H>(
     path: Option<std::path::PathBuf>,
-    verify: impl FnOnce(&Path) -> Option<H>,
+    verify: impl FnOnce(&Path) -> Result<H, super::publisher::VerificationError>,
 ) -> Result<(std::path::PathBuf, H), String> {
     let path = path.ok_or("MuMu SDK 不存在，请更新 MuMu 模拟器")?;
-    let handles = verify(&path).ok_or("MuMu SDK 签名校验未通过，已拒绝加载外部组件")?;
+    let handles = verify(&path).map_err(|error| error.message("MuMu SDK"))?;
     Ok((path, handles))
 }
 
@@ -397,12 +397,15 @@ fn installation_root(source: &str, path: &Path) -> Option<std::path::PathBuf> {
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use crate::platform::publisher::{authenticode as publisher, Vendor};
     use crate::platform::{external_command, output_with_timeout};
     use std::collections::{BTreeSet, HashSet};
     use std::ffi::CString;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    const VERIFY_BUDGET: Duration = Duration::from_secs(10);
 
     struct Instance {
         root: PathBuf,
@@ -490,13 +493,17 @@ mod imp {
             roots.insert(0, root.to_owned());
         }
         let mut result = Vec::new();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + VERIFY_BUDGET + Duration::from_secs(2);
         for root in roots {
             let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 break;
             };
-            let Some((manager, _guard)) = verified_manager(&root, left) else {
-                continue;
+            let (manager, _guard) = match verified_manager(&root, left) {
+                Ok(verified) => verified,
+                Err(error) => {
+                    eprintln!("[mumu] 跳过实例查询：{error}");
+                    continue;
+                }
             };
             let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 break;
@@ -526,26 +533,20 @@ mod imp {
         super::check_display_output(output.status.success(), &output.stdout, &output.stderr)
     }
 
-    fn verified_manager(root: &Path, budget: Duration) -> Option<(PathBuf, Vec<std::fs::File>)> {
-        let manager = super::manager_path(root)?;
-        let handles = crate::platform::publisher::verified_images(
-            crate::platform::publisher::Vendor::MuMu,
-            &[&manager],
-            budget.min(Duration::from_millis(1600)),
-        )?;
-        Some((manager, handles))
-    }
-
-    fn verified_sdk(
+    fn verified_manager(
         root: &Path,
         budget: Duration,
     ) -> Result<(PathBuf, Vec<std::fs::File>), String> {
+        let manager = super::manager_path(root).ok_or("没有可用的 MuMuManager.exe")?;
+        let handles =
+            publisher::verified_images(Vendor::MuMu, &[&manager], budget.min(VERIFY_BUDGET))
+                .map_err(|error| error.message("MuMuManager.exe"))?;
+        Ok((manager, handles))
+    }
+
+    fn verified_sdk(root: &Path) -> Result<(PathBuf, Vec<std::fs::File>), String> {
         super::verify_sdk_with(sdk_path(root), |path| {
-            crate::platform::publisher::verified_images(
-                crate::platform::publisher::Vendor::MuMu,
-                &[path],
-                budget.min(Duration::from_millis(1600)),
-            )
+            publisher::verified_images(Vendor::MuMu, &[path], VERIFY_BUDGET)
         })
     }
 
@@ -601,9 +602,22 @@ mod imp {
 
     pub(super) fn discover() -> Result<Vec<PathBuf>, String> {
         let roots = candidates()?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        Ok(roots.into_iter().filter(|root| deadline.checked_duration_since(std::time::Instant::now())
-            .is_some_and(|time| verified_manager(root, time).is_some())).collect())
+        let deadline = std::time::Instant::now() + VERIFY_BUDGET;
+        let mut verified = Vec::new();
+        let mut failures = Vec::new();
+        for root in roots {
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            match verified_manager(&root, left) {
+                Ok(_) => verified.push(root),
+                Err(error) => failures.push(error),
+            }
+        }
+        if verified.is_empty() && !failures.is_empty() {
+            return Err(failures.join("；"));
+        }
+        Ok(verified)
     }
 
     fn candidates() -> Result<Vec<PathBuf>, String> {
@@ -652,8 +666,7 @@ exit 0"#;
         serials: &[String],
     ) -> Result<Vec<String>, String> {
         validate(root)?;
-        let (manager, _guard) = verified_manager(root, Duration::from_millis(1600))
-            .ok_or("无法验证 MuMuManager.exe 发布者")?;
+        let (manager, _guard) = verified_manager(root, VERIFY_BUDGET)?;
         let timeout = Duration::from_millis(950);
         let query = |tool: &Path, args: &[&str]| {
             let out = output_with_timeout(external_command(tool).args(args), timeout).ok()?;
@@ -777,16 +790,18 @@ exit 0"#;
         let mut matches = Vec::new();
         let mut query_errors = Vec::new();
         let mut running_count = 0usize;
-        let verify_deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let verify_deadline = std::time::Instant::now() + VERIFY_BUDGET;
         for root in roots {
             let Some(left) = verify_deadline.checked_duration_since(std::time::Instant::now())
             else {
                 break;
             };
-            let Some((manager, _guard)) = verified_manager(&root, left) else {
-                query_errors
-                    .push("无法验证 MuMuManager.exe 发布者，请确认模拟器来自官方安装包".into());
-                continue;
+            let (manager, _guard) = match verified_manager(&root, left) {
+                Ok(verified) => verified,
+                Err(error) => {
+                    query_errors.push(error);
+                    continue;
+                }
             };
             let indexes = run(&manager, &["info", "--vmindex", "all"])
                 .and_then(|info| super::running_indexes(&info));
@@ -870,7 +885,7 @@ exit 0"#;
     }
 
     fn sdk_display(instance: &Instance, package: &str) -> Result<u32, String> {
-        let (path, _sdk_handles) = verified_sdk(&instance.root, Duration::from_millis(1600))?;
+        let (path, _sdk_handles) = verified_sdk(&instance.root)?;
         let root: Vec<u16> = instance
             .root
             .as_os_str()

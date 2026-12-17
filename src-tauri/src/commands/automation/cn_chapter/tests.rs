@@ -4157,3 +4157,352 @@ fn free_card_title_merges_same_line_splits_and_aligns_with_listing_scroll() {
         ListingScrollAction::Scroll { upward: false }
     );
 }
+
+fn bundled_chapter_maps() -> Vec<ChapterMap> {
+    let file = std::fs::File::open(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/data-pack/cn-v1.json.gz"),
+    )
+    .unwrap();
+    let mut data: serde_json::Value =
+        serde_json::from_reader(flate2::read::GzDecoder::new(file)).unwrap();
+    serde_json::from_value(data["maps"].take()).unwrap()
+}
+
+#[test]
+fn bundled_pseudo_singularities_distinguish_seraph_from_numbered_chapters() {
+    use super::readings::ChapterCatalog;
+    use super::runtime::other_chapter_visible;
+    let maps = bundled_chapter_maps();
+    let seraph = maps
+        .iter()
+        .find(|map| map.long_name.contains("SE.RA.PH"))
+        .unwrap();
+    let seraph_catalog = ChapterCatalog::new(&maps, seraph);
+    for (spot_id, place) in [(20101, "新宿"), (20201, "雅戈泰"), (20401, "塞勒姆")] {
+        let map = maps
+            .iter()
+            .find(|map| map.spots.iter().any(|spot| spot.id == spot_id))
+            .unwrap();
+        assert!(map.long_name.contains(place));
+        let catalog = ChapterCatalog::new(&maps, map);
+        let header = [fragment(&map.long_name)];
+        assert!(chapter_matches(&header, &map.war, &map.long_name));
+        assert!(!other_chapter_visible(&header, map, &catalog), "{place}");
+        assert!(
+            other_chapter_visible(&header, seraph, &seraph_catalog),
+            "{place}"
+        );
+        for label in ["深海电脑乐土", "SE.RA.PH"] {
+            let rows = [fragment(label)];
+            assert!(chapter_matches(&rows, &seraph.war, &seraph.long_name));
+            assert!(
+                other_chapter_visible(&rows, map, &catalog),
+                "{place}: {label}"
+            );
+            let mixed = [fragment(&map.long_name), fragment(label)];
+            assert!(other_chapter_visible(&mixed, map, &catalog));
+        }
+    }
+    let generic = [fragment("亚种特异点")];
+    assert!(!chapter_matches(&generic, &seraph.war, &seraph.long_name));
+    assert!(banner_match(&generic, &seraph.war, &seraph.long_name).is_none());
+}
+
+#[test]
+fn bundled_chapter_headers_never_reject_their_own_map() {
+    use super::readings::ChapterCatalog;
+    use super::runtime::other_chapter_visible;
+    let maps = bundled_chapter_maps();
+    // Only the competitor spot sets depend on the target. All maps share the headers.
+    let catalog = ChapterCatalog::new(&maps, &maps[0]);
+    for map in &maps {
+        let header = [fragment(&map.war), fragment(&map.long_name)];
+        for rows in [&header[..], &header[1..]] {
+            assert!(
+                !other_chapter_visible(rows, map, &catalog),
+                "rejected own title: {:?} / {:?}",
+                map.war,
+                map.long_name
+            );
+        }
+    }
+}
+
+#[test]
+fn top_band_plaque_never_reaches_an_icon_or_label_tap() {
+    for (y, expected) in [(MAP_BODY_AREA[1] - 0.001, 0), (MAP_BODY_AREA[1], 1)] {
+        let mut taps = 0;
+        let result = super::runtime::open_spot_at(
+            &mut taps,
+            "迪拜云溪港",
+            Point::new(0.49, y),
+            |taps, _| {
+                *taps += 1;
+                Ok(OpenListingOutcome::Matched)
+            },
+            |_, _| panic!("no listing to close"),
+        );
+        assert_eq!(taps, expected);
+        assert_eq!(result.is_ok(), expected == 1);
+    }
+}
+
+#[test]
+fn after_pan_retries_only_transient_ocr_errors_and_stops_on_cancel() {
+    for (error, expected) in [
+        ("OCR worker failed after retry: timeout", 3),
+        ("sidecar response timeout (waiting for id=42)", 3),
+        ("sidecar response timeout: timed out waiting on channel", 3),
+        ("sidecar response timeout: channel disconnected", 1),
+        ("sidecar response timeout: broken pipe", 1),
+        (
+            "OCR worker failed after retry: sidecar response timeout: channel disconnected",
+            1,
+        ),
+        ("capture timeout", 1),
+        ("操作已停止", 1),
+        ("无法读取模板", 1),
+    ] {
+        let mut reads = 0;
+        let mut waits = 0;
+        let result = verify_map_after_pan(
+            &target_map(),
+            &[],
+            || {
+                reads += 1;
+                Err(error.into())
+            },
+            || {
+                waits += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap_err(), error);
+        assert_eq!((reads, waits), (expected, expected - 1));
+    }
+    let mut reads = 0;
+    let result = verify_map_after_pan(
+        &target_map(),
+        &[],
+        || {
+            reads += 1;
+            Err("OCR worker failed after retry".into())
+        },
+        || Err("操作已停止".into()),
+    );
+    assert_eq!(result.unwrap_err(), "操作已停止");
+    assert_eq!(reads, 1);
+}
+
+#[test]
+fn after_pan_recovers_on_the_first_clear_frame_after_recv_timeout() {
+    let map = target_map();
+    let mut reads = 0;
+    let mut waits = 0;
+    let result = verify_map_after_pan(
+        &map,
+        &[],
+        || {
+            reads += 1;
+            if reads == 1 {
+                return Err("sidecar response timeout: timed out waiting on channel".into());
+            }
+            Ok((vec![fragment(&map.long_name)], vec![fragment("返回")], None))
+        },
+        || {
+            waits += 1;
+            Ok(())
+        },
+    );
+    assert!(result.unwrap().is_none());
+    assert_eq!((reads, waits), (2, 1));
+}
+
+#[test]
+fn tunguska_9135_after_pan_accepts_its_own_title_but_rejects_another_chapter() {
+    use super::readings::ChapterCatalog;
+    use super::runtime::observe_map_after_pan;
+    let maps = bundled_chapter_maps();
+    let map = maps
+        .iter()
+        .find(|m| m.spots.iter().any(|s| s.id == 913503))
+        .unwrap();
+    let catalog = ChapterCatalog::new(&maps, map);
+    assert!(catalog
+        .headers
+        .iter()
+        .any(|(war, full)| war != &map.war && full == &map.long_name));
+    let buttons = [0.01, 0.006, 0.126, 0.106];
+    let verify = |title: &str| {
+        verify_map_after_pan(
+            map,
+            &catalog.competitors,
+            || {
+                observe_map_after_pan(map, &catalog, buttons, |area| {
+                    Ok(vec![fragment(if area == buttons {
+                        "返回"
+                    } else {
+                        title
+                    })])
+                })
+            },
+            || panic!("a clear chapter title needs no reread"),
+        )
+    };
+    assert!(verify(&map.long_name).unwrap().is_none());
+    assert!(verify("奏章Ⅱ 不可逆废弃孔 伊底")
+        .unwrap_err()
+        .contains("其他章节"));
+    let mut normalized = map.clone();
+    normalized.long_name = "非灵长生存圈 通古斯卡圣域".into();
+    assert!(!super::runtime::other_chapter_visible(
+        &[fragment(&map.long_name)],
+        &normalized,
+        &catalog
+    ));
+}
+
+#[test]
+fn oc3_after_pan_recovers_full_edge_anchors_and_pans_away_from_master_hud() {
+    use super::readings::ChapterCatalog;
+    use super::runtime::{other_chapter_visible, read_map_body};
+    let maps = bundled_chapter_maps();
+    let map = maps
+        .iter()
+        .find(|m| m.war == "奏章Ⅲ" && m.spots.iter().any(|s| s.id == 40416))
+        .unwrap();
+    let catalog = ChapterCatalog::new(&maps, map);
+    assert!(!other_chapter_visible(
+        &[fragment(&map.long_name)],
+        map,
+        &catalog
+    ));
+    assert!(other_chapter_visible(
+        &[fragment("奏章Ⅱ 不可逆废弃孔 伊底")],
+        map,
+        &catalog
+    ));
+    let rows = read_map_body(map, |[x, y, w, h]| {
+        assert!(y <= 0.076 && x + w >= 1.0 && y + h >= 0.95);
+        Ok(vec![
+            map_part("新灵长后继战原型肇始", 0.72, 0.02),
+            OcrFragment {
+                region: NormRect {
+                    x: 0.4417,
+                    y: 0.0756,
+                    w: 0.1044,
+                    h: 0.0474,
+                },
+                ..fragment("迪拜云溪港")
+            },
+            OcrFragment {
+                region: NormRect {
+                    x: 0.8781,
+                    y: 0.1244,
+                    w: 0.1211,
+                    h: 0.0514,
+                },
+                ..fragment("高扬购物中心")
+            },
+            map_part("行动力150/150", 0.18, 0.90),
+        ])
+    })
+    .unwrap();
+    assert_eq!(rows.len(), 3);
+    let mut clipped = rows.clone();
+    clipped[1].text = "高扬购物中".into();
+    assert!(!map_spots_confirm_chapter(&clipped, &map.spots, &[]));
+    let mut reads = 0;
+    let spots = verify_map_after_pan(
+        map,
+        &catalog.competitors,
+        || {
+            reads += 1;
+            match reads {
+                1 => Err("OCR worker failed after retry: timeout".into()),
+                2 => Ok((vec![], vec![fragment("返回")], Some(clipped.clone()))),
+                _ => Ok((
+                    vec![fragment("Ordeal Call")],
+                    vec![fragment("返回")],
+                    Some(rows.clone()),
+                )),
+            }
+        },
+        || Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(reads, 3);
+    let mut planner = PanPlanner::new(map);
+    let next = |planner: &mut PanPlanner, rows: &[OcrFragment]| {
+        planner
+            .next(
+                rows,
+                map,
+                "环形山中心区",
+                &["环形山中心区".into()],
+                (305., 1470.),
+                "不可达",
+            )
+            .unwrap()
+    };
+    assert!(matches!(next(&mut planner, &spots), PanAction::Drag(x, y) if x > 0. && y < 0.));
+    assert!(matches!(
+        next(&mut planner, &[map_part("环形山中心区", 0.43, 0.42)]),
+        PanAction::Found(_)
+    ));
+    let port = ["迪拜云溪港".to_string()];
+    assert!(spot_point_disambiguated(&spots, &port, (568., 1072.), map, (960., 540.)).is_some());
+    let pan = PanPlanner::new(map)
+        .next_safe(&spots, map, "迪拜云溪港", &port, (568., 1072.), "不可达")
+        .unwrap();
+    assert!(matches!(pan, PanAction::Drag(_, dy) if dy > 0.));
+    // With two copies spot_point cannot pick one, but the planner can use
+    // 高扬购物中心 to resolve the upper one. It still must not be tapped.
+    let mut duplicate = spots.clone();
+    duplicate.push(map_part("迪拜云溪港", 0.27, 0.61));
+    assert!(spot_point(&duplicate, &port, map).is_none());
+    let plan = |safe: bool| {
+        let mut planner = PanPlanner::new(map);
+        if safe {
+            planner.next_safe(
+                &duplicate,
+                map,
+                "迪拜云溪港",
+                &port,
+                (568., 1072.),
+                "不可达",
+            )
+        } else {
+            planner.next(
+                &duplicate,
+                map,
+                "迪拜云溪港",
+                &port,
+                (568., 1072.),
+                "不可达",
+            )
+        }
+    };
+    assert!(matches!(plan(false), Ok(PanAction::Found(p)) if p.y < MAP_BODY_AREA[1]));
+    assert!(matches!(plan(true), Ok(PanAction::Drag(_, dy)) if dy > 0.));
+    for buttons in [vec![], vec![fragment("关闭"), fragment("返回")]] {
+        assert!(verify_map_after_pan(
+            map,
+            &[],
+            || Ok((vec![], buttons.clone(), Some(rows.clone()))),
+            || Ok(())
+        )
+        .is_err());
+    }
+    let other = ["迪拜云溪港".to_string(), "高扬购物中心".to_string()]
+        .into_iter()
+        .collect();
+    assert!(verify_map_after_pan(
+        map,
+        &[other],
+        || Ok((vec![], vec![fragment("返回")], Some(rows.clone()))),
+        || Ok(())
+    )
+    .is_err());
+}

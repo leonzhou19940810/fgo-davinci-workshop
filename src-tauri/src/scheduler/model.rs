@@ -360,7 +360,13 @@ impl SchedulerState {
             self.tasks = default_tasks();
         } else {
             for template in default_tasks() {
-                if !self.tasks.iter().any(|t| t.id == template.id) {
+                if let Some(existing) = self.tasks.iter_mut().find(|t| t.id == template.id) {
+                    if existing.id == "storm_pod_clear"
+                        && existing.title == "白纸化风暴罐日常清理"
+                    {
+                        existing.title = template.title;
+                    }
+                } else {
                     self.tasks.push(template);
                 }
             }
@@ -435,7 +441,7 @@ pub(crate) fn default_tasks() -> Vec<ScheduledTaskEntry> {
         ScheduledTaskEntry {
             id: "storm_pod_clear".into(),
             kind: ScheduledTaskKind::StormPodClear,
-            title: "白纸化风暴罐日常清理".into(),
+            title: "白纸化 / 冠位戴冠战（风暴罐清理）".into(),
             description: "当风暴罐与自然体充足时自动刷白纸化/戴冠本；耗尽后休眠至次日 04:00 刷新".into(),
             enabled: false,
             priority: 20,

@@ -1,7 +1,7 @@
 //! Read current frames and execute the existing chapter-navigation decisions.
 use super::readings::{
-    archive_entry, archive_number, banner_match, canonical, chapter_matches, header_is_empty,
-    is_main_interlude_archive, is_map_hud_zone, listing_plaque, map_identity,
+    archive_entry, archive_number, banner_match, canonical, chapter_header_text, chapter_matches,
+    header_is_empty, is_main_interlude_archive, is_map_hud_zone, listing_plaque, map_identity,
     map_pan_swipe_endpoints, map_spots_confirm_chapter, pick_uncompleted_main_interlude_banner,
     resolve_free_card_title, spot_label, spot_name_has_distinct_coords, spot_point, spot_tap_point,
     unique_label, validate_free_entry, validate_free_entry_at, world_header, ChapterCatalog,
@@ -61,6 +61,51 @@ fn read(cv: &mut SidecarClient, frame: &Path, area: [f64; 4]) -> Result<Vec<OcrF
         .fragments)
 }
 
+// OC3 can leave the only usable anchors above the usual map crop and
+// against the right edge. Keep both plaques on one canvas and exclude the
+// fixed controls/title from the extra band. Never complete a clipped name.
+pub(super) fn read_map_body(
+    map: &ChapterMap,
+    observe: impl FnOnce([f64; 4]) -> Result<Vec<OcrFragment>, String>,
+) -> Result<Vec<OcrFragment>, String> {
+    if canonical(&map.war) != "奏章III" {
+        return observe(MAP_BODY_AREA);
+    }
+    let mut rows = observe([0.025, 0.03, 0.975, 0.92])?;
+    rows.retain(|row| {
+        let r = row.region;
+        let x = r.x + r.w / 2.;
+        let y = r.y + r.h / 2.;
+        x <= 0.975 && (y >= MAP_BODY_AREA[1] || (r.x >= 0.145 && r.x + r.w <= 0.68))
+    });
+    Ok(rows)
+}
+
+fn safe_spot(point: Point) -> bool {
+    point.y >= MAP_BODY_AREA[1] && !is_map_hud_zone(point)
+}
+
+impl PanPlanner {
+    pub(super) fn next_safe(
+        &mut self,
+        rows: &[OcrFragment],
+        map: &ChapterMap,
+        spot: &str,
+        names: &[String],
+        target: (f64, f64),
+        unreachable: &str,
+    ) -> Result<PanAction, NavError> {
+        match self.next(rows, map, spot, names, target, unreachable)? {
+            // Check the actual disambiguated plaque. Keep all anchors for
+            // the bounded pan, but offer no tap target in the top band.
+            PanAction::Found(point) if !safe_spot(point) => {
+                self.next(rows, map, spot, &[], target, unreachable)
+            }
+            action => Ok(action),
+        }
+    }
+}
+
 pub(super) fn read_chapter_header(
     map: &ChapterMap,
     mut observe: impl FnMut([f64; 4]) -> Result<Vec<OcrFragment>, String>,
@@ -78,19 +123,49 @@ pub(super) fn read_chapter_header(
     Ok(primary)
 }
 
-fn observe_map_after_pan(
-    cv: &mut SidecarClient,
-    frame: &Path,
+pub(super) fn other_chapter_visible(
+    header: &[OcrFragment],
     map: &ChapterMap,
+    catalog: &ChapterCatalog,
+) -> bool {
+    let title = canonical(&map.long_name);
+    // A full title can contain another entry's short label (e.g. a rerun).
+    // Only an exact header, optionally prefixed by this map's war, takes priority.
+    let observed = chapter_header_text(header);
+    if !title.is_empty()
+        && (observed == title
+            || observed.strip_prefix(&canonical(&map.war)) == Some(title.as_str()))
+    {
+        return false;
+    }
+    catalog.headers.iter().any(|(war, full)| {
+        // The archive and the playable map can have different war labels
+        // for the same chapter (e.g. Tunguska 9135). Blank titles are not IDs.
+        let same = if title.is_empty() {
+            war == &map.war && full == &map.long_name
+        } else {
+            canonical(full) == title
+        };
+        !same && chapter_matches(header, war, full)
+    })
+}
+
+pub(super) fn observe_map_after_pan(
+    map: &ChapterMap,
+    catalog: &ChapterCatalog,
     button_area: [f64; 4],
+    mut observe: impl FnMut([f64; 4]) -> Result<Vec<OcrFragment>, String>,
 ) -> Result<(Vec<OcrFragment>, Vec<OcrFragment>, Option<Vec<OcrFragment>>), String> {
-    let header = read_chapter_header(map, |area| read(cv, frame, area))?;
-    let buttons = read(cv, frame, button_area)?;
+    let header = read_chapter_header(map, &mut observe)?;
+    if other_chapter_visible(&header, map, catalog) {
+        return Err("拖动后识别到其他章节，请核对当前地图".into());
+    }
+    let buttons = observe(button_area)?;
     let on_map = unique_label(&buttons, "返回")
         .or_else(|| unique_label(&buttons, "管理室"))
         .is_some();
     let spots = if on_map && !chapter_matches(&header, &map.war, &map.long_name) {
-        Some(read(cv, frame, MAP_BODY_AREA)?)
+        Some(read_map_body(map, observe)?)
     } else {
         None
     };
@@ -175,8 +250,13 @@ pub(super) fn open_spot_at<C>(
     close_drawer: impl FnOnce(&mut C, Point) -> Result<Vec<OcrFragment>, String>,
 ) -> Result<bool, NavError> {
     use OpenListingOutcome::*;
+    // Both the first Found point and a settled-camera reread pass here.
+    // Check the plaque before spot_tap_point clamps its icon into the map.
+    if !safe_spot(target) {
+        return Err(unverified_listing(spot));
+    }
     let icon = spot_tap_point(target);
-    let can_retry = (icon.y - target.y).abs() > 1e-6 && !is_map_hud_zone(target);
+    let can_retry = (icon.y - target.y).abs() > 1e-6;
     let closed_wrong_spot = match try_open(cv, icon)? {
         Matched => return Ok(true),
         NotOpened if !can_retry => return Ok(false),
@@ -202,6 +282,15 @@ pub(super) fn open_spot_at<C>(
     }
 }
 
+fn retryable_pan_read(error: &str) -> bool {
+    // recv_timeout uses the same prefix for a timeout and a closed channel.
+    if let Some((_, reason)) = error.split_once("sidecar response timeout: ") {
+        return reason == std::sync::mpsc::RecvTimeoutError::Timeout.to_string();
+    }
+    error.contains("sidecar response timeout (waiting for id=")
+        || error.contains("OCR worker failed after retry")
+}
+
 pub(super) fn verify_map_after_pan(
     map: &ChapterMap,
     competitors: &[std::collections::HashSet<String>],
@@ -212,10 +301,17 @@ pub(super) fn verify_map_after_pan(
     mut reread: impl FnMut() -> Result<(), String>,
 ) -> Result<Option<Vec<OcrFragment>>, String> {
     for attempt in 0..3 {
-        let (header, buttons, spots) = observe()?;
+        let (header, buttons, spots) = match observe() {
+            Err(error) if attempt < 2 && retryable_pan_read(&error) => {
+                reread()?;
+                continue;
+            }
+            result => result?,
+        };
         let on_map = unique_label(&buttons, "返回")
             .or_else(|| unique_label(&buttons, "管理室"))
-            .is_some();
+            .is_some()
+            && !buttons.iter().any(|row| canonical(&row.text) == "关闭");
         if on_map {
             if chapter_matches(&header, &map.war, &map.long_name) {
                 return Ok(None);
@@ -302,10 +398,7 @@ impl ChapterNavigation<'_> {
                         .or_else(|| unique_label(&buttons, "管理室"))
                         .is_some()
                         && unique_label(&buttons, "关闭").is_none();
-                    let other_chapter = headers.iter().any(|(war, full)| {
-                        (war != &map.war || full != &map.long_name)
-                            && chapter_matches(&header, war, full)
-                    });
+                    let other_chapter = other_chapter_visible(&header, map, catalog);
                     let map_spots = if !terminal
                         && menu
                         && on_map_buttons
@@ -313,7 +406,7 @@ impl ChapterNavigation<'_> {
                         && !other_chapter
                         && archive_number(&header).is_none()
                     {
-                        Some(read(cv, frame, MAP_BODY_AREA)?)
+                        Some(read_map_body(map, |area| read(cv, frame, area))?)
                     } else {
                         None
                     };
@@ -508,11 +601,13 @@ fn open_chapter_spot_listing(
                     };
                     let map_spots = if !close
                         && !chapter_matches(&header, &map.war, &map.long_name)
+                        && !other_chapter_visible(&header, map, catalog)
+                        && archive_number(&header).is_none()
                         && unique_label(&buttons, "返回")
                             .or_else(|| unique_label(&buttons, "管理室"))
                             .is_some()
                     {
-                        Some(read(cv, frame, MAP_BODY_AREA)?)
+                        Some(read_map_body(map, |area| read(cv, frame, area))?)
                     } else {
                         None
                     };
@@ -558,11 +653,11 @@ fn open_chapter_spot_listing(
                 Some(rows) => rows,
                 None => {
                     observe_with_recovery(app, cv, device, cancel, frame, false, |cv, frame, _| {
-                        read(cv, frame, MAP_BODY_AREA)
+                        read_map_body(map, |area| read(cv, frame, area))
                     })?
                 }
             };
-            let retry_wait = match planner.next(
+            let retry_wait = match planner.next_safe(
                 &rows,
                 map,
                 spot,
@@ -593,7 +688,9 @@ fn open_chapter_spot_listing(
                 &catalog.competitors,
                 || {
                     observe_with_recovery(app, cv, device, cancel, frame, true, |cv, frame, _| {
-                        observe_map_after_pan(cv, frame, map, button_area)
+                        observe_map_after_pan(map, catalog, button_area, |area| {
+                            read(cv, frame, area)
+                        })
                     })
                 },
                 || {
@@ -648,7 +745,7 @@ fn open_chapter_spot_listing(
             // (or a single tap dropped), re-read the settled spot once.
             let settled_rows =
                 observe_with_recovery(app, cv, device, cancel, frame, true, |cv, frame, _| {
-                    read(cv, frame, MAP_BODY_AREA)
+                    read_map_body(map, |area| read(cv, frame, area))
                 })?;
             let Some(refreshed) = spot_point(&settled_rows, spot_names, map) else {
                 break;

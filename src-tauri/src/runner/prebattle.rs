@@ -82,53 +82,11 @@ impl Runner {
         if !self.config.story_clear || self.config.story_support_only || self.server != Server::Cn {
             return false;
         }
-        let is_battle_start = self.story_auto_formation_steps == 0
-            && self
-                .sidecar()
-                .find_element_by_name(
-                    Some(image_path),
-                    CN_TEAM_CONFIRM_BATTLE_START_SCREEN,
-                    CN_TEAM_CONFIRM_BATTLE_START_ELEMENT,
-                )
-                .is_ok_and(|m| m.found);
-        let header_frags = if is_battle_start || self.story_auto_formation_steps > 0 {
-            Vec::new()
-        } else {
-            self.sidecar()
-                .ocr_region(
-                    Some(image_path),
-                    crate::screen::NormRect {
-                        x: 0.34,
-                        y: 0.01,
-                        w: 0.34,
-                        h: 0.11,
-                    },
-                )
-                .map(|r| r.fragments)
-                .unwrap_or_default()
-        };
-        let backline_frags = if is_battle_start || self.story_auto_formation_steps > 0 {
-            Vec::new()
-        } else {
-            self.sidecar()
-                .ocr_region(
-                    Some(image_path),
-                    crate::screen::NormRect {
-                        x: 0.50,
-                        y: 0.42,
-                        w: 0.48,
-                        h: 0.24,
-                    },
-                )
-                .map(|r| r.fragments)
-                .unwrap_or_default()
-        };
-        if !has_cn_special_story_formation_evidence(
-            is_battle_start,
-            &header_frags,
-            &backline_frags,
-            self.story_auto_formation_steps,
-        ) {
+        // Prior auto-formation can select the battle strategy, but cannot
+        // establish what is visible on a later item-verification frame.
+        if self.story_auto_formation_steps == 0
+            && !StoryFormationFrame::read(self.sidecar(), image_path).visible_on_frame()
+        {
             return false;
         }
         self.emit(
@@ -407,6 +365,57 @@ impl Runner {
 const CN_TEAM_CONFIRM_BATTLE_START_SCREEN: &str = "TeamConfirmBattleStart";
 const CN_TEAM_CONFIRM_BATTLE_START_ELEMENT: &str = "battle_start";
 
+pub(super) enum StoryFormationFrame {
+    BattleStart,
+    Text {
+        header: Vec<crate::screen::OcrFragment>,
+        backline: Vec<crate::screen::OcrFragment>,
+    },
+}
+
+impl StoryFormationFrame {
+    pub(super) fn read(cv: &mut SidecarClient, image_path: &Path) -> Self {
+        if cv
+            .find_element_by_name(
+                Some(image_path),
+                CN_TEAM_CONFIRM_BATTLE_START_SCREEN,
+                CN_TEAM_CONFIRM_BATTLE_START_ELEMENT,
+            )
+            .is_ok_and(|m| m.found)
+        {
+            return Self::BattleStart;
+        }
+        let mut read = |region| {
+            cv.ocr_region(Some(image_path), region)
+                .map(|r| r.fragments)
+                .unwrap_or_default()
+        };
+        Self::Text {
+            header: read(NormRect {
+                x: 0.34,
+                y: 0.01,
+                w: 0.34,
+                h: 0.11,
+            }),
+            backline: read(NormRect {
+                x: 0.50,
+                y: 0.42,
+                w: 0.48,
+                h: 0.24,
+            }),
+        }
+    }
+
+    pub(super) fn visible_on_frame(&self) -> bool {
+        match self {
+            Self::BattleStart => true,
+            Self::Text { header, backline } => {
+                has_cn_special_story_formation_evidence(false, header, backline, 0)
+            }
+        }
+    }
+}
+
 pub(crate) fn has_cn_special_story_formation_evidence(
     is_battle_start_btn: bool,
     header_fragments: &[crate::screen::OcrFragment],
@@ -469,6 +478,17 @@ mod teapot_tests {
                 h: 0.05,
             },
         }
+    }
+
+    #[test]
+    fn raw_formation_accepts_each_positive_signal_and_rejects_uncertain_text() {
+        let text = |header, backline| StoryFormationFrame::Text { header, backline };
+        assert!(StoryFormationFrame::BattleStart.visible_on_frame());
+        assert!(text(vec![frag("固定编成")], vec![]).visible_on_frame());
+        assert!(text(vec![], vec![frag("限定3骑出击")]).visible_on_frame());
+        let mut uncertain = frag("限定3骑出击");
+        uncertain.ocr_confidence = 0.84;
+        assert!(!text(vec![frag("队伍编队")], vec![uncertain]).visible_on_frame());
     }
 
     #[test]
