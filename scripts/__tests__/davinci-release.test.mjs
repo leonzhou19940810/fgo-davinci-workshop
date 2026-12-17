@@ -11,41 +11,66 @@ import {
   validateReleaseIdentity,
 } from "../shared/davinci-release.mjs";
 
-test("public mirror tests validate the ledger on a shallow checkout before publication", () => {
+test("public mirror tests run parallel verify gates, warm caches, and single-pass Vitest before publication", () => {
   const workflow = fs.readFileSync(
     new URL("../../.github/workflows/davinci-release.yml", import.meta.url),
     "utf8",
   );
-  const gate = workflow.split("\n  test:\n")[1]?.split("\n  build:\n")[0];
-  assert.ok(gate);
-  assert.match(gate, /actions\/checkout@\S+\s+with:\s+fetch-depth: 1\s/);
-  for (const command of [
-    "cargo test --locked --lib --manifest-path src-tauri/Cargo.toml",
-    "cargo test --locked --test device_lock_multiprocess --manifest-path src-tauri/Cargo.toml",
-    "poetry run pytest",
-    "pnpm test",
-    "pnpm build",
-    "brand-copy-guard.test.mjs",
-    "check-fix-invariants.mjs",
-  ]) {
-    assert.ok(gate.includes(command), command);
-  }
-  assert.match(gate, /^      - run: cargo test --locked --lib --manifest-path src-tauri\/Cargo\.toml\s+- run: cargo test --locked --test device_lock_multiprocess --manifest-path src-tauri\/Cargo\.toml\s*$/m);
+  const testRust = workflow.split("\n  test-rust:\n")[1]?.split("\n  test-cv:\n")[0];
+  const testCv = workflow.split("\n  test-cv:\n")[1]?.split("\n  test-frontend:\n")[0];
+  const testFrontend = workflow.split("\n  test-frontend:\n")[1]?.split("\n  build:\n")[0];
   const [build, publish] = workflow.split("\n  build:\n")[1].split("\n  publish:\n");
-  assert.match(gate, /runs-on: ubuntu-24\.04/);
-  assert.match(gate, /libwebkit2gtk-4\.1-dev/);
-  assert.match(gate, /cache: pip/);
-  assert.match(gate, /~\/\.cache\/pypoetry/);
-  for (const job of [gate, build]) {
-    assert.match(job, /Swatinem\/rust-cache@v2\s+with:\s+workspaces: src-tauri -> target/);
+  assert.ok(testRust, "missing test-rust job");
+  assert.ok(testCv, "missing test-cv job");
+  assert.ok(testFrontend, "missing test-frontend job");
+
+  for (const job of [testRust, testCv, testFrontend, build, publish]) {
+    assert.match(job, /actions\/checkout@\S+\s+with:\s+fetch-depth: 1\s/);
   }
-  for (const job of [build, publish]) assert.match(job, /checkout@\S+\s+with:\s+fetch-depth: 1/);
+  for (const job of [testRust, testCv, testFrontend]) {
+    assert.match(job, /needs: \[preflight\]/);
+    assert.match(job, /runs-on: ubuntu-24\.04/);
+  }
+
+  // Rust verification job: full lib + cross-process lock integration + shared rust-cache key.
+  assert.match(testRust, /libwebkit2gtk-4\.1-dev/);
+  assert.match(
+    testRust,
+    /^      - run: cargo test --locked --lib --manifest-path src-tauri\/Cargo\.toml\s+- run: cargo test --locked --test device_lock_multiprocess --manifest-path src-tauri\/Cargo\.toml\s*$/m,
+  );
+  assert.match(testRust, /Swatinem\/rust-cache@v2[\s\S]*workspaces: src-tauri -> target[\s\S]*shared-key:/);
+
+  // CV verification job: in-project Poetry venv cached alongside pypoetry cache.
+  assert.match(testCv, /POETRY_VIRTUALENVS_IN_PROJECT:\s*'true'/);
+  assert.match(testCv, /cache: pip/);
+  assert.match(testCv, /sidecar\/cv-runtime\/\.venv/);
+  assert.match(testCv, /~\/\.cache\/pypoetry/);
+  assert.ok(testCv.includes("poetry run pytest"));
+
+  // Frontend verification job: runs `pnpm build` (which executes Vitest once) without a redundant `pnpm test`.
+  assert.match(testFrontend, /^\s*-\s*run:\s*pnpm build\s*$/m);
+  assert.doesNotMatch(testFrontend, /^\s*-\s*run:\s*pnpm test\s*$/m);
+  assert.ok(testFrontend.includes("brand-copy-guard.test.mjs"));
+  assert.ok(testFrontend.includes("check-source-shape-guards.mjs"));
+
+  // Build job: shares per-platform rust-cache key and skips duplicate Vitest via dedicated CI config override.
   assert.match(build, /needs: \[preflight\]/);
-  assert.match(publish, /needs: \[preflight, test, build\]/);
-  assert.doesNotMatch(publish, /always\(\)|continue-on-error: true/);
+  assert.match(build, /Swatinem\/rust-cache@v2[\s\S]*workspaces: src-tauri -> target[\s\S]*shared-key:/);
+  assert.ok(build.includes("--config src-tauri/tauri.ci-build.conf.json"));
   assert.match(build, /bundles: app\n/);
   assert.match(build, /ln -s \/Applications .*[\s\S]*hdiutil create .* -format UDZO .*DaVinci_\x24\{VERSION\}_aarch64\.dmg/);
   assert.doesNotMatch(build, /osascript|bundle_dmg\.sh/);
+
+  // Verify the CI-only Tauri config overrides ONLY build.beforeBuildCommand (never pubkey/updater/bundle).
+  const ciConfig = JSON.parse(
+    fs.readFileSync(new URL("../../src-tauri/tauri.ci-build.conf.json", import.meta.url), "utf8"),
+  );
+  assert.deepEqual(Object.keys(ciConfig).filter((k) => k !== "$schema"), ["build"]);
+  assert.deepEqual(ciConfig.build, { beforeBuildCommand: "pnpm vite build" });
+
+  // Publish must fail-closed on ALL verification and build jobs.
+  assert.match(publish, /needs: \[preflight, test-rust, test-cv, test-frontend, build\]/);
+  assert.doesNotMatch(publish, /always\(\)|continue-on-error: true/);
 });
 
 const DAVINCI_PUBKEY =

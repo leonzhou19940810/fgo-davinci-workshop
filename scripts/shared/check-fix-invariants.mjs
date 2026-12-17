@@ -10,6 +10,8 @@
  *     - Verifies every strict `fix` commit in the pinned historical range
  *       `LEDGER_BASELINE..LEDGER_CUTOFF` (full 40-char SHA comparison) is
  *       mapped in docs/bug-invariants.md.
+ *     - Also executes legacy source-shape guards from
+ *       `scripts/check-source-shape-guards.mjs`.
  *
  *   node scripts/shared/check-fix-invariants.mjs --check-range <base>..<head>
  *     - Additionally enforces that every `fix` commit in `<base>..<head>`
@@ -559,6 +561,6 @@ export function runCli(checkImplementation) {
 }
 
 if (isMain) {
-  const { checkImplementation } = await import("../check-fix-invariants.mjs");
+  const { checkImplementation } = await import("../check-source-shape-guards.mjs");
   runCli(checkImplementation);
 }

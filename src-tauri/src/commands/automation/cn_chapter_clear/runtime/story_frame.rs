@@ -215,6 +215,7 @@ fn support_only_observation(screen: Screen, fragments: &[OcrFragment]) -> Option
         story_skip: None,
         story_skip_yes: None,
         completion_tap: None,
+        safe_modal_dismiss: None,
         reward_continue_only: None,
         list_visible: false,
     })
@@ -257,6 +258,7 @@ pub(super) fn observe_story_frame(
                 story_skip: None,
                 story_skip_yes: None,
                 completion_tap: None,
+                safe_modal_dismiss: None,
                 reward_continue_only: None,
                 list_visible: false,
             },
@@ -296,6 +298,7 @@ pub(super) fn observe_story_frame(
                 story_skip: None,
                 story_skip_yes: None,
                 completion_tap: None,
+                safe_modal_dismiss: None,
                 reward_continue_only: None,
                 list_visible: false,
             },
@@ -530,6 +533,7 @@ pub(super) fn observe_story_frame(
         }
     }
 
+    let mut safe_modal_dismiss = None;
     let reward_continue_only =
         if screen == Screen::Unknown && start_confirm.is_none() && completion_tap.is_none() {
             let continue_btn = find_point(cv, frame, "InterludeCompletion", "reward_continue")?;
@@ -557,10 +561,16 @@ pub(super) fn observe_story_frame(
                     crate::commands::automation::cn_nav::CnModalDecision::DismissInfo {
                         point,
                         ..
-                    }
+                    } => Some(point),
+                    crate::commands::automation::cn_nav::CnModalDecision::DismissSafeNotice(
+                        point,
+                    )
                     | crate::commands::automation::cn_nav::CnModalDecision::DismissOptionalCancel(
                         point,
-                    ) => Some(point),
+                    ) => {
+                        safe_modal_dismiss = Some(point);
+                        None
+                    }
                     _ => {
                         let auto_btn = fragments_in_rect(
                             &unified_frags,
@@ -596,6 +606,7 @@ pub(super) fn observe_story_frame(
         )
         && start_confirm.is_none()
         && completion_tap.is_none()
+        && safe_modal_dismiss.is_none()
         && reward_continue_only.is_none()
         && allow_prebattle_support_modal
         && crate::runner::has_prebattle_support_modal_candidate(&unified_frags)
@@ -619,6 +630,7 @@ pub(super) fn observe_story_frame(
     let list_visible = if start_confirm.is_none()
         && support_modal.is_none()
         && completion_tap.is_none()
+        && safe_modal_dismiss.is_none()
         && reward_continue_only.is_none()
         && matches!(
             screen,
@@ -656,6 +668,7 @@ pub(super) fn observe_story_frame(
             story_skip,
             story_skip_yes,
             completion_tap,
+            safe_modal_dismiss,
             reward_continue_only,
             list_visible,
         },

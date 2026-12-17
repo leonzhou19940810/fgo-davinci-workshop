@@ -13,6 +13,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "check:invariants": "node scripts/shared/check-fix-invariants.mjs",
+    "check:source-guards": "node scripts/check-source-shape-guards.mjs",
     "check:scripts": "tsc -p tsconfig.scripts.json && eslint scripts/shared/runtime-release.ts scripts/shared/runtime-release scripts/shared/app-release/beta-retention.ts scripts/__tests__/runtime-release.test.ts",
     "test:scripts": "node --experimental-strip-types --test scripts/__tests__/*.test.mjs scripts/__tests__/*.test.ts",
     "build:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows/build-windows.ps1",

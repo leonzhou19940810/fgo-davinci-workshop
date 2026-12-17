@@ -16,8 +16,7 @@ use crate::device_operation::OperationCancellation;
 use crate::operation_log::{self, DebugSource};
 use crate::runner::{
     classify_cn_story_modal, contains_ap_recovery_prompt, contains_explicit_revive_prompt,
-    story_optional_feature_prompt_cancel_button, CnStoryModalVerdict,
-    STORY_INFO_MODAL_BUTTON_AREA, STORY_INFO_MODAL_TITLE_AREA,
+    CnStoryModalVerdict, STORY_INFO_MODAL_BUTTON_AREA, STORY_INFO_MODAL_TITLE_AREA,
 };
 use crate::screen::{
     NormRect, OcrFragment, Point, Screen, SidecarClient, SidecarRecoveryState,
@@ -30,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod cjk_variants;
+pub(crate) mod modal_registry;
 
 const STREAM_CAPTURE_WAIT_SECS: f64 = 1.5;
 const FRESH_STREAM_CAPTURE_WAIT_SECS: f64 = 0.45;
@@ -509,10 +509,25 @@ pub(crate) enum CnModalDecision {
         point: Point,
         formation_constraint: bool,
     },
+    /// Verified non-completion read-only notice from `SAFE_MODAL_REGISTRY`
+    /// (e.g. `玩法说明` / `功能介绍` / `活动公告`) — dismisses without marking quest completion.
+    DismissSafeNotice(Point),
     /// Safe optional non-spending feature prompt (e.g. calendar reminder opt-in) left-`取消`.
     DismissOptionalCancel(Point),
     /// No actionable modal present.
     None,
+}
+
+impl CnModalDecision {
+    pub(crate) fn is_safe_dismiss(&self) -> bool {
+        matches!(
+            self,
+            Self::DismissStrategyTip(_)
+                | Self::DismissInfo { .. }
+                | Self::DismissSafeNotice(_)
+                | Self::DismissOptionalCancel(_)
+        )
+    }
 }
 
 /// Pure total-order modal arbiter shared across CN navigation & story flows:
@@ -554,9 +569,51 @@ pub(crate) fn arbitrate_cn_modal(
             };
         }
         CnStoryModalVerdict::SafeStrategyTipClose(point) => {
+            if modal_registry::contains_strategy_tip_danger(body_fragments, title_fragments)
+                || modal_registry::has_other_action_button(center_button_fragments, "关闭")
+            {
+                return CnModalDecision::None;
+            }
             return CnModalDecision::DismissStrategyTip(point);
         }
         CnStoryModalVerdict::SafeInfoClose(point) => {
+            // Verified reward receipts (`领取结果` etc.) stay on `DismissInfo` with
+            // explicit-spend danger veto (`消耗`/`使用圣晶石`/`使用令咒` etc.).
+            if modal_registry::is_verified_reward_receipt_header(title_fragments) {
+                if modal_registry::contains_reward_receipt_danger(body_fragments, title_fragments)
+                    || modal_registry::has_other_action_button(center_button_fragments, "关闭")
+                {
+                    return CnModalDecision::None;
+                }
+                return CnModalDecision::DismissInfo {
+                    point,
+                    formation_constraint: false,
+                };
+            }
+            // Registered non-completion notices (`玩法说明`/`活动公告` etc.) take
+            // precedence over generic legacy info matching so overlapping words like
+            // `注意`/`关卡` never hijack them into `DismissInfo` (`completion_seen`)
+            // or bypass CJK-normalized dual-button rejection.
+            if modal_registry::matches_registered_safe_notice_text(body_fragments, title_fragments) {
+                return match modal_registry::evaluate_registered_safe_modals(
+                    body_fragments,
+                    title_fragments,
+                    center_button_fragments,
+                    left_button_fragments,
+                ) {
+                    Some(matched)
+                        if matched.action == modal_registry::SafeModalAction::DismissSafeNotice =>
+                    {
+                        CnModalDecision::DismissSafeNotice(matched.point)
+                    }
+                    _ => CnModalDecision::None,
+                };
+            }
+            if modal_registry::contains_global_modal_danger(body_fragments, title_fragments)
+                || modal_registry::has_other_action_button(center_button_fragments, "关闭")
+            {
+                return CnModalDecision::None;
+            }
             let formation_constraint = title_fragments.iter().any(|f| {
                 f.ocr_confidence >= 0.85
                     && (f.text.contains("编成条件")
@@ -570,12 +627,40 @@ pub(crate) fn arbitrate_cn_modal(
         }
         CnStoryModalVerdict::None => {}
     }
-    if let Some(point) =
-        story_optional_feature_prompt_cancel_button(title_fragments, left_button_fragments)
-    {
-        return CnModalDecision::DismissOptionalCancel(point);
+    if let Some(matched) = modal_registry::evaluate_registered_safe_modals(
+        body_fragments,
+        title_fragments,
+        center_button_fragments,
+        left_button_fragments,
+    ) {
+        return match matched.action {
+            modal_registry::SafeModalAction::DismissSafeNotice => {
+                CnModalDecision::DismissSafeNotice(matched.point)
+            }
+            modal_registry::SafeModalAction::DismissOptionalCancel => {
+                CnModalDecision::DismissOptionalCancel(matched.point)
+            }
+        };
     }
     CnModalDecision::None
+}
+
+/// Arbitrate `unified` fragments first; whenever ANY safe dismissal decision is
+/// produced, invoke `rescan_all_scores` (which queries RapidOCR at `minScore = 0.0`
+/// on the same pinned frame) and re-arbitrate so RapidOCR's default `0.50` filter
+/// can never silently drop dimmed/low-confidence danger/cost/revive words before
+/// unified safety vetoes evaluate them.
+pub(crate) fn resolve_cn_modal_with_safety_rescan(
+    screen: Option<Screen>,
+    unified_fragments: &[OcrFragment],
+    rescan_all_scores: impl FnOnce() -> Result<Vec<OcrFragment>, String>,
+) -> Result<CnModalDecision, String> {
+    let initial = arbitrate_cn_modal_from_unified(screen, unified_fragments);
+    if !initial.is_safe_dismiss() {
+        return Ok(initial);
+    }
+    let full_fragments = rescan_all_scores()?;
+    Ok(arbitrate_cn_modal_from_unified(screen, &full_fragments))
 }
 
 /// Arbitrate `frame` modals from a single unified OCR pass (`STORY_MODAL_UNIFIED_AREA`),
@@ -618,7 +703,11 @@ pub(crate) fn probe_cn_modal_with_fragments(
         .ocr_region(Some(frame), STORY_MODAL_UNIFIED_AREA)
         .map_err(|e| e.to_string())?
         .fragments;
-    let decision = arbitrate_cn_modal_from_unified(screen, &unified);
+    let decision = resolve_cn_modal_with_safety_rescan(screen, &unified, || {
+        cv.ocr_region_with_min_score(Some(frame), STORY_MODAL_UNIFIED_AREA, 0.0)
+            .map(|res| res.fragments)
+            .map_err(|e| e.to_string())
+    })?;
     Ok((decision, unified))
 }
 
@@ -647,6 +736,7 @@ pub(crate) fn dismiss_safe_cn_modal_if_present(
         CnModalDecision::PauseDanger { reason, .. } => Err(reason),
         CnModalDecision::DismissStrategyTip(point)
         | CnModalDecision::DismissInfo { point, .. }
+        | CnModalDecision::DismissSafeNotice(point)
         | CnModalDecision::DismissOptionalCancel(point) => {
             tap_and_refresh(cv, device, frame, cancel, size, point, 700)?;
             Ok(true)
@@ -845,6 +935,208 @@ mod tests {
                 decision
             );
         }
+    }
+
+    #[test]
+    fn modal_arbiter_routes_registered_safe_notice_and_vetoes_on_danger() {
+        let unified_guide = vec![
+            frag("玩法说明", 0.42, 0.14),
+            frag("可随时查看规则", 0.34, 0.42),
+            frag("关闭", 0.44, 0.78),
+        ];
+        assert!(matches!(
+            arbitrate_cn_modal_from_unified(Some(Screen::Unknown), &unified_guide),
+            CnModalDecision::DismissSafeNotice(_)
+        ));
+
+        // B1: Default 0.50 OCR pass drops a 0.40 danger fragment, then minScore=0.0 rescan vetoes it.
+        let mut rescanned = false;
+        let decision = resolve_cn_modal_with_safety_rescan(
+            Some(Screen::Unknown),
+            &unified_guide,
+            || {
+                rescanned = true;
+                let mut full = unified_guide.clone();
+                full.push(OcrFragment {
+                    text: "消耗圣晶石".into(),
+                    region: NormRect {
+                        x: 0.34,
+                        y: 0.50,
+                        w: 0.20,
+                        h: 0.06,
+                    },
+                    ocr_confidence: 0.40,
+                });
+                Ok(full)
+            },
+        )
+        .unwrap();
+        assert!(rescanned, "safe candidate must trigger minScore=0.0 safety rescan");
+        assert_eq!(decision, CnModalDecision::None);
+
+        // Non-modal screens MUST NOT incur an extra safety rescan.
+        let mut idle_rescanned = false;
+        let idle = resolve_cn_modal_with_safety_rescan(Some(Screen::Unknown), &[], || {
+            idle_rescanned = true;
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert!(!idle_rescanned);
+        assert_eq!(idle, CnModalDecision::None);
+
+        // B2: Calendar opt-in unified through registry rejects Traditional danger markers (`購買`).
+        let calendar_with_trad_buy = vec![
+            frag("日历提醒订阅功能已实装", 0.30, 0.25),
+            frag("購買礼包", 0.32, 0.44),
+            frag("取消", 0.28, 0.78),
+        ];
+        assert_eq!(
+            arbitrate_cn_modal_from_unified(Some(Screen::Unknown), &calendar_with_trad_buy),
+            CnModalDecision::None
+        );
+
+        // B2: Legacy SafeInfoClose (`编成限制`) rejects Traditional danger (`購買`) and `是否继续战斗`,
+        // while preserving documented exceptions for `攻略提示` (`视为败北`) and `领取结果` (`圣晶石`).
+        let info_with_trad_buy = vec![
+            frag("编成限制", 0.42, 0.14),
+            frag("購買提示", 0.34, 0.42),
+            frag("关闭", 0.44, 0.78),
+        ];
+        assert_eq!(
+            arbitrate_cn_modal_from_unified(Some(Screen::Unknown), &info_with_trad_buy),
+            CnModalDecision::None
+        );
+
+        let tip_with_retreat_and_defeat = vec![
+            frag("攻略提示", 0.42, 0.14),
+            frag("我方全员撤退外特殊条件视为败北", 0.34, 0.42),
+            frag("关闭", 0.44, 0.78),
+        ];
+        // `撤退` rejects the strategy-tip exception, so `败北` escalates all the way to PauseDanger.
+        assert!(matches!(
+            arbitrate_cn_modal_from_unified(Some(Screen::Unknown), &tip_with_retreat_and_defeat),
+            CnModalDecision::PauseDanger {
+                kind: CnDangerKind::DefeatOrRevive,
+                ..
+            }
+        ));
+        let tip_with_trad_buy = vec![
+            frag("攻略提示", 0.42, 0.14),
+            frag("購買增益道具", 0.34, 0.42),
+            frag("关闭", 0.44, 0.78),
+        ];
+        // Traditional `購買` (missed by Simplified-only legacy list) is vetoed by `contains_strategy_tip_danger`.
+        assert_eq!(
+            arbitrate_cn_modal_from_unified(Some(Screen::Unknown), &tip_with_trad_buy),
+            CnModalDecision::None
+        );
+        let tip_pure_gimmick = vec![
+            frag("攻略提示", 0.42, 0.14),
+            frag("特定敌人未击破将视为败北", 0.34, 0.42),
+            frag("关闭", 0.44, 0.78),
+        ];
+        assert!(matches!(
+            arbitrate_cn_modal_from_unified(Some(Screen::Unknown), &tip_pure_gimmick),
+            CnModalDecision::DismissStrategyTip(_)
+        ));
+        let reward_receipt_sq = vec![
+            frag("领取结果", 0.42, 0.14),
+            frag("获得圣晶石 1 个", 0.34, 0.42),
+            frag("关闭", 0.44, 0.78),
+        ];
+        assert!(matches!(
+            arbitrate_cn_modal_from_unified(Some(Screen::Unknown), &reward_receipt_sq),
+            CnModalDecision::DismissInfo {
+                formation_constraint: false,
+                ..
+            }
+        ));
+        // Round-2 Blocker 2: `领取结果` allows receiving `圣晶石` but MUST veto explicit spend (`消耗圣晶石`) at 0.40 conf.
+        let reward_receipt_spend_low_conf = vec![
+            frag("领取结果", 0.42, 0.14),
+            OcrFragment {
+                text: "消耗圣晶石".into(),
+                region: NormRect {
+                    x: 0.34,
+                    y: 0.42,
+                    w: 0.20,
+                    h: 0.06,
+                },
+                ocr_confidence: 0.40,
+            },
+            frag("关闭", 0.44, 0.78),
+        ];
+        assert_eq!(
+            arbitrate_cn_modal_from_unified(Some(Screen::Unknown), &reward_receipt_spend_low_conf),
+            CnModalDecision::None
+        );
+
+        // Round-2 Blocker 1: `玩法说明` with overlapping legacy keywords (`注意事项`/`关卡`) MUST still classify
+        // as `DismissSafeNotice` (never `DismissInfo`), and Traditional dual buttons (`兌換`/`開始`/`決定`) MUST veto.
+        let overlapping_guide = vec![
+            frag("玩法说明", 0.42, 0.14),
+            frag("本关卡注意事项如下", 0.34, 0.42),
+            frag("关闭", 0.44, 0.78),
+        ];
+        assert!(matches!(
+            arbitrate_cn_modal_from_unified(Some(Screen::Unknown), &overlapping_guide),
+            CnModalDecision::DismissSafeNotice(_)
+        ));
+        for trad_btn in ["兌換", "開始", "決定"] {
+            let mut dual = overlapping_guide.clone();
+            dual.push(frag(trad_btn, 0.50, 0.78));
+            assert_eq!(
+                arbitrate_cn_modal_from_unified(Some(Screen::Unknown), &dual),
+                CnModalDecision::None,
+                "overlapping guide with Traditional button {trad_btn:?} must be vetoed"
+            );
+        }
+        // Legacy non-registered info modal (`新地点开放`) also rejects Traditional dual buttons (`兌換`).
+        let legacy_info_trad_dual = vec![
+            frag("新地点开放", 0.42, 0.14),
+            frag("关闭", 0.38, 0.78),
+            frag("兌換", 0.50, 0.78),
+        ];
+        assert_eq!(
+            arbitrate_cn_modal_from_unified(Some(Screen::Unknown), &legacy_info_trad_dual),
+            CnModalDecision::None
+        );
+
+        // B3: `是否继续战斗` at 0.60 conf + `玩法说明` + `关闭` MUST veto; `兌换` dual button MUST veto.
+        let mut guide_with_continue_battle = unified_guide.clone();
+        guide_with_continue_battle.push(OcrFragment {
+            text: "是否继续战斗".into(),
+            region: NormRect {
+                x: 0.32,
+                y: 0.50,
+                w: 0.24,
+                h: 0.06,
+            },
+            ocr_confidence: 0.60,
+        });
+        assert_eq!(
+            arbitrate_cn_modal_from_unified(Some(Screen::Unknown), &guide_with_continue_battle),
+            CnModalDecision::None
+        );
+
+        let mut unified_with_high_conf_danger = unified_guide;
+        unified_with_high_conf_danger.push(OcrFragment {
+            text: "消耗圣晶石".into(),
+            region: NormRect {
+                x: 0.34,
+                y: 0.50,
+                w: 0.20,
+                h: 0.06,
+            },
+            ocr_confidence: 0.95,
+        });
+        assert!(matches!(
+            arbitrate_cn_modal_from_unified(Some(Screen::Unknown), &unified_with_high_conf_danger),
+            CnModalDecision::PauseDanger {
+                kind: CnDangerKind::DefeatOrRevive,
+                ..
+            }
+        ));
     }
 
     /// Hard architectural guard (S2): every CN automation production module must

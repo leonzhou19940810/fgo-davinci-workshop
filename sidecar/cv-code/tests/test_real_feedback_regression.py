@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import sys
 
+import cv2
 import numpy as np
 from PIL import Image
 import pytest
@@ -221,6 +222,8 @@ def test_real_feedback_case_end_to_end(case: dict, real_cn_cv_env):
         )
         fq = cn_free_quest.read_cn_free_quest(img, title_region, _real_ocr)
         assert fq["rewardClaimed"] is exp["rewardClaimed"], fq
+        if "firstClearCrystal" in exp:
+            assert fq["firstClearCrystal"] is exp["firstClearCrystal"], fq
         assert (fq["progress"], fq["total"]) == (exp["progress"], exp["total"]), fq
         assert fq["ap"] == exp["freeQuestAp"], fq
 
@@ -305,6 +308,107 @@ def test_real_feedback_case_end_to_end(case: dict, real_cn_cv_env):
 
     else:
         raise AssertionError(f"Unsupported regression case kind: {kind!r}")
+
+
+_CASES_BY_ID = {c["id"]: c for c in CASES}
+
+
+@pytest.mark.parametrize("width", [1280, 1600, 1920, 2560])
+@pytest.mark.parametrize(
+    "case_id",
+    [
+        "cn_revive_retreat_confirm_dialog_real",
+        "cn_lb5_olympus_frontline_underground_0ap_real",
+        "cn_oc3_non_zero_ap_free_quest_real",
+    ],
+)
+def test_real_feedback_multi_resolution_golden_matrix(case_id: str, width: int, real_cn_cv_env):
+    """Replay representative real sanitized fixtures across common emulator resolutions
+    (720p, 900p LDPlayer, 1080p Full HD, 1440p QHD) to prevent resolution-only OCR regressions.
+    """
+    case = _CASES_BY_ID[case_id]
+    img_path = (REAL_FEEDBACK_DIR / case["image"]).resolve()
+    raw = read_image(str(img_path))
+    assert raw is not None, f"unreadable fixture: {img_path}"
+    height = width * 9 // 16
+    img = cv2.resize(raw, (width, height), interpolation=cv2.INTER_AREA if width < raw.shape[1] else cv2.INTER_LINEAR)
+    exp = case["expected"]
+
+    if case["kind"] == "safety_dialog_ocr":
+        res = _real_ocr(img, case["region"])
+        min_conf = float(exp.get("minConfidence", 0.75))
+        joined = "".join(
+            f["text"].replace(" ", "")
+            for f in res["fragments"]
+            if float(f.get("ocrConfidence", 0.0)) >= min_conf
+        )
+        for token in exp["containsAll"]:
+            assert token in joined, f"[{width}x{height}] safety keyword {token!r} missing from {joined!r}"
+    elif case["kind"] == "cn_free_quest_only":
+        frags = _real_ocr(img, case["titleSearchRegion"])["fragments"]
+        title_region = next(
+            f["region"] for f in frags if case["titleMatch"] in f["text"]
+        )
+        fq = cn_free_quest.read_cn_free_quest(img, title_region, _real_ocr)
+        assert fq["ap"] == exp["freeQuestAp"], (width, fq)
+        assert fq["rewardClaimed"] is exp["rewardClaimed"], (width, fq)
+        assert fq["firstClearCrystal"] is exp["firstClearCrystal"], (width, fq)
+        assert (fq["progress"], fq["total"]) == (exp["progress"], exp["total"]), (width, fq)
+    elif case["kind"] == "cn_story_and_free_quest":
+        story = cn_story_quest.read_cn_story_list(img, _real_ocr)
+        assert story["rows"], f"[{width}x{height}] expected story row"
+        row = story["rows"][0]
+        assert exp["storyTitleContains"] in row["title"], (width, row)
+        assert row["ap"] == exp["storyAp"], (width, row)
+        assert row["isFreeQuest"] is exp["isFreeQuest"], (width, row)
+        header_frags = _real_ocr(img, {"x": 0.45, "y": 0.14, "w": 0.50, "h": 0.25})["fragments"]
+        title_region = next(
+            f["region"] for f in header_frags if case["titleMatch"] in f["text"]
+        )
+        fq = cn_free_quest.read_cn_free_quest(img, title_region, _real_ocr)
+        assert fq["ap"] == exp["freeQuestAp"], (width, fq)
+        assert fq["rewardClaimed"] is exp["rewardClaimed"], (width, fq)
+        assert fq["firstClearCrystal"] is exp["firstClearCrystal"], (width, fq)
+        assert (fq["progress"], fq["total"]) == (exp["progress"], exp["total"]), (width, fq)
+    else:
+        raise AssertionError(f"Unhandled matrix kind: {case['kind']!r}")
+
+
+def test_ocr_region_min_score_zero_retains_low_confidence_danger_fragments(monkeypatch, tmp_path):
+    """B1 regression: `_handle_ocr_region` without `minScore` leaves RapidOCR at
+    its default `text_score=0.50` (dropping 0.40 fragments), whereas explicit
+    `minScore=0.0` (used by `cn_nav::probe_cn_modal_with_fragments` safety rescan)
+    must forward `text_score=0.0` without treating `0.0` as falsy."""
+
+    calls: list[object] = []
+
+    class _StubRapidOcr:
+        def __call__(self, _crop, *, text_score=None):
+            calls.append(text_score)
+            threshold = 0.50 if text_score is None else float(text_score)
+            rows = [
+                ([[10, 10], [100, 10], [100, 40], [10, 40]], "玩法说明", 0.96),
+                ([[10, 80], [150, 80], [150, 110], [10, 110]], "消耗圣晶石", 0.40),
+                ([[40, 180], [120, 180], [120, 210], [40, 210]], "关闭", 0.97),
+            ]
+            return ([r for r in rows if r[2] >= threshold], None)
+
+    monkeypatch.setattr(cv, "_get_ocr", lambda: _StubRapidOcr())
+    frame_path = tmp_path / "modal.png"
+    cv2.imwrite(str(frame_path), np.zeros((300, 400, 3), dtype=np.uint8))
+    region = {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
+
+    default_res = cv._handle_ocr_region({"imagePath": str(frame_path), "region": region})
+    default_texts = [f["text"] for f in default_res["fragments"]]
+    assert "玩法说明" in default_texts and "关闭" in default_texts
+    assert "消耗圣晶石" not in default_texts
+
+    safety_res = cv._handle_ocr_region(
+        {"imagePath": str(frame_path), "region": region, "minScore": 0.0}
+    )
+    safety_texts = [f["text"] for f in safety_res["fragments"]]
+    assert "消耗圣晶石" in safety_texts
+    assert calls == [None, 0.0]
 
 
 def test_row_quantity_extractor_rejects_missing_zero_and_merged_tokens():

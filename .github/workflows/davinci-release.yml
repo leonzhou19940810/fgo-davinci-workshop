@@ -1,5 +1,9 @@
 name: DaVinci Release (GitHub Releases + Signed Updater)
 
+# Prefer triggering via workflow_dispatch on `main`:
+#   gh workflow run davinci-release.yml --ref main -f tag=vX.Y.Z
+# Running on `refs/heads/main` shares warm Rust/pnpm/Poetry caches across releases,
+# whereas tag-push runs are cache-isolated per tag by GitHub Actions.
 on:
   push:
     tags:
@@ -42,10 +46,68 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: node scripts/shared/davinci-release.mjs preflight
 
-  test:
-    name: Verify Rust, CV, frontend and regression guards
+  test-rust:
+    name: Verify Rust unit & multiprocess tests
     needs: [preflight]
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: davinci-test-rust-${{ runner.os }}-${{ runner.arch }}
+      - name: Install Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf
+      - run: cargo test --locked --lib --manifest-path src-tauri/Cargo.toml
+      - run: cargo test --locked --test device_lock_multiprocess --manifest-path src-tauri/Cargo.toml
+
+  test-cv:
+    name: Verify Python CV tests
+    needs: [preflight]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      PYTHONUTF8: '1'
+      POETRY_VIRTUALENVS_IN_PROJECT: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: sidecar/cv-runtime/poetry.lock
+      - name: Install Poetry
+        run: python -m pip install poetry==2.2.1
+      - uses: actions/cache@v4
+        with:
+          path: |
+            sidecar/cv-runtime/.venv
+            ~/.cache/pypoetry
+          key: cv-venv-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.python.outputs.python-version }}-poetry2.2.1-${{ hashFiles('sidecar/cv-runtime/poetry.lock', 'sidecar/cv-runtime/pyproject.toml') }}
+      - name: Run CV tests
+        working-directory: sidecar/cv-runtime
+        run: |
+          poetry install --no-root
+          poetry run pytest
+
+  test-frontend:
+    name: Verify frontend, copy & regression guards
+    needs: [preflight]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -57,36 +119,11 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
-      - name: Install Tauri Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          cache: pip
-          cache-dependency-path: sidecar/cv-runtime/poetry.lock
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/pypoetry
-          key: poetry-2.2.1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('sidecar/cv-runtime/poetry.lock') }}
       - run: pnpm install --frozen-lockfile
-      - run: cargo test --locked --lib --manifest-path src-tauri/Cargo.toml
-      - run: cargo test --locked --test device_lock_multiprocess --manifest-path src-tauri/Cargo.toml
-      - name: Run CV tests
-        working-directory: sidecar/cv-runtime
-        run: |
-          python -m pip install poetry==2.2.1
-          poetry install --no-root
-          poetry run pytest
-      - run: pnpm test
+      # `pnpm build` runs `eslint . && tsc && vitest run && vite build`.
       - run: pnpm build
       - run: node --test scripts/__tests__/brand-copy-guard.test.mjs
-      - run: node scripts/check-fix-invariants.mjs
+      - run: node scripts/check-source-shape-guards.mjs
 
   build:
     name: Build ${{ matrix.platform }}
@@ -125,6 +162,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
+          shared-key: davinci-build-${{ matrix.platform }}
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -133,11 +171,16 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        # Full lint/typecheck/vitest runs once in `test-frontend`, which gates `publish`.
+        # `tauri.ci-build.conf.json` overrides only `beforeBuildCommand` to `pnpm vite build`
+        # so macOS and Windows release builds skip redundant Vitest passes without changing
+        # local `tauri.conf.json` or `tauri.windows.conf.json` defaults.
         run: >-
           pnpm tauri build
           --target ${{ matrix.target }}
           --bundles ${{ matrix.bundles }}
           --config ${{ matrix.config }}
+          --config src-tauri/tauri.ci-build.conf.json
 
       - name: Package macOS disk image
         if: matrix.platform == 'darwin-aarch64'
@@ -177,7 +220,7 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: [preflight, test, build]
+    needs: [preflight, test-rust, test-cv, test-frontend, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

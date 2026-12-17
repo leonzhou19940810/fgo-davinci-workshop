@@ -250,61 +250,19 @@ pub(crate) fn story_info_modal_close_button(
     ))
 }
 
-/// Detect non-spending optional feature opt-in announcements that can appear on
-/// CN Terminal (such as `日历提醒订阅功能已实装` with `[取消]` / `[开启]`).
-/// Always dismisses via the left-side `取消` button without enabling any OS
-/// permission or spending any resource, and strictly rejects AP/SQ/defeat modals.
+/// Test-only shim preserving legacy unit/property test entry points while delegating
+/// directly to the single-source-of-truth `cn_nav::modal_registry`.
+#[cfg(test)]
 pub(crate) fn story_optional_feature_prompt_cancel_button(
     title_rows: &[crate::screen::OcrFragment],
     left_button_rows: &[crate::screen::OcrFragment],
 ) -> Option<Point> {
-    let joined: String = title_rows
-        .iter()
-        .filter(|f| f.ocr_confidence >= 0.85)
-        .map(|f| f.text.replace(' ', ""))
-        .collect();
-    if joined.is_empty() {
-        return None;
-    }
-    const ALLOWED_FEATURE_NOTICES: [&str; 3] =
-        ["日历提醒订阅功能已实装", "日历提醒订阅", "活动日历提醒订阅"];
-    if !ALLOWED_FEATURE_NOTICES.iter().any(|m| joined.contains(m)) {
-        return None;
-    }
-    const FORBIDDEN: [&str; 15] = [
-        "AP恢复",
-        "恢复AP",
-        "行动力回复",
-        "道具自动使用设定",
-        "自动使用设定",
-        "圣晶石",
-        "令咒",
-        "果实",
-        "苹果",
-        "败北",
-        "续关",
-        "撤退",
-        "购买",
-        "消费",
-        "消耗",
-    ];
-    let upper = joined.to_uppercase();
-    if FORBIDDEN.iter().any(|m| upper.contains(m)) {
-        return None;
-    }
-    let mut cancels = left_button_rows.iter().filter(|f| {
-        f.ocr_confidence >= 0.90
-            && f.text
-                .chars()
-                .filter(|c| c.is_alphanumeric())
-                .collect::<String>()
-                == "取消"
-    });
-    let cancel = cancels.next()?;
-    cancels.next().is_none().then_some(Point::new(
-        cancel.region.x + cancel.region.w / 2.0,
-        cancel.region.y + cancel.region.h / 2.0,
-    ))
+    use crate::commands::automation::cn_nav::modal_registry::{
+        evaluate_registered_safe_modals, SafeModalAction,
+    };
+    evaluate_registered_safe_modals(&[], title_rows, &[], left_button_rows)
+        .filter(|m| m.action == SafeModalAction::DismissOptionalCancel)
+        .map(|m| m.point)
 }
 
 /// Detect FGO's special-quest auto-formation confirmation dialog

@@ -12,26 +12,16 @@ CV 识别代码随 App 内置；只有 Python 解释器、原生依赖和 OCR �
 
 `runtime-manifest.json` 仅保存每个平台的 runtime 版本、URL 和 SHA-256，格式见 [CV 资源](../src-tauri/resources/README.md#runtime-manifestjson)。
 
-## GitHub Actions 发布
+## GitHub Actions 发布（达·芬奇工房）
 
-1. 在默认分支运行 [App release](../.github/workflows/app-release.yml)，填写已审查的 `source_ref` 和递增的 `app_version`。无需填写 CV code 版本或其他 workflow 的 run ID。
-2. 流水线先固定源码 SHA、构建工具 SHA 和 runtime 清单，检查版本、tag、更新说明和 runtime 清单的版本、URL、SHA-256。检查不通过时直接失败，原因显示在 Summary；发布计划 artifact 保留 30 天。
-3. 两个平台分别校验内置 CV code 与清单指定的 runtime。任一平台校验或构建失败，后续发布 job 不会执行，更新通道保持不变。
-4. 发布成功后合并 `codex/app-release-<version>` 版本同步 PR；发生冲突时手动同步发布提交。发布已完成的产物不会因同步失败而撤回。
+达·芬奇工房正式发版统一使用 [DaVinci Release](../.github/workflows/davinci-release.yml)（上游 `app-release.yml` 已移除）：
 
-流水线每次从固定源码构建一个内部 code 验证 ZIP，版本名跟随目标 App；它只用于两个平台的兼容性验证和候选留存，不上传 R2，不创建独立 GitHub Release。Windows x64 和 macOS Apple Silicon 使用同一份 code 候选与各自固定的 runtime，运行源码测试、冻结 runtime 协议/OCR 检查、Rust 安装测试和 App 构建。
+1. 保持 `src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`versions.toml` 版本号同步，推送公开镜像分支 `main`。
+2. 优先在 `main` 分支通过 `gh workflow run davinci-release.yml --ref main -f tag=v<version>` 触发发版，使 Rust、pnpm 与 Poetry `.venv` 缓存能在 `refs/heads/main` 之间持续命中与刷新（直接打 `v*` tag 仍保留为回退入口，但 GitHub Actions 会对 tag 缓存互相隔离）。
+3. `preflight` 校验版本/公钥/防降级后，并行执行 `test-rust`、`test-cv`、`test-frontend` 与双端 `build`；全部绿灯后 `publish` 执行 minisign 验签、不可变 Release 发布与滚动更新 `app-latest/latest.json`。
+4. **发版节奏**：P0 阻断问题立刻热修发版；常规修复与体验优化按天合并发版。
 
-构建时将 code 打入 App。只有两个平台都通过后，才验证 updater 签名、条件上传 App 产物、通过 R2 API 回读校验 SHA-256、创建 App tag/GitHub Release，最后更新 `stable`、`windows-stable` 以及直接下载入口。两个通道包含本批次的平台条目。macOS Intel 暂不参与该发布矩阵。
-
-CI 的 runtime 下载、产物回读、通道和直接下载入口校验统一走 R2 API，不把 runner 对公开 CDN 的访问结果作为发布门槛。App 清单与安装包下载地址继续使用公开 CDN；API 校验确认存储内容一致，不证明每个用户的 CDN 访问结果。
-
-### Beta 自动发布
-
-合并到 `main` 后，[App release](../.github/workflows/app-release.yml) 会按对应的提交排队构建 Mash Beta。如果推送只改动了 `docs/` 下的文件或 `.md`、`.mdx` 文档，流水线会跳过 Beta 构建和发布。版本号在该提交的 App 版本后直接加上 `-beta.<GitHub Actions 运行编号>`，例如 `0.33.0-beta.148`。无需准备 Beta 更新说明或合并版本同步 PR。
-
-Windows x64 和 macOS Apple Silicon 都通过现有的测试、CV runtime 兼容性检查和更新包签名校验后，流水线创建 `beta/v<version>` 标签和 GitHub 预发行版。首次从预发行版下载安装，后续由 Beta 检查 `releases/beta/latest.json`。Beta 图标在 Mash 原图上叠加 `BETA` 标记，并使用独立的 App 标识和数据目录。首次启动时需要单独下载资源和 CV runtime。
-
-R2 上的 Beta 产物位于 `<R2_PREFIX>/releases/beta/versions/`。新清单写入并回读验证后，流水线保留当前版本和最近两个完整的旧版本，清理其余 Beta 版本目录及残留文件。若清理失败，可重试发布 job，或由下一次成功发布继续清理。GitHub 预发行版及其附件继续保留。
+> 下方保留上游 Mash 时代关于独立 CV runtime 流水线与本地脚本的参考说明。
 
 ## 发布入口
 

@@ -131,7 +131,7 @@ jobs:
         run: pnpm test:scripts
 
   invariants:
-    name: Bug-fix invariants gate
+    name: Bug-fix invariants & source-shape guards
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -141,7 +141,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Verify bug-fix invariant ledger and commit range
+      - name: Verify bug-fix invariant ledger, commit range, and source-shape guards
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}

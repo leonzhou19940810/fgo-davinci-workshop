@@ -381,8 +381,8 @@
       },
       "spotRegion": {
         "x": 0.35,
-        "y": 0.50,
-        "w": 0.30,
+        "y": 0.5,
+        "w": 0.3,
         "h": 0.15
       },
       "expected": {
@@ -395,6 +395,35 @@
           "索尔兹伯里"
         ],
         "spotMinConfidence": 0.85
+      }
+    },
+    {
+      "id": "cn_lb5_olympus_frontline_underground_0ap_real",
+      "issue": "v0.38.5 实机反馈：LB5 奥林波斯「前线地下」0 AP 自由本（上次执行徽章 + 1/3 进度 + 首通圣晶石），纳入多分辨率真实截图回归基线",
+      "image": "images/cn_lb5_olympus_frontline_underground_0ap_real.jpg",
+      "kind": "cn_free_quest_only",
+      "usesRealOcr": true,
+      "sanitizedMasks": [
+        [
+          0.0,
+          0.6801,
+          0.48,
+          1.0
+        ]
+      ],
+      "titleMatch": "前线地下",
+      "titleSearchRegion": {
+        "x": 0.45,
+        "y": 0.14,
+        "w": 0.52,
+        "h": 0.65
+      },
+      "expected": {
+        "rewardClaimed": false,
+        "firstClearCrystal": true,
+        "progress": 1,
+        "total": 3,
+        "freeQuestAp": 0
       }
     }
   ]

@@ -1242,6 +1242,7 @@ mod story_mode_tests {
                     story_skip: None,
                     story_skip_yes: None,
                     completion_tap: Some((Point::new(0.5, 0.9), "不应该点")),
+                    safe_modal_dismiss: None,
                     reward_continue_only: Some(Point::new(0.5, 0.9)),
                     list_visible: false,
                 };
@@ -1258,6 +1259,7 @@ mod story_mode_tests {
                     story_skip: None,
                     story_skip_yes: None,
                     completion_tap: None,
+                    safe_modal_dismiss: None,
                     reward_continue_only: None,
                     list_visible: false,
                 };
@@ -1277,6 +1279,7 @@ mod story_mode_tests {
                         story_skip: None,
                         story_skip_yes: None,
                         completion_tap: None,
+                        safe_modal_dismiss: None,
                         reward_continue_only: None,
                         list_visible: false,
                     },
@@ -1287,6 +1290,7 @@ mod story_mode_tests {
                         story_skip: Some(Point::new(0.93, 0.05)),
                         story_skip_yes: None,
                         completion_tap: None,
+                        safe_modal_dismiss: None,
                         reward_continue_only: None,
                         list_visible: false,
                     },
@@ -1297,6 +1301,7 @@ mod story_mode_tests {
                         story_skip: None,
                         story_skip_yes: Some(Point::new(0.65, 0.78)),
                         completion_tap: None,
+                        safe_modal_dismiss: None,
                         reward_continue_only: None,
                         list_visible: false,
                     },
@@ -1313,6 +1318,7 @@ mod story_mode_tests {
                         story_skip: None,
                         story_skip_yes: None,
                         completion_tap: None,
+                        safe_modal_dismiss: None,
                         reward_continue_only: None,
                         list_visible: false,
                     };
@@ -1337,6 +1343,7 @@ mod story_mode_tests {
                     story_skip: Some(Point::new(0.93, 0.05)),
                     story_skip_yes: None,
                     completion_tap: None,
+                    safe_modal_dismiss: None,
                     reward_continue_only: None,
                     list_visible: false,
                 };
@@ -1362,6 +1369,7 @@ mod story_mode_tests {
                         story_skip: None,
                         story_skip_yes: None,
                         completion_tap: Some((Point::new(0.5, 0.9), "关闭通关报酬页")),
+                        safe_modal_dismiss: None,
                         reward_continue_only: None,
                         list_visible: false,
                     };
@@ -1376,6 +1384,7 @@ mod story_mode_tests {
                 story_skip: None,
                 story_skip_yes: None,
                 completion_tap: None,
+                safe_modal_dismiss: None,
                 reward_continue_only: None,
                 list_visible: true,
             };
@@ -2091,6 +2100,7 @@ mod story_mode_tests {
                         story_skip: None,
                         story_skip_yes: None,
                         completion_tap: None,
+                        safe_modal_dismiss: None,
                         reward_continue_only: None,
                         list_visible: false,
                     };
@@ -2111,6 +2121,7 @@ mod story_mode_tests {
                     story_skip: Some(Point::new(0.9, 0.08)),
                     story_skip_yes: None,
                     completion_tap: None,
+                    safe_modal_dismiss: None,
                     reward_continue_only: None,
                     list_visible: false,
                 };
@@ -2444,6 +2455,7 @@ mod story_mode_tests {
             story_skip: None,
             story_skip_yes: None,
             completion_tap: None,
+            safe_modal_dismiss: None,
             reward_continue_only: None,
             list_visible: false,
         };
@@ -2472,6 +2484,7 @@ mod story_mode_tests {
             story_skip: None,
             story_skip_yes: None,
             completion_tap: None,
+            safe_modal_dismiss: None,
             reward_continue_only: None,
             list_visible: false,
         };
@@ -2495,6 +2508,7 @@ mod story_mode_tests {
             story_skip: Some(Point::new(0.94, 0.05)),
             story_skip_yes: None,
             completion_tap: None,
+            safe_modal_dismiss: None,
             reward_continue_only: None,
             list_visible: false,
         };
@@ -2746,6 +2760,7 @@ mod story_mode_tests {
             story_skip: None,
             story_skip_yes: None,
             completion_tap: Some((Point::new(0.50, 0.50), "点击推进从者/奖励展示画面")),
+            safe_modal_dismiss: None,
             reward_continue_only: None,
             list_visible: false,
         };
@@ -2765,6 +2780,7 @@ mod story_mode_tests {
             story_skip: None,
             story_skip_yes: None,
             completion_tap: None,
+            safe_modal_dismiss: None,
             reward_continue_only: None,
             list_visible: false,
         };
@@ -2781,6 +2797,7 @@ mod story_mode_tests {
             story_skip: None,
             story_skip_yes: None,
             completion_tap: Some((Point::new(0.50, 0.50), "点击推进从者召唤语音")),
+            safe_modal_dismiss: None,
             reward_continue_only: None,
             list_visible: false,
         };
@@ -2799,6 +2816,7 @@ mod story_mode_tests {
             story_skip: None,
             story_skip_yes: None,
             completion_tap: Some((Point::new(0.032, 0.055), "关闭新加入从者详情页")),
+            safe_modal_dismiss: None,
             reward_continue_only: None,
             list_visible: false,
         };
@@ -2817,6 +2835,7 @@ mod story_mode_tests {
             story_skip: None,
             story_skip_yes: None,
             completion_tap: None,
+            safe_modal_dismiss: None,
             reward_continue_only: None,
             list_visible: true,
         };
@@ -4237,6 +4256,7 @@ mod free_queue_tests {
             story_skip: Some(Point::new(0.92, 0.08)),
             story_skip_yes: None,
             completion_tap: None,
+            safe_modal_dismiss: None,
             reward_continue_only: None,
             list_visible: false,
         };
@@ -4375,6 +4395,57 @@ mod free_queue_tests {
             jitter_route.advance_support_modal(j3),
             StoryPhaseAction::Pause(_)
         ));
+    }
+
+    #[test]
+    fn safe_modal_dismiss_never_marks_completion_or_blocks_prebattle_support() {
+        use super::super::story_phase::{StoryPhaseAction, StoryPhaseObservation, StoryPhaseRoute};
+        use crate::screen::{Point, Screen};
+
+        let mut route = StoryPhaseRoute::for_chapter(true);
+        let notice_obs = StoryPhaseObservation {
+            screen: Screen::Unknown,
+            defeat_prompt: false,
+            start_confirm: None,
+            story_skip: None,
+            story_skip_yes: None,
+            completion_tap: None,
+            safe_modal_dismiss: Some(Point::new(0.50, 0.80)),
+            reward_continue_only: None,
+            list_visible: false,
+        };
+        assert_eq!(
+            route.next(&notice_obs),
+            StoryPhaseAction::Tap {
+                point: Point::new(0.50, 0.80),
+                message: "关闭安全提示弹窗",
+            }
+        );
+        assert!(
+            !route.activity_seen(),
+            "dismissing an ordinary safe notice must never mark completion_seen/activity_seen"
+        );
+        assert!(
+            route.allow_prebattle_support_modal(),
+            "dismissing an ordinary safe notice must never disable pre-battle support modal handling"
+        );
+
+        let list_obs = StoryPhaseObservation {
+            screen: Screen::InterludeList,
+            defeat_prompt: false,
+            start_confirm: None,
+            story_skip: None,
+            story_skip_yes: None,
+            completion_tap: None,
+            safe_modal_dismiss: None,
+            reward_continue_only: None,
+            list_visible: true,
+        };
+        assert_eq!(
+            route.next(&list_obs),
+            StoryPhaseAction::Wait("等待剧情关卡打开"),
+            "seeing list immediately after a safe notice must NOT prematurely settle as completed"
+        );
     }
 }
 

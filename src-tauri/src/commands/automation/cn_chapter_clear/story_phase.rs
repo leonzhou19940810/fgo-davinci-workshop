@@ -392,6 +392,7 @@ pub(super) struct StoryPhaseObservation {
     pub story_skip: Option<Point>,
     pub story_skip_yes: Option<Point>,
     pub completion_tap: Option<(Point, &'static str)>,
+    pub safe_modal_dismiss: Option<Point>,
     pub reward_continue_only: Option<Point>,
     pub list_visible: bool,
 }
@@ -598,6 +599,14 @@ impl StoryPhaseRoute {
         }
 
         if obs.screen == Screen::Unknown {
+            if let Some(point) = obs.safe_modal_dismiss {
+                self.unknown_waits = 0;
+                self.list_settle_waits = 0;
+                return StoryPhaseAction::Tap {
+                    point,
+                    message: "关闭安全提示弹窗",
+                };
+            }
             if let Some(point) = obs.reward_continue_only {
                 self.completion_seen = true;
                 self.unknown_waits = 0;

@@ -36,7 +36,9 @@
 
 已选定先按 **方案 A（零成本）** 跑通对外分发闭环，待后续体量增长再视需引入付费签名证书与国内加速域名：
 
-- **安装包与运行时托管（\$0）**：通过 GitHub Actions（`app-release.yml` 与 `cv-runtime-release.yml`）构建 Windows NSIS 安装包与 CV Runtime ZIP，直接发布至独立仓库的 GitHub Releases，并在发布页附 SHA-256 校验表。
+- **安装包与运行时托管（\$0）**：通过 GitHub Actions（[davinci-release.yml](../.github/workflows/davinci-release.yml) 与 `cv-runtime-release.yml`）构建 macOS / Windows 签名安装包与更新清单，直接发布至公开仓库的 GitHub Releases，并在发布页附 SHA-256 校验表。
+  - **触发方式（吃热缓存）**：先同步并推送 `main`，再执行 `gh workflow run davinci-release.yml --ref main -f tag=vX.Y.Z`，让每次发版在 `refs/heads/main` 上复用并刷新 Rust / pnpm / Poetry 缓存；发版成功后由 `publish` 阶段原子创建对应版本 Tag 与 Release。
+  - **发版节奏**：P0 阻断问题（崩溃、无法连接、零误耗风险等）立刻热修发版；常规优化与中小修复按天合并发版，减少 CI 排队与用户频繁弹窗升级疲劳。
 - **离线数据包自动更新（\$0）**：`.github/workflows/data-pack.yml` 每日 06:00（UTC+8）自动聚合 Atlas Academy CN + Chaldea `domusAurea.json` + 人工审核别名，校验通过后滚动覆盖发布至 `data-pack-cn-latest` Release（含 `cn-v1.json.gz` 与 `manifest.json`）。客户端默认内置兜底包，联网刷新可通过环境变量 `MASH_DATA_PACK_MANIFEST_URL` 指向你的 `https://github.com/<owner>/<repo>/releases/download/data-pack-cn-latest/manifest.json`。
 - **Windows 无签名安装提示（SmartScreen）**：未购买 EV 代码签名证书前，Windows 首次运行 NSIS 安装包会提示「Windows 已保护你的电脑」，请在发布说明与抖音置顶评论附指引：「核对 SHA-256 一致后，点击『更多信息』→『仍要运行』」。
 - **macOS 本地自签打开提示（Gatekeeper）**：未购 Apple Developer 账号前，macOS 下载解压后若提示无法验证开发者，可指引用户右键打开或在终端执行 `xattr -dr com.apple.quarantine Mash.app`。

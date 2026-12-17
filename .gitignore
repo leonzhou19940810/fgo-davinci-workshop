@@ -57,3 +57,6 @@ tools/cv-training/digit_classifier/runs/
 
 # Codex
 .codex/environments/
+
+# Local developer scratch scripts and notes (kept on disk, excluded from git & public mirror)
+dev-local/

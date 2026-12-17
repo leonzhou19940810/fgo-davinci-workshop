@@ -3,8 +3,15 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-// Run alongside the historical ledger, including from pnpm check:invariants.
-// These checks catch cross-layer bypasses that a single mock cannot exercise.
+// Legacy regex source-shape guards (STRICTLY NON-INCREASING / 只减不增).
+// Run automatically alongside the bug-fix ledger from `pnpm check:invariants`
+// and `pnpm check:source-guards`, as well as PR CI (`rust.yml`) and release CI.
+//
+// Policy:
+// - Do NOT add new regex source-shape guards here unless a cross-layer boundary
+//   cannot be expressed as an executable behavioral test.
+// - Prefer real Rust/Vitest/pytest behavioral tests. When an existing guard is
+//   replaced by a verified behavioral test, delete the regex entry here.
 export function checkImplementation(root) {
   const errors = [];
   const read = file => readFileSync(path.join(root, file), "utf8");
@@ -240,9 +247,9 @@ export function checkImplementation(root) {
   requireCheck(/physical-identity-barrier\.lock[\s\S]*if identity\.is_some\(\)[\s\S]*barrier\.try_lock_shared\(\)[\s\S]*else[\s\S]*barrier\.try_lock\(\)[\s\S]*WouldBlock[\s\S]*SharedDeviceLease \{[\s\S]*barrier,/.test(locks) &&
     ["known_holder_excludes_unknown_alias", "unknown_holder_excludes_known_alias", "pair_different_devices_can_overlap"].every(name => integration.includes(name)),
     "B04: unconfirmed devices need an exclusive identity barrier; known devices must share the barrier.");
-  const testJob = read(".github/workflows/davinci-release.yml").split("\n  test:\n")[1]?.split("\n  build:\n")[0] ?? "";
-  requireCheck(/^      - run: cargo test --locked --lib --manifest-path src-tauri\/Cargo\.toml\s+- run: cargo test --locked --test device_lock_multiprocess --manifest-path src-tauri\/Cargo\.toml\s*$/m.test(testJob),
-    "S11: run the cross-process device lease tests in the release test job.");
+  const testRustJob = read(".github/workflows/davinci-release.yml").split("\n  test-rust:\n")[1]?.split("\n  test-cv:\n")[0] ?? "";
+  requireCheck(/^      - run: cargo test --locked --lib --manifest-path src-tauri\/Cargo\.toml\s+- run: cargo test --locked --test device_lock_multiprocess --manifest-path src-tauri\/Cargo\.toml\s*$/m.test(testRustJob),
+    "S11: run the cross-process device lease tests in the release test-rust job.");
   requireCheck(/origin:\s*BondTicketOrigin::Ordinary/.test(bondCapture) &&
     !/static\s+SUSPECTS/.test(bondCapture) &&
     /pub\(crate\)\s+struct\s+LegacyBondTicketSuspects/.test(bondCapture) &&

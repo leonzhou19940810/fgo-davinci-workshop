@@ -169,7 +169,7 @@ Python 子进程负责 OpenCV / OCR 识别和 scrcpy 视频流处理，通过标
 - 界面修改：仓库根目录运行 `pnpm build`，包含检查、前端测试和构建；改变布局时补做浅深主题和桌面窗口验证。
 - Rust 模块修改：运行 `cargo test --locked --offline --manifest-path src-tauri/Cargo.toml`。重构时保留已有测试，核对测试集合，避免迁移后测试未被加载。搬迁前检查其他语言测试是否读取这些 Rust 源文件；生产裁剪区域的图片回放必须跟随实际定义位置，不能因为 Python 实现未修改就跳过这类回归。
 - Python 修改：在 `sidecar/cv-runtime/` 运行 `poetry run pytest`，同时覆盖 `../cv-code/tests` 与 `tests`；只指定前者会漏掉原生运行时测试。
-- 连续强化、首通、梦火、活动和补购流程：使用 `dev-local/verify-workflows.zsh` 的离线分组；模拟通过与真实资源消费验证分别记录。
+- 连续强化、首通、梦火、活动和补购流程：直接运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml`、`poetry run pytest` 与 `pnpm build` 覆盖全量离线模拟回归（个人本地辅助目录 `dev-local/` 不纳入 Git 跟踪）。
 - 新增命令或 JSON 字段等跨层改动：三层测试都执行，同时核对类型和已保存配置的兼容性。
 - 测试从内联模块改成独立文件时，运行 `node --test scripts/__tests__/platform-boundaries.test.mjs`，确保平台边界检查仍扫描 `mod tests;` 后面的生产代码。
 
