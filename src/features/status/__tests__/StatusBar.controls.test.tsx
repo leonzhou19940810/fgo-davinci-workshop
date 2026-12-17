@@ -32,6 +32,23 @@ describe("StatusBar", () => {
   });
 
 
+  it("refreshes navigation when the backend identifies a single server", async () => {
+    let change: ((event: Event<string>) => void) | undefined;
+    vi.mocked(listen).mockImplementation(async (name, handler) => {
+      if (name === "server-changed") change = handler as typeof change;
+      return () => {};
+    });
+    vi.mocked(invoke).mockImplementation(async cmd => cmd === "get_server" ? "JP" : null);
+    const onServerChange = vi.fn();
+    renderWithTheme(<StatusBar onServerChange={onServerChange} />);
+    await waitFor(() => expect(onServerChange).toHaveBeenCalledWith("JP"));
+    act(() => change?.({ event: "server-changed", id: 1, payload: "CN" }));
+    expect(screen.getByRole("button", { name: "国服" })).toBeVisible();
+    expect(onServerChange).toHaveBeenLastCalledWith("CN");
+    act(() => change?.({ event: "server-changed", id: 2, payload: "CN" }));
+    expect(onServerChange.mock.calls).toEqual([["JP"], ["CN"]]);
+  });
+
   it("hydrates the server button from get_server on mount", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
       if (cmd === "get_server") return "CN";

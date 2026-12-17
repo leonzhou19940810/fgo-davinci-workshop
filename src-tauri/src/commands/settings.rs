@@ -38,6 +38,7 @@ pub(crate) use recognition::{
 };
 
 mod persistence;
+pub(crate) mod storm_pods;
 #[cfg(test)]
 use persistence::adb_device_settings_from_value;
 pub(crate) use persistence::{
@@ -53,6 +54,10 @@ use persistence::{
 pub(crate) struct AdbDeviceSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) selected_adb_serial: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) storm_pods: std::collections::BTreeMap<String, storm_pods::PodEvidence>,
+    #[serde(skip)]
+    pub(crate) server_probe_revision: Option<u64>,
     // Runtime generation invalidates in-flight queries, including A -> B -> A.
     #[serde(skip)]
     pub(crate) selection_revision: u64,
@@ -357,20 +362,81 @@ pub(crate) fn set_server(
         .require_idle()
         .map_err(|_| "自动化正在运行中，请先停止后再切换服务器".to_string())?;
 
-    let path = server_settings_path(&app);
-    let json = serde_json::json!({ "server": value.to_string() });
-    write_json_atomic(&path, &json, "服务器设置")?;
-    *state.lock_or_recover() = value;
-    let _ = app.emit("packet-capture-context-changed", ());
-    crate::profiles::windows::profile_changed(&app);
-
-    // Tear down any idle sidecar so the next debug or automation call
-    // respawns it with the new server's templates / OCR model.
     {
-        let mut guard = debug_state.0.lock_or_recover();
-        guard.take();
+        let mut server = state.lock_or_recover();
+        save_server_choice(&server_settings_path(&app), value, true)?;
+        *server = value;
     }
+    server_changed(&app, &debug_state, value);
+    Ok(())
+}
 
+fn save_server_choice(
+    path: &std::path::Path,
+    server: Server,
+    explicit: bool,
+) -> Result<(), String> {
+    let json = serde_json::json!({"server": server, "serverExplicitlyChosen": explicit});
+    write_json_atomic(path, &json, "服务器设置")
+}
+
+fn server_changed(app: &crate::ProfileApp, debug_state: &debug::DebugSidecar, value: Server) {
+    debug_state.0.lock_or_recover().take();
+    let _ = app.emit("packet-capture-context-changed", ());
+    let _ = app.emit("server-changed", value);
+    crate::profiles::windows::profile_changed(app);
+}
+
+fn explicit_server(path: &std::path::Path) -> bool {
+    // Older versions wrote this file only when the user chose a server.
+    match fs::read(path) {
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("serverExplicitlyChosen")?.as_bool())
+            .unwrap_or(true),
+    }
+}
+
+pub(super) fn can_detect_server(app: &crate::ProfileApp) -> bool {
+    // Additional profiles always choose their server during creation.
+    app.data_root() == crate::paths::app_data_dir(app.global())
+        && !explicit_server(&server_settings_path(app))
+}
+
+pub(super) fn apply_detected_server(
+    app: &crate::ProfileApp,
+    serial: &str,
+    revision: u64,
+    detected: Option<Server>,
+) -> Result<(), String> {
+    app.state::<DeviceOperationCoordinator>().require_idle()?;
+    let value = {
+        let adb = app.state::<Mutex<AdbDeviceSettings>>();
+        let mut device = adb.lock_or_recover();
+        if device.selection_closing
+            || device.selection_revision != revision
+            || device.selected_adb_serial.as_deref() != Some(serial)
+        {
+            return Ok(());
+        }
+        let state = app.state::<Mutex<Server>>();
+        let mut server = state.lock_or_recover();
+        // A manual selection can occur while pm is running. Recheck under
+        // the same lock as set_server, before writing either file or state.
+        let Some(value) = detected.filter(|_| can_detect_server(app)) else {
+            device.server_probe_revision = Some(revision);
+            return Ok(());
+        };
+        save_server_choice(&server_settings_path(app), value, false)?;
+        device.server_probe_revision = Some(revision);
+        if *server == value {
+            return Ok(());
+        }
+        *server = value;
+        value
+    };
+    server_changed(app, &app.state::<debug::DebugSidecar>(), value);
     Ok(())
 }
 

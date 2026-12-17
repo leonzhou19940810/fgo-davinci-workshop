@@ -84,7 +84,7 @@ pub(super) fn can_fast_confirm(
         && !has_prior
         && verified.quest_id == quest.quest_id
         && verified.ap == quest.ap
-        && verified.storm_pods == quest.storm_pods
+        && verified.storm_pods <= quest.storm_pods
         && now.saturating_duration_since(verified.verified_at) <= FAST_CONFIRM_MAX_AGE
 }
 
@@ -156,15 +156,20 @@ pub(super) fn drive_travel(
             // the live cost dialog + confirm point from this exact fresh frame
             // (using this frame's tap size) before writing receipt or tapping.
             if can_fast_confirm(verified, &quest, enter, has_prior, Instant::now()) {
+                // The preview can already be cheaper than the catalog.
+                // cost_checked enforces that lower ceiling on the fresh frame.
+                quest.storm_pods = verified.storm_pods;
                 let live_quote = match cost_checked(&rows, &quest, enter) {
                     Ok(quote) => quote,
                     Err(CostReadError::ConfirmedMismatch(message)) => return Err(message),
                     Err(CostReadError::Unreadable(_)) => None,
                 };
                 if let Some(live_quote) = live_quote {
-                    if live_quote.ap != verified.ap || live_quote.storm_pods != verified.storm_pods
-                    {
+                    if live_quote.ap != verified.ap {
                         return Err("入场费用已变化，请重新核对费用".into());
+                    }
+                    if live_quote.storm_pods != verified.storm_pods {
+                        quest.storm_pods = live_quote.storm_pods;
                     }
                     if let Some(confirm_point) = live_quote.confirm_point {
                         cancel.check()?;
@@ -259,7 +264,7 @@ pub(super) fn drive_travel(
                 Action::Tap(p) => format!("Tap({:.3},{:.3})", p.x, p.y),
                 Action::Scroll(up) => format!("Scroll(up={up},n={})", route.scrolls),
                 Action::EnterRow(p) => format!("EnterRow({:.3},{:.3})", p.x, p.y),
-                Action::Confirm(p) => format!("Confirm({:.3},{:.3})", p.x, p.y),
+                Action::Confirm(p, _) => format!("Confirm({:.3},{:.3})", p.x, p.y),
                 Action::Quote(q) => format!("Quote(ap={},pods={})", q.ap, q.storm_pods),
                 Action::Arrived => "Arrived".into(),
                 Action::Wait if route.cost_read_retries > 0 => {
@@ -302,8 +307,9 @@ pub(super) fn drive_travel(
                 need_fresh_frame = true;
                 400
             }
-            Action::EnterRow(p) | Action::Confirm(p) => {
-                let sent = if matches!(action, Action::Confirm(_)) {
+            Action::EnterRow(p) | Action::Confirm(p, _) => {
+                let sent = if let Action::Confirm(_, pods) = action {
+                    quest.storm_pods = pods;
                     Sent::Confirmation
                 } else {
                     Sent::Row

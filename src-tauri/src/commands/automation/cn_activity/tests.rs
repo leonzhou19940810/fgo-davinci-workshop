@@ -339,7 +339,7 @@ fn actual_zero_cost_dialog_quotes_and_enters_without_spending_pods() {
             submissions: 0,
         };
         let action = state.next(&v, &actual, true).unwrap();
-        assert!(matches!(action, Action::Confirm(_)));
+        assert!(matches!(action, Action::Confirm(..)));
         game.dispatch(&mut state, action, &actual);
         // A stable confirmation frame after a submission is observed only.
         let action = state.next(&v, &actual, true).unwrap();
@@ -393,7 +393,7 @@ fn promotion_ending_after_zero_quote_requires_a_new_fee_confirmation() {
     };
     assert!(matches!(
         RouteState::default().next(&v, &accepted, true).unwrap(),
-        Action::Confirm(_)
+        Action::Confirm(..)
     ));
 }
 #[test]
@@ -451,9 +451,9 @@ struct Sim {
 impl Sim {
     fn dispatch(&mut self, state: &mut RouteState, action: Action, q: &ActivityQuest) {
         match action {
-            Action::Confirm(_) => {
+            Action::Confirm(_, pods) => {
                 self.ap -= q.ap;
-                self.pods -= q.storm_pods;
+                self.pods -= pods;
                 self.submissions += 1;
                 state.sent = Some(Sent::Confirmation);
             }
@@ -1965,4 +1965,45 @@ fn long_grand_lists_allow_28_scrolls_but_still_reverse_at_a_repeat() {
     let mut route = RouteState::default();
     assert!(matches!(route.scroll("bottom".into()), Ok(Action::Scroll(false))));
     assert!(matches!(route.scroll("bottom".into()), Ok(Action::Scroll(true))));
+}
+
+#[test]
+fn archer_vii_discount_uses_live_price_and_does_not_accept_vi_or_a_price_increase() {
+    let mut q = quest("grand");
+    q.title = "冠位钻研战〔弓兵〕 Ⅶ".into();
+    let mut v = actual_zero_cost_view("1920");
+    for row in &mut v.rows {
+        if row.text.starts_with("冠位钻研战") {
+            row.text = "冠位钻研战〔弓兵〕VII".into();
+        } else if row.text == "9" {
+            row.text = "0".into();
+        }
+    }
+    let p = cost(&v.rows, &q, true).unwrap().unwrap();
+    assert_eq!((p.ap, p.storm_pods, p.held_storm_pods), (40, 0, Some(0)));
+    assert!(matches!(
+        RouteState::default().next(&v, &q, true),
+        Ok(Action::Confirm(_, 0))
+    ));
+    let mut list = view("loading");
+    list.rows.push(OcrFragment {
+        text: "冠位钻研战〔弓兵〕VII".into(),
+        region: area(0.56, 0.42, 0.24, 0.05),
+        ocr_confidence: 0.96,
+    });
+    assert!(matches!(
+        RouteState::default().next(&list, &q, false),
+        Ok(Action::Tap(_))
+    ));
+    q.title = "冠位钻研战〔弓兵〕 Ⅵ".into();
+    assert!(matches!(
+        cost_checked(&v.rows, &q, true),
+        Err(CostReadError::ConfirmedMismatch(_))
+    ));
+    let mut free = quest("grand");
+    free.storm_pods = 0;
+    assert!(matches!(
+        cost_checked(&view("cost").rows, &free, true),
+        Err(CostReadError::ConfirmedMismatch(_))
+    ));
 }

@@ -434,13 +434,13 @@ pub(super) fn cost_checked(
             }
         }
         if let Some(storm_pods) = pods_opt {
-            if storm_pods != quest.storm_pods {
+            if storm_pods > quest.storm_pods {
                 return Err(CostReadError::ConfirmedMismatch(
                     "活动入场费用与原关记录不一致，请重新定位预览".into(),
                 ));
             }
         }
-        if quest.storm_pods > 0 && held_storm_pods.is_some_and(|n| n < quest.storm_pods) {
+        if held_storm_pods.is_some_and(|n| n < pods_opt.unwrap_or(quest.storm_pods)) {
             return Err(CostReadError::ConfirmedMismatch(
                 "风暴罐数量不足或未能读取，已保留费用预览".into(),
             ));

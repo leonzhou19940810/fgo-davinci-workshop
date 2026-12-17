@@ -402,6 +402,8 @@ pub fn run() {
             commands::settings::set_use_bluestack,
             commands::settings::get_server,
             commands::settings::set_server,
+            commands::settings::storm_pods::get_storm_pod_status,
+            commands::settings::storm_pods::confirm_storm_pod_locked,
             commands::settings::get_recognition_settings,
             commands::settings::get_touch_control_mode,
             commands::settings::set_touch_control_mode,

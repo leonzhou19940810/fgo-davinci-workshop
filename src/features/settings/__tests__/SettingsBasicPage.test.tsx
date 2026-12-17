@@ -9,6 +9,7 @@ import type { RecognitionSettings } from "../../../types/recognition";
 
 vi.mock("../../../tauri", () => ({
   invoke: vi.fn(),
+  listen: vi.fn().mockResolvedValue(() => {}),
   openExternalUrl: vi.fn().mockResolvedValue(undefined),
 }));
 
@@ -30,6 +31,36 @@ const SETTINGS: RecognitionSettings = {
 };
 
 describe("SettingsBasicPage", () => {
+  it("shows CN device evidence, saves a manual lock and resets it", async () => {
+    const serial = "emulator-5554";
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "get_recognition_settings") return SETTINGS;
+      if (cmd === "get_storm_pod_status") return { serial, state: "unlocked", source: "terminalHud" };
+      if (cmd === "confirm_storm_pod_locked") return args?.locked
+        ? { serial, state: "locked", source: "manualConfirmed" }
+        : { serial, state: "unknown", source: null };
+      return null;
+    });
+    const user = userEvent.setup();
+    const label = "本账号尚未解锁白纸化风暴罐";
+    const page = renderWithTheme(<SettingsBasicPage active server="JP" />);
+    expect(screen.queryByRole("switch", { name: label })).toBeNull();
+    await user.click(screen.getByRole("combobox", { name: "游戏区服" }));
+    await user.click(await screen.findByRole("option", { name: "国服" }));
+    expect(invoke).toHaveBeenCalledWith("set_server", { value: "CN" });
+    page.rerender(<SettingsBasicPage active server="CN" />);
+    expect(await screen.findByText(/已解锁 · 终端识别/)).toBeVisible();
+    const control = screen.getByRole("switch", { name: label });
+    await user.click(control);
+    expect(invoke).toHaveBeenCalledWith("confirm_storm_pod_locked", { serial, locked: true });
+    expect(await screen.findByText(/未解锁 · 手动确认/)).toBeVisible();
+    expect(control).toBeChecked();
+    await user.click(screen.getByRole("button", { name: "重置" }));
+    expect(invoke).toHaveBeenCalledWith("confirm_storm_pod_locked", { serial, locked: false });
+    expect(await screen.findByText(/尚未确认/)).toBeVisible();
+    expect(control).not.toBeChecked();
+  });
+
   it("reopens the guide on demand and provides both tutorial links", async () => {
     vi.mocked(invoke).mockImplementation(async command =>
       command === "get_recognition_settings" ? SETTINGS : null);

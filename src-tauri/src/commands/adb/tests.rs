@@ -541,3 +541,29 @@ fn clear_invalidates_pending_poll_and_restart_probes_only_after_success() {
     assert_eq!(*calls.borrow(), ["kill-server", "start-server", "probe"]);
     assert!(restart_server(|_| Err("failed".into()), || panic!()).is_err());
 }
+
+#[test]
+fn detects_only_a_single_installed_fgo_client() {
+    use crate::Server;
+    for (name, expected) in [
+        ("com.bilibili.fatego", Server::Cn),
+        ("com.bilibili.fgo.mi", Server::Cn),
+        ("com.bilibili.fgo.uc", Server::Cn),
+        ("com.aniplex.fategrandorder", Server::Jp),
+        ("com.xiaomeng.fategrandorder", Server::Tw),
+    ] {
+        let line = format!("package:android\npackage:{name}\r\n");
+        assert_eq!(installed_server(&line), Some(expected));
+        assert_eq!(
+            installed_server(&format!("{line}package:com.bilibili.fatego")),
+            None
+        );
+    }
+    for listing in [
+        "",
+        "package:com.aniplex.fategrandorder.en",
+        "package:com.bilibili.fatego.test",
+    ] {
+        assert_eq!(installed_server(listing), None);
+    }
+}

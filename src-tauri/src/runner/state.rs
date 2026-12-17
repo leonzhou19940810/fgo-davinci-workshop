@@ -85,6 +85,7 @@ pub(crate) struct BattleState {
     pub(crate) story_in_run_dialogue_taps: u32,
     /// Bounded taps on zero-cost pre-battle support-buff modals (e.g. 虚数大海战 「支援请求」).
     pub(crate) story_in_run_support_modal_taps: u32,
+    pub(crate) story_support_waits: u8,
     pub(crate) story_in_run_support_modal_state: PrebattleSupportSelectionState,
 }
 
@@ -119,6 +120,7 @@ impl BattleState {
             story_in_run_choice_taps: 0,
             story_in_run_dialogue_taps: 0,
             story_in_run_support_modal_taps: 0,
+            story_support_waits: 0,
             story_in_run_support_modal_state: PrebattleSupportSelectionState::Idle,
         }
     }

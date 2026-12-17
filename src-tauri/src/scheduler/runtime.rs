@@ -59,11 +59,16 @@ pub(crate) async fn read_live_terminal_hud(
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<TerminalHudSnapshot, String> {
     let reading = cn_enhancement_entry::with_cn_menu_linked(
-        app,
+        app.clone(),
         cancel,
-        |cv, frame, _device, op_cancel| {
+        move |cv, frame, device, op_cancel| {
+            use crate::commands::settings::storm_pods::{observe, PodEvidence};
             op_cancel.check()?;
-            cv.read_cn_terminal_hud(frame).map_err(|e| e.to_string())
+            let hud = cv.read_cn_terminal_hud(frame).map_err(|e| e.to_string())?;
+            if let (Some(serial), Some(evidence)) = (device.serial(), PodEvidence::from_hud(&hud)) {
+                observe(&app, serial, evidence);
+            }
+            Ok(hud)
         },
     )
     .await?;

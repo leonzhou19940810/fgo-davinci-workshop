@@ -2,6 +2,10 @@
 use super::prebattle::StoryFormationFrame;
 use super::*;
 use crate::commands::automation::cn_nav::capture_original_frame_until;
+use crate::commands::settings::{
+    storm_pods::{self, PodEvidence, PodSource, PodUnlock},
+    AdbDeviceSettings,
+};
 use crate::screen::{NormRect, OcrFragment, QuestItems, TeapotState};
 use crate::sync_util::MutexExt;
 
@@ -124,16 +128,101 @@ impl ItemCheck {
     }
 }
 
-// A special formation can have a dimmed (but still present) switch. Never
-// infer OFF from its disabled appearance, the battle strategy, or Unknown.
-fn story_pod_verified(raw: &QuestItems, pod: &ItemCheck) -> bool {
-    !pod.seen
-        && !pod.tapped
-        && matches!(raw.teapot, TeapotState::Absent | TeapotState::Off { .. })
-        && matches!(raw.storm_pod, TeapotState::Off { .. })
+#[derive(Default)]
+struct SingleTeapot {
+    off_since: Option<(Point, Instant)>,
+}
+
+impl SingleTeapot {
+    fn observe(&mut self, controls: &QuestItems, now: Instant) -> bool {
+        let TeapotState::Off { point } = controls.teapot else {
+            self.off_since = None;
+            return false;
+        };
+        if pod_visible(controls) {
+            self.off_since = None;
+            return false;
+        }
+        if let Some((anchor, since)) = self.off_since {
+            if (point.x - anchor.x).abs() < 0.008 && (point.y - anchor.y).abs() < 0.012 {
+                return now.duration_since(since) > 2 * ROTATION;
+            }
+        }
+        self.off_since = Some((point, now));
+        false
+    }
+}
+
+fn pod_visible(raw: &QuestItems) -> bool {
+    raw.storm_pod_icon_visible
+        || matches!(
+            raw.storm_pod,
+            TeapotState::On { .. } | TeapotState::Off { .. }
+        )
+}
+
+fn can_omit_pod(pod: &ItemCheck, wanted: bool, tea_ready: bool, proof: bool) -> bool {
+    !wanted && tea_ready && !pod.seen && !pod.tapped && proof
+}
+
+fn story_pod_verified(raw: &QuestItems, pod: &ItemCheck, proof: bool) -> bool {
+    // Raw rechecks only run for the special story strategy with both items off.
+    can_omit_pod(
+        pod,
+        false,
+        matches!(raw.teapot, TeapotState::Absent | TeapotState::Off { .. }),
+        matches!(raw.storm_pod, TeapotState::Off { .. }) || (!pod_visible(raw) && proof),
+    )
+}
+
+fn failure_hint(pending: &str, requested: bool) -> String {
+    if pending.contains("风暴罐") {
+        let action = if requested {
+            "请先关闭风暴罐消耗，再"
+        } else {
+            "可"
+        };
+        format!("未能确认{pending}的开关，请核对游戏设置。若尚未解锁风暴罐，{action}在基础设置中手动确认后重试")
+    } else {
+        format!("未能确认{pending}的开关，请核对游戏中的设置后重试")
+    }
 }
 
 impl Runner {
+    fn pod_locked(&mut self) -> bool {
+        self.io.desktop().is_some_and(|host| {
+            host.adb.serial().is_some_and(|serial| {
+                host.app
+                    .state::<std::sync::Mutex<AdbDeviceSettings>>()
+                    .lock_or_recover()
+                    .pod_evidence(serial)
+                    .verified_locked()
+            })
+        })
+    }
+
+    fn record_pod(&mut self, evidence: PodEvidence) {
+        if let Some(host) = self.io.desktop() {
+            if let Some(serial) = host.adb.serial() {
+                storm_pods::observe(&host.app, serial, evidence);
+            }
+        }
+    }
+
+    pub(super) fn record_visible_pod(&mut self) {
+        self.record_pod(PodEvidence::new(
+            PodUnlock::Unlocked,
+            PodSource::TeamConfirm,
+        ));
+    }
+
+    fn observe_pod_icon(&mut self, controls: &QuestItems, pod: &mut ItemCheck) {
+        if pod_visible(controls) {
+            self.record_visible_pod();
+            pod.seen = true;
+        }
+    }
+
     // Use the same icon, colour and glyph checks on an uncompressed frame.
     // The stream can lose the glyph on a translucent story control.
     fn read_special_story_items(
@@ -184,9 +273,11 @@ impl Runner {
         &mut self,
         close_point: Point,
         wanted: [bool; 2],
+        prior: &ItemCheck,
     ) -> AutomationResult<bool> {
         let names = ["茶壶", "风暴罐"];
         let mut checks: [ItemCheck; 2] = Default::default();
+        checks[1].seen = prior.seen || prior.tapped;
         let dialog_start = self.clock.now();
         let mut last_tap = dialog_start;
         self.emit("TeamConfirm", "已打开道具自动使用设定弹窗，核对开关状态…");
@@ -194,6 +285,7 @@ impl Runner {
             // The settings modal lays out storm pod and teapot side-by-side in the
             // exact same center band used by the BattleResultContinue dialog.
             let controls = self.sidecar().read_quest_items(None, true)?;
+            self.observe_pod_icon(&controls, &mut checks[1]);
             let now = self.clock.now();
             let mut change = None;
             let mut ready = [false; 2];
@@ -261,7 +353,7 @@ impl Runner {
                 self.fail_action(
                     "TeamConfirm",
                     "核对出击道具",
-                    format!("道具设定弹窗未能确认{pending}的开关，请核对游戏设置后重试"),
+                    failure_hint(&pending, wanted[1]),
                 );
                 return Ok(false);
             }
@@ -299,9 +391,11 @@ impl Runner {
             && wanted == [false, false];
         let mut empty_since = None;
         let mut last_raw_probe = start;
+        let mut tea = SingleTeapot::default();
         while !self.is_cancelled() {
             let detected = self.sidecar().detect(None)?;
             if detected != screen {
+                tea = SingleTeapot::default();
                 if self.config.story_clear
                     && !repeat
                     && (detected == Screen::TeamChange
@@ -316,7 +410,7 @@ impl Runner {
                 if !repeat {
                     probed_dialog_ocr = true;
                     if let Some(close_point) = self.probe_cn_quest_items_dialog()? {
-                        return self.sync_cn_quest_items_dialog(close_point, wanted);
+                        return self.sync_cn_quest_items_dialog(close_point, wanted, &checks[1]);
                     }
                     if tapped_any && self.clock.now().duration_since(last_tap) < DIALOG_APPEAR_GRACE {
                         self.clock.sleep(POLL);
@@ -330,7 +424,9 @@ impl Runner {
                 return Ok(false);
             }
             let controls = self.sidecar().read_quest_items(None, repeat)?;
+            self.observe_pod_icon(&controls, &mut checks[1]);
             let now = self.clock.now();
+            let non_rotating = !repeat && tea.observe(&controls, now);
             // On TeamConfirm, tapping the rotating item button can open the translucent
             // `道具自动使用设定` modal while `战斗开始` still matches `Screen::TeamConfirm`,
             // darkening the bottom bar so `read_quest_items` sees `Unknown`. Probe the
@@ -365,7 +461,7 @@ impl Runner {
                 last_dialog_probe = now;
                 probed_dialog_ocr = true;
                 if let Some(close_point) = self.probe_cn_quest_items_dialog()? {
-                    return self.sync_cn_quest_items_dialog(close_point, wanted);
+                    return self.sync_cn_quest_items_dialog(close_point, wanted, &checks[1]);
                 }
             }
             if self.config.story_clear
@@ -386,7 +482,10 @@ impl Runner {
                         self.clock.sleep(Duration::from_millis(900));
                         return Ok(false);
                     }
+                    let pod_seen = checks[1].seen || checks[1].tapped;
                     checks = Default::default();
+                    checks[1].seen = pod_seen;
+                    tea = SingleTeapot::default();
                     start = self.clock.now();
                     last_tap = start;
                     last_dialog_probe = start;
@@ -428,6 +527,16 @@ impl Runner {
                     };
                 ready[i] = !unknown && checks[i].ready(wanted[i], absent && stable);
             }
+            let locked = !ready[1] && !wanted[1] && !checks[1].seen && self.pod_locked();
+            if !ready[1] && can_omit_pod(&checks[1], wanted[1], ready[0], locked || non_rotating) {
+                if non_rotating && !locked {
+                    self.record_pod(PodEvidence::new(
+                        PodUnlock::Locked,
+                        PodSource::TeamConfirmNonRotating,
+                    ));
+                }
+                ready[1] = true;
+            }
             if special_story
                 && !tapped_any
                 && ready == [true, false]
@@ -449,8 +558,16 @@ impl Runner {
                                 raw.teapot, raw.storm_pod
                             ),
                         );
-                        ready[1] =
-                            self.clock.now() < deadline && story_pod_verified(&raw, &checks[1]);
+                        let still_off = tea.observe(&raw, self.clock.now());
+                        ready[1] = self.clock.now() < deadline
+                            && story_pod_verified(&raw, &checks[1], locked || still_off);
+                        self.observe_pod_icon(&raw, &mut checks[1]);
+                        if ready[1] && still_off {
+                            self.record_pod(PodEvidence::new(
+                                PodUnlock::Locked,
+                                PodSource::TeamConfirmNonRotating,
+                            ));
+                        }
                         // A live ON seen on either input must never disappear
                         // into a later sequence of absent frames.
                         for (check, state) in checks.iter_mut().zip([raw.teapot, raw.storm_pod]) {
@@ -509,7 +626,7 @@ impl Runner {
                 self.fail_action(
                     tag,
                     "核对出击道具",
-                    format!("未能确认{pending}的开关，请核对游戏中的设置后重试"),
+                    failure_hint(&pending, wanted[1]),
                 );
                 return Ok(false);
             }
@@ -566,25 +683,67 @@ mod tests {
         let raw = |storm_pod| QuestItems {
             teapot: Absent,
             storm_pod,
+            storm_pod_icon_visible: false,
         };
-        assert!(story_pod_verified(&raw(Off { point }), &pod));
+        assert!(story_pod_verified(&raw(Off { point }), &pod, false));
         for state in [Absent, Unknown, On { point }] {
-            assert!(!story_pod_verified(&raw(state), &pod));
+            assert!(!story_pod_verified(&raw(state), &pod, false));
         }
         for teapot in [Unknown, On { point }] {
             assert!(!story_pod_verified(
                 &QuestItems {
                     teapot,
+                    storm_pod_icon_visible: false,
                     storm_pod: Off { point }
                 },
-                &pod
+                &pod,
+                false
             ));
         }
         pod.tapped = true;
-        assert!(!story_pod_verified(&raw(Off { point }), &pod));
+        assert!(!story_pod_verified(&raw(Off { point }), &pod, false));
         pod.tapped = false;
         pod.observe(On { point }, false, false, now + ROTATION);
-        assert!(!story_pod_verified(&raw(Off { point }), &pod));
+        assert!(!story_pod_verified(&raw(Off { point }), &pod, false));
+    }
+
+    #[test]
+    fn locked_or_non_rotating_pod_never_bypasses_a_request_or_a_seen_switch() {
+        use TeapotState::*;
+        let point = Point::new(0.6906, 0.9417);
+        let mut tea = SingleTeapot::default();
+        let mut controls = QuestItems {
+            teapot: Off { point },
+            storm_pod: Unknown,
+            storm_pod_icon_visible: false,
+        };
+        let start = Instant::now();
+        assert!(!tea.observe(&controls, start));
+        assert!(!tea.observe(&controls, start + 2 * ROTATION));
+        assert!(tea.observe(&controls, start + 2 * ROTATION + POLL));
+        let mut pod = ItemCheck::default();
+        assert!(can_omit_pod(&pod, false, true, true));
+        assert!(story_pod_verified(&controls, &pod, true));
+        assert!(!can_omit_pod(&pod, true, true, true));
+        assert!(!can_omit_pod(&pod, false, false, true));
+        assert!(!can_omit_pod(&pod, false, true, false));
+        controls.teapot = Unknown;
+        assert!(!tea.observe(&controls, start + 3 * ROTATION));
+        controls.teapot = Off { point };
+        assert!(!tea.observe(&controls, start + 4 * ROTATION));
+        controls.storm_pod_icon_visible = true;
+        assert!(!tea.observe(&controls, start + 7 * ROTATION));
+        assert!(!story_pod_verified(&controls, &pod, true));
+        controls.storm_pod_icon_visible = false;
+        controls.storm_pod = On { point };
+        assert!(!story_pod_verified(&controls, &pod, true));
+        pod.tapped = true;
+        assert!(!can_omit_pod(&pod, false, true, true));
+        pod.tapped = false;
+        pod.observe(On { point }, false, false, start);
+        pod.observe(Unknown, false, false, start + POLL);
+        assert!(!can_omit_pod(&pod, false, true, true));
+        assert!(failure_hint("风暴罐", false).contains("基础设置"));
     }
 
     #[test]

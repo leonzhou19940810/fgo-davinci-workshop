@@ -60,7 +60,7 @@ enum Action {
     Tap(Point),
     Scroll(bool),
     EnterRow(Point),
-    Confirm(Point),
+    Confirm(Point, u32),
     Quote(ActivityPreview),
     Arrived,
     Wait,

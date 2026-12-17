@@ -38,7 +38,7 @@ def read_quest_items(frame, repeat):
     elif tea["state"] == "unknown" and "point" in pod:
         tea = _read_switch(frame, "teapot", area, tea_offset, True,
                            (pod["point"], "storm-pod", pod_offset))
-    return {"teapot": tea, "stormPod": pod}
+    return {"teapot": tea, "stormPod": pod, "stormPodIconVisible": pod.get("iconVisible", False) or "point" in pod}
 
 
 def _exclude_occupied_slot(matches, frame, occupied, scale, origin, size):
@@ -47,20 +47,16 @@ def _exclude_occupied_slot(matches, frame, occupied, scale, origin, size):
     y = round(point["y"] * frame.shape[0])
     left, top = x - round(offset[0] * scale), y - round(offset[1] * scale)
     h, w = (round(n * scale) for n in _template(name).shape)
-    artwork = frame[top:top+h, left:left+w]
-    hue, sat, val = cv2.split(cv2.cvtColor(artwork, cv2.COLOR_BGR2HSV))
-    # The teapot has a violet body, the pod a cyan body. Colour gates
-    # exclusion only: a faded or ambiguous icon must not hide another item.
-    accent = ((hue >= 118) & (hue <= 155)) if name == "teapot" else ((hue >= 80) & (hue <= 108))
-    if np.mean(accent & (sat > 50) & (val > 60)) < 0.08:
-        return
-    # Mask candidate centres on the confirmed icon and its switch rim.
-    # Keep other peaks (including a second, unreadable item) in the search.
+    # A confirmed glyph and artwork already identify this slot, even under
+    # the limited-formation dimmer. matchTemplate indexes top-left corners.
+    # Exclude only candidates overlapping this icon, caption or switch rim,
+    # never the adjacent slot. Strong artwork matches bypass this mask.
     radius = round(42 * scale)
-    for x0, y0, x1, y1 in ((left, top, left+w, top+h),
-                           (x-radius, y-radius, x+radius, y+radius)):
-        dx, dy = origin[0] + size[0] // 2, origin[1] + size[1] // 2
-        matches[max(0, y0-dy):max(0, y1-dy), max(0, x0-dx):max(0, x1-dx)] = -1
+    x0 = left - origin[0] - size[0] // 2
+    y0 = min(top, y-radius) - origin[1] - size[1] // 2
+    x1 = max(left+w, x+radius) - origin[0]
+    y1 = max(top+h, y+radius) - origin[1]
+    matches[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = -1
 
 
 def _read_switch(frame, name, area, offset, check_text, occupied=None):
@@ -89,7 +85,7 @@ def _read_switch(frame, name, area, offset, check_text, occupied=None):
     y = y0 + top + round(offset[1] * scale)
     radius = max(1, round(24 * scale))
     if x-radius < 0 or x+radius >= width or y-radius < 0 or y+radius >= height:
-        return {"state": "unknown"}
+        return {"state": "unknown", "iconVisible": True}
     hsv = cv2.cvtColor(frame[y-radius:y+radius, x-radius:x+radius], cv2.COLOR_BGR2HSV)
     hue, saturation, value = cv2.split(hsv)
     vivid = (saturation > 85) & (value > 95)
@@ -98,10 +94,10 @@ def _read_switch(frame, name, area, offset, check_text, occupied=None):
     elif np.mean(vivid & (hue >= 90) & (hue <= 125)) >= 0.43:
         state = "off"
     else:
-        return {"state": "unknown"}
+        return {"state": "unknown", "iconVisible": True}
     if check_text:
         glyph = cv2.resize(_template("switch-" + state), None, fx=scale, fy=scale)
         patch = cv2.cvtColor(frame[y-radius:y+radius, x-radius:x+radius], cv2.COLOR_BGR2GRAY)
         if float(cv2.matchTemplate(patch, glyph, cv2.TM_CCOEFF_NORMED).max()) < 0.72:
-            return {"state": "unknown"}
+            return {"state": "unknown", "iconVisible": True}
     return {"state": state, "point": {"x": x / width, "y": y / height}}

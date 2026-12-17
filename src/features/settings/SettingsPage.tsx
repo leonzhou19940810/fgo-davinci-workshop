@@ -6,6 +6,7 @@ import { invoke } from "../../tauri";
 import { featureToggles } from "../../featureToggles";
 import type { UpdateCheckNotice } from "../app/useAppTools";
 import type { BattleStartPanel, MysticCodeGender, SkillEditorLayout } from "../../types/appUiSettings";
+import type { Server } from "../../types/server";
 import type { Project } from "../../types/project";
 import type { AppColorTheme } from "../../types/theme";
 import { SettingsDataManagementPage } from "./SettingsDataManagementPage";
@@ -30,6 +31,7 @@ export type SettingsSection =
   | "debug";
 
 interface SettingsPageProps extends WorkshopCompanionSettings {
+  server?: Server | null;
   open: boolean;
   section: SettingsSection;
   onOpenChange: (open: boolean) => void;
@@ -58,6 +60,7 @@ interface SettingsPageProps extends WorkshopCompanionSettings {
 
 type SettingsRenderProps = Pick<
   SettingsPageProps,
+  | "server"
   | "onProjectsImported"
   | "onSkillEditorLayoutChange"
   | "onBattleStartPanelChange"
@@ -95,6 +98,7 @@ const navItems: Array<{
     label: "基础设置",
     render: (active, props) => (
       <SettingsBasicPage
+        server={props.server}
         active={active}
         showWorkshopCompanion={props.showWorkshopCompanion}
         onShowWorkshopCompanionChange={props.onShowWorkshopCompanionChange}
@@ -178,6 +182,7 @@ function visibleNavItems() {
 }
 
 export function SettingsPage({
+  server,
   open,
   section,
   onOpenChange,
@@ -282,6 +287,7 @@ export function SettingsPage({
           role="region" aria-label={`${activeItem.label}内容`}>
           <Box className="settings-page-body">
             {activeItem.render(open, {
+              server,
               onProjectsImported, onBattleStartPanelChange, onSkillEditorLayoutChange, mysticCodeGender,
               colorTheme, onColorThemeChange,
               showWorkshopCompanion, onShowWorkshopCompanionChange,

@@ -7,6 +7,7 @@ fn adb_selection_lifecycle_is_runtime_only() {
         selected_adb_serial: Some("emulator-5554".into()),
         selection_revision: 42,
         selection_closing: true,
+        ..Default::default()
     };
     let json = serde_json::to_value(&settings).unwrap();
     assert_eq!(
@@ -979,5 +980,24 @@ async fn pending_version_is_only_a_comparison_baseline_for_metadata_and_release_
             other => panic!("unexpected check result: {other:?}"),
         }
         assert!(store.load().unwrap().last_checked_at_ms.is_some());
+    }
+}
+
+#[test]
+fn explicit_choice_and_legacy_settings_survive_automatic_detection() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("server_settings.json");
+    assert!(!explicit_server(&path));
+    save_server_choice(&path, Server::Cn, false).unwrap();
+    assert!(!explicit_server(&path));
+    assert_eq!(
+        load_server_setting_from_root(root.path(), Server::Jp).unwrap(),
+        Server::Cn
+    );
+    save_server_choice(&path, Server::Tw, true).unwrap();
+    assert!(explicit_server(&path));
+    for server in ["JP", "CN", "TW"] {
+        std::fs::write(&path, format!(r#"{{"server":"{server}"}}"#)).unwrap();
+        assert!(explicit_server(&path));
     }
 }

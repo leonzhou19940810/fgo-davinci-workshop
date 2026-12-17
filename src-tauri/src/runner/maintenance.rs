@@ -378,6 +378,9 @@ impl Runner {
             }
             let owned = shop::read_storm_count(self.sidecar(), None, repeat)
                 .map_err(crate::automation_error::AutomationError::from)?;
+            if owned.is_some() {
+                self.record_visible_pod();
+            }
             match shop::stock_decision(owned, cost) {
                 shop::StockDecision::Ready => {
                     if !repeat {

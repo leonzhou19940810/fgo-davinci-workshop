@@ -41,9 +41,15 @@ async function expectTaskNavigationLocked(user: ReturnType<typeof userEvent.setu
   expect(stop).toBeEnabled();
 }
 
-function expectTaskNavigationUnlocked() {
+function expectTaskNavigationUnlocked(cn = false) {
   const nav = within(screen.getByRole("navigation", { name: "工坊导航" }));
-  for (const button of nav.getAllByRole("button")) expect(button).toBeEnabled();
+  for (const button of nav.getAllByRole("button")) {
+    if (!cn && ["0 AP 清理", "自动排程"].includes(button.textContent ?? "")) {
+      expect(button).toBeDisabled();
+    } else {
+      expect(button).toBeEnabled();
+    }
+  }
   expect(screen.getByRole("button", { name: "达·芬奇工房" })).toBeEnabled();
 }
 
@@ -225,7 +231,7 @@ describe("App active project restore", () => {
       });
     });
     expect(screen.getByRole("button", { name: start })).toBeEnabled();
-    expectTaskNavigationUnlocked();
+    expectTaskNavigationUnlocked(true);
   });
 
   it("unlocks navigation when starting a summon fails", async () => {
@@ -356,7 +362,7 @@ describe("App active project restore", () => {
     const home = await screen.findByRole("main", { name: "工坊总览" });
     const nav = within(screen.getByRole("navigation", { name: "工坊导航" }));
     expect(nav.getByRole("button", { name: "工坊总览" })).toHaveAttribute("aria-current", "page");
-    expect(nav.getAllByRole("button").map(button => button.textContent)).toEqual(["工坊总览", "编队出击", "迦勒底同步"]);
+    expect(nav.getAllByRole("button").map(button => button.textContent)).toEqual(["工坊总览", "0 AP 清理", "编队出击", "自动排程", "迦勒底同步"]);
     expect(within(home).getByText("第一套")).toBeVisible();
     expect(within(home).getByRole("heading", { name: "当前编队 · 自动出击" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "指令设置" })).not.toBeInTheDocument();

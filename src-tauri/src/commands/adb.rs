@@ -107,6 +107,67 @@ pub(crate) async fn save_adb_screenshot(
     Ok(Some(target.to_string_lossy().into_owned()))
 }
 
+fn installed_server(output: &str) -> Option<crate::Server> {
+    let mut matches =
+        output
+            .lines()
+            .filter_map(|line| match line.trim().strip_prefix("package:")? {
+                "com.bilibili.fatego" | "com.bilibili.fgo.mi" | "com.bilibili.fgo.uc" => {
+                    Some(crate::Server::Cn)
+                }
+                "com.aniplex.fategrandorder" => Some(crate::Server::Jp),
+                "com.xiaomeng.fategrandorder" => Some(crate::Server::Tw),
+                _ => None,
+            });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+async fn detect_connected_server(app: &crate::ProfileApp, serial: &str) {
+    let revision = {
+        let state = app.state::<Mutex<AdbDeviceSettings>>();
+        let current = state.lock_or_recover();
+        if current.selected_adb_serial.as_deref() != Some(serial)
+            || current.selection_closing
+            || current.server_probe_revision == Some(current.selection_revision)
+        {
+            return;
+        }
+        current.selection_revision
+    };
+    if !super::settings::can_detect_server(app) {
+        let state = app.state::<Mutex<AdbDeviceSettings>>();
+        let mut current = state.lock_or_recover();
+        if current.selection_revision == revision {
+            current.server_probe_revision = Some(revision);
+        }
+        return;
+    }
+    if app
+        .state::<DeviceOperationCoordinator>()
+        .require_idle()
+        .is_err()
+    {
+        return;
+    }
+    let path = adb::resolve_adb_path(app);
+    let target = serial.to_string();
+    let Ok(Ok(output)) = tauri::async_runtime::spawn_blocking(move || {
+        platform::output_with_timeout(
+            adb::adb_command(&path).args(["-s", &target, "shell", "pm", "list", "packages"]),
+            Duration::from_secs(3),
+        )
+    })
+    .await
+    else {
+        return;
+    };
+    if output.status.success() {
+        let server = installed_server(&String::from_utf8_lossy(&output.stdout));
+        let _ = super::settings::apply_detected_server(app, serial, revision, server);
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn check_adb(
     app: crate::ProfileApp,
@@ -130,6 +191,12 @@ pub(crate) async fn check_adb(
             Some(&debug_state),
             snapshot.selection_revision,
         );
+        detect_connected_server(&app, serial).await;
+    } else {
+        let mut current = state.lock_or_recover();
+        if current.selection_revision == snapshot.selection_revision {
+            current.server_probe_revision = None;
+        }
     }
 
     Ok(Some(status))
@@ -316,6 +383,7 @@ pub(crate) async fn select_adb_device(
         stop_debug_stream(&debug_state);
         crate::commands::emulator::clear_other_override(&app);
     }
+    detect_connected_server(&app, &serial).await;
     Ok(status_for_devices(&devices, Some(serial), false))
 }
 
@@ -441,6 +509,9 @@ pub(crate) async fn refresh_adb_devices_with_previews(
     let selected = state.lock_or_recover().selected_adb_serial.clone();
     for preview in &mut previews {
         preview.selected = selected.as_deref() == Some(preview.serial.as_str());
+    }
+    if let Some(preview) = previews.iter().find(|preview| preview.selected) {
+        detect_connected_server(&app, &preview.serial).await;
     }
     Ok(previews)
 }

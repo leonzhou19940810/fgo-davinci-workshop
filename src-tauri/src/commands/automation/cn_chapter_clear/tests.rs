@@ -4684,3 +4684,34 @@ fn offline_cancel_removes_only_unfinished_work_and_attempt_across_restarts() {
         assert_eq!(std::fs::read_to_string(ledger).unwrap(), "keep");
     }
 }
+
+#[test]
+fn missing_support_options_wait_then_pause_without_a_tap() {
+    use super::story_phase::{StoryPhaseAction, StoryPhaseRoute};
+    for title in ["支援请求", "援护请求"] {
+        let mut route = StoryPhaseRoute::for_chapter(false);
+        let rows = [crate::screen::OcrFragment {
+            text: title.into(),
+            ocr_confidence: 0.98,
+            region: crate::screen::NormRect {
+                x: 0.4,
+                y: 0.12,
+                w: 0.16,
+                h: 0.04,
+            },
+        }];
+        for poll in 1..=3 {
+            let decision = crate::runner::story_prebattle_support_modal_decision(
+                &rows,
+                route.support_modal_context(),
+            )
+            .unwrap();
+            let action = route.advance_support_modal(decision);
+            if poll < 3 {
+                assert!(matches!(action, StoryPhaseAction::Wait(_)));
+            } else {
+                assert!(matches!(action, StoryPhaseAction::Pause(msg) if msg.contains("援护请求")));
+            }
+        }
+    }
+}

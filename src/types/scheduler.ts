@@ -54,6 +54,7 @@ export interface TerminalHudSnapshot {
   apMax: number | null;
   stormPods: number | null;
   stormPodsMax: number | null;
+  stormPodsSlotState?: "present" | "absent" | "unknown";
   masterLevel: number | null;
   masterLevelCap: number | null;
   estimatedApFullAt: number | null;

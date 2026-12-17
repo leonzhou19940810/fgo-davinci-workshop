@@ -622,6 +622,35 @@ fn prebattle_support_modal_selects_recommended_confirms_and_caps_retries() {
         assert!(taps.lock().unwrap().is_empty());
     }
 
+    // A confirmed request with no safe option must not idle or tap a start label.
+    for detail in ["战斗开始", "消耗10个炫彩鱼鳞"] {
+        let fragments = Arc::new(Mutex::new(vec![
+            mk("援护请求", 0.44, 0.12),
+            mk(detail, 0.65, 0.78),
+        ]));
+        let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+        config.chapter_clear = true;
+        config.story_clear = true;
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let taps = Arc::new(Mutex::new(Vec::new()));
+        let mut runner = Runner::offline(
+            config,
+            vec![],
+            &run,
+            Arc::new(clock::VirtualClock::default()),
+            Box::new(SupportModalPort { fragments }),
+            Box::new(Taps(taps.clone())),
+        );
+        for poll in 1..=3 {
+            assert!(runner.handle_story_clear_prebattle_support_modal().unwrap());
+            assert_eq!(
+                matches!(*run.state.lock_or_recover(), RunnerState::Error { .. }),
+                poll == 3
+            );
+        }
+        assert!(taps.lock().unwrap().is_empty());
+    }
+
     // 2) Dropped selection tap (screen stays identical): retries selection once, NEVER taps
     // `决定`, and safely pauses on the third poll.
     {

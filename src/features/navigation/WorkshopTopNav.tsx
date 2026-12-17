@@ -32,17 +32,23 @@ export function WorkshopTopNav({ view, server, navigationLocked, settingsLockedR
         <span>达·芬奇工房</span>
       </button>
       <nav className="workshop-nav" aria-label="工坊导航">
-        {destinations.filter(item => !item.cnOnly || server === "CN").map(item => (
-          <button
-            key={item.view}
-            type="button"
-            aria-current={current === item.view ? "page" : undefined}
-            disabled={navigationLocked}
-            onClick={() => onNavigate(item.view)}
-          >
-            {item.label}
-          </button>
-        ))}
+        {destinations.map(item => {
+          const reason = item.cnOnly && server !== "CN"
+            ? "仅国服可用，请点右上角设置切换到国服" : undefined;
+          return (
+            <button
+              key={item.view}
+              type="button"
+              aria-current={current === item.view ? "page" : undefined}
+              disabled={navigationLocked || !!reason}
+              title={reason}
+              aria-description={reason}
+              onClick={() => onNavigate(item.view)}
+            >
+              {item.label}
+            </button>
+          );
+        })}
       </nav>
       <IconButton aria-label="打开设置" title={settingsLockedReason ?? "打开设置"} aria-description={settingsLockedReason} variant="ghost" color="gray"
         disabled={!!settingsLockedReason} onClick={onOpenSettings}>

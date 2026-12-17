@@ -266,16 +266,18 @@ pub(super) fn observe_story_frame(
         ));
     }
 
-    // An inro overlay can leave the underlying list or team screen detectable.
+    // Inro and support overlays can leave the underlying list or team screen detectable.
+    let request = crate::runner::is_support_request_header(&unified_frags);
     // Resolve it before generic start, dialogue and reward controls.
     if allow_prebattle_support_modal
         && matches!(
             screen,
             Screen::Unknown | Screen::InterludeList | Screen::TeamConfirm
         )
-        && unified_frags
-            .iter()
-            .any(|f| f.text.replace(' ', "").replace('籠', "笼").contains("印笼"))
+        && (request
+            || unified_frags
+                .iter()
+                .any(|f| f.text.replace(' ', "").replace('籠', "笼").contains("印笼")))
         && crate::runner::has_prebattle_support_modal_candidate(&unified_frags)
     {
         let safety = cv.ocr_region_with_min_score(
@@ -287,9 +289,11 @@ pub(super) fn observe_story_frame(
             &safety.fragments,
             support_modal_ctx,
         )
-        .unwrap_or(crate::runner::PrebattleSupportModalDecision::Pause(
-            "印笼消耗或选项不明确，请手动核对",
-        ));
+        .unwrap_or(if request {
+            crate::runner::PrebattleSupportModalDecision::WaitForOptions
+        } else {
+            crate::runner::PrebattleSupportModalDecision::Pause("印笼消耗或选项不明确，请手动核对")
+        });
         return Ok((
             StoryPhaseObservation {
                 screen,

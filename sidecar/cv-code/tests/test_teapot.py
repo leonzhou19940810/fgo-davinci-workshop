@@ -97,3 +97,37 @@ def test_only_weak_peaks_on_confirmed_item_are_excluded(monkeypatch, anchor, ext
     result = teapot.read_quest_items(frame, False)
     assert result[confirmed]["state"] == "on"
     assert result[weak]["state"] == ("unknown" if extra_peak else "absent")
+
+
+def test_dimmed_confirmed_slot_masks_caption_but_keeps_independent_icon():
+    from mash_cv.teapot import _exclude_occupied_slot, _template
+
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    point = dict(x=.6906, y=.9417)
+    origin = (826, 918)
+    scores = np.zeros((120, 700), np.float32)
+    scores[60, [70, 310, 425, 522]] = .75
+    _exclude_occupied_slot(scores, frame, (point, "teapot", (189, 43)),
+                           1., origin, _template("storm-pod").shape[::-1])
+    assert scores[60, 70] == .75
+    assert all(scores[60, x] < 0 for x in [310, 425, 522])
+
+
+def test_dimmed_teapot_and_a_pod_with_obscured_switch():
+    from mash_cv.teapot import read_quest_items
+
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    crop = read_image(str(DATA / "teapot/off.png"))
+    frame[965:965+crop.shape[0], 1120:1120+crop.shape[1]] = crop * .55
+    result = read_quest_items(frame, False)
+    assert result["teapot"]["state"] == "off"
+    assert result["stormPod"]["state"] == "absent"
+    assert not result["stormPodIconVisible"]
+
+    frame = cv2.resize(read_image(str(DATA / "screenshots/team_confirm_cn_olga.png")), (1920, 1080))
+    point = read_quest_items(frame, False)["stormPod"]["point"]
+    x, y = round(point["x"]*1920), round(point["y"]*1080)
+    frame[y-30:y+30, x-30:x+30] = 90
+    result = read_quest_items(frame, False)
+    assert result["stormPod"]["state"] == "unknown"
+    assert result["stormPodIconVisible"]

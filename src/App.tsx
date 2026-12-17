@@ -516,6 +516,7 @@ function App({
             >
               <Suspense fallback={lazyPageFallback}>
                 <SettingsPage
+                  server={server}
                   open={settingsOpen}
                   section={settingsSection}
                   onOpenChange={setSettingsOpen}

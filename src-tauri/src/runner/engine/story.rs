@@ -583,9 +583,21 @@ impl Runner {
                 verified_free_support_context: self.config.story_free_prebattle_support,
                 selection_state: self.battle.story_in_run_support_modal_state,
             },
-        ) else {
+        )
+        .or_else(|| {
+            // Spend guards can reject all controls even on a confirmed request.
+            (is_support_request_header(&ocr.fragments)
+                && !ocr.fragments.iter().any(|f| f.text.contains("推荐")))
+            .then_some(PrebattleSupportModalDecision::WaitForOptions)
+        }) else {
+            self.battle.story_support_waits = 0;
             return Ok(false);
         };
+        let decision = decision.bounded(&mut self.battle.story_support_waits);
+        if decision == PrebattleSupportModalDecision::WaitForOptions {
+            self.emit("StoryClear", decision.message());
+            return Ok(true);
+        }
         if let PrebattleSupportModalDecision::Pause(reason) = decision {
             self.fail_action("StoryClear", "处理战前支援请求弹窗", reason.into());
             return Ok(true);

@@ -635,7 +635,10 @@ pub(crate) fn story_list_verifies_free_prebattle_support(
             "攻击巨大鱼影",
             "攻击令人食指大动的敌人",
         ];
-        IMAGINARY_TITLE_MARKERS.iter().any(|m| norm.contains(m))
+        IMAGINARY_TITLE_MARKERS
+            .iter()
+            .chain(IMAGINARY_HEADER_MARKERS.iter())
+            .any(|m| norm.contains(m))
     };
     if matches_imaginary_title(active_row_title)
         || visible_row_titles.iter().any(|t| matches_imaginary_title(t))
@@ -695,6 +698,7 @@ impl PrebattleSupportSelectionState {
                 *self = Self::SelectionVerified;
             }
             PrebattleSupportModalDecision::SkipUnused(_)
+            | PrebattleSupportModalDecision::WaitForOptions
             | PrebattleSupportModalDecision::Pause(_) => {}
         }
     }
@@ -714,16 +718,30 @@ pub(crate) enum PrebattleSupportModalDecision {
     },
     Confirm(Point),
     SkipUnused(Point),
+    WaitForOptions,
     Pause(&'static str),
 }
 
 impl PrebattleSupportModalDecision {
+    pub(crate) fn bounded(self, waits: &mut u8) -> Self {
+        if self != Self::WaitForOptions {
+            *waits = 0;
+            return self;
+        }
+        *waits = waits.saturating_add(1);
+        if *waits >= 3 {
+            Self::Pause("援护请求页未找到可安全选择的「推荐」或「不使用援护」按钮，已暂停，请手动处理后继续")
+        } else {
+            self
+        }
+    }
+
     pub(crate) fn point(self) -> Option<Point> {
         match self {
             Self::SelectRecommended { point, .. }
             | Self::Confirm(point)
             | Self::SkipUnused(point) => Some(point),
-            Self::Pause(_) => None,
+            Self::Pause(_) | Self::WaitForOptions => None,
         }
     }
 
@@ -732,6 +750,7 @@ impl PrebattleSupportModalDecision {
             Self::SelectRecommended { .. } => "检测到战前无消耗支援请求弹窗，点选「推荐」支援",
             Self::Confirm(_) => "已确认战前无消耗支援选中状态，确认发动支援请求",
             Self::SkipUnused(_) => "战前支援请求弹窗未见可确认免费的推荐项，选择不使用支援继续",
+            Self::WaitForOptions => "等待援护请求选项显示",
             Self::Pause(reason) => reason,
         }
     }
@@ -1035,6 +1054,17 @@ pub(crate) fn classify_in_run_story_skip_yes_prompt(
     InRunStoryYesPrompt::Blocked
 }
 
+pub(crate) fn is_support_request_header(fragments: &[crate::screen::OcrFragment]) -> bool {
+    fragments.iter().any(|f| {
+        f.ocr_confidence >= 0.88
+            && f.region.y < 0.25
+            && matches!(
+                f.text.replace(' ', "").as_str(),
+                "援护请求" | "支援请求" | "援護請求" | "支援請求"
+            )
+    })
+}
+
 fn is_support_modal_list_header(fragments: &[crate::screen::OcrFragment]) -> bool {
     fragments.iter().any(|f| {
         if f.ocr_confidence < 0.88 || f.region.y >= 0.25 {
@@ -1098,7 +1128,15 @@ pub(crate) fn has_prebattle_support_modal_candidate(
 fn is_confirm_button_label(canon: &str) -> bool {
     matches!(
         canon,
-        "决定" | "确定" | "确认" | "开始任务" | "是" | "发动" | "使用"
+        "决定"
+            | "确定"
+            | "确认"
+            | "开始任务"
+            | "任务开始"
+            | "战斗开始"
+            | "是"
+            | "发动"
+            | "使用"
     )
 }
 
@@ -1116,7 +1154,7 @@ fn any_confirm_candidate_present(fragments: &[crate::screen::OcrFragment]) -> bo
         }
         let canon: String = f.text.chars().filter(|c| c.is_alphanumeric()).collect();
         is_confirm_button_label(canon.as_str())
-            || ["决定", "确定", "确认", "开始任务", "发动"]
+            || ["决定", "确定", "确认", "开始任务", "任务开始", "战斗开始", "发动"]
                 .iter()
                 .any(|k| canon.contains(k))
     })
@@ -1215,23 +1253,19 @@ pub(crate) fn story_prebattle_support_modal_decision(
     let verified_support = ctx.verified_free_support_context && !inro;
     let zero_cost_proven = verified_support || explicit_zero_cost;
 
-    let unique_confirm_btn = {
-        let mut confirms = fragments.iter().filter(|f| {
+    let unique_confirm = {
+        let mut confirms = fragments.iter().filter_map(|f| {
             let cx = f.region.x + f.region.w / 2.0;
             let cy = f.region.y + f.region.h / 2.0;
             if f.ocr_confidence < 0.90 || cx < 0.45 || !(0.68..=0.94).contains(&cy) {
-                return false;
+                return None;
             }
             let canon: String = f.text.chars().filter(|c| c.is_alphanumeric()).collect();
-            is_confirm_button_label(canon.as_str())
+            is_confirm_button_label(&canon).then_some((Point::new(cx, cy), canon))
         });
-        confirms.next().and_then(|btn| {
-            confirms.next().is_none().then_some(Point::new(
-                btn.region.x + btn.region.w / 2.0,
-                btn.region.y + btn.region.h / 2.0,
-            ))
-        })
+        confirms.next().and_then(|btn| confirms.next().is_none().then_some(btn))
     };
+    let unique_confirm_btn = unique_confirm.as_ref().map(|(point, _)| *point);
     let confirm_candidate_visible_now = any_confirm_candidate_present(fragments);
 
     let unique_skip_btn = {
@@ -1243,7 +1277,17 @@ pub(crate) fn story_prebattle_support_modal_decision(
             let canon: String = f.text.chars().filter(|c| c.is_alphanumeric()).collect();
             matches!(
                 canon.as_str(),
-                "不使用" | "不请求" | "不使用支援" | "不需要支援" | "不发动" | "不使用印笼"
+                "不使用"
+                    | "不请求"
+                    | "不使用支援"
+                    | "不需要支援"
+                    | "不发动"
+                    | "不使用印笼"
+                    | "不使用援护"
+                    | "不请求援护"
+                    | "不需要援护"
+                    | "不接受援护"
+                    | "跳过援护"
             )
         });
         skips.next().and_then(|btn| {
@@ -1260,21 +1304,16 @@ pub(crate) fn story_prebattle_support_modal_decision(
     // - we are inside a verified free-support chapter AND we already sent a selection
     //   from the list screen (transitioning into this confirm dialog is our receipt).
     if is_confirm_body {
-        let confirm_allowed = explicit_zero_cost
-            || (verified_support
-                && ctx.selection_state != PrebattleSupportSelectionState::Idle);
-        if confirm_allowed {
-            return unique_confirm_btn.map(PrebattleSupportModalDecision::Confirm);
-        }
-        return None;
+        let (point, label) = unique_confirm?;
+        // Even an explicit free label cannot authorize a start button
+        // without a preceding selection. Use the same normalized button text.
+        let start_button = matches!(label.as_str(), "任务开始" | "战斗开始");
+        let selection_sent = ctx.selection_state != PrebattleSupportSelectionState::Idle;
+        return ((explicit_zero_cost && !start_button) || (zero_cost_proven && selection_sent))
+            .then_some(PrebattleSupportModalDecision::Confirm(point));
     }
 
     // Case 2: Support list screen (`支援请求` / `选择支援`).
-    if !zero_cost_proven {
-        // Without positive zero-cost proof, NEVER select a buff or confirm;
-        // only an unambiguous non-spending `不使用` button is safe to tap.
-        return unique_skip_btn.map(PrebattleSupportModalDecision::SkipUnused);
-    }
 
     let has_selection_marker = fragments.iter().any(|f| {
         let cy = f.region.y + f.region.h / 2.0;
@@ -1301,6 +1340,16 @@ pub(crate) fn story_prebattle_support_modal_decision(
             Point::new(cx, cy)
         });
 
+    let skip_or_wait = unique_skip_btn
+        .map(PrebattleSupportModalDecision::SkipUnused)
+        .or_else(|| {
+            (recommended_point.is_none() && is_support_request_header(fragments))
+                .then_some(PrebattleSupportModalDecision::WaitForOptions)
+        });
+    if !zero_cost_proven {
+        return skip_or_wait;
+    }
+
     match ctx.selection_state {
         PrebattleSupportSelectionState::Idle => {
             if has_selection_marker {
@@ -1314,7 +1363,7 @@ pub(crate) fn story_prebattle_support_modal_decision(
                     confirm_candidate_visible_now,
                 });
             }
-            unique_skip_btn.map(PrebattleSupportModalDecision::SkipUnused)
+            skip_or_wait
         }
         PrebattleSupportSelectionState::SelectionSent {
             confirm_candidate_seen_before_tap,

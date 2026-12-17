@@ -10,3 +10,9 @@ export const SERVER_LABELS: Record<Server, string> = {
 export function isServer(value: unknown): value is Server {
   return SERVERS.some((server) => server === value);
 }
+
+export interface DevicePodStatus {
+  serial: string;
+  state: "unknown" | "locked" | "unlocked";
+  source: "terminalHud" | "teamConfirm" | "teamConfirmNonRotating" | "manualConfirmed" | null;
+}

@@ -1539,8 +1539,9 @@ def _handle_ocr_region(cmd: dict) -> dict:
         )
         if cmd.get("completeActivityTitles", False):
             from .cn_activity import complete_cost_rows, complete_titles
-            result = complete_titles(img, result, _ocr_region, target_title=cmd.get("targetTitle"))
-            recognize = getattr(_get_ocr(), "text_recognizer", None) if cmd.get("targetTitle") else None
+            recognize = getattr(_get_ocr(), "text_recognizer", None)
+            result = complete_titles(img, result, _ocr_region, target_title=cmd.get("targetTitle"),
+                                     recognize_batch=recognize)
             result = complete_cost_rows(img, result, _ocr_region, recognize)
         return result
 

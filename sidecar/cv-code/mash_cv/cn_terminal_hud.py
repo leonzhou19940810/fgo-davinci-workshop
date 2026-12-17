@@ -77,7 +77,7 @@ def _parse_storm_from_fragments(fragments: list[dict[str, Any]]) -> Optional[tup
     # confidence with valid 0 <= cur <= cap and 3 <= cap <= 9.
     for frag in fragments:
         conf = float(frag.get("ocrConfidence", 0.0) or 0.0)
-        if conf < _STORM_SLASH_FALLBACK_MIN_CONFIDENCE:
+        if conf < _MIN_CONFIDENCE:
             continue
         region = frag.get("region")
         if not isinstance(region, dict):
@@ -88,6 +88,12 @@ def _parse_storm_from_fragments(fragments: list[dict[str, Any]]) -> Optional[tup
             continue
         compact = re.sub(r"\s+", "", str(frag.get("text") or ""))
         if any(tag in compact for tag in ("行动力", "AP", "ap", "体力")):
+            continue
+        # The angle classifier can turn 0/9 into 610. Only this inverted
+        # token in the fixed pod box is unambiguous (6/0 is impossible).
+        if compact in ("610", "6/0"):
+            return 0, 9
+        if conf < _STORM_SLASH_FALLBACK_MIN_CONFIDENCE:
             continue
         matched = _STORM_SLASH_CONFUSION_RE.match(compact)
         if matched:
@@ -120,6 +126,55 @@ def _parse_level_fraction(fragments: list[dict[str, Any]]) -> Optional[tuple[int
     return cur, cap
 
 
+def _storm_icon_visible(img):
+    # A clear flask is positive unlock evidence even when the digits cannot
+    # be read. Keep the quantity unknown in that case.
+    from .teapot import _template
+
+    if img is None or not getattr(img, "size", 0):
+        return False
+    h, w = img.shape[:2]
+    slot = img[round(.909*h):round(.972*h), round(.243*w):round(.283*w)]
+    if not slot.size:
+        return False
+    gray = cv2.cvtColor(cv2.resize(slot, (77, 68)), cv2.COLOR_BGR2GRAY)
+    icon = _template("storm-pod")
+    for size in (29, 30, 31):
+        template = cv2.resize(icon, (size, size), interpolation=cv2.INTER_AREA)
+        scores = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)
+        _, score, _, (x, y) = cv2.minMaxLoc(scores)
+        # A blurred diagonal silhouette can still have high correlation.
+        if score >= .85 and cv2.Laplacian(gray[y:y+size, x:x+size], cv2.CV_32F).var() >= 120:
+            return True
+    return False
+
+
+def _clear_empty_slot(img, bar_rows):
+    # OCR silence alone is never evidence of an unowned item. Require a
+    # sharp AP fraction and visible, textured background all across the
+    # adjacent icon/digits. Reject even low-score text in the slot.
+    if img is None or not getattr(img, "size", 0):
+        return False
+    if any((f.get("region") or {}).get("x", 0) >= .25 and str(f.get("text") or "").strip()
+           for f in bar_rows):
+        return False
+    h, w = img.shape[:2]
+    bar = img[round(.895*h):round(.97*h), round(.13*w):round(.31*w)]
+    if not bar.size:
+        return False
+    gray = cv2.cvtColor(cv2.resize(bar, (346, 81)), cv2.COLOR_BGR2GRAY)
+    ap = gray[21:71, 10:205]
+    if np.ptp(ap) < 120 or cv2.Laplacian(ap, cv2.CV_32F).var() < 120:
+        return False
+    slot = gray[32:66, 238:328]
+    for tile in np.hsplit(slot, 3):
+        if not (35 < tile.mean() < 225 and 3 < tile.std() < 22):
+            return False
+        if np.mean(cv2.Canny(tile, 60, 130) > 0) > .055:
+            return False
+    return True
+
+
 def read_cn_terminal_hud(
     img: Any,
     ocr_region_fn: Callable[..., dict[str, Any]],
@@ -138,7 +193,8 @@ def read_cn_terminal_hud(
         menu_found = bool(menu_res.get("found"))
         title_found = bool(title_res.get("found"))
 
-    bar_frags = _confident_fragments(ocr_region_fn(img, HUD_BAR_REGION, scale=2.5))
+    bar = ocr_region_fn(img, HUD_BAR_REGION, scale=2.5)
+    bar_frags = _confident_fragments(bar)
     bar_text = " ".join(str(f.get("text") or "") for f in bar_frags)
     ap_has_label = ("行动力" in bar_text) or ("AP" in bar_text.upper())
     ap_parsed = _parse_ap_from_fragments(bar_frags)
@@ -158,6 +214,7 @@ def read_cn_terminal_hud(
             "apCurrent": None,
             "apMax": None,
             "stormPods": None,
+            "stormPodsSlotState": "unknown",
             "stormPodsMax": None,
             "masterLevel": None,
             "masterLevelCap": None,
@@ -165,13 +222,22 @@ def read_cn_terminal_hud(
         }
 
     storm_parsed = _parse_storm_from_fragments(bar_frags)
+    slot_state = "present"
     if storm_parsed is None:
         # At scale=2.5, RapidOCR's angle classifier can flip short "7/9" text
         # 180 degrees into "61L". One bounded scale=2.0 re-read recovers clean
         # upright orientation on the verified Terminal frame.
-        bar_frags_s2 = _confident_fragments(ocr_region_fn(img, HUD_BAR_REGION, scale=2.0))
+        retry = ocr_region_fn(img, HUD_BAR_REGION, scale=2.0)
+        bar_frags_s2 = _confident_fragments(retry)
         storm_parsed = _parse_storm_from_fragments(bar_frags_s2)
 
+        if storm_parsed is None and not _storm_icon_visible(img):
+            bar_rows = (bar.get("fragments") or []) + (retry.get("fragments") or [])
+            empty = (ap_has_label and ap_parsed is not None
+                     and not bar.get("error") and not retry.get("error")
+                     and _parse_ap_from_fragments(bar_frags_s2) == ap_parsed
+                     and _clear_empty_slot(img, bar_rows))
+            slot_state = "absent" if empty else "unknown"
     parts = []
     if ap_parsed is not None:
         parts.append(f"AP {ap_parsed[0]}/{ap_parsed[1]}")
@@ -186,6 +252,7 @@ def read_cn_terminal_hud(
         "onTerminal": True,
         "apCurrent": ap_parsed[0] if ap_parsed else None,
         "apMax": ap_parsed[1] if ap_parsed else None,
+        "stormPodsSlotState": slot_state,
         "stormPods": storm_parsed[0] if storm_parsed else None,
         "stormPodsMax": storm_parsed[1] if storm_parsed else None,
         "masterLevel": level_parsed[0] if level_parsed else None,

@@ -1099,3 +1099,91 @@ fn prebattle_support_modal_requires_zero_cost_proof_and_selection_receipt() {
         InRunStoryYesPrompt::Blocked
     );
 }
+
+#[test]
+fn imaginary_support_skip_is_free_but_start_buttons_require_a_receipt() {
+    let row = |text: &str, y| crate::screen::OcrFragment {
+        text: text.into(),
+        ocr_confidence: 0.99,
+        region: crate::screen::NormRect {
+            x: 0.54,
+            y,
+            w: 0.12,
+            h: 0.04,
+        },
+    };
+    assert!(story_list_verifies_free_prebattle_support(
+        0,
+        false,
+        "",
+        "虚数大海战 第三幕",
+        &[]
+    ));
+    assert!(story_list_verifies_free_prebattle_support(
+        0,
+        false,
+        "虚数大海战",
+        "攻击？？？",
+        &[]
+    ));
+    assert!(!story_list_verifies_free_prebattle_support(
+        0,
+        false,
+        "",
+        "攻击？？？",
+        &[]
+    ));
+    for label in [
+        "不使用援护",
+        "不请求援护",
+        "不需要援护",
+        "不接受援护",
+        "跳过援护",
+    ] {
+        let rows = [row("援护请求", 0.1), row(label, 0.77)];
+        assert!(matches!(
+            story_prebattle_support_modal_decision(&rows, Default::default()),
+            Some(PrebattleSupportModalDecision::SkipUnused(_))
+        ));
+    }
+    for label in ["任务开始", "战斗开始"] {
+        let mut ctx = PrebattleSupportModalContext {
+            verified_free_support_context: true,
+            ..Default::default()
+        };
+        let popup = [
+            row("是否发动援护请求？", 0.4),
+            row("无消耗", 0.55),
+            row(&format!("【{label}】"), 0.77),
+        ];
+        assert!(story_prebattle_support_modal_decision(&popup, ctx).is_none());
+        let mut rows = vec![row("援护请求", 0.1), row(label, 0.77)];
+        assert_eq!(
+            story_prebattle_support_modal_decision(&rows, ctx),
+            Some(PrebattleSupportModalDecision::WaitForOptions)
+        );
+        rows.push(row("推荐", 0.4));
+        let pick = story_prebattle_support_modal_decision(&rows, ctx).unwrap();
+        assert!(matches!(
+            pick,
+            PrebattleSupportModalDecision::SelectRecommended {
+                confirm_candidate_visible_now: true,
+                ..
+            }
+        ));
+        ctx.selection_state.record_decision(&pick);
+        assert!(matches!(
+            story_prebattle_support_modal_decision(&popup, ctx),
+            Some(PrebattleSupportModalDecision::Confirm(_))
+        ));
+        assert!(!matches!(
+            story_prebattle_support_modal_decision(&rows, ctx),
+            Some(PrebattleSupportModalDecision::Confirm(_))
+        ));
+        rows.push(row("已选中", 0.47));
+        assert!(matches!(
+            story_prebattle_support_modal_decision(&rows, ctx),
+            Some(PrebattleSupportModalDecision::Confirm(_))
+        ));
+    }
+}

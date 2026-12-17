@@ -418,6 +418,7 @@ pub(super) struct StoryPhaseRoute {
     story_choice_taps: u32,
     verified_free_support_context: bool,
     support_modal_taps: u32,
+    support_modal_waits: u8,
     support_modal_state: crate::runner::PrebattleSupportSelectionState,
     unknown_waits: u32,
     list_settle_waits: u32,
@@ -453,6 +454,7 @@ impl StoryPhaseRoute {
     ) -> StoryPhaseAction {
         const MAX_SUPPORT_MODAL_TAPS: u32 = 4;
         self.start_confirm_taps = 0;
+        let decision = decision.bounded(&mut self.support_modal_waits);
         if let crate::runner::PrebattleSupportModalDecision::Pause(reason) = decision {
             return StoryPhaseAction::Pause(reason.into());
         }
@@ -484,6 +486,7 @@ impl StoryPhaseRoute {
         self.story_skip_taps_without_confirm = 0;
         self.story_choice_taps = 0;
         self.support_modal_taps = 0;
+        self.support_modal_waits = 0;
         self.support_modal_state = crate::runner::PrebattleSupportSelectionState::Idle;
     }
 

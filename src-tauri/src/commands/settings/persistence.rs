@@ -62,6 +62,10 @@ pub(super) fn adb_device_settings_from_value(v: &serde_json::Value) -> AdbDevice
     });
     AdbDeviceSettings {
         selected_adb_serial,
+        storm_pods: v
+            .get("stormPods")
+            .and_then(|pods| serde_json::from_value(pods.clone()).ok())
+            .unwrap_or_default(),
         ..Default::default()
     }
 }

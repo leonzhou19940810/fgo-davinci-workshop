@@ -31,7 +31,10 @@ impl RouteState {
                     return Ok(Action::Quote(quote));
                 }
                 return Ok(Action::Confirm(
-                    unique(&v.rows, "任务开始", area(0.5, 0.65, 0.3, 0.2)).unwrap(),
+                    quote
+                        .confirm_point
+                        .ok_or("未能确认任务开始按钮，请重新核对入场费用")?,
+                    quote.storm_pods,
                 ));
             }
             Ok(None) => {

@@ -322,6 +322,7 @@ impl Runner {
                 self.battle.story_in_run_choice_taps = 0;
                 self.battle.story_in_run_dialogue_taps = 0;
                 self.battle.story_in_run_support_modal_taps = 0;
+                self.battle.story_support_waits = 0;
                 self.battle.story_in_run_support_modal_state = PrebattleSupportSelectionState::Idle;
             }
 

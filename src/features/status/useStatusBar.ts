@@ -108,12 +108,31 @@ export function useStatusBar({
     },
     [operationLogs, showDebugLogs],
   );
-  useEffect(() => {
-    invoke<Server>("get_server").then((value) => {
-      setServer(value);
-      onServerChange?.(value);
-    }).catch(() => { });
+  const reportedServer = useRef<Server | null>(null);
+  const applyServer = useCallback((value: Server) => {
+    if (reportedServer.current === value) return;
+    reportedServer.current = value;
+    setServer(value);
+    onServerChange?.(value);
   }, [onServerChange]);
+
+  useEffect(() => {
+    let active = true;
+    let receivedChange = false;
+    const unlisten = listen<Server>("server-changed", ({ payload }) => {
+      if (!active || !isServer(payload)) return;
+      receivedChange = true;
+      applyServer(payload);
+    });
+    invoke<Server>("get_server").then((value) => {
+      if (!active || receivedChange) return;
+      applyServer(value);
+    }).catch(() => { });
+    return () => {
+      active = false;
+      void unlisten.then(stop => stop());
+    };
+  }, [applyServer]);
 
   const pollAdb = useCallback(() => {
     if (adbPollRef.current) return adbPollRef.current;
@@ -286,12 +305,11 @@ export function useStatusBar({
   const handleServerChange = useCallback((value: string) => {
     if (!isServer(value) || value === server) return;
     invoke("set_server", { value }).then(() => {
-      setServer(value);
-      onServerChange?.(value);
+      applyServer(value);
     }).catch((err) => {
       console.error("set_server failed", err);
     });
-  }, [onServerChange, server]);
+  }, [applyServer, server]);
 
   const handleThemeToggle = useCallback(() => {
     if (!theme || !onThemeChange) return;

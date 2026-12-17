@@ -372,7 +372,8 @@ describe("App active project restore", () => {
     await user.click(screen.getByRole("button", { name: "停止" }));
     expect(await screen.findByText(message)).toBeInTheDocument();
     await waitFor(() => {
-      for (const button of nav.getAllByRole("button")) expect(button).toBeEnabled();
+      for (const name of ["工坊总览", "编队出击", "迦勒底同步"]) expect(nav.getByRole("button", { name })).toBeEnabled();
+      for (const name of ["0 AP 清理", "自动排程"]) expect(nav.getByRole("button", { name })).toBeDisabled();
       expect(screen.getByRole("button", { name: "打开设置" })).toBeEnabled();
       for (const name of ["返回", "CV 调试"]) expect(screen.getByRole("button", { name })).toBeEnabled();
     });

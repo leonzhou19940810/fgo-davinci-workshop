@@ -217,6 +217,8 @@ pub(crate) struct TerminalHudSnapshot {
     pub ap_max: Option<u32>,
     pub storm_pods: Option<u32>,
     pub storm_pods_max: Option<u32>,
+    #[serde(default)]
+    pub storm_pods_slot_state: crate::screen::StormPodsSlotState,
     pub master_level: Option<u32>,
     pub master_level_cap: Option<u32>,
     pub estimated_ap_full_at: Option<i64>,
@@ -239,6 +241,7 @@ impl TerminalHudSnapshot {
             ap_max: reading.ap_max,
             storm_pods: reading.storm_pods,
             storm_pods_max: reading.storm_pods_max,
+            storm_pods_slot_state: reading.storm_pods_slot_state,
             master_level: reading.master_level,
             master_level_cap: reading.master_level_cap,
             estimated_ap_full_at,

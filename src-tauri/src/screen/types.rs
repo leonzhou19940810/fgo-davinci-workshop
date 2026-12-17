@@ -24,6 +24,8 @@ pub enum TeapotState {
 pub struct QuestItems {
     pub teapot: TeapotState,
     pub storm_pod: TeapotState,
+    #[serde(default)]
+    pub storm_pod_icon_visible: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1125,6 +1127,15 @@ pub struct TerminalBannerBadges {
     pub badges: Vec<TerminalBannerBadge>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StormPodsSlotState {
+    Present,
+    Absent,
+    #[default]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalHudReading {
@@ -1133,6 +1144,8 @@ pub struct TerminalHudReading {
     pub ap_max: Option<u32>,
     pub storm_pods: Option<u32>,
     pub storm_pods_max: Option<u32>,
+    #[serde(default)]
+    pub storm_pods_slot_state: StormPodsSlotState,
     pub master_level: Option<u32>,
     pub master_level_cap: Option<u32>,
     pub evidence: String,

@@ -15,7 +15,8 @@ import { forkAttribution } from "../../config/forkAttribution";
 import { GuideLinks, WelcomeGuideDialog } from "../home/WelcomeGuideDialog";
 import { SettingsRow } from "./SettingsRow";
 import { TouchControlSetting } from "./TouchControlSetting";
-import { invoke, openExternalUrl } from "../../tauri";
+import { invoke, listen, openExternalUrl } from "../../tauri";
+import { SERVERS, SERVER_LABELS, type Server, type DevicePodStatus } from "../../types/server";
 import type { UpdateCheckNotice } from "../app/useAppTools";
 import {
   DEFAULT_BATTLE_START_PANEL,
@@ -34,7 +35,67 @@ export interface WorkshopCompanionSettings {
   onShowWorkshopCompanionChange?: (value: boolean) => Promise<void>;
 }
 
+const podSources = {
+  terminalHud: "终端识别",
+  teamConfirm: "编队页识别",
+  teamConfirmNonRotating: "编队页茶壶未轮换",
+  manualConfirmed: "手动确认",
+};
+const podStates = { unknown: "尚未确认", locked: "未解锁", unlocked: "已解锁" };
+
+function StormPodSetting() {
+  const [status, setStatus] = useState<DevicePodStatus | null>(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let revision = 0;
+    const refresh = () => {
+      const current = ++revision;
+      void invoke<DevicePodStatus | null>("get_storm_pod_status").then(result => {
+        if (revision === current) {
+          setStatus(result);
+          setError("");
+        }
+      }).catch(err => { if (revision === current) setError(String(err)); });
+    };
+    const subscriptions = ["storm-pod-status-changed", "packet-capture-context-changed"]
+      .map(event => listen(event, refresh));
+    refresh();
+    return () => {
+      revision++;
+      subscriptions.forEach(sub => { void sub.then(stop => stop()); });
+    };
+  }, []);
+  const save = async (locked: boolean) => {
+    if (!status) return;
+    setPending(true);
+    setError("");
+    try {
+      const result = await invoke<DevicePodStatus>("confirm_storm_pod_locked", { serial: status.serial, locked });
+      setStatus(current => current?.serial === result.serial ? result : current);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setPending(false);
+    }
+  };
+  const label = "本账号尚未解锁白纸化风暴罐";
+  const details = status
+    ? [status.serial, podStates[status.state], status.source && podSources[status.source]].filter(Boolean).join(" · ")
+    : "请先选择 ADB 设备";
+  return (
+    <SettingsRow label={label} description={error || details}>
+      {status && status.state !== "unknown" && (
+        <Button size="1" variant="ghost" disabled={pending} onClick={() => void save(false)}>重置</Button>
+      )}
+      <DiamondSwitch aria-label={label} checked={status?.state === "locked"} disabled={!status || pending}
+        onCheckedChange={locked => void save(locked)} />
+    </SettingsRow>
+  );
+}
+
 export function SettingsBasicPage({
+  server,
   showWorkshopCompanion = true,
   onShowWorkshopCompanionChange,
   active,
@@ -57,6 +118,7 @@ export function SettingsBasicPage({
   onCheckForUpdates,
   onInstallUpdate,
 }: WorkshopCompanionSettings & {
+  server?: Server | null;
   active: boolean;
   onSkillEditorLayoutChange?: (value: SkillEditorLayout) => void;
   onBattleStartPanelChange?: (value: BattleStartPanel) => void;
@@ -475,6 +537,21 @@ export function SettingsBasicPage({
         </section>
         <section className="settings-basic-group" aria-label="运行">
           <Heading as="h3" size="3" className="settings-basic-group-title">运行</Heading>
+          {server && (
+            <SettingsRow label="游戏区服" description="0 AP 清理和自动排程仅国服可用">
+              <Select.Root value={server} disabled={saving} onValueChange={value => {
+                setSaving(true);
+                setError(null);
+                void invoke("set_server", { value }).catch(err => setError(String(err))).finally(() => setSaving(false));
+              }}>
+                <Select.Trigger aria-label="游戏区服" className="recognition-mode-select" />
+                <Select.Content position="popper" className="settings-select-menu">
+                  {SERVERS.map(option => <Select.Item key={option} value={option}>{SERVER_LABELS[option]}</Select.Item>)}
+                </Select.Content>
+              </Select.Root>
+            </SettingsRow>
+          )}
+          {active && server === "CN" && <StormPodSetting />}
           <TouchControlSetting active={active} />
           <SettingsRow label="自动展开" description="控制开始战斗后自动展开面板">
             <Select.Root value={battleStartPanel}

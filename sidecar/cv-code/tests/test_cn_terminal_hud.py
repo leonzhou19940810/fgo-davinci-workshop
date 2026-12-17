@@ -335,3 +335,40 @@ def test_repl_find_cn_terminal_banner_badges_command():
     assert "error" not in res
     assert len(res["badges"]) == 1
     assert res["badges"][0]["suspect"] is False
+
+
+def test_inverted_zero_and_unclear_slot_are_never_locked():
+    import cv2
+    img = np.zeros((1058, 1909, 3), dtype=np.uint8)
+    img[960:1032, 252:585] = cv2.imread(str(GRAND_TERMINAL_FIXTURE.with_name("archer-vii-hud.png")))
+    ap = dict(text="行动力66/140", ocrConfidence=.99, region=dict(x=.136))
+    rows = [ap, dict(text="610", ocrConfidence=.83, region=dict(x=.27, w=.035))]
+
+    def read():
+        return read_cn_terminal_hud(img, lambda *a, **kw: {"fragments": rows}, _find_stub(True, True))
+
+    assert (read()["stormPodsSlotState"], read()["stormPods"]) == ("present", 0)
+    rows.pop()
+    # The icon alone can revoke a lock but cannot supply a stock count.
+    for frame in (img, cv2.resize(img, (1920, 1080)), cv2.resize(img, (1280, 720))):
+        result = read_cn_terminal_hud(frame, lambda *a, **kw: {"fragments": rows}, _find_stub(True, True))
+        assert (result["stormPodsSlotState"], result["stormPods"]) == ("present", None)
+    img[962:1032, 480:580] = cv2.GaussianBlur(img[962:1032, 480:580], (33, 33), 0)
+    assert read()["stormPodsSlotState"] == "unknown"
+    # Clear, unobstructed background beside the sharp AP reading.
+    img[968:1027, 480:580] = np.arange(75, 175, dtype=np.uint8)[None, :, None]
+    assert read()["stormPodsSlotState"] == "absent"
+    img[968:1027, 480:580] = 0
+    assert read()["stormPodsSlotState"] == "unknown"
+    assert read_cn_terminal_hud(img, _ocr_stub({}), _find_stub(False, False))["stormPodsSlotState"] == "unknown"
+
+
+def test_real_zero_of_nine_hud_pixels_at_source_and_1080p():
+    import cv2
+    img = np.zeros((1058, 1909, 3), np.uint8)
+    img[960:1032, 252:585] = cv2.imread(str(GRAND_TERMINAL_FIXTURE.with_name("archer-vii-hud.png")))
+    cv_mod._set_server("CN")
+    for frame in (img, cv2.resize(img, (1920, 1080))):
+        result = read_cn_terminal_hud(frame, cv_mod._ocr_region, _find_stub(True, True))
+        assert result["stormPodsSlotState"] == "present"
+        assert (result["stormPods"], result["stormPodsMax"]) == (0, 9)

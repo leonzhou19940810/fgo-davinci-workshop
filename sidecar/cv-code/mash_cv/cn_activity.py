@@ -9,15 +9,32 @@ def _canonical(text):
     return "".join(c for c in unicodedata.normalize("NFKC", text) if c.isalnum())
 
 
-def _verify_cost_batch(image, rows, anchors, recognize):
-    """Check all three unambiguous live quantities in one recognizer batch.
-
-    Detecting six padded lines separately is expensive. When detection already
-    separated every number, recognize each label/value twice, using different
-    horizontal margins and the original pixels. Never split a merged number.
-    """
+def _cost_digits(image, label, anchors):
+    """Find the complete white or limited-price gold number, never split it."""
     h, w = image.shape[:2]
-    boxes = []
+    r = label["region"]
+    cy = r["y"] + r["h"]/2
+    half = min([r["h"]*.55] + [
+        abs(cy-q["y"]-q["h"]/2)/2 for other in anchors if other is not label
+        for q in [other["region"]]])
+    x = round((r["x"]+r["w"]+.005)*w)
+    y = round((cy-half)*h)
+    roi = image[y:round((cy+half)*h), x:x+round(.145*w)]
+    if not roi.size:
+        return None
+    b, g, red = cv2.split(roi)
+    ink = ((roi.min(axis=2) > 165) | ((red > 200) & (g > 125) & (b < 100)))
+    left, top, width, height = cv2.boundingRect(ink.astype(np.uint8))
+    if (not .4*r["h"]*h < height < 1.1*r["h"]*h or width > 3*height
+            or top == 0 or top+height == roi.shape[0] or not left or left+width == roi.shape[1]):
+        return None
+    return dict(x=(x+left)/w, y=(y+top)/h, w=width/w, h=height/h)
+
+
+def _verify_cost_batch(image, rows, anchors, recognize):
+    """Check all labels and values at two margins in one recognizer batch."""
+    h, w = image.shape[:2]
+    boxes, additions = [], []
     for name in ("AP消耗", "风暴罐消耗", "风暴罐持有"):
         matching = [r for r in anchors if _canonical(r["text"]) == name]
         if len(matching) != 1:
@@ -26,17 +43,21 @@ def _verify_cost_batch(image, rows, anchors, recognize):
         r = label["region"]
         cy = r["y"] + r["h"]/2
         right = r["x"] + r["w"]
-        # Include weak and non-numeric neighbours in the ambiguity check.
-        # A split digit, tall merged 09, or touching row needs isolated OCR.
         nearby = [p for p in rows if right < p["region"]["x"] < right+.15
                   and abs(p["region"]["y"]+p["region"]["h"]/2-cy)
                   <= max(r["h"]*.4, p["region"]["h"]/2)]
+        if not nearby:
+            q = _cost_digits(image, label, anchors)
+            if not q:
+                return False
+            number = {"region": q, "text": ""}
+            additions.append(number)
+            nearby.append(number)
         if len(nearby) != 1:
             return False
         number = nearby[0]
         q = number["region"]
-        if (not re.fullmatch(r"0|[1-9][0-9]*", number["text"].strip())
-                or number.get("ocrConfidence", 0) < .88
+        if ((number not in additions and not re.fullmatch(r"0|[1-9][0-9]*", number["text"].strip()))
                 or not 0 < q["h"] <= 1.6*r["h"]
                 or abs(q["y"]+q["h"]/2-cy) > .4*r["h"]
                 or q["x"]+q["w"] > right+.15):
@@ -46,13 +67,14 @@ def _verify_cost_batch(image, rows, anchors, recognize):
     for box in boxes:
         r = box["region"]
         y1, y2 = round(r["y"]*h), round((r["y"]+r["h"])*h)
-        for margin in (.06, .18):
+        for margin in (.22, .28):
             pad = margin*r["h"]*h
             x1 = max(0, round(r["x"]*w-pad))
             x2 = min(w, round((r["x"]+r["w"])*w+pad))
             if x2 <= x1 or y2 <= y1:
                 return False
-            crops.append(image[y1:y2, x1:x2])
+            dy = round(pad) if box in additions else 0
+            crops.append(image[max(0, y1-dy):y2+dy, x1:x2])
     readings, _ = recognize(crops)
     if len(readings) != len(crops):
         return False
@@ -60,6 +82,11 @@ def _verify_cost_batch(image, rows, anchors, recognize):
     for i, box in enumerate(boxes):
         pair = readings[2*i:2*i+2]
         expected = box["text"].strip() if i % 2 else _canonical(box["text"])
+        if box in additions:
+            expected = pair[0][0].strip()
+            if not re.fullmatch(r"0|[1-9][0-9]*", expected):
+                return False
+            box["text"] = expected
         for text, score in pair:
             actual = text.strip() if i % 2 else _canonical(text)
             if actual != expected or not score >= .88:
@@ -67,6 +94,11 @@ def _verify_cost_batch(image, rows, anchors, recognize):
         scores.append(min(score for _, score in pair))
     for box, score in zip(boxes, scores):
         box["ocrConfidence"] = float(score)
+    for label, number in zip(boxes[::2], boxes[1::2]):
+        digits = _cost_digits(image, label, anchors)
+        if digits and number["region"]["x"] <= digits["x"] <= number["region"]["x"] + number["region"]["w"]:
+            number["region"] = digits
+    rows.extend(additions)
     return True
 
 
@@ -88,6 +120,7 @@ def complete_cost_rows(image, result, read_ocr, recognize_batch=None):
                and .25 < r["region"]["x"] < .65
                and .25 < r["region"]["y"] < .65]
     if recognize_batch is not None and _verify_cost_batch(image, rows, anchors, recognize_batch):
+        result["fullText"] = " ".join(row["text"] for row in rows)
         return result
     h, w = image.shape[:2]
     additions, remove = [], set()
@@ -106,15 +139,20 @@ def complete_cost_rows(image, result, read_ocr, recognize_batch=None):
             elif oy > cy:
                 bottom = min(bottom, (cy + oy)/2)
         left, right = max(0, r["x"]-.015), min(1, r["x"]+r["w"]+.15)
-        isolated = np.zeros_like(image)
         y1, y2 = max(0, round(top*h)), min(h, round(bottom*h))
         x1, x2 = round(left*w), round(right*w)
-        isolated[y1:y2, x1:x2] = image[y1:y2, x1:x2]
-        region = {"x": max(0, left-.015), "y": max(0, top-.025),
-                  "w": min(1, right+.015)-max(0, left-.015), "h": bottom-top+.05}
+        px, py = round(.015*w), round(.025*h)
+        isolated = cv2.copyMakeBorder(image[y1:y2, x1:x2], py, py, px, px, cv2.BORDER_CONSTANT)
+        region = dict(x=0, y=0, w=1, h=1)
         readings = []
         for scale in (2, 3):
             parts = read_ocr(isolated, region, scale=scale*1920/w).get("fragments", [])
+            # Local detection coordinates must go back to the source frame.
+            ih, iw = isolated.shape[:2]
+            for part in parts:
+                q = part["region"]
+                part["region"] = dict(x=(x1-px+q["x"]*iw)/w, y=(y1-py+q["y"]*ih)/h,
+                                      w=q["w"]*iw/w, h=q["h"]*ih/h)
             labels = sorted([p for p in parts if
                              p["region"]["x"] + p["region"]["w"]/2 < r["x"]+r["w"]+.01],
                             key=lambda p: p["region"]["x"])
@@ -392,7 +430,55 @@ def _reconcile_same_row_siblings(rows, row_index, verified_suffix, remove_indice
     return True
 
 
-def complete_titles(image, result, read_ocr=None, target_title=None):
+def _v_tier_from_strokes(image, row, recognize):
+    """Recheck a bracketed V..VIII suffix against its original thin strokes."""
+    h, w = image.shape[:2]
+    r = row["region"]
+    right, y, rh = round((r["x"]+r["w"])*w), round(r["y"]*h), round(r["h"]*h)
+    x = max(0, right-2*rh)
+    roi = image[y:y+rh, x:right+rh//2]
+    if not roi.size:
+        return None
+    mask = ((roi.min(axis=2) > 165) &
+            (roi.max(axis=2)-roi.min(axis=2) < 55)).astype(np.uint8)
+    parts = sorted((tuple(map(int, s)) for s in cv2.connectedComponentsWithStats(mask)[2][1:]
+                    if s[3] >= .32*rh))
+    # The closing bracket separates the class from a V and up to three
+    # equally tall vertical strokes. A broken glyph falls back to full OCR.
+    if len(parts) < 2:
+        return None
+    i = len(parts)-1
+    while i > 0 and parts[i][2] <= .18*parts[i][3]:
+        i -= 1
+    vx, vy, vw, vh, _ = parts[i]
+    if (i == 0 or len(parts)-i > 4 or not .5*rh <= vh <= .95*rh
+            or not .45*vh < vw < .9*vh or vx-parts[i-1][0]-parts[i-1][2] < .2*vh):
+        return None
+    v = mask[vy:vy+vh, vx:vx+vw]
+    if (not v[:vh//4, :vw//3].any() or not v[:vh//4, -vw//3:].any()
+            or v[-vh//4:, :vw//5].any() or v[-vh//4:, -max(1, vw//5):].any()):
+        return None
+    end = vx+vw
+    for sx, sy, sw, sh, area in parts[i+1:]:
+        if (abs(sh-vh) > .12*vh or abs(sy-vy) > .1*vh or area < .7*sh*sw
+                or not 0 < sx-end < .25*vh):
+            return None
+        end = sx+sw
+    if mask[:, end:].sum() > .15*vh:
+        return None
+    expected = "V" + "I"*(len(parts)-i-1)
+    crops = []
+    for margin in (.16, .22):
+        pad = round(vh*margin)
+        crop = image[max(0,y+vy-pad):y+vy+vh+pad, max(0,x+vx-pad):x+end+pad]
+        crops.append(cv2.resize(crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC))
+    readings, _ = recognize(crops)
+    if len(readings) == 2 and all(_canonical(t) == expected and c >= .85 for t, c in readings):
+        return expected, min(c for _, c in readings)
+    return None
+
+
+def complete_titles(image, result, read_ocr=None, target_title=None, recognize_batch=None):
     h, w = image.shape[:2]
     target_norm = (
         unicodedata.normalize("NFKC", target_title).replace(" ", "")
@@ -426,7 +512,19 @@ def complete_titles(image, result, read_ocr=None, target_title=None):
                 or (verified_target and _canonical(normalized) != target_canonical)
             ):
                 continue
-            status, suffix = _verify_high_tier(image, row, high_tier, read_ocr)
+            strokes = None
+            if (recognize_batch is not None and high_tier.group(2) in _KNOWN_GRAND_CLASSES
+                    and not high_tier.group(2).startswith("额外职阶")
+                    and high_tier.group(1)[-1] not in "地火水风"
+                    and not _same_row_right_siblings(rows, row_index)):
+                strokes = _v_tier_from_strokes(image, row, recognize_batch)
+            if strokes:
+                suffix, score = strokes
+                row["ocrConfidence"] = min(row["ocrConfidence"], score)
+                row["text"] = f"冠位钻研战〔{high_tier.group(2)}〕{suffix}"
+                status = "verified"
+            else:
+                status, suffix = _verify_high_tier(image, row, high_tier, read_ocr)
             if status == "verified":
                 if not _reconcile_same_row_siblings(rows, row_index, suffix, remove_indices):
                     continue
