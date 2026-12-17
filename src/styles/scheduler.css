@@ -112,3 +112,8 @@
   flex-direction: column;
   gap: 4px;
 }
+
+.scheduler-select-menu {
+  max-height: min(280px, var(--radix-select-content-available-height, 280px));
+  min-width: var(--radix-select-trigger-width);
+}

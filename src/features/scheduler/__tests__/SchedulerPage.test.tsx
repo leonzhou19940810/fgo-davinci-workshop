@@ -198,6 +198,39 @@ describe("SchedulerPage", () => {
     if (!quest.stormPods) expect(await screen.findByText(/不消耗风暴罐/)).toBeVisible();
   });
 
+  it("filters P20 grand duels by class inside the dialog portal so rider quests are directly reachable", async () => {
+    showPodTask();
+    const user = userEvent.setup();
+    renderWithTheme(<SchedulerPage onBack={vi.fn()} projects={sampleProjects} />);
+    await user.click(await screen.findByRole("button", { name: "配置" }));
+    const dialog = screen.getByRole("dialog");
+
+    const classSelect = await screen.findByRole("combobox", { name: "戴冠职阶" });
+    await user.click(classSelect);
+    const classListbox = screen.getByRole("listbox");
+    expect(dialog.contains(classListbox)).toBe(true);
+    await user.click(screen.getByRole("option", { name: "骑兵" }));
+
+    await user.click(screen.getByRole("combobox", { name: "冠位戴冠战" }));
+    const questListbox = screen.getByRole("listbox");
+    expect(dialog.contains(questListbox)).toBe(true);
+    expect(screen.queryByRole("option", { name: /魔术师/ })).toBeNull();
+    expect(screen.getByRole("option", { name: "手动输入普通白纸化自由本 ID" })).toBeVisible();
+    const riderOption = screen.getByRole("option", { name: /骑兵 · 冠位钻研战Ⅱ/ });
+    expect(riderOption).toBeVisible();
+
+    const previous = { ...current.tasks[0].config };
+    const draft = {
+      ...previous, questId: 701, questLabel: "冠位钻研战Ⅱ",
+      apCost: 40, minApToStart: 40, activityStormPods: 1, minStormPods: 1,
+    };
+    vi.mocked(invoke).mockResolvedValueOnce(draft);
+    await user.click(riderOption);
+    expect(invoke).toHaveBeenCalledWith("draft_cn_scheduler_pod_target", {
+      config: previous, activityQuestId: 701,
+    });
+  });
+
   it("keeps an expired P20 target distinct until the user switches to a manual chapter ID", async () => {
     showPodTask();
     current.logs = [{

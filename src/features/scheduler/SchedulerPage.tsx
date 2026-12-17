@@ -494,8 +494,11 @@ function TaskConfigDialog({
   const [priority, setPriority] = useState(String(task.priority));
   const [config, setConfig] = useState<SchedulerTaskConfig>({ ...task.config });
   const [saving, setSaving] = useState(false);
+  const [dialogContainer, setDialogContainer] = useState<HTMLDivElement | null>(null);
   const [chapterOptions, setChapterOptions] = useState<ChapterPresetOption[]>(STATIC_STORY_PRESETS);
   const [activities, setActivities] = useState<ActivityQuest[] | null>(null);
+  const [grandWar, setGrandWar] = useState("all");
+  const grandWarInitialized = useRef(false);
   const [activityError, setActivityError] = useState("");
   const [draftingTarget, setDraftingTarget] = useState(false);
   const [targetError, setTargetError] = useState("");
@@ -503,6 +506,22 @@ function TaskConfigDialog({
   const isPodTask = task.kind === "stormPodClear";
   const isActivity = isPodTask && config.activityStormPods != null;
   const missingActivity = isActivity && !activities?.some((q) => q.questId === config.questId);
+  const grandWars = useMemo(() => {
+    const seen = new Set<string>();
+    const list: { war: string; label: string }[] = [];
+    for (const q of activities ?? []) {
+      if (!seen.has(q.war)) {
+        seen.add(q.war);
+        list.push({ war: q.war, label: q.war.trim().split("\n").pop() || q.war });
+      }
+    }
+    return list;
+  }, [activities]);
+  const visibleActivities = useMemo(() => {
+    const list = activities ?? [];
+    if (grandWar === "all") return list;
+    return list.filter((q) => q.war === grandWar || (isActivity && q.questId === config.questId));
+  }, [activities, grandWar, isActivity, config.questId]);
   const needsQuest = isPodTask || task.kind === "naturalApFarm";
   const needsChapter = task.kind === "zeroApChapterClear";
   const needsTeam = needsQuest || needsChapter;
@@ -511,10 +530,19 @@ function TaskConfigDialog({
     if (!isPodTask) return;
     let live = true;
     void invoke<ActivityQuest[]>("get_cn_activity_quests")
-      .then((quests) => { if (live) setActivities(quests ?? []); })
+      .then((quests) => {
+        if (!live) return;
+        const resolved = quests ?? [];
+        setActivities(resolved);
+        if (!grandWarInitialized.current && task.config.activityStormPods != null && task.config.questId != null) {
+          const matched = resolved.find((q) => q.questId === task.config.questId);
+          if (matched) setGrandWar(matched.war);
+          grandWarInitialized.current = true;
+        }
+      })
       .catch((err) => { if (live) setActivityError(formatInvokeError(err)); });
     return () => { live = false; };
-  }, [isPodTask]);
+  }, [isPodTask, task.config.activityStormPods, task.config.questId]);
 
   async function selectPodQuest(value: string) {
     setDraftingTarget(true);
@@ -584,7 +612,7 @@ function TaskConfigDialog({
 
   return (
     <Dialog.Root open onOpenChange={(open) => { if (!open) onClose(); }}>
-      <Dialog.Content maxWidth="460px">
+      <Dialog.Content ref={setDialogContainer} maxWidth="460px">
         <Dialog.Title>配置任务 · {task.title}</Dialog.Title>
         <Dialog.Description size="2" color="gray">{task.description}</Dialog.Description>
 
@@ -618,7 +646,7 @@ function TaskConfigDialog({
                 onValueChange={(value) => setConfig((c) => ({ ...c, projectId: value || null }))}
               >
                 <Select.Trigger aria-label="绑定队伍" placeholder={isPodTask ? "选择出击队伍" : "选择普通队伍"} />
-                <Select.Content>
+                <Select.Content container={dialogContainer} position="popper" className="scheduler-select-menu">
                   {projects.map((p) => (
                     <Select.Item key={p.id} value={p.id}>{p.name}{p.advancedMode ? "（戴冠/高级）" : ""}</Select.Item>
                   ))}
@@ -630,20 +658,38 @@ function TaskConfigDialog({
           {isPodTask && (
             <Box className="scheduler-field-row">
               <Text size="1" weight="medium">冠位戴冠战</Text>
+              {grandWars.length > 1 && (
+                <Select.Root
+                  disabled={draftingTarget || saving}
+                  value={grandWar}
+                  onValueChange={(value) => {
+                    grandWarInitialized.current = true;
+                    setGrandWar(value);
+                  }}
+                >
+                  <Select.Trigger aria-label="戴冠职阶" placeholder="全部职阶" style={{ width: "100%", minWidth: 0 }} />
+                  <Select.Content container={dialogContainer} position="popper" className="scheduler-select-menu">
+                    <Select.Item value="all">全部职阶</Select.Item>
+                    {grandWars.map((item) => (
+                      <Select.Item key={item.war} value={item.war}>{item.label}</Select.Item>
+                    ))}
+                  </Select.Content>
+                </Select.Root>
+              )}
               <Select.Root
                 disabled={draftingTarget || saving}
                 value={isActivity ? String(config.questId) : "manual"}
                 onValueChange={selectPodQuest}
               >
                 <Select.Trigger aria-label="冠位戴冠战" style={{ width: "100%", minWidth: 0 }} />
-                <Select.Content>
+                <Select.Content container={dialogContainer} position="popper" className="scheduler-select-menu">
                   <Select.Item value="manual">手动输入普通白纸化自由本 ID</Select.Item>
                   {missingActivity && (
                     <Select.Item value={String(config.questId)} disabled>
                       {config.questLabel || `#${config.questId}`}（已保存）
                     </Select.Item>
                   )}
-                  {activities?.map((q) => (
+                  {visibleActivities.map((q) => (
                     <Select.Item key={q.questId} value={String(q.questId)}>
                       {q.war.trim().split("\n").pop()} · {q.title} · {q.ap} AP · {q.stormPods} 风暴罐
                     </Select.Item>
@@ -780,7 +826,7 @@ function TaskConfigDialog({
                   }}
                 >
                   <Select.Trigger aria-label="目标 0 AP 章节" placeholder="选择多章连清队列、主线物语或单章自由关" />
-                  <Select.Content>
+                  <Select.Content container={dialogContainer} position="popper" className="scheduler-select-menu">
                     {chapterOptions.map((item) => (
                       <Select.Item key={item.value} value={item.value}>
                         {item.label}
