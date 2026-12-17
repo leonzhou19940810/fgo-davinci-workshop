@@ -1169,3 +1169,55 @@ fn scheduler_fresh_missing_ap_and_pods_allows_two_lower_priority_rounds() {
         }
     );
 }
+
+#[test]
+fn friend_summon_off_home_defers_without_tripping_global_breaker_and_syncs_pod_wait_reason() {
+    use super::engine::sync_waiting_task_messages;
+    use super::runtime::map_friend_summon_error;
+
+    let now = 1_797_480_800i64;
+    let outcome = map_friend_summon_error(
+        "启动失败：无法稳定记录目标主页，请停留在国服友情点抽取主页后重试".into(),
+        now,
+    );
+    let mut state = SchedulerState::default();
+    state.phase = SchedulerPhase::Running;
+    state.hud = Some(TerminalHudSnapshot {
+        captured_at: now,
+        on_terminal: true,
+        ap_current: Some(150),
+        ap_max: Some(150),
+        storm_pods: None,
+        storm_pods_max: None,
+        master_level: None,
+        master_level_cap: None,
+        estimated_ap_full_at: Some(now),
+        evidence: "终端 HUD：AP 150/150".into(),
+    });
+    if let Some(hud_task) = state.tasks.iter_mut().find(|t| t.id == "terminal_hud_check") {
+        hud_task.last_message = "终端 HUD：AP 150/150".into();
+    }
+    if let Some(pod) = state.tasks.iter_mut().find(|t| t.id == "storm_pod_clear") {
+        pod.enabled = true;
+        pod.config.project_id = Some("rider".into());
+        pod.config.quest_id = Some(94149837);
+        pod.config.activity_storm_pods = Some(1);
+    }
+
+    apply_task_outcome(&mut state, "daily_friend_summon", outcome, now);
+    assert_eq!(state.consecutive_global_failures, 0);
+    assert_eq!(state.phase, SchedulerPhase::Running);
+    let summon = state.tasks.iter().find(|t| t.id == "daily_friend_summon").unwrap();
+    assert_eq!(summon.consecutive_failures, 0);
+    assert!(summon.last_message.contains("友情点抽取主页"));
+
+    sync_waiting_task_messages(&mut state, now);
+    let pod = state.tasks.iter().find(|t| t.id == "storm_pod_clear").unwrap();
+    assert!(pod.last_message.contains("风暴罐"), "unexpected pod message: {}", pod.last_message);
+    let hud_task = state.tasks.iter().find(|t| t.id == "terminal_hud_check").unwrap();
+    assert_eq!(hud_task.last_message, "终端 HUD：AP 150/150");
+
+    // Genuine device/transport error still counts as Failed.
+    let fatal = map_friend_summon_error("ADB 设备已断开".into(), now);
+    assert!(matches!(fatal, TaskOutcome::Failed { .. }));
+}

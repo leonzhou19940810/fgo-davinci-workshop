@@ -2,8 +2,8 @@
 
 use crate::sync_util::MutexExt;
 use super::engine::{
-    apply_task_outcome, compute_safe_cycle_runs, hud_is_fresh, next_cn_daily_reset, pick_next_decision, projected_ap,
-    recovers_activity,
+    apply_task_outcome, compute_safe_cycle_runs, hud_is_fresh, next_cn_daily_reset,
+    pick_next_decision, projected_ap, recovers_activity, sync_waiting_task_messages,
     SchedulerDecision, TaskOutcome,
 };
 use super::model::{
@@ -52,6 +52,19 @@ pub(crate) async fn read_live_terminal_hud(
         reading,
         chrono::Utc::now().timestamp(),
     ))
+}
+
+pub(super) fn map_friend_summon_error(message: String, now_ts: i64) -> TaskOutcome {
+    if message.contains("无法稳定记录目标主页") || message.contains("请停留在国服友情点抽取主页") {
+        // Never trip the global scheduler breaker when P50 is left enabled while
+        // the game is on Terminal; avoid auto-navigating into SQ summon banners.
+        return TaskOutcome::Deferred {
+            wake_at: now_ts + 15 * 60,
+            reason: "当前不在友情点抽取主页（为防误触圣晶石卡池，请手动进入友情点页面后点「立即执行」）"
+                .into(),
+        };
+    }
+    TaskOutcome::Failed { reason: message }
 }
 
 fn is_safety_fatal_error(msg: &str) -> bool {
@@ -924,7 +937,10 @@ async fn run_task_once(
                         );
                     }
                     FriendPointSummonRunnerState::Error { message } => {
-                        return (TaskOutcome::Failed { reason: message }, None);
+                        return (
+                            map_friend_summon_error(message, chrono::Utc::now().timestamp()),
+                            None,
+                        );
                     }
                     FriendPointSummonRunnerState::Idle => {
                         return (
@@ -966,6 +982,7 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                     if ctrl.generation != generation {
                         break;
                     }
+                    sync_waiting_task_messages(&mut ctrl.state, now);
                     ctrl.state.phase = SchedulerPhase::Paused;
                     ctrl.state.active_task_id = None;
                     ctrl.state.next_wake_at = None;
@@ -978,12 +995,13 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                     task_id,
                     reason,
                 } => {
-                    {
+                    let sleep_wake_nonce = {
                         let store = app.state::<SchedulerStore>();
                         let mut ctrl = store.0.lock_or_recover();
                         if ctrl.generation != generation {
                             break;
                         }
+                        sync_waiting_task_messages(&mut ctrl.state, now);
                         ctrl.state.phase = SchedulerPhase::Sleeping;
                         ctrl.state.active_task_id = None;
                         ctrl.state.next_wake_at = Some(wake_at);
@@ -992,17 +1010,19 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                             t.status = TaskStatus::Waiting;
                         }
                         let _ = persist_and_emit(&app, &ctrl.state);
-                    }
+                        ctrl.wake_nonce
+                    };
                     while !cancel.load(Ordering::Relaxed) {
                         let current_now = chrono::Utc::now().timestamp();
                         if current_now >= wake_at {
                             break;
                         }
-                        // Wake immediately if user requested a manual task jump or config changed.
+                        // Wake immediately if user requested a manual task jump, saved config, or refreshed HUD.
                         let wake_early = {
                             let store = app.state::<SchedulerStore>();
                             let ctrl = store.0.lock_or_recover();
                             ctrl.generation != generation
+                                || ctrl.wake_nonce != sleep_wake_nonce
                                 || ctrl.state.tasks.iter().any(|t| t.manual_run_requested)
                         };
                         if wake_early {

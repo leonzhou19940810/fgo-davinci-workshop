@@ -28,6 +28,7 @@ struct Control {
     cancel: Arc<AtomicBool>,
     working: bool,
     generation: u64,
+    wake_nonce: u64,
 }
 
 #[derive(Default)]
@@ -236,7 +237,27 @@ pub(crate) fn update_cn_scheduler_task(
         config.normalize_farm_inputs(task.kind);
         task.config = config;
         task.next_run_at = None;
+        if task.last_message.starts_with("请先配置") {
+            let configured = match task.kind {
+                model::ScheduledTaskKind::StormPodClear
+                | model::ScheduledTaskKind::NaturalApFarm => {
+                    task.config.project_id.as_deref().is_some_and(|s| !s.is_empty())
+                        && task.config.quest_id.is_some()
+                }
+                model::ScheduledTaskKind::ZeroApChapterClear => {
+                    task.config.project_id.as_deref().is_some_and(|s| !s.is_empty())
+                        && (task.config.chapter_id.is_some()
+                            || !task.config.chapter_ids.is_empty()
+                            || task.config.chapter_clear_mode.as_deref() == Some("storyList"))
+                }
+                _ => true,
+            };
+            if configured {
+                task.last_message = "配置已保存，等待调度评估".into();
+            }
+        }
     }
+    ctrl.wake_nonce = ctrl.wake_nonce.wrapping_add(1);
     ctrl.state.normalize();
     persist_and_emit(&app, &ctrl.state)?;
     Ok(ctrl.state.clone())
@@ -331,6 +352,7 @@ pub(crate) async fn probe_cn_terminal_hud(
     let mut ctrl = store.0.lock_or_recover();
     ensure_loaded(&app, &mut ctrl)?;
     ctrl.state.hud = Some(hud.clone());
+    ctrl.wake_nonce = ctrl.wake_nonce.wrapping_add(1);
     if let Some(task) = ctrl
         .state
         .tasks

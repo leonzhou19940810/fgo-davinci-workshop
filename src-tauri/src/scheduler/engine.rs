@@ -345,6 +345,32 @@ pub(crate) fn pick_next_decision(
     }
 }
 
+/// Reflect current readiness reasons onto idle/waiting enabled tasks (excluding
+/// `terminal_hud_check`, which preserves its latest HUD summary) so the UI
+/// never leaves stale placeholder copy like "请先配置队伍与目标关卡后启用" when a
+/// configured task is waiting on Storm Pods, AP recovery, or page preconditions.
+pub(crate) fn sync_waiting_task_messages(state: &mut SchedulerState, now_ts: i64) {
+    let updates: Vec<(usize, String)> = state
+        .tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            t.enabled
+                && t.kind != ScheduledTaskKind::TerminalHudCheck
+                && matches!(t.status, TaskStatus::Idle | TaskStatus::Waiting)
+        })
+        .filter_map(|(idx, task)| match evaluate_task_readiness(task, state, now_ts) {
+            TaskReadiness::WaitUntil { reason, .. } | TaskReadiness::Blocked(reason) => {
+                Some((idx, reason))
+            }
+            _ => None,
+        })
+        .collect();
+    for (idx, reason) in updates {
+        state.tasks[idx].last_message = reason;
+    }
+}
+
 pub(crate) fn apply_task_outcome(
     state: &mut SchedulerState,
     task_id: &str,

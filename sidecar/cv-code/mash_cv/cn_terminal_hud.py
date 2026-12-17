@@ -18,7 +18,9 @@ HUD_BAR_REGION = {"x": 0.130, "y": 0.895, "w": 0.200, "h": 0.075}
 LEVEL_REGION = {"x": 0.160, "y": 0.835, "w": 0.150, "h": 0.068}
 
 _MIN_CONFIDENCE = 0.72
+_STORM_SLASH_FALLBACK_MIN_CONFIDENCE = 0.90
 _FRACTION_RE = re.compile(r"(\d{1,4})\s*/\s*(\d{1,3})")
+_STORM_SLASH_CONFUSION_RE = re.compile(r"^([0-9])[/|\\lI1]([3-9])$")
 
 
 def _confident_fragments(
@@ -69,11 +71,43 @@ def _parse_storm_from_fragments(fragments: list[dict[str, Any]]) -> Optional[tup
             cur, cap = int(raw_cur), int(raw_cap)
             if 3 <= cap <= 9 and 0 <= cur <= cap:
                 return cur, cap
+    # FGO's steep slanted '/' in the fixed Storm Pod slot (e.g. "7/9") is
+    # often read by PP-OCRv6 as '1'/'l'/'I'/'|' (e.g. "719" @ 0.998). Only
+    # accept this fallback inside the strict right-hand Storm Pod bbox at high
+    # confidence with valid 0 <= cur <= cap and 3 <= cap <= 9.
+    for frag in fragments:
+        conf = float(frag.get("ocrConfidence", 0.0) or 0.0)
+        if conf < _STORM_SLASH_FALLBACK_MIN_CONFIDENCE:
+            continue
+        region = frag.get("region")
+        if not isinstance(region, dict):
+            continue
+        rx = float(region.get("x", 0.0))
+        rw = float(region.get("w", 0.0))
+        if not (0.255 <= rx <= 0.315 and rx + rw <= 0.340):
+            continue
+        compact = re.sub(r"\s+", "", str(frag.get("text") or ""))
+        if any(tag in compact for tag in ("行动力", "AP", "ap", "体力")):
+            continue
+        matched = _STORM_SLASH_CONFUSION_RE.match(compact)
+        if matched:
+            cur, cap = int(matched.group(1)), int(matched.group(2))
+            if 3 <= cap <= 9 and 0 <= cur <= cap:
+                return cur, cap
     return None
 
 
 def _parse_level_fraction(fragments: list[dict[str, Any]]) -> Optional[tuple[int, int]]:
-    compact = re.sub(r"\s+", "", "".join(str(f.get("text") or "") for f in fragments))
+    ordered = sorted(
+        enumerate(fragments),
+        key=lambda pair: (
+            float(pair[1]["region"].get("x", 0.0))
+            if isinstance(pair[1].get("region"), dict)
+            else float(pair[0]),
+            pair[0],
+        ),
+    )
+    compact = re.sub(r"\s+", "", "".join(str(f.get("text") or "") for _, f in ordered))
     if not compact:
         return None
     labeled = re.search(r"(?:等级|Lv\.?)\D{0,3}(\d{1,3})/(\d{2,3})", compact, re.IGNORECASE)
@@ -131,6 +165,12 @@ def read_cn_terminal_hud(
         }
 
     storm_parsed = _parse_storm_from_fragments(bar_frags)
+    if storm_parsed is None:
+        # At scale=2.5, RapidOCR's angle classifier can flip short "7/9" text
+        # 180 degrees into "61L". One bounded scale=2.0 re-read recovers clean
+        # upright orientation on the verified Terminal frame.
+        bar_frags_s2 = _confident_fragments(ocr_region_fn(img, HUD_BAR_REGION, scale=2.0))
+        storm_parsed = _parse_storm_from_fragments(bar_frags_s2)
 
     parts = []
     if ap_parsed is not None:

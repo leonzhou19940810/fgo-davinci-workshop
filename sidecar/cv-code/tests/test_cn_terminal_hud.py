@@ -120,6 +120,74 @@ def test_rejects_non_terminal_frames_and_low_confidence_digits():
     assert res2["stormPods"] is None
 
 
+def test_recovers_storm_pods_from_scale2_slash_confusion_and_sorts_level_fragments():
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    storm_box = {"x": 0.271, "y": 0.917, "w": 0.031, "h": 0.039}
+    ap_box = {"x": 0.134, "y": 0.915, "w": 0.118, "h": 0.043}
+
+    def _ocr(_img, region, scale=1.0):
+        key = (round(region["x"], 3), round(region["y"], 3))
+        if key == (HUD_BAR_REGION["x"], HUD_BAR_REGION["y"]):
+            if scale >= 2.4:
+                # Reproduces live PP-OCRv6 180-deg flip of "7/9" -> "61L" at scale=2.5.
+                return {
+                    "fragments": [
+                        {"text": "行动力150/150", "region": ap_box, "ocrConfidence": 0.999},
+                        {"text": "61L", "region": storm_box, "ocrConfidence": 0.772},
+                    ]
+                }
+            # At scale=2.0, upright orientation reads "7/9" with steep slash as "719".
+            return {
+                "fragments": [
+                    {"text": "行动力150/150", "region": ap_box, "ocrConfidence": 0.999},
+                    {"text": "719", "region": storm_box, "ocrConfidence": 0.998},
+                ]
+            }
+        if key == (LEVEL_REGION["x"], LEVEL_REGION["y"]):
+            # Unsorted y-order from live PP-OCRv6: "187" before "等级" before "/190".
+            return {
+                "fragments": [
+                    {"text": "187", "region": {"x": 0.193, "y": 0.835, "w": 0.070, "h": 0.067}, "ocrConfidence": 0.999},
+                    {"text": "等级", "region": {"x": 0.160, "y": 0.854, "w": 0.043, "h": 0.041}, "ocrConfidence": 0.999},
+                    {"text": "/190", "region": {"x": 0.247, "y": 0.851, "w": 0.050, "h": 0.050}, "ocrConfidence": 0.981},
+                ]
+            }
+        return {"fragments": []}
+
+    res = read_cn_terminal_hud(img, _ocr, _find_stub(True, True))
+    assert res["onTerminal"] is True
+    assert res["apCurrent"] == 150
+    assert res["apMax"] == 150
+    assert res["stormPods"] == 7
+    assert res["stormPodsMax"] == 9
+    assert res["masterLevel"] == 187
+    assert res["masterLevelCap"] == 190
+    assert "风暴罐 7/9" in res["evidence"]
+    assert "等级 187/190" in res["evidence"]
+
+
+def test_storm_slash_confusion_rejects_invalid_bounds_low_conf_or_wrong_position():
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    ap_frag = {"text": "行动力150/150", "region": {"x": 0.134, "y": 0.915, "w": 0.118, "h": 0.043}, "ocrConfidence": 0.999}
+    storm_box = {"x": 0.271, "y": 0.917, "w": 0.031, "h": 0.039}
+    bad_cases = [
+        {"text": "817", "region": storm_box, "ocrConfidence": 0.99},  # cur > cap
+        {"text": "712", "region": storm_box, "ocrConfidence": 0.99},  # cap < 3
+        {"text": "150", "region": storm_box, "ocrConfidence": 0.99},  # not slash-like & cap < 3
+        {"text": "719", "region": storm_box, "ocrConfidence": 0.82},  # below 0.90 fallback conf
+        {"text": "719", "region": {"x": 0.180, "y": 0.917, "w": 0.031, "h": 0.039}, "ocrConfidence": 0.99},  # wrong x
+    ]
+    for bad in bad_cases:
+        def _ocr(_img, region, scale=1.0, frag=bad):
+            key = (round(region["x"], 3), round(region["y"], 3))
+            if key == (HUD_BAR_REGION["x"], HUD_BAR_REGION["y"]):
+                return {"fragments": [ap_frag, frag]}
+            return {"fragments": [{"text": "等级187/190", "ocrConfidence": 0.99}]}
+
+        res = read_cn_terminal_hud(img, _ocr, _find_stub(True, True))
+        assert res["stormPods"] is None, f"must reject {bad}"
+
+
 def test_repl_read_cn_terminal_hud_uses_named_element_lookup_without_crashing():
     """Guard against wiring `_find_element` instead of `_find_element_by_name` in cv.py REPL."""
     commands = [
