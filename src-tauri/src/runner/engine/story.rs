@@ -1,18 +1,37 @@
 use super::*;
 
+// A fresh editor wave and a normalized legacy empty wave both have turns.
+// Ignore generated IDs and empty card slots, but retain the whole timeline
+// (including intentional plain attacks) as soon as any turn is configured.
+fn has_story_command(turn: &crate::BattleTurn) -> bool {
+    !turn.preparation_actions.is_empty()
+        || !turn.servant_actions.is_empty()
+        || !turn.equipment_actions.is_empty()
+        || !turn.command_spell_actions.is_empty()
+        || turn.enemy_target.is_some()
+        || turn.attack_priority.iter().any(|slot| slot.card.is_some())
+        || turn.attack_mode != crate::AttackMode::Normal
+        || !turn.critical_strategy.member_priority.is_empty()
+        || turn.critical_strategy.chain_priority != crate::models::default_critical_chain_priority()
+        || turn.advanced_card_strategy.avoid_adjacent_same_servant
+        || !turn.advanced_card_strategy.custom_rules.is_empty()
+}
+
 impl Runner {
+    pub(crate) fn story_overtime_offset(&self) -> Option<usize> {
+        if !self.config.story_clear || self.advanced_mode || self.config.story_support_only {
+            return None;
+        }
+        let configured = self
+            .scenes
+            .get(self.battle.current_scene_index)
+            .filter(|scene| scene.turns.iter().any(has_story_command))
+            .map_or(0, |scene| scene.turns.len());
+        self.battle.current_turn_index.checked_sub(configured)
+    }
+
     pub(crate) fn is_story_clear_overtime_turn(&self) -> bool {
-        self.config.story_clear
-            && !self.advanced_mode
-            && !self.config.story_support_only
-            && matches!(
-                normal_turn_for_current_state(
-                    &self.scenes,
-                    self.battle.current_scene_index,
-                    self.battle.current_turn_index,
-                ),
-                None | Some((_, true))
-            )
+        self.story_overtime_offset().is_some()
     }
 
     pub(crate) fn enable_story_support_only_mode(&mut self) {

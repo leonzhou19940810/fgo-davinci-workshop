@@ -81,7 +81,9 @@ export function ChaldeaAccountView({ snapshot, initialCalculator, ...calculatorP
   const [onlyDreamfireCandidates, setOnlyDreamfireCandidates] = useState(false);
 
   const nameOf = (id: number | null) => id == null ? "未知从者" : snapshot.cards.find(card => card.svtId === id)?.name ?? `未匹配名称 · ${id}`;
-  const matches = (...values: (string | number | null)[]) => values.some(value => String(value ?? "").toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
+  const normalizedQuery = query.trim().normalize("NFKC").toLowerCase();
+  const matches = (...values: (string | number | null)[]) =>
+    values.some(value => String(value ?? "").normalize("NFKC").toLowerCase().includes(normalizedQuery));
 
   const hasEmbers = snapshot.cards.some(card => card.kind === "ember");
   const hasStatusUps = snapshot.cards.some(card => card.kind === "statusUp");

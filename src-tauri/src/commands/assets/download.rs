@@ -85,14 +85,14 @@ pub(crate) fn install_asset_zip_merge(
     zip_path: &Path,
     assets_root: &Path,
 ) -> Result<FileCopyStats, String> {
-    extract_and_merge_asset_zip(zip_path, assets_root, "asset-update-")
+    extract_and_merge_asset_zip(zip_path, assets_root, ".au-")
 }
 
 pub(crate) fn merge_asset_zip_into_root(
     zip_path: &Path,
     assets_root: &Path,
 ) -> Result<FileCopyStats, String> {
-    extract_and_merge_asset_zip(zip_path, assets_root, "asset-base-")
+    extract_and_merge_asset_zip(zip_path, assets_root, ".ab-")
 }
 
 pub(crate) fn install_asset_zip_base_replace(
@@ -100,7 +100,7 @@ pub(crate) fn install_asset_zip_base_replace(
     assets_root: &Path,
 ) -> Result<FileCopyStats, String> {
     let temp = tempfile::Builder::new()
-        .prefix("asset-base-combined-")
+        .prefix(".ac-")
         .tempdir_in(
             assets_root
                 .parent()

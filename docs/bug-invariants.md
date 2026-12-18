@@ -19,6 +19,17 @@
 | **P7** | macOS Packaging, Signing & Runtime Hygiene | Any `*.app/Contents/Resources` bundle path strictly prefers bundled ADB/resources ahead of development checkout paths (preventing macOS TCC Documents prompts). |
 | **P8** | Concurrency, Crash Isolation & Bounded Memory | Zero production `.lock().unwrap()` calls (`MutexExt::lock_or_recover` enforced by hard guard test); `BoundedLruCache` strictly respects `len <= maxsize` across arbitrary operation traces; frontend battle-turn normalizers are idempotent and slot parsers reject malformed inputs. |
 
+## 真机问题回归守卫（v0.39.1）
+
+| 范围 | 必须保持的行为 | 可执行测试 |
+| --- | --- | --- |
+| P2 奏章导航 | 区域返回全景可立即推进，控件缺失或歧义帧有界等待且保留同页防重。顶部裁切只下拉一次，排除 appendix，重核失败返回。 | `ordeal_transition_frames_preserve_region_scroll_and_globe_click_guards`、`ordeal_region_back_to_globe_immediately_opens_oc2_and_reaches_map`、`ordeal_region_rechecks_clipped_banner_once_and_never_taps_appendix` |
+| P7 运行时安装 | 缩短临时目录，盘符与 UNC 长路径保留根边界。仅 Windows 原子替换错误码 5、32、33 可重试三次，2、3、183 立即失败并报告失败条目。 | `windows_long_paths_normalize_drive_unc_and_preserve_device_namespaces`、`windows_persist_retries_only_transient_locks_on_the_same_file`、`windows_persist_publishes_the_original_bytes_when_the_lock_clears`、`runtime_staging_uses_a_short_unique_component`、`import_runtime_bundle_installs_deep_pyinstaller_paths_and_removes_staging`、`runtime_zip_publish_error_identifies_relative_entry_and_keeps_existing_directory` |
+| P4 剧情技能与快捷编排 | 从本面首个未配置回合起隔回合尝试技能。整面空白从 1T 开始，后续有指令时保留有意留空的前置回合。单面多回合时提示区分添加面和追加回合。 | `story_editor_placeholders_start_overtime_unless_the_wave_has_real_commands`、`story_skills_start_on_the_first_unconfigured_turn_of_each_wave`、`QuickCommandEditor.test.tsx` 中的 `distinguishes extra turns from adding the next wave in the quick timeline` |
+| P5、P8 国服礼装 | 2512–2532 须同时匹配图鉴号和 Atlas ID。仅补缺失的国服名与四项永久 2% 奖励，不复制日服活动或归属，官方字段各自优先。账号与选择器均支持半角 BB，三服缓存独立且安装后失效。v25 手动补丁不抬高基础包要求。 | `cn_extreme_picker_shows_four_unconditional_rewards_without_detail_files`、`cn_extreme_requires_matching_atlas_and_collection_even_without_jp_data`、`cn_extreme_catalogs_fill_only_missing_fields_and_evict_per_server`、`ChaldeaSyncPage.test.tsx` 的 `matches half-width BB in account searches while displaying the original CE name`、`optional_v25_patch_is_allowed_without_requiring_a_new_base` |
+| P8 菜单租约 | 回体复查前释放菜单，P10 退让手动章节任务。仅受控的同类菜单冲突按类型限时等待，取消和其他占用不重试。 | `typed_reservation_reports_the_owner_and_preserves_immediate_public_errors`、`story_ap_recheck_can_take_a_fresh_menu_lease_after_drive_error_or_pause`、`p10_defers_during_manual_chapter_even_between_device_leases`、`linked_menu_retries_a_transient_menu_lease_only`、`linked_menu_stops_retrying_a_persistent_menu_conflict_after_four_seconds`、`linked_menu_does_not_wait_for_battles_capture_maintenance_or_cancellation`、`linked_menu_cancellation_interrupts_an_active_wait` |
+| P8 设备绑定 | 菜单获租后、连接前复核区服、序列号和选择版本。手动推图即使无体力预留也绑定设备，切走再切回会中止旧输入，取消只作用于本轮租约。 | `menu_wait_rejects_device_switch_round_trip_or_server_change_before_connecting`、`manual_story_without_ap_reserve_rejects_device_changes_before_start_and_input`、`manual_story_reselection_synchronously_stops_only_the_bound_menu` |
+
 ## 主线剧情推进回归守卫（v0.39.0 Batch 2）
 
 | 范围 | 必须保持的行为 | 可执行测试 |

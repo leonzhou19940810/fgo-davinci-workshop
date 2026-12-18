@@ -73,6 +73,23 @@ impl DeviceOperation {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReserveError {
+    Busy(DeviceOperation),
+    Closing,
+    Capturing,
+}
+
+impl ReserveError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Busy(operation) => operation.busy_message(),
+            Self::Closing => "当前账号窗口正在关闭".into(),
+            Self::Capturing => "当前账号正在抓包，请先停止抓包".into(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct InterruptedCapture {
     pub(crate) operation: DeviceOperation,
@@ -159,18 +176,26 @@ impl DeviceOperationCoordinator {
         &self,
         operation: DeviceOperation,
     ) -> Result<DeviceOperationLease, String> {
+        self.reserve_typed(operation)
+            .map_err(ReserveError::into_message)
+    }
+
+    pub(crate) fn reserve_typed(
+        &self,
+        operation: DeviceOperation,
+    ) -> Result<DeviceOperationLease, ReserveError> {
         let mut state = self.shared.state.lock_or_recover();
         if state.closing {
-            return Err("当前账号窗口正在关闭".into());
+            return Err(ReserveError::Closing);
         }
         if state.stopping {
-            return Err(DeviceOperation::StopPacketCapture.busy_message());
+            return Err(ReserveError::Busy(DeviceOperation::StopPacketCapture));
         }
         if let Some(current) = &state.active {
-            return Err(current.operation.busy_message());
+            return Err(ReserveError::Busy(current.operation));
         }
         if state.capturing || state.interrupted_capture.is_some() {
-            return Err("当前账号正在抓包，请先停止抓包".into());
+            return Err(ReserveError::Capturing);
         }
         Ok(self.lease(&mut state, operation))
     }
@@ -425,6 +450,29 @@ mod cancellation_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_reservation_reports_the_owner_and_preserves_immediate_public_errors() {
+        let coordinator = DeviceOperationCoordinator::default();
+        let request = DeviceOperation::NavigateMenus;
+        let check = |expected: ReserveError, message: &str| {
+            assert_eq!(coordinator.reserve_typed(request).unwrap_err(), expected);
+            assert_eq!(coordinator.reserve(request).unwrap_err(), message);
+        };
+        {
+            let _lease = coordinator.reserve(request).unwrap();
+            check(ReserveError::Busy(request), "正在浏览游戏菜单，请稍后重试");
+        }
+        coordinator.shared.state.lock_or_recover().capturing = true;
+        check(ReserveError::Capturing, "当前账号正在抓包，请先停止抓包");
+        coordinator.shared.state.lock_or_recover().stopping = true;
+        check(
+            ReserveError::Busy(DeviceOperation::StopPacketCapture),
+            "抓包正在停止，请稍后重试",
+        );
+        coordinator.shared.state.lock_or_recover().closing = true;
+        check(ReserveError::Closing, "当前账号窗口正在关闭");
+    }
 
     #[test]
     fn tcp_and_emulator_aliases_compete_for_one_boot_lease_across_profiles() {

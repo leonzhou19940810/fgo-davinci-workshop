@@ -453,8 +453,8 @@ impl Runner {
             }
         }
 
-        let story_overtime = self.is_story_clear_overtime_turn();
-        if (self.config.story_auto_battle() || story_overtime) && !self.advanced_mode {
+        let overtime_offset = self.story_overtime_offset();
+        if (self.config.story_auto_battle() || overtime_offset.is_some()) && !self.advanced_mode {
             let turn_key = (
                 self.battle.current_scene_index,
                 self.battle.current_turn_index,
@@ -477,7 +477,7 @@ impl Runner {
             }
             let should_cast = self
                 .config
-                .story_cast_on_turn(self.battle.current_turn_index, story_overtime);
+                .story_cast_on_turn(self.battle.current_turn_index, overtime_offset);
             if should_cast && self.battle.story_auto_skill_turn_key != Some(turn_key) {
                 self.auto_cast_story_support_only_skills()?;
                 self.battle.story_auto_skill_turn_key = Some(turn_key);

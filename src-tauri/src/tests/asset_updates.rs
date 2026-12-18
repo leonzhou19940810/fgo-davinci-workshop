@@ -32,6 +32,24 @@ fn assets_app_manifest_allows_manual_patch_to_target_version() {
 }
 
 #[test]
+fn optional_v25_patch_is_allowed_without_requiring_a_new_base() {
+    let manifest = parse_assets_app_manifest(ASSETS_MANIFEST_JSON).unwrap();
+    assert_eq!(manifest.assets_version, 24);
+    let patch = manifest
+        .manual_import
+        .patches
+        .iter()
+        .find(|patch| patch.from == 24 && patch.to == 25)
+        .unwrap();
+    assert_eq!(patch.file, "patches/v24-to-v25.zip");
+    assert_eq!(patch.size, 5069666);
+    assert_eq!(
+        patch.sha256,
+        "a251d88cde6e5620e0d23e83b3aea0cd8f829b0bb39e5c2ad40662ab3c78c58a"
+    );
+}
+
+#[test]
 fn asset_update_plan_caps_target_to_app_configured_version() {
     let remote = build_assets_remote_manifest(
         3,

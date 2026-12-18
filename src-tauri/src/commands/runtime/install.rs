@@ -2,7 +2,8 @@
 
 use super::{
     extract_runtime_zip, runtime_executable_path, runtime_version_dir, runtime_version_path,
-    sha256_reader, RuntimeInstallResult, RuntimeManifest, RuntimeTrust, RuntimeVersionRecord,
+    sha256_reader, RuntimeFs, RuntimeInstallResult, RuntimeManifest, RuntimeTrust,
+    RuntimeVersionRecord,
 };
 use std::fs;
 use std::path::Path;
@@ -13,6 +14,7 @@ pub(crate) fn import_runtime_bundle_from_zip_path(
     runtime_root: &Path,
     platform: &str,
 ) -> Result<RuntimeInstallResult, String> {
+    let zip_path = RuntimeFs::long_path(zip_path);
     if !zip_path.is_file() {
         return Err("选择的 runtime 压缩包不存在".to_string());
     }
@@ -29,18 +31,14 @@ pub(crate) fn import_runtime_bundle_from_zip_path(
             artifact.runtime_sha256, actual_sha
         ));
     }
-    fs::create_dir_all(runtime_root).map_err(|e| format!("创建 runtime 目录失败: {e}"))?;
+    let root = RuntimeFs::long_path(runtime_root);
+    fs::create_dir_all(&root).map_err(|e| format!("创建 runtime 目录失败: {e}"))?;
     let version = artifact.runtime_version.as_str();
-    let target = runtime_version_dir(runtime_root, version);
-    let version_path = runtime_version_path(runtime_root);
-    let staging = runtime_root.join(format!(
-        ".install-runtime-{version}-{}",
-        uuid::Uuid::new_v4()
-    ));
-    if staging.exists() {
-        fs::remove_dir_all(&staging).map_err(|e| format!("清理 runtime 临时目录失败: {e}"))?;
-    }
-    fs::create_dir_all(&staging).map_err(|e| format!("创建 runtime 临时目录失败: {e}"))?;
+    let target = runtime_version_dir(&root, version);
+    let version_path = runtime_version_path(&root);
+    let staging = staging_path(&root);
+    // Exclusive creation prevents a short-name collision from deleting another install.
+    fs::create_dir(&staging).map_err(|e| format!("创建 runtime 临时目录失败: {e}"))?;
 
     let trust = extract_runtime_zip(archive, &staging)
         .and_then(|()| RuntimeTrust::measure(&staging, manifest, platform))
@@ -61,7 +59,7 @@ pub(crate) fn import_runtime_bundle_from_zip_path(
         platform: platform.to_string(),
     };
     crate::storage::write_json_atomic(&version_path, &record, "runtime 版本记录")?;
-    prune_superseded_runtime_versions(runtime_root, version);
+    prune_superseded_runtime_versions(&root, version);
 
     let exe = runtime_executable_path(runtime_root, &artifact.runtime_version);
     Ok(RuntimeInstallResult {
@@ -69,9 +67,16 @@ pub(crate) fn import_runtime_bundle_from_zip_path(
         installed_kind: "runtime".to_string(),
         installed_version: version.to_string(),
         platform: platform.to_string(),
-        install_dir: target.to_string_lossy().into_owned(),
+        install_dir: runtime_version_dir(runtime_root, version)
+            .to_string_lossy()
+            .into_owned(),
         executable_path: Some(exe.to_string_lossy().into_owned()),
     })
+}
+
+fn staging_path(root: &Path) -> std::path::PathBuf {
+    let uuid = uuid::Uuid::new_v4().simple().to_string();
+    root.join(format!(".s-{}", &uuid[..8]))
 }
 
 fn prune_superseded_runtime_versions(runtime_root: &Path, active_version: &str) {
@@ -91,4 +96,16 @@ fn prune_superseded_runtime_versions(runtime_root: &Path, active_version: &str) 
             let _ = fs::remove_dir_all(&path);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_staging_uses_a_short_unique_component() {
+    let root = Path::new("mash-cv");
+    let staging = staging_path(root);
+    let name = staging.file_name().unwrap().to_str().unwrap();
+    assert_eq!(staging.parent(), Some(root));
+    let suffix = name.strip_prefix(".s-").unwrap();
+    assert_eq!(suffix.len(), 8);
+    assert!(suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
 }

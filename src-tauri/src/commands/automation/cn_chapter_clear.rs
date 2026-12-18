@@ -350,6 +350,8 @@ struct Control {
     cancel: Arc<AtomicBool>,
     scheduler_binding: Option<(String, Arc<AtomicBool>)>,
     story_device: Option<StoryDevice>,
+    // A cancellation handle never extends ownership of the underlying lease.
+    story_navigation: Option<crate::device_operation::OperationCancellation>,
     battle: Option<Arc<BattleRunHandle>>,
     working: bool,
     generation: u64,
@@ -396,7 +398,7 @@ impl Saved {
 pub(crate) const CHAPTER_BUSY: &str = "请先继续或停止现有章节清理流程";
 pub(crate) const DEVICE_CHANGED: &str = "设备已切换，请重新读取终端体力";
 
-// A budget belongs only to this worker. Never restore its revision from disk.
+// A selection belongs only to this worker. Never restore its revision from disk.
 #[derive(Clone)]
 struct StoryDevice {
     serial: String,
@@ -404,6 +406,15 @@ struct StoryDevice {
 }
 
 impl StoryDevice {
+    fn manual(saved: &Saved, revision: u64, settings: &AdbDeviceSettings) -> Result<Self, String> {
+        let device = Self {
+            serial: saved.serial.clone().ok_or(DEVICE_CHANGED)?,
+            revision,
+        };
+        device.check(settings, saved.serial.as_deref())?;
+        Ok(device)
+    }
+
     fn check(&self, settings: &AdbDeviceSettings, actual: Option<&str>) -> Result<(), String> {
         if actual != Some(self.serial.as_str())
             || settings.selected_adb_serial.as_deref() != actual
@@ -596,10 +607,36 @@ impl Control {
 
     fn begin_bound(
         &mut self,
+        saved: Saved,
+        file: &std::path::Path,
+        dispatch: Option<&ChapterDispatch>,
+        resuming: bool,
+    ) -> Result<u64, String> {
+        let story_device = dispatch
+            .filter(|_| saved.workflow.mode == ChapterClearMode::StoryPush)
+            .map(ChapterDispatch::device)
+            .transpose()?;
+        self.begin_on_device(saved, file, dispatch, resuming, story_device)
+    }
+
+    fn begin_manual_story(
+        &mut self,
+        saved: Saved,
+        file: &std::path::Path,
+        revision: u64,
+        settings: &Mutex<AdbDeviceSettings>,
+    ) -> Result<u64, String> {
+        let device = StoryDevice::manual(&saved, revision, &settings.lock_or_recover())?;
+        self.begin_on_device(saved, file, None, false, Some(device))
+    }
+
+    fn begin_on_device(
+        &mut self,
         mut saved: Saved,
         file: &std::path::Path,
         dispatch: Option<&ChapterDispatch>,
         resuming: bool,
+        story_device: Option<StoryDevice>,
     ) -> Result<u64, String> {
         if let Some(dispatch) = dispatch {
             let push = saved.workflow.mode == ChapterClearMode::StoryPush;
@@ -630,13 +667,10 @@ impl Control {
             self.ensure_replaceable()?;
             saved.suspended = self.current.as_ref().and_then(|s| s.suspended.clone());
         }
-        let story_device = dispatch
-            .filter(|_| saved.workflow.mode == ChapterClearMode::StoryPush)
-            .map(ChapterDispatch::device)
-            .transpose()?;
         write_json_atomic(file, &Some(&saved), "章节首通流程")?;
         self.retreat_authorization = None;
         self.story_device = story_device;
+        self.story_navigation = None;
         self.scheduler_binding = dispatch.map(|d| (saved.workflow.id.clone(), d.cancel.clone()));
         self.current = Some(saved);
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -734,6 +768,41 @@ impl Control {
         Some(workflow)
     }
 
+    fn bind_story_navigation(
+        &mut self,
+        external: &Arc<AtomicBool>,
+        lease: &crate::device_operation::OperationCancellation,
+        settings: &Mutex<AdbDeviceSettings>,
+    ) -> Result<(), String> {
+        if self.working && Arc::ptr_eq(external, &self.cancel) {
+            if let Some(expected) = &self.story_device {
+                expected.check(&settings.lock_or_recover(), lease.device().as_deref())?;
+                self.story_navigation = Some(lease.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn cancel_changed_story_device(&self, settings: &Mutex<AdbDeviceSettings>) -> bool {
+        let Some(expected) = self.story_device.as_ref().filter(|_| self.working) else {
+            return false;
+        };
+        let serial = self.current.as_ref().and_then(|s| s.serial.as_deref());
+        if expected.check(&settings.lock_or_recover(), serial).is_ok() {
+            return false;
+        }
+        self.cancel.store(true, Ordering::Release);
+        // Map and reward screens also check the menu lease directly. Signal
+        // this worker's lease synchronously instead of waiting for the poller.
+        if let Some(menu) = &self.story_navigation {
+            menu.cancel();
+        }
+        if let Some(run) = &self.battle {
+            run.cancel.store(true, Ordering::Release);
+        }
+        true
+    }
+
     fn live_view(&mut self, app: &crate::ProfileApp) -> Option<ChapterClearWorkflow> {
         self.refresh_authorization(app);
         self.view()
@@ -743,7 +812,7 @@ impl Control {
 #[derive(Default)]
 pub(crate) struct ChapterClearWorkflowStore(
     Mutex<Control>,
-    // Serialize device selection with the synchronous launch of a budgeted battle.
+    // Serialize device selection with the synchronous launch of a bound story battle.
     Mutex<()>,
 );
 impl ChapterClearWorkflowStore {
@@ -756,22 +825,7 @@ impl ChapterClearWorkflowStore {
         let changed = select()?;
         // Even a manual re-selection of the same serial advances the revision.
         let mut state = self.0.lock_or_recover();
-        if state.working
-            && state.story_device.as_ref().is_some_and(|expected| {
-                let settings = app.state::<Mutex<AdbDeviceSettings>>();
-                let settings = settings.lock_or_recover();
-                expected
-                    .check(
-                        &settings,
-                        state.current.as_ref().and_then(|s| s.serial.as_deref()),
-                    )
-                    .is_err()
-            })
-        {
-            state.cancel.store(true, Ordering::Release);
-            if let Some(run) = &state.battle {
-                run.cancel.store(true, Ordering::Release);
-            }
+        if state.cancel_changed_story_device(&app.state::<Mutex<AdbDeviceSettings>>()) {
             if let Some(saved) = state.current.as_mut().filter(|s| s.workflow.stage.active()) {
                 workflow::pause(saved, DEVICE_CHANGED.into());
                 if let Err(error) = write_json_atomic(&path(app), &Some(&saved), "章节首通流程")
@@ -790,14 +844,11 @@ impl ChapterClearWorkflowStore {
         external: &Arc<AtomicBool>,
         lease: &crate::device_operation::OperationCancellation,
     ) -> Result<(), String> {
-        let state = self.0.lock_or_recover();
-        if state.working && Arc::ptr_eq(external, &state.cancel) {
-            if let Some(expected) = &state.story_device {
-                let settings = app.state::<Mutex<AdbDeviceSettings>>();
-                expected.check(&settings.lock_or_recover(), lease.device().as_deref())?;
-            }
-        }
-        Ok(())
+        self.0.lock_or_recover().bind_story_navigation(
+            external,
+            lease,
+            &app.state::<Mutex<AdbDeviceSettings>>(),
+        )
     }
 
     pub(crate) fn is_running(&self) -> bool {
@@ -1170,6 +1221,28 @@ pub(crate) async fn start_cn_story_list_workflow(
     .await
 }
 
+fn begin_story_worker(
+    app: &crate::ProfileApp,
+    saved: Saved,
+    dispatch: Option<&ChapterDispatch>,
+    revision: u64,
+) -> Result<u64, String> {
+    let store = app.state::<ChapterClearWorkflowStore>();
+    let mut state = store.0.lock_or_recover();
+    load(app, &mut state)?;
+    if let Some(dispatch) = dispatch {
+        dispatch.check(app, &saved)?;
+        state.begin_bound(saved, &path(app), Some(dispatch), false)
+    } else {
+        state.begin_manual_story(
+            saved,
+            &path(app),
+            revision,
+            &app.state::<Mutex<AdbDeviceSettings>>(),
+        )
+    }
+}
+
 pub(crate) async fn begin_story_list(
     app: crate::ProfileApp,
     config: RunConfig,
@@ -1194,6 +1267,10 @@ pub(crate) async fn begin_story_list(
             .await
             .ok_or("未确定目标 ADB 设备（可能未连接或存在多台未选定设备），请先在右上角选择设备后再开始")?,
     );
+    let revision = app
+        .state::<Mutex<AdbDeviceSettings>>()
+        .lock_or_recover()
+        .selection_revision;
     let label = chapter_name
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -1201,15 +1278,7 @@ pub(crate) async fn begin_story_list(
     let mut saved = new_story_list_saved(config, chapter_id.unwrap_or(0), label, serial);
     saved.pause_on_special_quests = pause_on_special_quests.unwrap_or(false);
     let workflow = saved.workflow.clone();
-    let generation = {
-        let store = app.state::<ChapterClearWorkflowStore>();
-        let mut state = store.0.lock_or_recover();
-        load(&app, &mut state)?;
-        if let Some(dispatch) = dispatch {
-            dispatch.check(&app, &saved)?;
-        }
-        state.begin_bound(saved, &path(&app), dispatch, false)?
-    };
+    let generation = begin_story_worker(&app, saved, dispatch, revision)?;
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
     launch(app, workflow.id.clone(), generation);
     Ok(workflow)
@@ -1257,6 +1326,10 @@ pub(crate) async fn begin_story_chapter(
             .await
             .ok_or("未确定目标 ADB 设备（可能未连接或存在多台未选定设备），请先在右上角选择设备后再开始")?,
     );
+    let revision = app
+        .state::<Mutex<AdbDeviceSettings>>()
+        .lock_or_recover()
+        .selection_revision;
     let saved = new_story_chapter_saved(
         config,
         plan,
@@ -1266,15 +1339,7 @@ pub(crate) async fn begin_story_chapter(
         &team_names,
     )?;
     let workflow = saved.workflow.clone();
-    let generation = {
-        let store = app.state::<ChapterClearWorkflowStore>();
-        let mut state = store.0.lock_or_recover();
-        load(&app, &mut state)?;
-        if let Some(dispatch) = dispatch {
-            dispatch.check(&app, &saved)?;
-        }
-        state.begin_bound(saved, &path(&app), dispatch, false)?
-    };
+    let generation = begin_story_worker(&app, saved, dispatch, revision)?;
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
     launch(app, workflow.id.clone(), generation);
     Ok(workflow)
@@ -1361,6 +1426,10 @@ pub(crate) async fn start_story_push(
             .await
             .ok_or("未确定目标 ADB 设备，请先选择设备")?,
     );
+    let revision = app
+        .state::<Mutex<AdbDeviceSettings>>()
+        .lock_or_recover()
+        .selection_revision;
     let mut saved = if chapter_id == 0 {
         new_story_list_saved(config, 0, "当前主线地图".into(), serial)
     } else {
@@ -1386,15 +1455,7 @@ pub(crate) async fn start_story_push(
     };
     saved.enable_story_push(pause_on_special_quests, budget);
     let workflow = saved.workflow.clone();
-    let generation = {
-        let store = app.state::<ChapterClearWorkflowStore>();
-        let mut state = store.0.lock_or_recover();
-        load(&app, &mut state)?;
-        if let Some(dispatch) = dispatch {
-            dispatch.check(&app, &saved)?;
-        }
-        state.begin_bound(saved, &path(&app), dispatch, false)?
-    };
+    let generation = begin_story_worker(&app, saved, dispatch, revision)?;
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
     launch(app, workflow.id.clone(), generation);
     Ok(workflow)
@@ -1484,7 +1545,7 @@ fn resume_manual(
 ) -> Result<ChapterClearWorkflow, String> {
     app.state::<DeviceOperationCoordinator>().require_idle()?;
     // HUD acquisition takes a device lease. Never hold the journal across it.
-    let (generation_before_read, stage_before_read, needs_read) = {
+    let (generation_before_read, stage_before_read, revision, needs_read) = {
         let store = app.state::<ChapterClearWorkflowStore>();
         let mut state = store.0.lock_or_recover();
         load(&app, &mut state)?;
@@ -1499,6 +1560,9 @@ fn resume_manual(
         (
             state.generation,
             saved.workflow.stage,
+            app.state::<Mutex<AdbDeviceSettings>>()
+                .lock_or_recover()
+                .selection_revision,
             saved.workflow.stage != ChapterClearStage::Completed
                 && matches!(saved.workflow.story_policy(), StoryApPolicy::NaturalAp { reserve, .. } if reserve > 0),
         )
@@ -1561,12 +1625,17 @@ fn resume_manual(
             state.retreat_authorization = None;
             return Err("请恢复原区服和设备后继续，或停止后新建清理流程".into());
         }
-        let mut story_device = None;
+        let story_device = match saved.workflow.mode {
+            ChapterClearMode::Free | ChapterClearMode::FreeQueue => None,
+            ChapterClearMode::StoryPush
+            | ChapterClearMode::StoryList
+            | ChapterClearMode::StoryChapter => {
+                let settings = app.state::<Mutex<AdbDeviceSettings>>();
+                let settings = settings.lock_or_recover();
+                Some(StoryDevice::manual(&saved, revision, &settings)?)
+            }
+        };
         if let StoryApPolicy::NaturalAp { reserve, .. } = saved.workflow.story_policy() {
-            let revision = app
-                .state::<Mutex<AdbDeviceSettings>>()
-                .lock_or_recover()
-                .selection_revision;
             let balance = hud
                 .as_ref()
                 .filter(|hud| {
@@ -1579,12 +1648,6 @@ fn resume_manual(
                 drop(state);
                 let _ = app.emit("cn-chapter-clear-workflow", &workflow);
                 return Ok(workflow);
-            }
-            if reserve > 0 {
-                story_device = Some(StoryDevice {
-                    serial: saved.serial.clone().ok_or(DEVICE_CHANGED)?,
-                    revision,
-                });
             }
         }
         // Check and consume under the same lock, before changing the paused stage.
@@ -1719,6 +1782,7 @@ fn resume_manual(
         state.current = Some(saved);
         state.scheduler_binding = None;
         state.story_device = story_device;
+        state.story_navigation = None;
         state.cancel = Arc::new(AtomicBool::new(false));
         state.working = true;
         state.generation += 1;

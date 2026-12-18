@@ -500,6 +500,50 @@ fn import_runtime_bundle_rejects_path_traversal_entries() {
 }
 
 #[test]
+fn import_runtime_bundle_installs_deep_pyinstaller_paths_and_removes_staging() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("com.xiaotongx.mash/runtime/mash-cv");
+    let zip = temp.path().join("runtime.zip");
+    let entry = format!(
+        "mash-cv-runtime/_internal/{}model.onnx",
+        "deep-package/".repeat(20)
+    );
+    let exe = format!("mash-cv-runtime/{}", runtime_exe_name());
+    let bytes = build_zip(&[(&exe, b"exe"), (&entry, b"model")]);
+    fs::write(&zip, &bytes).unwrap();
+    let manifest = build_runtime_manifest("runtime-v1", "windows-x86_64", &sha256_bytes(&bytes));
+    let result =
+        import_runtime_bundle_from_zip_path(&zip, &manifest, &root, "windows-x86_64").unwrap();
+    let installed = runtime_version_dir(&root, "runtime-v1");
+    assert_eq!(PathBuf::from(result.install_dir), installed);
+    let deep = installed.join(&entry);
+    assert!(deep.as_os_str().len() > 260);
+    assert_eq!(fs::read(RuntimeFs::long_path(&deep)).unwrap(), b"model");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+}
+
+#[test]
+fn runtime_zip_publish_error_identifies_relative_entry_and_keeps_existing_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("output");
+    let entry = "mash-cv-runtime/_internal/package/model.onnx";
+    let conflict = destination.join(entry);
+    fs::create_dir_all(&conflict).unwrap();
+    let zip = temp.path().join("runtime.zip");
+    fs::write(&zip, build_zip(&[(entry, b"model")])).unwrap();
+    let err = extract_zip_with_root(
+        fs::File::open(zip).unwrap(),
+        &destination,
+        "mash-cv-runtime",
+    )
+    .unwrap_err();
+    assert!(err.contains("替换 runtime 文件失败"), "{err}");
+    assert!(err.replace('\\', "/").contains(entry), "{err}");
+    assert!(conflict.is_dir());
+    assert_eq!(fs::read_dir(conflict.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
 fn import_runtime_bundle_installs_version_record_and_executable() {
     let tmp = tempfile::tempdir().unwrap();
     let zip_path = tmp.path().join("runtime.zip");

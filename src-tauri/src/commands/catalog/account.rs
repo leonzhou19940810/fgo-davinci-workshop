@@ -1,5 +1,6 @@
 //! Translate installed summary IDs into the capture model, never collection numbers.
 use super::data::catalog_json;
+use super::summaries::supplement;
 use crate::chaldea_account::{AccountCatalog, CardCatalogEntry, CardKind};
 use crate::Server;
 use serde::Deserialize;
@@ -15,6 +16,8 @@ struct Summary {
     name: String,
     #[serde(alias = "nameCN", default)]
     name_cn: String,
+    #[serde(rename = "name_cn")]
+    ce_name_cn: Option<String>,
     #[serde(alias = "nameJP", default)]
     name_jp: String,
     #[serde(alias = "nameCNServer", default)]
@@ -55,12 +58,17 @@ fn add(catalog: &mut AccountCatalog, rows: Vec<Summary>, server: Server, ce: boo
 pub(crate) fn account_catalog(server: Server) -> Result<AccountCatalog, String> {
     let mut catalog = AccountCatalog::default();
     add(&mut catalog, catalog_json("servants.json")?, server, false);
-    add(
-        &mut catalog,
-        catalog_json("craft_essences.json")?,
-        server,
-        true,
-    );
+    let mut ces: Vec<Summary> = catalog_json("craft_essences.json")?;
+    if server == Server::Cn {
+        for ce in &mut ces {
+            if let Some(no) = ce.collection_no.filter(|_| ce.name_cn.trim().is_empty()) {
+                if supplement(no, ce.id.into(), &mut ce.ce_name_cn, None) {
+                    ce.name_cn = ce.ce_name_cn.take().unwrap_or_default();
+                }
+            }
+        }
+    }
+    add(&mut catalog, ces, server, true);
     Ok(catalog)
 }
 

@@ -274,9 +274,36 @@ impl ChapterRoute {
         } else if view.map_spots_confirmed {
             format!("chapter-map:{}", canonical(&map.long_name))
         } else if world {
-            "ordeal-world".into()
+            match (
+                unique_label(&view.buttons, "返回"),
+                unique_label(&view.buttons, "管理室"),
+            ) {
+                (Some(_), None) => "ordeal-world:region".into(),
+                (None, Some(_)) => "ordeal-world:globe".into(),
+                // A fading or overlapping control is not evidence of a page change.
+                _ => {
+                    self.unsettled_ui_frames += 1;
+                    if self.unsettled_ui_frames >= 8 {
+                        return Err(NavError::Uncertain(
+                            "未能核对白纸化地球页面，请查看模拟器后重新定位".into(),
+                        ));
+                    }
+                    return Ok(RouteAction::Wait);
+                }
+            }
         } else if let Some(number) = archive {
             format!("archive-{number}")
+        } else if view.menu && view.header.is_empty() && view.buttons.is_empty() {
+            // When returning to CN Terminal or switching between Ordeal Call views,
+            // FGO renders the bottom-right `菜单` button ~0.3-0.6s BEFORE top-left
+            // controls and top-right headers finish sliding in. Wait without
+            // clearing `previous_click` or `recentered_banner`, and share the
+            // consecutive unsettled-frame cap with Ordeal Call control transitions.
+            self.unsettled_ui_frames += 1;
+            if self.unsettled_ui_frames >= 8 {
+                return Err(NavError::Uncertain("请从国服终端或章节地图开始定位".into()));
+            }
+            return Ok(RouteAction::Wait);
         } else {
             view.header
                 .iter()
@@ -286,6 +313,7 @@ impl ChapterRoute {
                 .collect()
         };
         if self.previous_click.as_ref() == Some(&page) {
+            self.unsettled_ui_frames = 0;
             self.unchanged += 1;
             if self.unchanged >= 8 {
                 return Err(NavError::Uncertain(
@@ -329,22 +357,6 @@ impl ChapterRoute {
                 "未能核对章节地图或地点列表，请重新定位".into(),
             ));
         }
-        // When returning to CN Terminal (or switching between maps), FGO renders
-        // the bottom-right `菜单` button ~0.3-0.6s BEFORE top-left `通知`/`返回`
-        // and top-right headers finish sliding in. Wait through that transient
-        // empty-HUD animation instead of aborting immediately on a single frame.
-        if !view.terminal
-            && !world
-            && archive.is_none()
-            && view.header.is_empty()
-            && view.buttons.is_empty()
-        {
-            self.unsettled_ui_frames += 1;
-            if self.unsettled_ui_frames < 8 {
-                return Ok(RouteAction::Wait);
-            }
-            return Err(NavError::Uncertain("请从国服终端或章节地图开始定位".into()));
-        }
         if page != self.last_page {
             self.search_states.clear();
             self.upward = false;
@@ -365,7 +377,21 @@ impl ChapterRoute {
             self.back_steps = 0;
             self.unsettled_ui_frames = 0;
             self.saw_known_page = true;
-            if let Some(hit) = banner_match(&view.banners, &map.war, &map.long_name) {
+            let is_appendix = |row: &OcrFragment| {
+                row.ocr_confidence >= 0.85
+                    && canonical(&row.text)
+                        .to_ascii_lowercase()
+                        .contains("appendix")
+            };
+            let hit = banner_match(&view.banners, &map.war, &map.long_name).filter(|hit| {
+                // An appendix caption may include the chapter suffix in the same card.
+                !world
+                    || !view.banners.iter().any(|row| {
+                        is_appendix(row)
+                            && (row.region.y + row.region.h * 0.5 - hit.tap.y).abs() <= 0.12
+                    })
+            });
+            if let Some(hit) = hit {
                 if self.skip_cleared_banner && view.terminal {
                     match evaluate_banner_clear_status(
                         &hit,
@@ -399,6 +425,18 @@ impl ChapterRoute {
             }
             if world {
                 if let Some(back) = unique_label(&view.buttons, "返回") {
+                    if !self.recentered_banner
+                        && view.banners.iter().any(|row| {
+                            is_appendix(row)
+                                || (row.ocr_confidence >= 0.85
+                                    && row.region.y <= 0.30
+                                    && canonical(&row.text) == "完成")
+                        })
+                    {
+                        // Scroll toward the list start: runtime swipes top -> bottom.
+                        self.recentered_banner = true;
+                        return Ok(RouteAction::Scroll { upward: true });
+                    }
                     self.previous_click = Some(page);
                     return Ok(RouteAction::Tap(back));
                 }

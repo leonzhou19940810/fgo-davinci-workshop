@@ -62,9 +62,14 @@ pub(crate) fn craft_essences_data() -> Result<Arc<Vec<CraftEssenceInfo>>, String
 pub(crate) fn craft_essences_for_server(
     server: Server,
 ) -> Result<Arc<Vec<CraftEssenceInfo>>, String> {
-    static CES: CatalogCache<Vec<CraftEssenceInfo>> = CatalogCache::new();
+    static JP_CES: CatalogCache<Vec<CraftEssenceInfo>> = CatalogCache::new();
+    static CN_CES: CatalogCache<Vec<CraftEssenceInfo>> = CatalogCache::new();
     static TW_CES: CatalogCache<Vec<CraftEssenceInfo>> = CatalogCache::new();
-    let cache = if server == Server::Tw { &TW_CES } else { &CES };
+    let cache = match server {
+        Server::Jp => &JP_CES,
+        Server::Cn => &CN_CES,
+        Server::Tw => &TW_CES,
+    };
     cache.get_or_try_init(|| {
         Ok(catalog_summaries()?.ces.iter()
             .filter(|ce| ce.available_in_catalog(server))
@@ -77,7 +82,11 @@ pub(crate) fn craft_essences_for_server(
                         return None;
                     }
                     let name = ce.display_name(server).to_string();
-                    let name_aliases = Vec::new();
+                    let name_aliases = if server == Server::Cn && id == 2525 && ce.id == 9311440 {
+                        vec!["英灵极点：BB".to_owned()]
+                    } else {
+                        Vec::new()
+                    };
                     let name_link = ce.name_link.clone();
                     Some(CraftEssenceInfo {
                         id,

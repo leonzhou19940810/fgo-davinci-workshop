@@ -181,6 +181,20 @@ it("discards an old profile's late sync reply and reads the new profile", async 
   await waitFor(() => expect(listeners.size).toBe(0));
 });
 
+it("matches half-width BB in account searches while displaying the original CE name", async () => {
+  const user = userEvent.setup();
+  const bb = { ...snapshot.cards[2], instanceId: "ce-bb", svtId: 9311440, name: "英灵极点：ＢＢ" };
+  renderWithTheme(<ChaldeaAccountView snapshot={{ ...snapshot, cards: [...snapshot.cards, bb] }} />);
+  await user.click(screen.getByRole("tab", { name: "概念礼装" }));
+  const search = screen.getByRole("textbox", { name: "搜索账号数据" });
+  for (const query of ["英灵极点：BB", "bb"]) {
+    await user.clear(search);
+    await user.type(search, query);
+    expect(screen.getByText("英灵极点：ＢＢ")).toBeVisible();
+    expect(screen.queryByText("迦勒底午餐时光")).not.toBeInTheDocument();
+  }
+});
+
 it("preserves owned instances and separates CE from mystic codes and unknown fields", async () => {
   const user = userEvent.setup();
   renderWithTheme(<ChaldeaAccountView snapshot={snapshot} />);

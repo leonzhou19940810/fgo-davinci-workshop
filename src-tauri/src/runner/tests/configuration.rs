@@ -458,11 +458,105 @@ fn story_push_battle_keeps_ap_recovery_evidence_across_frame_changes() {
 }
 
 #[test]
+fn story_editor_placeholders_start_overtime_unless_the_wave_has_real_commands() {
+    let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+    config.story_clear = true;
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+    let mut runner = Runner::cancel_on_detection(config, &run);
+    runner.scenes = crate::commands::projects::load_test_editor_waves();
+    assert_eq!(runner.scenes.len(), 3);
+    for wave in 0..2 {
+        runner.battle.current_scene_index = wave;
+        assert_eq!(runner.scenes[wave].turns.len(), 1);
+        assert_eq!(runner.scenes[wave].turns[0].attack_priority.len(), 3);
+        for index in 0..5 {
+            runner.battle.current_turn_index = index;
+            let offset = runner.story_overtime_offset();
+            assert_eq!(offset, Some(index));
+            assert_eq!(
+                runner.config.story_cast_on_turn(index, offset),
+                index % 2 == 0
+            );
+        }
+    }
+
+    let blank = runner.scenes[1].turns[0].clone();
+    runner.scenes[1].turns.push(blank.clone());
+    runner.battle.current_turn_index = 0;
+    assert_eq!(runner.story_overtime_offset(), Some(0));
+    runner.battle.current_scene_index = 2;
+    assert!(runner.scenes[2].turns[0].preparation_actions.is_empty());
+    assert_eq!(runner.scenes[2].turns[1].preparation_actions.len(), 1);
+    for (index, expected) in [None, None, Some(0), Some(1)].into_iter().enumerate() {
+        runner.battle.current_turn_index = index;
+        let offset = runner.story_overtime_offset();
+        assert_eq!(offset, expected);
+        assert_eq!(runner.config.story_cast_on_turn(index, offset), index == 2);
+    }
+    runner.battle.current_scene_index = 1;
+    runner.battle.current_turn_index = 0;
+    let mut priority = blank.clone();
+    priority.attack_priority[0].card = Some("buster".into());
+    let mut critical = blank.clone();
+    critical.attack_mode = AttackMode::Critical;
+    let mut advanced = blank;
+    advanced.advanced_card_strategy.avoid_adjacent_same_servant = true;
+    for configured in [priority, critical, advanced] {
+        runner.scenes[1].turns = vec![configured];
+        assert_eq!(runner.story_overtime_offset(), None);
+    }
+}
+
+#[test]
+fn story_skills_start_on_the_first_unconfigured_turn_of_each_wave() {
+    let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+    config.story_clear = true;
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+    let mut runner = Runner::cancel_on_detection(config, &run);
+    let turn = || {
+        let mut turn = normal_turn(vec![], vec![]);
+        turn.enemy_target = Some("enemy_2".into());
+        turn
+    };
+    runner.scenes = vec![
+        normal_scene("one", vec![turn()]),
+        normal_scene("two", vec![turn(), turn()]),
+        normal_scene("empty", vec![]),
+    ];
+    for (wave, expected) in [
+        (0, &[false, true, false, true][..]),
+        (1, &[false, false, true, false, true]),
+        (2, &[true, false, true]),
+        (3, &[true, false, true]),
+    ] {
+        runner.battle.current_scene_index = wave;
+        for (index, &cast) in expected.iter().enumerate() {
+            runner.battle.current_turn_index = index;
+            let offset = runner.story_overtime_offset();
+            assert_eq!(
+                runner.config.story_cast_on_turn(index, offset),
+                cast,
+                "wave {wave}, turn {index}"
+            );
+        }
+    }
+    runner.config.story_support_only = true;
+    for index in 0..4 {
+        runner.battle.current_turn_index = index;
+        assert_eq!(runner.story_overtime_offset(), None);
+        assert_eq!(
+            runner.config.story_cast_on_turn(index, None),
+            index % 2 == 0
+        );
+    }
+}
+
+#[test]
 fn story_universal_auto_keeps_team_and_support_and_uses_np_first_every_turn() {
     let mut base: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
     assert!(!base.story_universal_auto);
     assert!(base.story_auto_scenes().is_none());
-    assert!(!base.story_cast_on_turn(0, false));
+    assert!(!base.story_cast_on_turn(0, None));
     base.story_universal_auto = true;
     assert!(
         !base.story_auto_battle(),
@@ -479,7 +573,7 @@ fn story_universal_auto_keeps_team_and_support_and_uses_np_first_every_turn() {
     }];
     assert!(base.story_auto_battle());
     for turn in 0..6 {
-        assert!(base.story_cast_on_turn(turn, turn > 0));
+        assert!(base.story_cast_on_turn(turn, turn.checked_sub(1)));
     }
     let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
     let mut runner = Runner::cancel_on_detection(base, &run);

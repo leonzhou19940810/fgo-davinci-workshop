@@ -5,13 +5,16 @@ mod batch;
 #[path = "cn_ember_target.rs"]
 mod target;
 use super::{adb, input_size_for_taps, AdbDeviceSettings, Server};
-use crate::device_operation::OperationCancellation;
+use crate::device_operation::{OperationCancellation, ReserveError};
 use crate::device_operation::{DeviceOperation, DeviceOperationCoordinator, DeviceOperationLease};
 use crate::screen::{Point, SidecarClient};
 pub(crate) use batch::*;
 use std::{
     path::Path,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 pub(crate) use target::*;
@@ -272,26 +275,112 @@ pub(super) struct CnMenuSession {
     lease: DeviceOperationLease,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct MenuSelection {
+    server: Server,
+    serial: Option<String>,
+    revision: u64,
+}
+
+impl MenuSelection {
+    fn read(app: &crate::ProfileApp) -> Self {
+        let server = *app.state::<Mutex<Server>>().lock_or_recover();
+        let settings = app.state::<Mutex<AdbDeviceSettings>>();
+        let settings = settings.lock_or_recover();
+        Self {
+            server,
+            serial: settings.selected_adb_serial.clone(),
+            revision: settings.selection_revision,
+        }
+    }
+
+    fn reserve(
+        read: impl Fn() -> Self,
+        reserve: impl FnOnce() -> Result<DeviceOperationLease, String>,
+    ) -> Result<(Self, DeviceOperationLease), String> {
+        let expected = read();
+        if expected.server != Server::Cn {
+            return Err("此功能使用国服游戏菜单".into());
+        }
+        let lease = reserve()?;
+        // A -> B -> A invalidates the old request even though the serial matches.
+        if read() != expected {
+            return Err("游戏区服或设备已变化，请重新核对后继续".into());
+        }
+        Ok((expected, lease))
+    }
+}
+
+// Called only inside the blocking connector. Unlinked actions remain one-shot.
+fn reserve_menu_navigation(
+    coordinator: &DeviceOperationCoordinator,
+    external_cancel: Option<&AtomicBool>,
+) -> Result<DeviceOperationLease, String> {
+    let start = Instant::now();
+    reserve_menu_navigation_with(
+        external_cancel,
+        || coordinator.reserve_typed(DeviceOperation::NavigateMenus),
+        || start.elapsed(),
+        std::thread::sleep,
+    )
+}
+
+fn reserve_menu_navigation_with(
+    external_cancel: Option<&AtomicBool>,
+    mut reserve: impl FnMut() -> Result<DeviceOperationLease, ReserveError>,
+    now: impl Fn() -> Duration,
+    mut wait: impl FnMut(Duration),
+) -> Result<DeviceOperationLease, String> {
+    let cancelled = || external_cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+    let deadline = now() + Duration::from_secs(4);
+    loop {
+        if cancelled() {
+            return Err("操作已停止".into());
+        }
+        let busy = match reserve() {
+            Err(error @ ReserveError::Busy(DeviceOperation::NavigateMenus))
+                if external_cancel.is_some() =>
+            {
+                error
+            }
+            result => return result.map_err(ReserveError::into_message),
+        };
+        let retry_at = deadline.min(now() + Duration::from_millis(200));
+        // Match CancellationLink's cadence without increasing reserve frequency.
+        loop {
+            if cancelled() {
+                return Err("操作已停止".into());
+            }
+            let current = now();
+            if current >= deadline {
+                return Err(busy.into_message());
+            }
+            if current >= retry_at {
+                break;
+            }
+            wait((retry_at - current).min(Duration::from_millis(25)));
+        }
+    }
+}
+
 impl CnMenuSession {
     fn connect(
         app: &crate::ProfileApp,
         external_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Self, String> {
-        if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
-            return Err("此功能使用国服游戏菜单".into());
-        }
-        let serial = app
-            .state::<Mutex<AdbDeviceSettings>>()
-            .lock_or_recover()
-            .selected_adb_serial
-            .clone();
-        let lease = app
-            .state::<DeviceOperationCoordinator>()
-            .reserve(DeviceOperation::NavigateMenus)?;
+        let (selection, lease) = MenuSelection::reserve(
+            || MenuSelection::read(app),
+            || {
+                reserve_menu_navigation(
+                    &app.state::<DeviceOperationCoordinator>(),
+                    external_cancel.as_deref(),
+                )
+            },
+        )?;
         let cancel = lease.cancellation();
         let link = crate::device_operation::CancellationLink::new(external_cancel.clone(), cancel.clone());
         cancel.check()?;
-        let mut device = adb::Adb::new(app, serial);
+        let mut device = adb::Adb::new(app, selection.serial);
         device.connect_for_game()?;
         lease.bind_device(device.serial().ok_or("ADB 尚未连接")?)?;
         if let Some(external) = &external_cancel {
@@ -635,6 +724,164 @@ mod tests {
 #[cfg(test)]
 mod entry_tests {
     use super::*;
+    use std::cell::Cell;
+
+    // Run against real leases, advancing only the connector's monotonic clock.
+    fn simulate_menu_wait(
+        coordinator: &DeviceOperationCoordinator,
+        cancel: Option<&AtomicBool>,
+        attempts: &mut Vec<u64>,
+        mut on_wait: impl FnMut(u64),
+    ) -> Result<DeviceOperationLease, String> {
+        let ms = Cell::new(0);
+        reserve_menu_navigation_with(
+            cancel,
+            || {
+                attempts.push(ms.get());
+                coordinator.reserve_typed(DeviceOperation::NavigateMenus)
+            },
+            || Duration::from_millis(ms.get()),
+            |delay| {
+                assert!(delay > Duration::ZERO && delay <= Duration::from_millis(25));
+                ms.set(ms.get() + delay.as_millis() as u64);
+                on_wait(ms.get());
+            },
+        )
+    }
+
+    #[test]
+    fn linked_menu_retries_a_transient_menu_lease_only() {
+        let coordinator = DeviceOperationCoordinator::default();
+        let mut lease = Some(coordinator.reserve(DeviceOperation::NavigateMenus).unwrap());
+        let mut attempts = vec![];
+        assert!(simulate_menu_wait(&coordinator, None, &mut attempts, |_| panic!()).is_err());
+        assert_eq!(attempts, [0]);
+        attempts.clear();
+        let cancel = AtomicBool::new(false);
+        let next = simulate_menu_wait(&coordinator, Some(&cancel), &mut attempts, |ms| {
+            if ms >= 400 {
+                drop(lease.take());
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, [0, 200, 400]);
+        assert!(coordinator.require_idle().is_err());
+        drop(next);
+        assert!(coordinator.require_idle().is_ok());
+    }
+
+    #[test]
+    fn linked_menu_stops_retrying_a_persistent_menu_conflict_after_four_seconds() {
+        let coordinator = DeviceOperationCoordinator::default();
+        let _lease = coordinator.reserve(DeviceOperation::NavigateMenus).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut attempts = vec![];
+        let mut elapsed = 0;
+        let error = simulate_menu_wait(&coordinator, Some(&cancel), &mut attempts, |ms| {
+            elapsed = ms;
+        })
+        .unwrap_err();
+        assert_eq!(error, "正在浏览游戏菜单，请稍后重试");
+        assert_eq!(elapsed, 4000);
+        assert_eq!(attempts, (0..4000).step_by(200).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn linked_menu_does_not_wait_for_battles_capture_maintenance_or_cancellation() {
+        use crate::device_operation::AutomationKind;
+        let coordinator = DeviceOperationCoordinator::default();
+        let cancel = AtomicBool::new(false);
+        for operation in [
+            DeviceOperation::Automation(AutomationKind::Battle),
+            DeviceOperation::StartPacketCapture,
+            DeviceOperation::UpdateApplication,
+            DeviceOperation::ResetAdbConnection,
+        ] {
+            let _lease = coordinator.reserve(operation).unwrap();
+            let expected = coordinator
+                .reserve(DeviceOperation::NavigateMenus)
+                .unwrap_err();
+            let mut attempts = vec![];
+            let result =
+                simulate_menu_wait(&coordinator, Some(&cancel), &mut attempts, |_| panic!());
+            assert_eq!(result.unwrap_err(), expected);
+            assert_eq!(attempts, [0]);
+        }
+        cancel.store(true, Ordering::Release);
+        let mut attempts = vec![];
+        let result = simulate_menu_wait(&coordinator, Some(&cancel), &mut attempts, |_| panic!());
+        assert_eq!(result.unwrap_err(), "操作已停止");
+        assert!(attempts.is_empty());
+    }
+
+    #[test]
+    fn linked_menu_cancellation_interrupts_an_active_wait() {
+        let coordinator = DeviceOperationCoordinator::default();
+        let _lease = coordinator.reserve(DeviceOperation::NavigateMenus).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut attempts = vec![];
+        let result = simulate_menu_wait(&coordinator, Some(&cancel), &mut attempts, |ms| {
+            assert!(ms <= 50);
+            if ms == 50 {
+                cancel.store(true, Ordering::Release);
+            }
+        });
+        assert_eq!(result.unwrap_err(), "操作已停止");
+        assert_eq!(attempts, [0]);
+    }
+
+    #[test]
+    fn menu_wait_rejects_device_switch_round_trip_or_server_change_before_connecting() {
+        for (server, serial, revision) in [
+            (Server::Cn, "B", 8),
+            (Server::Cn, "A", 9),
+            (Server::Jp, "A", 7),
+            (Server::Cn, "A", 7),
+        ] {
+            let coordinator = DeviceOperationCoordinator::default();
+            let mut lease = Some(coordinator.reserve(DeviceOperation::NavigateMenus).unwrap());
+            let cancel = AtomicBool::new(false);
+            let selected = Cell::new((Server::Cn, "A", 7));
+            let mut attempts = vec![];
+            let result = MenuSelection::reserve(
+                || {
+                    let (server, serial, revision) = selected.get();
+                    MenuSelection {
+                        server,
+                        serial: Some(serial.into()),
+                        revision,
+                    }
+                },
+                || {
+                    simulate_menu_wait(&coordinator, Some(&cancel), &mut attempts, |ms| {
+                        if ms == 100 && revision != 7 {
+                            selected.set((Server::Cn, "B", 8));
+                        }
+                        if ms == 300 {
+                            selected.set((server, serial, revision));
+                        }
+                        if ms == 400 {
+                            drop(lease.take());
+                        }
+                    })
+                },
+            );
+            assert_eq!(attempts, [0, 200, 400]);
+            assert_eq!(coordinator.game_generation(), 2);
+            if (server, serial, revision) == (Server::Cn, "A", 7) {
+                let (_, owned) = result.unwrap();
+                assert!(coordinator.require_idle().is_err());
+                drop(owned);
+            } else {
+                assert_eq!(
+                    result.unwrap_err(),
+                    "游戏区服或设备已变化，请重新核对后继续"
+                );
+            }
+            coordinator.require_idle().unwrap();
+        }
+    }
+
     fn page(keys: &[(&str, &str)], target: Destination) -> Option<Page> {
         resolve_page(target, &mut |screen, key| {
             Ok(keys

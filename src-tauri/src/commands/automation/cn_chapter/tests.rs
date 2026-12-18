@@ -482,6 +482,196 @@ fn recorded_main_record_one_opens_third_singularity() {
     assert!(first.y > remnants.y);
 }
 
+fn oc2_target() -> ChapterMap {
+    ChapterMap {
+        war: "奏章Ⅱ".into(),
+        long_name: "奏章Ⅱ 不可逆废弃孔 伊底".into(),
+        ..target_map()
+    }
+}
+
+#[test]
+fn ordeal_region_back_to_globe_immediately_opens_oc2_and_reaches_map() {
+    let map = oc2_target();
+    let mut route = ChapterRoute::default();
+    let mut egypt = observation("Ordeal Call", "返回", &["平面之月"], false);
+    egypt.buttons[0].region.x = 0.01;
+    let globe = observation("Ordeal Call", "管理室", &["不可逆废弃孔"], false);
+    let mut japan = observation("Ordeal Call", "返回", &["伊底"], false);
+    japan.buttons[0].region.x = 0.01;
+    assert!(matches!(route.next(&egypt, &map, &[]).unwrap(), RouteAction::Tap(p) if p.x < 0.15));
+    assert!(matches!(
+        route.next(&egypt, &map, &[]).unwrap(),
+        RouteAction::Wait
+    ));
+    for frame in [&globe, &japan] {
+        assert!(matches!(route.next(frame, &map, &[]).unwrap(), RouteAction::Tap(p) if p.x >= 0.5));
+    }
+    let arrived = observation("奏章Ⅱ 不可逆废弃孔 伊底", "返回", &[], false);
+    assert!(matches!(
+        route.next(&arrived, &map, &[]).unwrap(),
+        RouteAction::Arrived
+    ));
+}
+
+#[test]
+fn ordeal_transition_frames_preserve_region_scroll_and_globe_click_guards() {
+    let map = oc2_target();
+    let mut region = observation("Ordeal Call", "返回", &["appendix"], false);
+    region.buttons[0].region.x = 0.01;
+    let globe = observation("Ordeal Call", "管理室", &["不可逆废弃孔"], false);
+    for buttons in [vec![], vec![fragment("返回"), fragment("管理室")]] {
+        let mut transition = observation("Ordeal Call", "", &["不可逆废弃孔"], false);
+        transition.buttons = buttons;
+        let mut route = ChapterRoute::default();
+        assert!(matches!(
+            route.next(&region, &map, &[]).unwrap(),
+            RouteAction::Scroll { upward: true }
+        ));
+        assert!(matches!(
+            route.next(&transition, &map, &[]).unwrap(),
+            RouteAction::Wait
+        ));
+        assert!(
+            matches!(route.next(&region, &map, &[]).unwrap(), RouteAction::Tap(p) if p.x < 0.15)
+        );
+        assert!(matches!(
+            route.next(&globe, &map, &[]).unwrap(),
+            RouteAction::Tap(_)
+        ));
+        assert!(matches!(
+            route.next(&transition, &map, &[]).unwrap(),
+            RouteAction::Wait
+        ));
+        assert!(matches!(
+            route.next(&globe, &map, &[]).unwrap(),
+            RouteAction::Wait
+        ));
+        for _ in 0..7 {
+            assert!(matches!(
+                route.next(&transition, &map, &[]).unwrap(),
+                RouteAction::Wait
+            ));
+        }
+        assert!(matches!(
+            route.next_typed(&transition, &map, &[]),
+            Err(NavError::Uncertain(_))
+        ));
+    }
+}
+
+#[test]
+fn ordeal_empty_hud_frames_preserve_click_and_recenter_guards_and_share_wait_cap() {
+    let map = oc2_target();
+    let mut region = observation("Ordeal Call", "返回", &["appendix"], false);
+    region.buttons[0].region.x = 0.01;
+    let globe = observation("Ordeal Call", "管理室", &["不可逆废弃孔"], false);
+    let empty_hud = MenuObservation {
+        header: vec![],
+        buttons: vec![],
+        banners: vec![],
+        menu: true,
+        terminal: false,
+        map_spots_confirmed: false,
+        terminal_badges: None,
+    };
+    let mut missing_control = observation("Ordeal Call", "", &["不可逆废弃孔"], false);
+    missing_control.buttons.clear();
+
+    // Region scroll -> empty HUD -> region must NOT scroll a second time; taps 返回 once.
+    // Region tap 返回 -> empty HUD -> region must wait instead of double-tapping 返回.
+    let mut route = ChapterRoute::default();
+    assert!(matches!(
+        route.next(&region, &map, &[]).unwrap(),
+        RouteAction::Scroll { upward: true }
+    ));
+    assert!(matches!(
+        route.next(&empty_hud, &map, &[]).unwrap(),
+        RouteAction::Wait
+    ));
+    assert!(
+        matches!(route.next(&region, &map, &[]).unwrap(), RouteAction::Tap(p) if p.x < 0.15)
+    );
+    assert!(matches!(
+        route.next(&empty_hud, &map, &[]).unwrap(),
+        RouteAction::Wait
+    ));
+    assert!(matches!(
+        route.next(&region, &map, &[]).unwrap(),
+        RouteAction::Wait
+    ));
+
+    // Globe tap target -> empty HUD -> globe must wait instead of double-tapping target.
+    assert!(matches!(
+        route.next(&globe, &map, &[]).unwrap(),
+        RouteAction::Tap(_)
+    ));
+    assert!(matches!(
+        route.next(&empty_hud, &map, &[]).unwrap(),
+        RouteAction::Wait
+    ));
+    assert!(matches!(
+        route.next(&globe, &map, &[]).unwrap(),
+        RouteAction::Wait
+    ));
+
+    // Alternating Ordeal Call missing-control frames and empty-HUD frames share one
+    // 8-frame cap and fail closed on the 8th consecutive unsettled frame.
+    let alternating = [&missing_control, &empty_hud];
+    for i in 0..7 {
+        assert!(matches!(
+            route.next_typed(alternating[i % 2], &map, &[]),
+            Ok(RouteAction::Wait)
+        ));
+    }
+    assert!(matches!(
+        route.next_typed(alternating[7 % 2], &map, &[]),
+        Err(NavError::Uncertain(_))
+    ));
+}
+
+#[test]
+fn ordeal_region_rechecks_clipped_banner_once_and_never_taps_appendix() {
+    let map = oc2_target();
+    for labels in [
+        vec!["-完成-", "appendix"],
+        vec!["完成"],
+        vec!["Appendix 伊底"],
+    ] {
+        let mut route = ChapterRoute::default();
+        let mut clipped = observation("Ordeal Call", "返回", &labels, false);
+        clipped.buttons[0].region.x = 0.01;
+        clipped.banners[0].region.y = 0.15;
+        assert!(matches!(
+            route.next(&clipped, &map, &[]).unwrap(),
+            RouteAction::Scroll { upward: true }
+        ));
+        assert!(
+            matches!(route.next(&clipped, &map, &[]).unwrap(), RouteAction::Tap(p) if p.x < 0.15)
+        );
+        assert!(matches!(
+            route.next(&clipped, &map, &[]).unwrap(),
+            RouteAction::Wait
+        ));
+
+        let globe = observation("Ordeal Call", "管理室", &["不可逆废弃孔"], false);
+        assert!(matches!(
+            route.next(&globe, &map, &[]).unwrap(),
+            RouteAction::Tap(_)
+        ));
+        assert!(matches!(
+            route.next(&clipped, &map, &[]).unwrap(),
+            RouteAction::Scroll { upward: true }
+        ));
+        let mut visible = observation("Ordeal Call", "返回", &["不可逆废弃孔", "appendix"], false);
+        visible.buttons[0].region.x = 0.01;
+        visible.banners[1].region.y = 0.6;
+        assert!(
+            matches!(route.next(&visible, &map, &[]).unwrap(), RouteAction::Tap(p) if p.x >= 0.5 && p.y < 0.4)
+        );
+    }
+}
+
 #[test]
 fn navigates_from_another_chapter_through_terminal_and_world_map() {
     let map = target_map();
@@ -1079,7 +1269,7 @@ fn bright_background_washed_header_still_confirms_map_in_listing_route_and_pan()
 fn chapter_route_arrives_on_bright_map_even_with_partial_ordeal_call_header() {
     let map = oc3_sample_map();
     let mut route = ChapterRoute::default();
-    // First tap OC3 from Ordeal Call World Map (`previous_click = Some("ordeal-world")`).
+    // First tap OC3 from Ordeal Call World Map (`previous_click = Some("ordeal-world:region")`).
     let world_view = observation("Ordeal Call", "返回", &["新灵长后继战"], false);
     assert!(matches!(
         route.next(&world_view, &map, &[]).unwrap(),

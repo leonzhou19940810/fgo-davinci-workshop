@@ -581,6 +581,112 @@ mod tests {
     use super::*;
 
     #[test]
+    fn manual_story_without_ap_reserve_rejects_device_changes_before_start_and_input() {
+        use super::super::super::{workflow, Control, DEVICE_CHANGED};
+        let project =
+            crate::commands::projects::new_project("主线".into(), false, Default::default());
+        let mut saved = workflow::new_story_list_saved(
+            RunConfig::from_project(&project),
+            0,
+            "当前主线地图".into(),
+            Some("A".into()),
+        );
+        saved.enable_story_push(None, None);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("chapter.json");
+        let settings = Mutex::new(AdbDeviceSettings {
+            selected_adb_serial: Some("A".into()),
+            selection_revision: 7,
+            ..Default::default()
+        });
+        let mut control = Control::default();
+        control
+            .begin_manual_story(saved.clone(), &file, 7, &settings)
+            .unwrap();
+        assert!(control.working && control.bound_scheduler().is_none());
+        let expected = control.story_device.as_ref().unwrap();
+        let lease = crate::device_operation::OperationCancellation::default();
+        lease.bind_device("A").unwrap();
+        let mut taps = 0;
+        submit_on_story_device(expected, &settings, &lease, || {
+            taps += 1;
+            Ok(())
+        })
+        .unwrap();
+        for (serial, revision) in [("B", 8), ("A", 9)] {
+            {
+                let mut settings = settings.lock_or_recover();
+                settings.selected_adb_serial = Some(serial.into());
+                settings.selection_revision = revision;
+            }
+            let result = submit_on_story_device(expected, &settings, &lease, || {
+                taps += 1;
+                Ok(())
+            });
+            assert_eq!(result.unwrap_err(), DEVICE_CHANGED);
+            assert_eq!(taps, 1);
+            let mut pending = Control::default();
+            assert_eq!(
+                pending
+                    .begin_manual_story(saved.clone(), &file, 7, &settings)
+                    .unwrap_err(),
+                DEVICE_CHANGED
+            );
+            assert!(!pending.working);
+        }
+        // An explicit new manual run can pin the newly confirmed selection.
+        assert!(StoryDevice::manual(&saved, 9, &settings.lock_or_recover()).is_ok());
+    }
+
+    #[test]
+    fn manual_story_reselection_synchronously_stops_only_the_bound_menu() {
+        use super::super::super::{workflow, Control};
+        let project =
+            crate::commands::projects::new_project("主线".into(), false, Default::default());
+        let saved = workflow::new_story_list_saved(
+            RunConfig::from_project(&project),
+            0,
+            "主线".into(),
+            Some("A".into()),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Mutex::new(AdbDeviceSettings {
+            selected_adb_serial: Some("A".into()),
+            selection_revision: 7,
+            ..Default::default()
+        });
+        let mut control = Control::default();
+        control
+            .begin_manual_story(saved, &dir.path().join("story.json"), 7, &settings)
+            .unwrap();
+        let chapter = control.cancel.clone();
+        let coordinator = DeviceOperationCoordinator::default();
+        let reserve = || {
+            coordinator
+                .reserve(crate::device_operation::DeviceOperation::NavigateMenus)
+                .unwrap()
+        };
+        let first = reserve();
+        first.bind_device("A").unwrap();
+        let menu = first.cancellation();
+        control
+            .bind_story_navigation(&chapter, &menu, &settings)
+            .unwrap();
+        assert!(!control.cancel_changed_story_device(&settings));
+        assert!(!menu.is_cancelled());
+        settings.lock_or_recover().selection_revision = 9;
+        assert!(control.cancel_changed_story_device(&settings));
+        assert!(chapter.load(Ordering::Acquire) && menu.is_cancelled());
+        drop(first);
+        let unrelated = reserve();
+        control
+            .bind_story_navigation(&Arc::default(), &unrelated.cancellation(), &settings)
+            .unwrap();
+        assert!(control.cancel_changed_story_device(&settings));
+        assert!(!unrelated.cancellation().is_cancelled());
+    }
+
+    #[test]
     fn dispatched_story_checks_budget_lease_and_selection_at_submission() {
         use super::super::super::{workflow, ChapterDispatch, Control, DEVICE_CHANGED};
         let project =

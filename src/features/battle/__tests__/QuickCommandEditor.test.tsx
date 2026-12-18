@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { invoke } from "@tauri-apps/api/core";
+import { Theme } from "@radix-ui/themes";
 import { commandEditorDevBridge } from "../../../commandEditorDevMock";
 import { renderWithTheme } from "../../../test/renderWithTheme";
 import { CommandEditor } from "../CommandEditor";
@@ -17,15 +18,21 @@ const turn = (id: string): BattleTurn => ({
   criticalStrategy: { memberPriority: [], chainPriority: ["arts", "mighty", "buster", "quick"] },
 });
 
-function setup() {
-  let saved: BattleScene[] = [{ id: "wave-1", turns: [turn("first")] }, { id: "wave-2", turns: [turn("second"), turn("third")] }];
+function setup(initial?: BattleScene[]) {
+  let saved: BattleScene[] = initial ?? [{ id: "wave-1", turns: [turn("first")] }, { id: "wave-2", turns: [turn("second"), turn("third")] }];
   const bridge = commandEditorDevBridge(async (command, args) => {
     if (command === "load_battle_scenes") return structuredClone(saved);
     if (command === "save_battle_scenes") { saved = structuredClone(args.scenes as BattleScene[]); return null; }
     return [];
   });
   vi.mocked(invoke).mockImplementation(((command: string, args: Record<string, unknown>) => bridge(command, args ?? {})) as typeof invoke);
-  return { read: () => saved, render: () => renderWithTheme(<CommandEditor projectId="quick-test" partyLineup={servants} />) };
+  return {
+    read: () => saved,
+    render: (appearance: "light" | "dark" = "light") => renderWithTheme(
+      <CommandEditor projectId="quick-test" partyLineup={servants} />,
+      appearance === "dark" ? { wrapper: ({ children }) => <Theme appearance="dark">{children}</Theme> } : undefined,
+    ),
+  };
 }
 
 describe("quick command editor", () => {
@@ -86,6 +93,22 @@ describe("quick command editor", () => {
     expect(screen.getByRole("button", { name: "取消从者2宝具" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("button", { name: "添加从者1宝具" })).toHaveAttribute("aria-pressed", "false");
     expect(state.read()).toEqual(stored);
+  });
+
+  it.each(["light", "dark"] as const)("distinguishes extra turns from adding the next wave in the quick timeline (%s)", async appearance => {
+    const state = setup([{ id: "wave-1", turns: [turn("first")] }]);
+    state.render(appearance);
+    const user = userEvent.setup();
+    const timeline = within(await screen.findByRole("complementary", { name: "战斗时间线" }));
+    expect(timeline.queryByRole("note")).toBeNull();
+    await user.click(timeline.getByRole("button", { name: "本面加一回合" }));
+    expect(await timeline.findByRole("note")).toHaveTextContent(
+      "当前 2 个回合都在「第 1 面」内（用于同一面打多回合）；若清完第 1 面进入第 2/3 面，请点「添加下一面」配置后续面。",
+    );
+    await user.click(timeline.getByRole("button", { name: "添加下一面" }));
+    expect(await timeline.findByRole("button", { name: "第 2 面 · 1T" })).toHaveAttribute("aria-pressed", "true");
+    expect(timeline.queryByRole("note")).toBeNull();
+    expect(state.read().map(scene => scene.turns.length)).toEqual([2, 1]);
   });
 
   it("allows more than five turns and direct navigation across multiple waves", async () => {

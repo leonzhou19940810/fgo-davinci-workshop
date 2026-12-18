@@ -1366,9 +1366,19 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                     }
                 }
                 SchedulerDecision::RunNow { task_id, manual } => {
-                    // Wait politely if a manual device operation (e.g. Chaldea sync) is running.
-                    if let Err(busy_msg) = app.state::<DeviceOperationCoordinator>().require_idle()
-                    {
+                    // A manual chapter can be between leases while handing off a battle.
+                    // Yield before marking P10 running or consuming a manual request.
+                    let defer_hud = snapshot.tasks.iter().any(|task| {
+                        task.id == task_id && task.kind == ScheduledTaskKind::TerminalHudCheck
+                    }) && app
+                        .state::<ChapterClearWorkflowStore>()
+                        .should_defer_terminal_check(&cancel);
+                    let ready = if defer_hud {
+                        Err("章节清理正在运行".to_string())
+                    } else {
+                        app.state::<DeviceOperationCoordinator>().require_idle()
+                    };
+                    if let Err(busy_msg) = ready {
                         {
                             let store = app.state::<SchedulerStore>();
                             let mut ctrl = store.0.lock_or_recover();

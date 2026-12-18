@@ -1,6 +1,6 @@
 //! Translate installed regional catalog fields into the planner's small rule vocabulary.
 use super::data::{catalog_json, CatalogCache};
-use super::summaries::{ce_display_name, Bonus, RegionBonuses};
+use super::summaries::{ce_display_name, supplement, Bonus, RegionBonuses};
 use crate::bond_team_autofill::rules::{Effect, Equipment};
 use crate::Server;
 use serde::Deserialize;
@@ -168,7 +168,15 @@ pub(crate) fn planner_catalog() -> Result<Arc<PlannerCatalog>, String> {
     static CACHE: CatalogCache<PlannerCatalog> = CatalogCache::new();
     CACHE.get_or_try_init(|| {
         let servants: Vec<PlannerServant> = catalog_json("servants.json")?;
-        let ces: Vec<PlannerCe> = catalog_json("craft_essences.json")?;
+        let mut ces: Vec<PlannerCe> = catalog_json("craft_essences.json")?;
+        for ce in &mut ces {
+            supplement(
+                ce.collection_no,
+                ce.id,
+                &mut ce.name_cn,
+                Some(&mut ce.regions),
+            );
+        }
         Ok(PlannerCatalog {
             servants: servants
                 .into_iter()

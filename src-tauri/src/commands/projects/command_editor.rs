@@ -269,6 +269,24 @@ pub(crate) fn mutate_command_editor(
 }
 
 #[cfg(test)]
+pub(crate) fn load_test_editor_waves() -> Vec<BattleScene> {
+    let root = tempfile::tempdir().unwrap();
+    let scenes = normalize_documents(vec![json!({"id":"legacy","turns":[]})], false).unwrap();
+    use CommandEditorMutation::{AddTurn, AddWave, UpdateTurn};
+    let blank = mutate_document(scenes, false, AddWave, 0, 0).unwrap();
+    let third = mutate_document(blank.scenes, false, AddWave, 1, 0).unwrap();
+    let added = mutate_document(third.scenes, false, AddTurn, 2, 0).unwrap();
+    let mut turn = added.scenes[2]["turns"][1].clone();
+    turn["preparationActions"] = json!([{
+        "type":"servant", "id":"skill", "servant":"servant_1", "skill":"skill_1"
+    }]);
+    let edited = mutate_document(added.scenes, false, UpdateTurn { turn }, 2, 1).unwrap();
+    let path = crate::paths::project_battle_scenes_path_in_root(root.path(), "test");
+    write_json_atomic(&path, &edited.scenes, "指令配置").unwrap();
+    load_battle_scenes_from_root(root.path(), "test").unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

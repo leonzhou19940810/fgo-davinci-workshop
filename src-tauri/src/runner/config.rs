@@ -847,11 +847,12 @@ impl RunConfig {
         self.story_auto_battle().then(story_support_only_scenes)
     }
 
-    pub(crate) fn story_cast_on_turn(&self, turn: usize, overtime: bool) -> bool {
+    pub(crate) fn story_cast_on_turn(&self, turn: usize, overtime_offset: Option<usize>) -> bool {
         if self.story_support_only {
             turn % 2 == 0
         } else {
-            (self.story_clear && self.story_universal_auto) || (overtime && turn % 2 == 1)
+            (self.story_clear && self.story_universal_auto)
+                || overtime_offset.is_some_and(|offset| offset % 2 == 0)
         }
     }
 }

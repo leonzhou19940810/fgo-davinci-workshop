@@ -143,6 +143,43 @@ fn missing_or_malformed_server_detail_keeps_summary_and_marks_unknown_conditions
 }
 
 #[test]
+fn cn_extreme_picker_shows_four_unconditional_rewards_without_detail_files() {
+    use crate::commands::catalog::summaries::{supplement, CraftEssenceSummary};
+    let mut ce: CraftEssenceSummary = serde_json::from_value(json!({
+        "id": 9311310, "collectionNo": 2512, "name": "JP", "rarity": 4,
+        "flag": "svtEquipCampaign", "regions": {"CN": null, "JP": {
+            "bondEquipOwner": 123, "eventBonuses": [{"eventId": 42}]
+        }}
+    }))
+    .unwrap();
+    supplement(
+        ce.collection_no,
+        ce.id,
+        &mut ce.name_cn,
+        Some(&mut ce.regions),
+    );
+    let source = Source {
+        ces: None,
+        icons: None,
+        summaries: None,
+        version: Some(24),
+    };
+    let summaries = CatalogSummaries {
+        ces: vec![ce],
+        events: serde_json::from_value(json!({"events": []})).unwrap(),
+        items: serde_json::from_value(json!({"items": []})).unwrap(),
+    };
+    let index = PickerIndex::from_summaries(&source, Server::Cn, 100, &summaries).unwrap();
+    let data = index.picker_data(100, false, None);
+    assert_eq!(index.bonuses[&2512].owner, None);
+    assert_eq!(
+        texts(&data, 2512),
+        ["牵绊2%", "量子2%", "御主经验2%", "魔术礼装经验2%"]
+    );
+    assert_eq!(data.bonus_details[&2512][0].bond_percent, 2.0);
+}
+
+#[test]
 fn installed_catalog_fixtures_supply_lists_and_bonuses_without_details() {
     let source = Source {
         ces: None,

@@ -6,9 +6,15 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[path = "cn_ce_supplement.rs"]
+mod cn_ce_supplement;
+pub(super) use cn_ce_supplement::supplement;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct CraftEssenceSummary {
+    #[serde(default)]
+    pub id: u64,
     pub collection_no: u32,
     #[serde(rename = "collectionNoTW")]
     pub collection_no_tw: Option<u32>,
@@ -113,8 +119,17 @@ pub(super) struct CatalogSummaries {
 pub(super) fn catalog_summaries() -> Result<Arc<CatalogSummaries>, String> {
     static SUMMARIES: CatalogCache<CatalogSummaries> = CatalogCache::new();
     SUMMARIES.get_or_try_init(|| {
+        let mut ces: Vec<CraftEssenceSummary> = catalog_json("craft_essences.json")?;
+        for ce in &mut ces {
+            supplement(
+                ce.collection_no,
+                ce.id,
+                &mut ce.name_cn,
+                Some(&mut ce.regions),
+            );
+        }
         Ok(CatalogSummaries {
-            ces: catalog_json("craft_essences.json")?,
+            ces,
             events: catalog_json("events.json")?,
             items: catalog_json("event_items.json")?,
         })

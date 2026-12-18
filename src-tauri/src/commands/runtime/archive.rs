@@ -8,8 +8,12 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use zip::ZipArchive;
 
+/// Platform-specific path and publication operations live in platform/filesystem.rs.
+pub(crate) struct RuntimeFs;
+
 pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file = fs::File::open(path).map_err(|e| format!("无法打开 runtime 压缩包: {e}"))?;
+    let mut file = fs::File::open(RuntimeFs::long_path(path))
+        .map_err(|e| format!("无法打开 runtime 压缩包: {e}"))?;
     sha256_reader(&mut file)
 }
 
@@ -60,25 +64,27 @@ pub(crate) fn extract_zip_with_root(
             return Err(format!("runtime zip 必须以 {root}/ 作为根目录"));
         }
 
-        let output = destination.join(relative);
+        let output = RuntimeFs::long_path(&destination.join(&relative));
+        let error =
+            |action: &str, e: io::Error| format!("{action}失败（{}）: {e}", relative.display());
         if entry.name_raw().ends_with(b"/") {
-            fs::create_dir_all(&output).map_err(|e| format!("创建 runtime 目录失败: {e}"))?;
+            fs::create_dir_all(&output).map_err(|e| error("创建 runtime 目录", e))?;
             continue;
         }
         if let Some(parent) = output.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建 runtime 目录失败: {e}"))?;
+            fs::create_dir_all(parent).map_err(|e| error("创建 runtime 目录", e))?;
         }
         if zip_entry_is_unix_symlink(&entry) {
-            extract_zip_symlink(&mut entry, &output, destination)?;
+            extract_zip_symlink(&mut entry, &output, &RuntimeFs::long_path(destination))
+                .map_err(|e| format!("{e}（{}）", relative.display()))?;
             continue;
         }
-        let mut out = crate::storage::staged_output(&output)
-            .map_err(|e| format!("写入 runtime 文件失败: {e}"))?;
-        io::copy(&mut entry, &mut out).map_err(|e| format!("解压 runtime 文件失败: {e}"))?;
-        out.flush()
-            .map_err(|e| format!("写入 runtime 文件失败: {e}"))?;
-        out.persist(&output)
-            .map_err(|e| format!("替换 runtime 文件失败: {e}"))?;
+        let mut out =
+            crate::storage::staged_output(&output).map_err(|e| error("写入 runtime 文件", e))?;
+        io::copy(&mut entry, &mut out).map_err(|e| error("解压 runtime 文件", e))?;
+        out.flush().map_err(|e| error("写入 runtime 文件", e))?;
+        RuntimeFs::persist(out, |out| out.persist(&output))
+            .map_err(|e| error("替换 runtime 文件", e))?;
     }
 
     Ok(())
@@ -86,7 +92,7 @@ pub(crate) fn extract_zip_with_root(
 
 pub(crate) fn extract_runtime_zip(file: fs::File, destination: &Path) -> Result<(), String> {
     extract_zip_with_root(file, destination, runtime_bundle_root())?;
-    let exe = destination
+    let exe = RuntimeFs::long_path(destination)
         .join(runtime_bundle_root())
         .join(runtime_exe_name());
     if !exe.is_file() {

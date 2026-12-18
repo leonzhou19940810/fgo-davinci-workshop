@@ -33,7 +33,10 @@ use crate::server::Server;
 use crate::storage::write_json_atomic;
 use crate::sync_util::MutexExt;
 use std::path::Path;
-use std::sync::{atomic::Ordering, Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
 
 mod retreat;
@@ -95,15 +98,14 @@ impl DevicePort {
             .as_ref()
             .filter(|w| w.workflow.id == self.id)
             .ok_or("章节清理已变化")?;
-        if *self.app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn
-            || self
-                .app
-                .state::<Mutex<AdbDeviceSettings>>()
-                .lock_or_recover()
-                .selected_adb_serial
-                != saved.serial
-        {
+        let server = *self.app.state::<Mutex<Server>>().lock_or_recover();
+        let settings = self.app.state::<Mutex<AdbDeviceSettings>>();
+        let settings = settings.lock_or_recover();
+        if server != Server::Cn || settings.selected_adb_serial != saved.serial {
             return Err("游戏区服或设备已变化，请重新核对后继续".into());
+        }
+        if let Some(expected) = &state.story_device {
+            expected.check(&settings, saved.serial.as_deref())?;
         }
         Ok(saved.clone())
     }
@@ -570,6 +572,35 @@ fn find_point(
     Ok(m.found.then_some(Point::new(m.x, m.y)))
 }
 
+impl ChapterClearWorkflowStore {
+    pub(crate) fn should_defer_terminal_check(&self, scheduler: &Arc<AtomicBool>) -> bool {
+        let state = self.0.lock_or_recover();
+        state.working
+            && !state
+                .bound_scheduler()
+                .is_some_and(|owner| Arc::ptr_eq(owner, scheduler))
+    }
+}
+
+pub(super) fn prepare_story_ap_recheck(
+    port: &mut impl Port,
+    mode: ChapterClearMode,
+    failed: bool,
+) -> Option<Saved> {
+    // check_ap_recovery opens a fresh linked session, even on a failed drive.
+    port.release_navigation();
+    if mode != ChapterClearMode::StoryPush {
+        return None;
+    }
+    let saved = port.read().ok()?;
+    let recheck = failed
+        || matches!(
+            saved.workflow.stage,
+            super::ChapterClearStage::Paused | super::ChapterClearStage::WaitingAp
+        );
+    (recheck && !saved.workflow.awaiting_manual_confirmation).then_some(saved)
+}
+
 pub(super) fn launch(app: crate::ProfileApp, id: String, generation: u64) {
     launch_manual(app, id, generation, None);
 }
@@ -619,21 +650,11 @@ pub(super) fn launch_manual(
             }
         };
         let mut result = result;
-        if mode == ChapterClearMode::StoryPush {
-            if let Ok(mut saved) = port.checked() {
-                let recheck = result.is_err()
-                    || matches!(
-                        saved.workflow.stage,
-                        super::ChapterClearStage::Paused | super::ChapterClearStage::WaitingAp
-                    );
-                if recheck
-                    && !saved.workflow.awaiting_manual_confirmation
-                    && (port.check_ap_recovery().await.unwrap_or(false) || port.battle_ap_recovery)
-                {
-                    saved.attempt_id = None;
-                    saved.wait_for_ap(None);
-                    result = Port::save(&mut port, saved);
-                }
+        if let Some(mut saved) = prepare_story_ap_recheck(&mut port, mode, result.is_err()) {
+            if port.check_ap_recovery().await.unwrap_or(false) || port.battle_ap_recovery {
+                saved.attempt_id = None;
+                saved.wait_for_ap(None);
+                result = Port::save(&mut port, saved);
             }
         }
         drop(port);

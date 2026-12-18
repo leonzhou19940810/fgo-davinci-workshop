@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { AlertDialog, Button, Flex, IconButton } from "@radix-ui/themes";
+import { AlertDialog, Button, Flex, IconButton, Text } from "@radix-ui/themes";
 import { ChevronLeftIcon, ChevronRightIcon, CopyIcon, PlusIcon, TrashIcon } from "@radix-ui/react-icons";
 import { SectionRailIcon } from "../../components/common/SectionRailIcon";
 import { TurnHelpTooltip } from "../../components/common/TurnHelpTooltip";
@@ -63,6 +63,10 @@ export function CommandWorkspace({ quickMode = false, onQuickModeChange, timelin
         </section>)}
       </div>
       <div className="command-timeline-actions">
+        {!advanced && waveCount === 1 && turns.length >= 2 && <Text size="1" color="gray" role="note">
+          当前 {turns.length} 个回合都在「第 1 面」内（用于同一面打多回合）；若清完第 1 面进入第 2/3 面，请点「添加下一面」配置后续面。
+        </Text>}
+        {!advanced && onAddWave && <Button size="1" variant="soft" disabled={busy} onClick={onAddWave}><PlusIcon />添加下一面</Button>}
         <Button size="1" variant="soft" disabled={busy} onClick={onAddTurn}><PlusIcon />本面加一回合</Button>
         {onCopyTurn && <Button size="1" variant="ghost" disabled={busy} onClick={onCopyTurn} title="完整复制到当前面末尾"><CopyIcon />复制当前回合</Button>}
         <div><IconButton size="1" variant="ghost" color="gray" aria-label="删除当前回合" disabled={busy || turns.length <= 1} onClick={() => remove("turn")}><TrashIcon /></IconButton><small>删除当前回合</small>

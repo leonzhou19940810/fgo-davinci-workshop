@@ -487,6 +487,50 @@ async fn single_manual_skip_does_not_report_a_claim_or_start_a_battle() {
     assert_eq!((sim.battle_calls, sim.quartz), (0, 12));
 }
 
+#[test]
+fn story_ap_recheck_can_take_a_fresh_menu_lease_after_drive_error_or_pause() {
+    use crate::device_operation::DeviceOperation::NavigateMenus;
+    for (failed, stage, manual) in [
+        (true, ChapterClearStage::Scanning, false),
+        (false, ChapterClearStage::WaitingAp, false),
+        (false, ChapterClearStage::Paused, true),
+    ] {
+        let mut sim = Simulation::new(1);
+        sim.saved.workflow.mode = ChapterClearMode::StoryPush;
+        sim.saved.workflow.stage = stage;
+        sim.saved.workflow.awaiting_manual_confirmation = manual;
+        sim.navigation = Some(sim.coordinator.reserve(NavigateMenus).unwrap());
+        assert!(sim.coordinator.reserve(NavigateMenus).is_err());
+        let recheck =
+            super::runtime::prepare_story_ap_recheck(&mut sim, ChapterClearMode::StoryPush, failed);
+        assert_eq!(recheck.is_some(), !manual);
+        let _fresh = sim.coordinator.reserve(NavigateMenus).unwrap();
+    }
+}
+
+#[test]
+fn p10_defers_during_manual_chapter_even_between_device_leases() {
+    use crate::sync_util::MutexExt;
+    use std::sync::{atomic::AtomicBool, Arc};
+    let scheduler = Arc::new(AtomicBool::new(false));
+    let store = super::ChapterClearWorkflowStore::default();
+    let sim = Simulation::new(1);
+    let file = sim.disk.path().join("workflow.json");
+    let id = sim.saved.workflow.id.clone();
+    store
+        .0
+        .lock_or_recover()
+        .begin_new(sim.saved, &file)
+        .unwrap();
+    assert!(sim.coordinator.require_idle().is_ok());
+    assert!(store.should_defer_terminal_check(&scheduler));
+    store.0.lock_or_recover().scheduler_binding = Some((id, scheduler.clone()));
+    assert!(!store.should_defer_terminal_check(&scheduler));
+    assert!(store.should_defer_terminal_check(&Arc::new(AtomicBool::new(false))));
+    store.0.lock_or_recover().working = false;
+    assert!(!store.should_defer_terminal_check(&scheduler));
+}
+
 #[tokio::test]
 async fn navigation_lease_is_released_on_success_pause_error_and_cancellation() {
     use crate::device_operation::DeviceOperation;
