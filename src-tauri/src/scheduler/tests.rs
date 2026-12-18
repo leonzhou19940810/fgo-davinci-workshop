@@ -1688,3 +1688,103 @@ fn foreground_chapter_ownership_defers_without_counting_business_failures() {
     assert_eq!(state.consecutive_global_failures, 0);
     assert_eq!(state.tasks[2].status, TaskStatus::Waiting);
 }
+
+#[test]
+fn set_webhook_url_validates_persists_and_clears_the_shared_policy() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("scheduler.json");
+    let mut state = SchedulerState::default();
+    let save = |state: &mut SchedulerState, url: &str| {
+        let patch = super::PolicyPatch {
+            webhook_url: Some(url.into()),
+            ..Default::default()
+        };
+        super::save_policy(state, patch, |next| {
+            crate::storage::write_json_atomic(&path, next, "自动调度状态")
+        })
+    };
+    save(&mut state, "  https://example.org/hook  ").unwrap();
+    let expected = Some("https://example.org/hook".to_owned());
+    assert_eq!(state.policy.webhook_url, expected);
+    assert_eq!(
+        super::read_scheduler_state(&path)
+            .unwrap()
+            .policy
+            .webhook_url,
+        expected
+    );
+    let saved = std::fs::read(&path).unwrap();
+    assert!(save(&mut state, "javascript:bad").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(state.policy.webhook_url, expected);
+    let patch = super::PolicyPatch {
+        webhook_url: Some("http://localhost".into()),
+        ..Default::default()
+    };
+    assert!(super::save_policy(&mut state, patch, |_| Err("写入失败".into())).is_err());
+    assert_eq!(state.policy.webhook_url, expected);
+    save(&mut state, "  ").unwrap();
+    assert_eq!(state.policy.webhook_url, None);
+    assert_eq!(
+        super::read_scheduler_state(&path)
+            .unwrap()
+            .policy
+            .webhook_url,
+        None
+    );
+}
+
+#[test]
+fn webhook_settings_commands_return_sendable_futures() {
+    use std::future::Future;
+    fn check<Args, Output, F: Future<Output = Result<Output, String>> + Send>(
+        _command: impl Fn(Args) -> F,
+    ) {
+    }
+    check(super::get_webhook_url);
+    check(|(app, url)| super::set_webhook_url(app, url));
+    check(|(app, patch)| super::update_cn_scheduler_policy(app, patch));
+}
+
+#[test]
+fn manual_chapter_stop_preserves_progress_without_breaker_retry_or_alert() {
+    for kind in [
+        ScheduledTaskKind::StoryPush,
+        ScheduledTaskKind::ZeroApChapterClear,
+    ] {
+        let mut state = SchedulerState::default();
+        let task = state.tasks.iter_mut().find(|t| t.kind == kind).unwrap();
+        task.status = TaskStatus::Running;
+        task.manual_run_requested = true;
+        task.active_workflow_id = Some("resume-me".into());
+        let id = task.id.clone();
+        state.phase = SchedulerPhase::Running;
+        state.active_task_id = Some(id.clone());
+        state.policy.webhook_url = Some("https://example.org/hook".into());
+        apply_task_outcome(&mut state, &id, TaskOutcome::ManualChapterStop, 100);
+        assert!(super::runtime::exit_alert(&state, false).is_none());
+        assert_eq!(state.phase, SchedulerPhase::Stopped);
+        assert_eq!(state.consecutive_global_failures, 0);
+        assert!(state.active_task_id.is_none());
+        let task = state.tasks.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(task.active_workflow_id.as_deref(), Some("resume-me"));
+        assert_eq!(task.status, TaskStatus::Idle);
+        assert_eq!(task.consecutive_failures, 0);
+        assert!(!task.manual_run_requested);
+        assert!(task.next_run_at.is_none());
+    }
+}
+
+#[test]
+fn scheduler_pause_uses_safe_summaries_and_skips_cancelled_sessions() {
+    let mut state = SchedulerState::default();
+    state.policy.webhook_url = Some("https://example.org/hook".into());
+    state.message = "识别失败：['adb', '-s', 'USB_XY7'] /Volumes/My Disk/log".into();
+    for phase in [SchedulerPhase::CircuitBroken, SchedulerPhase::Paused] {
+        state.phase = phase;
+        let (_, text) = super::runtime::exit_alert(&state, false).unwrap();
+        assert!(text.contains("自动调度已暂停"));
+        assert!(!text.contains("USB_XY7") && !text.contains("Volumes"));
+        assert!(super::runtime::exit_alert(&state, true).is_none());
+    }
+}

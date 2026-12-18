@@ -58,7 +58,7 @@ export function ManualCaptureImportDialog({ onClose, onImported }: Props) {
           <SegmentedControl.Item value="text">粘贴响应文本</SegmentedControl.Item>
         </SegmentedControl.Root>
         {mode === "file" ? <>
-          <Button variant="soft" disabled={busy} onClick={() => void pick()}><FileIcon />选择文件 (.json / .har / .txt)</Button>
+          <Button variant="soft" disabled={busy} onClick={() => void pick()}><FileIcon />选择文件 (.json / .har / .txt / .php)</Button>
           {path && <Text size="2" wrap="pretty" style={{ overflowWrap: "anywhere" }}>{path.split(/[\\/]/).pop()}</Text>}
         </> : <TextArea aria-label="登录响应文本" rows={7} resize="vertical" placeholder="粘贴完整的 toplogin 响应正文" value={text}
           disabled={busy} spellCheck={false} autoComplete="off" onChange={event => { setText(event.target.value); reset(); }} />}

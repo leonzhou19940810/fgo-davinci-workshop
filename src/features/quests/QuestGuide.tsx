@@ -14,7 +14,7 @@ import { SnapshotFreshnessBadge } from "../chaldea/SnapshotFreshnessBadge";
 import { ownedCatalogSummary } from "../chaldea/useChaldeaAccountSnapshot";
 import { ProjectBar } from "../projects/ProjectBar";
 import { ActivityQuestEntry } from "./ActivityQuestEntry";
-import { ChapterClearPanel } from "./ChapterClearPanel";
+import { ChapterClearPanel, type StoryPushDraftProps } from "./ChapterClearPanel";
 import { QuestBattleIntelSummary } from "./QuestBattleIntelSummary";
 import { QuestMapDialog } from "./QuestMapDialog";
 import { SourceButton } from "./SourceButton";
@@ -372,11 +372,13 @@ export function QuestGuide({
   chapterClearRequest = 0,
   farm,
   chapterClear,
+  storyPushDraft,
+  onStoryPushDraftChange,
   accountSnapshot = null,
   onOpenChaldea,
   onEditTeam,
   projectBar,
-}: {
+}: StoryPushDraftProps & {
   onBack: () => void;
   emberQuery?: string;
   chapterClearRequest?: number;
@@ -570,6 +572,8 @@ export function QuestGuide({
           >
             <ChapterClearPanel
               start={chapterClear}
+              storyPushDraft={storyPushDraft}
+              onStoryPushDraftChange={onStoryPushDraftChange}
               onEditTeam={onEditTeam}
               onLockedChange={setChapterClearLocked}
             />

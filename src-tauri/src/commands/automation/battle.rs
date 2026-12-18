@@ -239,6 +239,7 @@ pub(super) fn start_battle_transaction(
         RunnerState::Starting,
         config.max_mission_runs,
     ));
+    let standalone = is_standalone_battle(&config, completion.as_ref());
     run.maintenance_active
         .store(maintenance_id.is_some(), Ordering::Release);
     if let Some(id) = maintenance_id.as_deref() {
@@ -556,12 +557,19 @@ pub(super) fn start_battle_transaction(
         crate::sync_util::run_isolated_worker(
             "battle-maintenance-complete",
             move || {
-                cn_battle_maintenance::complete_run(
+                let outcome = cn_battle_maintenance::complete_run(
                     complete_app.clone(),
                     complete_run.clone(),
                     maintenance_id,
                     completion,
                 );
+                if standalone {
+                    if let Some((event, title, message)) =
+                        battle_end_notification(&complete_run, outcome, entry_handoff)
+                    {
+                        crate::webhook::notify_async(&complete_app, event, title, message);
+                    }
+                }
                 if entry_handoff {
                     let handle = complete_app.state::<Mutex<RunnerHandle>>();
                     let handle = handle.lock_or_recover();
@@ -580,6 +588,187 @@ pub(super) fn start_battle_transaction(
     });
 
     Ok(run_id.to_string())
+}
+
+fn is_standalone_battle(config: &RunConfig, completion: Option<&BattleCompletion>) -> bool {
+    completion.is_none() && !config.chapter_clear && !config.scheduler_zero_spend
+}
+
+pub(crate) enum MaintenanceCompletionOutcome {
+    NotManaged,
+    RecordUnavailable {
+        message: String,
+    },
+    HandedOff,
+    Finished {
+        completed_runs: u32,
+    },
+    Failed {
+        completed_runs: u32,
+        message: String,
+    },
+    Cancelled,
+}
+
+fn battle_end_notification(
+    run: &BattleRunHandle,
+    outcome: MaintenanceCompletionOutcome,
+    entry_handoff: bool,
+) -> Option<(&'static str, &'static str, String)> {
+    use MaintenanceCompletionOutcome::*;
+    match outcome {
+        HandedOff | Cancelled => None,
+        RecordUnavailable { message } => {
+            if run.cancel.load(Ordering::Acquire) || run.stop_after_current.load(Ordering::Acquire)
+            {
+                return None;
+            }
+            Some((
+                "battle_error",
+                "编队战斗异常停止",
+                crate::webhook::error_summary(&message).into(),
+            ))
+        }
+        Failed {
+            completed_runs,
+            message,
+        } => battle_notification(run, &RunnerState::Error { message }, completed_runs),
+        Finished { completed_runs } => {
+            battle_notification(run, &RunnerState::Finished, completed_runs)
+        }
+        // A pre-entry Finished marker has no victory or successor of its own.
+        NotManaged if entry_handoff => None,
+        NotManaged => {
+            let state = run.state.lock_or_recover().clone();
+            let completed = run.progress.lock_or_recover().completed_runs;
+            battle_notification(run, &state, completed)
+        }
+    }
+}
+
+fn battle_notification(
+    run: &BattleRunHandle,
+    state: &RunnerState,
+    completed: u32,
+) -> Option<(&'static str, &'static str, String)> {
+    if run.cancel.load(Ordering::Relaxed) || run.stop_after_current.load(Ordering::Relaxed) {
+        return None;
+    }
+    match state {
+        RunnerState::Error { message } => Some((
+            "battle_error",
+            "编队战斗异常停止",
+            format!(
+                "已完成 {completed} 场；原因：{}",
+                crate::webhook::error_summary(message)
+            ),
+        )),
+        RunnerState::Finished => Some((
+            "battle_completed",
+            "编队战斗已完成",
+            format!("累计完成 {completed} 场战斗"),
+        )),
+        _ => None,
+    }
+}
+
+#[test]
+fn entry_restock_notifies_only_on_failure_and_reports_cumulative_wins() {
+    use MaintenanceCompletionOutcome::*;
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Finished, Some(4));
+    let failed = Failed {
+        completed_runs: 2,
+        message: "识别超时".into(),
+    };
+    assert_eq!(
+        battle_end_notification(&run, failed, true).unwrap(),
+        (
+            "battle_error",
+            "编队战斗异常停止",
+            "已完成 2 场；原因：识别超时".into()
+        )
+    );
+    let unreadable = || RecordUnavailable {
+        message: "读取补给任务记录失败：/Volumes/My Drive/battle-maintenance.json".into(),
+    };
+    let notice = battle_end_notification(&run, unreadable(), true).unwrap();
+    assert_eq!(notice.0, "battle_error");
+    assert_eq!(notice.2, "无法读取补给任务记录，请在本机核对补给进度");
+    let stopped = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Finished, Some(4));
+    stopped.stop_after_current.store(true, Ordering::Release);
+    assert!(battle_end_notification(&stopped, unreadable(), true).is_none());
+    for outcome in [Cancelled, HandedOff, NotManaged] {
+        assert!(battle_end_notification(&run, outcome, true).is_none());
+    }
+    let done = battle_end_notification(&run, Finished { completed_runs: 4 }, false).unwrap();
+    assert_eq!(done.2, "累计完成 4 场战斗");
+    for error in [
+        "所选 ADB 设备不在线：R5CR12345678",
+        "adb -s XYZ device offline",
+        "device disconnected",
+    ] {
+        assert_eq!(
+            crate::webhook::error_summary(error),
+            "ADB 设备连接异常或已断开，请检查设备连接后重试"
+        );
+    }
+    assert_eq!(
+        crate::webhook::error_summary("sidecar failed /Users/alice"),
+        "识别服务异常，请检查识别服务后重试"
+    );
+}
+
+#[test]
+fn battle_webhooks_belong_to_the_outer_workflow() {
+    let project = crate::commands::projects::new_project("test".into(), false, Default::default());
+    let mut config = RunConfig::from_project(&project);
+    assert!(is_standalone_battle(&config, None));
+    let completion: BattleCompletion = Box::new(|_, _| {});
+    assert!(!is_standalone_battle(&config, Some(&completion)));
+    config.chapter_clear = true;
+    assert!(!is_standalone_battle(&config, None));
+    config.chapter_clear = false;
+    config.scheduler_zero_spend = true;
+    assert!(!is_standalone_battle(&config, None));
+}
+
+#[test]
+fn standalone_battle_webhooks_ignore_intermediate_states_and_manual_stops() {
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(4));
+    let error = RunnerState::Error {
+        message: "识别失败".into(),
+    };
+    let finished = RunnerState::Finished;
+    assert_eq!(
+        battle_notification(&run, &error, 3).unwrap(),
+        (
+            "battle_error",
+            "编队战斗异常停止",
+            "已完成 3 场；原因：识别失败".into()
+        )
+    );
+    assert_eq!(
+        battle_notification(&run, &finished, 4).unwrap(),
+        (
+            "battle_completed",
+            "编队战斗已完成",
+            "累计完成 4 场战斗".into()
+        )
+    );
+    for state in [
+        RunnerState::Starting,
+        RunnerState::Running,
+        RunnerState::Paused,
+        RunnerState::Idle,
+    ] {
+        assert!(battle_notification(&run, &state, 0).is_none());
+    }
+    for stop in [&run.cancel, &run.stop_after_current] {
+        stop.store(true, Ordering::Relaxed);
+        assert!(battle_notification(&run, &error, 3).is_none());
+        assert!(battle_notification(&run, &finished, 4).is_none());
+        stop.store(false, Ordering::Relaxed);
+    }
 }
 
 // A stop between releasing the Battle lease and maintenance's check_run

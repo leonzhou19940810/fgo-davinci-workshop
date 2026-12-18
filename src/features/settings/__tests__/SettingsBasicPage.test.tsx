@@ -1,7 +1,8 @@
+import { Theme } from "@radix-ui/themes";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { invoke, openExternalUrl } from "../../../tauri";
+import { invoke, listen, openExternalUrl } from "../../../tauri";
 import { forkAttribution } from "../../../config/forkAttribution";
 import { renderWithTheme } from "../../../test/renderWithTheme";
 import { SettingsBasicPage } from "../SettingsBasicPage";
@@ -31,6 +32,83 @@ const SETTINGS: RecognitionSettings = {
 };
 
 describe("SettingsBasicPage", () => {
+  it("cannot erase a saved URL during initial load or overwrite an edit with a late read", async () => {
+    const user = userEvent.setup();
+    let resolve!: (url: string) => void;
+    const load = new Promise<string>(done => { resolve = done; });
+    vi.mocked(invoke).mockClear().mockImplementation(async cmd =>
+      cmd === "get_webhook_url" ? load : cmd === "get_recognition_settings" ? SETTINGS : null);
+    renderWithTheme(<SettingsBasicPage active />);
+    const group = within(screen.getByRole("region", { name: "运行状态通知" }));
+    const save = group.getByRole("button", { name: "保存" });
+    expect(save).toBeDisabled();
+    await user.click(save);
+    expect(invoke).not.toHaveBeenCalledWith("set_webhook_url", expect.anything());
+    const field = group.getByRole("textbox", { name: "Webhook 地址" });
+    await user.type(field, "https://example.org/new");
+    await act(async () => resolve("https://example.org/stored"));
+    expect(field).toHaveValue("https://example.org/new");
+    expect(save).toBeEnabled();
+    await user.click(save);
+    expect(invoke).toHaveBeenCalledWith("set_webhook_url", { webhookUrl: "https://example.org/new" });
+  });
+
+  it.each(["light", "dark"] as const)("loads, tests, saves and clears the shared Webhook in %s", async appearance => {
+    const user = userEvent.setup();
+    vi.mocked(listen).mockClear();
+    vi.mocked(invoke).mockClear().mockImplementation(async (cmd, args) => {
+      if (cmd === "get_recognition_settings") return SETTINGS;
+      if (cmd === "get_webhook_url") return "https://example.org/old";
+      if (cmd === "set_webhook_url") return args?.webhookUrl || null;
+      if (cmd === "test_webhook_notification") return "测试消息已发送";
+      return null;
+    });
+    renderWithTheme(<Theme appearance={appearance}><SettingsBasicPage active /></Theme>);
+    const group = within(screen.getByRole("region", { name: "运行状态通知" }));
+    const input = await group.findByDisplayValue("https://example.org/old");
+    const test = group.getByRole("button", { name: "测试推送" });
+    const save = group.getByRole("button", { name: "保存" });
+    const change = vi.mocked(listen).mock.calls.find(([name]) => name === "cn-scheduler-state")![1];
+    await act(async () => change({ event: "cn-scheduler-state", id: 1, payload: { policy: { webhookUrl: "https://example.org/scheduler" } } }));
+    expect(input).toHaveValue("https://example.org/scheduler");
+    await user.clear(input);
+    expect(test).toBeDisabled();
+    await user.type(input, "  http://localhost/hook  ");
+    await user.click(test);
+    expect(invoke).toHaveBeenCalledWith("test_webhook_notification", { webhookUrl: "http://localhost/hook" });
+    expect(invoke).not.toHaveBeenCalledWith("set_webhook_url", expect.anything());
+    expect(await group.findByText("测试消息已发送")).toBeVisible();
+    await user.click(save);
+    expect(invoke).toHaveBeenCalledWith("set_webhook_url", { webhookUrl: "http://localhost/hook" });
+    expect(await group.findByText("Webhook 地址已保存")).toBeVisible();
+    expect(input).toHaveValue("http://localhost/hook");
+    await user.clear(input);
+    await user.click(save);
+    expect(invoke).toHaveBeenCalledWith("set_webhook_url", { webhookUrl: "" });
+    expect(await group.findByText("运行状态通知已关闭")).toBeVisible();
+    expect(test).toBeDisabled();
+  });
+
+  it("keeps the Webhook draft editable after failed tests and saves", async () => {
+    const user = userEvent.setup();
+    vi.mocked(invoke).mockImplementation(async cmd => {
+      if (cmd === "get_recognition_settings") return SETTINGS;
+      if (cmd === "test_webhook_notification") throw new Error("Webhook 请求超时");
+      if (cmd === "set_webhook_url") throw new Error("Webhook 地址无效");
+      return null;
+    });
+    renderWithTheme(<SettingsBasicPage active />);
+    const group = within(screen.getByRole("region", { name: "运行状态通知" }));
+    const input = group.getByRole("textbox", { name: "Webhook 地址" });
+    await user.type(input, "https://example.org");
+    await user.click(group.getByRole("button", { name: "测试推送" }));
+    expect(await group.findByRole("alert")).toHaveTextContent("Webhook 请求超时");
+    await user.click(group.getByRole("button", { name: "保存" }));
+    expect(await group.findByRole("alert")).toHaveTextContent("Webhook 地址无效");
+    expect(input).toBeEnabled();
+    expect(input).toHaveValue("https://example.org");
+  });
+
   it("shows CN device evidence, saves a manual lock and resets it", async () => {
     const serial = "emulator-5554";
     vi.mocked(invoke).mockImplementation(async (cmd, args) => {

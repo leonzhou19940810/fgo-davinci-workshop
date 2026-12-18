@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { Badge, Box, Button, Checkbox, Flex, SegmentedControl, Select, Text } from "@radix-ui/themes";
 import { Pencil1Icon, ReloadIcon } from "@radix-ui/react-icons";
 import { InlineError } from "../../components/common/InlineError";
@@ -78,17 +78,27 @@ const isSpecialStoryQuest = (quest: ChapterClearQuest): boolean => {
   return /攻略战|决战|强敌|高难|终战|魔神柱/.test(quest.name);
 };
 
+export interface StoryPushDraftProps {
+  storyPushDraft?: MainStoryPushOptions;
+  onStoryPushDraftChange?: Dispatch<SetStateAction<MainStoryPushOptions | undefined>>;
+}
+
 export function ChapterClearPanel({
   start,
   onEditTeam,
   onLockedChange,
-}: {
+  storyPushDraft,
+  onStoryPushDraftChange,
+}: StoryPushDraftProps & {
   start?: ChapterClearStart;
   onEditTeam?: () => void;
   onLockedChange?: (locked: boolean) => void;
 }) {
   const [tab, setTab] = useState<PanelTab>("storyPush");
-  const [pushDraft, setPush] = useState(initialPush);
+  const [localDraft, setLocalDraft] = useState<MainStoryPushOptions>();
+  const pushDraft = storyPushDraft ?? localDraft ?? initialPush;
+  const setPush = onStoryPushDraftChange ?? setLocalDraft;
+  const [reloadCatalog, setReloadCatalog] = useState(0);
   const [pushDefaults, setPushDefaults] = useState<Pick<MainStoryPushOptions, "pauseOnSpecialQuests" | "storyUniversalAuto">>({});
   const push = { ...pushDefaults, ...pushDraft };
   useEffect(() => {
@@ -103,7 +113,7 @@ export function ChapterClearPanel({
       if (active) setActionError(formatInvokeError(error));
     });
     return () => { active = false; };
-  }, []);
+  }, [reloadCatalog]);
   const [catalog, setCatalog] = useState<FreeChapterCatalog | null>(null);
   const [chapterId, setChapterId] = useState<number>();
   const [queuePreset, setQueuePreset] = useState<ZeroApQueuePreset | null>(null);
@@ -117,7 +127,6 @@ export function ChapterClearPanel({
   const [planBusy, setPlanBusy] = useState(false);
   const [catalogError, setCatalogError] = useState("");
   const [planError, setPlanError] = useState("");
-  const [reloadCatalog, setReloadCatalog] = useState(0);
   const [reloadPlan, setReloadPlan] = useState(0);
 
   const [storyCatalog, setStoryCatalog] = useState<MainInterludeCatalog | null>(null);
@@ -150,9 +159,8 @@ export function ChapterClearPanel({
     setTab(nextTab);
     if (nextTab === "free") setChapterId(value.chapterId);
     if (nextTab === "story") setStoryChapterId(value.chapterId);
-    if (nextTab === "storyPush") {
-      setPush(current => current.chapterId === value.chapterId ? current : { ...initialPush, chapterId: value.chapterId });
-    }
+    // The locked view reads its chapter directly from the workflow. A
+    // profile-wide workflow must never seed or edit a team's story draft.
   }, []);
 
   const refreshWorkflow = useCallback(async () => {
@@ -177,7 +185,7 @@ export function ChapterClearPanel({
     const profiles = listen("profile-changed", () => {
       workflowRequest.current++;
       setWorkflow(null); setWorkflowLoaded(false); setActionError("");
-      setQuestTeamOverrides({}); setResumeTeamOverride(""); setPush(initialPush);
+      setQuestTeamOverrides({}); setResumeTeamOverride(""); setPush(undefined); setPushDefaults({});
       setReloadCatalog(n => n + 1);
       void refreshWorkflow();
     });
@@ -188,7 +196,7 @@ export function ChapterClearPanel({
       void changes.then(unlisten => unlisten()).catch(() => {});
       void profiles.then(unlisten => unlisten()).catch(() => {});
     };
-  }, [refreshWorkflow]);
+  }, [refreshWorkflow, setPush]);
 
   useEffect(() => {
     let live = true;
@@ -425,11 +433,11 @@ export function ChapterClearPanel({
           draft={push}
           disabled={busy}
           onChapterChange={id => {
-            setPush(current => ({ ...current, chapterId: id, startFromQuestId: null, questTeamOverrides: {} }));
+            setPush((current = initialPush) => ({ ...current, chapterId: id, startFromQuestId: null, questTeamOverrides: {} }));
             setActionError("");
           }}
-          onStartChange={id => setPush(current => ({ ...current, startFromQuestId: id }))}
-          onOptionChange={(field, value) => setPush(current => ({ ...current, [field]: value }))}
+          onStartChange={id => setPush((current = initialPush) => ({ ...current, startFromQuestId: id }))}
+          onOptionChange={(field, value) => setPush((current = initialPush) => ({ ...current, [field]: value }))}
         />
       )
     ) : tab === "free" ? (
@@ -1025,7 +1033,7 @@ export function ChapterClearPanel({
               <StoryTeamOverride quest={quest} teams={savedNormalTeams} busy={busy}
                 defaultLabel={push.pauseOnSpecialQuests ? "默认暂停" : "默认队伍"}
                 overrides={push.questTeamOverrides ?? {}}
-                onChange={overrides => setPush(current => ({ ...current, questTeamOverrides: overrides }))} />
+                onChange={overrides => setPush((current = initialPush) => ({ ...current, questTeamOverrides: overrides }))} />
             )}
           </Flex>
         ))

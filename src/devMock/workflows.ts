@@ -146,6 +146,15 @@ const devSchedulerState: SchedulerState = {
   serial: "127.0.0.1:5555",
 };
 
+function mockWebhookUrl(raw: string): string | null {
+  const url = raw.trim();
+  if (!url) return null;
+  if (!/^https?:\/\/[^/]/i.test(url) || !URL.canParse(url) || !new URL(url).hostname) {
+    throw new Error("请输入包含主机名的 http:// 或 https:// Webhook 地址");
+  }
+  return url;
+}
+
 export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Promise<T> {
   switch (cmd) {
     case "get_chaldea_workspace":
@@ -363,6 +372,16 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
           message: devSchedulerState.message,
         },
       } as T;
+    case "get_webhook_url":
+      return devSchedulerState.policy.webhookUrl as T;
+    case "set_webhook_url":
+      devSchedulerState.policy.webhookUrl = mockWebhookUrl(String(args.webhookUrl ?? ""));
+      return devSchedulerState.policy.webhookUrl as T;
+    case "test_webhook_notification": {
+      const url = mockWebhookUrl(String(args.webhookUrl ?? "")) ?? devSchedulerState.policy.webhookUrl;
+      if (!url) throw new Error("请先填写 Webhook 地址");
+      return "测试消息已发送（开发模拟）" as T;
+    }
     case "get_cn_scheduler_snapshot":
       return clone(devSchedulerState) as T;
     case "start_cn_scheduler":
@@ -411,9 +430,9 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
     }
     case "update_cn_scheduler_policy": {
       const patch = args.patch as SchedulerPolicyPatch;
+      if (patch.webhookUrl != null) devSchedulerState.policy.webhookUrl = mockWebhookUrl(patch.webhookUrl);
       if (patch.maxConsecutiveTaskFailures != null) devSchedulerState.policy.maxConsecutiveTaskFailures = patch.maxConsecutiveTaskFailures;
       if (patch.maxConsecutiveGlobalFailures != null) devSchedulerState.policy.maxConsecutiveGlobalFailures = patch.maxConsecutiveGlobalFailures;
-      if (patch.webhookUrl != null) devSchedulerState.policy.webhookUrl = patch.webhookUrl.trim() || null;
       return clone(devSchedulerState) as T;
     }
     case "run_cn_scheduler_task_now": {

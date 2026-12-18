@@ -331,10 +331,10 @@ impl Runner {
             }
         }
 
-        if self.config.maintenance_id.is_some() {
-            self.completed_mission_runs = self.completed_mission_runs.saturating_add(1);
-            self.emit_run_progress();
-        }
+        // Both stop actions exit on the victory overlay before regular
+        // settlement can record this win. Continue uses the regular path.
+        self.completed_mission_runs = self.completed_mission_runs.saturating_add(1);
+        self.emit_run_progress();
         // The runner publishes Finished on exit, including a simultaneous stop.
         self.transition_lifecycle(RunnerLifecycleEvent::Finished);
         true
@@ -353,5 +353,25 @@ impl Runner {
             .context("获取视频帧失败")?;
         std::fs::write(&path, jpeg).context("写入截图失败")?;
         Ok(path)
+    }
+}
+
+#[test]
+fn first_bond_stop_records_exactly_one_win_without_maintenance() {
+    for (level, max_only) in [(6, false), (10, true)] {
+        let project =
+            crate::commands::projects::new_project("test".into(), false, Default::default());
+        let mut config = RunConfig::from_project(&project);
+        config.stop_on_bond_level_up = !max_only;
+        config.stop_on_bond_max_level = max_only;
+        assert!(config.maintenance_id.is_none());
+        let (state, completed) = Runner::test_bond_settlement(
+            config,
+            None,
+            level,
+            |_| Ok(BondHandling::Ordinary),
+            || panic!("a bond stop must not restart the battle"),
+        );
+        assert_eq!((state, completed), (RunnerState::Finished, 1));
     }
 }

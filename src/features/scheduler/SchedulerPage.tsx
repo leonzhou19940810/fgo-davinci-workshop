@@ -146,6 +146,29 @@ export function SchedulerPage({
   const [editingTask, setEditingTask] = useState<ScheduledTaskEntry | null>(null);
   const [policyOpen, setPolicyOpen] = useState(false);
   const alive = useRef(true);
+  const policyDialogSessionRef = useRef(0);
+  const stateRequestVersionRef = useRef(0);
+  const appliedVersionRef = useRef(0);
+
+  function changePolicyDialog(open: boolean) {
+    ++policyDialogSessionRef.current;
+    setPolicyOpen(open);
+  }
+
+  function beginMutation() {
+    const version = ++stateRequestVersionRef.current;
+    appliedVersionRef.current = version;
+    return version;
+  }
+
+  const applySnapshot = useCallback((version: number, value: SchedulerState, mutation = false) => {
+    if (!alive.current || version < appliedVersionRef.current) return;
+    // A committed mutation invalidates pending reads, including ones
+    // started while the IPC command was running.
+    appliedVersionRef.current = mutation ? ++stateRequestVersionRef.current : version;
+    setState(value);
+    setError("");
+  }, []);
 
   const normalProjects = useMemo(() => projects.filter((p) => !p.advancedMode), [projects]);
   const projectNames = useMemo(
@@ -154,18 +177,16 @@ export function SchedulerPage({
   );
 
   const refresh = useCallback(async () => {
+    const version = ++stateRequestVersionRef.current;
     try {
       const value = await invoke<SchedulerState>("get_cn_scheduler_snapshot");
-      if (alive.current) {
-        setState(value);
-        setError("");
-      }
+      applySnapshot(version, value);
     } catch (err) {
-      if (alive.current) setError(formatInvokeError(err));
+      if (alive.current && version >= appliedVersionRef.current) setError(formatInvokeError(err));
     } finally {
-      if (alive.current) setLoading(false);
+      if (alive.current && version === stateRequestVersionRef.current) setLoading(false);
     }
-  }, []);
+  }, [applySnapshot]);
 
   useEffect(() => {
     alive.current = true;
@@ -174,6 +195,8 @@ export function SchedulerPage({
       void refresh();
     });
     const unlistenProfile = listen("profile-changed", () => {
+      appliedVersionRef.current = ++stateRequestVersionRef.current;
+      changePolicyDialog(false);
       void refresh();
     });
     const timer = window.setInterval(() => {
@@ -188,13 +211,14 @@ export function SchedulerPage({
   }, [refresh]);
 
   async function runCommand(action: () => Promise<SchedulerState>) {
+    const version = beginMutation();
     setBusy(true);
     setError("");
     try {
       const updated = await action();
-      if (alive.current) setState(updated);
+      applySnapshot(version, updated, true);
     } catch (err) {
-      if (alive.current) setError(formatInvokeError(err));
+      if (alive.current && version >= appliedVersionRef.current) setError(formatInvokeError(err));
     } finally {
       if (alive.current) setBusy(false);
     }
@@ -231,8 +255,11 @@ export function SchedulerPage({
   }
 
   async function handleSavePolicy(patch: SchedulerPolicyPatch) {
-    await runCommand(() => invoke<SchedulerState>("update_cn_scheduler_policy", { patch }));
-    setPolicyOpen(false);
+    const sessionId = policyDialogSessionRef.current;
+    const version = beginMutation();
+    const updated = await invoke<SchedulerState>("update_cn_scheduler_policy", { patch });
+    applySnapshot(version, updated, true);
+    if (alive.current && policyDialogSessionRef.current === sessionId) changePolicyDialog(false);
   }
 
   const active = state != null && (state.phase === "running" || state.phase === "sleeping");
@@ -313,7 +340,7 @@ export function SchedulerPage({
               variant="ghost"
               color="gray"
               disabled={busy || !state}
-              onClick={() => setPolicyOpen(true)}
+              onClick={() => changePolicyDialog(true)}
             >
               <GearIcon />熔断与通知
             </Button>
@@ -487,7 +514,7 @@ export function SchedulerPage({
       {policyOpen && state && (
         <PolicyDialog
           state={state}
-          onClose={() => setPolicyOpen(false)}
+          onClose={() => changePolicyDialog(false)}
           onSave={handleSavePolicy}
         />
       )}
@@ -913,19 +940,44 @@ function PolicyDialog({
   onClose: () => void;
   onSave: (patch: SchedulerPolicyPatch) => Promise<void>;
 }) {
-  const [taskLimit, setTaskLimit] = useState(String(state.policy.maxConsecutiveTaskFailures));
-  const [globalLimit, setGlobalLimit] = useState(String(state.policy.maxConsecutiveGlobalFailures));
-  const [webhookUrl, setWebhookUrl] = useState(state.policy.webhookUrl ?? "");
+  const [taskLimit, setTaskLimit] = useState<string>();
+  const [globalLimit, setGlobalLimit] = useState<string>();
+  const [webhookDraft, setWebhookDraft] = useState<string>();
+  const webhookUrl = webhookDraft ?? state.policy.webhookUrl ?? "";
   const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [error, setError] = useState("");
+  const [feedback, setFeedback] = useState("");
+
+  async function testWebhook() {
+    setTesting(true);
+    setError("");
+    setFeedback("");
+    try {
+      setFeedback(await invoke<string>("test_webhook_notification", { webhookUrl: webhookUrl.trim() }));
+    } catch (err) {
+      setError(formatInvokeError(err));
+    } finally {
+      setTesting(false);
+    }
+  }
 
   async function submit() {
     setSaving(true);
+    setError("");
+    setFeedback("");
     try {
-      await onSave({
-        maxConsecutiveTaskFailures: Math.max(1, Number(taskLimit) || 3),
-        maxConsecutiveGlobalFailures: Math.max(1, Number(globalLimit) || 3),
-        webhookUrl,
-      });
+      const patch: SchedulerPolicyPatch = {};
+      if (webhookDraft !== undefined) patch.webhookUrl = webhookDraft.trim();
+      if (taskLimit !== undefined) {
+        patch.maxConsecutiveTaskFailures = Math.max(1, Number(taskLimit) || 3);
+      }
+      if (globalLimit !== undefined) {
+        patch.maxConsecutiveGlobalFailures = Math.max(1, Number(globalLimit) || 3);
+      }
+      await onSave(patch);
+    } catch (err) {
+      setError(formatInvokeError(err));
     } finally {
       setSaving(false);
     }
@@ -945,7 +997,7 @@ function PolicyDialog({
               <Text size="1" weight="medium">单任务熔断阈值（次）</Text>
               <TextField.Root
                 aria-label="单任务熔断阈值"
-                value={taskLimit}
+                value={taskLimit ?? String(state.policy.maxConsecutiveTaskFailures)}
                 onChange={(e) => setTaskLimit(e.target.value)}
               />
             </Box>
@@ -953,26 +1005,35 @@ function PolicyDialog({
               <Text size="1" weight="medium">全局熔断阈值（次）</Text>
               <TextField.Root
                 aria-label="全局熔断阈值"
-                value={globalLimit}
+                value={globalLimit ?? String(state.policy.maxConsecutiveGlobalFailures)}
                 onChange={(e) => setGlobalLimit(e.target.value)}
               />
             </Box>
           </Flex>
 
           <Box className="scheduler-field-row">
-            <Text size="1" weight="medium">异常熔断推送 Webhook（可选，支持飞书机器人 / 通用 JSON）</Text>
-            <TextField.Root
-              aria-label="异常推送 Webhook"
-              placeholder="留空则不对外发送任何通知"
-              value={webhookUrl}
-              onChange={(e) => setWebhookUrl(e.target.value)}
-            />
+            <Text size="2" weight="medium">运行状态通知 · Webhook</Text>
+            <Text size="1" color="gray">自动调度、推图、编队连战的异常暂停与完成通知。支持飞书、钉钉、企业微信和通用 JSON Webhook。</Text>
+            <Flex gap="2" align="center">
+              <TextField.Root
+                aria-label="异常推送 Webhook"
+                placeholder="留空并保存即可关闭通知"
+                style={{ flex: 1, minWidth: 0 }}
+                disabled={saving || testing}
+                value={webhookUrl}
+                onChange={(e) => { setWebhookDraft(e.target.value); setError(""); setFeedback(""); }}
+              />
+              <Button variant="soft" disabled={saving || testing || !webhookUrl.trim()}
+                onClick={() => void testWebhook()}>{testing ? "推送中…" : "测试推送"}</Button>
+            </Flex>
+            {feedback && <Text role="status" size="1" color="green">{feedback}</Text>}
+            <InlineError message={error} />
           </Box>
         </Flex>
 
         <Flex justify="end" gap="2" mt="4">
           <Button size="2" variant="soft" color="gray" onClick={onClose}>取消</Button>
-          <Button size="2" disabled={saving} onClick={() => void submit()}>保存设置</Button>
+          <Button size="2" disabled={saving || testing} onClick={() => void submit()}>保存设置</Button>
         </Flex>
       </Dialog.Content>
     </Dialog.Root>

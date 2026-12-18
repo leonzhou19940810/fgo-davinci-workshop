@@ -28,6 +28,7 @@ pub(crate) mod sync_util;
 #[cfg(any(dev, test))]
 mod telemetry;
 mod touch;
+mod webhook;
 
 #[cfg(test)]
 use sha2::{Digest, Sha256};
@@ -233,6 +234,9 @@ pub fn run() {
             commands::automation::read_cn_servant_level,
             commands::automation::read_cn_ember_stock,
             commands::automation::get_cn_active_workflows,
+            scheduler::get_webhook_url,
+            scheduler::set_webhook_url,
+            scheduler::test_webhook_notification,
             scheduler::get_cn_scheduler_snapshot,
             scheduler::start_cn_scheduler,
             scheduler::stop_cn_scheduler,

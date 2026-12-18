@@ -1,5 +1,5 @@
 //! Device adapters and continuation lifecycle for the persisted maintenance task.
-use crate::sync_util::MutexExt;
+use super::super::battle::MaintenanceCompletionOutcome;
 use super::super::{
     cn_activity, cn_bond_workflow, cn_chapter, cn_daily, cn_enhancement_entry, cn_storm_pod_shop,
 };
@@ -10,6 +10,7 @@ use super::{
     DeviceOperationCoordinator, MaintenancePhase, MaintenanceTask, Mutex, Ordering, Path,
     PurchaseQuote, RunnerHandle, RunnerState, ShopQuote, SubmitFailure,
 };
+use crate::sync_util::MutexExt;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -386,9 +387,7 @@ pub(super) fn should_reenter_route_on_paused_retry(
         && terminal_menu_visible
         && matches!(
             screen,
-            screen::Screen::Unknown
-                | screen::Screen::InterludeList
-                | screen::Screen::InterludeMap
+            screen::Screen::Unknown | screen::Screen::InterludeList | screen::Screen::InterludeMap
         )
 }
 
@@ -402,7 +401,12 @@ pub(super) fn resume_paused_or_return(
         return;
     }
     *run.state.lock_or_recover() = RunnerState::Starting;
-    emit_automation_status(&app, &run.state, "BattleMaintenance", "正在核对当前游戏画面");
+    emit_automation_status(
+        &app,
+        &run.state,
+        "BattleMaintenance",
+        "正在核对当前游戏画面",
+    );
     let app_probe = app.clone();
     let run_probe = run.clone();
     let should_return = match tauri::async_runtime::block_on(cn_enhancement_entry::with_cn_menu(
@@ -410,9 +414,7 @@ pub(super) fn resume_paused_or_return(
         move |cv, frame, _device, cancel| {
             let _watch = watch(app_probe, run_probe, cancel.clone());
             cancel.check()?;
-            let detected = cv
-                .detect(Some(frame))
-                .unwrap_or(screen::Screen::Unknown);
+            let detected = cv.detect(Some(frame)).unwrap_or(screen::Screen::Unknown);
             let terminal_menu = cv
                 .find_element_by_name(Some(frame), "Enhancement", "terminalMenu")
                 .is_ok_and(|m| m.found);
@@ -454,12 +456,17 @@ pub(super) fn resume_task(
     run: Arc<BattleRunHandle>,
     completion: Option<BattleCompletion>,
 ) {
-    if let Err(error) = check_run(&app, &run) {
-        mark_failure(&app, &run, error);
-        return;
-    }
-    *run.state.lock_or_recover() = RunnerState::Starting;
+    let _ = resume_with_result(app, run, completion);
+}
+
+fn resume_with_result(
+    app: crate::ProfileApp,
+    run: Arc<BattleRunHandle>,
+    completion: Option<BattleCompletion>,
+) -> Result<(), String> {
     let result = (|| {
+        check_run(&app, &run)?;
+        *run.state.lock_or_recover() = RunnerState::Starting;
         check_run(&app, &run)?;
         let before = read(&app)?.ok_or("补给任务记录丢失")?;
         emit_automation_status(
@@ -543,9 +550,10 @@ pub(super) fn resume_task(
         start_battle_with_completion(&app, BattleStart::Desktop(config), completion, Some(token))
             .map(|_| ())
     })();
-    if let Err(error) = result {
-        mark_failure(&app, &run, error);
+    if let Err(error) = &result {
+        mark_failure(&app, &run, error.clone());
     }
+    result
 }
 
 pub(super) fn ready_for_auto_dreamfire(
@@ -564,6 +572,96 @@ pub(super) fn ready_for_auto_dreamfire(
         && !run.stop_after_current.load(Ordering::Acquire)
 }
 
+fn continuation_outcome(
+    run: &BattleRunHandle,
+    completed_runs: u32,
+    result: Result<(), String>,
+) -> MaintenanceCompletionOutcome {
+    use MaintenanceCompletionOutcome::*;
+    if run.cancel.load(Ordering::Acquire) || run.stop_after_current.load(Ordering::Acquire) {
+        return Cancelled;
+    }
+    match result {
+        Ok(()) => HandedOff,
+        Err(message) => Failed {
+            completed_runs,
+            message,
+        },
+    }
+}
+
+#[test]
+fn entry_continuation_distinguishes_launch_failure_from_handoff_and_stop() {
+    use MaintenanceCompletionOutcome::*;
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Finished, Some(3));
+    assert!(matches!(continuation_outcome(&run, 1, Ok(())), HandedOff));
+    assert!(
+        matches!(continuation_outcome(&run, 1, Err("补购失败".into())),
+        Failed { completed_runs: 1, message } if message == "补购失败")
+    );
+    run.cancel.store(true, Ordering::Release);
+    assert!(matches!(
+        continuation_outcome(&run, 1, Err("停止".into())),
+        Cancelled
+    ));
+}
+
+// An unreadable journal cannot be updated safely. Keep it intact and surface
+// the failure on the current run, even when Finished was only an entry marker.
+fn completion_record(
+    run: &BattleRunHandle,
+    id: &str,
+    record: Result<Option<MaintenanceTask>, String>,
+    is_current: impl FnOnce() -> bool,
+) -> Result<Option<MaintenanceTask>, MaintenanceCompletionOutcome> {
+    use MaintenanceCompletionOutcome::*;
+    let reason = match record {
+        Ok(Some(state)) => return Ok((state.summary.id == id).then_some(state)),
+        Ok(None) => "记录缺失".to_owned(),
+        Err(error) => error,
+    };
+    if !is_current()
+        || run.cancel.load(Ordering::Acquire)
+        || run.stop_after_current.load(Ordering::Acquire)
+    {
+        return Err(Cancelled);
+    }
+    let message = format!("读取补给任务记录失败，请核对补给进度：{reason}");
+    *run.state.lock_or_recover() = RunnerState::Error {
+        message: message.clone(),
+    };
+    Err(RecordUnavailable { message })
+}
+
+#[test]
+fn unreadable_entry_record_surfaces_an_error_without_rewriting_or_resuming() {
+    use MaintenanceCompletionOutcome::*;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(super::JOURNAL);
+    std::fs::write(&path, b"{broken").unwrap();
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Finished, Some(4));
+    let read_record = || crate::storage::read_json_or_default(&path, "刷本补给与轮换");
+    assert!(matches!(
+        completion_record(&run, "task", read_record(), || true),
+        Err(RecordUnavailable { message }) if message.contains("格式错误")
+    ));
+    assert!(
+        matches!(&*run.state.lock_or_recover(), RunnerState::Error { message } if message.contains("补给任务记录"))
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
+    let stopped = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Finished, Some(4));
+    assert!(matches!(
+        completion_record(&stopped, "task", Ok(None), || false),
+        Err(Cancelled)
+    ));
+    stopped.cancel.store(true, Ordering::Release);
+    assert!(matches!(
+        completion_record(&stopped, "task", read_record(), || true),
+        Err(Cancelled)
+    ));
+    assert_eq!(*stopped.state.lock_or_recover(), RunnerState::Finished);
+}
+
 /// Called after the runner and its battle lease have dropped. The original
 /// completion callback follows the whole task, rather than each detour.
 pub(crate) fn complete_run(
@@ -571,11 +669,43 @@ pub(crate) fn complete_run(
     run: Arc<BattleRunHandle>,
     maintenance_id: Option<String>,
     completion: Option<BattleCompletion>,
-) {
+) -> MaintenanceCompletionOutcome {
+    use MaintenanceCompletionOutcome::*;
     let _activity = MaintenanceActivityGuard(run.clone());
+    let mut outcome = NotManaged;
     if let Some(id) = maintenance_id {
-        let state = read(&app).ok().flatten().filter(|s| s.summary.id == id);
+        let state = match completion_record(&run, &id, read(&app), || current_run(&app, &run)) {
+            Ok(state) => state,
+            Err(failure) => {
+                if let RecordUnavailable { message } = &failure {
+                    emit_automation_status(&app, &run.state, "BattleMaintenance", message);
+                }
+                outcome = failure;
+                None
+            }
+        };
         if let Some(state) = state {
+            let completed_runs = state.summary.completed_runs.max(
+                state
+                    .segment_base
+                    .saturating_add(run.progress.lock_or_recover().completed_runs),
+            );
+            let stopped = run.cancel.load(Ordering::Acquire)
+                || run.stop_after_current.load(Ordering::Acquire);
+            outcome = match &*run.state.lock_or_recover() {
+                _ if stopped => Cancelled,
+                RunnerState::Error { message } => Failed {
+                    completed_runs,
+                    message: message.clone(),
+                },
+                RunnerState::Finished
+                    if state.summary.phase == MaintenancePhase::Running
+                        && !state.summary.needs_verification =>
+                {
+                    Finished { completed_runs }
+                }
+                _ => Cancelled,
+            };
             if let Some(ticket) = &state.pending_auto_dreamfire_workflow_id {
                 let ready = {
                     let handle = app.state::<Mutex<RunnerHandle>>();
@@ -593,12 +723,20 @@ pub(crate) fn complete_run(
                 };
                 if ready {
                     let (cancel, _watch) = watch_route(app.clone(), run.clone());
-                    if let Err(error) =
-                        cn_bond_workflow::execute_auto_dreamfire(&app, ticket, cancel)
-                    {
-                        mark_failure(&app, &run, error);
-                    }
+                    outcome = match cn_bond_workflow::execute_auto_dreamfire(&app, ticket, cancel) {
+                        Ok(workflow) if workflow.remaining_runs == Some(0) => {
+                            Finished { completed_runs }
+                        }
+                        Ok(_) => HandedOff,
+                        Err(error) => {
+                            mark_failure(&app, &run, error.clone());
+                            continuation_outcome(&run, completed_runs, Err(error))
+                        }
+                    };
                 } else {
+                    if matches!(outcome, Finished { .. }) {
+                        outcome = Cancelled;
+                    }
                     let _ = locked(&app, |task| {
                         if task.run_id == run.team_verification.lock_or_recover().run_id()
                             && task.pending_auto_dreamfire_workflow_id.as_ref() == Some(ticket)
@@ -614,14 +752,14 @@ pub(crate) fn complete_run(
                 if let Some(done) = completion {
                     done(app, run);
                 }
-                return;
+                return outcome;
             }
             if state.summary.phase == MaintenancePhase::RestockPending
                 && matches!(*run.state.lock_or_recover(), RunnerState::Finished)
                 && check_run(&app, &run).is_ok()
             {
-                resume_task(app, run, completion);
-                return;
+                let result = resume_with_result(app, run.clone(), completion);
+                return continuation_outcome(&run, completed_runs, result);
             }
             let _ = locked(&app, |state| {
                 if state.summary.id != id {
@@ -650,4 +788,5 @@ pub(crate) fn complete_run(
     if let Some(done) = completion {
         done(app, run);
     }
+    outcome
 }

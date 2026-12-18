@@ -68,6 +68,9 @@ struct DevicePort {
     attempt_session: Option<AttemptSession>,
     pending_retreat: Option<RetreatAuthorization>,
     battle_ap_recovery: bool,
+    // Per launch, never persisted. A child can be stopped while the
+    // chapter's own cancellation flag is still clear.
+    paused_by_manual_stop: bool,
 }
 
 impl Drop for DevicePort {
@@ -178,11 +181,17 @@ impl DevicePort {
             .await
             .map_err(|_| "本场运行结果未返回，请重新核对游戏画面")?;
         self.battle_ap_recovery = finished.progress.lock_or_recover().ap_recovery_seen;
-        Ok(BattleOutcome::from_run(&finished, attempt))
+        let outcome = BattleOutcome::from_run(&finished, attempt);
+        self.paused_by_manual_stop = outcome.manually_stopped();
+        Ok(outcome)
     }
 }
 
 impl BattleOutcome {
+    pub(super) fn manually_stopped(&self) -> bool {
+        self.cancelled || self.stop_after
+    }
+
     pub(super) fn from_run(finished: &crate::runner::BattleRunHandle, attempt: String) -> Self {
         let runner_state = finished.state.lock_or_recover().clone();
         let error_message = match &runner_state {
@@ -605,6 +614,54 @@ pub(super) fn launch(app: crate::ProfileApp, id: String, generation: u64) {
     launch_manual(app, id, generation, None);
 }
 
+pub(super) fn finish_launch(
+    state: &mut super::Control,
+    paused_by_manual_stop: bool,
+) -> Option<(&'static str, &'static str, String)> {
+    state.child_stopped_manually = paused_by_manual_stop;
+    state.working = false;
+    state.battle = None;
+    standalone_notification(state, paused_by_manual_stop)
+}
+
+pub(super) fn standalone_notification(
+    state: &super::Control,
+    paused_by_manual_stop: bool,
+) -> Option<(&'static str, &'static str, String)> {
+    if paused_by_manual_stop
+        || state.scheduler_binding.is_some()
+        || state.cancel.load(Ordering::Relaxed)
+    {
+        return None;
+    }
+    let workflow = &state.current.as_ref()?.workflow;
+    let chapter = &workflow.chapter_name;
+    match workflow.stage {
+        super::ChapterClearStage::Paused => Some((
+            "chapter_clear_paused",
+            "推图已暂停",
+            format!(
+                "{chapter}：{}",
+                crate::webhook::error_summary(&workflow.message)
+            ),
+        )),
+        super::ChapterClearStage::WaitingAp => Some((
+            "chapter_clear_waiting_ap",
+            "推图等待体力",
+            format!("{chapter}：等待自然回体，体力充足后可继续"),
+        )),
+        super::ChapterClearStage::Completed => Some((
+            "chapter_clear_completed",
+            "推图已完成",
+            format!(
+                "{chapter} 已完成 {} 关，累计战斗 {} 场",
+                workflow.completed_quests, workflow.battle_runs
+            ),
+        )),
+        _ => None,
+    }
+}
+
 pub(super) fn launch_manual(
     app: crate::ProfileApp,
     id: String,
@@ -623,6 +680,7 @@ pub(super) fn launch_manual(
             attempt_session: None,
             pending_retreat: None,
             battle_ap_recovery: false,
+            paused_by_manual_stop: false,
         };
         let mode = port
             .checked()
@@ -650,11 +708,14 @@ pub(super) fn launch_manual(
             }
         };
         let mut result = result;
-        if let Some(mut saved) = prepare_story_ap_recheck(&mut port, mode, result.is_err()) {
-            if port.check_ap_recovery().await.unwrap_or(false) || port.battle_ap_recovery {
-                saved.attempt_id = None;
-                saved.wait_for_ap(None);
-                result = Port::save(&mut port, saved);
+        let paused_by_manual_stop = port.paused_by_manual_stop;
+        if !paused_by_manual_stop {
+            if let Some(mut saved) = prepare_story_ap_recheck(&mut port, mode, result.is_err()) {
+                if port.check_ap_recovery().await.unwrap_or(false) || port.battle_ap_recovery {
+                    saved.attempt_id = None;
+                    saved.wait_for_ap(None);
+                    result = Port::save(&mut port, saved);
+                }
             }
         }
         drop(port);
@@ -673,11 +734,15 @@ pub(super) fn launch_manual(
         }
         let store = app.state::<ChapterClearWorkflowStore>();
         let mut state = store.0.lock_or_recover();
-        if state.generation == generation
-            && state.current.as_ref().is_some_and(|s| s.workflow.id == id)
+        if state.generation != generation
+            || !state.current.as_ref().is_some_and(|s| s.workflow.id == id)
         {
-            state.working = false;
-            state.battle = None;
+            return;
+        }
+        let notification = finish_launch(&mut state, paused_by_manual_stop);
+        drop(state);
+        if let Some((event, title, message)) = notification {
+            crate::webhook::notify_async(&app, event, title, message);
         }
     });
 }

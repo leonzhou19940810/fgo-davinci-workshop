@@ -349,6 +349,8 @@ struct Control {
     current: Option<Saved>,
     cancel: Arc<AtomicBool>,
     scheduler_binding: Option<(String, Arc<AtomicBool>)>,
+    // Only the scheduler that dispatched this launch may consume its stop reason.
+    child_stopped_manually: bool,
     story_device: Option<StoryDevice>,
     // A cancellation handle never extends ownership of the underlying lease.
     story_navigation: Option<crate::device_operation::OperationCancellation>,
@@ -671,6 +673,7 @@ impl Control {
         self.retreat_authorization = None;
         self.story_device = story_device;
         self.story_navigation = None;
+        self.child_stopped_manually = false;
         self.scheduler_binding = dispatch.map(|d| (saved.workflow.id.clone(), d.cancel.clone()));
         self.current = Some(saved);
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -849,6 +852,25 @@ impl ChapterClearWorkflowStore {
             lease,
             &app.state::<Mutex<AdbDeviceSettings>>(),
         )
+    }
+
+    pub(crate) fn stopped_manually(&self, id: &str, scheduler: &Arc<AtomicBool>) -> bool {
+        let state = self.0.lock_or_recover();
+        if state.working || !state.scheduler_binding.as_ref().is_some_and(|(bound, owner)| {
+            bound == id && Arc::ptr_eq(owner, scheduler)
+        }) {
+            return false;
+        }
+        let Some(saved) = state.current.as_ref().filter(|s| s.workflow.id == id) else {
+            return false;
+        };
+        // The dock can stop a chapter before a battle exists. A device change
+        // cancels the same handles but leaves a safety pause, never Stopped.
+        if state.cancel.load(Ordering::Acquire) {
+            saved.workflow.stage == ChapterClearStage::Stopped
+        } else {
+            state.child_stopped_manually
+        }
     }
 
     pub(crate) fn is_running(&self) -> bool {

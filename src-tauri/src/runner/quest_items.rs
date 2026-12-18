@@ -58,7 +58,8 @@ fn quest_items_dialog_close(
 #[derive(Default)]
 struct ItemCheck {
     matched: bool,
-    seen: bool,
+    icon_seen: bool,
+    seen_on: bool,
     uncertain_since: Option<Instant>,
     tapped: bool,
     last_hidden: Option<Instant>,
@@ -70,7 +71,8 @@ impl ItemCheck {
         if !pod_visible(controls) {
             return None;
         }
-        self.seen = true;
+        self.icon_seen = true;
+        self.seen_on |= matches!(controls.storm_pod, TeapotState::On { .. });
         Some(PodEvidence::new(
             PodUnlock::Unlocked,
             PodSource::TeamConfirm,
@@ -104,7 +106,8 @@ impl ItemCheck {
             TeapotState::On { point } => (true, point),
             TeapotState::Off { point } => (false, point),
         };
-        self.seen = true;
+        self.icon_seen = true;
+        self.seen_on |= on;
         self.matched = on == wanted;
         let since = *self.visible_since.get_or_insert(now);
         // A rotating control shares its hit target. Tap at the beginning of its
@@ -116,10 +119,22 @@ impl ItemCheck {
             .then_some(point)
     }
 
+    fn can_recheck_raw(&self) -> bool {
+        !self.seen_on && !self.tapped && self.uncertain_since.is_some()
+    }
+
+    fn after_modal(&self) -> Self {
+        Self {
+            icon_seen: self.icon_seen || self.tapped,
+            seen_on: self.seen_on,
+            ..Default::default()
+        }
+    }
+
     fn ready(&self, wanted: bool, absent_allowed: bool) -> bool {
         self.matched
             || (!wanted
-                && !self.seen
+                && !self.icon_seen
                 && !self.tapped
                 && absent_allowed
                 && self.uncertain_since.is_none())
@@ -187,17 +202,23 @@ fn pod_visible(raw: &QuestItems) -> bool {
 }
 
 fn can_omit_pod(pod: &ItemCheck, wanted: bool, tea_ready: bool, proof: bool) -> bool {
-    !wanted && tea_ready && !pod.seen && !pod.tapped && proof
+    !wanted && tea_ready && !pod.icon_seen && !pod.tapped && proof
+}
+
+fn allows_raw_story_item_recheck(config: &RunConfig, repeat: bool, wanted: [bool; 2]) -> bool {
+    !repeat && config.chapter_clear && config.story_clear && wanted == [false, false]
 }
 
 fn story_pod_verified(raw: &QuestItems, pod: &ItemCheck, proof: bool) -> bool {
-    // Raw rechecks only run for the special story strategy with both items off.
-    can_omit_pod(
-        pod,
-        false,
-        matches!(raw.teapot, TeapotState::Absent | TeapotState::Off { .. }),
-        matches!(raw.storm_pod, TeapotState::Off { .. }) || (!pod_visible(raw) && proof),
-    )
+    if pod.seen_on
+        || pod.tapped
+        || !matches!(raw.teapot, TeapotState::Absent | TeapotState::Off { .. })
+    {
+        return false;
+    }
+    // A dimmed icon rules out absence, but a fresh explicit Off is conclusive.
+    matches!(raw.storm_pod, TeapotState::Off { .. })
+        || can_omit_pod(pod, false, true, !pod_visible(raw) && proof)
 }
 
 fn failure_hint(pending: &str, requested: bool) -> String {
@@ -289,7 +310,7 @@ impl Runner {
     ) -> AutomationResult<bool> {
         let names = ["茶壶", "风暴罐"];
         let mut checks: [ItemCheck; 2] = Default::default();
-        checks[1].seen = prior.seen || prior.tapped;
+        checks[1] = prior.after_modal();
         let dialog_start = self.clock.now();
         let mut last_tap = dialog_start;
         self.emit("TeamConfirm", "已打开道具自动使用设定弹窗，核对开关状态…");
@@ -396,11 +417,7 @@ impl Runner {
         let mut unknown_since: Option<Instant> = None;
         let mut tapped_any = false;
         let mut probed_dialog_ocr = false;
-        let special_story = !repeat
-            && self.config.chapter_clear
-            && self.config.story_clear
-            && self.config.story_support_only
-            && wanted == [false, false];
+        let raw_story_recheck = allows_raw_story_item_recheck(&self.config, repeat, wanted);
         let mut empty_since = None;
         let mut last_raw_probe = start;
         let mut tea = SingleTeapot::default();
@@ -495,9 +512,7 @@ impl Runner {
                         self.clock.sleep(Duration::from_millis(900));
                         return Ok(false);
                     }
-                    let pod_seen = checks[1].seen || checks[1].tapped;
-                    checks = Default::default();
-                    checks[1].seen = pod_seen;
+                    checks = [ItemCheck::default(), checks[1].after_modal()];
                     tea = SingleTeapot::default();
                     start = self.clock.now();
                     last_tap = start;
@@ -549,11 +564,10 @@ impl Runner {
                 ));
                 ready[1] = true;
             }
-            if special_story
+            if raw_story_recheck
                 && !tapped_any
                 && ready == [true, false]
-                && !checks[1].seen
-                && checks[1].uncertain_since.is_some()
+                && checks[1].can_recheck_raw()
                 && (any_unknown || empty_for >= ROTATION)
                 && now.duration_since(last_raw_probe) >= ROTATION
                 && !self.is_cancelled()
@@ -566,7 +580,7 @@ impl Runner {
                         self.emit_debug(
                             tag,
                             &format!(
-                                "限定编成原图复核：茶壶 {:?}，风暴罐 {:?}",
+                                "剧情编队原图复核：茶壶 {:?}，风暴罐 {:?}",
                                 raw.teapot, raw.storm_pod
                             ),
                         );
@@ -585,7 +599,8 @@ impl Runner {
                         for (check, state) in checks.iter_mut().zip([raw.teapot, raw.storm_pod]) {
                             match state {
                                 TeapotState::On { .. } => {
-                                    check.seen = true;
+                                    check.icon_seen = true;
+                                    check.seen_on = true;
                                     check.matched = false;
                                 }
                                 TeapotState::Unknown => {
@@ -597,7 +612,7 @@ impl Runner {
                         }
                     }
                     Ok(None) => {}
-                    Err(err) => self.emit_debug(tag, &format!("限定编成原图复核失败：{err}")),
+                    Err(err) => self.emit_debug(tag, &format!("剧情编队原图复核失败：{err}")),
                 }
                 if self.is_cancelled() {
                     break;
@@ -654,6 +669,83 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dimmed_pod_raw_recheck_allows_battle_start_with_custom_story_commands() {
+        let project =
+            crate::commands::projects::new_project("test".into(), false, Default::default());
+        let mut config = RunConfig::from_project(&project);
+        config.chapter_clear = true;
+        assert!(!allows_raw_story_item_recheck(
+            &config,
+            false,
+            [false, false]
+        ));
+        config.story_clear = true;
+        assert!(!config.story_support_only);
+        assert!(allows_raw_story_item_recheck(
+            &config,
+            false,
+            [false, false]
+        ));
+        assert!(!allows_raw_story_item_recheck(
+            &config,
+            true,
+            [false, false]
+        ));
+        for wanted in [[true, false], [false, true], [true, true]] {
+            assert!(!allows_raw_story_item_recheck(&config, false, wanted));
+        }
+        assert!(StoryFormationFrame::BattleStart.visible_on_frame());
+        let mut pod = ItemCheck::default();
+        pod.observe(TeapotState::Unknown, false, false, Instant::now());
+        let raw = QuestItems {
+            teapot: TeapotState::Off {
+                point: Point::new(0.65, 0.94),
+            },
+            storm_pod: TeapotState::Off {
+                point: Point::new(0.69, 0.94),
+            },
+            storm_pod_icon_visible: true,
+        };
+        assert!(story_pod_verified(&raw, &pod, false));
+    }
+
+    #[test]
+    fn visible_dimmed_pod_requires_raw_off_and_never_forgets_a_live_on() {
+        use TeapotState::*;
+        let project =
+            crate::commands::projects::new_project("test".into(), false, Default::default());
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let mut runner = Runner::cancel_on_detection(RunConfig::from_project(&project), &run);
+        let mut pod = ItemCheck::default();
+        let point = Point::new(0.69, 0.94);
+        let frame = |storm_pod, storm_pod_icon_visible| QuestItems {
+            teapot: Off { point },
+            storm_pod,
+            storm_pod_icon_visible,
+        };
+        let dimmed = frame(Unknown, true);
+        runner.observe_pod_icon(&dimmed, &mut pod);
+        pod.observe(Unknown, false, false, Instant::now());
+        assert!(pod.icon_seen && !pod.seen_on);
+        assert!(!pod.ready(false, true));
+        assert!(!can_omit_pod(&pod, false, true, true));
+        assert!(pod.can_recheck_raw());
+        assert!(!story_pod_verified(&frame(Absent, false), &pod, true));
+        assert!(!story_pod_verified(&dimmed, &pod, true));
+        let off = frame(Off { point }, true);
+        assert!(story_pod_verified(&off, &pod, false));
+        runner.observe_pod_icon(&frame(On { point }, true), &mut pod);
+        assert!(pod.seen_on);
+        assert!(!pod.can_recheck_raw());
+        assert!(!can_omit_pod(&pod, false, true, true));
+        assert!(!story_pod_verified(&off, &pod, false));
+        let mut next = pod.after_modal();
+        next.observe(Unknown, false, false, Instant::now());
+        assert!(!next.can_recheck_raw());
+        assert!(!next.ready(false, true));
+    }
 
     #[test]
     fn raw_story_items_reject_an_unrestricted_frame_after_auto_formation() {

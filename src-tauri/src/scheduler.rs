@@ -108,11 +108,13 @@ pub(crate) fn reset_chapter_tasks(
     reset_chapter_journals(&mut ctrl.state, discard, |state| persist_and_emit(app, state))
 }
 
+fn read_scheduler_state(path: &std::path::Path) -> Result<SchedulerState, String> {
+    Ok(read_json_or_default::<Option<SchedulerState>>(path, "自动调度状态")?.unwrap_or_default())
+}
+
 fn ensure_loaded(app: &crate::ProfileApp, ctrl: &mut Control) -> Result<(), String> {
     if !ctrl.loaded {
-        let mut loaded: SchedulerState =
-            read_json_or_default::<Option<SchedulerState>>(&state_path(app), "自动调度状态")?
-                .unwrap_or_default();
+        let mut loaded = read_scheduler_state(&state_path(app))?;
         loaded.normalize();
         // A selection revision is local to a running profile.
         loaded.hud = None;
@@ -350,29 +352,106 @@ pub(crate) fn update_cn_scheduler_task(
     Ok(ctrl.state.clone())
 }
 
+fn read_webhook_url(app: &crate::ProfileApp) -> Result<Option<String>, String> {
+    let store = app.state::<SchedulerStore>();
+    let ctrl = store.0.lock_or_recover();
+    let url = if ctrl.loaded {
+        ctrl.state.policy.webhook_url.clone()
+    } else {
+        read_scheduler_state(&state_path(app))?.policy.webhook_url
+    };
+    Ok(url.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()))
+}
+
 #[tauri::command]
-pub(crate) fn update_cn_scheduler_policy(
+pub(crate) async fn get_webhook_url(app: crate::ProfileApp) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || read_webhook_url(&app))
+        .await
+        .map_err(|_| "读取通知设置失败".to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn set_webhook_url(
+    app: crate::ProfileApp,
+    webhook_url: String,
+) -> Result<Option<String>, String> {
+    let patch = PolicyPatch {
+        webhook_url: Some(webhook_url),
+        ..Default::default()
+    };
+    Ok(update_cn_scheduler_policy(app, patch)
+        .await?
+        .policy
+        .webhook_url)
+}
+
+#[tauri::command]
+pub(crate) async fn test_webhook_notification(
+    app: crate::ProfileApp,
+    webhook_url: Option<String>,
+) -> Result<String, String> {
+    let url = match webhook_url.filter(|url| !url.trim().is_empty()) {
+        Some(url) => url,
+        None => get_webhook_url(app).await?.ok_or("请先填写 Webhook 地址")?,
+    };
+    crate::webhook::send_webhook(
+        &url,
+        "test",
+        "达·芬奇工房",
+        "Webhook 通知测试成功，后续运行异常暂停或完成将自动推送至此。",
+    )
+    .await?;
+    Ok("测试消息已发送".into())
+}
+
+fn save_policy(
+    state: &mut SchedulerState,
+    patch: PolicyPatch,
+    persist: impl FnOnce(&SchedulerState) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut next = state.policy.clone();
+    if let Some(url) = patch.webhook_url {
+        next.webhook_url = if url.trim().is_empty() {
+            None
+        } else {
+            Some(crate::webhook::validate_webhook_url(&url)?)
+        };
+    }
+    if let Some(allow_teapot) = patch.allow_teapot {
+        next.allow_teapot = allow_teapot;
+    }
+    if let Some(limit) = patch.max_consecutive_task_failures {
+        next.max_consecutive_task_failures = limit;
+    }
+    if let Some(limit) = patch.max_consecutive_global_failures {
+        next.max_consecutive_global_failures = limit;
+    }
+    next.enforce_safety();
+    let previous = std::mem::replace(&mut state.policy, next);
+    if let Err(error) = persist(state) {
+        state.policy = previous;
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn update_cn_scheduler_policy(
     app: crate::ProfileApp,
     patch: PolicyPatch,
 ) -> Result<SchedulerState, String> {
-    let store = app.state::<SchedulerStore>();
-    let mut ctrl = store.0.lock_or_recover();
-    ensure_loaded(&app, &mut ctrl)?;
-    if let Some(allow_teapot) = patch.allow_teapot {
-        ctrl.state.policy.allow_teapot = allow_teapot;
-    }
-    if let Some(limit) = patch.max_consecutive_task_failures {
-        ctrl.state.policy.max_consecutive_task_failures = limit;
-    }
-    if let Some(limit) = patch.max_consecutive_global_failures {
-        ctrl.state.policy.max_consecutive_global_failures = limit;
-    }
-    if let Some(url) = patch.webhook_url {
-        ctrl.state.policy.webhook_url = Some(url);
-    }
-    ctrl.state.policy.enforce_safety();
-    persist_and_emit(&app, &ctrl.state)?;
-    Ok(ctrl.state.clone())
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = app.state::<SchedulerStore>();
+        let mut ctrl = store.0.lock_or_recover();
+        ensure_loaded(&app, &mut ctrl)?;
+        save_policy(&mut ctrl.state, patch, |state| {
+            persist_and_emit(&app, state)
+        })?;
+        let _ = app.emit("cn-scheduler-state", &ctrl.state);
+        Ok(ctrl.state.clone())
+    })
+    .await
+    .map_err(|_| "保存自动调度策略失败".to_string())?
 }
 
 #[tauri::command]

@@ -95,6 +95,7 @@ pub(crate) enum TaskOutcome {
     FatalSafetyPause {
         reason: String,
     },
+    ManualChapterStop,
 }
 
 pub(super) fn hud_is_fresh(hud: &TerminalHudSnapshot, now_ts: i64) -> bool {
@@ -534,6 +535,15 @@ pub(crate) fn apply_task_outcome(
             } else {
                 state.message = format!("「{title}」失败：{reason}");
             }
+        }
+        TaskOutcome::ManualChapterStop => {
+            state.tasks[idx].status = TaskStatus::Idle;
+            state.tasks[idx].next_run_at = None;
+            state.phase = SchedulerPhase::Stopped;
+            state.next_wake_at = None;
+            state.message = "已手动停止推图和本次调度，章节进度已保留".into();
+            state.tasks[idx].last_message = state.message.clone();
+            state.push_log(now_ts, "info", Some(task_id), state.message.clone());
         }
         TaskOutcome::FatalSafetyPause { reason } => {
             state.tasks[idx].last_message = reason.clone();

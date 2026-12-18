@@ -321,14 +321,19 @@ proptest! {
             Just("特殊编成"),
             Just("只有助战"),
             Just("仅限助战"),
+            Just("限定3骑出击"),
+            Just("无法出击"),
+            Just("出击不可"),
         ],
         danger in prop_oneof![Just("购买"), Just("AP恢复"), Just("使用圣晶石")],
         conf in 0.92f64..0.999f64,
     ) {
         let header = vec![frag(marker, 0.30, 0.14, 0.30, 0.06, conf)];
-        prop_assert!(has_cn_special_story_formation_evidence(false, &header, &[], 0));
-        prop_assert!(has_cn_special_story_formation_evidence(true, &[], &[], 0));
-        prop_assert!(!has_cn_special_story_formation_evidence(false, &[], &[], 0));
+        prop_assert!(has_cn_special_story_formation_evidence(&header, &[]));
+        let event = vec![frag("战斗开始 期间限定 活动限定", 0.55, 0.45, 0.30, 0.06, conf)];
+        prop_assert!(!has_cn_special_story_formation_evidence(&event, &event));
+        prop_assert!(has_cn_special_story_formation_evidence(&event, &header));
+        prop_assert!(!has_cn_special_story_formation_evidence(&[], &[]));
 
         let auto_titles = vec![frag("自动编成执行确认", 0.36, 0.14, 0.28, 0.06, conf)];
         let auto_buttons = vec![frag("自动编成", 0.62, 0.78, 0.14, 0.06, conf)];

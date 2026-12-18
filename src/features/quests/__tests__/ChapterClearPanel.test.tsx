@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Theme } from "@radix-ui/themes";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -304,6 +305,67 @@ it("keeps failed reads retryable without suggesting the chapter is finished", as
   await user.click(screen.getByRole("button", { name: "刷新清单与进度" }));
   expect(await screen.findByText("月球之巅")).toBeVisible();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it.each([true, false])("preserves the current team’s story draft when cancelling another team’s workflow (has draft: %s)", async (hasDraft) => {
+  const foreignWorkflow: ChapterClearWorkflow = {
+    ...structuredClone(initial),
+    mode: "storyPush",
+    chapterId: 108,
+    chapterName: "终局特异点",
+    projectId: "team-1",
+    stage: "paused",
+    message: "另一编队暂停",
+  };
+  state = foreignWorkflow;
+  const original = vi.mocked(invoke).getMockImplementation()!;
+  let finishCancel!: () => void;
+  let pendingCancel = false;
+  let staleRead = false;
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "get_cn_chapter_clear_workflow") {
+      if (staleRead) {
+        staleRead = false;
+        return structuredClone(foreignWorkflow);
+      }
+      return pendingCancel ? structuredClone(foreignWorkflow) : structuredClone(state);
+    }
+    if (command === "cancel_cn_chapter_clear_workflow") {
+      pendingCancel = true;
+      return new Promise<void>(resolve => {
+        finishCancel = () => {
+          pendingCancel = false;
+          state = null;
+          staleRead = true;
+          resolve();
+        };
+      });
+    }
+    return original(command, args);
+  });
+
+  function CurrentTeamPanel() {
+    const [draft, setDraft] = useState<MainStoryPushOptions | undefined>(hasDraft ? {
+      chapterId: 201,
+      startFromQuestId: 20101,
+      questTeamOverrides: { 20102: "team-2" },
+      storyUniversalAuto: false,
+      pauseOnSpecialQuests: false,
+    } : undefined);
+    return <>
+      <output data-testid="story-draft">{draft?.chapterId ?? "empty"}</output>
+      <ChapterClearPanel start={starter()} storyPushDraft={draft} onStoryPushDraftChange={setDraft} />
+    </>;
+  }
+
+  const user = userEvent.setup();
+  renderWithTheme(<CurrentTeamPanel />);
+  expect(await screen.findByText("另一编队暂停")).toBeVisible();
+  expect(screen.getByTestId("story-draft")).toHaveTextContent(hasDraft ? "201" : "empty");
+  await user.click(screen.getByRole("button", { name: "取消并清除任务" }));
+  await waitFor(() => expect(finishCancel).toBeTypeOf("function"));
+  await act(async () => finishCancel());
+  expect(screen.getByTestId("story-draft")).toHaveTextContent(hasDraft ? "201" : "empty");
 });
 
 it("keeps the same paused workflow after a failed resume and permits retry", async () => {
@@ -1007,6 +1069,44 @@ it("uses the catalog's special flags, selected start, team and pause overrides o
   expect(await screen.findByText("核对主线进度")).toBeVisible();
   expect(screen.getAllByText("待推进")).toHaveLength(3);
   expect(start.startStoryChapter).not.toHaveBeenCalled();
+});
+
+it("reloads the profile defaults and drops the previous chapter draft while mounted", async () => {
+  const user = userEvent.setup();
+  const original = vi.mocked(invoke).getMockImplementation()!;
+  renderWithTheme(<ChapterClearPanel start={starter()} />);
+  await user.click(screen.getByRole("combobox", { name: "主线章节" }));
+  await user.click(await screen.findByRole("option", { name: "终局特异点" }));
+  expect(screen.getByRole("checkbox", { name: /主线通用自动打法/ })).toBeChecked();
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => cmd === "get_cn_scheduler_snapshot"
+    ? { tasks: [{ kind: "storyPush", config: { storyUniversalAuto: false, pauseOnSpecialQuests: false } }] }
+    : original(cmd, args));
+  await act(async () => listeners.get("profile-changed")?.());
+  expect(screen.getByRole("combobox", { name: "主线章节" })).toHaveTextContent("当前地图快速续推");
+  expect(screen.getByRole("checkbox", { name: /主线通用自动打法/ })).not.toBeChecked();
+  expect(screen.getByRole("checkbox", { name: "高难 / 特殊战进入前暂停" })).not.toBeChecked();
+});
+
+it("keeps manual commands after editing the team and returning to story push", async () => {
+  const user = userEvent.setup(), start = starter();
+  function RoundTrip() {
+    const [draft, setDraft] = useState<MainStoryPushOptions>();
+    const [editing, setEditing] = useState(false);
+    return editing ? <button onClick={() => setEditing(false)}>返回推图</button> : (
+      <QuestGuide onBack={vi.fn()} chapterClearRequest={1} chapterClear={start}
+        storyPushDraft={draft} onStoryPushDraftChange={setDraft} onEditTeam={() => setEditing(true)} />
+    );
+  }
+  renderWithTheme(<RoundTrip />);
+  const auto = () => screen.getByRole("checkbox", { name: /主线通用自动打法/ });
+  await waitFor(() => expect(auto()).toBeChecked());
+  await user.click(auto());
+  await user.click(screen.getByRole("button", { name: "编辑编队" }));
+  await user.click(screen.getByRole("button", { name: "返回推图" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: /开始主线推进/ })).toBeEnabled());
+  expect(auto()).not.toBeChecked();
+  await user.click(screen.getByRole("button", { name: /开始主线推进/ }));
+  expect(start.startStoryPush).toHaveBeenCalledWith(expect.objectContaining({ storyUniversalAuto: false }));
 });
 
 it("renders manual story options from Rust independently of the scheduled task", async () => {

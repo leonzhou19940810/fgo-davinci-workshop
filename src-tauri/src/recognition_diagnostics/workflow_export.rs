@@ -366,6 +366,69 @@ mod tests {
     }
 
     #[test]
+    fn scheduler_webhooks_are_redacted_in_every_exported_entry() {
+        let profile = tempfile::tempdir().unwrap();
+        let urls = [
+            "https://open.feishu.cn/open-apis/bot/v2/hook/SECRET_FEISHU",
+            "https://oapi.dingtalk.com/robot/send?access_token=SECRET_DING",
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=SECRET_WECOM",
+            "http://custom.example/SECRET_OPAQUE",
+        ];
+        let scheduler = json!({
+            "policy": {"webhookUrl": urls[0]},
+            "history": [{"webhook_url": urls[1]}, {"WEBHOOKURL": urls[2]}, {"Webhook_Url": urls[3]}]
+        });
+        fs::write(profile.path().join("scheduler.json"), scheduler.to_string()).unwrap();
+        let state = read_persisted_workflows_readonly(profile.path());
+        assert_eq!(state["scheduler"], scheduler);
+        let target = profile.path().join("diag.zip");
+        let logs = [
+            format!("推送 {}", urls.join(" ")),
+            json!({"message": format!("日志 {}", scheduler)}).to_string(),
+            "access_token=SECRET_FRAGMENT&key=SECRET_FRAGMENT2 ?key=SECRET_FRAGMENT3".into(),
+        ];
+        write_workflow_diagnostic_zip(
+            &target,
+            false,
+            "scheduler",
+            urls[0],
+            state,
+            json!({"host": urls[3]}),
+            &logs,
+            &[],
+        )
+        .unwrap();
+        let mut zip = zip::ZipArchive::new(fs::File::open(target).unwrap()).unwrap();
+        let mut checked_state = false;
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).unwrap();
+            let mut text = String::new();
+            entry.read_to_string(&mut text).unwrap();
+            assert!(!text.contains("SECRET_"), "{}", entry.name().unwrap());
+            for url in urls {
+                assert!(
+                    !text.contains(url.split('/').nth(2).unwrap()),
+                    "{}",
+                    entry.name().unwrap()
+                );
+            }
+            if entry.name().unwrap() == "workflow-state.json" {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                let scheduler = &value["persistedState"]["scheduler"];
+                assert_eq!(scheduler["policy"]["webhookUrl"], "[已脱敏]");
+                for item in scheduler["history"].as_array().unwrap() {
+                    assert_eq!(
+                        item.as_object().unwrap().values().next().unwrap(),
+                        "[已脱敏]"
+                    );
+                }
+                checked_state = true;
+            }
+        }
+        assert!(checked_state);
+    }
+
+    #[test]
     fn workflow_diagnostic_zip_redacts_offline_usb_serials_across_all_files_and_verifies_sha256() {
         let profile = tempfile::tempdir().unwrap();
         let workflows_dir = profile.path().join("workflows");

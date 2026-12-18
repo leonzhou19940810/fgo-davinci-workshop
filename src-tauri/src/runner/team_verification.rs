@@ -52,6 +52,7 @@ pub enum TeamVerificationDecision {
 }
 
 pub struct TeamVerificationControl {
+    notified_check_id: Option<u64>,
     run_id: String,
     check_id: u64,
     pub report: Option<TeamVerificationReport>,
@@ -68,6 +69,7 @@ impl Default for TeamVerificationControl {
 impl TeamVerificationControl {
     pub(crate) fn new(run_id: uuid::Uuid) -> Self {
         Self {
+            notified_check_id: None,
             run_id: run_id.to_string(),
             check_id: 0,
             report: None,
@@ -93,6 +95,22 @@ impl TeamVerificationControl {
         };
         self.report = Some(report.clone());
         report
+    }
+
+    // The parent workflow is waiting on this child. The control is scoped
+    // to one run, and a retry allocates a new check id.
+    fn take_pause_notification(&mut self, report: &TeamVerificationReport, stopped: bool) -> bool {
+        if stopped
+            || self.decision.is_some()
+            || self.notified_check_id == Some(report.check_id)
+            || !self.report.as_ref().is_some_and(|current| {
+                current.run_id == report.run_id && current.check_id == report.check_id
+            })
+        {
+            return false;
+        }
+        self.notified_check_id = Some(report.check_id);
+        true
     }
 
     pub fn resolve(
@@ -440,6 +458,22 @@ impl Runner {
         self.transition_lifecycle(RunnerLifecycleEvent::VerificationBlocked);
         self.emit_warn("TeamConfirm", "编队检查未通过，已暂停，等待处理");
         let _ = self.app().emit(TEAM_VERIFICATION_EVENT, Some(&report));
+        let stopped = self.is_cancelled() || self.should_stop_after_current();
+        let notify = self
+            .team_verification
+            .lock_or_recover()
+            .take_pause_notification(&report, stopped);
+        if notify {
+            crate::webhook::notify_async(
+                self.app(),
+                "battle_team_verification_paused",
+                "编队战斗已暂停",
+                format!(
+                    "编队检查发现 {} 项不符，请核对编队后继续。",
+                    report.issues.len()
+                ),
+            );
+        }
         loop {
             if self.is_cancelled() {
                 break;

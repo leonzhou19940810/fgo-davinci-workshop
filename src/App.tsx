@@ -1,6 +1,6 @@
 import { Box, Flex, Spinner, Text } from "@radix-ui/themes";
 import type { UpdateCheckPreferences } from "./types/applicationUpdate";
-import { Suspense, useCallback, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
 import teapotIcon from "./assets/teapot.png";
 import { LazyPageErrorBoundary } from "./components/common/LazyPageErrorBoundary";
 import { retryableLazy } from "./utils/retryableLazy";
@@ -61,7 +61,7 @@ const lazyPageFallback = (
 import {
   type OperationLogEntry
 } from "./operationLog";
-import { invoke } from "./tauri";
+import { invoke, listen } from "./tauri";
 import {
   DEFAULT_BATTLE_START_PANEL,
   type BattleStartPanel,
@@ -73,7 +73,7 @@ import {
   type BattleDailyStatistics,
   type BattleRunStatus
 } from "./types/battleRunStatus";
-import type { ChapterClearWorkflow } from "./types/chapterClear";
+import type { ChapterClearWorkflow, MainStoryPushOptions } from "./types/chapterClear";
 import type { CraftEssence } from "./types/craftEssence";
 import type { EmberContinuationDraft } from "./types/emberWorkflow";
 import type { MysticCode } from "./types/mysticCode";
@@ -114,6 +114,13 @@ function App({
   const navigationLocked = settingsLockedReason !== undefined;
   const [emberQuery, setEmberQuery] = useState<string>();
   const [chapterClearRequest, setChapterClearRequest] = useState(0);
+  const [storyPushDrafts, setStoryPushDrafts] = useState(() => new Map<string, MainStoryPushOptions>());
+  // The editor unmounts the chapter panel, so profile changes must be
+  // observed here even if the new profile reuses the same project ids.
+  useEffect(() => {
+    const subscription = listen("profile-changed", () => setStoryPushDrafts(new Map()));
+    return () => { void subscription.then(stop => stop()).catch(() => {}); };
+  }, []);
   const [emberContinuation, setEmberContinuation] = useState<EmberContinuationDraft>();
   const [view, setView] = useState<View>("home");
   const [openCalculator, setOpenCalculator] = useState(false);
@@ -121,6 +128,7 @@ function App({
   const handleServerChange = useCallback((next: Server) => {
     setServer(next);
     if (next !== "CN") {
+      setStoryPushDrafts(new Map());
       setView(current => current === "questGuide" || current === "scheduler" ? "home" : current);
     }
   }, []);
@@ -324,6 +332,20 @@ function App({
     setSkillEditorLayout,
     startupReady,
   });
+
+  const draftKey = JSON.stringify([server, activeProject?.id ?? null]);
+  const storyPushDraft = storyPushDrafts.get(draftKey);
+  const setStoryPushDraft = useCallback((update: SetStateAction<MainStoryPushOptions | undefined>) => {
+    setStoryPushDrafts(previous => {
+      const current = previous.get(draftKey);
+      const next = typeof update === "function" ? update(current) : update;
+      if (next === current) return previous;
+      const drafts = new Map(previous);
+      if (next) drafts.set(draftKey, next);
+      else drafts.delete(draftKey);
+      return drafts;
+    });
+  }, [draftKey]);
 
   const handleGotoRunSettings = useCallback(() => {
     if (!activeProject || commandBusy) return;
@@ -611,6 +633,8 @@ function App({
             ) : view === "questGuide" && server === "CN" ? (
               <QuestGuide
                 chapterClearRequest={chapterClearRequest}
+                storyPushDraft={storyPushDraft}
+                onStoryPushDraftChange={setStoryPushDraft}
                 onBack={handleOpenHome}
                 emberQuery={emberQuery}
                 accountSnapshot={accountSnapshot}

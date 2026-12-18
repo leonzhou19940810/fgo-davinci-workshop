@@ -686,6 +686,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn login_response_picker_accepts_php_and_previous_formats() {
+        for extension in ["json", "har", "txt", "php"] {
+            assert!(MANUAL_CAPTURE_FILE_EXTENSIONS.contains(&extension));
+        }
+    }
+
+    #[test]
     fn silent_pm_path_exit_one_prompts_for_reqable_even_with_setup_consent() {
         for approved in [false, true] {
             let store = ChaldeaSyncStore::default();
@@ -896,12 +903,14 @@ mod tests {
     }
 }
 
+pub(crate) const MANUAL_CAPTURE_FILE_EXTENSIONS: &[&str] = &["json", "har", "txt", "php"];
+
 #[tauri::command]
 pub(crate) async fn pick_manual_capture_file(app: ProfileApp) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         app.file_dialog()
             .set_title("选择登录抓包")
-            .add_filter("登录响应", &["json", "har", "txt"])
+            .add_filter("登录响应", MANUAL_CAPTURE_FILE_EXTENSIONS)
             .blocking_pick_file()
             .map(|file| {
                 file.into_path()

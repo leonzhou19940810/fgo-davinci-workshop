@@ -529,6 +529,34 @@ mod tests {
     }
 
     #[test]
+    fn imports_toplogin_php_as_a_login_response() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("toplogin.php");
+        std::fs::write(&path, raw(7, Some(123), 9)).unwrap();
+        let body = read_file(path.to_string_lossy().into_owned()).unwrap();
+        let history = HistoryStore::new(root.path().join("history"));
+        let imported = parse(&body, Server::Cn)
+            .unwrap()
+            .commit(
+                &AccountStore::new(root.path().into()),
+                &history,
+                &AccountCatalog::default(),
+                None,
+                1,
+            )
+            .unwrap();
+        assert_eq!(imported.captured_at, Some(123000));
+        assert_eq!(
+            history
+                .account_inventory(&imported.record_id, Server::Cn)
+                .unwrap()
+                .bonds[&100100]
+                .rank,
+            Some(9)
+        );
+    }
+
+    #[test]
     fn jp_file_is_available_after_reopening_without_exposing_headers_or_query() {
         let root = tempfile::tempdir().unwrap();
         let account = AccountStore::new(root.path().into());

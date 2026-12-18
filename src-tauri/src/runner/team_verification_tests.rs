@@ -530,3 +530,143 @@ fn skipped_story_team_check_still_switches_to_generic_strategy_on_auto_formation
     );
     assert!(run.team_verification.lock_or_recover().report.is_none());
 }
+
+fn story_runner(skip: bool, configured: bool) -> Runner {
+    let mut project = project();
+    if configured {
+        project.slots[0].servant_id = Some(1);
+    }
+    let mut config = RunConfig::from_project(&project);
+    config.story_clear = true;
+    config.chapter_clear = true;
+    config.story_universal_auto = false;
+    config.skip_team_verification = skip;
+    let run = BattleRunHandle::new(uuid::Uuid::new_v4(), RunnerState::Running, Some(1));
+    let mut runner = Runner::cancel_on_detection(config, &run);
+    runner.server = Server::Cn;
+    runner.team_check_targets = build_team_check_targets(&project, None, None, Server::Cn).unwrap();
+    runner.scenes = crate::commands::projects::load_test_editor_waves();
+    runner.scenes[0].turns[0].enemy_target = Some("enemy_2".into());
+    runner
+}
+
+#[test]
+fn auto_formation_takes_priority_over_a_match_only_for_cn_story() {
+    let mut runner = story_runner(false, true);
+    runner.story_auto_formation_steps = 1;
+    let frame = Path::new("unused");
+    runner.server = Server::Jp;
+    assert!(!runner.check_special_story_formation(frame));
+    runner.server = Server::Cn;
+    runner.config.story_clear = false;
+    assert!(!runner.check_special_story_formation(frame));
+    runner.config.story_clear = true;
+    assert!(runner.check_special_story_formation(frame));
+    assert!(runner.config.story_support_only);
+    assert!(!runner.check_special_story_formation(frame));
+}
+
+#[test]
+fn battle_start_never_bypasses_team_verification_or_changes_commands() {
+    use crate::runner::prebattle::StoryFormationFrame;
+    let ce = TeamCheckIssue {
+        kind: TeamCheckKind::CraftEssence,
+        ..issue()
+    };
+    let outfit = TeamCheckIssue {
+        kind: TeamCheckKind::MysticCode,
+        ..issue()
+    };
+    for (skip, configured, mut issues) in [
+        (true, true, vec![]),
+        (false, false, vec![]),
+        (false, true, vec![]),
+        (false, true, vec![ce.clone()]),
+        (false, true, vec![outfit.clone()]),
+        (false, true, vec![issue()]),
+        (
+            false,
+            true,
+            vec![
+                TeamCheckIssue {
+                    reason: "无法识别：缺少从者图片".into(),
+                    ..issue()
+                },
+                ce,
+                outfit,
+            ],
+        ),
+    ] {
+        let mut runner = story_runner(skip, configured);
+        let before = serde_json::to_value((&runner.scenes, &issues)).unwrap();
+        if runner.check_story_formation_with(|_| StoryFormationFrame::BattleStart) {
+            issues.clear();
+        }
+        assert!(!runner.config.story_support_only);
+        assert_eq!(
+            serde_json::to_value((&runner.scenes, &issues)).unwrap(),
+            before
+        );
+    }
+}
+
+#[test]
+fn both_matched_frontline_and_skipped_checks_still_read_story_restrictions() {
+    use crate::runner::prebattle::StoryFormationFrame;
+    for skip in [false, true] {
+        for (header, backline, forced) in [
+            ("仅限先发", "", true),
+            ("固定编成", "", true),
+            ("", "限定3骑出击", true),
+            ("", "无法出击", true),
+            ("", "期间限定", false),
+            ("", "活动限定", false),
+            ("", "", false),
+        ] {
+            let mut runner = story_runner(skip, true);
+            let fragments = |text: &str| {
+                vec![crate::screen::OcrFragment {
+                    text: text.into(),
+                    ocr_confidence: 0.96,
+                    region: NormRect {
+                        x: 0.5,
+                        y: 0.45,
+                        w: 0.2,
+                        h: 0.1,
+                    },
+                }]
+            };
+            assert_eq!(
+                runner.check_story_formation_with(|_| StoryFormationFrame::Text {
+                    header: fragments(header),
+                    backline: fragments(backline),
+                }),
+                forced
+            );
+            assert_eq!(runner.config.story_support_only, forced);
+        }
+    }
+}
+
+#[test]
+fn nested_battles_notify_once_per_active_run_and_check() {
+    let mut previous = None;
+    for scheduler in [false, true] {
+        let mut runner = story_runner(false, true);
+        runner.config.scheduler_zero_spend = scheduler;
+        assert!(runner.config.chapter_clear);
+        let mut control = runner.team_verification.lock_or_recover();
+        let first = control.block(vec![issue()]);
+        if let Some(stale) = previous {
+            assert!(!control.take_pause_notification(&stale, false));
+        }
+        assert!(control.take_pause_notification(&first, false));
+        assert!(!control.take_pause_notification(&first, false));
+        let retry = control.block(vec![issue()]);
+        assert!(!control.take_pause_notification(&first, false));
+        assert!(control.take_pause_notification(&retry, false));
+        let cancelled = control.block(vec![issue()]);
+        assert!(!control.take_pause_notification(&cancelled, true));
+        previous = Some(first);
+    }
+}

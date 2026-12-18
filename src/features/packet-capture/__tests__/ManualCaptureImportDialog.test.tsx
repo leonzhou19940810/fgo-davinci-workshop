@@ -13,16 +13,17 @@ const original = vi.mocked(invoke).getMockImplementation()!;
 
 describe("手动导入抓包", () => {
   afterEach(() => { vi.mocked(invoke).mockReset().mockImplementation(original); });
-  it("chooses a local file and forwards the saved snapshot without an ADB request", async () => {
+  it.each(["login.har", "toplogin.php"])("chooses %s and forwards the saved snapshot without an ADB request", async filename => {
+    const path = `C:\\抓包\\${filename}`;
     const user = userEvent.setup();
     const onImported = vi.fn(), onClose = vi.fn();
-    vi.mocked(invoke).mockReset().mockResolvedValueOnce("C:\\抓包\\login.har").mockResolvedValueOnce(imported);
+    vi.mocked(invoke).mockReset().mockResolvedValueOnce(path).mockResolvedValueOnce(imported);
     renderWithTheme(<ManualCaptureImportDialog onClose={onClose} onImported={onImported} />);
     expect(screen.getByText("仅本地解析业务字段，不上传、不保存登录凭据")).toBeVisible();
-    await user.click(screen.getByRole("button", { name: /选择文件/ }));
-    expect(await screen.findByText("login.har")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "选择文件 (.json / .har / .txt / .php)" }));
+    expect(await screen.findByText(filename)).toBeVisible();
     await user.click(screen.getByRole("button", { name: "导入抓包" }));
-    expect(vi.mocked(invoke).mock.calls).toEqual([["pick_manual_capture_file"], ["import_manual_capture_file", { path: "C:\\抓包\\login.har", expectedConfirmationToken: null }]]);
+    expect(vi.mocked(invoke).mock.calls).toEqual([["pick_manual_capture_file"], ["import_manual_capture_file", { path, expectedConfirmationToken: null }]]);
     expect(onImported).toHaveBeenCalledWith(imported);
     expect(onClose).toHaveBeenCalledOnce();
   });

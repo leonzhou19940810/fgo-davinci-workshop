@@ -41,6 +41,8 @@ struct Simulation {
     cancelled: bool,
     cancel_at_entry: bool,
     fail_battle: bool,
+    cancel_child: bool,
+    paused_by_manual_stop: bool,
     skip_first_check: bool,
     failed_settlement: Option<u32>,
     fatal_diagnosis_after: Option<u32>,
@@ -114,6 +116,8 @@ impl Simulation {
             cancelled: false,
             cancel_at_entry: false,
             fail_battle: false,
+            cancel_child: false,
+            paused_by_manual_stop: false,
             skip_first_check: false,
             failed_settlement: None,
             fatal_diagnosis_after: None,
@@ -299,7 +303,7 @@ impl Port for Simulation {
         self.rotation.full |= bond_observations
             .iter()
             .any(|o| o.servant_name.as_deref() == Some("阿拉什") && o.level == Some(10));
-        Ok(BattleOutcome {
+        let outcome = BattleOutcome {
             bond_observations,
             team_verification_skipped: self.skip_first_check && self.battle_calls == 1,
             returned_to_map: false,
@@ -307,10 +311,12 @@ impl Port for Simulation {
             attempt_id: attempt,
             finished: !self.fail_battle && self.failed_settlement.is_none(),
             completed: self.failed_settlement.unwrap_or(if self.fail_battle { 0 } else { 1 }),
-            cancelled: false,
+            cancelled: self.cancel_child,
             stop_after: self.stop_after,
             error_message: None,
-        })
+        };
+        self.paused_by_manual_stop = outcome.manually_stopped();
+        Ok(outcome)
     }
 }
 
@@ -1137,6 +1143,7 @@ mod story_mode_tests {
         inject_defeat: bool,
         inject_ap_recovery: bool,
         fail_battle: bool,
+        cancel_child: bool,
         relocated_batches: Vec<Vec<StoryQuestRow>>,
         auto_locate_calls: usize,
         in_progress_battle: bool,
@@ -1185,6 +1192,7 @@ mod story_mode_tests {
                 inject_defeat: false,
                 inject_ap_recovery: false,
                 fail_battle: false,
+                cancel_child: false,
                 relocated_batches: Vec::new(),
                 auto_locate_calls: 0,
                 in_progress_battle: false,
@@ -1472,9 +1480,9 @@ mod story_mode_tests {
                 returned_to_map: false,
                 reached_settlement: false,
                 attempt_id: attempt,
-                finished: !self.fail_battle,
-                completed: if self.fail_battle { 0 } else { 1 },
-                cancelled: false,
+                finished: !self.fail_battle && !self.cancel_child,
+                completed: u32::from(!self.fail_battle && !self.cancel_child),
+                cancelled: self.cancel_child,
                 stop_after: false,
                 error_message: None,
             })
@@ -1826,6 +1834,24 @@ mod story_mode_tests {
         assert_eq!(err_sim.observed_route_free_support, vec![false]);
         assert_eq!(err_sim.observed_battle_free_support, vec![false]);
         assert_eq!(err_sim.saved.workflow.quests[0].chapter_id, 0);
+    }
+
+    #[tokio::test]
+    async fn story_list_preserves_manual_child_stop_as_a_resumable_pause() {
+        let mut sim = StorySim::new(
+            vec![make_row("第1节 雪降冥界", Some(0), 0, 1, false, false)],
+            vec![true],
+        );
+        sim.cancel_child = true;
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!(sim.battle_calls, 1);
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        assert_eq!(sim.saved.workflow.battle_runs, 0);
+        let state = super::super::Control {
+            current: Some(sim.saved),
+            ..Default::default()
+        };
+        assert!(super::super::runtime::standalone_notification(&state, sim.cancel_child).is_none());
     }
 
     #[tokio::test]
@@ -5526,4 +5552,178 @@ fn missing_support_options_wait_then_pause_without_a_tap() {
             }
         }
     }
+}
+
+#[test]
+fn standalone_chapter_webhooks_only_cover_uncancelled_terminal_stages() {
+    use super::runtime::standalone_notification;
+    use std::sync::atomic::Ordering;
+    use ChapterClearStage::*;
+    let mut state = super::Control {
+        current: Some(Simulation::new(2).saved),
+        ..Default::default()
+    };
+    for (stage, event) in [
+        (Paused, "chapter_clear_paused"),
+        (WaitingAp, "chapter_clear_waiting_ap"),
+        (Completed, "chapter_clear_completed"),
+    ] {
+        let workflow = &mut state.current.as_mut().unwrap().workflow;
+        workflow.stage = stage;
+        workflow.completed_quests = 2;
+        workflow.battle_runs = 5;
+        workflow.message = "等待确认".into();
+        let (actual, _, message) = standalone_notification(&state, false).unwrap();
+        assert_eq!(actual, event);
+        assert!(message.contains("奏章Ⅲ"));
+        if stage == Completed {
+            assert!(message.contains("2 关") && message.contains("5 场"));
+        } else if stage == WaitingAp {
+            assert!(message.contains("等待自然回体"));
+        } else {
+            assert!(message.contains("等待确认"));
+        }
+        state.scheduler_binding = Some(("scheduler".into(), Default::default()));
+        assert!(standalone_notification(&state, false).is_none());
+        state.scheduler_binding = None;
+        state.cancel.store(true, Ordering::Relaxed);
+        assert!(standalone_notification(&state, false).is_none());
+        state.cancel.store(false, Ordering::Relaxed);
+    }
+    for stage in [
+        Scanning,
+        Entering,
+        Battling,
+        Verifying,
+        Stopped,
+        Interrupted,
+    ] {
+        state.current.as_mut().unwrap().workflow.stage = stage;
+        assert!(standalone_notification(&state, false).is_none());
+    }
+}
+
+#[tokio::test]
+async fn stopping_only_the_child_saves_a_resumable_pause_without_notifying() {
+    let mut sim = Simulation::new(1);
+    sim.fail_battle = true;
+    sim.cancel_child = true;
+    sim.execute().await;
+    assert!(!sim.cancelled && sim.paused_by_manual_stop);
+    sim.reload();
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+    let state = super::Control {
+        current: Some(sim.saved.clone()),
+        ..Default::default()
+    };
+    assert!(super::runtime::standalone_notification(&state, sim.paused_by_manual_stop).is_none());
+    // A fresh launch has no suppression flag.
+    assert!(super::runtime::standalone_notification(&state, false).is_some());
+    sim.fail_battle = false;
+    sim.cancel_child = false;
+    sim.resume();
+    sim.execute().await;
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+}
+
+#[test]
+fn chapter_alert_does_not_forward_subprocess_arguments_or_external_drives() {
+    let mut state = super::Control {
+        current: Some(Simulation::new(1).saved),
+        ..Default::default()
+    };
+    for error in [
+        "Command '['adb', '-s', 'USB_XY7', 'shell']' timed out after 10 seconds",
+        "打不开 /Volumes/Backup Drive/私人目录/scene.png",
+        "未知错误：['--serial', 'USB_XY7'] /mnt/external/scene.png",
+    ] {
+        let wf = &mut state.current.as_mut().unwrap().workflow;
+        wf.stage = ChapterClearStage::Paused;
+        wf.message = error.into();
+        let (event, title, message) =
+            super::runtime::standalone_notification(&state, false).unwrap();
+        let payload = crate::webhook::build_webhook_payload(event, title, &message).to_string();
+        assert!(payload.contains("推图已暂停"));
+        for secret in ["USB_XY7", "Volumes", "私人目录", "scene.png", "--serial"] {
+            assert!(!payload.contains(secret), "{payload}");
+        }
+        assert_eq!(state.current.as_ref().unwrap().workflow.message, error);
+    }
+}
+
+#[tokio::test]
+async fn scheduled_child_stop_is_visible_only_to_its_dispatch_and_clears_on_resume() {
+    use super::{ChapterClearWorkflowStore, ChapterDispatch};
+    use crate::sync_util::MutexExt;
+    let mut sim = Simulation::new(1);
+    sim.fail_battle = true;
+    sim.cancel_child = true;
+    sim.execute().await;
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+    let store = ChapterClearWorkflowStore::default();
+    let id = sim.saved.workflow.id.clone();
+    let scheduler = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let mut state = store.0.lock_or_recover();
+        state.scheduler_binding = Some((id.clone(), scheduler.clone()));
+        state.current = Some(sim.saved.clone());
+        state.working = true;
+        assert!(super::runtime::finish_launch(&mut state, sim.paused_by_manual_stop).is_none());
+    }
+    assert!(store.stopped_manually(&id, &scheduler));
+    assert!(!store.stopped_manually("other", &scheduler));
+    assert!(!store.stopped_manually(&id, &Default::default()));
+    let dir = tempfile::tempdir().unwrap();
+    let dispatch = ChapterDispatch {
+        cancel: scheduler.clone(),
+        serial: sim.saved.serial.clone(),
+        revision: 1,
+        own_id: Some(id.clone()),
+        peer_id: None,
+    };
+    {
+        let mut state = store.0.lock_or_recover();
+        state
+            .begin_bound(
+                sim.saved,
+                &dir.path().join("resume.json"),
+                Some(&dispatch),
+                true,
+            )
+            .unwrap();
+        state.working = false;
+    }
+    assert!(!store.stopped_manually(&id, &scheduler));
+}
+
+#[test]
+fn scheduled_dock_stop_before_battle_is_manual_but_device_changes_are_not() {
+    use super::ChapterClearWorkflowStore;
+    use crate::sync_util::MutexExt;
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+
+    let store = ChapterClearWorkflowStore::default();
+    let scheduler = Arc::new(AtomicBool::new(false));
+    let mut saved = Simulation::new(1).saved;
+    let id = saved.workflow.id.clone();
+    {
+        let mut state = store.0.lock_or_recover();
+        state.scheduler_binding = Some((id.clone(), scheduler.clone()));
+        state.working = true;
+        state.cancel.store(true, Ordering::Release);
+        saved.mark_stopped();
+        state.current = Some(saved.clone());
+        // No battle callback has run at the time of this explicit dock stop.
+        assert!(super::runtime::finish_launch(&mut state, false).is_none());
+    }
+    assert!(store.stopped_manually(&id, &scheduler));
+    {
+        let mut state = store.0.lock_or_recover();
+        state.working = true;
+        super::workflow::pause(&mut saved, super::DEVICE_CHANGED.into());
+        state.current = Some(saved);
+        // A device change also cancels the child, but remains a safety pause.
+        assert!(super::runtime::finish_launch(&mut state, true).is_none());
+    }
+    assert!(!store.stopped_manually(&id, &scheduler));
 }

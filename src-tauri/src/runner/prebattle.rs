@@ -3,10 +3,13 @@
 //! This module owns TeamConfirm, TeamChange, and ServantSelect screen handling
 //! before the quest enters battle automation.
 
-use crate::sync_util::MutexExt;
-use super::team_verification::{TeamArtworkLoadGate, TeamArtworkLoadWait, TEAM_ARTWORK_LOAD_POLL};
+use super::team_verification::{
+    TeamArtworkLoadGate, TeamArtworkLoadWait, TeamCheckResult,
+    TEAM_ARTWORK_LOAD_POLL,
+};
 use super::*;
 use crate::screen::TeapotState;
+use crate::sync_util::MutexExt;
 
 /// Normalized location of the Master outfit icon on the TeamConfirm page.
 /// The game keeps this control anchored to the lower-left corner across
@@ -79,22 +82,42 @@ impl Runner {
     /// Forced formations change the battle strategy even when the user
     /// skipped checking their own servants, CEs and mystic code.
     pub(super) fn check_special_story_formation(&mut self, image_path: &Path) -> bool {
+        self.check_story_formation_with(|runner| {
+            StoryFormationFrame::read_text(runner.sidecar(), image_path)
+        })
+    }
+
+    pub(super) fn check_story_formation_with(
+        &mut self,
+        read_text: impl FnOnce(&mut Self) -> StoryFormationFrame,
+    ) -> bool {
         if !self.config.story_clear || self.config.story_support_only || self.server != Server::Cn {
             return false;
         }
-        // Prior auto-formation can select the battle strategy, but cannot
-        // establish what is visible on a later item-verification frame.
-        if self.story_auto_formation_steps == 0
-            && !StoryFormationFrame::read(self.sidecar(), image_path).visible_on_frame()
-        {
+        // The start button is common to ordinary post-dialogue battles. Team
+        // verification (including recognition failures) cannot prove a restriction.
+        if self.story_auto_formation_steps == 0 && !read_text(self).has_restriction() {
             return false;
         }
         self.emit(
             "TeamConfirm",
-            "检测到剧情特殊/限定编成（战斗开始/仅限先发/限定出击/自动编成），自动切换通用宝具优先打法",
+            "检测到剧情特殊/限定编成（仅限先发/固定编成/限定出击/自动编成），自动切换通用宝具优先打法",
         );
         self.enable_story_support_only_mode();
         true
+    }
+
+    // The restriction banner can appear before the portraits have loaded.
+    fn observe_team_artwork_load(
+        result: &mut TeamCheckResult,
+        special_story_formation: bool,
+        artwork_wait: &mut TeamArtworkLoadWait,
+        at: Instant,
+    ) -> TeamArtworkLoadGate {
+        if special_story_formation {
+            result.issues.clear();
+        }
+        artwork_wait.observe(!result.issues.is_empty(), at)
     }
 
     fn start_quest(&mut self) -> AutomationResult<()> {
@@ -154,8 +177,13 @@ impl Runner {
                 }
             }
             let mut result = self.check_team(&image_path);
-            if artwork_wait.observe(!result.issues.is_empty(), self.clock.now())
-                == TeamArtworkLoadGate::Waiting
+            let special_story_formation = self.check_special_story_formation(&image_path);
+            if Self::observe_team_artwork_load(
+                &mut result,
+                special_story_formation,
+                &mut artwork_wait,
+                self.clock.now(),
+            ) == TeamArtworkLoadGate::Waiting
             {
                 if !loading_message_emitted {
                     self.emit("TeamConfirm", "等待编队立绘加载…");
@@ -164,9 +192,6 @@ impl Runner {
                 drop(snapshot);
                 self.clock.sleep(TEAM_ARTWORK_LOAD_POLL);
                 continue;
-            }
-            if self.check_special_story_formation(&image_path) {
-                result.issues.clear();
             }
             manual_recovery = if self.config.story_support_only {
                 None
@@ -263,9 +288,13 @@ impl Runner {
             return false;
         };
         let image_path = snapshot.path().join("team-confirm.png");
-        matches!(self.sidecar().detect(Some(&image_path)), Ok(Screen::TeamConfirm))
-            && !self.sidecar().recognize_owned_grand_ce(&image_path, None)
-                .is_ok_and(|frame| frame.popup_present)
+        matches!(
+            self.sidecar().detect(Some(&image_path)),
+            Ok(Screen::TeamConfirm)
+        ) && !self
+            .sidecar()
+            .recognize_owned_grand_ce(&image_path, None)
+            .is_ok_and(|frame| frame.popup_present)
     }
 
     fn capture_team_confirm_frame(&mut self) -> AutomationResult<tempfile::TempDir> {
@@ -385,6 +414,10 @@ impl StoryFormationFrame {
         {
             return Self::BattleStart;
         }
+        Self::read_text(cv, image_path)
+    }
+
+    fn read_text(cv: &mut SidecarClient, image_path: &Path) -> Self {
         let mut read = |region| {
             cv.ocr_region(Some(image_path), region)
                 .map(|r| r.fragments)
@@ -406,49 +439,49 @@ impl StoryFormationFrame {
         }
     }
 
+    /// Only identifies a story TeamConfirm frame for the raw consumables recheck.
     pub(super) fn visible_on_frame(&self) -> bool {
+        matches!(self, Self::BattleStart) || self.has_restriction()
+    }
+
+    fn has_restriction(&self) -> bool {
         match self {
-            Self::BattleStart => true,
+            Self::BattleStart => false,
             Self::Text { header, backline } => {
-                has_cn_special_story_formation_evidence(false, header, backline, 0)
+                has_cn_special_story_formation_evidence(header, backline)
             }
         }
     }
 }
 
+/// Explicit OCR restrictions, independent of the start button and prior frames.
 pub(crate) fn has_cn_special_story_formation_evidence(
-    is_battle_start_btn: bool,
     header_fragments: &[crate::screen::OcrFragment],
     backline_fragments: &[crate::screen::OcrFragment],
-    auto_formation_steps: u32,
 ) -> bool {
-    if is_battle_start_btn || auto_formation_steps > 0 {
-        return true;
-    }
-    let header: String = header_fragments
-        .iter()
-        .filter(|f| f.ocr_confidence >= 0.85)
-        .map(|f| f.text.replace(' ', ""))
-        .collect();
-    if header.contains("仅限先发")
-        || header.contains("出击成员固定")
-        || header.contains("固定编成")
-        || header.contains("特殊编成")
-        || header.contains("只有助战")
-        || header.contains("仅限助战")
-    {
-        return true;
-    }
-    let backline: String = backline_fragments
-        .iter()
-        .filter(|f| f.ocr_confidence >= 0.85)
-        .map(|f| f.text.replace(' ', ""))
-        .collect();
-    backline.contains("限定")
-        || backline.contains("只有助战")
-        || backline.contains("仅限助战")
-        || backline.contains("无法出击")
-        || backline.contains("出击不可")
+    [header_fragments, backline_fragments]
+        .into_iter()
+        .any(|fragments| {
+            let text: String = fragments
+                .iter()
+                .filter(|f| f.ocr_confidence >= 0.85)
+                .flat_map(|f| f.text.chars().filter(|c| !c.is_whitespace()))
+                .collect();
+            let text = text.replace("期间限定", "").replace("活动限定", "");
+            [
+                "仅限先发",
+                "出击成员固定",
+                "固定编成",
+                "特殊编成",
+                "只有助战",
+                "仅限助战",
+                "无法出击",
+                "出击不可",
+                "限定",
+            ]
+            .iter()
+            .any(|marker| text.contains(marker))
+        })
 }
 
 pub(crate) fn slot_x_position(index: u32) -> f64 {
@@ -466,6 +499,7 @@ pub(crate) fn slot_x_position(index: u32) -> f64 {
 #[cfg(test)]
 mod teapot_tests {
     use super::*;
+    use super::super::team_verification::{TeamCheckIssue, TeamCheckKind};
 
     fn frag(text: &str) -> crate::screen::OcrFragment {
         crate::screen::OcrFragment {
@@ -493,36 +527,56 @@ mod teapot_tests {
 
     #[test]
     fn special_story_formation_requires_positive_on_screen_evidence() {
-        // Normal unrestricted quest (wrong mystic code or party mismatch) MUST NOT bypass verification.
+        assert!(!StoryFormationFrame::BattleStart.has_restriction());
         assert!(!has_cn_special_story_formation_evidence(
-            false,
             &[frag("队伍编队 II")],
-            &[frag("支援成员")],
-            0,
+            &[frag("支援成员"), frag("期间"), frag("限定 活动限定")],
         ));
-        assert!(!has_cn_special_story_formation_evidence(false, &[], &[], 0));
-
-        // Real special-formation cases MUST authorize generic battle AI fallback.
-        assert!(has_cn_special_story_formation_evidence(true, &[], &[], 0));
-        assert!(has_cn_special_story_formation_evidence(false, &[], &[], 1));
+        assert!(!has_cn_special_story_formation_evidence(&[], &[]));
         assert!(has_cn_special_story_formation_evidence(
-            false,
             &[frag("仅限先发")],
-            &[],
-            0,
+            &[]
         ));
-        assert!(has_cn_special_story_formation_evidence(
-            false,
-            &[],
-            &[frag("限定3骑出击")],
-            0,
-        ));
-        assert!(has_cn_special_story_formation_evidence(
-            false,
-            &[],
-            &[frag("只有助战可以出击")],
-            0,
-        ));
+        for marker in [
+            "限定3骑出击",
+            "限定出击",
+            "只有助战可以出击",
+            "仅限助战",
+            "出击不可",
+            "无法出击",
+            "期间限定 限定出击",
+        ] {
+            assert!(has_cn_special_story_formation_evidence(
+                &[],
+                &[frag(marker)]
+            ));
+        }
+    }
+
+    #[test]
+    fn special_story_evidence_clears_artwork_issues_before_wait_gate() {
+        let mut result = TeamCheckResult {
+            issues: vec![TeamCheckIssue {
+                slot_index: Some(0),
+                kind: TeamCheckKind::Servant,
+                grand_ce_slot: None,
+                expected_name: "测试从者".into(),
+                reason: "立绘尚未加载".into(),
+            }],
+            evidence: serde_json::json!({}),
+        };
+        let mut artwork_wait = TeamArtworkLoadWait::default();
+        let now = Instant::now();
+        assert_eq!(
+            Runner::observe_team_artwork_load(&mut result, false, &mut artwork_wait, now),
+            TeamArtworkLoadGate::Waiting
+        );
+        assert!(!result.issues.is_empty());
+        assert_eq!(
+            Runner::observe_team_artwork_load(&mut result, true, &mut artwork_wait, now),
+            TeamArtworkLoadGate::Ready
+        );
+        assert!(result.issues.is_empty());
     }
 
     #[test]

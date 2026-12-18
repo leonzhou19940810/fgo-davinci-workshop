@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Box,
   Button,
@@ -7,12 +7,15 @@ import {
   Select,
   Spinner,
   Text,
+  TextField,
   Tooltip,
 } from "@radix-ui/themes";
 import type { ApplicationUpdateInfo, UpdateCheckPreferences } from "../../types/applicationUpdate";
 import { DiamondSwitch } from "../../components/common/DiamondSwitch";
 import { forkAttribution } from "../../config/forkAttribution";
 import { GuideLinks, WelcomeGuideDialog } from "../home/WelcomeGuideDialog";
+import type { SchedulerState } from "../../types/scheduler";
+import { formatInvokeError } from "../../utils/formatInvokeError";
 import { SettingsRow } from "./SettingsRow";
 import { TouchControlSetting } from "./TouchControlSetting";
 import { invoke, listen, openExternalUrl } from "../../tauri";
@@ -42,6 +45,87 @@ const podSources = {
   manualConfirmed: "手动确认",
 };
 const podStates = { unknown: "尚未确认", locked: "未解锁", unlocked: "已解锁" };
+
+function WebhookSetting() {
+  const [savedUrl, setSavedUrl] = useState<string>();
+  const [draft, setDraft] = useState<string>();
+  const [pending, setPending] = useState<"save" | "test" | null>(null);
+  const [error, setError] = useState("");
+  const [feedback, setFeedback] = useState("");
+  // A defined draft (including an explicitly cleared field) always wins
+  // over an in-flight read. Never submit the initial placeholder.
+  const url = draft ?? savedUrl ?? "";
+  const [webhookLoaded, setWebhookLoaded] = useState(false);
+  const loadVersion = useRef(0);
+  const canSave = webhookLoaded && (savedUrl !== undefined || !!url.trim());
+
+  useEffect(() => {
+    let active = true;
+    const version = ++loadVersion.current;
+    const subscription = listen<SchedulerState>("cn-scheduler-state", ({ payload }) => {
+      if (!active) return;
+      ++loadVersion.current;
+      setSavedUrl(payload.policy.webhookUrl ?? "");
+      setWebhookLoaded(true);
+      setFeedback("");
+    });
+    void invoke<string | null>("get_webhook_url").then(value => {
+      if (!active || version !== loadVersion.current) return;
+      setSavedUrl(value ?? "");
+      setWebhookLoaded(true);
+    }).catch(err => {
+      if (!active || version !== loadVersion.current) return;
+      setError(formatInvokeError(err));
+      setWebhookLoaded(true);
+    });
+    return () => {
+      active = false;
+      void subscription.then(stop => stop()).catch(() => {});
+    };
+  }, []);
+
+  async function submit(action: "save" | "test") {
+    if (pending || (action === "save" && !canSave)) return;
+    const version = action === "save" ? ++loadVersion.current : loadVersion.current;
+    setPending(action);
+    setError("");
+    setFeedback("");
+    try {
+      const webhookUrl = url.trim();
+      if (action === "test") {
+        setFeedback(await invoke<string>("test_webhook_notification", { webhookUrl }));
+      } else {
+        const saved = await invoke<string | null>("set_webhook_url", { webhookUrl });
+        // An event can arrive before the save response, including a newer
+        // change made in the scheduler.
+        if (version === loadVersion.current) setSavedUrl(saved ?? "");
+        setDraft(undefined);
+        setFeedback(saved ? "Webhook 地址已保存" : "运行状态通知已关闭");
+      }
+    } catch (err) {
+      setError(formatInvokeError(err));
+    } finally {
+      setPending(null);
+    }
+  }
+
+  return (
+    <section className="settings-basic-group" aria-label="运行状态通知">
+      <Heading as="h3" size="3" className="settings-basic-group-title">运行状态通知</Heading>
+      <SettingsRow label="Webhook 地址" description="接收自动调度、推图和编队连战的异常暂停与完成通知。支持飞书、钉钉、企业微信和通用 JSON。"
+        help={<>
+          <TextField.Root aria-label="Webhook 地址" value={url} placeholder="留空并保存即可关闭通知"
+            disabled={!!pending} onChange={e => { setDraft(e.target.value); setError(""); setFeedback(""); }} />
+          {feedback && <Text size="1" color="green" role="status">{feedback}</Text>}
+          {error && <Text size="1" color="red" role="alert">{error}</Text>}
+        </>}>
+        <Button size="2" variant="soft" disabled={!!pending || !url.trim()}
+          onClick={() => void submit("test")}>{pending === "test" ? "推送中…" : "测试推送"}</Button>
+        <Button size="2" disabled={!!pending || !canSave} onClick={() => void submit("save")}>保存</Button>
+      </SettingsRow>
+    </section>
+  );
+}
 
 function StormPodSetting() {
   const [status, setStatus] = useState<DevicePodStatus | null>(null);
@@ -535,6 +619,7 @@ export function SettingsBasicPage({
             </Select.Root>
           </SettingsRow>
         </section>
+        {active && <WebhookSetting />}
         <section className="settings-basic-group" aria-label="运行">
           <Heading as="h3" size="3" className="settings-basic-group-title">运行</Heading>
           {server && (

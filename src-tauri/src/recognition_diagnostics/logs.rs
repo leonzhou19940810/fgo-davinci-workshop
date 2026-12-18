@@ -119,6 +119,7 @@ struct RedactionPatterns {
     labeled_uid_cjk: Regex,
     labeled_name_ascii: Regex,
     labeled_name_cjk: Regex,
+    webhook_or_key: Regex,
     secret_token: Regex,
 }
 
@@ -155,6 +156,10 @@ fn patterns() -> &'static RedactionPatterns {
             r#"(御主名|御主名称|昵称)(\s*[:=：]\s*)(?:"[^"\r\n]+"|'[^'\r\n]+'|“[^”\r\n]+”|[^\s,，。;；"'\n]+)"#,
         )
         .unwrap(),
+        // Custom receivers may carry their credential in any path segment.
+        webhook_or_key: Regex::new(
+            r#"(?i)https?://[^\s"'<>]+|(?:[?&]key|access_token)=[^&\s"']+"#,
+        ).unwrap(),
         secret_token: Regex::new(
             r#"(?i)\b(api[_-]?key|authorization|access[_-]?token|refresh[_-]?token|token)(\s*[:=]\s*["']?)(?:bearer\s+)?[^\s,;"'\n]+"#,
         )
@@ -213,13 +218,15 @@ pub(super) fn collect_text_device_serials(text: &str, out: &mut Vec<(String, Str
 }
 
 fn redact_plain_text(text: &str, replacements: &[(String, String)]) -> String {
-    let mut result = text.to_string();
+    let p = patterns();
+    // Remove complete endpoints before inserting placeholders such as <device>
+    // into a URL, which could otherwise leave its path token visible.
+    let mut result = p.webhook_or_key.replace_all(text, "[已脱敏]").into_owned();
     for (source, replacement) in replacements {
         if !source.is_empty() {
             result = result.replace(source, replacement);
         }
     }
-    let p = patterns();
     result = p.windows_home_escaped.replace_all(&result, "<home>").into_owned();
     result = p.windows_home.replace_all(&result, "<home>").into_owned();
     result = p.unix_home.replace_all(&result, "<home>").into_owned();
@@ -298,6 +305,9 @@ fn redact_with(value: &mut Value, replacements: &[(String, String)]) {
         Value::Object(o) => {
             for (key, val) in o.iter_mut() {
                 match normalized_sensitive_key(key).as_str() {
+                    "webhookurl" if !val.is_null() => {
+                        *val = Value::String("[已脱敏]".into());
+                    }
                     "uid" | "userid" | "friendcode" | "masterid"
                         if matches!(val, Value::String(_) | Value::Number(_)) =>
                     {

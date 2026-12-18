@@ -183,6 +183,68 @@ describe("App active project restore", () => {
     expect(await screen.findByRole("tab", { name: "推图", selected: true })).toBeVisible();
   });
 
+  it("isolates story push options across editor team changes and clears them on profile reload", async () => {
+    installAppMock("project-1", { server: "CN" });
+    const original = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "get_cn_scheduler_snapshot") return {
+        tasks: [{ kind: "storyPush", config: { storyUniversalAuto: true, pauseOnSpecialQuests: true } }],
+      };
+      if (cmd === "list_cn_main_story_chapters") return {
+        updated: 1, dataPack: null, chapters: [{ id: 108, name: "终局特异点", era: "part1", routeMode: "singleMap",
+          questCount: 2, totalAp: 12, specialCount: 1, gimmickNote: "" }],
+      };
+      if (cmd === "get_cn_main_story_plan") return {
+        chapterId: 108, chapterName: "终局特异点", era: "part1", routeMode: "singleMap", gimmickNote: "",
+        quests: ["第1节 序幕", "第2节 交锋"].map((name, i) => ({ name, questId: 10801 + i, ap: 6,
+          specialQuest: i > 0, manualOnly: false, spot: "神殿", phaseCount: 1, rewardCount: 1 })),
+      };
+      return original(cmd, args);
+    });
+    const user = userEvent.setup();
+    renderWithTheme(<App theme="light" themePreference="system" onThemeChange={vi.fn()} />);
+    const push = await screen.findByRole("button", { name: "推图" });
+    const profileChanged = vi.mocked(listen).mock.calls.find(([name]) => name === "profile-changed")![1];
+    const chapter = () => screen.findByRole("combobox", { name: "主线章节" });
+    const auto = () => screen.findByRole("checkbox", { name: /主线通用自动打法/ });
+    const pause = () => screen.findByRole("checkbox", { name: "高难 / 特殊战进入前暂停" });
+    const edit = async () => user.click(screen.getByRole("button", { name: "编辑编队" }));
+    const switchTo = async (from: string, to: string) => {
+      await edit();
+      await user.click(await screen.findByRole("button", { name: from }));
+      await user.click(await screen.findByRole("button", { name: new RegExp("普通 " + to) }));
+      await screen.findByRole("button", { name: to });
+      await user.click(push);
+    };
+    await user.click(push);
+    await user.click(await chapter());
+    await user.click(await screen.findByRole("option", { name: "终局特异点" }));
+    await user.click(await auto());
+    await user.click(await pause());
+    await user.click(await screen.findByRole("combobox", { name: "起始节次" }));
+    await user.click(screen.getByRole("option", { name: /第2节 交锋/ }));
+    await user.click(screen.getByRole("combobox", { name: "第2节 交锋 队伍" }));
+    await user.click(screen.getByRole("option", { name: "到本关暂停选队" }));
+    await switchTo("第一套", "第二套");
+    expect(await chapter()).toHaveTextContent("当前地图快速续推");
+    expect(await auto()).toBeChecked();
+    await user.click(await screen.findByRole("button", { name: /开始主线推进/ }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_cn_main_story_push_workflow",
+      expect.objectContaining({ config: expect.objectContaining({ projectId: "project-2" }),
+        chapterId: 0, startFromQuestId: null, questTeamOverrides: {}, storyUniversalAuto: true })));
+    await switchTo("第二套", "第一套");
+    expect(await chapter()).toHaveTextContent("终局特异点");
+    expect(await auto()).not.toBeChecked();
+    expect(await pause()).not.toBeChecked();
+    expect(await screen.findByRole("combobox", { name: "起始节次" })).toHaveTextContent("第2节 交锋");
+    expect(await screen.findByRole("combobox", { name: "第2节 交锋 队伍" })).toHaveTextContent("到本关暂停选队");
+    await edit();
+    await act(async () => profileChanged({ event: "profile-changed", id: 1, payload: null }));
+    await user.click(push);
+    expect(await chapter()).toHaveTextContent("当前地图快速续推");
+    expect(await auto()).toBeChecked();
+  });
+
   it("starts a natural AP push from the current map with the active project only after clicking start", async () => {
     installAppMock("project-1", { server: "CN" });
     const original = vi.mocked(invoke).getMockImplementation()!;

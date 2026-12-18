@@ -1,11 +1,11 @@
-import { screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import { Theme } from "@radix-ui/themes";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithTheme } from "../../../test/renderWithTheme";
 import { invoke, listen } from "../../../tauri";
 import type { Project } from "../../../types/project";
-import type { SchedulerState } from "../../../types/scheduler";
+import type { SchedulerPolicyPatch, SchedulerState } from "../../../types/scheduler";
 import { SchedulerPage } from "../SchedulerPage";
 
 vi.mock("../../../tauri", () => ({
@@ -153,6 +153,141 @@ describe("SchedulerPage", () => {
       }
       return null;
     });
+  });
+
+  it("keeps a reopened policy dialog and its new draft when the earlier save resolves", async () => {
+    const user = userEvent.setup();
+    let finish!: (value: SchedulerState) => void;
+    const save = new Promise<SchedulerState>(resolve => { finish = resolve; });
+    const original = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) =>
+      cmd === "update_cn_scheduler_policy" ? save : original(cmd, args));
+    renderWithTheme(<SchedulerPage onBack={vi.fn()} projects={sampleProjects} />);
+    const open = await screen.findByRole("button", { name: "熔断与通知" });
+    const field = () => screen.getByRole("textbox", { name: "异常推送 Webhook" });
+    await user.click(open);
+    await user.type(field(), "https://old.example/hook");
+    await user.click(screen.getByRole("button", { name: "保存设置" }));
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    await user.click(open);
+    await user.type(field(), "https://new.example/draft");
+    await act(async () => finish({ ...current, policy: { ...current.policy, webhookUrl: "https://old.example/hook" } }));
+    expect(screen.getByRole("dialog")).toBeVisible();
+    expect(field()).toHaveValue("https://new.example/draft");
+  });
+
+  it("does not resubmit stale breaker limits when a reopened dialog only changes Webhook", async () => {
+    const user = userEvent.setup();
+    const pending: Array<{
+      patch: SchedulerPolicyPatch;
+      resolve: (value: SchedulerState) => void;
+    }> = [];
+    const original = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "update_cn_scheduler_policy") {
+        const patch = (args as { patch: SchedulerPolicyPatch }).patch;
+        return new Promise<SchedulerState>(resolve => { pending.push({ patch, resolve }); });
+      }
+      return original(cmd, args);
+    });
+
+    renderWithTheme(<SchedulerPage onBack={vi.fn()} projects={sampleProjects} />);
+    const open = await screen.findByRole("button", { name: "熔断与通知" });
+    await user.click(open);
+    await user.clear(screen.getByRole("textbox", { name: "全局熔断阈值" }));
+    await user.type(screen.getByRole("textbox", { name: "全局熔断阈值" }), "8");
+    await user.click(screen.getByRole("button", { name: "保存设置" }));
+    await waitFor(() => expect(pending).toHaveLength(1));
+
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    await user.click(open);
+    await user.type(screen.getByRole("textbox", { name: "异常推送 Webhook" }), "https://new.example/hook");
+    await user.click(screen.getByRole("button", { name: "保存设置" }));
+    await waitFor(() => expect(pending).toHaveLength(2));
+
+    expect(pending[0].patch).toEqual({ maxConsecutiveGlobalFailures: 8 });
+    expect(pending[1].patch).toEqual({ webhookUrl: "https://new.example/hook" });
+
+    await act(async () => {
+      pending[0].resolve({
+        ...current,
+        policy: { ...current.policy, maxConsecutiveGlobalFailures: 8 },
+      });
+      pending[1].resolve({
+        ...current,
+        policy: { ...current.policy, maxConsecutiveGlobalFailures: 8, webhookUrl: "https://new.example/hook" },
+      });
+    });
+  });
+
+  it("ignores late scheduler snapshots after an event refresh or policy mutation", async () => {
+    const user = userEvent.setup();
+    let resolve!: (value: SchedulerState) => void;
+    const deferNext = () => {
+      const pending = new Promise<SchedulerState>(done => { resolve = done; });
+      vi.mocked(invoke).mockImplementationOnce(async () => pending);
+    };
+    renderWithTheme(<SchedulerPage onBack={vi.fn()} projects={sampleProjects} />);
+    const open = await screen.findByRole("button", { name: "熔断与通知" });
+    const refresh = vi.mocked(listen).mock.calls.find(([name]) => name === "cn-scheduler-updated")![1];
+    const event = { event: "cn-scheduler-updated", id: 1, payload: null };
+    deferNext();
+    await act(async () => refresh(event));
+    current = { ...current, message: "更新后的调度状态" };
+    await act(async () => refresh(event));
+    await act(async () => resolve(makeState({ message: "旧状态" })));
+    expect(await screen.findByText("更新后的调度状态")).toBeVisible();
+    await user.click(open);
+    await user.type(screen.getByRole("textbox", { name: "异常推送 Webhook" }), "https://new.example/hook");
+    deferNext();
+    await act(async () => refresh(event));
+    await user.click(screen.getByRole("button", { name: "保存设置" }));
+    await act(async () => resolve(makeState()));
+    await user.click(open);
+    expect(screen.getByRole("textbox", { name: "异常推送 Webhook" })).toHaveValue("https://new.example/hook");
+  });
+
+  it.each(["light", "dark"] as const)("tests a draft Webhook and keeps errors inside the policy dialog in %s", async appearance => {
+    const user = userEvent.setup();
+    const original = vi.mocked(invoke).getMockImplementation()!;
+    const send = vi.fn().mockResolvedValueOnce("测试消息已发送").mockRejectedValueOnce("Webhook 推送失败（HTTP 500）");
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "test_webhook_notification") return send(args);
+      if (cmd === "update_cn_scheduler_policy") throw new Error("请输入有效的 Webhook 地址");
+      return original(cmd, args);
+    });
+    renderWithTheme(<Theme appearance={appearance}><SchedulerPage onBack={vi.fn()} projects={sampleProjects} /></Theme>);
+    await user.click(await screen.findByRole("button", { name: "熔断与通知" }));
+    const input = screen.getByRole("textbox", { name: "异常推送 Webhook" });
+    const test = screen.getByRole("button", { name: "测试推送" });
+    expect(test).toBeDisabled();
+    await user.type(input, "  https://example.invalid/hook  ");
+    await user.click(test);
+    expect(send).toHaveBeenCalledWith({ webhookUrl: "https://example.invalid/hook" });
+    expect(await screen.findByText("测试消息已发送")).toBeVisible();
+    expect(invoke).not.toHaveBeenCalledWith("update_cn_scheduler_policy", expect.anything());
+    await user.click(test);
+    expect(await screen.findByRole("alert")).toHaveTextContent("HTTP 500");
+    expect(screen.queryByText("测试消息已发送")).toBeNull();
+    await user.clear(input);
+    await user.type(input, "file:///tmp");
+    await user.click(screen.getByRole("button", { name: "保存设置" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("请输入有效的 Webhook 地址");
+    expect(input).toHaveValue("file:///tmp");
+    expect(screen.getByRole("dialog")).toBeVisible();
+  });
+
+  it("shares the dev workflow Webhook across both policy entry points without sending a request", async () => {
+    const { invokeWorkflowsMock } = await import("../../../devMock/workflows");
+    const url = "https://example.invalid/hook";
+    await invokeWorkflowsMock("set_webhook_url", { webhookUrl: `  ${url} ` });
+    const snapshot = await invokeWorkflowsMock<SchedulerState>("get_cn_scheduler_snapshot", {});
+    expect(snapshot.policy.webhookUrl).toBe(url);
+    await expect(invokeWorkflowsMock("test_webhook_notification", {})).resolves.toContain("开发模拟");
+    await expect(invokeWorkflowsMock("set_webhook_url", { webhookUrl: "file:///x" })).rejects.toThrow("Webhook");
+    expect(await invokeWorkflowsMock("get_webhook_url", {})).toBe(url);
+    await invokeWorkflowsMock("update_cn_scheduler_policy", { patch: { webhookUrl: " " } });
+    expect(await invokeWorkflowsMock("get_webhook_url", {})).toBeNull();
   });
 
   it("previews an unconfigured, disabled P25 between the storm pod and natural AP tasks", async () => {

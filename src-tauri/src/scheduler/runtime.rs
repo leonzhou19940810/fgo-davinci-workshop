@@ -324,29 +324,6 @@ fn story_safety_pause(
     .then(|| map_chapter_clear_pause_outcome(&wf, now))
 }
 
-async fn send_webhook_if_configured(url: Option<String>, message: String) {
-    let Some(url) = url else {
-        return;
-    };
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return;
-    }
-    let payload = serde_json::json!({
-        "msg_type": "text",
-        "title": "FGO 自动调度提醒",
-        "text": message,
-        "content": { "text": format!("【FGO 自动调度】{message}") }
-    });
-    let client = reqwest::Client::new();
-    let _ = client
-        .post(trimmed)
-        .timeout(Duration::from_secs(10))
-        .json(&payload)
-        .send()
-        .await;
-}
-
 fn load_scheduled_battle_config(
     app: &crate::ProfileApp,
     project_id: &str,
@@ -1177,6 +1154,9 @@ async fn run_task_once(
                 if still_running {
                     continue;
                 }
+                if store.stopped_manually(&wf_id, &cancel) {
+                    return (TaskOutcome::ManualChapterStop, None);
+                }
                 if cur.awaiting_manual_confirmation {
                     return (map_chapter_clear_pause_outcome(&cur, now), None);
                 }
@@ -1251,6 +1231,20 @@ async fn run_task_once(
             (friend_summon_outcome(result, chrono::Utc::now().timestamp()), None)
         }
     }
+}
+
+pub(super) fn exit_alert(state: &SchedulerState, cancelled: bool) -> Option<(String, String)> {
+    if cancelled
+        || !matches!(
+            state.phase,
+            SchedulerPhase::CircuitBroken | SchedulerPhase::Paused
+        )
+    {
+        return None;
+    }
+    let url = state.policy.webhook_url.clone()?;
+    let reason = crate::webhook::error_summary(&state.message);
+    Some((url, format!("自动调度已暂停，{reason}")))
 }
 
 pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<AtomicBool>) {
@@ -1441,7 +1435,7 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                         break;
                     }
 
-                    let webhook_alert = {
+                    let should_exit = {
                         let store = app.state::<SchedulerStore>();
                         let mut ctrl = store.0.lock_or_recover();
                         if ctrl.generation != generation {
@@ -1462,28 +1456,35 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                             chrono::Utc::now().timestamp(),
                         );
                         let _ = persist_and_emit(&app, &ctrl.state);
-                        if ctrl.state.phase == SchedulerPhase::CircuitBroken {
-                            Some((
-                                ctrl.state.policy.webhook_url.clone(),
-                                ctrl.state.message.clone(),
-                            ))
-                        } else {
-                            None
-                        }
+                        matches!(
+                            ctrl.state.phase,
+                            SchedulerPhase::CircuitBroken | SchedulerPhase::Stopped
+                        )
                     };
-
-                    if let Some((url, msg)) = webhook_alert {
-                        send_webhook_if_configured(url, msg).await;
+                    if should_exit {
                         break;
                     }
                 }
             }
         }
 
-        let store = app.state::<SchedulerStore>();
-        let mut ctrl = store.0.lock_or_recover();
-        if ctrl.generation == generation {
+        // One exit point also covers a safety pause found before task dispatch.
+        let alert = {
+            let store = app.state::<SchedulerStore>();
+            let mut ctrl = store.0.lock_or_recover();
+            if ctrl.generation != generation {
+                return;
+            }
             ctrl.working = false;
+            exit_alert(&ctrl.state, cancel.load(Ordering::Acquire))
+        };
+        if let Some((url, message)) = alert {
+            if let Err(error) =
+                crate::webhook::send_webhook(&url, "scheduler_paused", "FGO 自动调度提醒", &message)
+                    .await
+            {
+                eprintln!("[webhook] 自动调度：{error}");
+            }
         }
     });
 }
