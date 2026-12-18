@@ -759,6 +759,8 @@ fn battle_callback_merges_previously_journaled_observations_once() {
     sim.saved.pending_bond_observations.push(first.clone());
     sim.saved.attempt_id = Some("current".into());
     let outcome = BattleOutcome {
+        ap_recovery_usage: Default::default(),
+        story_ap_recovery: None,
         bond_observations: vec![second.clone(), second.clone()],
         team_verification_skipped: false,
         attempt_id: "current".into(),

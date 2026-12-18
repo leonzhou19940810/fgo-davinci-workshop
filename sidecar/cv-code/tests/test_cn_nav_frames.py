@@ -48,7 +48,9 @@ def test_uhd_ocr_limits_long_side_and_maps_rounded_roi_axes(monkeypatch, width, 
 
     monkeypatch.setattr(cv, "_get_ocr", lambda: recognize)
     region = dict(x=.18, y=.10, w=.64, h=.78)
-    result = cv._ocr_region(np.zeros((height, width, 3), np.uint8), region, scale=2)
+    frame = np.zeros((height, width, 3), np.uint8)
+    frame[height // 2, width // 2] = 255
+    result = cv._ocr_region(frame, region, scale=2)
     assert result["fragments"][0]["region"] == pytest.approx(region, abs=.0008)
     assert "Ⅷ AP 0" in result["fullText"]
 
@@ -60,4 +62,6 @@ def test_small_cost_line_preserves_requested_2x_scale(monkeypatch, width):
         return [], None
 
     monkeypatch.setattr(cv, "_get_ocr", lambda: recognize)
-    cv._ocr_region(np.zeros((40, width, 3), np.uint8), dict(x=0, y=0, w=1, h=1), scale=2)
+    frame = np.zeros((40, width, 3), np.uint8)
+    frame[20, 10] = 255
+    cv._ocr_region(frame, dict(x=0, y=0, w=1, h=1), scale=2)

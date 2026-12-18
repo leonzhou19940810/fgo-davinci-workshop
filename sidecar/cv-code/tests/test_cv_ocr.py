@@ -20,6 +20,8 @@ class TestOcrRegion:
     def test_returns_fragments_and_joined_text(self, monkeypatch):
         img = _make_bgr_image(200, 100, bgr=(255, 255, 255))
 
+        img[0, 0] = 0
+
         class FakeOcr:
             def __call__(self, _crop):
                 return (
@@ -147,3 +149,29 @@ class TestSetServer:
 
         assert worker.reason == "server-changed"
         assert _cv_module._ocr_engine is None
+
+
+@pytest.mark.parametrize("value", [0, 128, 255, (11, 21, 31)])
+def test_blank_region_skips_worker(monkeypatch, value):
+    from mash_cv import cv
+    monkeypatch.setattr(cv, "_get_ocr", lambda: pytest.fail("unexpected OCR"))
+    image = np.full((50, 60, 3), value, np.uint8)
+    assert cv._ocr_region(image, cv.DEFAULT_REGION) == {"fragments": [], "fullText": ""}
+
+
+@pytest.mark.parametrize("contrast", [1, 7, 8])
+@pytest.mark.parametrize("shape", [(30, 40), (30, 40, 3)])
+def test_low_contrast_region_still_reaches_worker(monkeypatch, contrast, shape):
+    from mash_cv import cv
+    calls = []
+
+    def worker(crop):
+        calls.append(crop)
+        return [], None
+
+    monkeypatch.setattr(cv, "_get_ocr", lambda: worker)
+    image = np.full(shape, 100, np.uint8)
+    image[15, 20] += contrast
+    cv._ocr_region(image, cv.DEFAULT_REGION)
+    assert len(calls) == 1
+    np.testing.assert_array_equal(calls[0], image)

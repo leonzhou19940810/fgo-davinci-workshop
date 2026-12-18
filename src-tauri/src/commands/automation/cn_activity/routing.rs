@@ -74,7 +74,6 @@ impl RouteState {
             }
             return Ok(Action::Wait);
         }
-        self.clicked = None;
         self.unchanged = 0;
         let point = unique(&v.rows, &q.title, area(0.47, 0.12, 0.47, 0.77));
         if let Some(point) = point {
@@ -126,19 +125,7 @@ impl RouteState {
                     self.clicked = Some(key);
                     return Ok(Action::Tap(challenge));
                 }
-                if self.seen.contains(&key) {
-                    if self.upward {
-                        return Err("冠位职阶轮播未找到目标职阶，请核对开放进度".into());
-                    }
-                    self.upward = true;
-                    self.seen.clear();
-                }
-                self.seen.push(key.clone());
-                self.clicked = Some(key);
-                let arrow = if self.upward { v.up } else { v.down };
-                return arrow
-                    .map(Action::Tap)
-                    .ok_or_else(|| "未能核对戴冠职阶轮播按钮".into());
+                return self.grand_arrow(v, key);
             }
             let target_class = q.war.lines().last().unwrap_or("");
             let is_target_class = v.rows.iter().any(|r| {
@@ -163,6 +150,38 @@ impl RouteState {
         }
         Err("未能核对活动入口，请从终端或已定位的活动列表重试".into())
     }
+    fn grand_arrow(&mut self, v: &View, key: String) -> Result<Action, String> {
+        const MISSING: &str = "冠位职阶轮播未找到目标职阶，请核对开放进度";
+        let repeated = self.seen.contains(&key);
+        if repeated && self.upward {
+            return Err(MISSING.into());
+        }
+        let mut upward = self.upward || repeated;
+        let arrow = match (if upward { v.up } else { v.down }, v.up, v.down) {
+            (Some(point), _, _) => point,
+            (None, None, None) if self.grand_arrow_waits >= 4 => {
+                return Err("未能核对戴冠职阶轮播按钮".into());
+            }
+            (None, Some(point), _) if self.grand_arrow_waits >= 2 => {
+                upward = true;
+                point
+            }
+            (None, _, Some(_)) if self.grand_arrow_waits >= 2 => return Err(MISSING.into()),
+            _ => {
+                self.grand_arrow_waits += 1;
+                return Ok(Action::Wait);
+            }
+        };
+        if upward != self.upward {
+            self.upward = upward;
+            self.seen.clear();
+        }
+        self.grand_arrow_waits = 0;
+        self.seen.push(key.clone());
+        self.clicked = Some(key);
+        Ok(Action::Tap(arrow))
+    }
+
     fn wait_until_scroll_settled(&mut self, y: f64) -> bool {
         if !self.just_scrolled {
             return false;
@@ -180,6 +199,7 @@ impl RouteState {
     }
     pub(super) fn reset_scroll_search(&mut self) {
         self.upward = false;
+        self.grand_arrow_waits = 0;
         self.scrolls = 0;
         self.seen.clear();
         self.just_scrolled = false;

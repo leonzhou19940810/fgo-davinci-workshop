@@ -6,10 +6,10 @@ const stages: Record<ChapterClearStage, string> = {
   waitingAp: "等待回体", completed: "主线推进完成", paused: "已暂停", stopped: "已停止", interrupted: "等待恢复",
 };
 
-export function StoryPushSafety() {
+export function StoryPushSafety({ allowAppleRecovery = false }: { allowAppleRecovery?: boolean }) {
   return <>
-    <Badge size="1" color="amber" variant="soft">消耗自然体力</Badge>
-    <Badge size="1" color="teal" variant="soft">禁苹果 · 禁石 · 禁令咒</Badge>
+    <Badge size="1" color="amber" variant="soft">{allowAppleRecovery ? "自然体 · 自动吃苹果" : "消耗自然体力"}</Badge>
+    <Badge size="1" color="teal" variant="soft">{allowAppleRecovery ? "禁石 · 禁令咒 · 禁茶壶/风暴罐" : "禁苹果 · 禁石 · 禁令咒"}</Badge>
   </>;
 }
 

@@ -289,6 +289,7 @@ describe("StatusBar", () => {
           serial: "127.0.0.1:5555",
           description: "product:bluestacks",
           previewPath: "/tmp/device.png",
+          blackScreen: true,
           selected: true,
           selectedMumu: true,
         },
@@ -297,9 +298,26 @@ describe("StatusBar", () => {
 
     expect(await screen.findByText("127.0.0.1:5555")).toBeInTheDocument();
     expect(screen.getByText("已自动选择：127.0.0.1:5555")).toBeInTheDocument();
+    expect(screen.getByText(/这张截图为纯黑.*息屏或游戏尚未启动/)).toBeVisible();
     expect(screen.getByText("所选 MuMu 设备")).toBeInTheDocument();
   });
 
+  it("labels only the device with a black thumbnail", async () => {
+    vi.mocked(invoke).mockImplementation(async cmd => {
+      if (cmd === "get_server") return "CN";
+      if (cmd === "check_adb") return { connected: false, deviceName: null };
+      if (cmd === "refresh_adb_devices_with_previews") return [
+        { serial: "dark-01", blackScreen: true }, { serial: "normal-02", blackScreen: false },
+      ];
+      return null;
+    });
+    const user = userEvent.setup();
+    renderWithTheme(<StatusBar />);
+    await user.click(screen.getByRole("button", { name: /游戏未连接/ }));
+    await user.click(screen.getByRole("button", { name: "选择设备" }));
+    expect(await screen.findByRole("button", { name: /dark-01/ })).toHaveTextContent("本次截图为纯黑");
+    expect(screen.getByRole("button", { name: /normal-02/ })).not.toHaveTextContent("纯黑");
+  });
 
   it("selects an adb device without letting an older poll overwrite its status", async () => {
     let resolvePoll: (value: unknown) => void = () => {};

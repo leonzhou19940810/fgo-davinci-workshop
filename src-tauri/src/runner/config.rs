@@ -99,7 +99,28 @@ pub struct ApRecoveryLimits {
     pub copper: Option<u32>,
 }
 
+pub(crate) fn apple_only_recovery_items(items: &[ApRecoveryItem]) -> Vec<ApRecoveryItem> {
+    use ApRecoveryItem::*;
+    items
+        .iter()
+        .copied()
+        .filter(|item| matches!(item, Gold | Silver | Bronze | Copper))
+        .collect()
+}
+
+pub(crate) const STORY_APPLE_ATTEMPT_LIMIT: u8 = 3;
+
 impl ApRecoveryLimits {
+    pub(crate) fn remaining_apples(self, used: &BattleRunApRecoveryUsage) -> Self {
+        Self {
+            rainbow: Some(0),
+            gold: self.gold.map(|n| n.saturating_sub(used.gold)),
+            silver: self.silver.map(|n| n.saturating_sub(used.silver)),
+            bronze: self.bronze.map(|n| n.saturating_sub(used.bronze)),
+            copper: self.copper.map(|n| n.saturating_sub(used.copper)),
+        }
+    }
+
     pub(crate) fn get(self, item: ApRecoveryItem) -> Option<u32> {
         match item {
             ApRecoveryItem::Rainbow => self.rainbow,
@@ -111,8 +132,8 @@ impl ApRecoveryLimits {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct BattleRunApRecoveryUsage {
     pub rainbow: u32,
     pub gold: u32,
@@ -122,6 +143,27 @@ pub struct BattleRunApRecoveryUsage {
 }
 
 impl BattleRunApRecoveryUsage {
+    pub(crate) fn merge_apples(&mut self, total: &Self) {
+        self.gold = self.gold.max(total.gold);
+        self.silver = self.silver.max(total.silver);
+        self.bronze = self.bronze.max(total.bronze);
+        self.copper = self.copper.max(total.copper);
+    }
+
+    pub(crate) fn add_apples(&mut self, delta: &Self) {
+        self.gold = self.gold.saturating_add(delta.gold);
+        self.silver = self.silver.saturating_add(delta.silver);
+        self.bronze = self.bronze.saturating_add(delta.bronze);
+        self.copper = self.copper.saturating_add(delta.copper);
+    }
+
+    pub(crate) fn apples(&self) -> u32 {
+        self.gold
+            .saturating_add(self.silver)
+            .saturating_add(self.bronze)
+            .saturating_add(self.copper)
+    }
+
     pub(crate) fn get(&self, item: ApRecoveryItem) -> u32 {
         match item {
             ApRecoveryItem::Rainbow => self.rainbow,
@@ -152,6 +194,29 @@ pub(crate) struct BondLevelUpObservation {
     pub pause_on_level_up: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StoryApRecoveryOutcome {
+    Disabled,
+    ConsumedAndClosed,
+    DepletedOrLimitReached,
+    ListNotReady,
+    UncertainOutcome,
+    FirewallOrRecognitionError(String),
+}
+
+impl StoryApRecoveryOutcome {
+    pub(crate) fn pause_reason(&self) -> Option<&str> {
+        match self {
+            Self::ListNotReady => Some("未能确认苹果道具列表，请核对画面后继续"),
+            Self::UncertainOutcome => {
+                Some("已提交苹果确认但未能确认弹窗关闭，已保留额度记录并暂停核对")
+            }
+            Self::FirewallOrRecognitionError(reason) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BattleRunProgressEvent {
@@ -165,6 +230,8 @@ pub struct BattleRunProgressEvent {
     /// Retain the runner's observation even if the next frame is unavailable.
     #[serde(skip)]
     pub(crate) ap_recovery_seen: bool,
+    #[serde(skip)]
+    pub(crate) story_ap_recovery: Option<StoryApRecoveryOutcome>,
     pub completed_runs: u32,
     pub max_runs: Option<u32>,
     pub ap_recovery_usage: BattleRunApRecoveryUsage,
@@ -205,6 +272,13 @@ pub struct RunConfig {
     /// post-battle story/completion/list return and guards against revive dialogs.
     #[serde(skip)]
     pub(crate) story_clear: bool,
+    // Created only by the chapter driver, never by an incoming run payload.
+    #[serde(skip)]
+    pub(crate) story_push_allow_apple_recovery: bool,
+    #[serde(skip)]
+    pub(crate) story_recovery_only: bool,
+    #[serde(skip)]
+    pub(crate) story_apple_attempts: u8,
     /// Story quest locked to NPC/support-only sortie (`仅限助战可出击` or direct
     /// cutscene-to-battle): pick the top support without CE/class filtering,
     /// skip own-party TeamVerification, and fight with safe NP-first card auto.
@@ -443,6 +517,9 @@ impl RunConfig {
             skip_team_verification: false,
             chapter_clear: false,
             story_clear: false,
+            story_push_allow_apple_recovery: false,
+            story_recovery_only: false,
+            story_apple_attempts: 0,
             story_support_only: false,
             story_universal_auto: false,
             story_free_prebattle_support: false,

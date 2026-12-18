@@ -192,7 +192,7 @@ impl SidecarClient {
             }),
         )?;
         Self::add_image_path(&mut req, image_path);
-        let resp = self.send_recv_with_timeout(&req, Duration::from_secs(30))?;
+        let resp = self.send_recv_with_timeout(&req, RECOVERABLE_OCR_COMMAND_TIMEOUT)?;
         if let Some(err) = resp.get("error").and_then(|value| value.as_str()) {
             return Err(CvError::Other(err.to_string()));
         }

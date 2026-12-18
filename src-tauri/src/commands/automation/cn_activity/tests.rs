@@ -2007,3 +2007,72 @@ fn archer_vii_discount_uses_live_price_and_does_not_accept_vi_or_a_price_increas
         Err(CostReadError::ConfirmedMismatch(_))
     ));
 }
+
+fn carousel(label: &str, up: bool, down: bool) -> View {
+    let mut v = view("selector");
+    v.rows.iter_mut().find(|r| r.text == "弓兵").unwrap().text = label.into();
+    v.up = v.up.filter(|_| up);
+    v.down = v.down.filter(|_| down);
+    v
+}
+
+#[test]
+fn bounded_carousel_reverses_once_and_finds_archer_or_stops_at_top() {
+    for start_at_bottom in [false, true] {
+        let mut q = quest("grand");
+        q.title = "冠位钻研战〔弓兵〕 Ⅶ".into();
+        let mut state = RouteState::default();
+        let near = carousel("额外职阶 I", true, true);
+        if !start_at_bottom {
+            assert!(
+                matches!(state.next(&near, &q, false), Ok(Action::Tap(p)) if Some(p) == near.down)
+            );
+        }
+        let bottom = carousel("额外职阶 II", true, false);
+        for _ in 0..2 {
+            assert!(matches!(state.next(&bottom, &q, false), Ok(Action::Wait)));
+        }
+        assert!(
+            matches!(state.next(&bottom, &q, false), Ok(Action::Tap(p)) if Some(p) == bottom.up)
+        );
+        assert!(matches!(state.next(&near, &q, false), Ok(Action::Tap(p)) if Some(p) == near.up));
+        if start_at_bottom {
+            let top = carousel("剑士", false, true);
+            for _ in 0..2 {
+                assert!(matches!(state.next(&top, &q, false), Ok(Action::Wait)));
+            }
+            assert_eq!(
+                state.next(&top, &q, false).unwrap_err(),
+                "冠位职阶轮播未找到目标职阶，请核对开放进度"
+            );
+        } else {
+            assert!(
+                matches!(state.next(&view("selector"), &q, false), Ok(Action::Tap(p)) if p.x > 0.65)
+            );
+        }
+    }
+}
+
+#[test]
+fn missing_grand_arrows_wait_without_consuming_a_visit() {
+    let q = quest("grand");
+    for upward in [false, true] {
+        let mut state = RouteState {
+            upward,
+            ..Default::default()
+        };
+        let blank = carousel("术士", false, false);
+        for _ in 0..4 {
+            assert!(matches!(state.next(&blank, &q, false), Ok(Action::Wait)));
+            assert!(runtime::needs_fresh_frame(false, &state));
+        }
+        assert_eq!(
+            state.next(&blank, &q, false).unwrap_err(),
+            "未能核对戴冠职阶轮播按钮"
+        );
+        let live = carousel("术士", true, true);
+        assert!(
+            matches!(state.next(&live, &q, false), Ok(Action::Tap(p)) if Some(p) == if upward { live.up } else { live.down })
+        );
+    }
+}

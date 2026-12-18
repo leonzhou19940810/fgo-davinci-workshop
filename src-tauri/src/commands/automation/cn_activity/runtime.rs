@@ -89,7 +89,10 @@ pub(super) fn can_fast_confirm(
 }
 
 pub(super) fn needs_fresh_frame(need_fresh_frame: bool, route: &RouteState) -> bool {
-    need_fresh_frame || route.just_scrolled || route.cost_read_retries > 0
+    need_fresh_frame
+        || route.just_scrolled
+        || route.cost_read_retries > 0
+        || route.grand_arrow_waits > 0
 }
 
 /// The command and the battle starter use the very same navigation loop. The

@@ -137,7 +137,7 @@ function starter() {
       return structuredClone(state);
     }),
     startStoryPush: vi.fn(async (options: MainStoryPushOptions) => {
-      state = { ...initial, mode: "storyPush", chapterId: options.chapterId, chapterName: "终局特异点", message: "正在核对主线" };
+      state = { ...initial, mode: "storyPush", allowAppleRecovery: options.allowAppleRecovery, chapterId: options.chapterId, chapterName: "终局特异点", message: "正在核对主线" };
       return structuredClone(state);
     }),
     startStoryList: vi.fn(async (options?: { chapterId?: number; chapterName?: string }) => {
@@ -1219,4 +1219,43 @@ it.each(["light", "dark"] as const)("does not invent an AP balance or wake time 
   renderWithTheme(<Theme appearance={appearance}><ChapterClearPanel start={starter()} /></Theme>);
   expect(await screen.findByText(/本节需要 23 AP · 当前实测 未知 · 预计回体完成 待核对/)).toBeVisible();
   expect(screen.getByRole("button", { name: "重新核对并继续" })).toBeEnabled();
+});
+
+it("opts into only the selected team's apples for manual story push", async () => {
+  const start = starter();
+  const user = userEvent.setup();
+  const { rerender } = renderWithTheme(<ChapterClearPanel start={{ ...start, apRecoveryItems: ["rainbow"] }} />);
+  const checkbox = await screen.findByRole("checkbox", { name: /允许自动吃苹果/ });
+  expect(checkbox).not.toBeChecked();
+  await user.click(checkbox);
+  expect(screen.getByText(/当前队伍未配置可用的苹果/)).toBeVisible();
+  expect(screen.getByText("自然体 · 自动吃苹果")).toBeVisible();
+  expect(screen.getByText("禁石 · 禁令咒 · 禁茶壶/风暴罐")).toBeVisible();
+  rerender(<ChapterClearPanel start={{ ...start, apRecoveryItems: ["rainbow", "silver", "gold"] }} />);
+  expect(await screen.findByText(/已配置苹果：黄金果实、白银果实（自动排除圣晶石）/)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: /开始主线推进/ }));
+  expect(start.startStoryPush).toHaveBeenCalledWith(expect.objectContaining({ allowAppleRecovery: true }));
+});
+
+it("retains apple consent only on the locked workflow and requires a new opt-in after completion", async () => {
+  const user = userEvent.setup(), start = starter();
+  renderWithTheme(<ChapterClearPanel start={{ ...start, apRecoveryItems: ["gold"] }} />);
+  await user.click(await screen.findByRole("checkbox", { name: /允许自动吃苹果/ }));
+  await user.click(screen.getByRole("button", { name: /开始主线推进/ }));
+  expect(await screen.findByText("核对主线进度")).toBeVisible();
+  expect(screen.getByText("自然体 · 自动吃苹果")).toBeVisible();
+  state = { ...state!, stage: "completed" };
+  await act(async () => listeners.get("cn-chapter-clear-workflow")?.());
+  expect(await screen.findByRole("checkbox", { name: /允许自动吃苹果/ })).not.toBeChecked();
+  expect(screen.getByText("禁苹果 · 禁石 · 禁令咒")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: /开始主线推进/ }));
+  expect(start.startStoryPush.mock.calls.map(([options]) => options.allowAppleRecovery)).toEqual([true, false]);
+});
+
+it.each([true, false])("an unlocked draft ignores completed workflow apple consent %s", async saved => {
+  state = { ...initial, mode: "storyPush", chapterId: 0, stage: "completed", allowAppleRecovery: saved };
+  renderWithTheme(<ChapterClearPanel start={starter()} />);
+  const checkbox = await screen.findByRole("checkbox", { name: /允许自动吃苹果/ });
+  if (!saved) await userEvent.click(checkbox);
+  expect(screen.getByText(saved ? "禁苹果 · 禁石 · 禁令咒" : "自然体 · 自动吃苹果")).toBeVisible();
 });

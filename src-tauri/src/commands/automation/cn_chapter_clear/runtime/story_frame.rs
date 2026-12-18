@@ -690,6 +690,10 @@ pub(super) fn evaluate_story_startup_decision(
     attack_button_visible: bool,
 ) -> Result<StoryStartupCheck, String> {
     match modal {
+        crate::commands::automation::cn_nav::CnModalDecision::PauseDanger {
+            kind: crate::commands::automation::cn_nav::CnDangerKind::ApRecovery,
+            ..
+        } => Ok(StoryStartupCheck::ApRecovery),
         crate::commands::automation::cn_nav::CnModalDecision::PauseDanger { reason, .. } => {
             Err(reason)
         }

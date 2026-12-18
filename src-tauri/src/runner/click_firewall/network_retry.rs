@@ -5,7 +5,7 @@ use super::*;
 use crate::commands::automation::cn_nav::normalize_cjk_ocr_variants;
 use crate::screen::OcrFragment;
 
-const FORBIDDEN: &[&str] = &[
+pub(super) const FORBIDDEN: &[&str] = &[
     "圣晶石",
     "令咒",
     "灵脉石",
@@ -218,6 +218,16 @@ impl ClickFirewall {
         port: &mut dyn io::ObservationPort,
         cancel: &AtomicBool,
         exhausted: bool,
+    ) -> AutomationResult<NetworkRetryAction> {
+        self.try_dialog(port, cancel, exhausted, scan)
+    }
+
+    pub(super) fn try_dialog(
+        &mut self,
+        port: &mut dyn io::ObservationPort,
+        cancel: &AtomicBool,
+        exhausted: bool,
+        scan: fn(&mut dyn io::DialogStream) -> io::Reading<Option<Point>>,
     ) -> AutomationResult<NetworkRetryAction> {
         use NetworkRetryAction::*;
         if !self.cn || self.last_screen != Some(Screen::Unknown) || cancel.load(Ordering::Acquire) {

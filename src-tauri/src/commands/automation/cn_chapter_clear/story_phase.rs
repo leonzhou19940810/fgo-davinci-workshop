@@ -14,7 +14,7 @@ use super::{
     is_non_story_activity_title, is_special_story_quest, ChapterClearQuestProgress,
     ChapterClearQuestStatus, ChapterClearStage, Saved, SPECIAL_QUEST_PAUSE_TOKEN,
 };
-use crate::runner::RunConfig;
+use crate::runner::{RunConfig, StoryApRecoveryOutcome};
 use crate::screen::{Point, Screen, StoryMapAction, StoryMapKind, StoryQuestListView, StoryQuestRow};
 
 pub(super) fn canonical_title(text: &str) -> String {
@@ -476,6 +476,8 @@ pub(super) struct StoryPhaseObservation {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum StoryPhaseAction {
     Tap { point: Point, message: &'static str },
+    ApRecovery,
+    RecoverApWithApples,
     HandOffBattle { direct_battle: bool },
     Wait(&'static str),
     Settled,
@@ -484,7 +486,9 @@ pub(super) enum StoryPhaseAction {
 
 #[derive(Default, Clone, Debug)]
 pub(super) struct StoryPhaseRoute {
-    ap_recovery_seen: bool,
+    apple_phase: Option<super::StoryApplePhase>,
+    apples_used: u8,
+    usage_before_run: crate::runner::BattleRunApRecoveryUsage,
     start_confirm_taps: u8,
     story_seen: bool,
     battle_started: bool,
@@ -575,17 +579,21 @@ impl StoryPhaseRoute {
             );
         }
 
-        // Highest-priority resource safety guards: NEVER tap on defeat/revive or APRecovery.
+        // Only the battle runner may act on a verified AP dialog.
         if obs.defeat_prompt {
             return StoryPhaseAction::Pause(
                 "检测到战斗败北或续关提示，已安全暂停，绝不消耗圣晶石或令咒".into(),
             );
         }
         if obs.screen == Screen::APRecovery {
-            self.ap_recovery_seen = true;
-            return StoryPhaseAction::Pause(
-                "出现 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石".into(),
-            );
+            if self.apple_phase.is_some()
+                && !self.battle_completed
+                && !self.completion_seen
+                && self.apples_used < crate::runner::STORY_APPLE_ATTEMPT_LIMIT
+            {
+                return StoryPhaseAction::RecoverApWithApples;
+            }
+            return StoryPhaseAction::ApRecovery;
         }
 
         if let Some(point) = obs.start_confirm {
@@ -710,6 +718,8 @@ impl StoryPhaseRoute {
 }
 
 pub(super) enum PhaseSegmentOutcome {
+    ApRecovery,
+    RecoverApWithApples,
     HandOffBattle { direct_battle: bool },
     Settled(StoryQuestListView),
     Paused(String),
@@ -718,6 +728,7 @@ pub(super) enum PhaseSegmentOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StoryStartupCheck {
     Clear,
+    ApRecovery,
     SafeStrategyTip,
     InProgressBattle,
 }
@@ -871,9 +882,29 @@ impl Saved {
     }
 
     // Reserve against the verified phase price once, never per battle in a multi-fight phase.
-    fn prepare_story_entry(&mut self, row: &StoryQuestRow) -> bool {
+    fn prepare_story_entry(&mut self, row: &StoryQuestRow, route: &mut StoryPhaseRoute) -> bool {
         if self.workflow.story_policy() == StoryApPolicy::ZeroOnly {
             return true;
+        }
+        self.migrate_story_apple_count();
+        if self.allows_story_apples() {
+            let (Some(quest), Some(progress), Some(total)) =
+                (self.workflow.current_quest_id, row.progress, row.total)
+            else {
+                pause(self, "未能核对主线苹果额度所属阶段".into());
+                return false;
+            };
+            // A repeated entry (including a restart) must reuse the journal.
+            // A conflicting or regressed counter is not evidence of advancement.
+            if let Some((previous, done, count)) = self.story_phase_apple_key {
+                if previous == quest && (total != count || progress < done) {
+                    pause(self, "主线阶段进度与已记录的苹果额度不一致，请核对后继续".into());
+                    return false;
+                }
+            }
+            let key = (quest, progress, total);
+            route.apple_phase = Some(key);
+            route.apples_used = self.story_apple_count(key);
         }
         self.story_phase_ap = None;
         row.ap
@@ -905,14 +936,147 @@ impl Saved {
         true
     }
 
-    fn story_segment_pause(&mut self, route: &StoryPhaseRoute, reason: String) {
-        if self.workflow.stage == ChapterClearStage::WaitingAp {
-            return;
+    pub(super) fn allows_story_apples(&self) -> bool {
+        self.workflow.mode == ChapterClearMode::StoryPush
+            && self.workflow.allow_apple_recovery
+            && !self.config.scheduler_zero_spend
+            && matches!(
+                self.workflow.story_policy(),
+                StoryApPolicy::NaturalAp { .. }
+            )
+    }
+
+    fn retire_verified_story_phase(&mut self, route: &StoryPhaseRoute) {
+        if let Some(key) = route.apple_phase {
+            self.story_phase_apple_counts.remove(&super::apple_phase_key(key));
+            if self.story_phase_apple_key == Some(key) {
+                self.story_phase_apple_key = None;
+            }
         }
-        if route.ap_recovery_seen && self.workflow.mode == ChapterClearMode::StoryPush {
-            self.wait_for_ap(None);
-        } else {
+    }
+
+    fn story_battle_config(
+        &mut self,
+        mut base: RunConfig,
+        support_only: bool,
+        route: &mut StoryPhaseRoute,
+    ) -> RunConfig {
+        route.usage_before_run = self.ap_recovery_usage.clone();
+        // A special quest override changes the formation, not the authorized fruit budget.
+        self.story_phase_apple_key = route.apple_phase;
+        base.story_push_allow_apple_recovery =
+            route.apple_phase.is_some() && self.allows_story_apples() && !base.scheduler_zero_spend;
+        if base.story_push_allow_apple_recovery {
+            base.ap_recovery_items = self.config.ap_recovery_items.clone();
+            base.ap_recovery_limits = self
+                .config
+                .ap_recovery_limits
+                .remaining_apples(&self.ap_recovery_usage);
+            base.ap_recovery_items
+                .retain(|item| base.ap_recovery_limits.get(*item) != Some(0));
+        }
+        let mut config = single_story_battle_config(&base, support_only);
+        config.story_apple_attempts = route.apples_used;
+        config
+    }
+
+    fn wait_after_recovery(&mut self) {
+        self.wait_for_ap(None);
+        if self.allows_story_apples() {
+            let reason = "已配置苹果已用完或达到上限，已切换为等待自然回体";
+            self.workflow.message = reason.into();
+            if let Some(wait) = &mut self.workflow.waiting_ap {
+                wait.reason = reason.into();
+            }
+        }
+    }
+
+    fn story_recovery_step(&mut self, route: &mut StoryPhaseRoute) -> Option<RunConfig> {
+        let mut config = self.story_battle_config(self.config.clone(), false, route);
+        if config.ap_recovery_items.is_empty()
+            || route.apples_used >= crate::runner::STORY_APPLE_ATTEMPT_LIMIT
+        {
+            self.wait_after_recovery();
+            return None;
+        }
+        config.story_recovery_only = true;
+        Some(config)
+    }
+
+    fn finish_story_recovery(
+        &mut self,
+        route: &mut StoryPhaseRoute,
+        outcome: &BattleOutcome,
+    ) -> bool {
+        if !self.account_story_recovery(route, outcome) {
+            return false;
+        }
+        if !outcome.finished
+            || outcome.manually_stopped()
+            || outcome.story_ap_recovery != Some(StoryApRecoveryOutcome::ConsumedAndClosed)
+            || outcome.ap_recovery_usage.apples() != 1
+        {
+            pause(
+                self,
+                outcome
+                    .error_message
+                    .clone()
+                    .unwrap_or_else(|| "未确认苹果回复结果，请核对游戏画面".into()),
+            );
+            return false;
+        }
+        self.workflow.message = "已使用 1 个苹果，继续推进当前剧情阶段".into();
+        true
+    }
+
+    fn account_story_recovery(
+        &mut self,
+        route: &mut StoryPhaseRoute,
+        outcome: &BattleOutcome,
+    ) -> bool {
+        // The live device also journals each confirmation. Reconcile from
+        // the original run balance so a late callback never double-charges.
+        let mut total = route.usage_before_run.clone();
+        total.add_apples(&outcome.ap_recovery_usage);
+        self.ap_recovery_usage.merge_apples(&total);
+        route.apples_used = route
+            .apples_used
+            .saturating_add(outcome.ap_recovery_usage.apples().min(u8::MAX.into()) as u8);
+        if let Some(key) = route.apple_phase {
+            route.apples_used = self.record_story_apples(key, route.apples_used);
+        }
+        if self.workflow.mode == ChapterClearMode::StoryPush {
+            if let Some(reason) = outcome.error_message.as_deref().or_else(|| {
+                outcome.story_ap_recovery.as_ref().and_then(StoryApRecoveryOutcome::pause_reason)
+            }) {
+                pause(self, reason.to_owned());
+                return false;
+            }
+            let depleted = matches!(outcome.story_ap_recovery, Some(StoryApRecoveryOutcome::DepletedOrLimitReached));
+            let disabled = !self.allows_story_apples()
+                && matches!(outcome.story_ap_recovery, Some(StoryApRecoveryOutcome::Disabled));
+            if (depleted || disabled) && outcome.finished && !outcome.manually_stopped()
+                && outcome.completed == 0 && !outcome.reached_settlement
+            {
+                self.wait_after_recovery();
+                return false;
+            }
+        }
+        true
+    }
+
+    fn pause_story_segment(&mut self, reason: String) {
+        // A verified price change can already have committed a natural AP wait.
+        if self.workflow.stage != ChapterClearStage::WaitingAp {
             pause(self, reason);
+        }
+    }
+
+    fn observed_ap_recovery(&mut self, capped: bool) {
+        if self.workflow.mode == ChapterClearMode::StoryPush && (!self.allows_story_apples() || capped) {
+            self.wait_after_recovery();
+        } else {
+            pause(self, "出现 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石".into());
         }
     }
 }
@@ -933,6 +1097,12 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
     // Generic Battle/Attack screens carry no quest-ID proof, so StoryList MUST
     // NEVER silently hijack an in-progress battle (nor credit it to battle_runs).
     match port.inspect_startup_screen().await? {
+        StoryStartupCheck::ApRecovery => {
+            let mut saved = port.read()?;
+            saved.attempt_id = None;
+            saved.observed_ap_recovery(false);
+            return port.save(saved);
+        }
         StoryStartupCheck::InProgressBattle => {
             let mut saved = port.read()?;
             saved.attempt_id = None;
@@ -1204,7 +1374,6 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                 );
                 saved.workflow.current_quest_id = Some(saved.workflow.quests[idx].quest_id);
                 saved.workflow.stage = ChapterClearStage::Entering;
-                if !saved.prepare_story_entry(&row) { return port.save(saved); }
                 saved.workflow.message = format!("进入「{label}」的 {} AP 剧情阶段", row.ap.unwrap_or_default());
                 let visible_titles: Vec<&str> = view.rows.iter().map(|r| r.title.as_str()).collect();
                 let allow_verified_free_support =
@@ -1215,9 +1384,11 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                         &row.title,
                         &visible_titles,
                     );
-                port.save(saved)?;
-
                 let mut route = StoryPhaseRoute::for_chapter(allow_verified_free_support);
+                if !saved.prepare_story_entry(&row, &mut route) {
+                    return port.save(saved);
+                }
+                port.save(saved)?;
                 let mut phase_battles: u32 = 0;
                 let mut pending_tap = Some(&row);
 
@@ -1229,8 +1400,29 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                         PhaseSegmentOutcome::Settled(after_view) => break after_view,
                         PhaseSegmentOutcome::Paused(reason) => {
                             let mut saved = port.read()?;
-                            saved.story_segment_pause(&route, reason);
+                            saved.pause_story_segment(reason);
                             return port.save(saved);
+                        }
+                        PhaseSegmentOutcome::ApRecovery => {
+                            let mut saved = port.read()?;
+                            saved.observed_ap_recovery(route.apples_used >= crate::runner::STORY_APPLE_ATTEMPT_LIMIT);
+                            return port.save(saved);
+                        }
+                        PhaseSegmentOutcome::RecoverApWithApples => {
+                            let mut saved = port.read()?;
+                            let Some(config) = saved.story_recovery_step(&mut route) else {
+                                return port.save(saved);
+                            };
+                            port.save(saved)?;
+                            let outcome = port
+                                .battle(config, uuid::Uuid::new_v4().to_string())
+                                .await?;
+                            let mut saved = port.read()?;
+                            let resume = saved.finish_story_recovery(&mut route, &outcome);
+                            port.save(saved)?;
+                            if !resume {
+                                return Ok(());
+                            }
                         }
                         PhaseSegmentOutcome::HandOffBattle { direct_battle } => {
                             let mut saved = port.read()?;
@@ -1252,7 +1444,8 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                                 )
                             };
                             saved.workflow.quests[idx].message = "本阶段战斗中".into();
-                            let mut config = single_story_battle_config(&saved.config, support_only);
+                            let mut config =
+                                saved.story_battle_config(saved.config.clone(), support_only, &mut route);
                             config.skip_team_verification = !push && saved.skip_team_verification;
                             config.story_free_prebattle_support = allow_verified_free_support;
                             port.save(saved)?;
@@ -1270,6 +1463,9 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                             let mut saved = port.read()?;
                             saved.skip_team_verification |= outcome.team_verification_skipped;
                             saved.attempt_id = None;
+                            if !saved.account_story_recovery(&mut route, &outcome) {
+                                return port.save(saved);
+                            }
                             if !outcome.finished || outcome.completed != 1 || outcome.cancelled {
                                 let detail = outcome
                                     .error_message
@@ -1315,6 +1511,7 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                     None,
                 ) {
                     Ok(quest_completed) => {
+                        saved.retire_verified_story_phase(&route);
                         explored.clear();
                         relocations_since_progress = 0;
                         if quest_completed {
@@ -1434,18 +1631,27 @@ fn view_shows_later_quest(
         .any(|later| find_story_row_for_catalog_title(rows, later, non_later_titles).is_some())
 }
 
+#[derive(Debug, Clone)]
+pub(super) enum StoryChapterLocateOutcome {
+    List(StoryQuestListView),
+    ApRecovery,
+}
+
 pub(super) trait StoryChapterPort {
     fn read(&self) -> Result<Saved, String>;
     fn save(&mut self, saved: Saved) -> Result<(), String>;
     fn resolve_project_config(&self, _project_id: &str) -> Result<RunConfig, String> {
         Err("未配置特殊关卡自选队伍解析器".into())
     }
+    async fn inspect_startup_screen(&mut self) -> Result<StoryStartupCheck, String> {
+        Ok(StoryStartupCheck::Clear)
+    }
     async fn locate_quest_list(
         &mut self,
         quest_id: u32,
         chapter_quest_titles: &[String],
         settle_rewards: bool,
-    ) -> Result<StoryQuestListView, String>;
+    ) -> Result<StoryChapterLocateOutcome, String>;
     async fn scan_current_list(&mut self) -> Result<StoryQuestListView, String>;
     async fn scroll_list_down(&mut self) -> Result<(), String>;
     async fn drive_phase_segment(
@@ -1463,6 +1669,41 @@ pub(super) trait StoryChapterPort {
 
 pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Result<(), String> {
     let mut settle_first = true;
+
+    match port.inspect_startup_screen().await? {
+        StoryStartupCheck::ApRecovery => {
+            let mut saved = port.read()?;
+            saved.attempt_id = None;
+            saved.observed_ap_recovery(false);
+            return port.save(saved);
+        }
+        StoryStartupCheck::InProgressBattle => {
+            let mut saved = port.read()?;
+            saved.attempt_id = None;
+            pause(
+                &mut saved,
+                "检测到游戏当前正处于战斗画面，为避免误接管其他关卡战斗或误记剧情进度，主线物语模式不会自动接管战中画面；请先结束当前战斗并回到关卡列表后再点「重新核对并继续」"
+                    .into(),
+            );
+            return port.save(saved);
+        }
+        StoryStartupCheck::SafeStrategyTip => {
+            let mut saved = port.read()?;
+            saved.attempt_id = None;
+            pause(
+                &mut saved,
+                "当前停留在战前「攻略提示」弹窗（安全提示，未触发战败）；请确认页面或返回关卡列表后再点「重新核对并继续」"
+                    .into(),
+            );
+            return port.save(saved);
+        }
+        StoryStartupCheck::Clear => {
+            let mut saved = port.read()?;
+            if saved.attempt_id.take().is_some() {
+                port.save(saved)?;
+            }
+        }
+    }
 
     loop {
         let mut saved = port.read()?;
@@ -1521,9 +1762,18 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
         saved.workflow.quests[idx].message = format!("核对「{spot_hint}」的剧情列表");
         port.save(saved)?;
 
-        let mut view = port
+        let mut view = match port
             .locate_quest_list(quest_id, &all_titles, settle_first)
-            .await?;
+            .await?
+        {
+            StoryChapterLocateOutcome::List(view) => view,
+            StoryChapterLocateOutcome::ApRecovery => {
+                let mut saved = port.read()?;
+                saved.attempt_id = None;
+                saved.observed_ap_recovery(false);
+                return port.save(saved);
+            }
+        };
         settle_first = false;
 
         let mut visited_scrolls: Vec<Vec<(String, i32)>> = Vec::new();
@@ -1613,9 +1863,6 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
             }
 
             let mut saved = port.read()?;
-            if !saved.prepare_story_entry(&active_row) {
-                return port.save(saved);
-            }
             let remaining = active_row
                 .progress
                 .zip(active_row.total)
@@ -1635,9 +1882,11 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
                 crate::runner::chapter_has_verified_free_prebattle_support(
                     saved.workflow.chapter_id,
                 );
-            port.save(saved)?;
-
             let mut route = StoryPhaseRoute::for_chapter(allow_verified_free_support);
+            if !saved.prepare_story_entry(&active_row, &mut route) {
+                return port.save(saved);
+            }
+            port.save(saved)?;
             let mut pending_tap = Some(&active_row);
 
             let mut after = loop {
@@ -1648,8 +1897,29 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
                     PhaseSegmentOutcome::Settled(after_view) => break after_view,
                     PhaseSegmentOutcome::Paused(reason) => {
                         let mut saved = port.read()?;
-                        saved.story_segment_pause(&route, reason);
+                        saved.pause_story_segment(reason);
                         return port.save(saved);
+                    }
+                    PhaseSegmentOutcome::ApRecovery => {
+                        let mut saved = port.read()?;
+                        saved.observed_ap_recovery(route.apples_used >= crate::runner::STORY_APPLE_ATTEMPT_LIMIT);
+                        return port.save(saved);
+                    }
+                    PhaseSegmentOutcome::RecoverApWithApples => {
+                        let mut saved = port.read()?;
+                        let Some(config) = saved.story_recovery_step(&mut route) else {
+                            return port.save(saved);
+                        };
+                        port.save(saved)?;
+                        let outcome = port
+                            .battle(config, uuid::Uuid::new_v4().to_string())
+                            .await?;
+                        let mut saved = port.read()?;
+                        let resume = saved.finish_story_recovery(&mut route, &outcome);
+                        port.save(saved)?;
+                        if !resume {
+                            return Ok(());
+                        }
                     }
                     PhaseSegmentOutcome::HandOffBattle { direct_battle } => {
                         let mut saved = port.read()?;
@@ -1686,7 +1956,8 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
                             )
                         };
                         saved.workflow.quests[idx].message = "本阶段战斗中".into();
-                        let mut config = single_story_battle_config(&base_config, support_only);
+                        let mut config =
+                            saved.story_battle_config(base_config, support_only, &mut route);
                         config.skip_team_verification = !push && saved.skip_team_verification;
                         config.story_free_prebattle_support = allow_verified_free_support;
                         port.save(saved)?;
@@ -1704,6 +1975,9 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
                         let mut saved = port.read()?;
                         saved.skip_team_verification |= outcome.team_verification_skipped;
                         saved.attempt_id = None;
+                        if !saved.account_story_recovery(&mut route, &outcome) {
+                            return port.save(saved);
+                        }
                         if !outcome.finished || outcome.completed != 1 || outcome.cancelled {
                             let detail = outcome
                                 .error_message
@@ -1749,12 +2023,21 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
                     .zip(active_row.total)
                     .is_some_and(|(p, t)| p + 1 < t)
             {
-                after = port.locate_quest_list(quest_id, &all_titles, false).await?;
+                after = match port.locate_quest_list(quest_id, &all_titles, false).await? {
+                    StoryChapterLocateOutcome::List(view) => view,
+                    StoryChapterLocateOutcome::ApRecovery => {
+                        let mut saved = port.read()?;
+                        saved.attempt_id = None;
+                        saved.observed_ap_recovery(false);
+                        return port.save(saved);
+                    }
+                };
             }
 
             let mut saved = port.read()?;
             match verify_story_progress_advanced(&active_row, &after, policy, catalog_ap) {
                 Ok(quest_completed) => {
+                    saved.retire_verified_story_phase(&route);
                     if quest_completed {
                         saved.workflow.quests[idx].status = ChapterClearQuestStatus::Completed;
                         saved.workflow.quests[idx].observed_remaining = Some(0);

@@ -7,7 +7,7 @@ use super::types::*;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const RECOVERABLE_OCR_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const RECOVERABLE_OCR_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) fn parse_detect_response(resp: &serde_json::Value) -> Result<(String, f64), CvError> {
     if let Some(error) = resp.get("error").and_then(|value| value.as_str()) {
@@ -126,7 +126,7 @@ impl SidecarClient {
             SidecarCommand::ReadEmberStock,
             serde_json::json!({"imagePath": image}),
         )?;
-        let response = self.send_recv(&req)?;
+        let response = self.send_recv_with_timeout(&req, RECOVERABLE_OCR_COMMAND_TIMEOUT)?;
         if let Some(error) = response["error"].as_str() {
             return Err(error.into());
         }
@@ -162,7 +162,9 @@ impl SidecarClient {
             serde_json::json!({"repeat": repeat}),
         )?;
         Self::add_image_path(&mut req, image);
-        parse_storm_stock_response(&self.send_recv(&req)?)
+        parse_storm_stock_response(
+            &self.send_recv_with_timeout(&req, RECOVERABLE_OCR_COMMAND_TIMEOUT)?,
+        )
     }
 
     pub fn read_teapot(&mut self, image: &Path) -> Result<TeapotState, CvError> {
@@ -206,6 +208,9 @@ impl SidecarClient {
         }
         Self::add_image_path(&mut req, image_path);
         let resp = self.send_recv(&req)?;
+        if image_path.is_none() {
+            self.observe_frame_status(&resp);
+        }
         parse_detect_response(&resp)
     }
 
@@ -298,6 +303,7 @@ impl SidecarClient {
         template_key: &str,
         region: NormRect,
         threshold: f64,
+        require_stock_evidence: bool,
     ) -> Result<Option<Point>, CvError> {
         let mut req = request(
             SidecarCommand::FindElement,
@@ -322,6 +328,10 @@ impl SidecarClient {
             let x = resp["x"].as_f64().unwrap_or(0.0);
             let y = resp["y"].as_f64().unwrap_or(0.0);
             Ok(Some(Point::new(x, y)))
+        } else if require_stock_evidence && (resp["apRecoveryRow"]["enabled"] != false
+            || !resp["apRecoveryRow"]["region"].is_object())
+        {
+            Err("未能识别已配置苹果的库存状态，已暂停核对".into())
         } else {
             Ok(None)
         }
@@ -391,7 +401,7 @@ impl SidecarClient {
             }),
         )?;
         Self::add_image_path(&mut req, image_path);
-        let resp = self.send_recv(&req)?;
+        let resp = self.send_recv_with_timeout(&req, RECOVERABLE_OCR_COMMAND_TIMEOUT)?;
         if let Some(err) = resp.get("error").and_then(|v| v.as_str()) {
             if !resp.get("found").and_then(|v| v.as_bool()).unwrap_or(false) {
                 return Err(CvError::Other(err.to_string()));

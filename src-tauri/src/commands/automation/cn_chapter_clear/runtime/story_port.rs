@@ -75,7 +75,7 @@ fn read_map_frame(
     })
 }
 
-fn verified_story_tap(
+pub(in crate::commands::automation::cn_chapter_clear) fn verified_story_tap(
     expected: &StoryQuestRow,
     live: &StoryQuestListView,
     policy: StoryApPolicy,
@@ -115,12 +115,12 @@ fn verified_story_tap(
 
 // Keep the input outside observe_with_recovery so a tap error cannot replay it.
 fn submit_story_tap(
-    decision: Result<Point, String>,
+    decision: Result<Point, PhaseSegmentOutcome>,
     tap: impl FnOnce(Point) -> Result<(), String>,
 ) -> Result<Option<PhaseSegmentOutcome>, String> {
     match decision {
         Ok(point) => tap(point).map(|()| None),
-        Err(reason) => Ok(Some(PhaseSegmentOutcome::Paused(reason))),
+        Err(outcome) => Ok(Some(outcome)),
     }
 }
 
@@ -141,7 +141,7 @@ fn recovery_exit(fragments: &[OcrFragment]) -> Option<Point> {
 impl DevicePort {
     // Also handles APRecovery observed by the battle runner or at startup.
     // A missed close is harmless. Never fall back to a coordinate or affirmative action.
-    pub(super) async fn check_ap_recovery(&self) -> Result<bool, String> {
+    pub(super) async fn dismiss_waiting_ap(&self) -> Result<(), String> {
         use crate::commands::automation::cn_nav::{probe_cn_modal, CnModalDecision, CnDangerKind};
         self.checked()?;
         let chapter = self.cancel_handle();
@@ -157,7 +157,7 @@ impl DevicePort {
                         ..
                     }
                 ) {
-                    return Ok(false);
+                    return Ok(());
                 }
                 let area = NormRect {
                     x: 0.15,
@@ -178,7 +178,7 @@ impl DevicePort {
                         cancel.wait(Duration::from_millis(650));
                     }
                 }
-                Ok(true)
+                Ok(())
             },
         )
         .await
@@ -370,12 +370,21 @@ impl StoryPort for DevicePort {
                         frame,
                         false,
                         |cv, frame, size| {
-                            use crate::commands::automation::cn_nav::{probe_cn_modal, CnModalDecision};
-                            if let CnModalDecision::PauseDanger { reason, .. } = probe_cn_modal(cv, frame, None)? {
-                                return Ok((size, Err(reason)));
+                            use crate::commands::automation::cn_nav::{
+                                probe_cn_modal, CnDangerKind, CnModalDecision,
+                            };
+                            if let CnModalDecision::PauseDanger { kind, reason } =
+                                probe_cn_modal(cv, frame, None)?
+                            {
+                                let outcome = match kind {
+                                    CnDangerKind::ApRecovery => PhaseSegmentOutcome::ApRecovery,
+                                    _ => PhaseSegmentOutcome::Paused(reason),
+                                };
+                                return Ok((size, Err(outcome)));
                             }
                             let live = cv.read_cn_story_list(frame).map_err(|e| e.to_string())?;
-                            Ok((size, verified_story_tap(expected, &live, policy, catalog_ap)))
+                            let tap = verified_story_tap(expected, &live, policy, catalog_ap);
+                            Ok((size, tap.map_err(PhaseSegmentOutcome::Paused)))
                         },
                     )?;
                     let decision = decision.and_then(|(point, actual)| {
@@ -383,7 +392,9 @@ impl StoryPort for DevicePort {
                             let ready = saved.reprice_story_entry(actual);
                             repriced = Some(saved);
                             if !ready {
-                                return Err("实测体力不足，等待自然恢复".into());
+                                return Err(PhaseSegmentOutcome::Paused(
+                                    "实测体力不足，等待自然恢复".into(),
+                                ));
                             }
                         }
                         Ok(point)
@@ -438,6 +449,17 @@ impl StoryPort for DevicePort {
                         }
                         StoryPhaseAction::Wait(_) => {
                             cancel.wait(Duration::from_millis(500));
+                        }
+                        StoryPhaseAction::ApRecovery => {
+                            return Ok((PhaseSegmentOutcome::ApRecovery, route_state, repriced));
+                        }
+                        StoryPhaseAction::RecoverApWithApples => {
+                            chapter_input(&app_for_loop, &chapter, cancel, || Ok(()))?;
+                            return Ok((
+                                PhaseSegmentOutcome::RecoverApWithApples,
+                                route_state,
+                                repriced,
+                            ));
                         }
                         StoryPhaseAction::HandOffBattle { direct_battle } => {
                             // Check the actual navigation lease before releasing it.
@@ -532,16 +554,22 @@ impl StoryChapterPort for DevicePort {
         }
         Ok(RunConfig::from_project(&project))
     }
+    async fn inspect_startup_screen(&mut self) -> Result<StoryStartupCheck, String> {
+        <Self as StoryPort>::inspect_startup_screen(self).await
+    }
     async fn locate_quest_list(
         &mut self,
         quest_id: u32,
         chapter_quest_titles: &[String],
         settle_rewards: bool,
-    ) -> Result<StoryQuestListView, String> {
+    ) -> Result<StoryChapterLocateOutcome, String> {
         self.checked()?;
         let cancel = self.cancel_handle();
-        if settle_rewards {
-            close_clear_reward(self.app.clone(), cancel.clone()).await?;
+        if settle_rewards
+            && close_clear_reward_checked(self.app.clone(), cancel.clone()).await?
+                == ClearRewardOutcome::ApRecovery
+        {
+            return Ok(StoryChapterLocateOutcome::ApRecovery);
         }
         self.checked()?;
         locate_cn_story_chapter_quest(
@@ -552,6 +580,7 @@ impl StoryChapterPort for DevicePort {
             cancel,
         )
         .await
+        .map(StoryChapterLocateOutcome::List)
     }
     async fn scan_current_list(&mut self) -> Result<StoryQuestListView, String> {
         <Self as StoryPort>::scan_list(self, false).await
@@ -851,10 +880,13 @@ mod tests {
             ordinary.item_cost = false;
             ordinary.ap = Some(0);
             let mut taps = Vec::new();
-            let outcome = submit_story_tap(verified_story_tap(&ordinary, &view(&item)), |point| {
-                taps.push(point);
-                Ok(())
-            })
+            let outcome = submit_story_tap(
+                verified_story_tap(&ordinary, &view(&item)).map_err(PhaseSegmentOutcome::Paused),
+                |point| {
+                    taps.push(point);
+                    Ok(())
+                },
+            )
             .unwrap();
             assert!(matches!(outcome, Some(PhaseSegmentOutcome::Paused(reason))
                 if reason.contains("活动专属道具") && reason.contains(&item.title)));
@@ -866,14 +898,15 @@ mod tests {
             let mut moved = ordinary.clone();
             moved.tap.y = 0.7;
             let mut live = view(&moved);
-            assert!(
-                submit_story_tap(verified_story_tap(&ordinary, &live), |point| {
+            assert!(submit_story_tap(
+                verified_story_tap(&ordinary, &live).map_err(PhaseSegmentOutcome::Paused),
+                |point| {
                     taps.push(point);
                     Ok(())
-                })
-                .unwrap()
-                .is_none()
-            );
+                }
+            )
+            .unwrap()
+            .is_none());
             assert_eq!(taps.len(), 1);
             assert_eq!(taps[0].y, 0.7);
             live.map_action = Some(StoryMapAction {

@@ -180,11 +180,21 @@ describe("DebugPage", () => {
     expect(invoke).toHaveBeenCalledWith("debug_read_noble_phantasm_gauges");
   });
 
-  it("renders live scrcpy frames as data URLs for dynamic preview", async () => {
+  it("shows a black static capture immediately", async () => {
+    mockDebugPageBootstrap(cmd => cmd === "debug_capture" ? {
+      imagePath: "/tmp/static.jpg", screen: "Unknown", score: 0, frameBlack: true, blackFrameDurationMs: 1,
+    } : null);
+    await renderDebugPage();
+    await userEvent.click(screen.getByRole("button", { name: "截取画面" }));
+    expect(await screen.findByText(/这张截图为纯黑.*息屏或游戏尚未启动/)).toBeVisible();
+  });
+
+  it.each([1999, 2000])("checks the live black frame duration at %i ms", async (blackFrameDurationMs) => {
     const user = userEvent.setup();
     mockDebugPageBootstrap((cmd) => {
       if (cmd === "debug_stream_frame") {
         return {
+          frameBlack: true, blackFrameDurationMs,
           jpegBase64: "ZmFrZS1qcGVn",
           width: 1920,
           height: 1080,
@@ -201,6 +211,7 @@ describe("DebugPage", () => {
     await user.click(screen.getByRole("button", { name: "动态读取画面" }));
     const img = await screen.findByRole("img", { name: "screenshot" });
     expect(img).toHaveAttribute("src", "data:image/jpeg;base64,ZmFrZS1qcGVn");
+    expect(!!screen.queryByText(/检测到模拟器游戏画面为纯黑屏/)).toBe(blackFrameDurationMs >= 2000);
   });
 
   it("stops live frame polling while dynamic preview is paused", async () => {

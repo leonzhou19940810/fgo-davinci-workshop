@@ -132,7 +132,7 @@ impl SidecarClient {
             }),
         )?;
         Self::add_image_path(&mut req, image_path);
-        let resp = self.send_recv(&req)?;
+        let resp = self.send_recv_with_timeout(&req, RECOVERABLE_OCR_COMMAND_TIMEOUT)?;
         if let Some(err) = resp.get("error").and_then(|v| v.as_str()) {
             return Err(CvError::Other(err.to_string()));
         }
@@ -149,7 +149,7 @@ impl SidecarClient {
             serde_json::json!({}),
         )?;
         Self::add_image_path(&mut req, image_path);
-        let resp = self.send_recv(&req)?;
+        let resp = self.send_recv_with_timeout(&req, RECOVERABLE_OCR_COMMAND_TIMEOUT)?;
         if let Some(err) = resp.get("error").and_then(|v| v.as_str()) {
             return Err(CvError::Other(err.to_string()));
         }

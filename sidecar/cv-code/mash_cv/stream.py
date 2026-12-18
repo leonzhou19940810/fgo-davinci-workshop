@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import errno
 import random
+import re
 import socket
 import struct
 import subprocess
@@ -48,6 +49,10 @@ FRAME_META_LENGTH = 12
 CONFIG_FLAG = 1 << 63
 KEY_FRAME_FLAG = 1 << 62
 PTS_MASK = (1 << 62) - 1
+
+
+def is_solid_black_frame(bgr: np.ndarray) -> bool:
+    return bgr.size > 0 and int(bgr.max()) < 10
 
 
 def _adb_base(adb_path: str, serial: Optional[str]) -> list[str]:
@@ -100,6 +105,7 @@ class ScrcpyStream:
         max_fps: int = 0,
         display_id: int = 0,
         control: bool = False,
+        video_encoder: Optional[str] = None,
     ) -> None:
         self.adb_path = adb_path
         self.jar_path = jar_path
@@ -108,6 +114,11 @@ class ScrcpyStream:
         self.bit_rate = bit_rate
         self.max_fps = max_fps
         self.display_id = display_id
+        self.video_encoder = video_encoder
+        self._video_encoder: Optional[str] = None
+        self._latest_frame_black = False
+        self._black_since_monotonic: Optional[float] = None
+        self._nonblack_seen = False
         self.control_enabled = control
         self._control = None
 
@@ -122,7 +133,8 @@ class ScrcpyStream:
         self._stop_event = threading.Event()
 
         self._latest_frame: Optional[np.ndarray] = None
-        self._latest_lock = threading.Lock()
+        # Startup may read frame metadata while holding both candidate locks.
+        self._latest_lock = threading.RLock()
         self._frame_changed = threading.Condition(self._latest_lock)
         self._stream_id = uuid.uuid4().hex
         self._frame_id = 0
@@ -200,7 +212,9 @@ class ScrcpyStream:
         return self.width, self.height
 
     def stop(self) -> None:
-        self._stop_event.set()
+        with self._frame_changed:
+            self._stop_event.set()
+            self._frame_changed.notify_all()
 
         if self._control is not None:
             try:
@@ -268,11 +282,46 @@ class ScrcpyStream:
     # -- frame access --------------------------------------------------------
 
     def _publish_frame(self, bgr: np.ndarray) -> None:
+        black = is_solid_black_frame(bgr)
         with self._frame_changed:
+            if black and not self._latest_frame_black:
+                self._black_since_monotonic = time.monotonic()
+            elif not black:
+                self._black_since_monotonic = None
+                self._nonblack_seen = True
+            self._latest_frame_black = black
+            self.height, self.width = bgr.shape[:2]
             self._latest_frame = bgr
             self._frame_id += 1
             self._decoded_at_ms = int(time.time() * 1000)
             self._frame_changed.notify_all()
+
+    def _frame_status_locked(self) -> dict:
+        since = self._black_since_monotonic
+        return {
+            "frameBlack": self._latest_frame_black,
+            "blackFrameDurationMs": int((time.monotonic() - since) * 1000) if since is not None else 0,
+            "videoEncoder": self._video_encoder,
+        }
+
+    def initial_black_encoder(self) -> Optional[str]:
+        """Only an uninterrupted black run starting with frame one qualifies."""
+        with self._frame_changed:
+            if self._nonblack_seen or self._black_since_monotonic is None:
+                return None
+            deadline = self._black_since_monotonic + 2.0
+            if self._frame_changed.wait_for(lambda: self._nonblack_seen, max(0., deadline - time.monotonic())):
+                return None
+            return self._video_encoder
+
+    def latest_frame_meta(self) -> Optional[dict]:
+        """Read dimensions and status from one decoded frame without copying it."""
+        with self._latest_lock:
+            if self._latest_frame is None:
+                return None
+            height, width = self._latest_frame.shape[:2]
+            return {**self._frame_status_locked(), "frameId": self._frame_id,
+                    "width": width, "height": height}
 
     def get_latest_snapshot(self):
         """Pixels and identity are read together under the frame lock."""
@@ -280,7 +329,7 @@ class ScrcpyStream:
             if self._latest_frame is None:
                 return None, None
             image = self._latest_frame.copy()
-            return image, {"source": "scrcpy", "streamId": self._stream_id,
+            return image, {**self._frame_status_locked(), "source": "scrcpy", "streamId": self._stream_id,
                            "frameId": self._frame_id, "decodedAtMs": self._decoded_at_ms,
                            "width": image.shape[1], "height": image.shape[0]}
 
@@ -351,7 +400,10 @@ class ScrcpyStream:
             self._stderr_thread.join(timeout=0.15)
         with self._server_log_lock:
             server_log = list(self._server_log)
+        with self._latest_lock:
+            status = self._frame_status_locked()
         return {
+            **status,
             "stage": self.startup_stage,
             "scid": f"{self.scid:08x}",
             "forwardPort": self.port,
@@ -413,7 +465,7 @@ class ScrcpyStream:
     ) -> tuple[Optional[bytes], Optional[dict], bool]:
         """Encode one atomic snapshot and return ``(bytes, meta, stream_alive)``.
 
-        Unlike handshake metadata ``self.width`` / ``self.height``, ``meta`` is
+        Even if the stream changes size during encoding, ``meta`` is
         always derived from the exact encoded frame. When ``require_live`` is
         true, cached frames from a dead/stopped stream are never returned.
         """
@@ -489,7 +541,8 @@ class ScrcpyStream:
     def is_running(self) -> bool:
         """A cached frame can outlive either side of the video connection."""
         return (
-            self._decode_exit is None
+            not self._stop_event.is_set()
+            and self._decode_exit is None
             and self.is_decoder_alive()
             and self._server_proc is not None
             and self._server_proc.poll() is None
@@ -557,8 +610,7 @@ class ScrcpyStream:
             for raw in iter(pipe.readline, b""):
                 line = raw.decode("utf-8", errors="replace").rstrip()
                 if line:
-                    with self._server_log_lock:
-                        self._server_log.append(line[-1200:])
+                    self._record_server_line(line)
                     print(f"[scrcpy-server] {line}", file=sys.stderr, flush=True)
 
         self._stderr_thread = threading.Thread(
@@ -568,6 +620,13 @@ class ScrcpyStream:
             daemon=True,
         )
         self._stderr_thread.start()
+
+    def _record_server_line(self, line: str) -> None:
+        encoder = re.search(r"Using video encoder: '([^']+)'", line)
+        if encoder:
+            self._video_encoder = encoder.group(1)
+        with self._server_log_lock:
+            self._server_log.append(line[-1200:])
 
     def _server_command(self) -> list[str]:
         """Build the device-side scrcpy command without starting it."""
@@ -587,6 +646,7 @@ class ScrcpyStream:
             "cleanup=true",
             "tunnel_forward=true",
             "video_codec=h264",
+            *([f"video_encoder={self.video_encoder}"] if self.video_encoder else []),
             f"video_bit_rate={self.bit_rate}",
             f"max_size={self.max_size}",
             f"max_fps={self.max_fps}",
@@ -713,11 +773,16 @@ class ScrcpyStream:
             )
         return bgr
 
+    def _mark_decode_exit(self, reason: str) -> None:
+        with self._frame_changed:
+            self._decode_exit = reason
+            self._frame_changed.notify_all()
+
     def _decode_loop(self) -> None:
         try:
             codec = av.CodecContext.create("h264", "r")
         except Exception as exc:  # noqa: BLE001
-            self._decode_exit = f"could not initialize H.264 decoder: {exc}"
+            self._mark_decode_exit(f"could not initialize H.264 decoder: {exc}")
             print(f"[scrcpy] {self._decode_exit}", file=sys.stderr, flush=True)
             return
         first_frame_logged = False
@@ -726,7 +791,7 @@ class ScrcpyStream:
                 try:
                     header = self._recv_exact(FRAME_META_LENGTH)
                 except OSError as exc:
-                    self._decode_exit = f"reading video packet header: {exc}"
+                    self._mark_decode_exit(f"reading video packet header: {exc}")
                     break
 
                 pts_flags, size = struct.unpack(">QI", header)
@@ -735,7 +800,7 @@ class ScrcpyStream:
                 try:
                     payload = self._recv_exact(size)
                 except OSError as exc:
-                    self._decode_exit = f"reading video packet payload: {exc}"
+                    self._mark_decode_exit(f"reading video packet payload: {exc}")
                     break
                 self._video_packets += 1
 
@@ -769,6 +834,8 @@ class ScrcpyStream:
                         flush=True,
                     )
         finally:
+            if self._decode_exit is None:
+                self._mark_decode_exit("decoder stopped")
             try:
                 for frame in codec.decode(None):
                     bgr = self._frame_to_bgr(frame)

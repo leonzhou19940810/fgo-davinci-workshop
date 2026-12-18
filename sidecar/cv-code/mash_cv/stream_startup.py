@@ -246,6 +246,52 @@ def _can_retry(stage: str, error: Exception | None) -> bool:
     return True
 
 
+def _live_frame_meta(source):
+    with source._latest_lock:
+        return source.latest_frame_meta() if source.is_running() else None
+
+
+def _choose_stream(original, backup):
+    # Frame publication and decoder exit share these locks. Do not stop/join
+    # either decoder until both locks have been released.
+    first, second = sorted((original, backup), key=id)
+    with first._latest_lock, second._latest_lock:
+        current = _live_frame_meta(original)
+        replacement = _live_frame_meta(backup)
+        if current and not current["frameBlack"]:
+            return original
+        if replacement and not replacement["frameBlack"]:
+            return backup
+        if current:
+            return original
+        return backup if replacement else None
+
+
+def _retry_black_stream(original, options, control, warmup):
+    """Prefer the original unless only the backup is live or shows a picture."""
+    backup = chosen = None
+    try:
+        try:
+            backup = stream.ScrcpyStream(**options, control=control,
+                                         video_encoder="OMX.google.h264.encoder")
+            backup.start()
+            backup.wait_for_first_frame(warmup)
+        except Exception as exc:  # The optional encoder may not be installed.
+            _log("blackFrameFallback", {"error": str(exc)})
+
+            chosen = original if _live_frame_meta(original) else None
+        else:
+            chosen = _choose_stream(original, backup)
+        return chosen
+    finally:
+        for source in (original, backup):
+            if source is not None and source is not chosen:
+                try:
+                    source.stop()
+                except Exception as exc:  # noqa: BLE001
+                    _log("cleanupFailed", {"attempt": 2, "error": str(exc)})
+
+
 def start_with_retry(
     options: dict, control: bool, warmup: float, emulator_hint: str | None, mash_version: str | None,
     retry_allowed: Callable[[], bool] | None = None,
@@ -254,6 +300,7 @@ def start_with_retry(
     requested_control = control
     failed_stages = []
     diagnostics_reported = False
+    retried_black = False
     for attempt in (1, 2):
         candidate = stream.ScrcpyStream(**options, control=control)
         started = time.monotonic()
@@ -261,7 +308,7 @@ def start_with_retry(
         first_frame_ready = False
         frame_wait_started = None
         try:
-            width, height = candidate.start()
+            candidate.start()
             frame_wait_started = time.monotonic()
             first_frame_ready = candidate.wait_for_first_frame(warmup)
         except Exception as exc:  # noqa: BLE001
@@ -270,10 +317,24 @@ def start_with_retry(
         if first_frame_ready and failed_stages:
             _report_diagnostics(options, emulator_hint, mash_version, failed_stages)
             diagnostics_reported = True
-        if first_frame_ready and candidate.is_running():
+        if attempt == 1 and first_frame_ready and candidate.is_running():
+            encoder = candidate.initial_black_encoder()
+            if (encoder and encoder not in ("OMX.google.h264.encoder", "c2.android.avc.encoder")
+                    and candidate.is_running()):
+                if retry_allowed is not None and not retry_allowed():
+                    candidate.stop()
+                    return None, {"ok": False, "cancelled": True, "error": "scrcpy startup cancelled"}
+                _log("blackFrameRetry", {"attempt": 2, "videoEncoder": encoder})
+                candidate = _retry_black_stream(candidate, options, control, warmup)
+                if candidate is None:
+                    return None, {"ok": False, "error": "纯黑画面重试后两路视频流均已中断，请重新连接"}
+                retried_black = True
+        meta = _live_frame_meta(candidate) if first_frame_ready else None
+        if meta is not None:
+            result = {"ok": True, "width": meta["width"], "height": meta["height"],
+                      "frameBlack": meta["frameBlack"], "displayId": options["display_id"]}
             if failed_stages:
-                _log("recovered", {"attempt": attempt, "control": control, "width": width, "height": height})
-            result = {"ok": True, "width": width, "height": height, "displayId": options["display_id"]}
+                _log("recovered", {"attempt": attempt, "control": control, **result})
             if requested_control:
                 result["control"] = candidate.control_info()
             return candidate, result
@@ -294,7 +355,7 @@ def start_with_retry(
         except Exception as exc:  # noqa: BLE001
             _log("cleanupFailed", {"attempt": attempt, "error": str(exc)})
 
-        if attempt == 2 or not _can_retry(stage, error) or not options["serial"]:
+        if retried_black or attempt == 2 or not _can_retry(stage, error) or not options["serial"]:
             break
         if stage in ("control_handshake", "video_handshake", "video_metadata", "server_launch"):
             control = False

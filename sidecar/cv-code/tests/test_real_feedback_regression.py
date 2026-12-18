@@ -395,7 +395,9 @@ def test_ocr_region_min_score_zero_retains_low_confidence_danger_fragments(monke
 
     monkeypatch.setattr(cv, "_get_ocr", lambda: _StubRapidOcr())
     frame_path = tmp_path / "modal.png"
-    cv2.imwrite(str(frame_path), np.zeros((300, 400, 3), dtype=np.uint8))
+    frame = np.zeros((300, 400, 3), dtype=np.uint8)
+    frame[10:40, 10:100] = 255
+    cv2.imwrite(str(frame_path), frame)
     region = {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
 
     default_res = cv._handle_ocr_region({"imagePath": str(frame_path), "region": region})

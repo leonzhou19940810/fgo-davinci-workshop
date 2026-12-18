@@ -822,7 +822,7 @@ def _ocr_region(
     rw = max(1, min(int(round(region["w"] * w)), w - rx))
     rh = max(1, min(int(round(region["h"] * h)), h - ry))
     crop = img[ry : ry + rh, rx : rx + rw]
-    if crop.size == 0:
+    if crop.size == 0 or np.all(crop == crop[0, 0]):
         return {"fragments": [], "fullText": ""}
 
     ocr = _get_ocr()
@@ -1229,6 +1229,7 @@ def _get_frame(cmd: dict) -> dict:
     else:
         return {"ok": False, "error": f"unsupported frame format: {image_format}"}
 
+    status = {}
     frame_width = stream.width
     frame_height = stream.height
     frame_id = None
@@ -1243,6 +1244,8 @@ def _get_frame(cmd: dict) -> dict:
             require_live=require_live,
         )
         if meta is not None:
+            status = {key: meta[key] for key in ("frameBlack", "blackFrameDurationMs", "videoEncoder")
+                      if key in meta}
             frame_width = int(meta["width"])
             frame_height = int(meta["height"])
             frame_id = int(meta["frameId"])
@@ -1289,6 +1292,7 @@ def _get_frame(cmd: dict) -> dict:
             }
         resp = {
             "ok": True,
+            **status,
             "written": True,
             "streamAlive": stream_alive,
             "width": frame_width,
@@ -1300,6 +1304,7 @@ def _get_frame(cmd: dict) -> dict:
     resp = {
         "ok": True,
         "streamAlive": stream_alive,
+        **status,
         encoded_field: base64.b64encode(encoded).decode("ascii"),
         "width": frame_width,
         "height": frame_height,
@@ -1456,22 +1461,30 @@ def _probe_battle_ready(cmd: dict) -> dict:
 
 
 def _handle_detect(cmd: dict) -> dict:
-    img, err = _load_frame(cmd)
     metadata = None
-    if img is not None and cmd.get("diagnostics"):
-        if _frozen_snapshot is not None and not cmd.get("imagePath"):
+    img = err = None
+    if not cmd.get("imagePath"):
+        if _frozen_snapshot is not None:
             img, metadata = _frozen_snapshot
-        elif not cmd.get("imagePath") and stream is not None:
+        elif (hasattr(stream, "get_latest_snapshot")
+              and (getattr(stream, "_decode_thread", None) is None or stream.is_stream_live())):
             img, metadata = stream.get_latest_snapshot()
-        else:
+    if img is None:
+        img, err = _load_frame(cmd)
+        if img is not None and cmd.get("diagnostics"):
             metadata = {"source": "image", "width": img.shape[1], "height": img.shape[0]}
     if img is None:
         if cmd.get("diagnostics"):
             recognition_diagnostics.no_frame(err or "frame unavailable")
         return {"screen": "Unknown", "score": 0.0, "error": err or "frame unavailable"}
     if cmd.get("diagnostics"):
-        return recognition_diagnostics.detect(img, metadata, _detect_screen, cmd.get("screenNames"))
-    return _detect_screen(img, cmd.get("screenNames"))
+        result = recognition_diagnostics.detect(img, metadata, _detect_screen, cmd.get("screenNames"))
+    else:
+        result = _detect_screen(img, cmd.get("screenNames"))
+    if metadata and "frameBlack" in metadata:
+        result.update(frameBlack=metadata["frameBlack"],
+                      blackFrameDurationMs=metadata["blackFrameDurationMs"])
+    return result
 
 
 def _handle_find_command_cards(cmd: dict) -> dict:

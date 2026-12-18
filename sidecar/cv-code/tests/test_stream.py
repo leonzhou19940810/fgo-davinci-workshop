@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import av
@@ -217,12 +218,14 @@ def test_get_frame_supports_png_and_keeps_jpeg_as_default(monkeypatch):
 def test_start_stream_forwards_max_fps(monkeypatch, tmp_path):
     captured = {}
 
-    class FakeScrcpyStream:
+    class FakeScrcpyStream(ScrcpyStream):
         def __init__(self, **kwargs):
+            super().__init__(**kwargs)
             captured.update(kwargs)
 
         def start(self):
-            return 1920, 1080
+            self._publish_frame(np.full((1080, 1920, 3), 30, np.uint8))
+            return 1080, 1920  # Portrait handshake, landscape decoded frame.
 
         def wait_for_first_frame(self, timeout):
             return True
@@ -249,7 +252,7 @@ def test_start_stream_forwards_max_fps(monkeypatch, tmp_path):
         }
     )
 
-    assert result == {"ok": True, "width": 1920, "height": 1080, "displayId": 2}
+    assert result == {"ok": True, "frameBlack": False, "width": 1920, "height": 1080, "displayId": 2}
     assert captured["max_fps"] == 15
     assert captured["display_id"] == 2
 
@@ -319,6 +322,7 @@ def test_control_startup_failure_retries_video_only(monkeypatch, tmp_path):
             if self.options["control"]:
                 self.startup_stage = "control_handshake"
                 raise OSError("control unavailable")
+            self._publish_frame(np.full((1080, 1920, 3), 30, np.uint8))
             return 1920, 1080
 
         def stop(self):
@@ -339,7 +343,7 @@ def test_control_startup_failure_retries_video_only(monkeypatch, tmp_path):
     monkeypatch.setattr(stream_startup, "_log_device_diagnostics", lambda *args: None)
     monkeypatch.setattr(cv, "stream", None)
     result = cv._start_stream({"jarPath": str(jar), "serial": "device", "displayId": 2, "control": True})
-    assert result == {"ok": True, "width": 1920, "height": 1080, "displayId": 2, "control": None}
+    assert result == {"ok": True, "frameBlack": False, "width": 1920, "height": 1080, "displayId": 2, "control": None}
     assert [attempt["control"] for attempt in attempts] == [True, False]
     assert all(attempt["display_id"] == 2 and attempt["serial"] == "device" for attempt in attempts)
     assert stopped == [True]
@@ -356,6 +360,7 @@ def test_repl_waits_for_retry_decision_before_starting_again(monkeypatch, tmp_pa
             if len(attempts) == 1:
                 self.startup_stage = "video_handshake"
                 raise OSError("first connection closed")
+            self._publish_frame(np.full((1080, 1920, 3), 30, np.uint8))
             return 1920, 1080
 
         def stop(self):
@@ -417,6 +422,7 @@ def test_startup_retry_preserves_device_and_reports_actual_failure(monkeypatch, 
                 self._server_log.append("Segmentation fault")
                 self._decode_exit = "reading video packet header: scrcpy socket closed"
                 return False
+            self._publish_frame(np.full((1080, 1920, 3), 30, np.uint8))
             return True
 
         def is_running(self):
@@ -652,3 +658,196 @@ def test_secondary_display_control_requires_android_10(monkeypatch, sdk, enabled
     with pytest.raises(RuntimeError, match="end of offline"):
         stream.start()
     assert stream.control_enabled is enabled
+
+
+def test_black_threshold_orientation_and_duration(monkeypatch):
+    clock = [0.]
+    monkeypatch.setattr(stream_module.time, "monotonic", lambda: clock[0])
+    s = ScrcpyStream("server.jar", video_encoder="OMX.google.h264.encoder")
+    assert "video_encoder=OMX.google.h264.encoder" in s._server_command()
+    assert not stream_module.is_solid_black_frame(np.empty((0, 0, 3), np.uint8))
+    s._publish_frame(np.zeros((80, 40, 3), np.uint8))
+    clock[0] += 2.5
+    frame = np.full((40, 80, 3), 9, np.uint8)
+    s._publish_frame(frame)
+    assert (s.width, s.height) == (80, 40)
+    _, meta = s.get_latest_snapshot()
+    assert meta["frameBlack"] and meta["blackFrameDurationMs"] == 2500
+    assert s.startup_evidence()["blackFrameDurationMs"] == 2500
+    frame = frame.copy()
+    frame[0, 0, 1] = 10
+    s._publish_frame(frame)
+    assert not s.get_latest_snapshot()[1]["frameBlack"]
+    assert s.startup_evidence()["blackFrameDurationMs"] == 0
+
+
+@pytest.mark.parametrize("black,encoder,fail,retry", [
+    (False, "hardware", False, False), (True, None, False, False),
+    (True, "c2.android.avc.encoder", False, False),
+    (True, "OMX.google.h264.encoder", False, False),
+    (True, "hardware", False, True), (True, "hardware", True, True),
+])
+def test_startup_retries_only_persistently_black_hardware(monkeypatch, black, encoder, fail, retry):
+    attempts = []
+    events = []
+    monkeypatch.setattr(stream_startup, "_log", lambda name, data: events.append(name))
+
+    class Fake(ScrcpyStream):
+        stopped = False
+
+        def start(self):
+            attempts.append(self)
+            self.startup_stage = "first_frame"
+            if self.video_encoder and fail:
+                raise RuntimeError("unsupported software encoder")
+            self._video_encoder = self.video_encoder or encoder
+            self._publish_frame(np.full((20, 40, 3), 0 if black and not self.video_encoder else 30, np.uint8))
+            if self._black_since_monotonic is not None:
+                self._black_since_monotonic -= 2.1
+            return self.width, self.height
+
+        def is_running(self):
+            return not self.stopped
+
+        def wait_for_first_frame(self, timeout):
+            return True
+
+        def stop(self):
+            self.stopped = True
+
+    monkeypatch.setattr(stream_module, "ScrcpyStream", Fake)
+    active, result = stream_startup.start_with_retry(
+        dict(jar_path="server.jar", serial="test", display_id=3), False, 1., None, None)
+    assert result["ok"] and len(attempts) == 1 + retry
+    assert events.count("blackFrameFallback") == int(fail)
+    assert events.count("blackFrameRetry") == int(retry)
+    assert active is attempts[0 if fail else -1]
+    assert all(s.stopped == (s is not active) for s in attempts)
+    if retry:
+        assert attempts[1].video_encoder == "OMX.google.h264.encoder"
+
+
+def test_black_status_reaches_get_frame_and_detect_and_clears_on_first_bright_frame(monkeypatch):
+    s = ScrcpyStream("server.jar")
+    s._record_server_line("[scrcpy-server] DEBUG: Using video encoder: 'OMX.vendor.h264'")
+    monkeypatch.setattr(cv, "stream", s)
+    monkeypatch.setattr(cv, "_frozen_snapshot", None)
+    monkeypatch.setattr(cv, "_detect_screen", lambda *_: {"screen": "Unknown", "score": 0.})
+    frame = np.zeros((40, 60, 3), np.uint8)
+    s._publish_frame(frame)
+    s._black_since_monotonic -= 8.5
+    for result in [cv._get_frame({"waitSeconds": 0}), cv._handle_detect({})]:
+        assert result["frameBlack"] and result["blackFrameDurationMs"] >= 8000
+    assert cv._get_frame({"waitSeconds": 0})["videoEncoder"] == "OMX.vendor.h264"
+    frame = frame.copy()
+    frame[20, 10] = 255
+    s._publish_frame(frame)
+    assert not cv._handle_detect({})["frameBlack"]
+    assert cv._get_frame({"waitSeconds": 0})["blackFrameDurationMs"] == 0
+    s._publish_frame(np.zeros_like(frame))
+    assert s.initial_black_encoder() is None
+
+
+@pytest.mark.parametrize("original,backup,chosen", [
+    (30, 0, 0), (30, 30, 0), (0, 0, 0), (0, 30, 1),
+    (None, 0, 1), (0, None, 0), (None, None, None),
+])
+def test_software_retry_rechecks_both_streams_and_releases_loser(
+        monkeypatch, original, backup, chosen):
+    streams = []
+
+    class Fake(ScrcpyStream):
+        alive = True
+        stops = 0
+
+        def start(self):
+            streams.append(self)
+            self._video_encoder = self.video_encoder or "hardware"
+            self._publish_frame(np.zeros((20, 40, 3), np.uint8))
+            self._black_since_monotonic -= 2.1
+            return 1080, 1920
+
+        def wait_for_first_frame(self, timeout):
+            if self.video_encoder:
+                for i, value in enumerate((original, backup)):
+                    streams[i].alive = value is not None
+                    if value is not None:
+                        streams[i]._publish_frame(np.full((20+i, 40+i, 3), value, np.uint8))
+            return self.alive
+
+        def is_running(self):
+            return self.alive
+
+        def stop(self):
+            self.stops += 1
+            self.alive = False
+
+    monkeypatch.setattr(stream_module, "ScrcpyStream", Fake)
+    active, result = stream_startup.start_with_retry(
+        dict(jar_path="server.jar", serial="device", display_id=3), False, 1., None, None)
+    assert len(streams) == 2
+    assert [s.stops for s in streams] == [int(i != chosen) for i in range(2)]
+    if chosen is None:
+        assert active is None and not result["ok"]
+    else:
+        assert active is streams[chosen]
+        assert (result["width"], result["height"]) == (40+chosen, 20+chosen)
+        assert result["frameBlack"] == ((original, backup)[chosen] == 0)
+
+
+@pytest.mark.parametrize("change", ["black", "exit"])
+def test_backup_changes_as_original_is_checked(monkeypatch, change):
+    streams = []
+    events = []
+    checks = []
+
+    def locks_held():
+        # Probe from a distinct thread, including for reentrant frame locks.
+        held = []
+        for source in streams:
+            acquired = source._latest_lock.acquire(blocking=False)
+            if acquired:
+                source._latest_lock.release()
+            held.append(not acquired)
+        return held
+
+    class Fake(ScrcpyStream):
+        stopped = False
+
+        def start(self):
+            streams.append(self)
+            self._video_encoder = self.video_encoder or "hardware"
+            self._publish_frame(np.full((20, 40, 3), 30 if self.video_encoder else 0, np.uint8))
+            if self._black_since_monotonic is not None:
+                self._black_since_monotonic -= 2.1
+
+        def wait_for_first_frame(self, timeout):
+            return True
+
+        def is_running(self):
+            if self is streams[0] and len(streams) == 2 and not checks:
+                # Inject the last decoder update at the original's liveness check.
+                checks.append(worker.submit(locks_held).result(timeout=2))
+                backup = streams[1]
+                if change == "black":
+                    backup._publish_frame(np.zeros((20, 40, 3), np.uint8))
+                else:
+                    backup._mark_decode_exit("decoder ended")
+            return not self.stopped and self._decode_exit is None
+
+        def stop(self):
+            checks.append(worker.submit(locks_held).result(timeout=2))
+            self.stopped = True
+            # The returned dimensions must be re-read after loser cleanup.
+            streams[0]._publish_frame(np.zeros((24, 48, 3), np.uint8))
+
+    monkeypatch.setattr(stream_module, "ScrcpyStream", Fake)
+    monkeypatch.setattr(stream_startup, "_log", lambda name, data: events.append(name))
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        active, result = stream_startup.start_with_retry(
+            dict(jar_path="server.jar", serial="device", display_id=3), False, 1., None, None)
+    assert "blackFrameFallback" not in events
+    assert result["ok"] and active is streams[0] and active.is_running()
+    assert streams[1].stopped and result["frameBlack"]
+    assert (result["width"], result["height"]) == (48, 24)
+    assert checks == [[True, True], [False, False]]

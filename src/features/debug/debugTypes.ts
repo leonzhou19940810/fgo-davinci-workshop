@@ -4,6 +4,8 @@ export interface DebugScreenSize {
 }
 
 export interface DebugCaptureResult {
+  frameBlack?: boolean;
+  blackFrameDurationMs?: number;
   imagePath: string;
   screen: string;
   score: number;
@@ -16,6 +18,8 @@ export interface DebugStreamStatusDto {
 }
 
 export interface DebugStreamFrameResultDto {
+  frameBlack?: boolean;
+  blackFrameDurationMs?: number;
   jpegBase64: string;
   width: number;
   height: number;

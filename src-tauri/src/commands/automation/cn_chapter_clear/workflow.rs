@@ -35,6 +35,9 @@ pub(super) fn single_battle_config(config: &RunConfig) -> RunConfig {
     config.interlude = None;
     config.chapter_clear = true;
     config.story_clear = false;
+    config.story_push_allow_apple_recovery = false;
+    config.story_recovery_only = false;
+    config.story_apple_attempts = 0;
     config.story_support_only = false;
     config.story_universal_auto = false;
     config.story_free_prebattle_support = false;
@@ -46,7 +49,13 @@ pub(super) fn single_battle_config(config: &RunConfig) -> RunConfig {
 
 pub(super) fn single_story_battle_config(config: &RunConfig, support_only: bool) -> RunConfig {
     let universal = config.story_universal_auto && !support_only;
-    let mut config = single_battle_config(config);
+    let base = config;
+    let mut config = single_battle_config(base);
+    if base.story_push_allow_apple_recovery && !base.scheduler_zero_spend {
+        config.story_push_allow_apple_recovery = true;
+        config.ap_recovery_items =
+            crate::runner::apple_only_recovery_items(&base.ap_recovery_items);
+    }
     config.story_universal_auto = universal;
     config.story_clear = true;
     config.story_support_only = support_only;
@@ -115,6 +124,8 @@ pub(super) fn pause(saved: &mut Saved, message: String) {
 }
 #[derive(Clone)]
 pub(super) struct BattleOutcome {
+    pub(super) ap_recovery_usage: crate::runner::BattleRunApRecoveryUsage,
+    pub(super) story_ap_recovery: Option<crate::runner::StoryApRecoveryOutcome>,
     pub(super) bond_observations: Vec<crate::runner::BondLevelUpObservation>,
     pub(super) team_verification_skipped: bool,
     pub(super) attempt_id: String,

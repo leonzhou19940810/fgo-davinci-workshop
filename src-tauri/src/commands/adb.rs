@@ -47,6 +47,8 @@ pub(crate) struct AdbResetResult {
 pub(crate) struct AdbDevicePreview {
     pub(crate) serial: String,
     pub(crate) description: String,
+    #[serde(default)]
+    pub(crate) black_screen: bool,
     pub(crate) preview_path: String,
     pub(crate) selected: bool,
     pub(crate) selected_mumu: bool,
@@ -483,11 +485,13 @@ pub(crate) async fn refresh_adb_devices_with_previews(
             .collect();
         let mut previews = Vec::new();
         for device in devices {
-            let preview_path = capture_device_preview(&app_for_task, &adb_path, &device.serial)
-                .unwrap_or_default();
+            let (preview_path, black_screen) =
+                capture_device_preview(&app_for_task, &adb_path, &device.serial)
+                    .unwrap_or_default();
             let selected_mumu = matching_mumu_serials.contains(&device.serial);
             let (emulator_kind, emulator_label) = emulators.label(&device, selected_mumu);
             previews.push(AdbDevicePreview {
+                black_screen,
                 selected: selected.as_deref() == Some(device.serial.as_str()),
                 selected_mumu,
                 emulator_kind,

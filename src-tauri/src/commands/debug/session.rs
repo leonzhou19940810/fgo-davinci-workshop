@@ -48,6 +48,10 @@ pub(super) struct DebugScreenSize {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DebugCaptureResult {
+    #[serde(default)]
+    pub(super) frame_black: bool,
+    #[serde(default)]
+    pub(super) black_frame_duration_ms: u64,
     pub(super) image_path: String,
     pub(super) screen: String,
     pub(super) score: f64,
@@ -64,6 +68,10 @@ pub struct DebugStreamStatus {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DebugStreamFrameResult {
+    #[serde(default)]
+    pub(super) frame_black: bool,
+    #[serde(default)]
+    pub(super) black_frame_duration_ms: u64,
     pub(super) jpeg_base64: String,
     pub(super) width: u32,
     pub(super) height: u32,

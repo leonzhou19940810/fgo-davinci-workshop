@@ -20,6 +20,17 @@ pub(super) use routing::*;
 /// A handoff supplies the final status text instead of the generic completion log.
 pub(super) type CompletionMessage = (&'static str, &'static str);
 
+fn black_screen_hint(duration_ms: u64) -> Option<&'static str> {
+    (duration_ms >= 8000).then_some("检测到模拟器游戏画面为纯黑屏：MuMu 请在设置中切换显卡渲染模式（优先 DirectX/兼容模式、关闭 Vulkan）并在右下角「选择模拟器」指定安装目录，开了后台保活请先启动 FGO 再重连；雷电请切换显卡渲染模式/关闭高帧率后重启模拟器并确认 1920×1080 横屏。")
+}
+
+#[test]
+fn unknown_timeout_only_explains_sustained_black_frames() {
+    assert!(black_screen_hint(7999).is_none());
+    let hint = black_screen_hint(8000).unwrap();
+    assert!(hint.contains("MuMu") && hint.contains("雷电") && hint.contains("1920×1080"));
+}
+
 impl Runner {
     // -- main loop -----------------------------------------------------------
 
@@ -118,8 +129,18 @@ impl Runner {
         self.emit_run_progress();
         self.emit("", "自动化已启动");
 
+        if self.config.story_recovery_only {
+            // Quest entry hands off a single verified refill, never the next screen.
+            if self.detect_run_screen()? != Screen::APRecovery {
+                return Err("未能再次核对主线 AP 回复弹窗，已暂停".into());
+            }
+            self.handle_ap_recovery()?;
+            return Ok(None);
+        }
+
         let mut unknown_count: u32 = 0;
         let mut unknown_since = None;
+        let mut support_dismissals = 0;
         let mut network_retry = battle::NetworkRetry::default();
         let mut last_detected_screen = Screen::Unknown;
         let mut screens = debouncer::ScreenDebouncer::default();
@@ -199,6 +220,9 @@ impl Runner {
                 self.support_level_progress = SupportLevelPanelProgress::default();
             }
 
+            if screen == Screen::Battle {
+                support_dismissals = 0;
+            }
             self.resolve_pending_ap_recovery(screen);
 
             // Keep detecting recovery, but don't send story, animation or
@@ -589,7 +613,15 @@ impl Runner {
                         self.config.chapter_clear,
                     );
                     if unknown_count >= 2 {
-                        let action = self.handle_network_retry(screen, &mut network_retry)?;
+                        let mut action = self.handle_network_retry(screen, &mut network_retry)?;
+                        if action == NetworkRetryAction::NoMatch {
+                            action = self.handle_support_unavailable(
+                                screen,
+                                last_detected_screen,
+                                unknown_count,
+                                &mut support_dismissals,
+                            )?;
+                        }
                         if action != NetworkRetryAction::NoMatch {
                             if action == NetworkRetryAction::Tapped {
                                 unknown_count = 0;
@@ -709,10 +741,23 @@ impl Runner {
                             && self.config.activity_quest.is_none()
                             && last_detected_screen == Screen::Unknown
                             && self.completed_mission_runs == 0;
-                        if single_quest_start {
+                        let hint = self
+                            .io
+                            .desktop()
+                            .and_then(|d| d.cv.as_ref())
+                            .and_then(|cv| black_screen_hint(cv.black_frame_duration_ms))
+                            .filter(|_| screen == Screen::Unknown);
+                        if let Some(hint) = hint {
+                            stopped.push('。');
+                            stopped.push_str(hint);
+                        } else if single_quest_start {
                             stopped.push_str("。若当前在终端主页，单本连刷需先进入助战页或编队界面。自动寻路请使用「推图」或选定戴冠关卡。");
                         }
-                        let message = if single_quest_start { stopped.clone() } else { message };
+                        let message = if single_quest_start || hint.is_some() {
+                            stopped.clone()
+                        } else {
+                            message
+                        };
                         self.transition_lifecycle(RunnerLifecycleEvent::Failed {
                             message: message.clone(),
                         });

@@ -1,3 +1,4 @@
+import { BlackScreenWarning } from "./BlackScreenWarning";
 import {
   ClockIcon,
   Cross1Icon,
@@ -187,6 +188,7 @@ export function StatusBarView({
                   已自动选择：{devicePreviews[0].serial}
                 </Text>
               )}
+              {devicePreviews.some(device => device.blackScreen) && <BlackScreenWarning singleFrame />}
               <div className="adb-device-grid">
                 {devicePreviews.map((device) => (
                   <button
@@ -202,6 +204,7 @@ export function StatusBarView({
                     <span className="adb-device-meta">
                       {device.emulatorLabel && <Text size="2" weight="bold">{device.emulatorLabel}</Text>}
                       <span className="adb-device-serial">{device.serial}</span>
+                      {device.blackScreen && <Text size="1" color="amber">本次截图为纯黑</Text>}
                       {device.description && (
                         <span className="adb-device-description">{device.description}</span>
                       )}

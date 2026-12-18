@@ -53,6 +53,7 @@ fn manual_connection_requires_an_adb_success_response() {
 #[test]
 fn device_preview_serializes_selected_mumu_marker_in_camel_case() {
     let preview = AdbDevicePreview {
+        black_screen: true,
         serial: "emulator-5554".into(),
         description: String::new(),
         preview_path: String::new(),
@@ -62,6 +63,7 @@ fn device_preview_serializes_selected_mumu_marker_in_camel_case() {
         selected_mumu: true,
     };
     let value = serde_json::to_value(preview).unwrap();
+    assert_eq!(value["blackScreen"], true);
     assert_eq!(value["selectedMumu"], true);
     assert!(value.get("selected_mumu").is_none());
 }

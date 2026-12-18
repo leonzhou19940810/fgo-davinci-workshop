@@ -118,24 +118,26 @@ impl Runner {
             .sidecar()
             .find_element_by_name(Some(path), screen, "unlock_notice")?
             .found;
-        if !self.collect_interlude_unlock_samples() {
-            return Ok(notice && self.tap_interlude_element(path, screen, "unlock_return")?);
+        // A negative notice must not launch a second textPattern OCR.
+        // Keep transport errors distinct from a clean miss on both probes.
+        let collect = self.collect_interlude_unlock_samples();
+        if !notice && !collect {
+            return Ok(false);
         }
 
         let button = self
             .sidecar()
             .find_element_by_name(Some(path), screen, "unlock_return");
         let button_found = button.as_ref().is_ok_and(|element| element.found);
-        if let Some(sample) = UnlockSample::from_matches(notice, button_found) {
-            if runtime.unlock_samples.should_save(sample) {
-                self.save_interlude_unlock_sample(path, sample);
+        if collect {
+            if let Some(sample) = UnlockSample::from_matches(notice, button_found) {
+                if runtime.unlock_samples.should_save(sample) {
+                    self.save_interlude_unlock_sample(path, sample);
+                }
             }
         }
-        if !notice {
-            return Ok(false);
-        }
         let button = button?;
-        Ok(button.found && self.tap_at(screen, Point::new(button.x, button.y)))
+        Ok(notice && button.found && self.tap_at(screen, Point::new(button.x, button.y)))
     }
 
     pub(crate) fn try_continue_interlude_settlement(

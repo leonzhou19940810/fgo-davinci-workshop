@@ -448,3 +448,142 @@ fn firewall_single_quest_start_timeout_explains_terminal_without_tapping() {
     }
     assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn manual_story_only_allows_configured_single_apples_on_the_recovery_screen() {
+    use ApRecoveryItem::*;
+    let cancel = AtomicBool::new(false);
+    for (enabled, scheduled, story) in [
+        (true, false, true),
+        (true, true, true),
+        (false, false, true),
+        (true, false, false),
+    ] {
+        let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+        assert!(!config.story_push_allow_apple_recovery);
+        config.chapter_clear = true;
+        config.story_clear = story;
+        config.story_push_allow_apple_recovery = enabled;
+        config.scheduler_zero_spend = scheduled;
+        config.ap_recovery_items = vec![Rainbow, Gold, Silver, Bronze, Copper];
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut firewall = ClickFirewall::new(
+            Box::new(Counter(count.clone())),
+            (1920, 1080),
+            Server::Cn,
+            &config,
+        );
+        let allowed = enabled && !scheduled && story;
+        firewall.observe(Screen::Battle);
+        assert!(firewall
+            .dispatch(
+                &mut Words(""),
+                &cancel,
+                Gesture::Tap(Point::new(0.3, 0.4)),
+                Intent::Spell
+            )
+            .is_err());
+        assert!(firewall
+            .dispatch(
+                &mut Words(GOLD_DIALOG),
+                &cancel,
+                Gesture::Tap(Point::new(0.3, 0.4)),
+                Intent::Recovery(Some(Gold))
+            )
+            .is_err());
+        firewall.observe(Screen::APRecovery);
+        for (item, dialog) in [
+            (Gold, GOLD_DIALOG),
+            (Silver, SILVER_DIALOG),
+            (Bronze, BRONZE_DIALOG),
+            (
+                Copper,
+                "赤铜果实的消耗数：1个|是否执行消耗赤铜果实来回复行动力？|决定",
+            ),
+            (Rainbow, QUARTZ_DIALOG),
+        ] {
+            let expected = allowed && item != Rainbow;
+            assert_eq!(
+                firewall
+                    .dispatch(
+                        &mut Words("行动力回复"),
+                        &cancel,
+                        Gesture::Tap(Point::new(0.3, 0.4)),
+                        Intent::Recovery(Some(item))
+                    )
+                    .is_ok(),
+                expected
+            );
+            assert_eq!(
+                firewall
+                    .dispatch(
+                        &mut Words(dialog),
+                        &cancel,
+                        Gesture::Tap(ap_recovery_confirm_point(item)),
+                        Intent::ConfirmRecovery(item, None)
+                    )
+                    .is_ok(),
+                expected
+            );
+        }
+        for danger in [
+            "回复行动力|战败",
+            "回复行动力|是否续关",
+            "消耗1个圣晶石|回复行动力",
+            "unavailable",
+        ] {
+            assert!(firewall
+                .dispatch(
+                    &mut Words(danger),
+                    &cancel,
+                    Gesture::Tap(Point::new(0.3, 0.4)),
+                    Intent::Recovery(Some(Gold))
+                )
+                .is_err());
+        }
+        assert!(firewall
+            .dispatch(
+                &mut Words(COPPER_DIALOG),
+                &cancel,
+                Gesture::Tap(ap_recovery_confirm_point(Copper)),
+                Intent::ConfirmRecovery(Copper, None)
+            )
+            .is_err());
+        assert_eq!(count.load(Ordering::Relaxed), if allowed { 8 } else { 0 });
+    }
+}
+
+#[test]
+fn submitted_story_apple_does_not_retry_or_release_quota_after_six_seconds_of_unknown() {
+    use crate::runner::clock::{Clock, VirtualClock};
+    let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+    config.story_clear = true;
+    config.story_push_allow_apple_recovery = true;
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+    let clock = Arc::new(VirtualClock::default());
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut runner = Runner::offline(
+        config,
+        vec![],
+        &run,
+        clock.clone(),
+        Box::new(Words("")),
+        Box::new(Counter(count.clone())),
+    );
+    let spend = RecoverySpend {
+        item: ApRecoveryItem::Gold,
+        quantity: 1,
+    };
+    runner.record_ap_recovery_usage(spend);
+    let start = clock.now();
+    let result = runner.wait_for_ap_recovery_to_close(spend).unwrap();
+    assert_eq!(clock.elapsed(start), Duration::from_secs(6));
+    let outcome = story_recovery_result(Some(result));
+    assert_eq!(outcome, StoryApRecoveryOutcome::UncertainOutcome);
+    assert_eq!(
+        outcome.pause_reason(),
+        Some("已提交苹果确认但未能确认弹窗关闭，已保留额度记录并暂停核对")
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    assert_eq!(run.progress.lock().unwrap().ap_recovery_usage.gold, 1);
+}

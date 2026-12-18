@@ -26,6 +26,7 @@ export interface AdbDevicePreview {
   serial: string;
   description: string;
   previewPath: string;
+  blackScreen?: boolean;
   selected: boolean;
   emulatorKind?: "mumu" | "ldplayer" | "bluestacks" | "other";
   emulatorLabel?: string | null;

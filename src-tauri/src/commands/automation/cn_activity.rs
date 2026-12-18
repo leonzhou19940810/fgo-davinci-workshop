@@ -74,6 +74,7 @@ struct RouteState {
     cost_read_retries: u32,
     scrolls: u32,
     upward: bool,
+    grand_arrow_waits: u8,
     seen: Vec<String>,
     just_scrolled: bool,
     pending_scroll_target_y: Option<f64>,

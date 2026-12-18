@@ -1,6 +1,7 @@
 //! Sidecar process lifecycle, request transport, streaming, and cleanup.
 
 use crate::sync_util::MutexExt;
+use super::operations::RECOVERABLE_OCR_COMMAND_TIMEOUT;
 use super::error::{template_response_error, CvError, CvResult};
 use super::input::ScrcpyControl;
 use super::protocol::{request, SidecarCommand};
@@ -105,6 +106,8 @@ pub struct SidecarClient {
     hibernation_watcher_id: Arc<AtomicU64>,
     pub(super) detection_screens: Option<Vec<String>>,
     pub(super) diagnostic_supported: bool,
+    pub(crate) frame_black: bool,
+    pub(crate) black_frame_duration_ms: u64,
     pub(super) diagnostic_enabled: bool,
     pub(crate) recognition_context: serde_json::Value,
     pub(crate) recognition_device: serde_json::Value,
@@ -272,6 +275,8 @@ impl SidecarClient {
             hibernation_watcher_id: Arc::new(AtomicU64::new(0)),
             detection_screens: None,
             diagnostic_supported: false,
+            frame_black: false,
+            black_frame_duration_ms: 0,
             diagnostic_enabled: false,
             recognition_context: serde_json::json!({}),
             recognition_device: serde_json::json!({}),
@@ -786,7 +791,7 @@ impl SidecarClient {
                 "menuElement": BATTLE_ACTION_MENU_ELEMENT,
             }),
         )?;
-        let resp = self.send_recv(&req)?;
+        let resp = self.send_recv_with_timeout(&req, RECOVERABLE_OCR_COMMAND_TIMEOUT)?;
         self.read_skill_state(resp)
     }
 
@@ -811,7 +816,7 @@ impl SidecarClient {
 
     pub(crate) fn probe_battle_ready(&mut self) -> CvResult<(bool, bool)> {
         let req = request(SidecarCommand::ProbeBattleReady, serde_json::json!({}))?;
-        let resp = self.send_recv(&req)?;
+        let resp = self.send_recv_with_timeout(&req, RECOVERABLE_OCR_COMMAND_TIMEOUT)?;
         Self::require_success(&resp, "probe_battle_ready")?;
         Ok((
             resp["attackFound"].as_bool().ok_or("missing attackFound")?,
@@ -1004,6 +1009,15 @@ impl SidecarClient {
             .map_err(|e| format!("invalid base64 in pngB64: {e}"))?)
     }
 
+    pub(super) fn observe_frame_status(&mut self, resp: &serde_json::Value) {
+        self.frame_black = resp["frameBlack"].as_bool().unwrap_or(false);
+        self.black_frame_duration_ms = if self.frame_black {
+            resp["blackFrameDurationMs"].as_u64().unwrap_or(0)
+        } else {
+            0
+        };
+    }
+
     /// Return the latest decoded frame as base64 JPEG plus frame dimensions.
     pub fn get_frame_jpeg_base64(
         &mut self,
@@ -1025,6 +1039,10 @@ impl SidecarClient {
             .ok_or_else(|| "get_frame missing jpegB64".to_string())?;
         let width = resp["width"].as_u64().unwrap_or(0) as u32;
         let height = resp["height"].as_u64().unwrap_or(0) as u32;
+        self.observe_frame_status(&resp);
+        if let Some(stream) = self.stream.as_mut().filter(|_| width > 0 && height > 0) {
+            stream.size = (width, height);
+        }
         Ok((b64.to_string(), width, height))
     }
 

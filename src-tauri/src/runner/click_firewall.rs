@@ -2,8 +2,10 @@
 //! layer retains its existing device-specific gesture and jitter behavior.
 use super::*;
 use crate::touch::TouchTiming;
+use crate::screen::OcrFragment;
 
 mod network_retry;
+mod support_unavailable;
 pub(super) use network_retry::NetworkRetryAction;
 
 const DIALOG_AREA: NormRect = NormRect {
@@ -44,8 +46,47 @@ pub(super) struct ClickFirewall {
     last_screen: Option<Screen>,
     size: (u32, u32),
     protected: bool,
+    allow_story_apple_recovery: bool,
     recovery_items: Vec<ApRecoveryItem>,
     cn: bool,
+}
+
+const STALE_CONFIRM: &str = "确认弹窗画面在点击前发生变化，已取消本次点击并暂停核对";
+
+// Sample the title, icon, quantity control and button independently. Also
+// isolate the digits in the actual OCR quote so a tiny change isn't averaged
+// over the entire dialog. The confirmation overlay can mask the base screen.
+fn confirmation_regions(rows: &[OcrFragment], point: Point) -> Vec<NormRect> {
+    let rect = |x, y, w, h| NormRect { x, y, w, h };
+    let mut regions = vec![
+        rect(0.37, 0.18, 0.26, 0.08),
+        rect(0.26, 0.28, 0.12, 0.14),
+        rect(0.45, 0.48, 0.10, 0.07),
+        rect(0.54, 0.57, 0.08, 0.06),
+        rect(point.x - 0.05, point.y - 0.03, 0.10, 0.06),
+    ];
+    for row in rows {
+        let r = row.region;
+        if row.text.contains("消耗") || row.text.contains("果实") || row.text.contains("圣晶石")
+        {
+            regions.push(r);
+        }
+        let chars = row.text.chars().count().max(1) as f64;
+        for (i, c) in row.text.chars().enumerate() {
+            if c.is_ascii_digit() && (row.text.contains("消耗") || chars <= 3.) {
+                let w = r.w / chars;
+                regions.push(rect(r.x + i as f64 * w, r.y, w, r.h));
+            }
+        }
+    }
+    regions
+}
+
+fn confirmation_luma(
+    frame: &mut dyn io::DialogStream,
+    regions: &[NormRect],
+) -> io::Reading<Vec<f64>> {
+    regions.iter().map(|r| frame.luma(*r)).collect()
 }
 
 impl ClickFirewall {
@@ -55,12 +96,21 @@ impl ClickFirewall {
         server: Server,
         config: &RunConfig,
     ) -> Self {
+        let allow_story_apple_recovery = server == Server::Cn
+            && config.story_clear
+            && config.story_push_allow_apple_recovery
+            && !config.scheduler_zero_spend;
         Self {
             backend,
+            allow_story_apple_recovery,
             last_screen: None,
             size,
             protected: config.scheduler_zero_spend || config.chapter_clear || config.story_clear,
-            recovery_items: config.ap_recovery_items.clone(),
+            recovery_items: if allow_story_apple_recovery {
+                apple_only_recovery_items(&config.ap_recovery_items)
+            } else {
+                config.ap_recovery_items.clone()
+            },
             cn: server == Server::Cn,
         }
     }
@@ -82,8 +132,11 @@ impl ClickFirewall {
         port: &mut P,
         intent: Intent,
         gesture: &Gesture,
+        snapshot: Option<&[OcrFragment]>,
     ) -> Result<Option<RecoverySpend>, String> {
-        if self.protected && intent != Intent::Ordinary {
+        let story_recovery = self.allow_story_apple_recovery
+            && matches!(intent, Intent::Recovery(_) | Intent::ConfirmRecovery(..));
+        if self.protected && intent != Intent::Ordinary && !story_recovery {
             return Err("当前任务禁止使用回复道具或令咒".into());
         }
         let recovery = match intent {
@@ -124,7 +177,7 @@ impl ClickFirewall {
         if !recovery && self.last_screen == Some(Screen::APRecovery) {
             return Err("检测到 AP 回复弹窗，已阻止非回复操作".into());
         }
-        if !self.cn || !gesture.intersects_dialog() {
+        if !self.cn || (!story_recovery && !gesture.intersects_dialog()) {
             return match intent {
                 Intent::ConfirmRecovery(item, budget) => {
                     RecoverySpend::checked(item, budget, None).map(Some)
@@ -135,10 +188,37 @@ impl ClickFirewall {
 
         // Do not trust a Battle label behind a newly opened dialog. Re-read
         // immediately before dispatch, including on retries and long presses.
-        let body = port
-            .ocr(DIALOG_AREA)
-            .map_err(|err| format!("未能核对资源弹窗，已暂停点击：{err}"))?;
-        let rows = &body.fragments;
+        let body;
+        let rows = if let Some(rows) = snapshot {
+            rows
+        } else {
+            body = port
+                .ocr(DIALOG_AREA)
+                .map_err(|err| format!("未能核对资源弹窗，已暂停点击：{err}"))?;
+            &body.fragments
+        };
+        if matches!(intent, Intent::ConfirmRecovery(item, _) if item != ApRecoveryItem::Rainbow) {
+            // A bare inventory label can show through the foreground. A
+            // second cost, revive or spell prompt is never an apple quote.
+            let text: String = rows
+                .iter()
+                .flat_map(|r| r.text.chars())
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if text.contains("令咒")
+                || contains_defeat_revive_prompt(rows)
+                || ["消耗圣晶石", "使用圣晶石", "个圣晶石", "圣晶石的消耗数"]
+                    .iter()
+                    .any(|w| text.contains(w))
+            {
+                return Err("回复确认包含未授权的资源或续关信息，已暂停".into());
+            }
+        }
+        if story_recovery
+            && (!contains_ap_recovery_prompt(rows) || contains_defeat_revive_prompt(rows))
+        {
+            return Err("未能确认主线苹果回复弹窗，已暂停".into());
+        }
         if contains_ap_recovery_prompt(rows) && !recovery {
             return Err("检测到 AP 回复弹窗，已阻止误触".into());
         }
@@ -181,6 +261,11 @@ impl ClickFirewall {
         }
         match intent {
             Intent::ConfirmRecovery(item, budget) => {
+                let budget = if story_recovery {
+                    Some(budget.unwrap_or(1).min(1))
+                } else {
+                    budget
+                };
                 RecoverySpend::checked(item, budget, Some(rows)).map(Some)
             }
             _ => Ok(None),
@@ -194,10 +279,72 @@ impl ClickFirewall {
         gesture: Gesture,
         intent: Intent,
     ) -> Result<Option<RecoverySpend>, String> {
+        self.dispatch_checked(port, cancel, gesture, intent, |_| Ok(()))
+    }
+
+    pub(super) fn dispatch_checked(
+        &mut self,
+        port: &mut dyn io::ObservationPort,
+        cancel: &AtomicBool,
+        gesture: Gesture,
+        intent: Intent,
+        before_spend: impl FnOnce(RecoverySpend) -> Result<(), String>,
+    ) -> Result<Option<RecoverySpend>, String> {
         if cancel.load(Ordering::Acquire) {
             return Err("操作已取消".into());
         }
-        let spend = self.check(port, intent, &gesture)?;
+        if self.cn && matches!(intent, Intent::ConfirmRecovery(..)) {
+            if let Some(stream) = port.dialog_stream() {
+                let Gesture::Tap(point) = gesture else {
+                    return Err("未授权的回复确认手势".into());
+                };
+                let mut quote = None;
+                let mut regions = Vec::new();
+                let mut before = Vec::new();
+                let mut screen = Screen::Unknown;
+                let id = stream
+                    .read_frame(None, &mut |frame| {
+                        let body = frame.ocr_with_min_score(DIALOG_AREA, 0.0)?;
+                        quote = self.check(frame, intent, &gesture, Some(&body.fragments))?;
+                        screen = frame.screen()?;
+                        if !matches!(screen, Screen::APRecovery | Screen::Unknown) {
+                            return Err(STALE_CONFIRM.into());
+                        }
+                        regions = confirmation_regions(&body.fragments, point);
+                        before = confirmation_luma(frame, &regions)?;
+                        Ok(())
+                    })
+                    .map_err(|err| err.to_string())?
+                    .filter(|id| *id > 0)
+                    .ok_or(STALE_CONFIRM)?;
+                let spend = quote.ok_or(STALE_CONFIRM)?;
+                let mut same = false;
+                let verified = match stream.read_frame(Some(id), &mut |frame| {
+                    same =
+                        frame.screen()? == screen && confirmation_luma(frame, &regions)? == before;
+                    Ok(())
+                }) {
+                    Ok(None) => id,
+                    Ok(Some(next)) if next > id && same => next,
+                    _ => return Err(STALE_CONFIRM.into()),
+                };
+                if cancel.load(Ordering::Acquire) {
+                    return Err("操作已取消".into());
+                }
+                before_spend(spend)?;
+                // No OCR, disk I/O or other work between the final live-head
+                // check and send. Keep the durable reservation on a late veto.
+                if !matches!(stream.read_frame(Some(verified), &mut |_| Ok(())), Ok(None)) {
+                    return Err(STALE_CONFIRM.into());
+                }
+                self.send_if_active(cancel, gesture)?;
+                return Ok(Some(spend));
+            }
+        }
+        let spend = self.check(port, intent, &gesture, None)?;
+        if let Some(quote) = spend {
+            before_spend(quote)?;
+        }
         self.send_if_active(cancel, gesture)?;
         Ok(spend)
     }
@@ -215,7 +362,7 @@ impl ClickFirewall {
             return Err("操作已取消".into());
         }
         let gesture = Gesture::Tap(point);
-        self.check(port, Intent::Ordinary, &gesture)?;
+        self.check(port, Intent::Ordinary, &gesture, None)?;
         if cancel.load(Ordering::Acquire) {
             return Err("操作已取消".into());
         }

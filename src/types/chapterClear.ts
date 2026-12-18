@@ -134,6 +134,7 @@ export interface WaitingApStatus {
 }
 
 export interface MainStoryPushOptions {
+  allowAppleRecovery?: boolean;
   chapterId: number;
   startFromQuestId?: number | null;
   questTeamOverrides?: Record<number, string>;
@@ -167,6 +168,7 @@ export interface ChapterClearChapterSummary {
 }
 
 export interface ChapterClearWorkflow {
+  allowAppleRecovery?: boolean;
   readonly bondRotation?: {
     readonly enabled: boolean;
     readonly mode: "autofill" | "listed";
@@ -262,6 +264,7 @@ export function chapterPauseActions(workflow: ChapterClearWorkflow) {
 }
 
 export interface ChapterClearStart {
+  apRecoveryItems?: import("./project").BattleApRecoveryItem[];
   teamName: string;
   supportPinned?: boolean;
   bondRotationSummary?: Readonly<Pick<import("./project").BondRotationSettings, "enabled" | "autoFill">> | null;

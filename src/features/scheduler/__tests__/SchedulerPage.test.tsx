@@ -333,6 +333,7 @@ describe("SchedulerPage", () => {
     task.config.pauseOnSpecialQuests = pause;
     renderWithTheme(<SchedulerPage onBack={vi.fn()} projects={sampleProjects} />);
     await userEvent.click(await screen.findByRole("button", { name: "配置" }));
+    expect(screen.queryByText(/允许自动吃苹果/)).toBeNull();
     expect(screen.getByRole("switch", { name: /主线通用/ })).not.toBeChecked();
     expect(screen.getByRole("switch", { name: /高难/ })).toHaveAttribute("aria-checked", String(pause !== false));
     await userEvent.click(screen.getByRole("button", { name: "保存配置" }));

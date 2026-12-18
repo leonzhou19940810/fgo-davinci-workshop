@@ -1,3 +1,4 @@
+import { BlackScreenWarning } from "../status/BlackScreenWarning";
 import {
   ChevronLeftIcon,
   ReloadIcon
@@ -172,6 +173,7 @@ export function DebugPageView({
 
       <Flex className="debug-body" gap="4">
         <Flex direction="column" className="debug-canvas-col" gap="2">
+          {(liveFrame ? liveFrame.frameBlack && (liveFrame.blackFrameDurationMs ?? 0) >= 2000 : capture?.frameBlack) && <BlackScreenWarning singleFrame={!liveFrame} />}
           <DebugCaptureControls
             attackButton={attackButton}
             battleScene={battleScene}

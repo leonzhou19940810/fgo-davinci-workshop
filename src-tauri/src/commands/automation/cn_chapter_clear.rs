@@ -212,6 +212,8 @@ pub(crate) struct ChapterClearWorkflow {
     #[serde(default)]
     pub(crate) allow_natural_ap: bool,
     #[serde(default)]
+    pub(crate) allow_apple_recovery: bool,
+    #[serde(default)]
     pub(crate) ap_policy: StoryApPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) waiting_ap: Option<WaitingApStatus>,
@@ -279,6 +281,19 @@ struct Saved {
     story_ap_balance: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     story_phase_ap: Option<u32>,
+    #[serde(default)]
+    ap_recovery_usage: crate::runner::BattleRunApRecoveryUsage,
+    // Only a verified handoff binds a runner to a phase. Scans never rebind it.
+    #[serde(default)]
+    story_phase_apple_key: Option<StoryApplePhase>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    story_phase_apple_counts: BTreeMap<String, u8>,
+    #[serde(
+        default,
+        rename = "storyPhaseApplesUsed",
+        skip_serializing_if = "Option::is_none"
+    )]
+    legacy_story_phase_apples_used: Option<u8>,
     #[serde(default)]
     bond_rotation: Option<ChapterRotationState>,
     #[serde(default)]
@@ -358,6 +373,107 @@ struct Control {
     working: bool,
     generation: u64,
 }
+
+// Quest ID, completed phases, total phases. JSON object keys must be strings.
+type StoryApplePhase = (u32, u32, u32);
+
+fn apple_phase_key((quest, progress, total): StoryApplePhase) -> String {
+    format!("{quest}:{progress}/{total}")
+}
+
+impl Saved {
+    fn migrate_story_apple_count(&mut self) {
+        if let (Some(key), Some(used)) = (
+            self.story_phase_apple_key,
+            self.legacy_story_phase_apples_used.take(),
+        ) {
+            self.record_story_apples(key, used);
+        }
+    }
+
+    fn story_apple_count(&self, key: StoryApplePhase) -> u8 {
+        self.story_phase_apple_counts
+            .get(&apple_phase_key(key))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn record_story_apples(&mut self, key: StoryApplePhase, used: u8) -> u8 {
+        if used == 0 {
+            return self.story_apple_count(key);
+        }
+        let count = self
+            .story_phase_apple_counts
+            .entry(apple_phase_key(key))
+            .or_default();
+        *count = (*count).max(used);
+        *count
+    }
+}
+
+// The battle completion callback can be rejected after a manual stop.
+// Reserve exactly one verified apple against the live journal before input.
+pub(crate) fn reserve_story_apple(
+    app: &crate::ProfileApp,
+    run_cancel: &Arc<AtomicBool>,
+    item: crate::runner::ApRecoveryItem,
+) -> Result<(), String> {
+    let store = app.state::<ChapterClearWorkflowStore>();
+    let mut control = store.0.lock_or_recover();
+    control.reserve_story_apple_at(&path(app), run_cancel, item)
+}
+
+impl Control {
+    fn reserve_story_apple_at(
+        &mut self,
+        file: &std::path::Path,
+        run_cancel: &Arc<AtomicBool>,
+        item: crate::runner::ApRecoveryItem,
+    ) -> Result<(), String> {
+        if !self.working
+            || self.scheduler_binding.is_some()
+            || self.cancel.load(Ordering::Acquire)
+            || run_cancel.load(Ordering::Acquire)
+            || !self
+                .battle
+                .as_ref()
+                .is_some_and(|run| Arc::ptr_eq(&run.cancel, run_cancel))
+        {
+            return Err("主线推进已停止或战斗已变化".into());
+        }
+        let mut saved = self
+            .current
+            .as_ref()
+            .filter(|s| s.allows_story_apples())
+            .ok_or("当前任务未授权自动吃苹果")?
+            .clone();
+        if !crate::runner::apple_only_recovery_items(&saved.config.ap_recovery_items)
+            .contains(&item)
+            || saved
+                .config
+                .ap_recovery_limits
+                .get(item)
+                .is_some_and(|limit| saved.ap_recovery_usage.get(item) >= limit)
+        {
+            return Err("当前苹果未授权或已达到上限".into());
+        }
+        saved.migrate_story_apple_count();
+        let key = saved
+            .story_phase_apple_key
+            .filter(|(quest, _, _)| Some(*quest) == saved.workflow.current_quest_id)
+            .ok_or("当前主线阶段未核对或苹果已达上限")?;
+        let used = saved.story_apple_count(key);
+        if used >= crate::runner::STORY_APPLE_ATTEMPT_LIMIT {
+            return Err("当前主线阶段未核对或苹果已达上限".into());
+        }
+        saved.record_story_apples(key, used + 1);
+        saved.ap_recovery_usage.increment(item);
+        write_json_atomic(file, &Some(&saved), "主线苹果用量")?;
+        self.current = Some(saved);
+        Ok(())
+    }
+}
+
 impl ChapterClearWorkflow {
     fn story_policy(&self) -> StoryApPolicy {
         match self.mode {
@@ -642,6 +758,8 @@ impl Control {
     ) -> Result<u64, String> {
         if let Some(dispatch) = dispatch {
             let push = saved.workflow.mode == ChapterClearMode::StoryPush;
+            saved.workflow.allow_apple_recovery = false;
+            saved.config.story_push_allow_apple_recovery = false;
             saved.suspended = self.peer_for(dispatch, push)?;
             if !resuming {
                 if let Some(old) = dispatch
@@ -1406,7 +1524,9 @@ pub(crate) async fn start_cn_main_story_push_workflow(
     quest_team_overrides: Option<BTreeMap<u32, String>>,
     pause_on_special_quests: Option<bool>,
     story_universal_auto: Option<bool>,
+    allow_apple_recovery: Option<bool>,
 ) -> Result<ChapterClearWorkflow, String> {
+    config.story_push_allow_apple_recovery = allow_apple_recovery.unwrap_or(false);
     config.story_universal_auto = story_universal_auto
         .unwrap_or_else(|| crate::scheduler::model::TaskConfig::story_push().story_universal_auto);
     start_story_push(
@@ -1423,6 +1543,22 @@ pub(crate) async fn start_cn_main_story_push_workflow(
     .await
 }
 
+fn prepare_story_apples(config: &mut RunConfig, scheduled: bool) -> Result<(), String> {
+    if scheduled || config.scheduler_zero_spend {
+        config.story_push_allow_apple_recovery = false;
+    }
+    if config.story_push_allow_apple_recovery {
+        config.ap_recovery_items =
+            crate::runner::apple_only_recovery_items(&config.ap_recovery_items);
+        if config.ap_recovery_items.is_empty() {
+            return Err("已开启主线推进自动吃苹果，但当前队伍未配置可用的苹果（金/银/青铜/赤铜）；请先在「编队出击」中为该队伍配置苹果（不会使用圣晶石），或取消勾选自动吃苹果。".into());
+        }
+    } else {
+        config.ap_recovery_items.clear();
+    }
+    Ok(())
+}
+
 pub(crate) async fn start_story_push(
     app: crate::ProfileApp,
     cache: tauri::State<'_, QuestGuideCache>,
@@ -1437,6 +1573,8 @@ pub(crate) async fn start_story_push(
     use crate::commands::quest_guide::{
         validate_story_push_chapter, get_cn_main_story_plan, ChapterClearPlan,
     };
+    let mut config = config;
+    prepare_story_apples(&mut config, dispatch.is_some() || budget.is_some())?;
     validate_story_push_chapter(chapter_id)?;
     if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
         return Err("主线推进仅支持国服".into());
@@ -1486,6 +1624,9 @@ pub(crate) async fn start_story_push(
 impl Saved {
     fn enable_story_push(&mut self, pause_special: Option<bool>, budget: Option<(u32, u32)>) {
         self.workflow.mode = ChapterClearMode::StoryPush;
+        self.workflow.allow_apple_recovery = self.config.story_push_allow_apple_recovery
+            && !self.config.scheduler_zero_spend
+            && budget.is_none();
         self.workflow.allow_natural_ap = true;
         self.workflow.ap_policy = StoryApPolicy::NaturalAp {
             max_ap_per_phase: (self.workflow.chapter_id == 0).then_some(40),
@@ -1711,6 +1852,12 @@ fn resume_manual(
             return Err("上次换人结果待核对，请先用原队伍核对后再改队或切换队伍".into());
         }
         let universal = saved.config.story_universal_auto;
+        let authorized_apples = saved.allows_story_apples().then(|| {
+            (
+                saved.config.ap_recovery_items.clone(),
+                saved.config.ap_recovery_limits,
+            )
+        });
         if let Some(qid) = saved.pending_special_quest_id.take() {
             if !saved.confirmed_special_quests.contains(&qid) {
                 saved.confirmed_special_quests.push(qid);
@@ -1767,6 +1914,10 @@ fn resume_manual(
         if saved.workflow.mode == ChapterClearMode::StoryPush {
             crate::commands::quest_guide::validate_story_push_chapter(saved.workflow.chapter_id)?;
             saved.config.story_universal_auto = universal;
+            if let Some((items, limits)) = authorized_apples {
+                saved.config.ap_recovery_items = items;
+                saved.config.ap_recovery_limits = limits;
+            }
         }
         saved.workflow.waiting_ap = None;
         saved.sync_project_config(&app, !matches!(action, ManualAction::WithoutRotation))?;
@@ -1856,6 +2007,8 @@ pub(crate) fn resume_cn_chapter_clear_workflow_auto(
             crate::commands::quest_guide::validate_story_push_chapter(saved.workflow.chapter_id)?;
             let (ap, reserve, universal, pause_special) =
                 story_budget.ok_or("主线调度缺少自然体读数")?;
+            saved.workflow.allow_apple_recovery = false;
+            prepare_story_apples(&mut saved.config, true)?;
             if !saved.recheck_story_balance(Some(ap), reserve, false)? {
                 let workflow = saved.workflow.clone();
                 state.save_waiting(saved, &path(&app))?;

@@ -2,8 +2,8 @@
 use super::ledger;
 use super::story_phase::{
     drive_story_chapter, drive_story_list, find_matching_story_row, validate_story_row_eligible,
-    PhaseSegmentOutcome, StoryChapterPort, StoryPhaseAction, StoryPhaseObservation,
-    StoryPhaseRoute, StoryPort, StoryStartupCheck,
+    PhaseSegmentOutcome, StoryChapterLocateOutcome, StoryChapterPort, StoryPhaseAction,
+    StoryPhaseObservation, StoryPhaseRoute, StoryPort, StoryStartupCheck,
 };
 use super::workflow::{drive, pause, refresh_counts, sync_workflow_flags, BattleOutcome, Port};
 use super::{path, ChapterClearMode, ChapterClearWorkflowStore, RetreatAuthorization, Saved};
@@ -45,10 +45,16 @@ mod story_frame;
 mod story_port;
 
 pub(super) use retreat::*;
+#[cfg(test)]
+pub(super) use rewards::{classify_clear_reward_danger, ClearRewardOutcome};
+#[cfg(not(test))]
+use rewards::ClearRewardOutcome;
 pub(super) use rewards::needs_reward_check;
-use rewards::{close_clear_reward, close_clear_reward_in_session};
+use rewards::{close_clear_reward, close_clear_reward_checked, close_clear_reward_in_session};
 #[cfg(test)]
 pub(super) use story_frame::evaluate_story_startup_screen;
+#[cfg(test)]
+pub(super) use story_port::verified_story_tap;
 use story_frame::{evaluate_story_startup_decision, observe_story_frame};
 
 struct FailedAttempt {
@@ -67,7 +73,6 @@ struct DevicePort {
     failed_attempt: Option<FailedAttempt>,
     attempt_session: Option<AttemptSession>,
     pending_retreat: Option<RetreatAuthorization>,
-    battle_ap_recovery: bool,
     // Per launch, never persisted. A child can be stopped while the
     // chapter's own cancellation flag is still clear.
     paused_by_manual_stop: bool,
@@ -180,7 +185,6 @@ impl DevicePort {
         let finished = rx
             .await
             .map_err(|_| "本场运行结果未返回，请重新核对游戏画面")?;
-        self.battle_ap_recovery = finished.progress.lock_or_recover().ap_recovery_seen;
         let outcome = BattleOutcome::from_run(&finished, attempt);
         self.paused_by_manual_stop = outcome.manually_stopped();
         Ok(outcome)
@@ -201,6 +205,8 @@ impl BattleOutcome {
         let team_verification_skipped = finished.team_verification.lock_or_recover().is_skipped();
         let progress = finished.progress.lock_or_recover();
         BattleOutcome {
+            ap_recovery_usage: progress.ap_recovery_usage.clone(),
+            story_ap_recovery: progress.story_ap_recovery.clone(),
             bond_observations: progress.bond_observations.clone(),
             team_verification_skipped,
             returned_to_map: progress.returned_to_map,
@@ -591,23 +597,20 @@ impl ChapterClearWorkflowStore {
     }
 }
 
-pub(super) fn prepare_story_ap_recheck(
+// Only clean up a dialog after the driver has already committed the wait.
+// A later frame cannot establish why a previous operation failed.
+pub(super) fn finish_drive(
     port: &mut impl Port,
     mode: ChapterClearMode,
-    failed: bool,
-) -> Option<Saved> {
-    // check_ap_recovery opens a fresh linked session, even on a failed drive.
+    result: Result<(), String>,
+) -> Result<bool, String> {
     port.release_navigation();
-    if mode != ChapterClearMode::StoryPush {
-        return None;
-    }
-    let saved = port.read().ok()?;
-    let recheck = failed
-        || matches!(
-            saved.workflow.stage,
-            super::ChapterClearStage::Paused | super::ChapterClearStage::WaitingAp
-        );
-    (recheck && !saved.workflow.awaiting_manual_confirmation).then_some(saved)
+    result?;
+    Ok(mode == ChapterClearMode::StoryPush
+        && port.read().is_ok_and(|saved| {
+            saved.workflow.stage == super::ChapterClearStage::WaitingAp
+                && !saved.workflow.awaiting_manual_confirmation
+        }))
 }
 
 pub(super) fn launch(app: crate::ProfileApp, id: String, generation: u64) {
@@ -679,7 +682,6 @@ pub(super) fn launch_manual(
             failed_attempt: None,
             attempt_session: None,
             pending_retreat: None,
-            battle_ap_recovery: false,
             paused_by_manual_stop: false,
         };
         let mode = port
@@ -707,16 +709,10 @@ pub(super) fn launch_manual(
                 drive_story_chapter(&mut port).await
             }
         };
-        let mut result = result;
         let paused_by_manual_stop = port.paused_by_manual_stop;
-        if !paused_by_manual_stop {
-            if let Some(mut saved) = prepare_story_ap_recheck(&mut port, mode, result.is_err()) {
-                if port.check_ap_recovery().await.unwrap_or(false) || port.battle_ap_recovery {
-                    saved.attempt_id = None;
-                    saved.wait_for_ap(None);
-                    result = Port::save(&mut port, saved);
-                }
-            }
+        let result = finish_drive(&mut port, mode, result);
+        if !paused_by_manual_stop && matches!(result, Ok(true)) {
+            let _ = port.dismiss_waiting_ap().await;
         }
         drop(port);
         if let Err(error) = result {

@@ -45,7 +45,7 @@ pub fn debug_capture(
 
     let dest = debug_image_path(&app);
 
-    let (jpeg, screen, score, stream_size) = {
+    let (jpeg, screen, score, stream_size, frame_black, black_frame_duration_ms) = {
         let mut guard = debug_state.0.lock_or_recover();
         let client = guard
             .as_mut()
@@ -68,7 +68,14 @@ pub fn debug_capture(
             eprintln!("[debug_capture] detect failed: {e}");
             e
         })?;
-        (jpeg, screen, score, client.stream_size())
+        (
+            jpeg,
+            screen,
+            score,
+            client.stream_size(),
+            client.frame_black,
+            client.black_frame_duration_ms,
+        )
     };
 
     eprintln!(
@@ -78,6 +85,8 @@ pub fn debug_capture(
     );
 
     Ok(DebugCaptureResult {
+        frame_black,
+        black_frame_duration_ms,
         image_path: dest.to_string_lossy().to_string(),
         screen,
         score,
@@ -144,19 +153,29 @@ pub fn debug_stream_frame(
     )?;
     ensure_debug_stream_for_current_device(&app, &adb_settings_state, &server_state, &debug_state)?;
 
-    let (jpeg_base64, width, height, screen, score) = {
+    let (jpeg_base64, width, height, screen, score, frame_black, black_frame_duration_ms) = {
         let mut guard = debug_state.0.lock_or_recover();
         let client = guard
             .as_mut()
             .ok_or_else(|| "debug sidecar not initialized".to_string())?;
         let (jpeg_base64, width, height) = client.get_frame_jpeg_base64(0.2)?;
+        let (frame_black, black_frame_duration_ms) =
+            (client.frame_black, client.black_frame_duration_ms);
         let (screen, score) = if detect_screen.unwrap_or(false) {
             let (screen, score) = client.detect_label_full(None)?;
             (Some(screen), Some(score))
         } else {
             (None, None)
         };
-        (jpeg_base64, width, height, screen, score)
+        (
+            jpeg_base64,
+            width,
+            height,
+            screen,
+            score,
+            frame_black,
+            black_frame_duration_ms,
+        )
     };
 
     let timestamp_ms = SystemTime::now()
@@ -165,6 +184,8 @@ pub fn debug_stream_frame(
         .unwrap_or(0);
 
     Ok(DebugStreamFrameResult {
+        frame_black,
+        black_frame_duration_ms,
         jpeg_base64,
         width,
         height,

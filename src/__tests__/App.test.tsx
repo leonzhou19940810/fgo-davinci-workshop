@@ -245,7 +245,7 @@ describe("App active project restore", () => {
     expect(await auto()).toBeChecked();
   });
 
-  it("starts a natural AP push from the current map with the active project only after clicking start", async () => {
+  it.each([false, true])("starts from the current map with the explicit apple option %s", async (allowAppleRecovery) => {
     installAppMock("project-1", { server: "CN" });
     const original = vi.mocked(invoke).getMockImplementation()!;
     vi.mocked(invoke).mockImplementation(async (cmd, args) => {
@@ -261,10 +261,11 @@ describe("App active project restore", () => {
     const start = await screen.findByRole("button", { name: /开始主线推进/ });
     await waitFor(() => expect(start).toBeEnabled());
     expect(invoke).not.toHaveBeenCalledWith("start_cn_main_story_push_workflow", expect.anything());
+    if (allowAppleRecovery) await user.click(screen.getByRole("checkbox", { name: /允许自动吃苹果/ }));
     await user.click(start);
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_cn_main_story_push_workflow", {
       config: expect.objectContaining({ projectId: "project-1" }),
-      chapterId: 0, startFromQuestId: null, questTeamOverrides: {},
+      chapterId: 0, startFromQuestId: null, questTeamOverrides: {}, allowAppleRecovery,
       storyUniversalAuto: true, pauseOnSpecialQuests: true,
     }));
   });

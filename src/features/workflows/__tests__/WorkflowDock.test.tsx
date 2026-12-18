@@ -688,6 +688,7 @@ it.each(["重新返回原关卡续刷", "已手动返回，继续", "关闭续�
 it.each(["scanning", "paused", "waitingAp"] as const)("shows a natural AP push in the dock (%s)", async stage => {
   const user = userEvent.setup();
   const chapterClear = {
+    allowAppleRecovery: stage === "scanning",
     id: "main-1", mode: "storyPush" as const, stage, chapterId: 108, chapterName: "终局特异点",
     projectId: "p1", quests: [], currentQuestId: 10802, completedQuests: 1, skippedQuests: 0,
     totalQuests: 4, battleRuns: 2, message: "核对主线任务",
@@ -699,8 +700,8 @@ it.each(["scanning", "paused", "waitingAp"] as const)("shows a natural AP push i
   const region = await screen.findByRole("region", { name: "推图进度" });
   expect(region).toHaveTextContent("主线推进 · 终局特异点");
   expect(region).toHaveTextContent("已完成 1 节 · 跳过 0 节 · 共 4 节");
-  expect(region).toHaveTextContent("消耗自然体力");
-  expect(region).toHaveTextContent("禁苹果 · 禁石 · 禁令咒");
+  expect(region).toHaveTextContent(chapterClear.allowAppleRecovery ? "自然体 · 自动吃苹果" : "消耗自然体力");
+  expect(region).toHaveTextContent(chapterClear.allowAppleRecovery ? "禁石 · 禁令咒 · 禁茶壶/风暴罐" : "禁苹果 · 禁石 · 禁令咒");
   expect(region).not.toHaveTextContent(/0 AP|storyPush|waitingAp|首通/);
   expect(region).toHaveTextContent({ scanning: "核对主线进度", paused: "已暂停", waitingAp: "等待回体" }[stage]);
   if (stage === "waitingAp") {

@@ -262,6 +262,8 @@ impl Port for Simulation {
             self.rotation.confirm(state, &config);
             if state.blocked().is_some() {
                 return Ok(BattleOutcome {
+                    ap_recovery_usage: Default::default(),
+                    story_ap_recovery: None,
                     bond_observations: vec![],
                     team_verification_skipped: config.skip_team_verification,
                     returned_to_map: false,
@@ -304,6 +306,8 @@ impl Port for Simulation {
             .iter()
             .any(|o| o.servant_name.as_deref() == Some("阿拉什") && o.level == Some(10));
         let outcome = BattleOutcome {
+            ap_recovery_usage: Default::default(),
+            story_ap_recovery: None,
             bond_observations,
             team_verification_skipped: self.skip_first_check && self.battle_calls == 1,
             returned_to_map: false,
@@ -494,12 +498,13 @@ async fn single_manual_skip_does_not_report_a_claim_or_start_a_battle() {
 }
 
 #[test]
-fn story_ap_recheck_can_take_a_fresh_menu_lease_after_drive_error_or_pause() {
+fn only_an_explicit_wait_releases_the_menu_for_ap_cleanup() {
     use crate::device_operation::DeviceOperation::NavigateMenus;
-    for (failed, stage, manual) in [
-        (true, ChapterClearStage::Scanning, false),
-        (false, ChapterClearStage::WaitingAp, false),
-        (false, ChapterClearStage::Paused, true),
+    for (stage, manual, cleanup) in [
+        (ChapterClearStage::Scanning, false, false),
+        (ChapterClearStage::WaitingAp, false, true),
+        (ChapterClearStage::Paused, false, false),
+        (ChapterClearStage::WaitingAp, true, false),
     ] {
         let mut sim = Simulation::new(1);
         sim.saved.workflow.mode = ChapterClearMode::StoryPush;
@@ -507,11 +512,26 @@ fn story_ap_recheck_can_take_a_fresh_menu_lease_after_drive_error_or_pause() {
         sim.saved.workflow.awaiting_manual_confirmation = manual;
         sim.navigation = Some(sim.coordinator.reserve(NavigateMenus).unwrap());
         assert!(sim.coordinator.reserve(NavigateMenus).is_err());
-        let recheck =
-            super::runtime::prepare_story_ap_recheck(&mut sim, ChapterClearMode::StoryPush, failed);
-        assert_eq!(recheck.is_some(), !manual);
+        assert_eq!(
+            super::runtime::finish_drive(&mut sim, ChapterClearMode::StoryPush, Ok(())),
+            Ok(cleanup)
+        );
         let _fresh = sim.coordinator.reserve(NavigateMenus).unwrap();
     }
+}
+
+#[test]
+fn outer_recheck_never_converts_apple_failure_or_uncertainty_into_natural_wait() {
+    let mut sim = Simulation::new(1);
+    sim.saved.config.story_push_allow_apple_recovery = true;
+    sim.saved.enable_story_push(None, None);
+    pause(&mut sim.saved, "识别失败".into());
+    assert_eq!(
+        super::runtime::finish_drive(&mut sim, ChapterClearMode::StoryPush, Ok(())),
+        Ok(false)
+    );
+    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+    assert_eq!(sim.saved.workflow.message, "识别失败");
 }
 
 #[test]
@@ -1064,6 +1084,8 @@ fn duplicate_and_stale_completion_cannot_advance_the_queue() {
     sim.saved.workflow.current_quest_id = Some(93040401);
     sim.saved.attempt_id = Some("attempt-a".into());
     let mut outcome = BattleOutcome {
+        ap_recovery_usage: Default::default(),
+        story_ap_recovery: None,
         bond_observations: vec![],
         team_verification_skipped: false,
         returned_to_map: false,
@@ -1142,11 +1164,15 @@ mod story_mode_tests {
         apples: u32,
         inject_defeat: bool,
         inject_ap_recovery: bool,
+        repeat_recovery: bool,
+        pre_tap_rows: Option<Vec<StoryQuestRow>>,
+        post_tap_error: Option<String>,
+        recovery_error: Option<crate::runner::StoryApRecoveryOutcome>,
         fail_battle: bool,
         cancel_child: bool,
         relocated_batches: Vec<Vec<StoryQuestRow>>,
         auto_locate_calls: usize,
-        in_progress_battle: bool,
+        startup: StoryStartupCheck,
         inject_scan_error: Option<String>,
         inject_locate_error: Option<String>,
         after_phase_override: Option<Vec<StoryQuestRow>>,
@@ -1191,11 +1217,15 @@ mod story_mode_tests {
                 apples: 10,
                 inject_defeat: false,
                 inject_ap_recovery: false,
+                repeat_recovery: false,
+                pre_tap_rows: None,
+                post_tap_error: None,
+                recovery_error: None,
                 fail_battle: false,
                 cancel_child: false,
                 relocated_batches: Vec::new(),
                 auto_locate_calls: 0,
-                in_progress_battle: false,
+                startup: StoryStartupCheck::Clear,
                 inject_scan_error: None,
                 inject_locate_error: None,
                 after_phase_override: None,
@@ -1233,11 +1263,7 @@ mod story_mode_tests {
             Ok(())
         }
         async fn inspect_startup_screen(&mut self) -> Result<StoryStartupCheck, String> {
-            if self.in_progress_battle {
-                Ok(StoryStartupCheck::InProgressBattle)
-            } else {
-                Ok(StoryStartupCheck::Clear)
-            }
+            Ok(self.startup)
         }
         async fn advance_map(
             &mut self,
@@ -1291,7 +1317,24 @@ mod story_mode_tests {
                 }
                 assert!(!target.item_cost, "must never tap an item-cost row");
                 assert!(!target.is_free_quest, "must never tap Free Quest row");
+                if let Some(rows) = self.pre_tap_rows.take() {
+                    let live = StoryQuestListView {
+                        rows,
+                        ..self.view()
+                    };
+                    if let Err(reason) = super::super::runtime::verified_story_tap(
+                        target,
+                        &live,
+                        self.saved.workflow.story_policy(),
+                        None,
+                    ) {
+                        return Ok(PhaseSegmentOutcome::Paused(reason));
+                    }
+                }
                 self.taps += 1;
+                if let Some(reason) = self.post_tap_error.take() {
+                    return Err(reason);
+                }
                 self.observed_route_free_support
                     .push(route.support_modal_context().verified_free_support_context);
             }
@@ -1325,8 +1368,15 @@ mod story_mode_tests {
                     list_visible: false,
                 };
                 match route.next(&obs) {
-                    StoryPhaseAction::Pause(reason) => return Ok(PhaseSegmentOutcome::Paused(reason)),
-                    other => panic!("APRecovery must always pause, got {other:?}"),
+                    StoryPhaseAction::Pause(reason) => {
+                        return Ok(PhaseSegmentOutcome::Paused(reason))
+                    }
+                    StoryPhaseAction::ApRecovery => return Ok(PhaseSegmentOutcome::ApRecovery),
+                    StoryPhaseAction::RecoverApWithApples => {
+                        self.inject_ap_recovery = self.repeat_recovery;
+                        return Ok(PhaseSegmentOutcome::RecoverApWithApples);
+                    }
+                    other => panic!("unsafe APRecovery decision: {other:?}"),
                 }
             }
 
@@ -1461,16 +1511,59 @@ mod story_mode_tests {
             assert!(!config.repeat_mission);
             assert!(!config.use_teapot);
             assert!(!config.use_storm_pod);
-            assert!(config.ap_recovery_items.is_empty());
+            let mut usage = crate::runner::BattleRunApRecoveryUsage::default();
+            let mut waiting_ap = false;
+            if config.story_push_allow_apple_recovery {
+                use crate::runner::ApRecoveryItem::Gold;
+                assert_eq!(
+                    config.ap_recovery_limits.gold,
+                    self.saved
+                        .config
+                        .ap_recovery_limits
+                        .gold
+                        .map(|n| n.saturating_sub(self.saved.ap_recovery_usage.gold))
+                );
+                let submitted = self.recovery_error.as_ref().is_none_or(|e|
+                    matches!(e, crate::runner::StoryApRecoveryOutcome::UncertainOutcome));
+                if submitted && self.apples > 0 && config.ap_recovery_items.contains(&Gold) {
+                    assert_eq!(config.ap_recovery_items, vec![Gold]);
+                    usage.increment(Gold);
+                    if config.story_recovery_only {
+                        // Simulate the pre-tap journal as well as the runner receipt.
+                        self.saved.ap_recovery_usage.increment(Gold);
+                        let key = self.saved.story_phase_apple_key.unwrap();
+                        let used = self.saved.story_apple_count(key);
+                        assert_eq!(config.story_apple_attempts, used);
+                        assert!(used < crate::runner::STORY_APPLE_ATTEMPT_LIMIT);
+                        self.saved.record_story_apples(key, used + 1);
+                    }
+                    self.apples -= 1;
+                } else if submitted {
+                    waiting_ap = true;
+                }
+            } else {
+                assert!(config.ap_recovery_items.is_empty());
+            }
             assert!(config.chapter_clear);
             assert!(config.story_clear);
             assert!(config.auto_dreamfire.is_none() && config.bond_rotation.is_none());
             self.skipped_checks.push(config.skip_team_verification);
             self.observed_battle_free_support
                 .push(config.story_free_prebattle_support);
+            let recovery_only = config.story_recovery_only;
             self.last_battle_config = Some(config);
             self.battle_calls += 1;
             Ok(BattleOutcome {
+                story_ap_recovery: if self.recovery_error.is_some() {
+                    self.recovery_error.clone()
+                } else if waiting_ap {
+                    Some(crate::runner::StoryApRecoveryOutcome::DepletedOrLimitReached)
+                } else if usage.apples() > 0 {
+                    Some(crate::runner::StoryApRecoveryOutcome::ConsumedAndClosed)
+                } else {
+                    None
+                },
+                ap_recovery_usage: usage,
                 bond_observations: vec![crate::runner::BondLevelUpObservation {
                     servant_name: Some("阿拉什".into()),
                     level: Some(10),
@@ -1480,11 +1573,13 @@ mod story_mode_tests {
                 returned_to_map: false,
                 reached_settlement: false,
                 attempt_id: attempt,
-                finished: !self.fail_battle && !self.cancel_child,
-                completed: u32::from(!self.fail_battle && !self.cancel_child),
+                finished: self.recovery_error.is_none() && !self.fail_battle && !self.cancel_child,
+                completed: u32::from(
+                    self.recovery_error.is_none() && !recovery_only && !waiting_ap && !self.fail_battle && !self.cancel_child,
+                ),
                 cancelled: self.cancel_child,
                 stop_after: false,
-                error_message: None,
+                error_message: self.recovery_error.as_ref().and_then(|r| r.pause_reason()).map(str::to_owned),
             })
         }
     }
@@ -2020,6 +2115,8 @@ mod story_mode_tests {
         ap: u32,
         quartz: u32,
         apples: u32,
+        startup: Result<StoryStartupCheck, String>,
+        locate_override: Option<Result<super::super::story_phase::StoryChapterLocateOutcome, String>>,
     }
 
     impl StoryChapterSim {
@@ -2128,6 +2225,8 @@ mod story_mode_tests {
                 ap: 140,
                 quartz: 50,
                 apples: 10,
+                startup: Ok(StoryStartupCheck::Clear),
+                locate_override: None,
             }
         }
 
@@ -2163,15 +2262,23 @@ mod story_mode_tests {
                 .cloned()
                 .ok_or_else(|| format!("missing mock project {project_id}"))
         }
+        async fn inspect_startup_screen(&mut self) -> Result<StoryStartupCheck, String> {
+            self.startup.clone()
+        }
         async fn locate_quest_list(
             &mut self,
             quest_id: u32,
             _chapter_quest_titles: &[String],
             _settle_rewards: bool,
-        ) -> Result<StoryQuestListView, String> {
+        ) -> Result<super::super::story_phase::StoryChapterLocateOutcome, String> {
+            if let Some(outcome) = self.locate_override.take() {
+                return outcome;
+            }
             self.located_ids.push(quest_id);
             self.active_spot_quest = Some(quest_id);
-            Ok(self.current_view())
+            Ok(super::super::story_phase::StoryChapterLocateOutcome::List(
+                self.current_view(),
+            ))
         }
         async fn scan_current_list(&mut self) -> Result<StoryQuestListView, String> {
             Ok(self.current_view())
@@ -2280,6 +2387,8 @@ mod story_mode_tests {
             self.battle_project_ids.push(config.project_id.clone());
             self.battle_calls += 1;
             Ok(BattleOutcome {
+                ap_recovery_usage: Default::default(),
+                story_ap_recovery: None,
                 bond_observations: vec![crate::runner::BondLevelUpObservation {
                     servant_name: Some("阿拉什".into()),
                     level: Some(10),
@@ -2426,6 +2535,406 @@ mod story_mode_tests {
         assert!(!saved.reprice_story_entry(0));
         saved.story_ap_balance = None;
         assert!(!saved.reprice_story_entry(15));
+    }
+
+    fn apple_sim(phases: u32, limit: Option<u32>) -> StorySim {
+        use crate::runner::ApRecoveryItem::*;
+        let mut sim = StorySim::new(
+            vec![make_row("第1节", Some(17), 0, phases, false, false)],
+            vec![true; phases as usize],
+        );
+        sim.saved.workflow.chapter_id = 0;
+        sim.chapter_header = "终局特异点".into();
+        sim.saved.config.ap_recovery_items = vec![Rainbow, Gold];
+        sim.saved.config.ap_recovery_limits.gold = limit;
+        sim.saved.config.story_push_allow_apple_recovery = true;
+        super::super::prepare_story_apples(&mut sim.saved.config, false).unwrap();
+        sim.saved.enable_story_push(None, None);
+        sim
+    }
+
+    #[test]
+    fn apple_entry_rejects_empty_and_quartz_and_scheduler_cannot_inherit_permission() {
+        use crate::runner::{apple_only_recovery_items, ApRecoveryItem::*};
+        assert_eq!(
+            apple_only_recovery_items(&[Gold, Rainbow, Silver, Bronze, Copper]),
+            vec![Gold, Silver, Bronze, Copper]
+        );
+        for items in [vec![], vec![Rainbow]] {
+            let mut config = apple_sim(1, None).saved.config;
+            config.ap_recovery_items = items;
+            assert!(super::super::prepare_story_apples(&mut config, false)
+                .unwrap_err()
+                .contains("未配置可用的苹果"));
+        }
+        for scheduled in [false, true] {
+            let mut config = apple_sim(1, None).saved.config;
+            config.scheduler_zero_spend = !scheduled;
+            super::super::prepare_story_apples(&mut config, scheduled).unwrap();
+            assert!(!config.story_push_allow_apple_recovery && config.ap_recovery_items.is_empty());
+        }
+    }
+
+    #[test]
+    fn apple_journal_survives_stop_before_callback_and_rejects_another_run() {
+        use super::super::Control;
+        use crate::runner::{ApRecoveryItem::*, BattleRunHandle, RunnerState};
+        use std::sync::{atomic::AtomicBool, Arc};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("story.json");
+        let run = Arc::new(BattleRunHandle::new(
+            uuid::Uuid::nil(),
+            RunnerState::Starting,
+            Some(1),
+        ));
+        let mut saved = apple_sim(1, Some(1)).saved;
+        saved.workflow.current_quest_id = Some(42);
+        saved.story_phase_apple_key = Some((42, 0, 1));
+        let mut state = Control {
+            working: true,
+            current: Some(saved),
+            battle: Some(run.clone()),
+            ..Default::default()
+        };
+        assert!(state
+            .reserve_story_apple_at(&file, &Arc::new(AtomicBool::new(false)), Gold)
+            .is_err());
+        assert!(state
+            .reserve_story_apple_at(&file, &run.cancel, Rainbow)
+            .is_err());
+        state
+            .reserve_story_apple_at(&file, &run.cancel, Gold)
+            .unwrap();
+        assert!(state
+            .reserve_story_apple_at(&file, &run.cancel, Gold)
+            .is_err());
+        let saved: Saved = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(saved.ap_recovery_usage.gold, 1);
+        assert_eq!(saved.story_apple_count((42, 0, 1)), 1);
+        assert_eq!(saved.ap_recovery_usage.rainbow, 0);
+    }
+
+    #[tokio::test]
+    async fn entry_and_battle_share_the_saved_limit_and_resume_without_reentering() {
+        let mut sim = apple_sim(3, Some(2));
+        sim.inject_ap_recovery = true;
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!((sim.taps, sim.apples, sim.quartz), (3, 8, 50));
+        assert_eq!(sim.saved.workflow.battle_runs, 1);
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::WaitingAp);
+        assert!(sim
+            .saved
+            .workflow
+            .message
+            .contains("已配置苹果已用完或达到上限"));
+        let persisted: Saved =
+            serde_json::from_value(serde_json::to_value(&sim.saved).unwrap()).unwrap();
+        assert!(persisted.workflow.allow_apple_recovery);
+        assert_eq!(persisted.ap_recovery_usage.gold, 2);
+    }
+
+    #[tokio::test]
+    async fn repeated_entry_caps_at_three_and_empty_stock_or_scheduler_waits() {
+        for (stock, scheduled, expected) in [(10, false, 3), (0, false, 0), (10, true, 0)] {
+            let mut sim = apple_sim(1, None);
+            sim.inject_ap_recovery = true;
+            sim.repeat_recovery = true;
+            sim.apples = stock;
+            if scheduled {
+                sim.saved.enable_story_push(None, Some((50, 1)));
+            }
+            drive_story_list(&mut sim).await.unwrap();
+            assert_eq!(sim.saved.workflow.stage, ChapterClearStage::WaitingAp);
+            assert_eq!(
+                (sim.taps, sim.apples, sim.quartz),
+                (1, stock - expected, 50)
+            );
+            assert_eq!(sim.saved.ap_recovery_usage.gold, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn same_phase_after_restart_keeps_apple_cap_until_progress_advances() {
+        let mut sim = apple_sim(3, None);
+        sim.inject_ap_recovery = true;
+        sim.repeat_recovery = true;
+        for (phase, total) in [(0, 3), (0, 3), (1, 6)] {
+            sim.rows[0].progress = Some(phase);
+            // Reload the same durable record as manual recheck and continue.
+            sim.saved = serde_json::from_slice(&serde_json::to_vec(&sim.saved).unwrap()).unwrap();
+            sim.saved.workflow.waiting_ap = None;
+            sim.saved.workflow.stage = ChapterClearStage::Scanning;
+            drive_story_list(&mut sim).await.unwrap();
+            assert_eq!(sim.saved.workflow.stage, ChapterClearStage::WaitingAp);
+            assert_eq!(
+                sim.saved
+                    .story_apple_count(sim.saved.story_phase_apple_key.unwrap()),
+                3
+            );
+            assert_eq!(sim.saved.ap_recovery_usage.gold, total);
+            assert_eq!(sim.battle_calls, total);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_entry_on_another_quest_cannot_reset_the_phase_budget() {
+        use super::super::Control;
+        use crate::runner::{ApRecoveryItem::Gold, BattleRunHandle, RunnerState};
+        use std::sync::Arc;
+
+        fn resume(sim: &mut StorySim, row: StoryQuestRow) {
+            sim.saved = serde_json::from_slice(&serde_json::to_vec(&sim.saved).unwrap()).unwrap();
+            sim.saved.workflow.waiting_ap = None;
+            sim.saved.workflow.stage = ChapterClearStage::Scanning;
+            sim.rows = vec![row];
+        }
+
+        for legacy in [false, true] {
+            let mut sim = apple_sim(3, None);
+            let a = sim.rows[0].clone();
+            sim.inject_ap_recovery = true;
+            sim.repeat_recovery = true;
+            drive_story_list(&mut sim).await.unwrap();
+            let key = sim.saved.story_phase_apple_key.unwrap();
+            assert_eq!(sim.saved.story_apple_count(key), 3);
+            if legacy {
+                let mut raw = serde_json::to_value(&sim.saved).unwrap();
+                raw.as_object_mut().unwrap().remove("storyPhaseAppleCounts");
+                raw["storyPhaseApplesUsed"] = 3.into();
+                sim.saved = serde_json::from_value(raw).unwrap();
+            }
+
+            let b = make_row("第2节 北方要塞", Some(17), 0, 3, false, false);
+            resume(&mut sim, b.clone());
+            sim.pre_tap_rows = Some(vec![StoryQuestRow {
+                progress: Some(1),
+                ..b
+            }]);
+            drive_story_list(&mut sim).await.unwrap();
+            assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+            assert!(sim.saved.workflow.message.contains("主线阶段已变化"));
+            assert_ne!(sim.saved.workflow.current_quest_id, Some(key.0));
+            assert_eq!(sim.saved.story_phase_apple_key, Some(key));
+            assert_eq!((sim.taps, sim.battle_calls), (1, 3));
+
+            resume(&mut sim, a.clone());
+            drive_story_list(&mut sim).await.unwrap();
+            assert_eq!(sim.saved.workflow.stage, ChapterClearStage::WaitingAp);
+            assert_eq!(sim.saved.workflow.current_quest_id, Some(key.0));
+            assert_eq!(sim.saved.story_apple_count(key), 3);
+            assert_eq!(sim.battle_calls, 3);
+
+            // Also try to bypass the route guard at the actual pre-spend journal.
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("story.json");
+            let run = Arc::new(BattleRunHandle::new(
+                uuid::Uuid::nil(),
+                RunnerState::Starting,
+                Some(1),
+            ));
+            let mut control = Control {
+                working: true,
+                current: Some(sim.saved.clone()),
+                battle: Some(run.clone()),
+                ..Default::default()
+            };
+            assert!(control
+                .reserve_story_apple_at(&file, &run.cancel, Gold)
+                .unwrap_err()
+                .contains("上限"));
+            assert!(!file.exists());
+
+            resume(
+                &mut sim,
+                StoryQuestRow {
+                    progress: Some(1),
+                    ..a
+                },
+            );
+            drive_story_list(&mut sim).await.unwrap();
+            assert_eq!(sim.saved.story_apple_count((key.0, 1, 3)), 3);
+            assert_eq!(sim.saved.ap_recovery_usage.gold, 6);
+            assert_eq!(sim.battle_calls, 6);
+        }
+    }
+
+    #[tokio::test]
+    async fn two_entered_quests_keep_independent_budgets_until_verified_progress() {
+        let mut sim = apple_sim(3, None);
+        sim.inject_ap_recovery = true;
+        sim.repeat_recovery = true;
+        let a = sim.rows[0].clone();
+        let b = make_row("第2节 北方要塞", Some(17), 0, 3, false, false);
+        let b_key = (super::super::story_phase::story_quest_key(&b.title), 0, 3);
+        for (row, spent) in [(a.clone(), 3), (b, 6), (a, 6)] {
+            sim.saved = serde_json::from_slice(&serde_json::to_vec(&sim.saved).unwrap()).unwrap();
+            sim.saved.workflow.waiting_ap = None;
+            sim.saved.workflow.stage = ChapterClearStage::Scanning;
+            sim.rows = vec![row];
+            drive_story_list(&mut sim).await.unwrap();
+            assert_eq!(sim.saved.workflow.stage, ChapterClearStage::WaitingAp);
+            assert_eq!(sim.saved.ap_recovery_usage.gold, spent);
+        }
+        assert_eq!(sim.saved.story_phase_apple_counts.len(), 2);
+        assert_eq!(sim.saved.story_apple_count(b_key), 3);
+
+        // After natural recovery, genuinely advance A through its cutscenes.
+        sim.inject_ap_recovery = false;
+        sim.battles_per_phase.clear();
+        sim.saved.workflow.waiting_ap = None;
+        sim.saved.workflow.stage = ChapterClearStage::Scanning;
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!(sim.rows[0].progress, Some(3));
+        assert_eq!(sim.saved.story_phase_apple_counts.len(), 1);
+        assert_eq!(sim.saved.story_apple_count(b_key), 3);
+        assert_eq!(sim.saved.ap_recovery_usage.gold, 6);
+    }
+
+    #[tokio::test]
+    async fn startup_ap_dialog_never_spends_or_hands_off_an_unverified_quest() {
+        for (allow, scheduled, stage) in [
+            (false, false, ChapterClearStage::WaitingAp),
+            (false, true, ChapterClearStage::WaitingAp),
+            (true, false, ChapterClearStage::Paused),
+        ] {
+            let mut sim = apple_sim(1, None);
+            sim.saved.config.story_push_allow_apple_recovery = allow;
+            sim.saved.config.scheduler_zero_spend = scheduled;
+            sim.saved
+                .enable_story_push(None, scheduled.then_some((50, 1)));
+            sim.startup = StoryStartupCheck::ApRecovery;
+            drive_story_list(&mut sim).await.unwrap();
+            assert_eq!(sim.saved.workflow.stage, stage);
+            assert_eq!(
+                (sim.taps, sim.battle_calls, sim.apples, sim.quartz),
+                (0, 0, 10, 50)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn later_ap_dialog_never_replaces_manual_or_scheduled_story_driver_error() {
+        use super::super::runtime::{evaluate_story_startup_screen, finish_drive};
+        for scheduled in [false, true] {
+            for message in [
+                "OCR 读取失败",
+                "detect: sidecar response timeout",
+                "输入发送失败",
+            ] {
+                let mut sim = apple_sim(1, None);
+                sim.saved.config.story_push_allow_apple_recovery = false;
+                sim.saved.config.scheduler_zero_spend = scheduled;
+                sim.saved
+                    .enable_story_push(None, scheduled.then_some((50, 1)));
+                assert!(!sim.saved.allows_story_apples());
+                sim.post_tap_error = Some(message.into());
+                let result = drive_story_list(&mut sim).await;
+                assert_eq!(sim.taps, 1);
+                let mut port = super::Simulation::new(1);
+                port.saved = sim.saved;
+                // The very next frame would match an AP dialog if polled.
+                assert_eq!(
+                    evaluate_story_startup_screen(Screen::APRecovery, &[], &[], false),
+                    Ok(StoryStartupCheck::ApRecovery)
+                );
+                let reason =
+                    finish_drive(&mut port, ChapterClearMode::StoryPush, result).unwrap_err();
+                pause(&mut port.saved, reason);
+                assert_eq!(port.saved.workflow.stage, ChapterClearStage::Paused);
+                assert_eq!(port.saved.workflow.message, message);
+                assert!(port.saved.workflow.waiting_ap.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn specified_story_chapter_handles_ap_recovery_and_preserves_driver_errors() {
+        use super::super::runtime::{
+            classify_clear_reward_danger, finish_drive, ClearRewardOutcome,
+        };
+        use super::super::story_phase::{drive_story_chapter, StoryChapterLocateOutcome};
+        use crate::commands::automation::cn_nav::{CnDangerKind, CnModalDecision};
+
+        assert_eq!(
+            classify_clear_reward_danger(CnModalDecision::PauseDanger {
+                kind: CnDangerKind::ApRecovery,
+                reason: "AP 恢复".into(),
+            }),
+            Ok(Some(ClearRewardOutcome::ApRecovery))
+        );
+        assert_eq!(
+            classify_clear_reward_danger(CnModalDecision::PauseDanger {
+                kind: CnDangerKind::DefeatOrRevive,
+                reason: "战斗败北".into(),
+            }),
+            Err("战斗败北".into())
+        );
+
+        for (from_startup, allow, scheduled, expected_stage) in [
+            (true, false, false, ChapterClearStage::WaitingAp),
+            (true, false, true, ChapterClearStage::WaitingAp),
+            (true, true, false, ChapterClearStage::Paused),
+            (false, false, false, ChapterClearStage::WaitingAp),
+            (false, false, true, ChapterClearStage::WaitingAp),
+            (false, true, false, ChapterClearStage::Paused),
+        ] {
+            let mut sim = StoryChapterSim::new(std::collections::BTreeMap::new(), vec![], None);
+            sim.saved.config.story_push_allow_apple_recovery = allow;
+            sim.saved.config.scheduler_zero_spend = scheduled;
+            sim.saved
+                .enable_story_push(None, scheduled.then_some((50, 1)));
+            if from_startup {
+                sim.startup = Ok(StoryStartupCheck::ApRecovery);
+            } else {
+                sim.locate_override = Some(Ok(StoryChapterLocateOutcome::ApRecovery));
+            }
+            drive_story_chapter(&mut sim).await.unwrap();
+            assert_eq!(sim.saved.workflow.stage, expected_stage);
+            assert_eq!(
+                (sim.taps, sim.battle_calls, sim.apples, sim.quartz),
+                (0, 0, 10, 50)
+            );
+        }
+
+        for scheduled in [false, true] {
+            for message in ["OCR 读取失败", "detect: sidecar response timeout"] {
+                let mut sim = StoryChapterSim::new(std::collections::BTreeMap::new(), vec![], None);
+                sim.saved.config.story_push_allow_apple_recovery = false;
+                sim.saved.config.scheduler_zero_spend = scheduled;
+                sim.saved
+                    .enable_story_push(None, scheduled.then_some((50, 1)));
+                sim.locate_override = Some(Err(message.into()));
+                let result = drive_story_chapter(&mut sim).await;
+                let mut port = super::Simulation::new(1);
+                port.saved = sim.saved;
+                let reason =
+                    finish_drive(&mut port, ChapterClearMode::StoryPush, result).unwrap_err();
+                pause(&mut port.saved, reason);
+                assert_eq!(port.saved.workflow.stage, ChapterClearStage::Paused);
+                assert_eq!(port.saved.workflow.message, message);
+                assert!(port.saved.workflow.waiting_ap.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn story_entry_and_battle_pause_on_ambiguous_recovery_without_losing_the_error() {
+        use crate::runner::StoryApRecoveryOutcome::*;
+        for entry in [true, false] {
+            for outcome in [ListNotReady, UncertainOutcome,
+                FirewallOrRecognitionError("确认弹窗画面在点击前发生变化，已取消本次点击并暂停核对".into()),
+                FirewallOrRecognitionError("OCR 读取失败".into())] {
+                let mut sim = apple_sim(1, None);
+                sim.inject_ap_recovery = entry;
+                sim.recovery_error = Some(outcome.clone());
+                drive_story_list(&mut sim).await.unwrap();
+                assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+                assert_eq!(sim.saved.workflow.message, outcome.pause_reason().unwrap());
+                assert!(sim.saved.workflow.waiting_ap.is_none());
+                assert_eq!(sim.saved.ap_recovery_usage.gold, u32::from(outcome == UncertainOutcome));
+                assert_eq!(sim.saved.story_apple_count(sim.saved.story_phase_apple_key.unwrap()), u8::from(outcome == UncertainOutcome));
+            }
+        }
     }
 
     #[tokio::test]
@@ -3082,7 +3591,7 @@ mod story_mode_tests {
         assert!(matches!(route.next(&obs), StoryPhaseAction::Pause(reason)
             if reason.contains("确认弹窗") && reason.contains("3 次")));
         obs.screen = Screen::APRecovery;
-        assert!(matches!(route.next(&obs), StoryPhaseAction::Pause(reason) if reason.contains("AP 恢复")));
+        assert_eq!(route.next(&obs), StoryPhaseAction::ApRecovery);
     }
 
     #[test]
@@ -3194,7 +3703,7 @@ mod story_mode_tests {
             vec![false],
         );
         sim.saved.attempt_id = Some("pre-battle-handoff-attempt".into());
-        sim.in_progress_battle = true;
+        sim.startup = StoryStartupCheck::InProgressBattle;
         drive_story_list(&mut sim).await.unwrap();
         assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
         assert_eq!(sim.saved.attempt_id, None);
@@ -3250,18 +3759,20 @@ mod story_mode_tests {
         )
         .is_err());
 
-        // Real AP recovery fruit dialog classified as Battle with attack_button=false MUST error:
+        // An observed AP dialog has its own outcome, distinct from recognition failure.
         let silver_apple_body = vec![
             mk("白银果实214个持有", 0.30, 0.25),
             mk("消耗1个，回复行动力50%", 0.30, 0.40),
         ];
-        assert!(super::super::runtime::evaluate_story_startup_screen(
-            Screen::Battle,
-            &silver_apple_body,
-            &[],
-            false,
-        )
-        .is_err());
+        assert_eq!(
+            super::super::runtime::evaluate_story_startup_screen(
+                Screen::Battle,
+                &silver_apple_body,
+                &[],
+                false,
+            ),
+            Ok(StoryStartupCheck::ApRecovery)
+        );
     }
 
     #[tokio::test]
@@ -3269,7 +3780,7 @@ mod story_mode_tests {
         // Fresh workflow has attempt_id == None: even if the device is currently inside
         // some unrelated battle (e.g. Grand Duel or AP quest), StoryList MUST NOT hijack it.
         let mut sim = StorySim::new(vec![], vec![]);
-        sim.in_progress_battle = true;
+        sim.startup = StoryStartupCheck::InProgressBattle;
         assert_eq!(sim.saved.attempt_id, None);
         drive_story_list(&mut sim).await.unwrap();
         assert_eq!(sim.battle_calls, 0);
@@ -3590,7 +4101,7 @@ mod story_mode_tests {
                     attack_button_visible,
                 );
                 if inject_danger_on_startup {
-                    prop_assert!(startup.is_err());
+                    prop_assert_eq!(startup, Ok(StoryStartupCheck::ApRecovery));
                 } else if in_progress_screen == Screen::Attack || attack_button_visible {
                     prop_assert_eq!(startup.unwrap(), StoryStartupCheck::InProgressBattle);
                 } else {
@@ -3610,7 +4121,7 @@ mod story_mode_tests {
                 if has_attempt_id {
                     hijack_sim.saved.attempt_id = Some("stale-attempt".into());
                 }
-                hijack_sim.in_progress_battle = true;
+                hijack_sim.startup = StoryStartupCheck::InProgressBattle;
                 rt.block_on(drive_story_list(&mut hijack_sim)).unwrap();
                 prop_assert_eq!(hijack_sim.saved.workflow.stage, ChapterClearStage::Paused);
                 prop_assert_eq!(hijack_sim.battle_calls, 0);
@@ -3817,6 +4328,8 @@ mod free_queue_tests {
             let qid = self.saved.workflow.current_quest_id.unwrap();
             *self.progress.entry(qid).or_default() += 1;
             Ok(BattleOutcome {
+                ap_recovery_usage: Default::default(),
+                story_ap_recovery: None,
                 bond_observations: vec![],
                 team_verification_skipped: false,
                 returned_to_map: false,

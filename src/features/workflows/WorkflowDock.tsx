@@ -528,7 +528,7 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                           })()
                         : `首通 ${chapterClear.completedQuests} 关 · 跳过 ${chapterClear.skippedQuests} 关 · 共 ${chapterClear.totalQuests} 关`}
                 </Text>
-                {storyPush ? <StoryPushSafety /> : (
+                {storyPush ? <StoryPushSafety allowAppleRecovery={chapterClear.allowAppleRecovery} /> : (
                   <Badge size="1" color="teal" variant="soft">
                     {chapterClear.mode === "storyList" || chapterClear.mode === "storyChapter"
                       ? "0 AP · 禁石 · 禁令咒 · 禁苹果"

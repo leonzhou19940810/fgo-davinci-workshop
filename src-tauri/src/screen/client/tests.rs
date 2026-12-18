@@ -20,6 +20,8 @@ fn client_without_process() -> SidecarClient {
         hibernation_watcher_id: Arc::new(AtomicU64::new(0)),
         detection_screens: None,
         diagnostic_supported: false,
+        frame_black: false,
+        black_frame_duration_ms: 0,
         diagnostic_enabled: false,
         recognition_context: serde_json::json!({}),
         recognition_device: serde_json::json!({}),
@@ -354,4 +356,23 @@ fn static_skill_sample_keeps_same_frame_evidence_and_discards_dead_stream() {
         assert!(client.read_skill_state(response).is_err());
         assert!(client.stream.is_none());
     }
+}
+
+#[test]
+fn decoded_black_status_clears_on_bright_or_legacy_frames() {
+    let mut client = client_without_process();
+    client
+        .observe_frame_status(&serde_json::json!({"frameBlack":true,"blackFrameDurationMs":8200}));
+    assert_eq!(
+        (client.frame_black, client.black_frame_duration_ms),
+        (true, 8200)
+    );
+    client
+        .observe_frame_status(&serde_json::json!({"frameBlack":false,"blackFrameDurationMs":8200}));
+    assert_eq!(
+        (client.frame_black, client.black_frame_duration_ms),
+        (false, 0)
+    );
+    client.observe_frame_status(&serde_json::json!({}));
+    assert!(!client.frame_black);
 }

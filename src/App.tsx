@@ -642,6 +642,7 @@ function App({
                 onEditTeam={handleBackToTeam}
                 projectBar={sharedProjectBarProps}
                 chapterClear={activeProject ? {
+                  apRecoveryItems: activeProject.apRecoveryItems,
                   teamName: activeProject.name,
                   supportPinned: activeProject.supportServantId != null,
                   bondRotationSummary: activeProject.bondRotation,
@@ -659,6 +660,7 @@ function App({
                     questTeamOverrides: options.questTeamOverrides ?? {},
                     pauseOnSpecialQuests: options.pauseOnSpecialQuests,
                     storyUniversalAuto: options.storyUniversalAuto,
+                    allowAppleRecovery: options.allowAppleRecovery === true,
                   }),
                   startStoryList: async (options) => invoke<ChapterClearWorkflow>("start_cn_story_list_workflow", {
                     config: await loadFreshChapterConfig(),

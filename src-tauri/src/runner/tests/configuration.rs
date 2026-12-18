@@ -17,6 +17,7 @@ fn battle_run_progress_serializes_all_recovery_counts() {
         returned_to_map: false,
         reached_settlement: true,
         ap_recovery_seen: true,
+        story_ap_recovery: Some(StoryApRecoveryOutcome::ConsumedAndClosed),
         completed_runs: 15,
         max_runs: Some(30),
         ap_recovery_usage: usage,
@@ -25,6 +26,7 @@ fn battle_run_progress_serializes_all_recovery_counts() {
 
     assert!(value.get("reachedSettlement").is_none());
     assert!(value.get("apRecoverySeen").is_none());
+    assert!(value.get("storyApRecovery").is_none());
     assert!(value.get("returnedToMap").is_none());
     assert_eq!(value["completedRuns"], 15);
     assert_eq!(value["maxRuns"], 30);

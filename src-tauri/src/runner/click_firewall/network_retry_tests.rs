@@ -248,6 +248,8 @@ enum Change {
     SameDialog,
     Screen(Screen),
     OtherDialog,
+    QuantityIncreased,
+    ChangedToQuartz,
     BeforeSend,
     Disconnected,
     LumaError,
@@ -269,6 +271,8 @@ struct Device {
     pinned: Option<u64>,
     screens: Option<VecDeque<Screen>>,
     reward_visible: bool,
+    support_button_x: Option<f64>,
+    apple: Option<ApRecoveryItem>,
     clock: Arc<VirtualClock>,
     start: Instant,
     cancel: Arc<AtomicBool>,
@@ -284,6 +288,8 @@ impl Device {
             pinned: None,
             screens: None,
             reward_visible: false,
+            support_button_x: None,
+            apple: None,
             start: clock.now(),
             clock,
             cancel: run.cancel.clone(),
@@ -318,6 +324,8 @@ impl io::DialogStream for Device {
     fn luma(&mut self, area: NormRect) -> Reading<f64> {
         assert!(self.pinned.is_some());
         match self.change {
+            Change::QuantityIncreased if self.pinned == Some(11) && area.y == 0.57 => Ok(111.),
+            Change::ChangedToQuartz if self.pinned == Some(11) && area.x == 0.26 => Ok(98.),
             Change::OtherDialog if self.pinned == Some(11) && area.y > 0.6 => Ok(180.),
             Change::LumaError => Err("luma unavailable".into()),
             _ => Ok(110.),
@@ -396,7 +404,23 @@ impl ObservationPort for Device {
             | Scenario::RecoverAfterSix => true,
         };
         Ok(OcrRegionResult {
-            fragments: if visible { dialog() } else { vec![] },
+            fragments: if let Some(item) = self.apple {
+                self.clock.sleep(Duration::from_secs(3));
+                let text = match item {
+                    ApRecoveryItem::Gold => "消耗1个黄金果实，回复行动力，是否执行？决定",
+                    ApRecoveryItem::Silver => {
+                        "白银果实的消耗数：1个，是否执行消耗白银果实来回复行动力？决定"
+                    }
+                    _ => unreachable!(),
+                };
+                vec![body(text)]
+            } else if let Some(x) = self.support_button_x {
+                vec![body("助战信息已更新"), button("确认", x)]
+            } else if visible {
+                dialog()
+            } else {
+                vec![]
+            },
             full_text: String::new(),
         })
     }
@@ -472,8 +496,16 @@ impl TouchBackend for Device {
         "network-retry-test"
     }
     fn tap(&mut self, x: u32, y: u32) -> Result<(), String> {
-        if self.screens.is_none() {
-            assert_eq!((x, y), Point::new(0.68, 0.75).to_physical(1920, 1080));
+        if let Some(item) = self.apple {
+            assert_eq!(
+                (x, y),
+                ap_recovery::ap_recovery_confirm_point(item).to_physical(1920, 1080)
+            );
+        } else if self.screens.is_none() {
+            assert_eq!(
+                (x, y),
+                Point::new(self.support_button_x.unwrap_or(0.68), 0.75).to_physical(1920, 1080)
+            );
         }
         let mut trace = self.trace.lock().unwrap();
         trace.points.push((x, y));
@@ -789,5 +821,110 @@ fn reward_during_cooldown_is_accepted_once_without_extra_skips() {
         assert!(
             trace.taps.last().unwrap().saturating_sub(trace.probes[0]) < Duration::from_secs(3)
         );
+    }
+}
+
+#[test]
+fn support_notice_rechecks_before_tapping_and_stops_at_five() {
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Starting, Some(1));
+    let project = crate::commands::projects::new_project("test".into(), false, Default::default());
+    let mut device = Device::new(Scenario::Persistent, &run);
+    device.support_button_x = Some(0.68);
+    let mut blocked = Runner::offline(
+        RunConfig::from_project(&project),
+        vec![],
+        &run,
+        device.clock.clone(),
+        Box::new(device.clone()),
+        Box::new(device.clone()),
+    );
+    blocked.server = Server::Cn;
+    blocked.touch.observe(Screen::Unknown);
+    assert_eq!(
+        blocked
+            .handle_support_unavailable(Screen::Unknown, Screen::SupportSelect, 2, &mut 0)
+            .unwrap(),
+        NetworkRetryAction::NoMatch
+    );
+    assert!(device.trace.lock().unwrap().taps.is_empty());
+    device.support_button_x = Some(0.50);
+    let trace = device.trace.clone();
+    let mut runner = Runner::offline(
+        RunConfig::from_project(&project),
+        vec![],
+        &run,
+        device.clock.clone(),
+        Box::new(device.clone()),
+        Box::new(device),
+    );
+    runner.server = Server::Cn;
+    runner.touch.observe(Screen::Unknown);
+    let mut count = 0;
+    for _ in 0..5 {
+        runner.support_selected = true;
+        runner.support_selected_at = Some(Instant::now());
+        runner.support_scroll_count = 3;
+        assert_eq!(
+            runner
+                .handle_support_unavailable(Screen::Unknown, Screen::SupportSelect, 2, &mut count)
+                .unwrap(),
+            NetworkRetryAction::Tapped
+        );
+        assert!(!runner.support_selected && runner.support_selected_at.is_none());
+        assert_eq!(runner.support_scroll_count, 0);
+    }
+    assert!(runner
+        .handle_support_unavailable(Screen::Unknown, Screen::SupportSelect, 2, &mut count)
+        .is_err());
+    assert_eq!(trace.lock().unwrap().taps.len(), 5);
+}
+
+#[test]
+fn apple_confirmation_rechecks_item_quantity_and_post_reservation_head() {
+    use ApRecoveryItem::*;
+    let project = crate::commands::projects::new_project("test".into(), false, Default::default());
+    for (item, change, expected_reservation, tapped) in [
+        (Silver, Change::QuantityIncreased, false, false),
+        (Gold, Change::ChangedToQuartz, false, false),
+        (Gold, Change::BeforeSend, true, false),
+        (Gold, Change::Disconnected, true, false),
+        (Gold, Change::Static, true, true),
+        (Silver, Change::SameDialog, true, true),
+    ] {
+        let mut config = RunConfig::from_project(&project);
+        config.story_clear = true;
+        config.story_push_allow_apple_recovery = true;
+        config.ap_recovery_items = vec![item, Rainbow];
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Starting, Some(1));
+        let mut device = Device::new(Scenario::Persistent, &run);
+        device.change = change;
+        device.apple = Some(item);
+        let mut firewall =
+            ClickFirewall::new(Box::new(device.clone()), (1920, 1080), Server::Cn, &config);
+        firewall.observe(Screen::APRecovery);
+        let mut reserved = false;
+        let trace = device.trace.clone();
+        let result = firewall.dispatch_checked(
+            &mut device,
+            &run.cancel,
+            Gesture::Tap(ap_recovery::ap_recovery_confirm_point(item)),
+            Intent::ConfirmRecovery(item, Some(1)),
+            |spend| {
+                assert_eq!((spend.item, spend.quantity), (item, 1));
+                assert_eq!(trace.lock().unwrap().after_ids.len(), 2);
+                reserved = true;
+                Ok(())
+            },
+        );
+        assert_eq!(reserved, expected_reservation, "{change:?}");
+        if tapped {
+            assert!(result.unwrap().is_some());
+        } else {
+            assert_eq!(result.unwrap_err(), STALE_CONFIRM);
+        }
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.taps.len(), usize::from(tapped));
+        assert_eq!(trace.probes.len(), 1);
+        assert_eq!(trace.after_ids.len(), if reserved { 3 } else { 2 });
     }
 }

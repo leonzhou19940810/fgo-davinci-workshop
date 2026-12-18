@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
 import { Badge, Box, Checkbox, Flex, Select, Switch, Text } from "@radix-ui/themes";
 import { InlineError } from "../../components/common/InlineError";
-import type { MainStoryEra } from "../../types/chapterClear";
+import { AP_RECOVERY_OPTIONS } from "../battle/battleRecoveryOptions";
+import type { ChapterClearStart, MainStoryEra } from "../../types/chapterClear";
 import type { useMainStory } from "./useMainStory";
 
 const eras: [MainStoryEra, string][] = [
@@ -9,6 +10,7 @@ const eras: [MainStoryEra, string][] = [
 ];
 
 interface StoryDraft {
+  allowAppleRecovery?: boolean;
   chapterId?: number | null;
   chapterLabel?: string | null;
   startFromQuestId?: number | null;
@@ -17,10 +19,12 @@ interface StoryDraft {
 }
 
 export function MainStoryFields({
-  story, draft, onChapterChange, onStartChange, onOptionChange, disabled, dialogContainer, children,
+  story, draft, team, onAppleChange, onChapterChange, onStartChange, onOptionChange, disabled, dialogContainer, children,
 }: {
   story: ReturnType<typeof useMainStory>;
   draft: StoryDraft;
+  team?: ChapterClearStart;
+  onAppleChange?: (enabled: boolean) => void;
   onChapterChange: (id: number, name: string) => void;
   onStartChange: (id: number | null) => void;
   onOptionChange: (field: "storyUniversalAuto" | "pauseOnSpecialQuests", enabled: boolean) => void;
@@ -31,6 +35,8 @@ export function MainStoryFields({
   const { catalog, chapter, plan, catalogError, planError } = story;
   const scheduled = dialogContainer !== undefined;
   const manual = chapter?.routeMode === "manualOnly";
+  const apples = AP_RECOVERY_OPTIONS.filter(({ value }) =>
+    value !== "rainbow" && team?.apRecoveryItems?.includes(value)).map(({ label }) => label);
   const Toggle = scheduled ? Switch : Checkbox;
   const startId = draft.startFromQuestId;
   const menuClass = scheduled ? "scheduler-select-menu" : "quest-story-menu";
@@ -114,6 +120,19 @@ export function MainStoryFields({
             高难 / 特殊战进入前暂停
           </Flex>
         </Text>
+        {!scheduled && <>
+          <Text as="label" size="2">
+            <Flex as="span" align="center" gap="2">
+              <Checkbox checked={draft.allowAppleRecovery === true} disabled={disabled}
+                onCheckedChange={value => onAppleChange?.(value === true)} />
+              体力不足时允许自动吃苹果（沿用当前队伍苹果设置，禁圣晶石/令咒）
+            </Flex>
+          </Text>
+          {draft.allowAppleRecovery && <Text size="1" color={apples.length ? "gray" : "amber"} role="status">
+            {apples.length ? `将使用「${team?.teamName}」已配置苹果：${apples.join("、")}（自动排除圣晶石）`
+              : "当前队伍未配置可用的苹果，请先在「编队出击」中配置苹果，或取消勾选自动吃苹果。"}
+          </Text>}
+        </>}
       </Flex>
     )}
   </>;

@@ -1,10 +1,40 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::commands::automation::cn_chapter_clear) enum ClearRewardOutcome {
+    Clear,
+    ApRecovery,
+}
+
+const AP_RECOVERY_PAUSE_REASON: &str = "出现 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石";
+
+pub(in crate::commands::automation::cn_chapter_clear) fn classify_clear_reward_danger(
+    decision: crate::commands::automation::cn_nav::CnModalDecision,
+) -> Result<Option<ClearRewardOutcome>, String> {
+    match decision {
+        crate::commands::automation::cn_nav::CnModalDecision::PauseDanger { kind, reason } => {
+            if kind == crate::commands::automation::cn_nav::CnDangerKind::ApRecovery {
+                Ok(Some(ClearRewardOutcome::ApRecovery))
+            } else {
+                Err(reason)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 pub(super) async fn close_clear_reward(
     app: crate::ProfileApp,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
     close_clear_reward_in_session(&mut None, app, cancel, false).await
+}
+
+pub(super) async fn close_clear_reward_checked(
+    app: crate::ProfileApp,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<ClearRewardOutcome, String> {
+    close_clear_reward_in_session_checked(&mut None, app, cancel, false).await
 }
 
 pub(in crate::commands::automation::cn_chapter_clear) fn needs_reward_check(
@@ -25,6 +55,18 @@ pub(super) async fn close_clear_reward_in_session(
     cancel: Arc<std::sync::atomic::AtomicBool>,
     map_confirmed: bool,
 ) -> Result<(), String> {
+    match close_clear_reward_in_session_checked(session, app, cancel, map_confirmed).await? {
+        ClearRewardOutcome::Clear => Ok(()),
+        ClearRewardOutcome::ApRecovery => Err(AP_RECOVERY_PAUSE_REASON.into()),
+    }
+}
+
+pub(super) async fn close_clear_reward_in_session_checked(
+    session: &mut Option<CnMenuSession>,
+    app: crate::ProfileApp,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    map_confirmed: bool,
+) -> Result<ClearRewardOutcome, String> {
     let app_for_loop = app.clone();
     with_cn_menu_session(
         session,
@@ -42,6 +84,7 @@ pub(super) async fn close_clear_reward_in_session(
                 cancel.check()?;
                 enum RewardStep {
                     Tap((u32, u32), Point),
+                    ApRecovery,
                     Done,
                 }
                 let step = crate::commands::automation::cn_nav::observe_with_recovery(
@@ -52,12 +95,14 @@ pub(super) async fn close_clear_reward_in_session(
                     frame,
                     need_fresh,
                     |cv, frame, size| {
-                        if let crate::commands::automation::cn_nav::CnModalDecision::PauseDanger {
-                            reason,
-                            ..
-                        } = crate::commands::automation::cn_nav::probe_cn_modal(cv, frame, None)?
-                        {
-                            return Err(reason);
+                        let modal = crate::commands::automation::cn_nav::probe_cn_modal(
+                            cv, frame, None,
+                        )?;
+                        if matches!(
+                            classify_clear_reward_danger(modal)?,
+                            Some(ClearRewardOutcome::ApRecovery)
+                        ) {
+                            return Ok(RewardStep::ApRecovery);
                         }
                         if let Some(close_pt) =
                             story_frame::detect_servant_detail_close_button(cv, frame)?
@@ -91,7 +136,8 @@ pub(super) async fn close_clear_reward_in_session(
                         need_fresh = true;
                         cancel.wait(Duration::from_millis(600));
                     }
-                    RewardStep::Done => return Ok(()),
+                    RewardStep::ApRecovery => return Ok(ClearRewardOutcome::ApRecovery),
+                    RewardStep::Done => return Ok(ClearRewardOutcome::Clear),
                 }
             }
             Err("首通奖励页未退出，请核对后重试".into())

@@ -431,6 +431,8 @@ export function ChapterClearPanel({
         <MainStoryFields
           story={mainStory}
           draft={push}
+          team={start}
+          onAppleChange={allowAppleRecovery => setPush((current = initialPush) => ({ ...current, allowAppleRecovery }))}
           disabled={busy}
           onChapterChange={id => {
             setPush((current = initialPush) => ({ ...current, chapterId: id, startFromQuestId: null, questTeamOverrides: {} }));
@@ -668,7 +670,7 @@ export function ChapterClearPanel({
     )}
 
     <Flex gap="2" align="center" wrap="wrap" aria-label="安全护栏">
-      {tab === "storyPush" ? <StoryPushSafety /> : tab === "story" ? (
+      {tab === "storyPush" ? <StoryPushSafety allowAppleRecovery={locked ? selectedWorkflow?.allowAppleRecovery : push.allowAppleRecovery === true} /> : tab === "story" ? (
         <Badge size="1" color="teal" variant="soft">0 AP · 禁石 · 禁令咒 · 禁苹果</Badge>
       ) : natural ? <>
         <Badge size="1" color="amber" variant="soft">自然体 · 禁苹果/石/令咒</Badge>
@@ -716,7 +718,12 @@ export function ChapterClearPanel({
       {!locked && start && tab === "storyPush" && (
         <Button size="2"
           disabled={busy || !workflowLoaded || !start.startStoryPush || mainStory.chapter?.routeMode === "manualOnly"}
-          onClick={() => void act(() => start.startStoryPush!(push))}>
+          onClick={() => void act(async () => {
+            const created = await start.startStoryPush!(push);
+            // Only the saved workflow keeps this run's consent, including on resume.
+            setPush(current => current?.allowAppleRecovery ? { ...current, allowAppleRecovery: false } : current);
+            return created;
+          })}>
           用「{start.teamName}」开始主线推进
         </Button>
       )}

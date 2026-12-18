@@ -688,6 +688,7 @@ def test_worker_text_score_override_preserves_low_conf_danger_fragments_without_
             return ([([[0, 0], [10, 0], [10, 10], [0, 10]], "消耗道具", 0.35)], 0.0)
 
     monkeypatch.setattr(cv, "_get_ocr", lambda: _CapturingOcr())
+    img[0, 0] = 255
     out_low = cv._ocr_region(img, {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}, min_score=0.30)
     out_default = cv._ocr_region(img, {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0})
     assert out_low["fragments"][0]["text"] == "消耗道具"
