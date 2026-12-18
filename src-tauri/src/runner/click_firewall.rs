@@ -119,12 +119,23 @@ impl ClickFirewall {
         self.last_screen = Some(screen);
     }
 
+    pub(super) fn clear_observation(&mut self) {
+        self.last_screen = None;
+    }
+
     pub(super) fn timing(&self) -> TouchTiming {
         self.backend.timing()
     }
 
     pub(super) fn name(&self) -> &'static str {
         self.backend.name()
+    }
+
+    // Friend names can contain defeat words. A stale poll alone can't rule out
+    // a transition to battle or an unrecognized overlay.
+    fn confirmed_support_or_result<P: io::ObservationPort + ?Sized>(&self, port: &mut P) -> bool {
+        let eligible = |screen| screen == Screen::SupportSelect || is_battle_result_screen(screen);
+        self.last_screen.is_some_and(eligible) && port.screen().is_ok_and(eligible)
     }
 
     fn check<P: io::ObservationPort + ?Sized>(
@@ -248,7 +259,7 @@ impl ClickFirewall {
             if revive || !(spell_only || quartz_refill) {
                 return Err("检测到续关或资源消耗确认，已阻止误触".into());
             }
-        } else if contains_defeat_revive_prompt(rows) {
+        } else if contains_defeat_revive_prompt(rows) && !self.confirmed_support_or_result(port) {
             let buttons = port
                 .ocr(STORY_INFO_MODAL_BUTTON_AREA)
                 .map_err(|e| e.to_string())?;

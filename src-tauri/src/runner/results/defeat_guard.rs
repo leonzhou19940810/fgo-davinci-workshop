@@ -202,7 +202,10 @@ pub(crate) fn contains_explicit_revive_prompt(fragments: &[crate::screen::OcrFra
         || joined.contains("消耗圣晶石")
         || joined.contains("消耗令咒")
         || ((joined.contains("圣晶石") || joined.contains("令咒"))
-            && (joined.contains("继续") || joined.contains("复活") || joined.contains("撤退")));
+            && (joined.contains("继续")
+                || joined.contains("复活")
+                || joined.contains("撤退")
+                || joined.contains("续关")));
     let has_continue_retreat = joined.contains("是否续关")
         || joined.contains("是否继续战斗")
         || ((joined.contains("继续战斗") || joined.contains("续关")) && joined.contains("撤退"));

@@ -1055,12 +1055,47 @@ pub(super) fn evaluate_banner_clear_status(
 }
 
 pub(super) fn world_header(rows: &[OcrFragment]) -> bool {
-    let words: String = rows
+    let high_conf = chapter_header_text(rows);
+    if !high_conf.contains("OrdealCall") {
+        return false;
+    }
+
+    // A faint chapter number can follow Call or be read between the two words.
+    // Keep the recorded world header "Ordeal Call 0 d a a" valid.
+    let numbered = |text: &str| {
+        let mark = |c: char| matches!(c, 'I' | 'V' | 'l' | '1'..='4');
+        text.split("Ordeal")
+            .skip(1)
+            .any(|tail| match tail.strip_prefix("Call") {
+                Some(suffix) => suffix.starts_with(mark),
+                None => tail.trim_start_matches(mark).starts_with("Call"),
+            })
+    };
+    let relaxed: String = rows
         .iter()
-        .filter(|r| r.ocr_confidence >= 0.90)
-        .map(|r| canonical(&r.text))
+        .filter(|r| r.ocr_confidence >= 0.50)
+        // Preserve a misread I before canonical() removes punctuation.
+        .map(|r| canonical(&r.text.replace('|', "I")))
         .collect();
-    words.contains("OrdealCall") && !words.contains("OrdealCallI")
+    if numbered(&high_conf) || numbered(&relaxed) {
+        return false;
+    }
+
+    // A faint title can rule out the world page, never confirm arrival.
+    ![
+        "虚数罗针",
+        "平面之月",
+        "不可逆废弃孔",
+        "伊底",
+        "新灵长后继战",
+        "原型肇始",
+        "人类裁决法庭",
+        "三位一体",
+        "梅塔特洛尼俄斯",
+        "奏章",
+    ]
+    .iter()
+    .any(|title| high_conf.contains(title) || relaxed.contains(title))
 }
 
 /// Resolve a unique `(x, y)` coordinate for a recognized spot name on a map.

@@ -491,6 +491,206 @@ fn oc2_target() -> ChapterMap {
 }
 
 #[test]
+fn ordeal_oc1_drawer_arrives_or_exits_with_noisy_or_missing_numeral() {
+    let oc1 = ChapterMap {
+        war: "奏章Ⅰ".into(),
+        long_name: "奏章Ⅰ 虚数罗针内界 平面之月".into(),
+        ..target_map()
+    };
+    let oc2 = oc2_target();
+    let headers = [(oc1.war.clone(), oc1.long_name.clone())];
+    // Feishu #64 / #65, primary header crop with the quest drawer open.
+    let mut view = observation("", "关闭", &[], false);
+    view.header = [
+        ("虚数罗针内界", 0.9983),
+        ("平面", 1.0),
+        ("之月", 0.9994),
+        ("Ordeal", 0.9999),
+        ("Call", 1.0),
+        ("1I", 0.71),
+    ]
+    .into_iter()
+    .map(|(text, ocr_confidence)| OcrFragment {
+        ocr_confidence,
+        ..fragment(text)
+    })
+    .collect();
+    for len in [6, 5] {
+        view.header.truncate(len);
+        view.buttons = vec![fragment("关闭")];
+        assert!(!world_header(&view.header));
+        assert!(matches!(
+            ChapterRoute::default().next_typed(&view, &oc1, &headers),
+            Ok(RouteAction::Arrived)
+        ));
+        let mut route = ChapterRoute::default();
+        for label in ["关闭", "返回"] {
+            view.buttons = vec![fragment(label)];
+            view.buttons[0].region.x = 0.01;
+            assert!(matches!(
+                route.next_typed(&view, &oc2, &headers),
+                Ok(RouteAction::Tap(p)) if p.x < 0.15
+            ));
+        }
+    }
+}
+
+#[test]
+fn ordeal_weak_oc1_title_vetoes_world_without_confirming_arrival() {
+    let mut view = observation("", "关闭", &[], false);
+    view.buttons[0].region.x = 0.01;
+    view.header = [
+        ("虚数罗针内界", 0.89),
+        ("平面", 1.00),
+        ("之月", 0.89),
+        ("Ordeal", 0.9999),
+        ("Call", 1.00),
+    ]
+    .into_iter()
+    .map(|(text, ocr_confidence)| OcrFragment {
+        ocr_confidence,
+        ..fragment(text)
+    })
+    .collect();
+    let oc1 = (
+        "奏章Ⅰ".to_string(),
+        "奏章Ⅰ 虚数罗针内界 平面之月".to_string(),
+    );
+    assert!(!chapter_matches(&view.header, &oc1.0, &oc1.1));
+    assert!(!world_header(&view.header));
+    assert!(matches!(
+        ChapterRoute::default().next_typed(&view, &oc2_target(), &[oc1]),
+        Ok(RouteAction::Tap(p)) if Some(p) == unique_label(&view.buttons, "关闭")
+    ));
+}
+
+#[test]
+fn ordeal_split_titles_veto_world_at_relaxed_confidence_without_a_numeral() {
+    let scored = |text: &str, ocr_confidence| OcrFragment {
+        ocr_confidence,
+        ..fragment(text)
+    };
+    for (left, right) in [
+        ("虚数", "罗针"),
+        ("平面", "之月"),
+        ("不可逆", "废弃孔"),
+        ("伊", "底"),
+        ("新灵长", "后继战"),
+        ("原型", "肇始"),
+        ("人类裁决", "法庭"),
+        ("三位", "一体"),
+        ("梅塔特", "洛尼俄斯"),
+        ("奏", "章"),
+    ] {
+        for (a, b) in [(0.50, 0.89), (0.99, 0.50), (0.89, 1.0)] {
+            assert!(
+                !world_header(&[scored(left, a), scored(right, b), fragment("Ordeal Call")]),
+                "{left} ({a}) {right} ({b})"
+            );
+        }
+    }
+    // A weak intervening fragment must not hide a title in the high-confidence read.
+    assert!(!world_header(&[
+        fragment("平面"),
+        scored("X", 0.55),
+        fragment("之月"),
+        fragment("Ordeal Call"),
+    ]));
+    assert!(world_header(&[
+        scored("平面之月", 0.49),
+        fragment("Ordeal Call")
+    ]));
+    for name in ["白纸化地球", "日本", "南美", "北美", "欧亚", "南极"] {
+        assert!(
+            world_header(&[fragment(name), fragment("Ordeal Call")]),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn ordeal_catalog_match_takes_priority_even_with_only_a_clipped_chapter_suffix() {
+    let oc4 = target_map();
+    let headers = [(oc4.war.clone(), oc4.long_name.clone())];
+    // Only the six-character catalog suffix survives, without the full title or numeral.
+    let view = observation("塔特洛尼俄斯 Ordeal Call", "关闭", &[], false);
+    assert!(matches!(
+        ChapterRoute::default().next_typed(&view, &oc4, &[]),
+        Ok(RouteAction::Arrived)
+    ));
+    assert!(matches!(
+        ChapterRoute::default().next_typed(&view, &oc2_target(), &headers),
+        Ok(RouteAction::Tap(_))
+    ));
+}
+
+#[test]
+fn ordeal_world_rejects_numbered_or_titled_chapters_independently() {
+    for mark in [
+        "1I", "I", "II", "III", "IV", "V", "1", "2", "3", "4", "Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "l", "|",
+    ] {
+        let mut noisy = fragment(mark);
+        noisy.ocr_confidence = 0.50;
+        assert!(
+            !world_header(&[fragment("Ordeal Call"), noisy.clone()]),
+            "{mark}"
+        );
+        assert!(
+            !world_header(&[fragment("Ordeal"), noisy, fragment("Call")]),
+            "{mark}"
+        );
+        assert!(
+            !world_header(&[fragment(&format!("Ordeal Call{mark}"))]),
+            "{mark}"
+        );
+    }
+    for title in [
+        "虚数罗针",
+        "平面之月",
+        "不可逆废弃孔",
+        "伊底",
+        "新灵长后继战",
+        "原型肇始",
+        "人类裁决法庭",
+        "三位一体",
+        "梅塔特洛尼俄斯",
+        "奏章",
+    ] {
+        assert!(
+            !world_header(&[fragment(title), fragment("Ordeal Call")]),
+            "{title}"
+        );
+    }
+    let mut weak_call = fragment("Call");
+    weak_call.ocr_confidence = 0.89;
+    assert!(!world_header(&[fragment("Ordeal"), weak_call]));
+}
+
+#[test]
+fn ordeal_named_region_and_globe_keep_separate_click_guards() {
+    let map = oc2_target();
+    let mut route = ChapterRoute::default();
+    for (name, button, banner, back) in [
+        ("南美", "返回", "平面之月", true),
+        ("白纸化地球", "管理室", "不可逆废弃孔", false),
+        ("日本", "返回", "不可逆废弃孔", false),
+    ] {
+        let mut view = observation(name, button, &[banner], false);
+        view.header.push(fragment("Ordeal Call"));
+        view.buttons[0].region.x = 0.01;
+        assert!(world_header(&view.header));
+        assert!(matches!(
+            route.next_typed(&view, &map, &[]),
+            Ok(RouteAction::Tap(p)) if (p.x < 0.15) == back
+        ));
+        assert!(matches!(
+            route.next_typed(&view, &map, &[]),
+            Ok(RouteAction::Wait)
+        ));
+    }
+}
+
+#[test]
 fn ordeal_region_back_to_globe_immediately_opens_oc2_and_reaches_map() {
     let map = oc2_target();
     let mut route = ChapterRoute::default();

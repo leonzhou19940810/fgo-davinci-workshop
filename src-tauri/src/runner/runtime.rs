@@ -99,7 +99,14 @@ impl Runner {
 
     /// Record the first result before handling a timeout, cancellation or tap error.
     pub(crate) fn detect_run_screen(&mut self) -> Result<Screen, crate::screen::CvError> {
-        let screen = self.observations().screen()?;
+        let screen = match self.observations().screen() {
+            Ok(screen) => screen,
+            Err(err) => {
+                // Retry loops may keep the previous screen for navigation only.
+                self.touch.clear_observation();
+                return Err(err);
+            }
+        };
         self.touch.observe(screen);
         if self.resume_pending() && screen != Screen::Battle {
             return Err(crate::screen::CvError::Other(checkpoint::UNPROVEN.into()));

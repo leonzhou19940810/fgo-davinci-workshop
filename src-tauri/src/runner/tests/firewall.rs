@@ -27,15 +27,22 @@ impl TouchBackend for Counter {
     }
 }
 
-struct Words(&'static str);
-impl ObservationPort for Words {
+enum DialogFrame {
+    Words(&'static str),
+    LiveWords(&'static str, Box<dyn FnMut() -> Reading<Screen> + Send>),
+}
+use DialogFrame::{LiveWords, Words};
+
+impl ObservationPort for DialogFrame {
     fn ocr(&mut self, area: NormRect) -> Reading<OcrRegionResult> {
-        if self.0 == "unavailable" {
+        let text = match *self {
+            Words(text) | LiveWords(text, _) => text,
+        };
+        if text == "unavailable" {
             return Err(CvError::Other("offline".into()));
         }
         Ok(OcrRegionResult {
-            fragments: self
-                .0
+            fragments: text
                 .split('|')
                 .map(|s| OcrFragment {
                     text: s.into(),
@@ -43,11 +50,14 @@ impl ObservationPort for Words {
                     ocr_confidence: 0.99,
                 })
                 .collect(),
-            full_text: self.0.into(),
+            full_text: text.into(),
         })
     }
     fn screen(&mut self) -> Reading<Screen> {
-        Ok(Screen::Unknown)
+        match self {
+            Words(_) => Ok(Screen::Unknown),
+            LiveWords(_, read_screen) => read_screen(),
+        }
     }
     fn battle_frame(&mut self, _: &[Point]) -> Reading<checkpoint::BattleFrame> {
         unreachable!()
@@ -99,6 +109,190 @@ fn guard(protected: bool) -> (ClickFirewall, Arc<AtomicUsize>) {
         ),
         count,
     )
+}
+
+fn tap_with_dialog(
+    last: Option<Screen>,
+    live: Option<Screen>,
+    text: &'static str,
+) -> Result<(), String> {
+    let (mut firewall, calls) = guard(false);
+    if let Some(screen) = last {
+        firewall.observe(screen);
+    }
+    let mut frame = LiveWords(
+        text,
+        Box::new(move || live.ok_or_else(|| CvError::Other("screen unavailable".into()))),
+    );
+    let result = firewall.dispatch(
+        &mut frame,
+        &AtomicBool::new(false),
+        Gesture::Tap(Point::new(0.56, 0.32)),
+        Intent::Ordinary,
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), usize::from(result.is_ok()));
+    result.map(|_| ())
+}
+
+#[test]
+fn firewall_allows_defeat_words_in_names_only_on_confirmed_support_and_results() {
+    use Screen::*;
+    let screens = [
+        SupportSelect,
+        BattleResultBond,
+        BattleResultExp,
+        BattleResultLoot,
+        BattleResultFriendRequest,
+        BattleResultContinue,
+    ];
+    for last in screens {
+        for live in screens {
+            for name in ["败北女主", "从不败北", "全灭", "战败", "战斗失败"] {
+                assert_eq!(
+                    tap_with_dialog(Some(last), Some(live), name),
+                    Ok(()),
+                    "{last} → {live}: {name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn firewall_bare_defeat_words_still_stop_on_unconfirmed_or_unsafe_screens() {
+    use Screen::*;
+    for other in [
+        None,
+        Some(Unknown),
+        Some(Battle),
+        Some(Attack),
+        Some(TeamConfirm),
+        Some(TeamChange),
+        Some(InterludeList),
+        Some(InterludeMap),
+        Some(InterludeStory),
+        Some(InterludeCompletion),
+        Some(RankUpQuest),
+        Some(ServantSelect),
+        Some(OwnedGrandCePopup),
+    ] {
+        for (last, live) in [
+            (Some(SupportSelect), other),
+            (other, Some(SupportSelect)),
+            (other, other),
+        ] {
+            for word in ["败北", "战斗失败", "全灭", "战败"] {
+                assert_eq!(
+                    tap_with_dialog(last, live, word),
+                    Err("检测到战败画面，已暂停点击".into()),
+                    "{last:?} → {live:?}: {word}"
+                );
+            }
+        }
+    }
+    assert!(tap_with_dialog(Some(APRecovery), Some(SupportSelect), "败北").is_err());
+    assert!(tap_with_dialog(Some(SupportSelect), Some(APRecovery), "败北").is_err());
+}
+
+#[test]
+fn firewall_failed_runner_poll_invalidates_the_previous_support_or_result_screen() {
+    for (screen, point) in [
+        (Screen::BattleResultContinue, BATTLE_RESULT_CONTINUE_STOP),
+        (Screen::SupportSelect, Point::new(0.56, 0.32)),
+    ] {
+        let mut polls = [Ok(screen), Err(CvError::Other("poll failed".into()))].into_iter();
+        // After the failed poll, even a live recheck would see an eligible page.
+        let frame = LiveWords("败北", Box::new(move || polls.next().unwrap_or(Ok(screen))));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let mut runner = Runner::offline(
+            serde_json::from_value(minimal_run_config_json()).unwrap(),
+            vec![],
+            &run,
+            Arc::new(clock::VirtualClock::default()),
+            Box::new(frame),
+            Box::new(Counter(calls.clone())),
+        );
+        assert_eq!(runner.detect_run_screen().unwrap(), screen);
+        assert!(matches!(
+            runner.detect_run_screen(),
+            Err(CvError::Other(message)) if message == "poll failed"
+        ));
+        assert_eq!(
+            runner.try_tap_at(point),
+            Err("检测到战败画面，已暂停点击".into()),
+            "{screen}"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // A later successful poll restores eligibility for a fresh check.
+        assert_eq!(runner.detect_run_screen().unwrap(), screen);
+        runner.try_tap_at(point).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn firewall_resource_and_continue_text_blocks_even_without_a_retreat_button() {
+    for screen in [Screen::SupportSelect, Screen::BattleResultContinue] {
+        for text in [
+            "败北|是否使用3划令咒或1个圣晶石续关？",
+            "3划令咒|续关",
+            "1个圣晶石|续关",
+        ] {
+            assert_eq!(
+                tap_with_dialog(Some(screen), Some(screen), text),
+                Err("检测到续关或资源消耗确认，已阻止误触".into()),
+                "{screen}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn firewall_cancellation_during_live_screen_check_sends_no_touch() {
+    let (mut firewall, calls) = guard(false);
+    firewall.observe(Screen::SupportSelect);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    let mut frame = LiveWords(
+        "败北",
+        Box::new(move || {
+            stop.store(true, Ordering::Release);
+            Ok(Screen::SupportSelect)
+        }),
+    );
+    assert_eq!(
+        firewall.dispatch(
+            &mut frame,
+            &cancel,
+            Gesture::Tap(Point::new(0.56, 0.32)),
+            Intent::Ordinary,
+        ),
+        Err("操作已取消".into())
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn firewall_confirmed_support_and_results_never_exempt_recovery_or_revive_prompts() {
+    for screen in [Screen::SupportSelect, Screen::BattleResultFriendRequest] {
+        for text in [
+            "使用圣晶石|继续战斗",
+            "使用令咒",
+            "行动力回复",
+            "是否续关",
+            "是否继续战斗",
+            "败北女主|使用圣晶石",
+            "全灭|行动力回复",
+            "战败|是否续关",
+        ] {
+            assert!(
+                tap_with_dialog(Some(screen), Some(screen), text).is_err(),
+                "{screen}: {text}"
+            );
+        }
+    }
 }
 
 #[test]

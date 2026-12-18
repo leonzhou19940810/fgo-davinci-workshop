@@ -264,14 +264,22 @@ impl ChapterRoute {
         map: &ChapterMap,
         headers: &[(String, String)],
     ) -> Result<RouteAction, NavError> {
-        let world = world_header(&view.header);
+        let in_target_chapter = !view.terminal
+            && (chapter_matches(&view.header, &map.war, &map.long_name)
+                || view.map_spots_confirmed);
+        let in_other_chapter = !view.terminal
+            && headers
+                .iter()
+                .any(|(war, full)| chapter_matches(&view.header, war, full));
+        let world =
+            !view.terminal && !in_target_chapter && !in_other_chapter && world_header(&view.header);
         let archive = archive_number(&view.header).or_else(|| {
             is_main_interlude_archive(&view.header, &view.buttons, &view.banners, view.terminal)
                 .then_some(ARCHIVE_MAIN_INTERLUDE)
         });
         let page = if view.terminal {
             "terminal".into()
-        } else if view.map_spots_confirmed {
+        } else if in_target_chapter {
             format!("chapter-map:{}", canonical(&map.long_name))
         } else if world {
             match (
@@ -334,10 +342,7 @@ impl ChapterRoute {
             return Ok(RouteAction::Wait);
         }
         self.missing_menu = 0;
-        if !view.terminal
-            && (chapter_matches(&view.header, &map.war, &map.long_name)
-                || view.map_spots_confirmed)
-        {
+        if in_target_chapter {
             let has_top_left_control = unique_label(&view.buttons, "关闭").is_some()
                 || unique_label(&view.buttons, "返回").is_some()
                 || unique_label(&view.buttons, "管理室").is_some();
@@ -560,7 +565,6 @@ impl ChapterRoute {
         // Any non-terminal menu screen with the fixed top-left 关闭 / 返回 / 管理室
         // control (chapter map, spot list, Chaldea Gate, Grand Duel list, etc.)
         // safely steps one layer back toward Terminal without manual intervention.
-        let _ = headers;
         if let Some(back) = unique_label(&view.buttons, "关闭")
             .or_else(|| unique_label(&view.buttons, "返回"))
             .or_else(|| unique_label(&view.buttons, "管理室"))

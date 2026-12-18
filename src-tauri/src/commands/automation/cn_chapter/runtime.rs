@@ -398,11 +398,12 @@ impl ChapterNavigation<'_> {
                         .or_else(|| unique_label(&buttons, "管理室"))
                         .is_some()
                         && unique_label(&buttons, "关闭").is_none();
+                    let target_chapter = chapter_matches(&header, &map.war, &map.long_name);
                     let other_chapter = other_chapter_visible(&header, map, catalog);
                     let map_spots = if !terminal
                         && menu
                         && on_map_buttons
-                        && !chapter_matches(&header, &map.war, &map.long_name)
+                        && !target_chapter
                         && !other_chapter
                         && archive_number(&header).is_none()
                     {
@@ -416,7 +417,7 @@ impl ChapterNavigation<'_> {
                     let map_spots_confirmed = identity == MapIdentity::Confirmed;
                     let banners = if !map_spots_confirmed
                         && (terminal
-                            || world_header(&header)
+                            || (!target_chapter && !other_chapter && world_header(&header))
                             || archive_number(&header).is_some()
                             || (menu
                                 && unique_label(&buttons, "关闭").is_some()
