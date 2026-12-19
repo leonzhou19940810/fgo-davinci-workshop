@@ -3,6 +3,75 @@ import ast
 import re
 from pathlib import Path
 
+import pytest
+
+
+@pytest.mark.parametrize("action,options", [
+    ("read_cn_free_quest", {"titleRegion": {"y": .2, "h": .03}}),
+    ("read_cn_story_list", {}),
+    ("ocr_region", {}),  # digit reread and ordinary firewall
+    ("ocr_region", {"minScore": 0.0}),  # resource dialog
+    ("ocr_region", {"completeActivityTitles": True}),
+])
+def test_safety_timeout_recycles_without_reusing_stale_frame(monkeypatch, action, options):
+    from types import SimpleNamespace
+    import numpy as np
+    from mash_cv import cv, ocr_client
+
+    attempts, closed = [], []
+
+    class Worker:
+        def __init__(self, generation):
+            self.generation = generation
+            self.process = SimpleNamespace(pid=generation)
+
+        def request(self, header, parts, timeout, *, deadline):
+            if header["action"] != "ping":
+                attempts.append(self.generation)
+                if self.generation == 1:
+                    raise TimeoutError("OCR worker did not answer within 22s")
+            return {"ok": True, "result": []}
+
+        def close(self, *, deadline):
+            closed.append(self.generation)
+
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    frame[:, 1200:1220] = 255
+    client = ocr_client.OcrWorkerClient("CN", idle_timeout_seconds=0)
+    monkeypatch.setattr(ocr_client, "_WorkerProcess", Worker)
+    monkeypatch.setattr(cv, "_load_frame", lambda _: (frame, None))
+    monkeypatch.setattr(cv, "_get_ocr", lambda: client)
+    with pytest.raises(TimeoutError, match="within 22s"):
+        cv._dispatch_command(action, options)
+    assert attempts == closed == [1]
+    # A separate command can read a new frame.
+    assert client(frame)[0] == []
+    client.close()
+
+
+def test_chapter_map_timeout_does_not_return_empty_success_or_relax_cost_checks(monkeypatch):
+    import numpy as np
+    from mash_cv import cv
+    from mash_cv.ocr_client import OcrWorkerClient
+
+    frame = np.zeros((130, 1018, 3), np.uint8)
+    frame[0, 0] = 1
+    client = OcrWorkerClient("CN", idle_timeout_seconds=0)
+    calls = []
+
+    def fail(action, images, **options):
+        calls.append((action, options["chapter_map"], options["text_score"]))
+        raise RuntimeError("OCR worker failed after retry: OCR worker did not answer within 22s")
+
+    monkeypatch.setattr(client, "_request", fail)
+    monkeypatch.setattr(cv, "_load_frame", lambda _: (frame, None))
+    monkeypatch.setattr(cv, "_get_ocr", lambda: client)
+    for options in ({"chapterMap": True}, {}, {"minScore": 0.0}, {"completeActivityTitles": True}):
+        with pytest.raises(RuntimeError, match="OCR worker did not answer"):
+            cv._dispatch_command("ocr_region", options)
+    assert calls == [("detect", True, None), ("detect", False, None),
+                     ("detect", False, 0.0), ("detect", False, None)]
+
 
 def test_ocr_reachable_handlers_share_worker_and_transport_budgets():
     root = Path(__file__).resolve().parents[3]

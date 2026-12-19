@@ -15,6 +15,10 @@ from mash_cv.ocr_protocol import OcrProtocolError, read_message, write_message
 # roughly 14% more CPU time. Beyond that the gain shrinks while the game
 # emulator, which often shares the machine, loses more CPU.
 OCR_INTRA_OP_THREADS = min(2, os.cpu_count() or 1)
+# RapidOCR 3.10 normally expands the short side to 736 *after* global
+# resizing. A 1018x130 chapter title then costs a 5760x736 detector pass.
+# At 1088 the Tunguska map also retains its small 下一个 label.
+MAP_RETRY_DET_MAX_SIDE = 1088
 
 
 def _models_dir() -> Optional[str]:
@@ -85,16 +89,28 @@ class RapidOcrEngine:
         image: np.ndarray,
         *,
         text_score: Optional[float] = None,
+        compact_map: bool = False,
     ) -> list[list]:
         if text_score is not None:
-            effective_score = max(0.0, min(1.0, float(text_score)))
+            text_score = max(0.0, min(1.0, float(text_score)))
             self._text_score_overridden = True
-            result = self._engine(image, text_score=effective_score)
         elif self._text_score_overridden:
             self._text_score_overridden = False
-            result = self._engine(image, text_score=self._default_text_score)
+            text_score = self._default_text_score
+        kwargs = {} if text_score is None else {"text_score": text_score}
+        if compact_map:
+            # Only change DBNet's input. RapidOCR maps boxes back to the
+            # original crop before classification and recognition. The worker
+            # serves one request at a time and may next be asked to verify AP.
+            detector = self._engine._load_det_model()
+            previous = detector.limit_type, detector.limit_side_len
+            try:
+                detector.limit_type, detector.limit_side_len = "max", MAP_RETRY_DET_MAX_SIDE
+                result = self._engine(image, **kwargs)
+            finally:
+                detector.limit_type, detector.limit_side_len = previous
         else:
-            result = self._engine(image)
+            result = self._engine(image, **kwargs)
         if result.boxes is None or result.txts is None:
             return []
         return [
@@ -171,7 +187,9 @@ def serve(
                 if len(images) != 1:
                     raise OcrProtocolError("detect expects exactly one image")
                 raw_text_score = request.get("textScore")
-                if raw_text_score is None:
+                if raw_text_score is None and request.get("compactMap") is True:
+                    result = engine.detect(images[0], compact_map=True)
+                elif raw_text_score is None:
                     result = engine.detect(images[0])
                 else:
                     result = engine.detect(images[0], text_score=float(raw_text_score))

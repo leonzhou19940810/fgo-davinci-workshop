@@ -17,6 +17,32 @@ from .cv_test_support import (
 
 
 class TestOcrRegion:
+    def test_chapter_map_opt_in_keeps_original_crop_coordinates(self, monkeypatch):
+        from mash_cv import cv
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        frame[200, 200] = 255
+        calls = []
+
+        class Worker:
+            def detect(self, crop, *, chapter_map):
+                calls.append((crop.shape, chapter_map))
+                return [([[0, 0], [1280, 0], [1280, 633], [0, 633]], "炎之馆", .99)], 0
+
+            def __call__(self, crop, *, text_score=None):
+                calls.append((crop.shape, text_score))
+                return [], 0
+
+        monkeypatch.setattr(cv, "_get_ocr", Worker)
+        monkeypatch.setattr(cv, "_load_frame", lambda _: (frame, None))
+        region = {"x": .025, "y": .115, "w": .95, "h": .835}
+        cmd = {"region": region, "chapterMap": True}
+        result = cv._handle_ocr_region(cmd)
+        assert result["fullText"] == "炎之馆"
+        assert result["fragments"][0]["region"] == pytest.approx(region, abs=.001)
+        cv._handle_ocr_region({"region": region})
+        cv._handle_ocr_region({**cmd, "minScore": 0.0})
+        assert calls == [((633, 1280, 3), flag) for flag in (True, None, 0.0)]
+
     def test_returns_fragments_and_joined_text(self, monkeypatch):
         img = _make_bgr_image(200, 100, bgr=(255, 255, 255))
 

@@ -30,6 +30,9 @@ OCR_WORKER_IDLE_TIMEOUT_SECONDS = 180.0
 OCR_WORKER_TOTAL_BUDGET_SECONDS = 50.0
 OCR_WORKER_PING_TIMEOUT_SECONDS = 10.0
 OCR_WORKER_REQUEST_TIMEOUT_SECONDS = 22.0
+# Leave room to kill a stuck worker and reap its pipes before the RPC deadline.
+_CLEANUP_RESERVE = 0.15
+_RETURN_RESERVE = 0.03
 
 _command_budget_state = threading.local()
 
@@ -40,15 +43,23 @@ def ocr_command_budget(seconds: float = OCR_WORKER_TOTAL_BUDGET_SECONDS) -> Iter
     prev = getattr(_command_budget_state, "deadline", None)
     prev_start = getattr(_command_budget_state, "start", None)
     start = time.monotonic()
-    new_deadline = start + max(0.5, float(seconds))
+    new_deadline = start + max(0.0, float(seconds))
     effective = min(prev, new_deadline) if prev is not None else new_deadline
     _command_budget_state.deadline = effective
     _command_budget_state.start = prev_start if effective == prev else start
+    if prev is None:
+        _command_budget_state.timeout = None
     try:
         yield effective
+        # A domain reader may catch a failed digit crop and continue scanning
+        # other rows. No result from that expired safety snapshot can authorize input.
+        if _command_budget_state.timeout is not None:
+            raise TimeoutError(_command_budget_state.timeout)
     finally:
         _command_budget_state.deadline = prev
         _command_budget_state.start = prev_start
+        if prev is None:
+            _command_budget_state.timeout = None
 
 
 def _active_command_deadline() -> Optional[float]:
@@ -96,6 +107,8 @@ def _prepare_images(images: list[np.ndarray]) -> _PreparedImages:
 
 
 class _WorkerProcess:
+    _pending = False
+
     def __init__(self, generation: int) -> None:
         env = os.environ.copy()
         env["MASH_CV_PROCESS_MODE"] = "ocr-worker"
@@ -139,13 +152,43 @@ class _WorkerProcess:
         header: dict,
         payload_parts: list[memoryview],
         timeout: float,
+        *,
+        deadline: Optional[float] = None,
     ) -> dict:
+        expires = time.monotonic() + timeout
+        if deadline is not None:
+            expires = min(expires, deadline - _CLEANUP_RESERVE)
         if self.process.poll() is not None:
             raise RuntimeError(f"OCR worker exited with code {self.process.returncode}")
         assert self.process.stdin is not None
-        write_message(self.process.stdin, header, payload_parts)
+        # A synchronous write can block indefinitely on a full Windows pipe.
+        # Never send quit behind a partial frame. Killing the child unblocks
+        # its writer, which owns only this request's payload and pipe.
+        written: queue.Queue[Optional[Exception]] = queue.Queue()
+
+        def send() -> None:
+            try:
+                write_message(self.process.stdin, header, payload_parts)
+            except Exception as error:
+                written.put(error)
+            else:
+                written.put(None)
+
+        def remaining() -> float:
+            left = expires - time.monotonic()
+            if left <= 0:
+                raise queue.Empty
+            return left
+
+        self._pending = True
         try:
-            response = self.responses.get(timeout=timeout)
+            remaining()
+            threading.Thread(target=send, daemon=True).start()
+            failure = written.get(timeout=remaining())
+            if failure is not None:
+                raise failure
+            response = self.responses.get(timeout=remaining())
+            remaining()  # A queued reply can be consumed after the deadline.
         except queue.Empty:
             # queue.Empty has no message, which left the reported error blank.
             raise TimeoutError(f"OCR worker did not answer within {timeout:g}s") from None
@@ -159,24 +202,32 @@ class _WorkerProcess:
                 f"OCR worker response id mismatch: expected {header.get('id')}, "
                 f"got {response_header.get('id')}"
             )
+        self._pending = False
         return response_header
 
-    def close(self) -> None:
-        if self.process.poll() is None:
+    def close(self, *, deadline: Optional[float] = None) -> None:
+        if deadline is None:
+            deadline = time.monotonic() + 3.0
+        if (not self._pending and self.process.poll() is None
+                and time.monotonic() < deadline - _CLEANUP_RESERVE):
             try:
-                self.request({"id": 0, "action": "quit"}, [], 1.0)
+                self.request({"id": 0, "action": "quit"}, [], 1.0, deadline=deadline)
             except Exception:  # noqa: BLE001 - termination below is authoritative
                 pass
         if self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=1.0)
-        for pipe in (self.process.stdin, self.process.stdout, self.process.stderr):
-            if pipe is not None:
-                pipe.close()
+            self.process.kill()
+
+        def reap() -> None:
+            self.process.wait()
+            for pipe in (self.process.stdin, self.process.stdout, self.process.stderr):
+                if pipe is not None:
+                    pipe.close()
+
+        # Process exit and closing a pipe with an outstanding write can both
+        # block. Let the reaper finish independently if the budget runs out.
+        reaper = threading.Thread(target=reap, daemon=True)
+        reaper.start()
+        reaper.join(min(1.0, max(0.0, deadline - time.monotonic() - _RETURN_RESERVE)))
 
 
 class OcrWorkerClient:
@@ -235,7 +286,7 @@ class OcrWorkerClient:
         if worker is not None:
             worker.close()
 
-    def _spawn(self, *, ping_timeout: float = OCR_WORKER_PING_TIMEOUT_SECONDS) -> _WorkerProcess:
+    def _spawn(self, *, deadline: float, ping_timeout: float) -> _WorkerProcess:
         self._generation += 1
         worker = _WorkerProcess(self._generation)
         try:
@@ -243,11 +294,12 @@ class OcrWorkerClient:
                 {"id": 0, "action": "ping"},
                 [],
                 ping_timeout,
+                deadline=deadline,
             )
             if not response.get("ok"):
                 raise RuntimeError(str(response.get("error", "OCR worker ping failed")))
         except Exception:
-            worker.close()
+            worker.close(deadline=deadline)
             raise
         self._worker = worker
         self._request_count = 0
@@ -264,15 +316,16 @@ class OcrWorkerClient:
     def _ensure_worker(
         self,
         *,
-        ping_timeout: float = OCR_WORKER_PING_TIMEOUT_SECONDS,
+        deadline: float,
+        ping_timeout: float,
     ) -> _WorkerProcess:
         if self._worker is not None and (
             self._request_count >= OCR_WORKER_MAX_REQUESTS
             or self._detect_request_count >= OCR_WORKER_MAX_DETECT_REQUESTS
             or time.monotonic() - self._started_at >= OCR_WORKER_MAX_LIFETIME_SECONDS
         ):
-            self.close("limit")
-        return self._worker or self._spawn(ping_timeout=ping_timeout)
+            self.close("limit", deadline=deadline)
+        return self._worker or self._spawn(deadline=deadline, ping_timeout=ping_timeout)
 
     def _detect_weight(self, images: list[np.ndarray]) -> float:
         pixels = sum(int(img.shape[0]) * int(img.shape[1]) for img in images if img.ndim >= 2)
@@ -288,8 +341,12 @@ class OcrWorkerClient:
         *,
         recycle_after: bool = False,
         text_score: Optional[float] = None,
+        chapter_map: bool = False,
     ) -> dict:
-        prepared = _prepare_images(images)
+        if getattr(_command_budget_state, "timeout", None) is not None:
+            raise TimeoutError(_command_budget_state.timeout)
+        retry_on_timeout = chapter_map and action == "detect" and text_score is None
+        compact_map_retry = False
         last_error: Optional[BaseException] = None
         started = time.monotonic()
         local_deadline = started + OCR_WORKER_TOTAL_BUDGET_SECONDS
@@ -301,6 +358,8 @@ class OcrWorkerClient:
         )
         if active_deadline == deadline:
             started = _command_budget_state.start
+        prepared = _prepare_images(images)
+        io_deadline = deadline - _CLEANUP_RESERVE
 
         def budget_error() -> str:
             return (f"OCR worker exhausted {deadline - started:g}s total budget "
@@ -312,10 +371,8 @@ class OcrWorkerClient:
         try:
             for attempt in range(2):
                 remaining = deadline - time.monotonic()
-                if remaining <= (1.0 if attempt > 0 else 0.25):
-                    if last_error is None:
-                        last_error = TimeoutError(budget_error())
-                    break
+                if remaining <= _CLEANUP_RESERVE:
+                    raise TimeoutError(budget_error())
                 ping_timeout = min(
                     OCR_WORKER_PING_TIMEOUT_SECONDS,
                     max(0.5, remaining * 0.35),
@@ -330,41 +387,62 @@ class OcrWorkerClient:
                 }
                 if text_score is not None:
                     header["textScore"] = max(0.0, min(1.0, float(text_score)))
+                if compact_map_retry:
+                    header["compactMap"] = True
                 try:
-                    worker = self._ensure_worker(ping_timeout=ping_timeout)
-                    remaining_for_req = deadline - time.monotonic()
-                    if remaining_for_req <= 0.25:
+                    worker = self._ensure_worker(deadline=deadline, ping_timeout=ping_timeout)
+                    remaining_for_req = io_deadline - time.monotonic()
+                    if remaining_for_req <= 0:
                         raise TimeoutError(budget_error())
                     req_timeout = min(
                         OCR_WORKER_REQUEST_TIMEOUT_SECONDS,
                         remaining_for_req,
                     )
-                    response = worker.request(
-                        header,
-                        prepared.payload_parts,
-                        req_timeout,
-                    )
+                    try:
+                        response = worker.request(
+                            header, prepared.payload_parts, req_timeout, deadline=deadline,
+                        )
+                        if time.monotonic() >= io_deadline:
+                            raise TimeoutError(budget_error())
+                    except TimeoutError:
+                        # Ping only checks IPC. The first request includes lazy model loading.
+                        print(
+                            f"[mash-cv-ocr] timeout action={action} attempt={attempt + 1} "
+                            f"shape={images[0].shape if images else None} count={len(images)} "
+                            f"chapter_map={chapter_map} compact={compact_map_retry} "
+                            f"wait={req_timeout:g}s", file=sys.stderr, flush=True,
+                        )
+                        compact_map_retry = retry_on_timeout
+                        raise
                     if not response.get("ok"):
                         raise RuntimeError(str(response.get("error", "OCR worker request failed")))
                     self._request_count += 1
                     if action == "detect":
                         self._detect_request_count += self._detect_weight(images)
                     if recycle_after:
-                        self.close("large-detect")
+                        self.close("large-detect", deadline=deadline)
                     elif self._request_count >= OCR_WORKER_MAX_REQUESTS:
-                        self.close("request-limit")
+                        self.close("request-limit", deadline=deadline)
                     elif self._detect_request_count >= OCR_WORKER_MAX_DETECT_REQUESTS:
-                        self.close("detect-limit")
+                        self.close("detect-limit", deadline=deadline)
                     elif time.monotonic() - self._started_at >= OCR_WORKER_MAX_LIFETIME_SECONDS:
-                        self.close("lifetime-limit")
+                        self.close("lifetime-limit", deadline=deadline)
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(budget_error())
                     return response
-                except Exception as exc:  # noqa: BLE001 - retry once with a fresh worker
+                except Exception as exc:  # noqa: BLE001 - recycle before retry or propagation
                     last_error = exc
-                    self.close(f"request-failed-attempt-{attempt + 1}")
+                    self.close(f"request-failed-attempt-{attempt + 1}", deadline=deadline)
+                    if time.monotonic() >= io_deadline:
+                        raise TimeoutError(budget_error()) from exc
+                    if isinstance(exc, TimeoutError) and (not retry_on_timeout or attempt == 1):
+                        raise
             detail = str(last_error) or type(last_error).__name__
-            if isinstance(last_error, TimeoutError) and deadline - time.monotonic() <= 1.0:
-                detail = budget_error()
             raise RuntimeError(f"OCR worker failed after retry: {detail}") from last_error
+        except TimeoutError as exc:
+            if active_deadline is not None:
+                _command_budget_state.timeout = str(exc)
+            raise
         finally:
             with self._idle_lock:
                 self._busy = False
@@ -380,12 +458,14 @@ class OcrWorkerClient:
         *,
         recycle_after: bool = False,
         text_score: Optional[float] = None,
+        chapter_map: bool = False,
     ):
         response = self._request(
             "detect",
             [image],
             recycle_after=recycle_after,
             text_score=text_score,
+            chapter_map=chapter_map,
         )
         result = [tuple(item) for item in response.get("result", [])]
         return result, float(response.get("elapsed", 0.0))
@@ -414,8 +494,8 @@ class OcrWorkerClient:
         self._started_at = 0.0
         return worker
 
-    def close(self, reason: str = "requested") -> None:
+    def close(self, reason: str = "requested", *, deadline: Optional[float] = None) -> None:
         with self._idle_lock:
             worker = self._detach_worker_locked(reason)
         if worker is not None:
-            worker.close()
+            worker.close(deadline=deadline if deadline is not None else _active_command_deadline())

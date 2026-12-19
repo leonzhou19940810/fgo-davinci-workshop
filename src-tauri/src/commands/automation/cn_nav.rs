@@ -257,8 +257,55 @@ pub(super) fn observe_with_recovery_checked<T>(
     check_observation: impl Fn(bool) -> Result<(), String>,
     mut read_only: impl FnMut(&mut SidecarClient, &Path, (u32, u32)) -> Result<T, String>,
 ) -> Result<T, String> {
+    observe_capture_with_recovery(
+        app,
+        cv,
+        device,
+        cancel,
+        frame,
+        require_newer,
+        check_observation,
+        |cv, frame, capture, _| {
+            read_only(
+                cv,
+                frame,
+                input_size_for_taps(device.cached_screen_size(), capture.pixels()),
+            )
+        },
+    )
+}
+
+/// Dimensions of the actual frozen image or decoded PNG, before tap mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FrameCapture {
+    Scrcpy((u32, u32)),
+    Adb((u32, u32)),
+}
+
+impl FrameCapture {
+    pub(super) fn pixels(self) -> (u32, u32) {
+        match self {
+            Self::Scrcpy(size) | Self::Adb(size) => size,
+        }
+    }
+}
+
+pub(super) fn observe_capture_with_recovery<T>(
+    app: &crate::ProfileApp,
+    cv: &mut SidecarClient,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    frame: &Path,
+    require_newer: bool,
+    check_observation: impl Fn(bool) -> Result<(), String>,
+    mut read_only: impl FnMut(&mut SidecarClient, &Path, FrameCapture, bool) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut restarting = !cv.is_healthy();
     observe_core(app, cv, device, cancel, check_observation, |cv| {
         cancel.check()?;
+        // observe_core may re-enter here after a failed freeze OR unfreeze,
+        // without returning to the navigation caller's explicit retry loop.
+        let recovered = std::mem::replace(&mut restarting, true);
         if cv.stream_matches_device(device.serial(), device.display_id()) {
             let wait = if require_newer {
                 FRESH_STREAM_CAPTURE_WAIT_SECS
@@ -269,8 +316,7 @@ pub(super) fn observe_with_recovery_checked<T>(
                 Ok(StreamFrameSaveOutcome::Saved { size }) => {
                     let observed = cv.read_frozen(|cv| {
                         cancel.check()?;
-                        let tap_size = input_size_for_taps(device.cached_screen_size(), size);
-                        read_only(cv, frame, tap_size)
+                        read_only(cv, frame, FrameCapture::Scrcpy(size), recovered)
                     });
                     if !cv.is_healthy() {
                         return Err("冻结帧释放失败".into());
@@ -289,11 +335,7 @@ pub(super) fn observe_with_recovery_checked<T>(
         }
         // Don't encode or wait on the same static/dead stream a second time.
         let decoded = capture_adb_frame(device, frame, cancel)?;
-        read_only(
-            cv,
-            frame,
-            input_size_for_taps(device.cached_screen_size(), decoded),
-        )
+        read_only(cv, frame, FrameCapture::Adb(decoded), recovered)
     })
 }
 

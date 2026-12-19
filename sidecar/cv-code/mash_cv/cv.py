@@ -811,6 +811,7 @@ def _ocr_region(
     *,
     scale: float = 1.0,
     min_score: Optional[float] = None,
+    chapter_map: bool = False,
 ) -> dict:
     """Run OCR inside ``region`` and return raw fragments + joined text."""
     h, w = img.shape[:2]
@@ -847,7 +848,12 @@ def _ocr_region(
         ocr_crop = cv2.resize(crop, target, interpolation=interpolation)
     else:
         ocr_crop = crop
-    raw, _ = ocr(ocr_crop) if min_score is None else ocr(ocr_crop, text_score=min_score)
+    if min_score is not None:
+        raw, _ = ocr(ocr_crop, text_score=min_score)
+    elif chapter_map:
+        raw, _ = ocr.detect(ocr_crop, chapter_map=True)
+    else:
+        raw, _ = ocr(ocr_crop)
     if not raw:
         return {"fragments": [], "fullText": ""}
 
@@ -1549,6 +1555,7 @@ def _handle_ocr_region(cmd: dict) -> dict:
             cmd.get("region", DEFAULT_REGION),
             scale=float(cmd.get("scale", 1.0)),
             min_score=min_score,
+            chapter_map=cmd.get("chapterMap") is True and not cmd.get("completeActivityTitles"),
         )
         if cmd.get("completeActivityTitles", False):
             from .cn_activity import complete_cost_rows, complete_titles

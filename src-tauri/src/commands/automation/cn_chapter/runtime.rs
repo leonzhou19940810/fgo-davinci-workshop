@@ -22,9 +22,10 @@ use crate::commands::automation::{
     cn_enhancement_entry::{with_cn_menu_linked, with_cn_menu_session, CnMenuSession},
     cn_nav::{
         capture_frame, dismiss_safe_cn_modal_if_present, input_size_for_frame,
-        observe_with_recovery, observe_with_recovery_checked, probe_cn_modal, tap_and_refresh,
-        CnModalDecision,
+        observe_capture_with_recovery, observe_with_recovery, observe_with_recovery_checked,
+        probe_cn_modal, tap_and_refresh, CnModalDecision, FrameCapture,
     },
+    input_size_for_taps,
 };
 use crate::commands::quest_guide::{chapter_map_for, QuestGuideCache};
 use crate::commands::quest_map::ChapterMap;
@@ -59,6 +60,192 @@ fn read(cv: &mut SidecarClient, frame: &Path, area: [f64; 4]) -> Result<Vec<OcrF
     Ok(cv
         .ocr_region(Some(frame), NormRect { x, y, w, h })?
         .fragments)
+}
+
+const MAP_OCR_CONTEXT: &str = "章节地图 OCR: ";
+const MAP_RETRY_OVERLAY: &str = "复核地图时出现弹窗";
+const MAP_RETRY_MODAL_ERROR: &str = "未能确认地图无弹窗";
+
+fn map_retry_modal_blocked(error: &str) -> bool {
+    error.starts_with(MAP_RETRY_OVERLAY) || error.starts_with(MAP_RETRY_MODAL_ERROR)
+}
+
+fn read_map(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    cancel: &OperationCancellation,
+    area: [f64; 4],
+) -> Result<Vec<OcrFragment>, String> {
+    cancel.check()?;
+    let [x, y, w, h] = area;
+    cv.ocr_chapter_map(frame, NormRect { x, y, w, h })
+        .map_err(|err| format!("{MAP_OCR_CONTEXT}{err}"))
+}
+
+fn ocr_timeout(error: &str) -> bool {
+    // recv_timeout uses the same prefix for a timeout and a closed channel.
+    if let Some((_, reason)) = error.split_once("sidecar response timeout: ") {
+        return reason == std::sync::mpsc::RecvTimeoutError::Timeout.to_string();
+    }
+    if error.contains("sidecar response timeout (waiting for id=") {
+        return true;
+    }
+    let detail = error
+        .strip_prefix("sidecar internal error (RuntimeError): ")
+        .or_else(|| error.strip_prefix("sidecar internal error (TimeoutError): "))
+        .unwrap_or(error);
+    let reason = detail
+        .strip_prefix("OCR worker failed after retry: ")
+        .unwrap_or(detail);
+    reason.starts_with("OCR worker did not answer within ")
+        || reason.starts_with("OCR worker exhausted ")
+}
+
+/// Retry only a failed map read, outside the frozen frame and before any
+/// planner decision or input. Modal checks in the same observation are fatal.
+pub(super) fn retry_map_frame<T>(
+    mut observe: impl FnMut(bool) -> Result<T, String>,
+    check_cancel: impl FnOnce() -> Result<(), String>,
+) -> Result<T, String> {
+    match observe(false) {
+        Err(error) if error.strip_prefix(MAP_OCR_CONTEXT).is_some_and(ocr_timeout) => {
+            check_cancel()?;
+            observe(true)
+        }
+        result => result,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MapGeometry {
+    capture: FrameCapture,
+    display: Option<(u32, u32)>,
+    control: Option<(u32, u32)>,
+}
+
+/// Retain the original mapping even when releasing the frozen frame fails.
+#[derive(Default)]
+pub(super) struct MapFrames {
+    first: Option<MapGeometry>,
+}
+
+impl MapFrames {
+    pub(super) fn check(
+        &mut self,
+        capture: FrameCapture,
+        control: Option<(u32, u32)>,
+        recovered: bool,
+        display_size: impl FnOnce(bool) -> Option<(u32, u32)>,
+        probe_modal: impl FnOnce() -> Result<CnModalDecision, String>,
+    ) -> Result<((u32, u32), bool), String> {
+        let retry = recovered || self.first.is_some();
+        let display = display_size(retry);
+        let current = MapGeometry {
+            capture,
+            display,
+            control,
+        };
+        if retry && display.is_none() {
+            return Err("未能复核当前显示尺寸，请重新定位".into());
+        }
+        if self.first.is_some_and(|first| first != current) {
+            return Err("地图画面或输入映射已变化，请重新定位".into());
+        }
+        // Even a dismissible overlay can leave the chapter and spot labels
+        // visible. A recapture is read-only and must never dismiss it or tap through it.
+        if retry {
+            let modal = probe_modal().map_err(|err| format!("{MAP_RETRY_MODAL_ERROR}（{err}）"))?;
+            match modal {
+                CnModalDecision::None => {}
+                CnModalDecision::PauseDanger { reason, .. } => {
+                    return Err(format!("{MAP_RETRY_OVERLAY}，{reason}"));
+                }
+                _ => return Err(format!("{MAP_RETRY_OVERLAY}，请处理后重新定位")),
+            }
+        }
+        self.first = Some(current);
+        Ok((input_size_for_taps(display, capture.pixels()), retry))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe<T>(
+        &mut self,
+        app: &crate::ProfileApp,
+        cv: &mut SidecarClient,
+        device: &adb::Adb,
+        cancel: &OperationCancellation,
+        frame: &Path,
+        need_fresh: bool,
+        mut read_only: impl FnMut(&mut SidecarClient, &Path, (u32, u32), bool) -> Result<T, String>,
+    ) -> Result<T, String> {
+        // Unfreeze can fail even after a conclusive geometry, modal or chapter
+        // rejection. Preserve that refusal before observe_core tries to recover.
+        let refusal = std::cell::Cell::new(None);
+        observe_capture_with_recovery(
+            app,
+            cv,
+            device,
+            cancel,
+            frame,
+            need_fresh,
+            |_| refusal.take().map_or(Ok(()), Err),
+            |cv, frame, capture, recovered| {
+                self.check(
+                    capture,
+                    cv.scrcpy_control(device).map(|control| control.size),
+                    recovered,
+                    |fresh| {
+                        if fresh {
+                            device.screen_size()
+                        } else {
+                            device.cached_screen_size()
+                        }
+                    },
+                    || {
+                        cancel.check()?;
+                        probe_cn_modal(cv, frame, None)
+                    },
+                )
+                .and_then(|(size, retry)| {
+                    cancel.check()?;
+                    read_only(cv, frame, size, retry)
+                })
+                .inspect_err(|err| {
+                    if map_retry_modal_blocked(err)
+                        || (cv.is_healthy() && !err.starts_with(MAP_OCR_CONTEXT))
+                    {
+                        refusal.set(Some(err.clone()));
+                    }
+                })
+            },
+        )
+    }
+}
+
+fn observe_map_frame<T>(
+    app: &crate::ProfileApp,
+    cv: &mut SidecarClient,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    frame: &Path,
+    need_fresh: bool,
+    mut read_only: impl FnMut(&mut SidecarClient, &Path, (u32, u32), bool) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut frames = MapFrames::default();
+    retry_map_frame(
+        |retry| {
+            frames.observe(
+                app,
+                cv,
+                device,
+                cancel,
+                frame,
+                need_fresh || retry,
+                &mut read_only,
+            )
+        },
+        || cancel.check(),
+    )
 }
 
 // OC3 can leave the only usable anchors above the usual map crop and
@@ -161,14 +348,12 @@ pub(super) fn observe_map_after_pan(
         return Err("拖动后识别到其他章节，请核对当前地图".into());
     }
     let buttons = observe(button_area)?;
-    let on_map = unique_label(&buttons, "返回")
-        .or_else(|| unique_label(&buttons, "管理室"))
-        .is_some();
-    let spots = if on_map && !chapter_matches(&header, &map.war, &map.long_name) {
-        Some(read_map_body(map, observe)?)
-    } else {
-        None
-    };
+    let spots =
+        if map_controls_visible(&buttons) && !chapter_matches(&header, &map.war, &map.long_name) {
+            Some(read_map_body(map, observe)?)
+        } else {
+            None
+        };
     Ok((header, buttons, spots))
 }
 
@@ -283,12 +468,68 @@ pub(super) fn open_spot_at<C>(
 }
 
 fn retryable_pan_read(error: &str) -> bool {
-    // recv_timeout uses the same prefix for a timeout and a closed channel.
-    if let Some((_, reason)) = error.split_once("sidecar response timeout: ") {
-        return reason == std::sync::mpsc::RecvTimeoutError::Timeout.to_string();
+    // A failed safety rescan can contain the same timeout text as map OCR.
+    if map_retry_modal_blocked(error) {
+        return false;
     }
-    error.contains("sidecar response timeout (waiting for id=")
+    if error.contains("sidecar response timeout: ") {
+        return ocr_timeout(error);
+    }
+    error.strip_prefix(MAP_OCR_CONTEXT).is_some_and(ocr_timeout)
+        || error.contains("sidecar response timeout (waiting for id=")
         || error.contains("OCR worker failed after retry")
+}
+
+fn map_controls_visible(buttons: &[OcrFragment]) -> bool {
+    unique_label(buttons, "返回")
+        .or_else(|| unique_label(buttons, "管理室"))
+        .is_some()
+        && !buttons.iter().any(|row| canonical(&row.text) == "关闭")
+}
+
+fn confirmed_map_frame(
+    map: &ChapterMap,
+    competitors: &[std::collections::HashSet<String>],
+    header: &[OcrFragment],
+    buttons: &[OcrFragment],
+    spots: Option<&[OcrFragment]>,
+) -> bool {
+    map_controls_visible(buttons)
+        && (chapter_matches(header, &map.war, &map.long_name)
+            || spots.is_some_and(|rows| map_spots_confirm_chapter(rows, &map.spots, competitors)))
+}
+
+/// A worker timeout may outlast a camera move or a screen transition. Do
+/// not combine the previous chapter identity with coordinates from a new frame.
+pub(super) fn reread_map_spots(
+    map: &ChapterMap,
+    catalog: &ChapterCatalog,
+    mut observe: impl FnMut([f64; 4]) -> Result<Vec<OcrFragment>, String>,
+) -> Result<Vec<OcrFragment>, String> {
+    let (header, buttons, spots) = observe_map_after_pan(map, catalog, BUTTON_AREA, &mut observe)?;
+    if !confirmed_map_frame(
+        map,
+        &catalog.competitors,
+        &header,
+        &buttons,
+        spots.as_deref(),
+    ) {
+        return Err("未能读清当前章节地图，请待画面稳定后重新定位".into());
+    }
+    spots.map_or_else(|| read_map_body(map, observe), Ok)
+}
+
+pub(super) fn scan_map_spots(
+    map: &ChapterMap,
+    catalog: &ChapterCatalog,
+    retry: bool,
+    read_area: impl FnMut([f64; 4]) -> Result<Vec<OcrFragment>, String>,
+) -> Result<Vec<OcrFragment>, String> {
+    if retry {
+        reread_map_spots(map, catalog, read_area)
+    } else {
+        read_map_body(map, read_area)
+    }
 }
 
 pub(super) fn verify_map_after_pan(
@@ -308,19 +549,8 @@ pub(super) fn verify_map_after_pan(
             }
             result => result?,
         };
-        let on_map = unique_label(&buttons, "返回")
-            .or_else(|| unique_label(&buttons, "管理室"))
-            .is_some()
-            && !buttons.iter().any(|row| canonical(&row.text) == "关闭");
-        if on_map {
-            if chapter_matches(&header, &map.war, &map.long_name) {
-                return Ok(None);
-            }
-            if let Some(spots) = spots {
-                if map_spots_confirm_chapter(&spots, &map.spots, competitors) {
-                    return Ok(Some(spots));
-                }
-            }
+        if confirmed_map_frame(map, competitors, &header, &buttons, spots.as_deref()) {
+            return Ok(spots);
         }
         if attempt < 2 {
             reread()?;
@@ -376,17 +606,20 @@ impl ChapterNavigation<'_> {
         );
         for _ in 0..96 {
             self.cancel.check()?;
-            let (size, view, map_spots, locations, identity) = observe_with_recovery(
+            let (size, view, map_spots, locations, identity) = observe_map_frame(
                 self.app,
                 self.cv,
                 self.device,
                 self.cancel,
                 self.frame,
                 need_fresh,
-                |cv, frame, size| {
-                    abort_if_dangerous_resource_screen(cv, frame)?;
-                    let header = read_chapter_header(map, |area| read(cv, frame, area))?;
-                    let buttons = read(cv, frame, [0.01, 0.006, 0.126, 0.106])?;
+                |cv, frame, size, retry| {
+                    if !retry {
+                        abort_if_dangerous_resource_screen(cv, frame)?;
+                    }
+                    let header =
+                        read_chapter_header(map, |area| read_map(cv, frame, self.cancel, area))?;
+                    let buttons = read_map(cv, frame, self.cancel, BUTTON_AREA)?;
                     let menu = cv
                         .find_element_by_name(Some(frame), "Enhancement", "terminalMenu")?
                         .found;
@@ -407,7 +640,9 @@ impl ChapterNavigation<'_> {
                         && !other_chapter
                         && archive_number(&header).is_none()
                     {
-                        Some(read_map_body(map, |area| read(cv, frame, area))?)
+                        Some(read_map_body(map, |area| {
+                            read_map(cv, frame, self.cancel, area)
+                        })?)
                     } else {
                         None
                     };
@@ -583,17 +818,20 @@ fn open_chapter_spot_listing(
             locations,
         } = match arrival.take() {
             Some(view) => view,
-            None => observe_with_recovery(
+            None => observe_map_frame(
                 app,
                 cv,
                 device,
                 cancel,
                 frame,
                 need_fresh,
-                |cv, frame, size| {
-                    abort_if_dangerous_resource_screen(cv, frame)?;
-                    let header = read_chapter_header(map, |area| read(cv, frame, area))?;
-                    let buttons = read(cv, frame, button_area)?;
+                |cv, frame, size, retry| {
+                    if !retry {
+                        abort_if_dangerous_resource_screen(cv, frame)?;
+                    }
+                    let header =
+                        read_chapter_header(map, |area| read_map(cv, frame, cancel, area))?;
+                    let buttons = read_map(cv, frame, cancel, button_area)?;
                     let close = unique_label(&buttons, "关闭").is_some();
                     let locations = if close {
                         listing.read_plaque(map, spot_names, |area| read(cv, frame, area))?
@@ -608,7 +846,9 @@ fn open_chapter_spot_listing(
                             .or_else(|| unique_label(&buttons, "管理室"))
                             .is_some()
                     {
-                        Some(read_map_body(map, |area| read(cv, frame, area))?)
+                        Some(read_map_body(map, |area| {
+                            read_map(cv, frame, cancel, area)
+                        })?)
                     } else {
                         None
                     };
@@ -648,15 +888,29 @@ fn open_chapter_spot_listing(
 
     {
         let (w, h) = size;
+        let scan_spots = |cv: &mut SidecarClient, fresh| {
+            observe_map_frame(
+                app,
+                cv,
+                device,
+                cancel,
+                frame,
+                fresh,
+                |cv, frame, current, retry| {
+                    if current != size {
+                        return Err("地图尺寸已变化，请重新定位".into());
+                    }
+                    scan_map_spots(map, catalog, retry, |area| {
+                        read_map(cv, frame, cancel, area)
+                    })
+                },
+            )
+        };
         let mut planner = PanPlanner::new(map);
         let point = loop {
             let rows = match prefetched_rows.take() {
                 Some(rows) => rows,
-                None => {
-                    observe_with_recovery(app, cv, device, cancel, frame, false, |cv, frame, _| {
-                        read_map_body(map, |area| read(cv, frame, area))
-                    })?
-                }
+                None => scan_spots(cv, false)?,
             };
             let retry_wait = match planner.next_safe(
                 &rows,
@@ -684,15 +938,27 @@ fn open_chapter_spot_listing(
                     400
                 }
             };
+            let mut pan_frames = MapFrames::default();
             prefetched_rows = verify_map_after_pan(
                 map,
                 &catalog.competitors,
                 || {
-                    observe_with_recovery(app, cv, device, cancel, frame, true, |cv, frame, _| {
-                        observe_map_after_pan(map, catalog, button_area, |area| {
-                            read(cv, frame, area)
-                        })
-                    })
+                    pan_frames.observe(
+                        app,
+                        cv,
+                        device,
+                        cancel,
+                        frame,
+                        true,
+                        |cv, frame, current, _| {
+                            if current != size {
+                                return Err("地图尺寸已变化，请重新定位".into());
+                            }
+                            observe_map_after_pan(map, catalog, button_area, |area| {
+                                read_map(cv, frame, cancel, area)
+                            })
+                        },
+                    )
                 },
                 || {
                     cancel.wait(Duration::from_millis(retry_wait));
@@ -744,10 +1010,7 @@ fn open_chapter_spot_listing(
             }
             // If a 3D map camera was still settling when `point` was sampled
             // (or a single tap dropped), re-read the settled spot once.
-            let settled_rows =
-                observe_with_recovery(app, cv, device, cancel, frame, true, |cv, frame, _| {
-                    read_map_body(map, |area| read(cv, frame, area))
-                })?;
+            let settled_rows = scan_spots(cv, true)?;
             let Some(refreshed) = spot_point(&settled_rows, spot_names, map) else {
                 break;
             };
@@ -1028,6 +1291,9 @@ pub(super) fn verify_probed_card(
                 }
                 settled_candidate = Some(point);
             }
+            // read_free_card also returns worker/transport failures through
+            // measurement. Never accept a cached price after a failed check.
+            Err(error) if ocr_timeout(&error) => return Err(error),
             Err(error) if settled_candidate.is_some() || retries == 2 => return Err(error),
             Err(_) => {}
         }
@@ -1449,6 +1715,20 @@ fn verified_next_story_spot(
     )
 }
 
+// A blocked recapture must not start a second search that can dismiss the
+// overlay or drag the map. Keep the existing fallback for ordinary misses.
+pub(super) fn story_spot_fallback(
+    error: NavError,
+    story_push: bool,
+    find_next: impl FnOnce() -> Result<Option<crate::screen::StoryQuestListView>, String>,
+) -> Result<crate::screen::StoryQuestListView, String> {
+    let message = error.into_message();
+    if !story_push || map_retry_modal_blocked(&message) {
+        return Err(message);
+    }
+    find_next()?.ok_or_else(|| format!("{message}，未能核实本章「下一个」地点"))
+}
+
 pub(super) async fn locate_story_chapter_quest(
     app: crate::ProfileApp,
     cache: tauri::State<'_, QuestGuideCache>,
@@ -1554,13 +1834,9 @@ pub(super) async fn locate_story_chapter_quest(
                 false,
             );
             if let Err(err) = opened {
-                if !story_push { return Err(err.into_message()); }
-                if let Some(view) = verified_next_story_spot(
-                    cv, frame, device, cancel, &map, &chapter_quest_titles,
-                )? {
-                    return Ok(view);
-                }
-                return Err(format!("{}，未能核实本章「下一个」地点", err.into_message()));
+                return story_spot_fallback(err, story_push, || {
+                    verified_next_story_spot(cv, frame, device, cancel, &map, &chapter_quest_titles)
+                });
             }
             observe_with_recovery(&nav_app, cv, device, cancel, frame, false, |cv, frame, _| {
                 cv.read_cn_story_list(frame).map_err(|e| e.to_string())
@@ -1622,11 +1898,10 @@ fn is_safe_closable_subpage_header(rows: &[crate::screen::OcrFragment]) -> bool 
     })
 }
 
-fn is_non_story_activity_chrome(
-    cv: &mut SidecarClient,
-    frame: &Path,
-    header: &[crate::screen::OcrFragment],
-) -> bool {
+pub(super) fn is_non_story_activity_chrome(
+    header: &[OcrFragment],
+    read_story_list: impl FnOnce() -> Result<crate::screen::StoryQuestListView, crate::screen::CvError>,
+) -> Result<bool, String> {
     let header_non_story = header.iter().any(|f| {
         f.ocr_confidence >= 0.85
             && ["冠位戴冠战", "最终物资补给", "每日任务"]
@@ -1634,15 +1909,14 @@ fn is_non_story_activity_chrome(
                 .any(|kw| canonical(&f.text).contains(kw))
     });
     if header_non_story {
-        return true;
+        return Ok(true);
     }
-    cv.read_cn_story_list(frame).is_ok_and(|list| {
-        !list.rows.is_empty()
-            && list
-                .rows
-                .iter()
-                .all(|r| super::super::cn_chapter_clear::is_non_story_activity_title(&r.title))
-    })
+    let list = read_story_list()?;
+    Ok(!list.rows.is_empty()
+        && list
+            .rows
+            .iter()
+            .all(|r| super::super::cn_chapter_clear::is_non_story_activity_title(&r.title)))
 }
 
 fn dismiss_story_info_modal_if_present(
@@ -2016,7 +2290,9 @@ pub(super) async fn open_main_interlude_story_list(
                             post_close_header = read(cv, frame, [0.47, 0., 0.53, 0.12])?;
                         }
                     }
-                    if !is_non_story_activity_chrome(cv, frame, &post_close_header) {
+                    if !is_non_story_activity_chrome(&post_close_header, || {
+                        cv.read_cn_story_list(frame)
+                    })? {
                         if let Some(view) = try_open_next_map_spot(cv, frame, device, cancel, size, 8, current_map_only)?
                         {
                             return Ok(Some(view));
@@ -2209,7 +2485,7 @@ pub(super) async fn open_main_interlude_story_list(
                     && unique_label(&buttons, "返回")
                         .or_else(|| unique_label(&buttons, "管理室"))
                         .is_some()
-                    && !is_non_story_activity_chrome(cv, frame, &header)
+                    && !is_non_story_activity_chrome(&header, || cv.read_cn_story_list(frame))?
                 {
                     if let Some(view) = try_open_next_map_spot(cv, frame, device, cancel, size, 6, false)?
                     {

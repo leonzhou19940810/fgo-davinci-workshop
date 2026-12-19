@@ -768,6 +768,26 @@ impl SidecarClient {
         self.stream.as_ref().and_then(|s| s.last_frame_id)
     }
 
+    /// Only chapter navigation can opt in to a smaller detector on worker timeout.
+    /// Cost, modal and quest-card reads use the normal ocr_region operation.
+    pub(crate) fn ocr_chapter_map(
+        &mut self,
+        frame: &Path,
+        region: super::NormRect,
+    ) -> CvResult<Vec<super::OcrFragment>> {
+        let req = request(
+            SidecarCommand::OcrRegion,
+            serde_json::json!({"imagePath": frame, "region": region, "chapterMap": true}),
+        )?;
+        let resp = self.send_recv_with_timeout(&req, RECOVERABLE_OCR_COMMAND_TIMEOUT)?;
+        if let Some(error) = resp["error"].as_str() {
+            return Err(error.into());
+        }
+        Ok(serde_json::from_value::<super::OcrRegionResult>(resp)
+            .map_err(|e| format!("invalid ocr_region response: {e}"))?
+            .fragments)
+    }
+
     pub(crate) fn sample_skill_state(
         &mut self,
         slot: Option<super::NormRect>,

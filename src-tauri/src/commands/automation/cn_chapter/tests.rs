@@ -4637,6 +4637,454 @@ fn top_band_plaque_never_reaches_an_icon_or_label_tap() {
     }
 }
 
+const WORKER_TIMEOUT: &str =
+    "sidecar internal error (RuntimeError): OCR worker failed after retry: OCR worker did not answer within 22s";
+const FIRST_TIMEOUT: &str =
+    "sidecar internal error (TimeoutError): OCR worker did not answer within 22s";
+
+#[test]
+fn story_activity_probe_timeout_stops_before_any_more_frame_reads_or_input() {
+    use super::runtime::is_non_story_activity_chrome;
+
+    // Both the initial map check and the archive approach can have an
+    // inconclusive header. Only a successful list read can rule out an activity.
+    for (header, next_marker) in [
+        (vec![], Some(Point::new(0.52, 0.44))),
+        (vec![fragment("通古斯卡")], None),
+    ] {
+        let mut list_reads = 0;
+        let mut further_reads = 0;
+        let mut taps = 0;
+        let mut drags = 0;
+        let mut read_marker = || {
+            further_reads += 1;
+            next_marker
+        };
+        let result = is_non_story_activity_chrome(&header, || {
+            list_reads += 1;
+            Err(FIRST_TIMEOUT.into())
+        })
+        .map(|non_story| {
+            if !non_story {
+                // Model the two next-spot outcomes: tap a marker or pan to search.
+                match read_marker() {
+                    Some(_) => taps += 1,
+                    None => drags += 1,
+                }
+            }
+        });
+        assert_eq!((list_reads, further_reads, taps, drags), (1, 0, 0, 0));
+        assert_eq!(result.unwrap_err(), FIRST_TIMEOUT);
+    }
+    assert!(is_non_story_activity_chrome(&[fragment("每日任务")], || {
+        panic!("a conclusive activity header needs no list OCR")
+    })
+    .unwrap());
+}
+
+#[test]
+fn lb2_map_timeout_discards_the_failed_frame_and_rechecks_the_chapter() {
+    use super::readings::ChapterCatalog;
+    use super::runtime::{reread_map_spots, retry_map_frame};
+    let maps = bundled_chapter_maps();
+    let map = maps.iter().find(|m| m.war == "Lostbelt No.2").unwrap();
+    let catalog = ChapterCatalog::new(&maps, map);
+    let mut frames = Vec::new();
+    let rows = retry_map_frame(
+        |fresh| {
+            frames.push(fresh);
+            if !fresh {
+                return Err(format!("章节地图 OCR: {WORKER_TIMEOUT}"));
+            }
+            reread_map_spots(map, &catalog, |area| {
+                Ok(vec![if area == MAP_BODY_AREA {
+                    map_part("炎之馆", 0.52, 0.44)
+                } else if area[1] == 0. {
+                    fragment(&map.long_name)
+                } else {
+                    fragment("返回")
+                }])
+            })
+        },
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(frames, [false, true]);
+    assert!(spot_point(&rows, &["炎之馆".into()], map).is_some());
+
+    for (title, button) in [
+        ("Lostbelt No.1 永久冻土帝国 阿纳斯塔西娅", "返回"),
+        (map.long_name.as_str(), "关闭"),
+        ("", "返回"),
+    ] {
+        let result = reread_map_spots(map, &catalog, |area| {
+            Ok(vec![if area == MAP_BODY_AREA {
+                map_part("炎之馆", 0.52, 0.44)
+            } else {
+                fragment(if area[1] == 0. { title } else { button })
+            }])
+        });
+        assert!(result.is_err(), "{title} {button}");
+    }
+}
+
+#[test]
+fn map_timeout_retries_once_without_swallowing_cancellation_or_modal_failures() {
+    use super::runtime::retry_map_frame;
+    let timeout = format!("章节地图 OCR: {WORKER_TIMEOUT}");
+    let current_timeout = format!("章节地图 OCR: {FIRST_TIMEOUT}");
+    for (error, expected) in [
+        (timeout.as_str(), 2),
+        (current_timeout.as_str(), 2),
+        (FIRST_TIMEOUT, 1),
+        (
+            "章节地图 OCR: sidecar response timeout (waiting for id=42)",
+            2,
+        ),
+        (
+            "章节地图 OCR: OCR worker failed after retry: OCR worker exhausted 50s total budget",
+            2,
+        ),
+        (WORKER_TIMEOUT, 1), // modal guard, not a map read
+        (
+            "章节地图 OCR: OCR worker failed after retry: missing model",
+            1,
+        ),
+        (
+            "章节地图 OCR: sidecar response timeout: channel disconnected",
+            1,
+        ),
+        ("模板加载失败", 1),
+        ("出现 AP 恢复弹窗", 1),
+    ] {
+        let mut frames = Vec::new();
+        let failure = retry_map_frame::<()>(
+            |fresh| {
+                frames.push(fresh);
+                Err(error.into())
+            },
+            || Ok(()),
+        );
+        assert_eq!(failure.unwrap_err(), error);
+        assert_eq!(frames, [false, true][..expected]);
+    }
+    let stopped = retry_map_frame::<()>(
+        |fresh| {
+            assert!(!fresh);
+            Err(timeout.clone())
+        },
+        || Err("操作已停止".into()),
+    );
+    assert_eq!(stopped.unwrap_err(), "操作已停止");
+}
+
+#[test]
+fn live_ap_timeout_never_authorizes_entry_even_if_probe_was_zero() {
+    use super::runtime::verify_probed_card;
+    let card = probed_free_quest();
+    for error in [
+        WORKER_TIMEOUT,
+        FIRST_TIMEOUT,
+        "sidecar internal error (TimeoutError): OCR worker exhausted 50s total budget",
+        "sidecar response timeout (waiting for id=42)",
+    ] {
+        let result = verify_probed_card(
+            &card,
+            Point::new(0.72, 0.45),
+            0,
+            |_, previous| Ok(measured_card(card.clone(), previous, Err(error.into()), 0)),
+            || panic!("an AP timeout must not enter the layout retry loop"),
+        );
+        assert_eq!(result.unwrap_err(), error);
+    }
+}
+
+#[test]
+fn map_recapture_compares_pixels_live_display_and_input_mapping_separately() {
+    use super::runtime::MapFrames;
+    use crate::commands::automation::cn_nav::{
+        CnModalDecision,
+        FrameCapture::{Adb, Scrcpy},
+    };
+    let clear = || Ok(CnModalDecision::None);
+    let hd = (1920, 1080);
+    let small = (1280, 720);
+    for (capture, display, control, valid) in [
+        (Scrcpy(hd), Some(hd), Some(hd), true),
+        (Scrcpy(small), Some(hd), Some(hd), false),
+        (Scrcpy(hd), Some(small), Some(hd), false),
+        (Scrcpy(hd), Some((1080, 1920)), Some(hd), false),
+        (Scrcpy(hd), None, Some(hd), false),
+        (Scrcpy(hd), Some(hd), Some(small), false),
+        (Adb(small), Some(hd), None, false),
+        (Adb(hd), Some(hd), Some(hd), false),
+    ] {
+        let mut frames = MapFrames::default();
+        let mut queries = Vec::new();
+        let mut lookup = |fresh| {
+            queries.push(fresh);
+            if fresh {
+                display
+            } else {
+                Some(hd)
+            }
+        };
+        assert_eq!(
+            frames
+                .check(Scrcpy(hd), Some(hd), false, &mut lookup, clear)
+                .unwrap(),
+            (hd, false)
+        );
+        let result = frames.check(capture, control, false, &mut lookup, clear);
+        assert_eq!(queries, [false, true]);
+        assert_eq!(result.is_ok(), valid, "{capture:?} {display:?} {control:?}");
+        if valid {
+            assert_eq!(result.unwrap(), (hd, true));
+        }
+    }
+
+    let mut adb_frames = MapFrames::default();
+    adb_frames
+        .check(Adb(hd), None, false, |_| Some(hd), clear)
+        .unwrap();
+    assert!(adb_frames
+        .check(Adb(small), None, false, |_| Some(hd), clear)
+        .is_err());
+
+    // A failed freeze can force a restart before the first image was decoded.
+    let mut after_restart = MapFrames::default();
+    let (_, retry) = after_restart
+        .check(
+            Scrcpy(hd),
+            Some(hd),
+            true,
+            |fresh| fresh.then_some(hd),
+            clear,
+        )
+        .unwrap();
+    assert!(retry);
+}
+
+#[test]
+fn map_timeout_then_unfreeze_failure_checks_restarted_frame_before_any_input() {
+    use super::readings::ChapterCatalog;
+    use super::runtime::{retry_map_frame, scan_map_spots, story_spot_fallback, MapFrames};
+    use crate::commands::automation::cn_nav::{
+        observe_with_recovery_core, CnDangerKind, CnModalDecision, FrameCapture,
+    };
+    use std::cell::Cell;
+
+    let maps = bundled_chapter_maps();
+    let map = maps.iter().find(|m| m.war == "Lostbelt No.2").unwrap();
+    let other = maps.iter().find(|m| m.war == "Lostbelt No.1").unwrap();
+    let catalog = ChapterCatalog::new(&maps, map);
+    let point = Point::new(0.5, 0.75);
+    for modal in [
+        CnModalDecision::None,
+        CnModalDecision::PauseDanger {
+            kind: CnDangerKind::ApRecovery,
+            reason: "资源弹窗".into(),
+        },
+        CnModalDecision::PauseDanger {
+            kind: CnDangerKind::DefeatOrRevive,
+            reason: "续关弹窗".into(),
+        },
+        CnModalDecision::DismissInfo {
+            point,
+            formation_constraint: false,
+        },
+        CnModalDecision::DismissInfo {
+            point,
+            formation_constraint: true,
+        },
+        CnModalDecision::DismissStrategyTip(point),
+        CnModalDecision::DismissSafeNotice(point),
+        CnModalDecision::DismissOptionalCancel(point),
+    ] {
+        let healthy = Cell::new(true);
+        let restarts = Cell::new(0);
+        let mut frames = MapFrames::default();
+        let mut checks = 0;
+        let mut retry_body_reads = 0;
+        let mut retry_map_reads = 0;
+        let mut inputs = Vec::new();
+        let result = retry_map_frame(
+            |outer_retry| {
+                assert!(!outer_retry, "recovery happens inside the observation");
+                observe_with_recovery_core(
+                    || healthy.get(),
+                    || {
+                        restarts.set(restarts.get() + 1);
+                        healthy.set(true);
+                        Ok(true)
+                    },
+                    |_| Ok(()),
+                    || {
+                        let restarted = restarts.get() > 0;
+                        let size = (1920, 1080);
+                        let (_, retry) = frames.check(
+                            FrameCapture::Scrcpy(size),
+                            Some(size),
+                            restarted,
+                            |fresh| {
+                                assert_eq!(fresh, restarted);
+                                Some(size)
+                            },
+                            || {
+                                checks += 1;
+                                Ok(modal.clone())
+                            },
+                        )?;
+                        let rows = scan_map_spots(map, &catalog, retry, |area| {
+                            if restarted {
+                                retry_map_reads += 1;
+                            }
+                            if area == MAP_BODY_AREA {
+                                if !restarted {
+                                    return Err(format!("章节地图 OCR: {FIRST_TIMEOUT}"));
+                                }
+                                retry_body_reads += 1;
+                                return Ok(vec![map_part("炎之馆", 0.52, 0.44)]);
+                            }
+                            // Closable overlays can leave matching chapter controls visible.
+                            let visible = if modal == CnModalDecision::None {
+                                other
+                            } else {
+                                map
+                            };
+                            Ok(vec![fragment(if area[1] == 0. {
+                                &visible.long_name
+                            } else {
+                                "返回"
+                            })])
+                        });
+                        if !restarted {
+                            assert!(rows.unwrap_err().contains(FIRST_TIMEOUT));
+                            healthy.set(false);
+                            return Err("冻结帧释放失败".into());
+                        }
+                        rows
+                    },
+                )
+            },
+            || Ok(()),
+        );
+        if let Ok(rows) = &result {
+            let action = PanPlanner::new(map)
+                .next_safe(
+                    rows,
+                    map,
+                    "炎之馆",
+                    &["炎之馆".into()],
+                    (494., 282.),
+                    "不可达",
+                )
+                .unwrap();
+            inputs.push(action);
+        }
+        assert_eq!((restarts.get(), checks), (1, 1));
+        assert_eq!((retry_body_reads, inputs.len()), (0, 0), "{modal:?}");
+        let error = result.unwrap_err();
+        if modal != CnModalDecision::None {
+            assert_eq!(retry_map_reads, 0, "{modal:?}");
+            let stopped = story_spot_fallback(error.clone().into(), true, || {
+                panic!("must not search for the next spot through {modal:?}")
+            });
+            assert_eq!(stopped.unwrap_err(), error);
+        }
+        let expected = match &modal {
+            CnModalDecision::None => "其他章节",
+            CnModalDecision::PauseDanger { reason, .. } => reason.as_str(),
+            _ => "弹窗",
+        };
+        assert!(error.contains(expected), "{modal:?}");
+    }
+}
+
+#[test]
+fn story_push_stops_when_restarted_map_modal_rescan_fails() {
+    use super::runtime::{read_map_body, story_spot_fallback, MapFrames};
+    use crate::commands::automation::cn_nav::{resolve_cn_modal_with_safety_rescan, FrameCapture};
+
+    let map = target_map();
+    let size = (1920, 1080);
+    let notice = [
+        map_part("玩法说明", 0.46, 0.15),
+        map_part("可随时查看规则", 0.38, 0.43),
+        map_part("关闭", 0.46, 0.79),
+    ];
+    for failure in [
+        FIRST_TIMEOUT,
+        WORKER_TIMEOUT,
+        "sidecar response timeout (waiting for id=42)",
+        "sidecar response timeout: timed out waiting on channel",
+        "弹窗识别结果无效",
+    ] {
+        let mut frames = MapFrames::default();
+        let (mut rescans, mut rereads, mut body_reads) = (0, 0, 0);
+        let result = verify_map_after_pan(
+            &map,
+            &[],
+            || {
+                frames.check(
+                    FrameCapture::Scrcpy(size),
+                    Some(size),
+                    true,
+                    |_| Some(size),
+                    || {
+                        // The default pass suggests a safe notice. The minScore=0
+                        // safety rescan must succeed before trusting that result.
+                        resolve_cn_modal_with_safety_rescan(None, &notice, || {
+                            rescans += 1;
+                            Err(failure.into())
+                        })
+                    },
+                )?;
+                let rows = read_map_body(&map, |_| {
+                    body_reads += 1;
+                    Ok(Vec::new())
+                })?;
+                Ok((
+                    vec![fragment(&map.long_name)],
+                    vec![fragment("返回")],
+                    Some(rows),
+                ))
+            },
+            || {
+                rereads += 1;
+                Ok(())
+            },
+        );
+        let error = result.unwrap_err();
+        let (mut searches, mut taps, mut drags) = (0, 0, 0);
+        let stopped = story_spot_fallback(error.clone().into(), true, || {
+            searches += 1;
+            // A fallback could pan to reveal the next marker and then tap it.
+            drags += 1;
+            taps += 1;
+            Ok(None)
+        });
+        assert_eq!((rescans, rereads, body_reads), (1, 0, 0), "{failure}");
+        assert_eq!((searches, taps, drags), (0, 0, 0), "{failure}");
+        assert!(error.contains(failure));
+        assert_eq!(stopped.unwrap_err(), error);
+    }
+}
+
+#[test]
+fn ordinary_story_map_miss_still_tries_the_next_spot_only_in_story_push() {
+    for story_push in [true, false] {
+        let mut searches = 0;
+        let result =
+            super::runtime::story_spot_fallback("找不到地点".into(), story_push, || {
+                searches += 1;
+                Ok(None)
+            });
+        assert_eq!(searches, usize::from(story_push));
+        assert!(result.unwrap_err().contains("找不到地点"));
+    }
+}
+
 #[test]
 fn after_pan_retries_only_transient_ocr_errors_and_stops_on_cancel() {
     for (error, expected) in [
