@@ -27,38 +27,33 @@ impl Runner {
         transition
     }
 
-    pub(super) fn skip_attack_animation_if_due(
+    pub(in crate::runner) fn skip_attack_animation_if_due(
         &mut self,
         screen: Screen,
         actionable: bool,
-    ) -> AutomationResult<bool> {
+    ) -> AutomationResult<GuardedPoll> {
         if !self
             .battle
             .attack_animation_skip_due(screen, actionable, self.clock.now())
         {
-            return Ok(true);
+            return Ok(GuardedPoll::Proceed);
         }
-        // In CN story/chapter-clear mode, ALWAYS verify no defeat/continue/AP-recovery
-        // modal is obscuring the screen BEFORE sending any skip tap; if OCR fails,
-        // observe without tapping.
-        if (self.config.chapter_clear || self.config.story_clear) && self.server == Server::Cn {
-            match self.check_chapter_clear_defeat_guard().recoverable()? {
-                Ok(true) => return Ok(false),
-                Ok(false) => {}
-                Err(err) => {
-                    self.emit_debug(
-                        "Battle",
-                        &format!("跳过动画前败北守卫识别失败，本拍仅观察不点击: {err}"),
-                    );
-                    return Ok(true);
-                }
+        let guarded =
+            (self.config.chapter_clear || self.config.story_clear) && self.server == Server::Cn;
+        if guarded {
+            let decision = self.check_chapter_clear_defeat_guard(screen)?;
+            if decision != GuardedPoll::Proceed {
+                return Ok(decision);
             }
         }
-        Ok(battle_step!(
+        // The live firewall may see a subtitle that appeared *after* the
+        // guard. Preserve its veto without failing on a single new frame.
+        self.emit_local_debug("Battle", "点击战斗跳过区: 出卡后等待战斗动作");
+        battle_step!(
             self,
             "battle.skip_animation",
-            self.tap_skip_animation_button("出卡后等待战斗动作")
-        ))
+            self.tap_with_defeat_guard(screen, "Battle", SKIP_ANIMATION_BUTTON)
+        )
     }
 
     /// Both routes share one budget. A miss neither spends a retry nor
@@ -172,7 +167,7 @@ impl Runner {
         )
     }
 
-    pub(super) fn handle_battle(&mut self) -> AutomationResult<()> {
+    pub(in crate::runner) fn handle_battle(&mut self) -> AutomationResult<()> {
         if self
             .battle
             .first_attack_tap
@@ -210,10 +205,7 @@ impl Runner {
         if self.resume_pending() && !attack_present {
             return Err(checkpoint::UNPROVEN.into());
         }
-        if !self.skip_attack_animation_if_due(Screen::Battle, attack_present)? {
-            return Ok(());
-        }
-
+        // Start and check the deadline before a guard can discard this poll.
         if !attack_present {
             let since = *self
                 .battle
@@ -234,13 +226,20 @@ impl Runner {
                 );
                 return Ok(());
             }
+        }
+        if self.skip_attack_animation_if_due(Screen::Battle, attack_present)?
+            != GuardedPoll::Proceed
+        {
+            return Ok(());
+        }
+        if !attack_present {
             self.battle.battle_not_actionable_polls =
                 self.battle.battle_not_actionable_polls.saturating_add(1);
             if (self.config.chapter_clear || self.config.story_clear)
                 && self.server == Server::Cn
                 && self.battle.battle_not_actionable_polls >= 4
                 && self.battle.battle_not_actionable_polls % 6 == 4
-                && self.check_chapter_clear_defeat_guard()?
+                && self.check_chapter_clear_defeat_guard(Screen::Battle)? != GuardedPoll::Proceed
             {
                 return Ok(());
             }

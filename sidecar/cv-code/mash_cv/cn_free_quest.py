@@ -49,9 +49,12 @@ def _glyph_state(image, name, x, y):
     return None
 
 
+_FIRST_ARROW_X = 1355
+
+
 def _progress(image, row_top):
     # Free Quest shows two arrows followed by infinity for its third phase.
-    states = [_glyph_state(image, "arrow", x, row_top + 120) for x in (1355, 1394)]
+    states = [_glyph_state(image, "arrow", x, row_top + 120) for x in (_FIRST_ARROW_X, 1394)]
     states.append(_glyph_state(image, "infinity", 1447, row_top + 121))
     if None in states or any(not states[i] and states[i+1] for i in range(2)):
         return None, None
@@ -84,8 +87,8 @@ def read_cn_free_quest(image, title_region, recognize, text_recognizer=None):
     row_raw = [f for f in fragments if in_row(f)]
     confident = [f for f in confident if in_row(f)]
     ap_confident = [f for f in row_raw if f.get("ocrConfidence", 0) >= .88]
-    from .cn_story_quest import _parse_ap_observation
-    ap, ap_conflict, ap_observed = _parse_ap_observation(
+    from .cn_story_quest import _verify_ap
+    reading = _verify_ap(
         img,
         ap_confident,
         row_raw,
@@ -93,10 +96,11 @@ def read_cn_free_quest(image, title_region, recognize, text_recognizer=None):
         recognize,
         text_recognizer,
         is_free_quest=True,
+        arrow_x=_FIRST_ARROW_X,
     )
-    result["ap"] = ap
-    result["apConflict"] = ap_conflict
-    result["apObserved"] = ap_observed
+    result["ap"] = reading.ap
+    result["apConflict"] = reading.conflict
+    result["apObserved"] = reading.observed
     pending = any(key(f["text"]) == "首次报酬" and f["region"]["x"] > .83 for f in confident)
     acquired = any(key(f["text"]) == "已获取" and f["region"]["x"] > .83 for f in confident)
     completed = any(key(f["text"]) in ("CLEAR", "完成") and .485 <= f["region"]["x"] < .61

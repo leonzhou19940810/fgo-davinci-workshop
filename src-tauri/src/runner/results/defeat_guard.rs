@@ -196,6 +196,8 @@ pub(crate) fn contains_explicit_revive_prompt(fragments: &[crate::screen::OcrFra
     let has_revive_cost = joined.contains("使用圣晶石")
         || joined.contains("消耗1个圣晶石")
         || joined.contains("使用1个圣晶石")
+        || joined.contains("使用3划令咒")
+        || joined.contains("使用三划令咒")
         || joined.contains("消耗3划令咒")
         || joined.contains("消耗三划令咒")
         || joined.contains("使用令咒")
@@ -208,8 +210,18 @@ pub(crate) fn contains_explicit_revive_prompt(fragments: &[crate::screen::OcrFra
                 || joined.contains("续关")));
     let has_continue_retreat = joined.contains("是否续关")
         || joined.contains("是否继续战斗")
-        || ((joined.contains("继续战斗") || joined.contains("续关")) && joined.contains("撤退"));
+        || ((joined.contains("继续战斗") || joined.contains("续关")) && joined.contains("撤退"))
+        || (has_defeat_word(&joined)
+            && ["撤退", "续关", "继续战斗", "复活"]
+                .iter()
+                .any(|word| joined.contains(word)));
     has_revive_cost || has_continue_retreat
+}
+
+fn has_defeat_word(text: &str) -> bool {
+    ["败北", "战斗失败", "全灭", "战败"]
+        .iter()
+        .any(|word| text.contains(word))
 }
 
 pub(crate) fn contains_defeat_revive_prompt(fragments: &[crate::screen::OcrFragment]) -> bool {
@@ -221,11 +233,7 @@ pub(crate) fn contains_defeat_revive_prompt(fragments: &[crate::screen::OcrFragm
     if joined.is_empty() {
         return false;
     }
-    let has_defeat = joined.contains("败北")
-        || joined.contains("战斗失败")
-        || joined.contains("全灭")
-        || joined.contains("战败");
-    has_defeat || contains_explicit_revive_prompt(fragments)
+    has_defeat_word(&joined) || contains_explicit_revive_prompt(fragments)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -242,7 +250,8 @@ pub(crate) enum CnStoryModalVerdict {
 /// 2. Verified pre-battle strategy tips (`攻略提示`/`战斗提示`/`关卡提示`/`关卡情报` header
 ///    at y < 0.22 + single centered `关闭` button, zero resource words) are allowed even if
 ///    their gimmick body mentions `"视为败北"`.
-/// 3. Any other defeat wording (`败北`/`战斗失败`/`全灭`/`战败`) pauses immediately.
+/// 3. Any other defeat wording vetoes input. The battle guard separately
+///    confirms persistence before treating bare words as a terminal defeat.
 /// 4. Safe informational modals (`编成限制`/`编成条件`/`新地点开放` etc.) return their close button.
 pub(crate) fn classify_cn_story_modal(
     body_fragments: &[crate::screen::OcrFragment],
@@ -257,17 +266,7 @@ pub(crate) fn classify_cn_story_modal(
         return CnStoryModalVerdict::DangerousPrompt;
     }
 
-    let is_strategy_tip_header = title_fragments.iter().any(|f| {
-        if f.ocr_confidence < 0.90 || f.region.y >= 0.22 {
-            return false;
-        }
-        let canon: String = f.text.chars().filter(|c| c.is_alphanumeric()).collect();
-        matches!(
-            canon.as_str(),
-            "攻略提示" | "战斗提示" | "关卡提示" | "关卡情报" | "特攻情报" | "活动加成"
-        )
-    });
-    if is_strategy_tip_header {
+    if has_strategy_tip_header(title_fragments) {
         if let Some(close_pt) = story_info_modal_close_button(title_fragments, button_fragments) {
             return CnStoryModalVerdict::SafeStrategyTipClose(close_pt);
         }
@@ -286,52 +285,139 @@ pub(crate) fn classify_cn_story_modal(
     CnStoryModalVerdict::None
 }
 
+pub(in crate::runner) fn has_strategy_tip_header(
+    title_fragments: &[crate::screen::OcrFragment],
+) -> bool {
+    title_fragments.iter().any(|f| {
+        if f.ocr_confidence < 0.90 || f.region.y >= 0.22 {
+            return false;
+        }
+        let canon: String = f.text.chars().filter(|c| c.is_alphanumeric()).collect();
+        matches!(
+            canon.as_str(),
+            "攻略提示" | "战斗提示" | "关卡提示" | "关卡情报" | "特攻情报" | "活动加成"
+        )
+    })
+}
+
 impl Runner {
-    pub(crate) fn check_chapter_clear_defeat_guard(&mut self) -> AutomationResult<bool> {
-        let ocr = self.observations().ocr(crate::screen::NormRect {
-            x: 0.16,
-            y: 0.12,
-            w: 0.68,
-            h: 0.76,
-        })?;
-        if contains_ap_recovery_prompt(&ocr.fragments) {
-            self.progress.lock_or_recover().ap_recovery_seen = true;
-            let message = "检测到 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石";
-            self.transition_lifecycle(RunnerLifecycleEvent::Failed {
-                message: message.into(),
-            });
-            self.emit("Unknown", message);
-            return Ok(true);
+    pub(in crate::runner) fn check_chapter_clear_defeat_guard(
+        &mut self,
+        initial: Screen,
+    ) -> AutomationResult<GuardedPoll> {
+        self.observe_defeat_prompt(
+            initial,
+            NormRect {
+                x: 0.16,
+                y: 0.12,
+                w: 0.68,
+                h: 0.76,
+            },
+            0,
+        )
+    }
+
+    pub(in crate::runner) fn tap_with_defeat_guard(
+        &mut self,
+        initial: Screen,
+        context: &str,
+        point: Point,
+    ) -> AutomationResult<GuardedPoll> {
+        match self.try_tap_at(point) {
+            Ok(()) => Ok(GuardedPoll::Proceed),
+            // Dispatch observed the first hit after the pre-check. Re-read
+            // the same area and never reuse the vetoed tap.
+            Err(err) if err == click_firewall::BARE_DEFEAT => {
+                self.observe_defeat_prompt(initial, click_firewall::DIALOG_AREA, 1)
+            }
+            Err(err) => {
+                self.fail_action(context, "点击", err);
+                Ok(GuardedPoll::Stop(None))
+            }
         }
-        if contains_explicit_revive_prompt(&ocr.fragments) {
-            let message = "检测到战斗败北或续关提示，已安全暂停，绝不消耗圣晶石或令咒";
-            self.transition_lifecycle(RunnerLifecycleEvent::Failed {
-                message: message.into(),
-            });
-            self.emit("Unknown", message);
-            return Ok(true);
-        }
-        if !contains_defeat_revive_prompt(&ocr.fragments) {
-            return Ok(false);
-        }
-        // Only `"败北"`-style text appeared without explicit revive/AP buttons:
-        // verify it is not a safe pre-battle `攻略提示` gimmick tip modal before pausing.
-        let button_frags = self
-            .observations()
-            .ocr(STORY_INFO_MODAL_BUTTON_AREA)
-            .map(|r| r.fragments)
-            .unwrap_or_default();
-        if matches!(
-            classify_cn_story_modal(&ocr.fragments, &ocr.fragments, &button_frags),
-            CnStoryModalVerdict::SafeStrategyTipClose(_)
-        ) {
-            return Ok(false);
-        }
-        let message = "检测到战斗败北或续关提示，已安全暂停，绝不消耗圣晶石或令咒";
+    }
+
+    fn observe_defeat_prompt(
+        &mut self,
+        initial: Screen,
+        area: NormRect,
+        mut bare_hits: u8,
+    ) -> AutomationResult<GuardedPoll> {
+        // Never shrink the scan to exclude subtitles: real prompts can overlap
+        // them. A clean recheck invalidates the old tap or handoff as well.
+        let message = loop {
+            if bare_hits > 0 {
+                self.clock.sleep(Duration::from_millis(1250));
+            }
+            if self.is_cancelled() {
+                return Ok(GuardedPoll::Stop(None));
+            }
+            let body = match self.observations().ocr(area).recoverable()? {
+                Ok(body) => body,
+                Err(err) => {
+                    self.emit_debug(
+                        "Battle",
+                        &format!("败北守卫识别失败，本拍仅观察不点击: {err}"),
+                    );
+                    return Ok(GuardedPoll::Reobserve);
+                }
+            };
+            let rows = &body.fragments;
+            let mut ap = contains_ap_recovery_prompt(rows);
+            let revive = contains_explicit_revive_prompt(rows);
+            if bare_hits > 0 && !ap && !revive {
+                // A transition in either direction breaks the sequence, even
+                // if the animation contains the same word on both screens.
+                match self.observations().screen().recoverable()? {
+                    Ok(Screen::APRecovery) => ap = true,
+                    Ok(Screen::Unknown) if initial == Screen::Unknown => {}
+                    Ok(Screen::Battle) if initial == Screen::Battle => {
+                        let attack = self
+                            .observations()
+                            .element(BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT)
+                            .recoverable()?;
+                        if !matches!(attack, Ok(button) if !button.found) {
+                            return Ok(GuardedPoll::Reobserve);
+                        }
+                    }
+                    _ => return Ok(GuardedPoll::Reobserve),
+                }
+            }
+            if ap {
+                self.progress.lock_or_recover().ap_recovery_seen = true;
+                break "检测到 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石";
+            }
+            if !revive {
+                let bare = contains_defeat_revive_prompt(rows);
+                let safe_tip = bare
+                    && has_strategy_tip_header(rows)
+                    && self
+                        .observations()
+                        .ocr(STORY_INFO_MODAL_BUTTON_AREA)
+                        .is_ok_and(|buttons| {
+                            matches!(
+                                classify_cn_story_modal(rows, rows, &buttons.fragments),
+                                CnStoryModalVerdict::SafeStrategyTipClose(_)
+                            )
+                        });
+                if !bare || safe_tip {
+                    return Ok(if bare_hits == 0 {
+                        GuardedPoll::Proceed
+                    } else {
+                        GuardedPoll::Reobserve
+                    });
+                }
+                bare_hits += 1;
+                if bare_hits < 3 {
+                    continue;
+                }
+            }
+            break "检测到战斗败北或续关提示，已安全暂停，绝不消耗圣晶石或令咒";
+        };
         self.transition_lifecycle(RunnerLifecycleEvent::Failed {
             message: message.into(),
         });
         self.emit("Unknown", message);
-        Ok(true)
+        Ok(GuardedPoll::Stop(None))
     }
 }

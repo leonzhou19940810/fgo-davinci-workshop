@@ -211,16 +211,29 @@ fn reqable_installed(
     }
 }
 
+// id -u writes a single decimal UID. An emulator may prepend a notice on
+// stdout. Never accept a zero embedded in a warning or conflicting UID lines.
+fn root_uid(output: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(output);
+    let mut lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .rev();
+    lines.next() == Some("0") && !lines.any(|line| line.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn find_root(
     shell: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<&'static str, String> {
-    ["", "su -c", "su 0 sh -c", "/system/xbin/bstk/su -c"]
-        .into_iter()
-        .find(|prefix| {
-            shell(&root_shell(prefix, "id -u"))
-                .is_ok_and(|output| String::from_utf8_lossy(&output).trim() == "0")
-        })
-        .ok_or_else(|| "无法取得 root 权限，请确认设备已 root 并允许 ADB 使用 root。雷电模拟器请在 设置 → 其他设置 → ROOT 权限 中开启并重启模拟器".into())
+    // Probe the exact invocation used for subsequent quoted shell scripts.
+    [
+        "", "su -c", "su 0 sh -c", "/system/xbin/bstk/su -c",
+        "su root sh -c", "/system/xbin/su -c", "/sbin/su -c",
+    ]
+    .into_iter()
+    .find(|prefix| shell(&root_shell(prefix, "id -u")).is_ok_and(|output| root_uid(&output)))
+    .ok_or_else(|| "无法取得 root 权限，请确认设备已 root 并允许 ADB 使用 root。MuMu 请在「开发者选项」开启「Root 权限」，确认 ADB 调试已开启本地连接、磁盘共享为「可写系统盘」，修改后重启模拟器。雷电模拟器请在 设置 → 其他设置 → ROOT 权限 中开启并重启模拟器".into())
 }
 
 fn select_serial(output: &str, selected: Option<&str>) -> Result<String, String> {
@@ -259,13 +272,7 @@ fn prepare_root_using(
     let requested = run(&["-s", serial, "root"]);
     cancellation.check()?;
     log(LogLevel::Info, "正在等待原设备重新连接并验证 root 权限…");
-    let reconnected = run(&["-s", serial, "wait-for-device"]);
-    cancellation.check()?;
-    reconnected.map_err(|error| format!("adb root 后等待设备 {serial} 重新连接失败：{error}"))?;
-    let verified = find_root(&mut |script| {
-        cancellation.check()?;
-        run(&["-s", serial, "shell", script])
-    });
+    let verified = verify_restarted_adb(serial, run, cancellation);
     cancellation.check()?;
     match verified {
         Ok(root) => {
@@ -279,12 +286,61 @@ fn prepare_root_using(
             };
             let detail: String = detail.chars().take(300).collect();
             Err(if detail.is_empty() {
-                format!("adb root 后仍{error}")
+                error
             } else {
-                format!("adb root 后仍{error}；ADB 返回：{detail}")
+                format!("{error}；ADB 返回：{detail}")
             })
         }
     }
+}
+
+/// A restarted TCP daemon may disappear from adb's transport list entirely.
+/// Reconnect only the selected endpoint. A successful connect message alone
+/// proves neither transport readiness nor root access.
+fn verify_restarted_adb(
+    serial: &str,
+    run: &mut AdbCommand<'_>,
+    cancellation: &OperationCancellation,
+) -> Result<&'static str, String> {
+    let tcp = Adb::is_tcp_serial(serial);
+    let attempts = if tcp { 4 } else { 1 };
+    for attempt in 1..=attempts {
+        if attempt > 1 {
+            cancellation.wait(Duration::from_millis(500));
+        }
+        cancellation.check()?;
+        let ready = if tcp {
+            let _ = run(&["connect", serial]);
+            cancellation.check()?;
+            run(&["-s", serial, "get-state"]).and_then(|state| {
+                if state.trim_ascii() == b"device" {
+                    Ok(())
+                } else {
+                    Err(String::from_utf8_lossy(&state).trim().to_owned())
+                }
+            })
+        } else {
+            run(&["-s", serial, "wait-for-device"]).map(|_| ())
+        };
+        cancellation.check()?;
+        if let Err(error) = ready {
+            if attempt == attempts {
+                return Err(format!(
+                    "adb root 后等待设备 {serial} 重新连接失败：{error}"
+                ));
+            }
+            continue;
+        }
+        let verified = find_root(&mut |script| {
+            cancellation.check()?;
+            run(&["-s", serial, "shell", script])
+        });
+        cancellation.check()?;
+        if verified.is_ok() || attempt == attempts {
+            return verified.map_err(|error| format!("adb root 后仍{error}"));
+        }
+    }
+    unreachable!()
 }
 
 fn shell_quote(value: &str) -> String {

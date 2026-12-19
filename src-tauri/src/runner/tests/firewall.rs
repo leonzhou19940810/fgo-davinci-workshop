@@ -29,14 +29,46 @@ impl TouchBackend for Counter {
 
 enum DialogFrame {
     Words(&'static str),
+    Animation(Screen, std::vec::IntoIter<&'static str>),
+    Rechecks(
+        std::array::IntoIter<Screen, 2>,
+        std::vec::IntoIter<&'static str>,
+    ),
+    Repeating {
+        screen: Screen,
+        clock: Arc<dyn clock::Clock>,
+        slow_error: bool,
+        reads: usize,
+    },
     LiveWords(&'static str, Box<dyn FnMut() -> Reading<Screen> + Send>),
 }
-use DialogFrame::{LiveWords, Words};
+use DialogFrame::{Animation, LiveWords, Words};
 
 impl ObservationPort for DialogFrame {
     fn ocr(&mut self, area: NormRect) -> Reading<OcrRegionResult> {
         let text = match *self {
             Words(text) | LiveWords(text, _) => text,
+            Animation(_, ref mut frames) | DialogFrame::Rechecks(_, ref mut frames) => {
+                frames.next().expect("unexpected OCR after veto")
+            }
+            DialogFrame::Repeating {
+                ref clock,
+                slow_error,
+                ref mut reads,
+                ..
+            } => {
+                *reads += 1;
+                assert!(*reads <= 200, "guard rechecks bypassed the wait deadline");
+                if slow_error {
+                    clock.sleep(Duration::from_millis(1100));
+                    return Err(CvError::Other("temporary OCR failure".into()));
+                }
+                if *reads % 2 == 1 {
+                    "败北"
+                } else {
+                    ""
+                }
+            }
         };
         if text == "unavailable" {
             return Err(CvError::Other("offline".into()));
@@ -56,6 +88,8 @@ impl ObservationPort for DialogFrame {
     fn screen(&mut self) -> Reading<Screen> {
         match self {
             Words(_) => Ok(Screen::Unknown),
+            Animation(screen, _) | DialogFrame::Repeating { screen, .. } => Ok(*screen),
+            DialogFrame::Rechecks(screens, _) => Ok(screens.next().expect("unexpected recheck")),
             LiveWords(_, read_screen) => read_screen(),
         }
     }
@@ -65,8 +99,19 @@ impl ObservationPort for DialogFrame {
     fn label(&mut self) -> Reading<(String, f64)> {
         unreachable!()
     }
-    fn element(&mut self, _: &str, _: &str) -> Reading<ElementMatch> {
-        unreachable!()
+    fn element(&mut self, screen: &str, name: &str) -> Reading<ElementMatch> {
+        let found = match (screen, name) {
+            (BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT) => matches!(self, LiveWords(..)),
+            ("InterludeCompletion", "reward_continue" | "reward_title") => true,
+            _ => panic!("unexpected element {screen}/{name}"),
+        };
+        Ok(ElementMatch {
+            found,
+            x: 0.5,
+            y: 0.9,
+            score: 1.,
+            region: None,
+        })
     }
     fn scene(&mut self) -> Reading<Option<(u32, u32)>> {
         unreachable!()
@@ -192,6 +237,497 @@ fn firewall_bare_defeat_words_still_stop_on_unconfirmed_or_unsafe_screens() {
     }
     assert!(tap_with_dialog(Some(APRecovery), Some(SupportSelect), "败北").is_err());
     assert!(tap_with_dialog(Some(SupportSelect), Some(APRecovery), "败北").is_err());
+}
+
+#[test]
+fn bare_defeat_blocks_even_the_skip_tap_outside_the_dialog() {
+    for screen in [
+        Screen::Battle,
+        Screen::Attack,
+        Screen::Unknown,
+        Screen::TeamConfirm,
+    ] {
+        let (mut firewall, calls) = guard(true);
+        firewall.observe(screen);
+        for text in [
+            "败北",
+            "战败",
+            "全灭",
+            "战斗失败",
+            "败北|撤退",
+            "行动力回复",
+        ] {
+            assert!(
+                firewall
+                    .dispatch(
+                        &mut Words(text),
+                        &AtomicBool::new(false),
+                        Gesture::Tap(SKIP_ANIMATION_BUTTON),
+                        Intent::Ordinary,
+                    )
+                    .is_err(),
+                "{screen} {text}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn skill_speedup_holds_above_the_dialog_require_a_clean_frame_each_time() {
+    let point = SKIP_ANIMATION_BUTTON;
+    assert_eq!(point.y, 0.095);
+    for screen in [
+        Screen::Battle,
+        Screen::Attack,
+        Screen::TeamConfirm,
+        Screen::Unknown,
+    ] {
+        let (mut firewall, calls) = guard(true);
+        firewall.observe(screen);
+        let mut hold = |text| {
+            firewall.dispatch(
+                &mut Words(text),
+                &AtomicBool::new(false),
+                Gesture::Swipe(point, point, 0, Some(420)),
+                Intent::Ordinary,
+            )
+        };
+        for text in [
+            "败北",
+            "战败",
+            "全灭",
+            "败北|撤退",
+            "使用圣晶石",
+            "使用令咒",
+            "是否续关",
+            "行动力回复",
+            "unavailable",
+        ] {
+            assert!(hold(text).is_err(), "{screen} {text}");
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        hold("技能发动").unwrap();
+        assert!(hold("是否续关").is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+fn animation_runner(
+    screen: Screen,
+    frames: Vec<&'static str>,
+    story: bool,
+) -> (Runner, Arc<AtomicUsize>) {
+    let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+    config.chapter_clear = true;
+    config.story_clear = story;
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runner = Runner::offline(
+        config,
+        vec![],
+        &run,
+        Arc::new(clock::VirtualClock::default()),
+        Box::new(Animation(screen, frames.into_iter())),
+        Box::new(Counter(calls.clone())),
+    );
+    assert_eq!(runner.detect_run_screen().unwrap(), screen);
+    runner.transition_battle_flow(BattleFlowEvent::AttackScreenDetected);
+    runner.transition_battle_flow(BattleFlowEvent::AttackCardsSubmitted {
+        at: runner.clock.now(),
+    });
+    runner.clock.sleep(Duration::from_secs(1));
+    (runner, calls)
+}
+
+#[test]
+fn transient_defeat_discards_the_skip_then_a_fresh_clean_poll_can_tap() {
+    for screen in [Screen::Unknown, Screen::Battle] {
+        for frames in [
+            vec!["败北", "", "", ""],
+            vec!["战败", "全灭", "", "", ""],
+            // The live firewall observes a subtitle after the initial guard.
+            vec!["", "战斗失败", "", "", ""],
+        ] {
+            let (mut runner, calls) = animation_runner(screen, frames, true);
+            if screen == Screen::Battle {
+                runner.handle_battle().unwrap();
+            } else {
+                assert_eq!(
+                    runner.skip_attack_animation_if_due(screen, false).unwrap(),
+                    GuardedPoll::Reobserve
+                );
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            assert!(matches!(
+                *runner.state.lock().unwrap(),
+                RunnerState::Running
+            ));
+            runner.clock.sleep(Duration::from_secs(1));
+            runner.detect_run_screen().unwrap();
+            assert_eq!(
+                runner.skip_attack_animation_if_due(screen, false).unwrap(),
+                GuardedPoll::Proceed
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
+    }
+}
+
+#[test]
+fn periodic_inactive_battle_probe_confirms_defeat_even_without_an_armed_skip() {
+    for sustained in [false, true] {
+        let frames = if sustained {
+            vec!["战败"; 3]
+        } else {
+            vec!["战败", ""]
+        };
+        let (mut runner, calls) = animation_runner(Screen::Battle, frames, false);
+        runner.battle = BattleState::new();
+        for _ in 0..4 {
+            runner.handle_battle().unwrap();
+        }
+        assert_eq!(
+            matches!(*runner.state.lock().unwrap(), RunnerState::Error { .. }),
+            sustained
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn sustained_defeat_first_seen_by_the_live_firewall_stops_without_a_tap() {
+    for screen in [Screen::Unknown, Screen::Battle] {
+        let (mut runner, calls) =
+            animation_runner(screen, vec!["", "败北", "战斗败北", "战斗败北"], true);
+        let start = runner.clock.now();
+        assert_eq!(
+            runner.skip_attack_animation_if_due(screen, false).unwrap(),
+            GuardedPoll::Stop(None)
+        );
+        assert_eq!(runner.clock.elapsed(start), Duration::from_millis(2500));
+        assert!(matches!(
+            *runner.state.lock().unwrap(),
+            RunnerState::Error { .. }
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn sustained_bare_defeat_requires_three_observations_and_never_taps() {
+    for screen in [Screen::Unknown, Screen::Battle] {
+        for text in ["败北", "战斗败北", "全灭", "战斗失败"] {
+            let (mut runner, calls) = animation_runner(screen, vec![text; 3], false);
+            let start = runner.clock.now();
+            assert_eq!(
+                runner.skip_attack_animation_if_due(screen, false).unwrap(),
+                GuardedPoll::Stop(None)
+            );
+            assert_eq!(runner.clock.elapsed(start), Duration::from_millis(2500));
+            assert!(
+                matches!(&*runner.state.lock().unwrap(), RunnerState::Error { message } if message.contains("战斗败北"))
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+#[test]
+fn explicit_revive_and_ap_recovery_stop_on_first_observation_even_during_recheck() {
+    for text in [
+        "使用圣晶石",
+        "使用令咒",
+        "是否续关",
+        "是否继续战斗",
+        "败北|撤退",
+        "撤退|续关",
+        "是否使用3划令咒或1个圣晶石续关？",
+        "行动力回复",
+    ] {
+        for delayed in [false, true] {
+            let frames = if delayed {
+                vec!["败北", text]
+            } else {
+                vec![text]
+            };
+            let (mut runner, calls) = animation_runner(Screen::Unknown, frames, true);
+            let start = runner.clock.now();
+            assert_eq!(
+                runner
+                    .skip_attack_animation_if_due(Screen::Unknown, false)
+                    .unwrap(),
+                GuardedPoll::Stop(None)
+            );
+            assert_eq!(
+                runner.clock.elapsed(start),
+                Duration::from_millis(if delayed { 1250 } else { 0 })
+            );
+            assert_eq!(
+                runner.progress.lock().unwrap().ap_recovery_seen,
+                text == "行动力回复"
+            );
+            assert!(matches!(
+                *runner.state.lock().unwrap(),
+                RunnerState::Error { .. }
+            ));
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+#[test]
+fn transient_defeat_discards_both_reward_tap_and_story_handoff_candidates() {
+    for story in [true, false] {
+        let (mut runner, calls) = animation_runner(Screen::Unknown, vec!["战败", ""], story);
+        let decision = if story {
+            runner.probe_story_clear_post_battle_completion(Screen::Unknown, true, 2)
+        } else {
+            runner.handle_chapter_clear_reward(Screen::Unknown)
+        };
+        assert_eq!(decision.unwrap(), GuardedPoll::Reobserve);
+        assert_eq!(runner.completed_mission_runs, 0);
+        assert!(matches!(
+            *runner.state.lock().unwrap(),
+            RunnerState::Running
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn defeat_guard_does_not_carry_bare_words_between_battle_and_unknown() {
+    use Screen::{Battle, Unknown};
+    for (initial, delayed, elapsed_ms) in [
+        (Battle, [Unknown, Unknown], 1250),
+        (Unknown, [Battle, Battle], 1250),
+        (Battle, [Battle, Unknown], 2500),
+        (Unknown, [Unknown, Battle], 2500),
+    ] {
+        // Cover both the pre-check and a first hit at the dispatch firewall.
+        for late in [false, true] {
+            let (mut runner, calls) = animation_runner(initial, vec![], false);
+            let mut words = vec!["败北"; 3];
+            if late {
+                words.insert(0, "");
+            }
+            runner.io = io::RunnerIo::Offline(Box::new(DialogFrame::Rechecks(
+                delayed.into_iter(),
+                words.into_iter(),
+            )));
+            let start = runner.clock.now();
+            assert_eq!(
+                runner.skip_attack_animation_if_due(initial, false).unwrap(),
+                GuardedPoll::Reobserve,
+                "{initial} -> {delayed:?}, late={late}"
+            );
+            assert_eq!(
+                runner.clock.elapsed(start),
+                Duration::from_millis(elapsed_ms)
+            );
+            assert!(matches!(
+                *runner.state.lock().unwrap(),
+                RunnerState::Running
+            ));
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+#[test]
+fn defeat_guard_prioritizes_explicit_danger_over_a_changed_screen() {
+    for (live, text, ap) in [
+        (Screen::Unknown, "使用令咒", false),
+        (Screen::Unknown, "行动力回复", true),
+        (Screen::APRecovery, "败北", true),
+    ] {
+        let (mut runner, calls) = animation_runner(Screen::Battle, vec![], false);
+        runner.io =
+            io::RunnerIo::Offline(Box::new(Animation(live, vec!["败北", text].into_iter())));
+        let start = runner.clock.now();
+        assert_eq!(
+            runner
+                .skip_attack_animation_if_due(Screen::Battle, false)
+                .unwrap(),
+            GuardedPoll::Stop(None)
+        );
+        assert_eq!(runner.clock.elapsed(start), Duration::from_millis(1250));
+        assert_eq!(runner.progress.lock().unwrap().ap_recovery_seen, ap);
+        assert!(matches!(
+            *runner.state.lock().unwrap(),
+            RunnerState::Error { .. }
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn defeat_guard_rechecks_actionability_even_when_battle_does_not_change() {
+    let (mut runner, calls) = animation_runner(Screen::Battle, vec![], false);
+    // LiveWords reports the attack button as present at the delayed probe.
+    runner.io = io::RunnerIo::Offline(Box::new(LiveWords("败北", Box::new(|| Ok(Screen::Battle)))));
+    let start = runner.clock.now();
+    assert_eq!(
+        runner
+            .skip_attack_animation_if_due(Screen::Battle, false)
+            .unwrap(),
+        GuardedPoll::Reobserve
+    );
+    assert_eq!(runner.clock.elapsed(start), Duration::from_millis(1250));
+    assert!(matches!(
+        *runner.state.lock().unwrap(),
+        RunnerState::Running
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn defeat_guard_discards_bare_words_after_a_screen_change_or_actionable_battle() {
+    for next in [
+        Screen::SupportSelect,
+        Screen::BattleResultLoot,
+        Screen::Attack,
+        Screen::Battle,
+    ] {
+        for change_on in [1, 2] {
+            let (mut runner, calls) = animation_runner(Screen::Unknown, vec![], false);
+            let mut reads = 0;
+            runner.io = io::RunnerIo::Offline(Box::new(LiveWords(
+                "败北",
+                Box::new(move || {
+                    reads += 1;
+                    Ok(if reads < change_on {
+                        Screen::Unknown
+                    } else {
+                        next
+                    })
+                }),
+            )));
+            let start = runner.clock.now();
+            assert_eq!(
+                runner
+                    .check_chapter_clear_defeat_guard(Screen::Unknown)
+                    .unwrap(),
+                GuardedPoll::Reobserve,
+                "{next}"
+            );
+            assert_eq!(
+                runner.clock.elapsed(start),
+                Duration::from_millis(1250 * change_on)
+            );
+            assert!(matches!(
+                *runner.state.lock().unwrap(),
+                RunnerState::Running
+            ));
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+#[test]
+fn defeat_guard_never_confirms_bare_words_from_an_unreadable_live_screen() {
+    let (mut runner, calls) = animation_runner(Screen::Unknown, vec![], false);
+    runner.io = io::RunnerIo::Offline(Box::new(LiveWords(
+        "战败",
+        Box::new(|| Err(CvError::Other("screen missing".into()))),
+    )));
+    assert_eq!(
+        runner
+            .check_chapter_clear_defeat_guard(Screen::Unknown)
+            .unwrap(),
+        GuardedPoll::Reobserve
+    );
+    assert!(matches!(
+        *runner.state.lock().unwrap(),
+        RunnerState::Running
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn defeat_guard_reobservations_do_not_renew_battle_or_unknown_deadlines() {
+    for screen in [Screen::Battle, Screen::Unknown] {
+        for slow_error in [false, true] {
+            let (mut runner, calls) = animation_runner(screen, vec![], false);
+            runner.config.unknown_screen_timeout_count = 10; // 5 seconds, 90 for inactive Battle.
+            let clock = runner.clock.clone();
+            let state = runner.state.clone();
+            runner.io = io::RunnerIo::Offline(Box::new(DialogFrame::Repeating {
+                screen,
+                clock: clock.clone(),
+                slow_error,
+                reads: 0,
+            }));
+            let start = clock.now();
+            runner.run();
+            let elapsed = clock.elapsed(start);
+            let (budget, message) = if screen == Screen::Battle {
+                (Duration::from_secs(90), "战斗画面长时间未恢复")
+            } else {
+                (Duration::from_secs(5), "无法识别当前画面")
+            };
+            let state = state.lock().unwrap();
+            assert!(
+                matches!(&*state, RunnerState::Error { message: reason } if reason.contains(message)),
+                "{screen} slow={slow_error} {state:?}"
+            );
+            // A read already in flight can straddle the deadline, never a new budget.
+            assert!(
+                elapsed >= budget && elapsed < budget + Duration::from_millis(1750),
+                "{screen} slow={slow_error} elapsed={elapsed:?}"
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+#[test]
+fn reward_dispatch_drops_a_late_bare_word_and_only_taps_a_fresh_reward() {
+    for screen in [Screen::Unknown, Screen::InterludeCompletion] {
+        let (mut runner, calls) = animation_runner(screen, vec!["", "败北", "", "", ""], false);
+        assert_eq!(
+            runner.handle_chapter_clear_reward(screen).unwrap(),
+            GuardedPoll::Reobserve
+        );
+        assert_eq!(runner.completed_mission_runs, 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            *runner.state.lock().unwrap(),
+            RunnerState::Running
+        ));
+        runner.detect_run_screen().unwrap();
+        assert!(matches!(
+            runner.handle_chapter_clear_reward(screen).unwrap(),
+            GuardedPoll::Stop(Some(_))
+        ));
+        assert_eq!(runner.completed_mission_runs, 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            *runner.state.lock().unwrap(),
+            RunnerState::Finished
+        ));
+    }
+}
+
+#[test]
+fn reward_dispatch_stops_immediately_on_late_explicit_danger() {
+    for screen in [Screen::Unknown, Screen::InterludeCompletion] {
+        for danger in ["使用圣晶石", "是否续关", "行动力回复"] {
+            let (mut runner, calls) = animation_runner(screen, vec!["", danger], false);
+            let start = runner.clock.now();
+            assert_eq!(
+                runner.handle_chapter_clear_reward(screen).unwrap(),
+                GuardedPoll::Stop(None)
+            );
+            assert_eq!(runner.clock.elapsed(start), Duration::ZERO);
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            assert_eq!(runner.completed_mission_runs, 0);
+            assert!(matches!(
+                *runner.state.lock().unwrap(),
+                RunnerState::Error { .. }
+            ));
+        }
+    }
 }
 
 #[test]

@@ -1,6 +1,15 @@
 use super::*;
 use crate::runner::engine::CompletionMessage;
 
+/// After a transient warning, discard the entire poll, including any other
+/// fallback tap or completion candidate derived from the original frame.
+#[derive(Debug, PartialEq)]
+pub(in crate::runner) enum GuardedPoll {
+    Proceed,
+    Reobserve,
+    Stop(Option<CompletionMessage>),
+}
+
 /// Latch the most recent battle-result screen across the post-loot transition
 /// so a single false-positive `Screen::Battle` fade frame between
 /// `BattleResultLoot` and the returned chapter map / reward screen cannot wipe
@@ -129,11 +138,18 @@ pub(crate) fn cn_reward_continue_ocr_point(
 impl Runner {
     /// Only chapter-clear runs recognize this reward page. The queue still
     /// verifies the actual node state before calling its reward completed.
-    pub(crate) fn handle_chapter_clear_reward(&mut self) -> AutomationResult<bool> {
+    pub(in crate::runner) fn handle_chapter_clear_reward(
+        &mut self,
+        screen: Screen,
+    ) -> AutomationResult<GuardedPoll> {
         let next = self
             .observations()
             .element("InterludeCompletion", "reward_continue")?;
         let tap_point = if next.found {
+            let guard = self.check_chapter_clear_defeat_guard(screen)?;
+            if guard != GuardedPoll::Proceed {
+                return Ok(guard);
+            }
             let title = self
                 .observations()
                 .element("InterludeCompletion", "reward_title")?;
@@ -143,9 +159,6 @@ impl Runner {
                 // Section / chapter reward variants (e.g. `获得小节 通关报酬`) have
                 // different header layouts whose template scores below 0.82 even
                 // when `reward_continue` (`请点击游戏界面`) matches at >0.99.
-                if self.check_chapter_clear_defeat_guard()? {
-                    return Ok(false);
-                }
                 let bot = self
                     .observations()
                     .ocr(CN_REWARD_CONTINUE_OCR_AREA)
@@ -157,28 +170,33 @@ impl Runner {
             None
         };
         let Some(point) = tap_point else {
-            return Ok(false);
+            return Ok(GuardedPoll::Proceed);
         };
-        if !self.tap_at("ChapterClearReward", point) {
-            return Ok(false);
+        let dispatch = self.tap_with_defeat_guard(screen, "ChapterClearReward", point)?;
+        if dispatch != GuardedPoll::Proceed {
+            return Ok(dispatch);
         }
         // The hook is gated to a single run whose count is still zero. The
         // ordinary continue handler has already ended any counted run.
         self.completed_mission_runs = 1;
         self.emit_run_progress();
         self.transition_lifecycle(RunnerLifecycleEvent::Finished);
-        Ok(true)
+        Ok(GuardedPoll::Stop(Some((
+            "",
+            "本场首通奖励已确认，返回核对关卡进度",
+        ))))
     }
 
     /// Hand control back to `cn_chapter_clear::story_phase` once a story battle
     /// has clearly moved past battle results into a reward/cutscene/unlock screen
     /// (`请点击游戏界面`, `获得小节 通关报酬`, holy grail, welfare servant reveal,
     /// credits, map unlock, etc.) instead of timing out 100 ticks in `Unknown`.
-    pub(crate) fn probe_story_clear_post_battle_completion(
+    pub(in crate::runner) fn probe_story_clear_post_battle_completion(
         &mut self,
+        screen: Screen,
         after_battle_result: bool,
         unknown_count: u32,
-    ) -> AutomationResult<Option<CompletionMessage>> {
+    ) -> AutomationResult<GuardedPoll> {
         let has_reward_continue = self
             .observations()
             .element("InterludeCompletion", "reward_continue")
@@ -204,10 +222,11 @@ impl Runner {
             || has_ocr_continue
             || sustained_post_result_unknown)
         {
-            return Ok(None);
+            return Ok(GuardedPoll::Proceed);
         }
-        if self.check_chapter_clear_defeat_guard()? {
-            return Ok(None);
+        let guard = self.check_chapter_clear_defeat_guard(screen)?;
+        if guard != GuardedPoll::Proceed {
+            return Ok(guard);
         }
         let reason = if has_reward_continue || has_ocr_continue {
             "本场剧情战斗已进入通关报酬/继续画面，交回主线物语流程处理"
@@ -216,7 +235,9 @@ impl Runner {
         } else {
             "本场剧情战斗已结算并离开结算页，交回主线物语流程继续处理后续过场与奖励"
         };
-        Ok(Some(self.finish_story_clear_post_battle_handoff(reason)))
+        Ok(GuardedPoll::Stop(Some(
+            self.finish_story_clear_post_battle_handoff(reason),
+        )))
     }
 
     /// Free Quest first-clear stages 1/3 and 2/3 return straight from battle

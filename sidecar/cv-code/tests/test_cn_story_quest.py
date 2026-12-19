@@ -330,6 +330,426 @@ def test_yellow_apo_uses_direct_digit_recognizer_and_zero_ap_ribbon_when_detecto
     assert read_cn_story_list(img, rec_ribbon)["rows"][0]["ap"] == 0
 
 
+def _oc2_cost(text="APO", conf=.9847):
+    return _frag(text, .611, 304/1080, .040, 43/1080, conf)
+
+
+def _oc2_ap(*fragments, retry=(), free=False):
+    from mash_cv.cn_story_quest import _parse_ap_observation
+
+    return _parse_ap_observation(
+        np.zeros((1080, 1920, 3), np.uint8),
+        [f for f in fragments if f["ocrConfidence"] >= .88], list(fragments), 175,
+        lambda *_: {"fragments": retry}, is_free_quest=free,
+    )
+
+
+@pytest.mark.parametrize("token", ["APO", "APC", "AP"])
+@pytest.mark.parametrize("color", [(0, 205, 255), (242, 242, 242)])
+def test_fixed_cost_box_reads_digit_inside_label_without_campaign_text(token, color):
+    from mash_cv import cv as mcv
+
+    img = _load(INTERLUDE_CN_DATA / "returned.jpg")
+    img[290:361, 1180:1355] = 85
+    # OC II: the zero is *inside* the merged label, not after its right edge.
+    cv2.ellipse(img, (1231, 325), (8, 13), 0, 0, 360, color, 4)
+    # Progress-strip blue in the crop must not widen the yellow digit mask.
+    img[310:340, 1310:1325] = (251, 179, 62)
+
+    def recognize(_, area):
+        if area["h"] < 1:
+            return {"fragments": []}
+        return {"fragments": [
+            _frag("难以忘怀之物", .605, 195/1080), _oc2_cost(token),
+            _frag("开放条件缓和中！剩余12日", .731, 357/1080, .219, 44/1080),
+        ]}
+
+    row = read_cn_story_list(img, recognize, text_recognizer=mcv._get_ocr().text_recognizer)["rows"][0]
+    assert (row["title"], row["ap"], row["itemCost"]) == ("难以忘怀之物", 0, False)
+
+
+def test_free_quest_reads_fixed_box_when_low_resolution_detector_misses():
+    from mash_cv import cv as mcv
+    from mash_cv.cn_free_quest import read_cn_free_quest
+
+    img = _load(FREE_DATA / "oc3-pending.png", (540, 304))
+    img[102:118, 335:] = 0  # Remove the entire campaign line.
+
+    def recognize(image, area):
+        if area["w"] == .48:
+            return {"fragments": [_oc2_cost()]}
+        if image.shape[:2] == (1080, 1920):
+            return {"fragments": []}
+        return mcv._ocr_region(image, area)
+
+    result = read_cn_free_quest(img, _frag("幻想巡游", .61, 197/1080)["region"], recognize)
+    assert result["ap"] == 0 and not result["apConflict"]
+
+
+@pytest.mark.parametrize("file,top,expected", [
+    ("oc3-pending.png", 184, 0), ("oc2-claimed.png", 184, 21), ("oc2-claimed.png", 465, 22),
+])
+def test_direct_letter_o_needs_a_numeric_reread_of_the_entire_mask(file, top, expected):
+    from mash_cv import cv as mcv
+    from mash_cv.cn_story_quest import _recognize_ap_digit
+
+    img = _load(FREE_DATA / file)
+    area = dict(x=.632, y=(top + 117)/1080, w=.058, h=66/1080)
+    assert _recognize_ap_digit(img, area, lambda _: ([("O", .999)], 0)) is None
+
+    def misread_gray(crops):
+        if np.any((crops[0] > 0) & (crops[0] < 255)):
+            return [("O", .999)], 0
+        return mcv._get_ocr().text_recognizer(crops)
+
+    assert _recognize_ap_digit(img, area, misread_gray) == expected
+
+
+@pytest.mark.parametrize("banner", [
+    "消耗APO！举办期间12日", "消耗AP〇举办期间12日", "首次通关前消耗AP为O!举办期间5日",
+    "消耗 AP 为 〇期间", "消耗AP０！举办期间12日",
+])
+def test_same_card_campaign_needs_explicit_ap_and_delimited_zero(banner):
+    promo = _frag(banner, .731, 357/1080, .219, 44/1080, .9404)
+    assert _oc2_ap(_oc2_cost(), promo)[0] == 0
+    assert _oc2_ap(_oc2_cost("AP"), promo, free=True)[0] == 0
+    assert _oc2_ap(promo)[0] is None
+    assert _oc2_ap(_oc2_cost(), dict(promo, ocrConfidence=.87))[0] is None
+    assert _oc2_ap(_oc2_cost(), _frag(banner, .731, 650/1080))[0] is None
+
+
+@pytest.mark.parametrize("suffix", ["10", "40", "01", "O1", "〇４", "O", "〇", "OFF", "O.5"])
+def test_ambiguous_or_nonzero_banner_is_not_zero(suffix):
+    assert _oc2_ap(_oc2_cost(), _frag("消耗AP" + suffix, .731, 357/1080))[0] is None
+
+
+def test_story_discount_pill_needs_fixed_ap_and_cannot_be_a_refund():
+    pill = _frag("消耗 全剧情无消耗", .61, 267/1080, .1)
+    assert _oc2_ap(_oc2_cost(), pill)[0] == 0
+    assert _oc2_ap(_oc2_cost("AP"), pill)[0] == 0
+    assert _oc2_ap(pill)[0] is None
+    assert _oc2_ap(_oc2_cost(), dict(pill, ocrConfidence=.87))[0] is None
+    assert _oc2_ap(_oc2_cost(), _frag("全剧情无消耗", .75, 357/1080))[0] is None
+    assert _oc2_ap(_oc2_cost(), _frag("失败时无消耗", .63, 267/1080))[0] is None
+    assert _oc2_ap(_oc2_cost(), pill, _frag("消耗AP40！", .731, 357/1080, conf=.79))[0] is None
+
+
+@pytest.mark.parametrize("price", ["1", "5", "10", "20", "21", "40", "４０", "4O"])
+@pytest.mark.parametrize("score", [.75, .87, .99])
+def test_discount_cannot_overrule_nonzero_cost_or_neighbor(price, score):
+    labels = [_frag("全剧情无消耗", .64, 267/1080), _frag("消耗APO！举办期间12日", .731, 357/1080)]
+    paid = _oc2_cost("AP " + price, score)
+    neighbor = _frag(price, .642, 310/1080, .021, .03, score)
+    zero = _frag("0", .638, 310/1080, .015)
+    for parts in ([paid], [_oc2_cost(), paid], [_oc2_cost(), neighbor], [_oc2_cost("AP0"), neighbor]):
+        assert _oc2_ap(*parts, *labels, retry=[zero])[0] != 0
+    assert _oc2_ap(_oc2_cost(), *labels, retry=[neighbor])[0] != 0
+
+
+@pytest.mark.parametrize("marker", [
+    "失败时无消耗", "K P", "风暴罐", "虚数道具", "虚数之鱼鳞", "御铃行灯", "消耗道具", "入场券×2",
+])
+def test_discount_and_zero_retry_cannot_waive_item_cost(marker):
+    evidence = [
+        _frag(marker, .64, 267/1080, .08, .03, .80),
+        _frag("全剧情无消耗", .61, 267/1080), _frag("消耗APO！举办期间12日", .731, 357/1080),
+    ]
+    retry = [_frag("0", .64, 310/1080, .02)]
+    assert _oc2_ap(_oc2_cost(), *evidence, retry=retry)[0] is None
+    # Free Quest has no itemCost field. Missing alone would let Rust's AP0 win.
+    assert _oc2_ap(_oc2_cost("AP0"), *evidence, free=True)[:2] == (None, True)
+    tight = [_frag(marker, .64, 310/1080, .024, conf=.81), *retry]
+    assert _oc2_ap(_oc2_cost(), evidence[-1], retry=tight)[0] is None
+    assert _oc2_ap(_oc2_cost(), evidence[-1], retry=tight, free=True)[:2] == (None, True)
+
+
+@pytest.mark.parametrize("marker", ["失败时无消耗", "KP", "风暴罐", "虚数道具", "御铃行灯"])
+def test_explicit_ap_zero_does_not_authorize_other_prices(marker):
+    img = _load(INTERLUDE_CN_DATA / "returned.jpg")
+    row = read_cn_story_list(img, _row_mock_recognizer({
+        175: [_oc2_cost("AP0"), _frag(marker, .64, 267/1080, .08, .03, .80)],
+    }))["rows"][0]
+    assert row["ap"] is None or row["itemCost"]
+
+
+def _both_cost_readers(monkeypatch, row, retry, *, image=None, direct=None, arrow=1355, top=184):
+    from mash_cv import cn_story_quest as story
+    from mash_cv.cn_free_quest import read_cn_free_quest
+
+    monkeypatch.setattr(story, "_discover_arrow_rows", lambda _: [(arrow, top + 120)])
+    monkeypatch.setattr(story, "_read_progress_strip", lambda *_: (0, 3, False))
+    if image is None:
+        image = np.zeros((1080, 1920, 3), np.uint8)
+    title = _frag("幻想巡游", .61, (top + 23)/1080, .08, 34/1080)
+
+    def recognize(_, area):
+        fragments = [title, *row] if area["w"] >= .48 else retry(area)
+        return {"fragments": fragments}
+
+    story_row, = read_cn_story_list(image, recognize, text_recognizer=direct)["rows"]
+    free = read_cn_free_quest(image, title["region"], recognize, direct)
+    return story_row, free
+
+
+def _discount_row():
+    return [
+        _frag("APO", .611, 313/1080, .040, 43/1080),
+        _frag("消耗APO！举办期间12日", .731, 365/1080, .21, conf=.94),
+    ]
+
+
+@pytest.mark.parametrize("gap", [12, 13])
+def test_real_ocr_broken_white_ten_reads_as_punctuated_zero(monkeypatch, gap):
+    from mash_cv import cn_story_quest as story, cv as mcv
+    from mash_cv.cn_free_quest import read_cn_free_quest
+
+    # Simulate AP 10 on a pending card. Use the real 1 from AP 21 and
+    # the red channel of the yellow 0 for white ink, retaining the banner.
+    paid = _load(FREE_DATA / "oc2-claimed.png")
+    pending = _load(FREE_DATA / "oc3-pending.png")
+    frame = pending.copy()
+    frame[300:356, 1160:1326] = paid[300:356, 1160:1326]
+    frame[317:352, 1222:1270] = 116
+    frame[318:351, 1225:1240] = paid[318:351, 1245:1260]
+    frame[318:351, 1242:1262] = pending[318:351, 1224:1244, 2, None]
+    frame[329:329 + gap, 1224:1240] = 116
+    small = cv2.resize(frame, (540, 304), interpolation=cv2.INTER_AREA)
+    monkeypatch.setattr(mcv, "_current_server", "CN")
+    direct = mcv._get_ocr().text_recognizer
+    detections = []
+
+    def recognize(image, area):
+        result = mcv._ocr_region(image, area)
+        if area["w"] in (.53, .48):
+            detections.append(any(f["text"] == "AP:0" and f["ocrConfidence"] >= .88
+                                  for f in result["fragments"]))
+        return result
+
+    row = read_cn_story_list(small, recognize, text_recognizer=direct)["rows"][0]
+    free = read_cn_free_quest(small, {"y": 204/1080, "h": 40/1080}, recognize, direct)
+    assert detections == [True, True]
+    assert row["ap"] is None and not row["itemCost"]
+    assert free["ap"] is None and free["apConflict"]
+    # Even a second OCR pass reading just the final 0 cannot clear the price.
+    enlarged = cv2.resize(small, (1920, 1080), interpolation=cv2.INTER_AREA)
+    assert story._partial_price(enlarged, 184, .690)
+    row, free = _both_cost_readers(
+        monkeypatch, _discount_row(), lambda _: [_frag("0", .642, .29, .016)], image=small,
+    )
+    assert row["ap"] is None and free["ap"] is None and free["apConflict"]
+
+
+@pytest.mark.parametrize("token", ["AP:0", "AP：0", "AP.0", "AP·0", "消耗 AP：０"])
+@pytest.mark.parametrize("stage", ["row", "pill"])
+def test_punctuated_zero_needs_independent_digits_even_with_discount(monkeypatch, token, stage):
+    apo, banner = _discount_row()
+    suspect = dict(apo, text=token, ocrConfidence=.961)
+    parts = [banner, _frag("全剧情无消耗", .61, 267/1080)]
+    if stage == "row":
+        parts.append(suspect)
+
+    def read(digits):
+        def retry(area):
+            return [suspect] if area["x"] == .595 else digits
+        return _both_cost_readers(monkeypatch, parts, retry)
+
+    for digits in ([], [_frag("0", .642, .29, .016, conf=.89)], [suspect], [_frag("10", .64, .29, .02)]):
+        row, free = read(digits)
+        assert row["ap"] is None and free["ap"] is None and free["apConflict"]
+    row, free = read([_frag("0", .642, .29, .016, conf=.99)])
+    assert row["ap"] == free["ap"] == 0 and not free["apConflict"]
+
+
+def test_punctuated_zero_can_be_confirmed_by_a_clean_single_glyph(monkeypatch):
+    from mash_cv import cv as mcv
+
+    apo, _ = _discount_row()
+    parts = [dict(apo, text="AP:0")]
+    row, free = _both_cost_readers(monkeypatch, parts, lambda _: [])
+    assert row["ap"] is None and free["ap"] is None and free["apConflict"]
+    row, free = _both_cost_readers(
+        monkeypatch, parts, lambda _: [],
+        image=_load(FREE_DATA / "oc3-pending.png"), direct=mcv._get_ocr().text_recognizer,
+    )
+    assert row["ap"] == free["ap"] == 0 and not free["apConflict"]
+
+
+@pytest.mark.parametrize("price", ["10", "20", "40"])
+@pytest.mark.parametrize("white", [True, False])
+def test_broken_tens_at_540x304_cannot_leave_a_free_trailing_zero(monkeypatch, price, white):
+    from mash_cv import cv as mcv
+    from mash_cv.cn_story_quest import _recognize_ap_digit
+
+    # Preserve the real downsampled AP 2 from AP 21 for the white AP 20 case.
+    image = _load(FREE_DATA / "oc2-claimed.png", (540, 304))
+    image[88:101, 349:362] = 79
+    ink = (255, 255, 255) if white else (0, 215, 255)
+    if price != "20" or not white:
+        image[89:100, 343:350] = 75
+        cv2.putText(image, price[0], (343, 98), cv2.FONT_HERSHEY_SIMPLEX, .32, ink, 1)
+        image[93:95, 343:350] = 75
+    cv2.ellipse(image, (352, 94), (2, 4), 0, 0, 360, ink, 2)
+    direct = mcv._get_ocr().text_recognizer if white and price == "20" else lambda _: ([("0", .99)], 0)
+    frame = cv2.resize(image, (1920, 1080), interpolation=cv2.INTER_AREA)
+    area = dict(x=.632, y=302/1080, w=.058, h=65/1080)
+    assert _recognize_ap_digit(frame, area, direct) is None
+    row, free = _both_cost_readers(
+        monkeypatch, _discount_row(), lambda _: [], image=image, direct=direct,
+    )
+    assert row["ap"] is None
+    assert free["ap"] is None and free["apConflict"]
+
+
+@pytest.mark.parametrize("case", ["left_clipped", "clipped_tip", "residual_stroke", "shifted"])
+def test_incomplete_price_vetoes_a_confident_zero_crop(monkeypatch, case):
+    image = np.full((1080, 1920, 3), 80, np.uint8)
+    center = 1254 if case == "shifted" else 1236
+    cv2.ellipse(image, (center, 334), (8, 13), 0, 0, 360, (255, 255, 255), 3)
+    if case == "left_clipped":
+        image[322:346, 1210:1217] = 245
+    if case == "clipped_tip":
+        image[318:324, 1210:1217] = 245
+    if case == "residual_stroke":
+        image[329:340, 1220:1223] = 245
+    row, free = _both_cost_readers(
+        monkeypatch, _discount_row(), lambda _: [_frag("0", .64, 315/1080, .015)], image=image,
+    )
+    assert row["ap"] is None and free["ap"] is None and free["apConflict"]
+
+
+@pytest.mark.parametrize("source", ["standalone", "split", "split_price", "banner"])
+@pytest.mark.parametrize("zero_pass", ["row", "pill", "tight", "direct", "campaign"])
+def test_paid_evidence_survives_every_zero_path(monkeypatch, source, zero_pass):
+    apo, promo = _discount_row()
+    parts = [promo]
+    if source == "banner":
+        parts.append(_frag("消耗AP40！举办期间12日", .731, 365/1080, .21, conf=.79))
+    else:
+        if source == "split":
+            parts.extend([_frag("A", .611, .29, .012), _frag("P", .623, .29, .012)])
+        if source == "split_price":
+            parts.extend([_frag("A", .611, .29, .012), _frag("P20", .623, .29, .038, conf=.85)])
+        else:
+            parts.append(_frag("20", .638, .29, .023, conf=.85))
+    if zero_pass == "row":
+        parts.append(dict(apo, text="AP0"))
+    elif zero_pass != "pill" and source == "banner":
+        parts.append(apo)
+
+    def retry(area):
+        if area["x"] == .595:
+            return [dict(apo, text="AP0" if zero_pass == "pill" else "APO")]
+        return [_frag("0", .64, .29, .015)] if zero_pass == "tight" else []
+
+    image = np.zeros((1080, 1920, 3), np.uint8)
+    if zero_pass == "direct":
+        image[322:347, 1225:1243] = (0, 225, 255)
+    row, free = _both_cost_readers(
+        monkeypatch, parts, retry, image=image, direct=lambda _: ([("0", .99)], 0),
+    )
+    assert row["ap"] is None
+    assert free["ap"] is None and free["apConflict"]
+    assert (40 if source == "banner" else 20) in free["apObserved"]
+
+
+@pytest.mark.parametrize("price,expected", [("20", 20), ("４O", 40)])
+def test_unconfirmed_standalone_price_is_retained_without_authorizing_entry(monkeypatch, price, expected):
+    parts = [_frag(price, .638, .29, .023, conf=.85)]
+    row, free = _both_cost_readers(monkeypatch, parts, lambda _: [])
+    assert row["ap"] is None and free["ap"] is None
+    assert free["apObserved"] == [expected] and not free["apConflict"]
+
+
+@pytest.mark.parametrize("stage", ["pill", "tight", "wide"])
+@pytest.mark.parametrize("split", [False, True])
+def test_ticket_visible_only_on_cost_retry_is_a_row_item_cost(monkeypatch, stage, split):
+    apo, promo = _discount_row()
+    parts = [promo] if stage == "pill" else [apo, promo]
+    price = [_frag("入场券2", .636, .29, .045, conf=.98)]
+    if split:
+        price = [_frag("入场券", .636, .29, .03), _frag("2", .669, .29, .012)]
+
+    def retry(area):
+        kind = "pill" if area["x"] == .595 else "tight" if area["x"] == .632 else "wide"
+        if kind != stage:
+            return []
+        return [*price, apo if stage == "pill" else _frag("0", .64, .29, .014)]
+
+    row, free = _both_cost_readers(monkeypatch, parts, retry)
+    assert row["itemCost"] and row["ap"] is None and "消耗活动道具" in row["evidence"]
+    assert free["ap"] is None and free["apConflict"]
+
+
+@pytest.mark.parametrize("via_detector", [True, False])
+def test_item_seen_only_on_masked_reread_stops_both_readers(monkeypatch, via_detector):
+    from mash_cv import cn_story_quest as story
+    from mash_cv.cn_free_quest import read_cn_free_quest
+
+    monkeypatch.setattr(story, "_discover_arrow_rows", lambda _: [(1355, 304)])
+    monkeypatch.setattr(story, "_read_progress_strip", lambda *_: (0, 3, False))
+    frame = _load(FREE_DATA / "oc3-pending.png")
+    title = _frag("幻想巡游", .61, 204/1080, .08, 40/1080)
+
+    def recognize(image, area):
+        if image.shape[0] != 1080:
+            return {"fragments": [_frag("入场券2", .1, .2, .8, .6, .98)]}
+        return {"fragments": [title, *_discount_row()] if area["w"] >= .48 else []}
+
+    direct = None if via_detector else lambda _: ([("入场券2", .98)], 0)
+    row, = read_cn_story_list(frame, recognize, text_recognizer=direct)["rows"]
+    free = read_cn_free_quest(frame, title["region"], recognize, direct)
+    assert row["itemCost"] and row["ap"] is None
+    assert free["ap"] is None and free["apConflict"]
+
+
+@pytest.mark.parametrize("error", [TimeoutError, RuntimeError, ValueError])
+@pytest.mark.parametrize("file,top", [
+    (FREE_DATA / "oc3-pending.png", 184),
+    (FREE_DATA.parent / "real_feedback/images/cn_lb5_olympus_frontline_underground_0ap_real.jpg", 176),
+])
+def test_failed_digit_retry_never_uses_discount(monkeypatch, error, file, top):
+    calls = []
+
+    def fail(crops):
+        calls.append(len(crops))
+        raise error("digit worker failed")
+
+    row, free = _both_cost_readers(
+        monkeypatch, _discount_row(), lambda _: [], image=_load(file), direct=fail, top=top,
+    )
+    assert calls == [1, 1]
+    assert row["ap"] is None and free["ap"] is None and free["apConflict"]
+
+
+def test_free_quest_skipped_digit_retry_is_not_missing_evidence(monkeypatch):
+    from mash_cv import cn_story_quest as story
+    monkeypatch.setattr(story, "ocr_budget_remaining", lambda: 3.5)
+    row, free = _both_cost_readers(
+        monkeypatch, _discount_row(), lambda _: pytest.fail("retry called after budget expired"),
+    )
+    assert row["ap"] is None and free["ap"] is None and free["apConflict"]
+
+
+@pytest.mark.parametrize("size", [(1280, 800), (1920, 1080), (2340, 1080)])
+def test_cost_crops_exclude_progress_reward_and_adjacent_rows(monkeypatch, size):
+    areas = []
+    noise = [
+        _frag("任务进行度", .682, .25, .08), _frag("1/3", .692, .29, .03),
+        _frag("x3", .83, .29, .025), _frag("40", .64, .55, .02),
+        _frag("消耗AP40！", .73, .61, .16),
+    ]
+    def retry(area):
+        areas.append(area)
+        return noise
+
+    row, free = _both_cost_readers(
+        monkeypatch, [*_discount_row(), *noise], retry,
+        image=np.zeros((size[1], size[0], 3), np.uint8), arrow=1330,
+    )
+    assert row["ap"] == free["ap"] == 0 and not free["apConflict"]
+    assert len(areas) >= 4 and all(a["x"] + a["w"] < .682 for a in areas)
+
+
 def test_locked_story_row_and_orange_map_spot_badge_detection():
     from mash_cv.cn_story_quest import find_cn_map_spot_badges
 
@@ -604,7 +1024,7 @@ def test_split_ap_o_bare_ap_and_non_numeric_tight_crop_recover_zero_ap_safely():
         == 0
     )
 
-    # 4) Full-width digit "AP０" and "消耗AP:0" parse directly.
+    # 4) Full-width digit "AP０" and nonzero "消耗AP:5" parse directly.
     rec_fw = _row_mock_recognizer(
         {
             227: [

@@ -8,7 +8,7 @@ mod network_retry;
 mod support_unavailable;
 pub(super) use network_retry::NetworkRetryAction;
 
-const DIALOG_AREA: NormRect = NormRect {
+pub(super) const DIALOG_AREA: NormRect = NormRect {
     x: 0.12,
     y: 0.10,
     w: 0.76,
@@ -50,6 +50,8 @@ pub(super) struct ClickFirewall {
     recovery_items: Vec<ApRecoveryItem>,
     cn: bool,
 }
+
+pub(super) const BARE_DEFEAT: &str = "检测到战败画面，已暂停点击";
 
 const STALE_CONFIRM: &str = "确认弹窗画面在点击前发生变化，已取消本次点击并暂停核对";
 
@@ -188,7 +190,16 @@ impl ClickFirewall {
         if !recovery && self.last_screen == Some(Screen::APRecovery) {
             return Err("检测到 AP 回复弹窗，已阻止非回复操作".into());
         }
-        if !self.cn || (!story_recovery && !gesture.intersects_dialog()) {
+        // Scrcpy encodes the skill speedup above the dialog as a stationary
+        // swipe. Both the first press and each retry need a live check.
+        let tap_or_hold = matches!(gesture, Gesture::Tap(_))
+            || matches!(gesture, Gesture::Swipe(from, to, _, Some(_)) if from == to);
+        let battle_input = tap_or_hold
+            && (matches!(
+                self.last_screen,
+                Some(Screen::Battle | Screen::Attack | Screen::Unknown | Screen::TeamConfirm)
+            ) || (self.protected && self.last_screen == Some(Screen::InterludeCompletion)));
+        if !self.cn || (!story_recovery && !battle_input && !gesture.intersects_dialog()) {
             return match intent {
                 Intent::ConfirmRecovery(item, budget) => {
                     RecoverySpend::checked(item, budget, None).map(Some)
@@ -260,6 +271,9 @@ impl ClickFirewall {
                 return Err("检测到续关或资源消耗确认，已阻止误触".into());
             }
         } else if contains_defeat_revive_prompt(rows) && !self.confirmed_support_or_result(port) {
+            if !has_strategy_tip_header(rows) {
+                return Err(BARE_DEFEAT.into());
+            }
             let buttons = port
                 .ocr(STORY_INFO_MODAL_BUTTON_AREA)
                 .map_err(|e| e.to_string())?;
@@ -267,7 +281,7 @@ impl ClickFirewall {
                 classify_cn_story_modal(rows, rows, &buttons.fragments),
                 CnStoryModalVerdict::SafeStrategyTipClose(_)
             ) {
-                return Err("检测到战败画面，已暂停点击".into());
+                return Err(BARE_DEFEAT.into());
             }
         }
         match intent {

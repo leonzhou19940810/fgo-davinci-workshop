@@ -32,6 +32,17 @@ fn unknown_timeout_only_explains_sustained_black_frames() {
 }
 
 impl Runner {
+    // A veto discards all fallback actions for this poll, but cannot renew
+    // the recognition deadline, even when OCR itself took a long time.
+    fn wait_for_unknown_recheck(&self, since: Instant, budget: Duration) -> AutomationResult<()> {
+        let remaining = budget.saturating_sub(self.clock.elapsed(since));
+        self.clock.sleep(POLL_INTERVAL.min(remaining));
+        if self.clock.elapsed(since) >= budget {
+            return Err("无法识别当前画面".into());
+        }
+        Ok(())
+    }
+
     // -- main loop -----------------------------------------------------------
 
     pub fn run(self) {
@@ -356,9 +367,20 @@ impl Runner {
                 effective_post_result,
                 screen,
                 self.completed_mission_runs,
-            ) && self.handle_chapter_clear_reward()?
-            {
-                return Ok(Some(("", "本场首通奖励已确认，返回核对关卡进度")));
+            ) {
+                let poll_start = self.clock.now();
+                match self.handle_chapter_clear_reward(screen)? {
+                    GuardedPoll::Stop(message) => return Ok(message),
+                    GuardedPoll::Reobserve => {
+                        observe_unknown(&mut unknown_count, &mut unknown_since, poll_start);
+                        self.wait_for_unknown_recheck(
+                            unknown_since.expect("first unknown observed"),
+                            settlement_budget,
+                        )?;
+                        continue;
+                    }
+                    GuardedPoll::Proceed => {}
+                }
             }
 
             if chapter_clear_returned_to_map_probe(
@@ -427,10 +449,11 @@ impl Runner {
             if screen != Screen::Battle {
                 self.battle.battle_not_actionable_polls = 0;
             }
-            if !matches!(screen, Screen::Battle | Screen::Unknown)
-                && !self.skip_attack_animation_if_due(screen, false)?
-            {
-                return Ok(None);
+            if !matches!(screen, Screen::Battle | Screen::Unknown) {
+                // Only Battle and Unknown can send skips. Other screens
+                // update or disarm the timer without issuing any input.
+                self.battle
+                    .attack_animation_skip_due(screen, false, self.clock.now());
             }
 
             if screen != Screen::BattleResultContinue {
@@ -607,6 +630,7 @@ impl Runner {
                 | Screen::InterludeCompletion => {
                     use click_firewall::NetworkRetryAction;
                     observe_unknown(&mut unknown_count, &mut unknown_since, self.clock.now());
+                    let since = unknown_since.expect("first unknown observed");
                     let budget = unknown_screen_budget(
                         self.config.unknown_screen_timeout_count,
                         is_battle_result_screen(effective_post_result),
@@ -626,11 +650,7 @@ impl Runner {
                             if action == NetworkRetryAction::Tapped {
                                 unknown_count = 0;
                                 unknown_since = None;
-                            } else if self
-                                .clock
-                                .elapsed(unknown_since.expect("first unknown observed"))
-                                >= budget
-                            {
+                            } else if self.clock.elapsed(since) >= budget {
                                 // Repeated stale candidates cannot extend the deadline.
                                 return Err("无法识别当前画面".into());
                             }
@@ -643,11 +663,18 @@ impl Runner {
                             continue;
                         }
                     }
-                    if self.is_cancelled()
-                        || (screen == Screen::Unknown
-                            && !self.skip_attack_animation_if_due(screen, false)?)
-                    {
+                    if self.is_cancelled() {
                         return Ok(None);
+                    }
+                    if screen == Screen::Unknown {
+                        match self.skip_attack_animation_if_due(screen, false)? {
+                            GuardedPoll::Stop(message) => return Ok(message),
+                            GuardedPoll::Reobserve => {
+                                self.wait_for_unknown_recheck(since, budget)?;
+                                continue;
+                            }
+                            GuardedPoll::Proceed => {}
+                        }
                     }
                     if (self.config.chapter_clear || self.config.story_clear)
                         && self.server == Server::Cn
@@ -655,9 +682,15 @@ impl Runner {
                         && matches!(last_detected_screen, Screen::Battle | Screen::Attack)
                         && unknown_count >= 2
                         && unknown_count % 6 == 2
-                        && self.check_chapter_clear_defeat_guard()?
                     {
-                        return Ok(None);
+                        match self.check_chapter_clear_defeat_guard(screen)? {
+                            GuardedPoll::Stop(message) => return Ok(message),
+                            GuardedPoll::Reobserve => {
+                                self.wait_for_unknown_recheck(since, budget)?;
+                                continue;
+                            }
+                            GuardedPoll::Proceed => {}
+                        }
                     }
                     if self.config.story_clear
                         && self.server == Server::Cn
@@ -684,14 +717,17 @@ impl Runner {
                         && self.completed_mission_runs == 0
                         && screen == Screen::Unknown
                     {
-                        let message = self.probe_story_clear_post_battle_completion(
+                        match self.probe_story_clear_post_battle_completion(
+                            screen,
                             is_battle_result_screen(effective_post_result),
                             unknown_count,
-                        )?;
-                        if message.is_some()
-                            || matches!(*self.state.lock_or_recover(), RunnerState::Error { .. })
-                        {
-                            return Ok(message);
+                        )? {
+                            GuardedPoll::Stop(message) => return Ok(message),
+                            GuardedPoll::Reobserve => {
+                                self.wait_for_unknown_recheck(since, budget)?;
+                                continue;
+                            }
+                            GuardedPoll::Proceed => {}
                         }
                     }
                     if self.config.story_clear
@@ -705,9 +741,7 @@ impl Runner {
                             return Ok(Some(message));
                         }
                     }
-                    let elapsed = self
-                        .clock
-                        .elapsed(unknown_since.expect("first unknown observed"));
+                    let elapsed = self.clock.elapsed(since);
                     let timeout = budget
                         .as_secs()
                         .saturating_add(u64::from(budget.subsec_nanos() != 0))

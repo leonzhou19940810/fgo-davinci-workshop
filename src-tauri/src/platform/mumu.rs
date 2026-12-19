@@ -1,6 +1,8 @@
 //! MuMu SDK display lookup. The boot ID ties SDK instance selection to the
 //! selected ADB transport, including aliases such as emulator-5554 / :5555.
 
+#[cfg(any(windows, test))]
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -399,7 +401,7 @@ mod imp {
     use super::*;
     use crate::platform::publisher::{authenticode as publisher, Vendor};
     use crate::platform::{external_command, output_with_timeout};
-    use std::collections::{BTreeSet, HashSet};
+    use std::collections::HashSet;
     use std::ffi::CString;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
@@ -871,12 +873,18 @@ exit 0"#;
                 )
             }
         };
-        let package = super::running_game_package(|args| {
+        let (package, window) = super::running_game_package(|args| {
             let mut scoped = vec!["-s", serial, "shell"];
             scoped.extend_from_slice(args);
             run(adb_path, &scoped)
         })?;
-        let id = sdk_display(&instance, &package)?;
+        let id = super::game_display_id(
+            displays,
+            &package,
+            window,
+            sdk_display(&instance, &package)?,
+            || run_display_dump(adb_path, serial),
+        )?;
         eprintln!(
             "[mumu] selected serial={serial}, instance={}, package={package}, display={id}",
             instance.index
@@ -884,7 +892,7 @@ exit 0"#;
         Ok(Some(id))
     }
 
-    fn sdk_display(instance: &Instance, package: &str) -> Result<u32, String> {
+    fn sdk_display(instance: &Instance, package: &str) -> Result<i32, String> {
         let (path, _sdk_handles) = verified_sdk(&instance.root)?;
         let root: Vec<u16> = instance
             .root
@@ -911,8 +919,7 @@ exit 0"#;
             }
             let id = display(handle, package_c.as_ptr(), 0);
             disconnect(handle);
-            u32::try_from(id)
-                .map_err(|_| format!("MuMu 找不到 FGO 的显示屏（{package}），请确认游戏正在运行"))
+            Ok(id)
         }
     }
 
@@ -940,16 +947,7 @@ fn resolve_for_displays(
     output: &str,
     lookup: impl FnOnce() -> Result<Option<u32>, String>,
 ) -> Result<Option<u32>, String> {
-    let ids: std::collections::BTreeSet<u32> = output
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            line.strip_prefix("Display ")
-                .and_then(|rest| rest.strip_suffix(':'))
-                .or_else(|| line.strip_prefix("mDisplayId="))
-                .and_then(|id| id.parse().ok())
-        })
-        .collect();
+    let ids = logical_display_ids(output);
     if ids.is_empty() {
         return Err("无法识别设备的逻辑显示屏，请检查 ADB 连接后重试".into());
     }
@@ -960,94 +958,292 @@ fn resolve_for_displays(
 }
 
 #[cfg(any(windows, test))]
-fn running_game_package(
-    mut query: impl FnMut(&[&str]) -> Result<String, String>,
-) -> Result<String, String> {
-    let packages = query(&["pm", "list", "packages"])?;
-    let candidates: std::collections::BTreeSet<_> = packages
+fn logical_display_ids(output: &str) -> BTreeSet<u32> {
+    output
         .lines()
-        .filter_map(|line| line.trim().strip_prefix("package:"))
-        .filter(|package| {
-            let lower = package.to_ascii_lowercase();
-            ["fgo", "fatego", "fategrandorder"]
-                .iter()
-                .any(|keyword| lower.contains(keyword))
+        .filter_map(|line| {
+            let line = line.trim();
+            line.strip_prefix("Display ")
+                .and_then(|rest| rest.strip_suffix(':'))
+                .or_else(|| line.strip_prefix("mDisplayId="))
+                .and_then(|id| id.parse().ok())
         })
-        .collect();
-    let mut running = Vec::new();
-    for package in candidates {
-        let pids = query(&["pidof", package])?;
-        if !pids.trim().is_empty() {
-            running.push(package);
-        }
-    }
-    match running.as_slice() {
-        [] => Err("请先启动 FGO".into()),
-        [package] => Ok((*package).into()),
-        _ => {
-            let reason = match query(&["dumpsys", "window"]) {
-                Ok(windows) => {
-                    if let Some(package) = focused_package(&windows) {
-                        if running.contains(&package) {
-                            return Ok(package.into());
-                        }
-                    }
-                    "无法确定前台目标游戏".to_string()
-                }
-                Err(error) => format!("查询前台窗口失败：{error}"),
-            };
-            let package = running[0];
-            eprintln!(
-                "[mumu] warning: {reason}，检测到多个运行中的 FGO {running:?}，选择首个目标游戏 {package} 继续运行"
-            );
-            Ok(package.into())
-        }
-    }
+        .collect()
 }
 
-/// Android can retain a focused window on each keep-alive display. Only the
-/// top-focused display represents the user's foreground when these differ.
 #[cfg(any(windows, test))]
-fn focused_package(output: &str) -> Option<&str> {
-    // ANR history contains another display dump before the current state.
-    // Keep the final display section and its following windows section only.
+fn game_display_id(
+    displays: &str,
+    package: &str,
+    window: Option<u32>,
+    sdk: i32,
+    refresh: impl FnOnce() -> Result<String, String>,
+) -> Result<u32, String> {
+    let live = logical_display_ids(displays);
+    if let Some(id) = window {
+        // The SDK queries user 0. Once a window identifies the intended
+        // display, a stale topology must never redirect input to a clone.
+        if live.contains(&id) {
+            return Ok(id);
+        }
+        if refresh().is_ok_and(|dump| {
+            display_kind(&dump) == Ok(true) && logical_display_ids(&dump).contains(&id)
+        }) {
+            return Ok(id);
+        }
+        return Err(format!(
+            "无法确认 MuMu 的 FGO 显示屏 {id}，请将目标游戏切到前台后重试"
+        ));
+    }
+    u32::try_from(sdk)
+        .ok()
+        .filter(|id| live.contains(id))
+        .ok_or_else(|| format!("MuMu 找不到 FGO 的显示屏（{package}），请确认游戏正在运行"))
+}
+
+#[cfg(any(windows, test))]
+fn is_game_package(name: &str) -> bool {
+    if !name.contains('.')
+        || !name.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower
+        .split('.')
+        .any(|part| matches!(part, "fgo" | "fatego" | "fategrandorder"))
+        || lower.starts_with("com.komoe.fgomycard")
+        || lower.starts_with("com.xiaomeng.fategrandorder")
+        || lower == "com.netmarble.fgok"
+}
+
+#[cfg(any(windows, test))]
+fn running_game_package(
+    mut query: impl FnMut(&[&str]) -> Result<String, String>,
+) -> Result<(String, Option<u32>), String> {
+    let packages = query(&["pm", "list", "packages"]);
+    let mut error = packages.as_ref().err().cloned();
+    let mut processes = BTreeSet::new();
+    for package in packages
+        .as_deref()
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("package:"))
+        .filter(|name| is_game_package(name))
+    {
+        match query(&["pidof", package]) {
+            Ok(pids) => {
+                let ids = pids
+                    .split_whitespace()
+                    .map(str::parse::<u32>)
+                    .collect::<Result<Vec<_>, _>>();
+                if let Ok(ids) = ids {
+                    processes.extend(
+                        ids.into_iter()
+                            .filter(|id| *id > 0)
+                            .map(|id| (package.to_owned(), id)),
+                    );
+                }
+            }
+            Err(reason) => error = Some(reason),
+        }
+    }
+
+    let mut users = BTreeSet::new();
+    // pidof may only see one Android user. Merge by PID, not just package,
+    // so a second process is retained but the same process isn't counted twice.
+    if let Ok(ps) = query(&["ps", "-A"]) {
+        let mut pid_column = None;
+        for line in ps.lines() {
+            let mut fields = line.split_whitespace();
+            if let Some(column) = fields.clone().position(|field| field == "PID") {
+                pid_column = Some(column);
+                continue;
+            }
+            let Some(name) = fields.next_back().filter(|name| is_game_package(name)) else {
+                continue;
+            };
+            let user = fields.clone().find_map(|field| {
+                let (profile, app) = field.strip_prefix('u')?.split_once("_a")?;
+                app.parse::<u32>().ok()?;
+                profile.parse::<u32>().ok()
+            });
+            // A headerless Android app row still starts with u<user>_a<app> PID.
+            let Some(column) = pid_column.or(user.map(|_| 1)) else {
+                continue;
+            };
+            if let Some(pid) = fields
+                .nth(column)
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|id| *id > 0)
+            {
+                processes.insert((name.to_owned(), pid));
+                users.extend(user);
+            }
+        }
+    }
+
+    let mut running: BTreeSet<_> = processes.iter().map(|(name, _)| name.clone()).collect();
+    let mut windows = query(&["dumpsys", "window", "displays"])
+        .map(|dump| game_windows(&dump))
+        .unwrap_or_default();
+    let mut game_has_focus = BTreeMap::new();
+    let mut record_instances = |snapshot: &GameWindows| {
+        running.extend(snapshot.games.iter().map(|game| game.package.clone()));
+        users.extend(snapshot.users.iter().copied());
+        // A full dump may supply the top ID but omit a previous explicit veto.
+        game_has_focus.extend(&snapshot.game_has_focus);
+        processes.len() > 1
+            || users.len() > 1
+            || running.len() > 1
+            || snapshot.games.len() > 1
+            || snapshot.game_displays.len() > 1
+    };
+    let mut competing = record_instances(&windows);
+    if windows.games.is_empty() || (windows.top.is_none() && competing) {
+        // Some builds expose top focus only in the full dump. Require the
+        // target and top ID in one snapshot, retaining earlier competition.
+        if let Ok(dump) = query(&["dumpsys", "window"]) {
+            windows = game_windows(&dump);
+            competing |= record_instances(&windows);
+        }
+    }
+    if running.is_empty() {
+        return Err(error.unwrap_or_else(|| "请先启动 FGO".into()));
+    }
+    if !competing {
+        return Ok((
+            running.pop_first().unwrap(),
+            windows.games.first().and_then(|game| game.display),
+        ));
+    }
+    if let Some(top) = windows
+        .top
+        .filter(|id| game_has_focus.get(id) != Some(&false))
+    {
+        let mut focused = windows
+            .games
+            .iter()
+            .filter(|game| game.display == Some(top));
+        if let (Some(game), None) = (focused.next(), focused.next()) {
+            return Ok((game.package.clone(), Some(top)));
+        }
+    }
+    Err("检测到多个运行中的 FGO，无法确定前台目标，请切到要使用的游戏后重试".into())
+}
+
+#[cfg(any(windows, test))]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct GameWindow {
+    display: Option<u32>,
+    package: String,
+    user: Option<u32>,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct GameWindows {
+    top: Option<u32>,
+    games: BTreeSet<GameWindow>,
+    users: BTreeSet<u32>,
+    game_displays: BTreeSet<u32>,
+    // Missing means mFocusedApp can supply focus. An explicit non-game
+    // window still allows locating a single background game, never choosing
+    // between competing instances.
+    game_has_focus: BTreeMap<u32, bool>,
+}
+
+/// A keep-alive display has its own focus even when another tab is on top.
+/// Ignore historical ANR dumps, task history and non-focused window names.
+#[cfg(any(windows, test))]
+fn game_windows(output: &str) -> GameWindows {
     const HEADER: &str = "WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)";
-    let lines: Vec<_> = output.lines().collect();
-    let start = lines.iter().rposition(|line| line.trim_end() == HEADER)?;
-    let current = &lines[start + 1..];
+    let mut result = GameWindows::default();
+    let lines: Vec<_> = output.lines().map(str::trim).collect();
+    let Some(start) = lines.iter().rposition(|line| *line == HEADER) else {
+        return result;
+    };
     let display_id = |value: &str| {
         value
             .split(|ch: char| !ch.is_ascii_digit())
-            .next()
-            .and_then(|id| id.parse::<u32>().ok())
+            .next()?
+            .parse::<u32>()
+            .ok()
     };
-    let top = current.iter().find_map(|line| {
-        line.trim()
-            .strip_prefix("mTopFocusedDisplayId=")
-            .and_then(display_id)
-    });
-    let mut current_display = None;
-    let mut focused = std::collections::BTreeSet::new();
-    for line in current.iter().map(|line| line.trim()) {
-        if let Some(id) = line
-            .strip_prefix("Display: mDisplayId=")
-            .or_else(|| line.strip_prefix("Display #"))
-            .and_then(display_id)
-        {
-            current_display = Some(id);
+    let mut display = None;
+    let mut focus = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut apps = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut in_displays = true;
+    let mut top_ids = BTreeSet::new();
+    for &line in &lines[start + 1..] {
+        if let Some(value) = line.strip_prefix("mTopFocusedDisplayId=") {
+            top_ids.insert(display_id(value));
         }
-        if top.is_some() && current_display.is_some() && current_display != top {
+        if line.starts_with("WINDOW MANAGER ") {
+            in_displays = false;
+        }
+        if !in_displays {
             continue;
         }
-        if let Some(package) = line.strip_prefix("mCurrentFocus=").and_then(|focus| {
-            focus
+        if let Some(value) = line
+            .strip_prefix("Display: mDisplayId=")
+            .or_else(|| line.strip_prefix("Display #"))
+            .or_else(|| line.strip_prefix("mDisplayId="))
+        {
+            display = display_id(value);
+        }
+        let current = line.strip_prefix("mCurrentFocus=");
+        let Some(record) = current.or_else(|| line.strip_prefix("mFocusedApp=")) else {
+            continue;
+        };
+        let package = record
+            .split_whitespace()
+            .find_map(|part| part.split_once('/').map(|(name, _)| name));
+        if let (Some(_), Some(id)) = (current, display) {
+            // null, NotificationShade and malformed records have no component.
+            // Conflicting focus records on one display must also fail closed.
+            *result.game_has_focus.entry(id).or_insert(true) &=
+                package.is_some_and(is_game_package);
+        }
+        if let Some(package) = package {
+            let fields = if current.is_some() {
+                &mut focus
+            } else {
+                &mut apps
+            };
+            let user = record
                 .split_whitespace()
-                .find_map(|part| part.split_once('/').map(|(package, _)| package))
-        }) {
-            focused.insert(package);
+                .find_map(|part| part.strip_prefix('u')?.parse::<u32>().ok());
+            // Count an occluded app as evidence of contention even if its
+            // display's current window belongs to a different package.
+            if is_game_package(package) {
+                result.users.extend(user);
+                result.game_displays.extend(display);
+            }
+            fields.entry(display).or_default().insert((package, user));
         }
     }
-    (focused.len() == 1).then(|| *focused.first().unwrap())
+    if top_ids.len() == 1 {
+        result.top = top_ids.pop_first().flatten();
+    }
+    for (id, names) in apps {
+        focus.entry(id).or_insert(names);
+    }
+    for (id, names) in focus {
+        result.games.extend(
+            names
+                .into_iter()
+                .filter(|(name, _)| is_game_package(name))
+                .map(|(name, user)| GameWindow {
+                    display: id,
+                    package: name.to_owned(),
+                    user,
+                }),
+        );
+    }
+    result
 }
 
 pub(crate) fn boot_id(output: &str) -> Option<String> {

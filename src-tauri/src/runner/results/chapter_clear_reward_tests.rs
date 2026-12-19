@@ -514,6 +514,12 @@ fn defeat_revive_guard_flags_saint_quartz_and_command_spell_continue_dialogs() {
         "使用令咒",
         "使用圣晶石"
     ])));
+    for word in ["战斗失败", "败北", "全灭", "战败"] {
+        assert!(!contains_explicit_revive_prompt(&make(&[word])));
+        for action in ["撤退", "继续战斗", "续关", "复活"] {
+            assert!(contains_explicit_revive_prompt(&make(&[word, action])));
+        }
+    }
     assert!(contains_defeat_revive_prompt(&make(&["战斗失败"])));
     assert!(contains_defeat_revive_prompt(&make(&["败北"])));
     assert!(!contains_defeat_revive_prompt(&make(&[

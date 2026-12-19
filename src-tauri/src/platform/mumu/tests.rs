@@ -33,8 +33,7 @@ fn extra_logical_displays_require_lookup_and_preserve_errors() {
     }
 }
 
-/// Simulate ADB responses; unexpected queries fail the test, especially
-/// foreground lookups when just one game is running in the background.
+/// Simulate a selected ADB transport, including the display snapshot.
 fn discover(packages: &[&str], running: &[&str], windows: Option<&str>) -> Result<String, String> {
     running_game_package(|args| match args {
         ["pm", "list", "packages"] => Ok(packages
@@ -42,21 +41,30 @@ fn discover(packages: &[&str], running: &[&str], windows: Option<&str>) -> Resul
             .map(|package| format!("package:{package}\r\n"))
             .collect()),
         ["pidof", package] => Ok(if running.contains(package) {
-            "123 456\n"
+            "123\n"
         } else {
             ""
         }
         .into()),
-        ["dumpsys", "window"] => Ok(windows.expect("unexpected foreground lookup").into()),
+        ["dumpsys", "window", ..] => Ok(windows.unwrap_or_default().into()),
+        ["ps", "-A"] => Ok(String::new()),
         _ => panic!("unexpected ADB query: {args:?}"),
     })
+    .map(|(name, _)| name)
 }
 
 #[test]
 fn official_and_channel_packages_are_discovered_without_server_selection() {
     for package in [
         "com.bilibili.fatego",
+        "com.bilibili.fatego.channel",
+        "com.komoe.fgomycard",
+        "com.komoe.fgomycard2",
+        "com.xiaomeng.fategrandorderX",
+        "com.netmarble.fgok",
         "com.aniplex.fategrandorder",
+        "com.aniplex.fategrandorder.en",
+        "com.xiaomeng.fategrandorder",
         "com.bilibili.fgo.mi",
         "com.bilibili.fgo.mz",
         "com.tencent.tmgp.fgo",
@@ -70,6 +78,30 @@ fn official_and_channel_packages_are_discovered_without_server_selection() {
         assert_eq!(
             discover(&["com.android.launcher", package], &[package], None),
             Ok(package.into())
+        );
+    }
+}
+
+#[test]
+fn fgo_substrings_in_unrelated_packages_are_not_game_evidence() {
+    for package in [
+        "com.fgol.HungrySharkEvolution",
+        "com.reqable.android",
+        "com.android.systemui",
+        "com.android.launcher3",
+        "android",
+        "org.example.fgomycard",
+        "org.example.fgok",
+        "com.example.fategrandorderhelper",
+        "com.bilibili.fatego:service",
+        "com.fgo.bad;command",
+    ] {
+        assert!(!is_game_package(package), "{package}");
+        let window =
+            format!("{WINDOW_HEADER}\nDisplay #0\nmCurrentFocus=Window{{a u0 {package}/.Main}}");
+        assert_eq!(
+            discover(&[package], &[package], Some(&window)),
+            Err("请先启动 FGO".into())
         );
     }
 }
@@ -95,18 +127,11 @@ fn installed_but_stopped_games_and_unrelated_apps_are_not_selected() {
 #[test]
 fn multiple_running_games_prefer_the_focused_candidate() {
     let packages = ["com.aniplex.fategrandorder", "com.bilibili.fgo.mi"];
-    assert_eq!(
-        discover(
-            &packages,
-            &packages,
-            Some(
-                "WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)\n\
-                 mFocusedApp=ActivityRecord{ignored com.aniplex.fategrandorder/.Main}\n\
-                 mCurrentFocus=Window{a1 u0 com.bilibili.fgo.mi/.MainActivity}"
-            )
-        ),
-        Ok(packages[1].into())
+    let unscoped = format!(
+        "{WINDOW_HEADER}\nmCurrentFocus=Window{{a1 u0 {}/.MainActivity}}",
+        packages[1]
     );
+    assert!(discover(&packages, &packages, Some(&unscoped)).is_err());
     assert_eq!(
         discover(
             &packages,
@@ -142,7 +167,7 @@ fn anr_history_does_not_override_current_foreground() {
                 mCurrentFocus=Window{b2 u0 com.bilibili.fgo.mi/.Main}\n\
             WINDOW MANAGER WINDOWS (dumpsys window windows)\n\
               mTopFocusedDisplayId=2";
-    assert_eq!(focused_package(windows), Some(packages[1]));
+    assert_eq!(game_windows(windows).top, Some(2));
     assert_eq!(
         discover(&packages, &packages, Some(windows)),
         Ok(packages[1].into())
@@ -150,7 +175,7 @@ fn anr_history_does_not_override_current_foreground() {
 }
 
 #[test]
-fn uncertain_foreground_falls_back_to_first_running_game() {
+fn uncertain_foreground_never_guesses_between_running_games() {
     let packages = ["com.bilibili.fgo.mi", "com.aniplex.fategrandorder"];
     for focus in [
         "mCurrentFocus=Window{a1 u0 com.android.launcher/.Main}",
@@ -160,19 +185,13 @@ fn uncertain_foreground_falls_back_to_first_running_game() {
              mCurrentFocus=Window{b2 u0 com.aniplex.fategrandorder/.Main}",
     ] {
         let windows = format!("WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)\n{focus}");
-        assert_eq!(
-            discover(&packages, &packages, Some(&windows)),
-            Ok(packages[1].into())
-        );
+        assert!(discover(&packages, &packages, Some(&windows)).is_err());
     }
     // Without the current-section header, do not trust any focus fields.
     let incomplete = "mCurrentFocus=Window{a1 u0 com.bilibili.fgo.mi/.Main}";
-    assert_eq!(focused_package(incomplete), None);
+    assert!(game_windows(incomplete).games.is_empty());
     for windows in ["", incomplete] {
-        assert_eq!(
-            discover(&packages, &packages, Some(windows)),
-            Ok(packages[1].into())
-        );
+        assert!(discover(&packages, &packages, Some(windows)).is_err());
     }
 }
 
@@ -186,6 +205,7 @@ fn adb_query_failures_are_not_reported_as_stopped_games() {
             match args[0] {
                 "pm" => Ok("package:com.bilibili.fgo.mi\npackage:com.bilibili.fgo.uc".into()),
                 "pidof" => Ok("123".into()),
+                "dumpsys" | "ps" => Err("device offline".into()),
                 _ => panic!("unexpected query"),
             }
         });
@@ -194,7 +214,7 @@ fn adb_query_failures_are_not_reported_as_stopped_games() {
 }
 
 #[test]
-fn foreground_query_failure_falls_back_to_first_running_game() {
+fn foreground_query_failure_never_guesses_between_running_games() {
     let packages = concat!(
         "package:com.bilibili.fgo.uc\n",
         "package:com.bilibili.fgo.mi\n",
@@ -204,10 +224,349 @@ fn foreground_query_failure_falls_back_to_first_running_game() {
         ["pm", "list", "packages"] => Ok(packages.into()),
         ["pidof", "com.aniplex.fategrandorder"] => Ok(String::new()),
         ["pidof", _] => Ok("123".into()),
-        ["dumpsys", "window"] => Err("window service unavailable".into()),
+        ["ps", "-A"] => Ok(String::new()),
+        ["dumpsys", "window", ..] => Err("window service unavailable".into()),
         _ => panic!("unexpected ADB query: {args:?}"),
     });
-    assert_eq!(result, Ok("com.bilibili.fgo.mi".into()));
+    assert!(result.unwrap_err().contains("多个运行中的 FGO"));
+}
+
+const GAME: &str = "com.bilibili.fatego";
+const WINDOW_HEADER: &str = "WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)";
+
+#[test]
+fn failed_sibling_pidof_does_not_hide_a_running_package() {
+    let target = running_game_package(|args| match args {
+        ["pm", ..] => Ok(format!(
+            "package:com.aniplex.fategrandorder\npackage:{GAME}"
+        )),
+        ["pidof", GAME] => Ok("315\n".into()),
+        ["pidof", _] => Err("pidof: failed".into()),
+        ["dumpsys", ..] | ["ps", "-A"] => Ok(String::new()),
+        _ => panic!("{args:?}"),
+    });
+    assert_eq!(target, Ok((GAME.into(), None)));
+}
+
+#[test]
+fn window_recovers_missing_package_or_pid_and_negative_sdk_id_on_either_live_display() {
+    let live = "Display 0:\nDisplay 2:";
+    for (id, other) in [(0, 2), (2, 0)] {
+        for field in ["mCurrentFocus=Window", "mFocusedApp=ActivityRecord"] {
+            let dump = format!(
+                "{WINDOW_HEADER}\nDisplay: mDisplayId={other}\n mCurrentFocus=Window{{a u0 com.reqable.android/.Main}}\n\
+                 Display: mDisplayId={id} (organized)\n {field}{{b u10 {GAME}/.Main}}\nmTopFocusedDisplayId={other}"
+            );
+            for packages in [String::new(), format!("package:{GAME}")] {
+                let (name, window) = running_game_package(|args| match args {
+                    ["pm", ..] => Ok(packages.clone()),
+                    ["pidof", GAME] => Ok(String::new()),
+                    ["dumpsys", "window", "displays"] => Ok(dump.clone()),
+                    ["ps", "-A"] => Err("unavailable".into()),
+                    _ => panic!("{args:?}"),
+                })
+                .unwrap();
+                assert_eq!(name, GAME);
+                assert_eq!(
+                    game_display_id(live, &name, window, -1, || panic!("display is live")),
+                    Ok(id)
+                );
+                assert!(
+                    game_display_id(&format!("Display {other}:"), &name, window, -1, || Err(
+                        "offline".into()
+                    ))
+                    .is_err()
+                );
+            }
+        }
+    }
+    assert!(game_display_id(live, GAME, None, -1, || panic!("no conflicting window")).is_err());
+    assert!(game_display_id(live, GAME, None, 3, || panic!("no conflicting window")).is_err());
+    assert_eq!(
+        game_display_id(live, GAME, None, 2, || panic!("no conflicting window")),
+        Ok(2)
+    );
+    assert!(game_display_id(live, GAME, Some(8), 2, || Ok(live.into())).is_err());
+}
+
+#[test]
+fn stale_window_requires_one_fresh_logical_display_snapshot_and_never_uses_user_zero() {
+    let old = "MuMuScreen\nDisplay 0:\nDisplay 2:";
+    for (refresh, expected) in [
+        (Ok("MuMuScreen\nDisplay 0:\nDisplay 8:"), Some(8)),
+        (Ok(old), None),
+        (Ok("MuMuScreen\nPhysical Display 8:"), None),
+        (Ok("Permission Denial\nMuMuScreen\nDisplay 8:"), None),
+        (Err("offline"), None),
+    ] {
+        let mut reads = 0;
+        let selected = game_display_id(old, GAME, Some(8), 0, || {
+            reads += 1;
+            refresh.map(String::from).map_err(String::from)
+        });
+        assert_eq!(reads, 1);
+        assert_eq!(selected.as_ref().ok().copied(), expected);
+        if let Err(error) = selected {
+            assert!(error.contains("前台") && error.contains("重试"));
+        }
+    }
+}
+
+#[test]
+fn occluded_clone_requires_top_focus_even_with_only_one_visible_window() {
+    let visible =
+        format!("{WINDOW_HEADER}\nDisplay #2\nmCurrentFocus=Window{{a u10 {GAME}/.Main}}");
+    for (pids, ps) in [
+        ("111 222\r\n", String::new()),
+        (
+            "111",
+            format!("USER PID NAME\nu0_a1 111 {GAME}\nu10_a1 222 {GAME}"),
+        ),
+        (
+            "",
+            format!("USER PID NAME\nu0_a1 111 {GAME}\nu10_a1 222 {GAME}"),
+        ),
+        ("111", format!("u0_a1 111 {GAME}\nu10_a1 222 {GAME}")),
+    ] {
+        for (dump, expected) in [
+            (String::new(), None),
+            (visible.clone(), None),
+            (format!("{visible}\nmTopFocusedDisplayId=0"), None),
+            (format!("{visible}\nmTopFocusedDisplayId=2"), Some(2)),
+        ] {
+            let selected = running_game_package(|args| match args {
+                ["pm", ..] => Ok(format!("package:{GAME}")),
+                ["pidof", GAME] => Ok(pids.into()),
+                ["ps", "-A"] => Ok(ps.clone()),
+                ["dumpsys", "window", ..] => Ok(dump.clone()),
+                _ => panic!("{args:?}"),
+            });
+            if let Some(id) = expected {
+                assert_eq!(selected, Ok((GAME.into(), Some(id))));
+            } else {
+                assert!(selected.unwrap_err().contains("前台"));
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_non_game_focus_cannot_promote_an_occluded_app_when_games_compete() {
+    let packages = [GAME, "com.aniplex.fategrandorder"];
+    for current in [
+        "Window{abc u0 NotificationShade}",
+        "null",
+        "Window{abc u0 StatusBar}",
+        "Window{abc u0 com.reqable.android/.Main}",
+        "unreadable",
+        "",
+    ] {
+        let dump = format!(
+            "{WINDOW_HEADER}\nmTopFocusedDisplayId=0\nDisplay: mDisplayId=0\n\
+             mCurrentFocus={current}\nmFocusedApp=ActivityRecord{{def u0 {GAME}/.Main}}"
+        );
+        let reason = discover(&packages, &packages, Some(&dump)).unwrap_err();
+        assert!(
+            reason.contains("前台") && reason.contains("重试"),
+            "{current}"
+        );
+        // With no process visibility the two windows alone prove contention.
+        let both = format!(
+            "{dump}\nDisplay #2\nmCurrentFocus=Window{{b u0 com.aniplex.fategrandorder/.Main}}"
+        );
+        assert!(discover(&[], &[], Some(&both))
+            .unwrap_err()
+            .contains("前台"));
+        // Two PIDs of the same package also require real foreground evidence.
+        let target = running_game_package(|args| match args {
+            ["pm", ..] => Ok(format!("package:{GAME}")),
+            ["pidof", GAME] => Ok("111 222".into()),
+            ["ps", "-A"] => Ok(String::new()),
+            ["dumpsys", "window", ..] => Ok(dump.clone()),
+            _ => panic!("{args:?}"),
+        });
+        assert!(target.unwrap_err().contains("前台"), "{current}");
+    }
+}
+
+#[test]
+fn missing_focus_in_full_dump_cannot_erase_an_explicit_overlay() {
+    let app =
+        format!("{WINDOW_HEADER}\nDisplay #0\nmFocusedApp=ActivityRecord{{a u0 {GAME}/.Main}}");
+    let result = running_game_package(|args| match args {
+        ["pm", ..] => Ok(format!("package:{GAME}")),
+        ["pidof", GAME] => Ok("111 222".into()),
+        ["ps", "-A"] => Ok(String::new()),
+        ["dumpsys", "window", "displays"] => Ok(format!("{app}\nmCurrentFocus=null")),
+        ["dumpsys", "window"] => Ok(format!("{app}\nmTopFocusedDisplayId=0")),
+        _ => panic!("{args:?}"),
+    });
+    assert!(result.unwrap_err().contains("前台"));
+}
+
+#[test]
+fn focused_app_still_locates_a_single_game_or_a_display_without_current_focus() {
+    let app = format!("mFocusedApp=ActivityRecord{{def u0 {GAME}/.Main}}");
+    for current in ["null", "Window{abc u0 NotificationShade}"] {
+        let dump = format!(
+            "{WINDOW_HEADER}\nmTopFocusedDisplayId=0\nDisplay #0\n{app}\nmCurrentFocus={current}"
+        );
+        let target = running_game_package(|args| match args {
+            ["pm", ..] => Ok(format!("package:{GAME}")),
+            ["pidof", GAME] => Ok("111".into()),
+            ["ps", "-A"] => Ok(String::new()),
+            ["dumpsys", "window", ..] => Ok(dump.clone()),
+            _ => panic!("{args:?}"),
+        });
+        assert_eq!(target, Ok((GAME.into(), Some(0))));
+    }
+    // Explicit focus on another display must not veto a missing field here.
+    let packages = [GAME, "com.aniplex.fategrandorder"];
+    let dump = format!(
+        "{WINDOW_HEADER}\nmTopFocusedDisplayId=0\nDisplay #2\nmCurrentFocus=null\n\
+         Display #0\n{app}"
+    );
+    assert_eq!(discover(&packages, &packages, Some(&dump)), Ok(GAME.into()));
+}
+
+#[test]
+fn single_pid_and_window_must_agree_on_profile_without_top_focus() {
+    let display =
+        format!("{WINDOW_HEADER}\nDisplay #2\nmCurrentFocus=Window{{a u10 {GAME}/.Main}}");
+    for (user, extra, expected) in [
+        (10, "", true),
+        (0, "", false),
+        (0, "\nmTopFocusedDisplayId=2", true),
+        (
+            10,
+            "\nmFocusedApp=ActivityRecord{b u0 com.bilibili.fatego/.Main}",
+            false,
+        ),
+    ] {
+        let target = running_game_package(|args| match args {
+            ["pm", ..] => Ok(format!("package:{GAME}")),
+            ["pidof", GAME] => Ok("111".into()),
+            ["ps", "-A"] => Ok(format!("USER PID NAME\nu{user}_a1 111 {GAME}")),
+            ["dumpsys", "window", ..] => Ok(format!("{display}{extra}")),
+            _ => panic!("{args:?}"),
+        });
+        if expected {
+            assert_eq!(target, Ok((GAME.into(), Some(2))));
+        } else {
+            assert!(target.unwrap_err().contains("前台"));
+        }
+    }
+}
+
+#[test]
+fn user_conflicts_and_incomplete_second_dump_never_erase_competition() {
+    let first = format!("{WINDOW_HEADER}\nDisplay #0\nmCurrentFocus=Window{{a u0 {GAME}/.Main}}");
+    let both = format!("{first}\nmCurrentFocus=Window{{b u10 {GAME}/.Main}}");
+    for full in [format!("{both}\nmTopFocusedDisplayId=0"), first] {
+        let selected = running_game_package(|args| match args {
+            ["pm", ..] => Ok(format!("package:{GAME}")),
+            ["pidof", GAME] => Ok("123".into()),
+            ["ps", "-A"] => Ok(String::new()),
+            ["dumpsys", "window", "displays"] => Ok(both.clone()),
+            ["dumpsys", "window"] => Ok(full.clone()),
+            _ => panic!("{args:?}"),
+        });
+        assert!(selected.is_err());
+    }
+}
+
+#[test]
+fn ps_or_full_window_dump_can_confirm_game_after_pidof_error() {
+    for use_ps in [false, true] {
+        let result = running_game_package(|args| match args {
+            ["pm", ..] => Ok(format!("package:{GAME}")),
+            ["pidof", GAME] => Err("pidof unavailable".into()),
+            ["dumpsys", "window"] if !use_ps => Ok(format!(
+                "{WINDOW_HEADER}\nDisplay #2\nmFocusedApp=ActivityRecord{{b u10 {GAME}/.Main}}"
+            )),
+            ["dumpsys", ..] => Err("no display dump".into()),
+            ["ps", "-A"] if use_ps => Ok(format!(
+                "USER PID NAME\nu10_a1 42 {GAME}\nu0_a2 71 com.aniplex.fategrandorder:service"
+            )),
+            ["ps", "-A"] => Ok(String::new()),
+            _ => panic!("{args:?}"),
+        });
+        assert_eq!(result, Ok((GAME.into(), (!use_ps).then_some(2))));
+    }
+}
+
+#[test]
+fn same_package_on_two_displays_requires_real_top_focus_even_when_pidof_succeeds() {
+    let dump = format!(
+        "{WINDOW_HEADER}\nDisplay: mDisplayId=0\nmCurrentFocus=Window{{a u0 {GAME}/.Main}}\n\
+         Display: mDisplayId=2\nmCurrentFocus=Window{{b u10 {GAME}/.Main}}"
+    );
+    for top in ["", "mTopFocusedDisplayId=9", "mTopFocusedDisplayId=2"] {
+        let result = running_game_package(|args| match args {
+            ["pm", ..] => Ok(format!("package:{GAME}")),
+            ["pidof", GAME] => Ok("123".into()),
+            ["ps", "-A"] => Ok(String::new()),
+            ["dumpsys", "window", "displays"] => Ok(dump.clone()),
+            ["dumpsys", "window"] => Ok(format!("{dump}\n{top}")),
+            _ => panic!("{args:?}"),
+        });
+        if top.ends_with('2') {
+            let (name, window) = result.unwrap();
+            assert_eq!(
+                game_display_id("Display 0:\nDisplay 2:", &name, window, 0, || panic!(
+                    "display is live"
+                )),
+                Ok(2)
+            );
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[test]
+fn only_active_window_or_real_process_evidence_can_select_a_game() {
+    let result = running_game_package(|args| {
+        match args {
+        ["pm", ..] => Ok(format!("package:{GAME}")),
+        ["pidof", GAME] => Ok("error 1".into()),
+        ["ps", "-A"] => Ok(format!("USER PID NAME\nu0_a1 123 {GAME}:service\nwarning {GAME}")),
+        ["dumpsys", "window", ..] => Ok(format!(
+            "{WINDOW_HEADER}\nDisplay: mDisplayId=2\nmCurrentFocus=null\n\
+             mLastFocus=Window{{a u0 {GAME}/.Main}}\nWINDOW MANAGER WINDOWS (dumpsys window windows)\n\
+             mCurrentFocus=Window{{x u0 {GAME}/.Main}}"
+        )),
+        _ => panic!("{args:?}"),
+    }
+    });
+    assert_eq!(result, Err("请先启动 FGO".into()));
+}
+
+#[test]
+fn partial_display_records_cannot_break_a_tie_without_top_focus() {
+    let dump = format!(
+        "{WINDOW_HEADER}\nmCurrentFocus=Window{{a u0 {GAME}/.Main}}\n\
+         Display: mDisplayId=2\nmCurrentFocus=Window{{b u10 {GAME}/.Main}}"
+    );
+    assert!(discover(&[GAME], &[GAME], Some(&dump)).is_err());
+}
+
+#[test]
+fn hidden_profile_competing_with_pidof_uses_the_full_dump_for_top_focus() {
+    let dump = format!(
+        "{WINDOW_HEADER}\nDisplay: mDisplayId=2\nmCurrentFocus=Window{{b u10 {GAME}/.Main}}"
+    );
+    let result = running_game_package(|args| match args {
+        ["pm", ..] => Ok("package:com.aniplex.fategrandorder".into()),
+        ["pidof", _] => Ok("345".into()),
+        ["ps", "-A"] => Ok(String::new()),
+        ["dumpsys", "window", "displays"] => Ok(dump.clone()),
+        ["dumpsys", "window"] => Ok(format!(
+            "{dump}\nWINDOW MANAGER WINDOWS (dumpsys window windows)\nmTopFocusedDisplayId=2"
+        )),
+        _ => panic!("{args:?}"),
+    });
+    assert_eq!(result, Ok((GAME.into(), Some(2))));
 }
 
 #[test]
