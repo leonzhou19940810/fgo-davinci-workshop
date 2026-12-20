@@ -213,6 +213,8 @@ export interface ChapterClearWorkflow {
   awaitingManualConfirmation?: boolean;
   pausedInBattle?: boolean;
   canSafeRetreatZeroAp?: boolean;
+  canForceEnterUnreadAp?: boolean;
+  unreadApPause?: { id: string; questId?: number; title: string; chapterHeader: string; progress: number; total: number };
   canSkipCurrentChapter?: boolean;
   currentQuestId: number | null;
   completedQuests: number;
@@ -232,8 +234,20 @@ export function chapterCanDiscard(workflow: ChapterClearWorkflow) {
     || (workflow.stage === "completed" && workflow.bondRotation?.needsVerification === true);
 }
 
-export function chapterPauseActions(workflow: ChapterClearWorkflow) {
+export function chapterPauseActions(workflow: ChapterClearWorkflow): {
+  command: string; label: string; title?: string; pauseId?: string;
+}[] {
   if (workflow.bondRotation?.needsVerification) return [];
+  if (workflow.mode === "storyPush" && workflow.stage === "paused"
+    && workflow.apPolicy?.kind === "naturalAp" && workflow.canForceEnterUnreadAp === true
+    && workflow.unreadApPause?.id && workflow.unreadApPause.questId
+    && (workflow.chapterId === 0 || workflow.unreadApPause.questId === workflow.currentQuestId)
+    && !workflow.awaitingManualConfirmation && !workflow.pausedInBattle) {
+    return [{
+      command: "confirm_unread_ap_once", label: "已核对，强制进入本关",
+      title: "仅放行当前这一关，仍保留道具消耗与禁石/令咒保护", pauseId: workflow.unreadApPause.id,
+    }];
+  }
   if (workflow.bondRotation?.canContinueWithoutRotation
     && (workflow.stage === "paused" || workflow.stage === "interrupted")
     && (workflow.mode == null || workflow.mode === "free" || workflow.mode === "freeQueue")) {

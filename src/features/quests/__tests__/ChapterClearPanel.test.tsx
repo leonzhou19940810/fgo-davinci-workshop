@@ -123,7 +123,7 @@ beforeEach(() => {
       state = { ...state!, stage: "scanning", message: "仅核对锁定关卡" };
       return structuredClone(state);
     }
-    if (command === "resume_cn_chapter_clear_workflow") { state = { ...state!, stage: "scanning", message: "重新核对中" }; return structuredClone(state); }
+    if (command === "resume_cn_chapter_clear_workflow" || command === "confirm_unread_ap_once") { state = { ...state!, stage: "scanning", message: "重新核对中" }; return structuredClone(state); }
     if (command === "stop_cn_chapter_clear_workflow") { state = { ...state!, stage: "stopped", message: "已停止，保留已核对进度" }; return structuredClone(state); }
     if (command === "search_cn_quests") return { total: 0, quests: [], items: {}, updated: 1 };
     return null;
@@ -1258,4 +1258,47 @@ it.each([true, false])("an unlocked draft ignores completed workflow apple conse
   const checkbox = await screen.findByRole("checkbox", { name: /允许自动吃苹果/ });
   if (!saved) await userEvent.click(checkbox);
   expect(screen.getByText(saved ? "禁苹果 · 禁石 · 禁令咒" : "自然体 · 自动吃苹果")).toBeVisible();
+});
+
+const unreadApWorkflow: ChapterClearWorkflow = {
+  ...initial, mode: "storyPush", stage: "paused", canForceEnterUnreadAp: true,
+  apPolicy: { kind: "naturalAp", maxApPerPhase: 40, reserve: 0 },
+  unreadApPause: { id: "pause-16", questId: 401, title: "格洛斯特（Ⅱ）", chapterHeader: "妖精圆桌领域", progress: 1, total: 3 },
+  message: "未能读清关卡「格洛斯特（Ⅱ）」的当前 AP",
+};
+
+it.each(["light", "dark"] as const)("confirms only the displayed unread AP pause in %s mode", async appearance => {
+  state = structuredClone(unreadApWorkflow);
+  const user = userEvent.setup();
+  renderWithTheme(<Theme appearance={appearance}><ChapterClearPanel start={starter()} /></Theme>);
+  const confirm = await screen.findByRole("button", { name: "已核对，强制进入本关" });
+  expect(confirm).toHaveAttribute("title", "仅放行当前这一关，仍保留道具消耗与禁石/令咒保护");
+  expect(screen.getByRole("button", { name: "重新核对并继续" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "跳过本关并继续" })).toBeNull();
+  await user.click(confirm);
+  expect(invoke).toHaveBeenCalledWith("confirm_unread_ap_once", { workflowId: initial.id, pauseId: "pause-16" });
+  expect(invoke).not.toHaveBeenCalledWith("resume_cn_chapter_clear_workflow", expect.anything());
+  await waitFor(() => expect(screen.queryByRole("button", { name: "已核对，强制进入本关" })).toBeNull());
+});
+
+it("ordinary retry never confirms an unread AP pause", async () => {
+  state = structuredClone(unreadApWorkflow);
+  const user = userEvent.setup();
+  renderWithTheme(<ChapterClearPanel start={starter()} />);
+  await user.click(await screen.findByRole("button", { name: "重新核对并继续" }));
+  expect(invoke).toHaveBeenCalledWith("resume_cn_chapter_clear_workflow", { workflowId: initial.id });
+  expect(invoke).not.toHaveBeenCalledWith("confirm_unread_ap_once", expect.anything());
+});
+
+it.each([
+  { mode: "storyList" }, { mode: "storyChapter" }, { apPolicy: { kind: "zeroOnly" } },
+  { stage: "waitingAp" }, { stage: "interrupted" }, { awaitingManualConfirmation: true },
+  { pausedInBattle: true }, { canForceEnterUnreadAp: false }, { unreadApPause: undefined },
+  { currentQuestId: 402 },
+  { unreadApPause: { ...unreadApWorkflow.unreadApPause!, questId: undefined } },
+] as const)("hides unread AP confirmation for an ineligible workflow %j", async patch => {
+  state = { ...unreadApWorkflow, ...patch };
+  renderWithTheme(<ChapterClearPanel start={starter()} />);
+  await screen.findByRole("button", { name: "重新核对并继续" });
+  expect(screen.queryByRole("button", { name: "已核对，强制进入本关" })).toBeNull();
 });

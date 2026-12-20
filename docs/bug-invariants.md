@@ -19,6 +19,18 @@
 | **P7** | macOS Packaging, Signing & Runtime Hygiene | Any `*.app/Contents/Resources` bundle path strictly prefers bundled ADB/resources ahead of development checkout paths (preventing macOS TCC Documents prompts). |
 | **P8** | Concurrency, Crash Isolation & Bounded Memory | Zero production `.lock().unwrap()` calls (`MutexExt::lock_or_recover` enforced by hard guard test); `BoundedLruCache` strictly respects `len <= maxsize` across arbitrary operation traces; frontend battle-turn normalizers are idempotent and slot parsers reject malformed inputs. |
 
+## 推主线费用确认与奏章地球
+
+- P1 / P5 / P6　`test_explicit_paid_story_price_on_dim_card`、`test_weak_paid_story_quote_needs_consistent_ap_prefix_and_no_item`、`test_split_ap_letters_require_adjacent_paid_digit_on_same_line` 核对非零报价、异价和道具否决。断裂十位、标点零与自由关沿用原门槛。
+- P1 / P3 / P8　`unread_ap_confirmation_is_bound_to_one_pause_and_one_phase`、`unread_ap_normal_retry_stop_and_zero_only_cannot_reuse_confirmation`、`unread_ap_rechecks_both_live_frames_without_navigating_or_tapping_on_change`、`unread_ap_live_modal_vetoes_submission_before_any_tap` 核对一次确认、旧请求失效、危险弹窗和换关零点击。章节面板与任务栏分别用 `ChapterClearPanel.test.tsx`、`WorkflowDock.test.tsx` 核对按钮条件和暂停编号。
+- P2 / P3　`globe_next_descends_once_and_uses_only_the_child_marker_after_loading`、`globe_next_stalls_or_returns_to_globe_without_replaying_child_coordinates`、`globe_next_guards_every_poll_and_keeps_direct_list_and_ordinary_map_routes` 覆盖地球转场、子地图重定位、危险弹窗和下钻上限。
+- P1 / P5　`test_broken_tens_cannot_authorize_weak_leading_digit`、`test_standalone_item_multiplier_in_price_retry_vetoes_paid_quote`、`test_story_row_exports_cost_vetoes_for_manual_confirmation`、`test_dim_free_label_without_infinity_excludes_paid_story_quote` 保护费用框、断位和自由关分类。
+- P1 / P3　`unread_ap_cost_evidence_vetoes_offer_and_both_live_frames`、`unread_ap_zero_ceiling_requires_an_explicit_zero_at_every_step`、`unread_ap_rejects_duplicate_catalog_successors_in_both_modes`、`quick_special_quest_precedes_unread_ap_and_does_not_consume_it` 核对两帧费用证据、零上限、同名节次与队伍确认顺序。
+- P2 / P3　`globe_next_unstable_hud_waits_for_fresh_marker_and_never_reuses_fallback`、`ordinary_map_fallback_requires_the_same_fresh_marker` 保证过渡帧不操作，普通地图不沿用旧备用坐标。
+- P1 / P5　`test_full_row_item_multiplier_survives_empty_retry`、`test_full_row_standalone_item_multiplier_blocks_manual_entry`、`test_full_row_multiplier_on_progress_or_reward_line_is_not_item_cost` 核对整行费用倍数，补扫无结果仍保留道具限制，区分进度和报酬。
+- P2 / P3　`globe_fallback_rechecks_the_last_frame_before_a_second_tap`、`globe_child_timeout_is_not_an_empty_search`、`current_map_relocation_timeout_pauses_and_retries_without_spending`、`zero_ap_map_tutorial_restores_close_and_guarded_forward_only` 核对备用落点、下钻超时暂停和零费教学操作。
+- P7　`configured runtime versions match each platform in the bundled manifest` 与 `shared Rust modules keep OS dependencies inside platform/` 核对运行包平台清单，隔离系统专用测试代码。
+
 ## 终章柱子战与回复顺序
 
 | 必须保持的行为 | 回归用例 |

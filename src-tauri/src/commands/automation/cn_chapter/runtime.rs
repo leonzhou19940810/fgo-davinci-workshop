@@ -1830,8 +1830,14 @@ pub(super) async fn locate_story_chapter_quest(
         app,
         external_cancel,
         move |cv, frame, device, cancel| {
+            let read_list = |cv: &mut SidecarClient, frame: &Path| {
+                if story_push {
+                    abort_if_dangerous_resource_screen(cv, frame)?;
+                }
+                cv.read_cn_story_list(frame).map_err(|e| e.to_string())
+            };
             if is_gate_list || is_offmap_sentinel {
-                let current_view = cv.read_cn_story_list(frame).map_err(|e| e.to_string())?;
+                let current_view = read_list(cv, frame)?;
                 if !current_view.rows.is_empty()
                     && view_matches_any_chapter_title(&current_view, &chapter_quest_titles)
                 {
@@ -1862,7 +1868,7 @@ pub(super) async fn locate_story_chapter_quest(
                 .is_ok();
                 if reached {
                     let view = observe_with_recovery(&nav_app, cv, device, cancel, frame, false, |cv, frame, _| {
-                        cv.read_cn_story_list(frame).map_err(|e| e.to_string())
+                        read_list(cv, frame)
                     })?;
                     if !view.rows.is_empty() {
                         return Ok(view);
@@ -1896,7 +1902,7 @@ pub(super) async fn locate_story_chapter_quest(
                 });
             }
             observe_with_recovery(&nav_app, cv, device, cancel, frame, false, |cv, frame, _| {
-                cv.read_cn_story_list(frame).map_err(|e| e.to_string())
+                read_list(cv, frame)
             })
         },
     )
@@ -2143,9 +2149,7 @@ pub(super) fn returned_to_story_map(
     menu && !list_visible
         && !is_cn_terminal(terminal, menu, buttons)
         && !buttons.iter().any(|row| canonical(&row.text) == "关闭")
-        && unique_label(buttons, "返回")
-            .or_else(|| unique_label(buttons, "管理室"))
-            .is_some()
+        && map_hud(buttons) != MapHud::Transition
 }
 
 pub(super) fn verify_spot_closed(
@@ -2210,48 +2214,175 @@ impl ViewportProbes {
     }
 }
 
-fn probe_map_spot_candidate(
+pub(super) enum MapPass {
+    Finished(Option<StoryQuestListView>),
+    Unsettled,
+    Descend,
+}
+
+// A fresh pass drops all globe coordinates, probes and pan history.
+pub(super) fn search_map_layers(
+    mut search: impl FnMut(bool) -> Result<MapPass, String>,
+) -> Result<Option<StoryQuestListView>, String> {
+    for child in [false, true] {
+        match search(child)? {
+            MapPass::Finished(view) => return Ok(view),
+            MapPass::Descend => continue,
+            MapPass::Unsettled if child => {
+                return Err("奏章子地图转场未稳定，请等待画面稳定后点「重新核对并继续」".into());
+            }
+            // An initial non-map screen may still be routed via the archive.
+            MapPass::Unsettled => return Ok(None),
+        }
+    }
+    Err("白纸化地球地图层级反复变化，请手动核对".into())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MapHud {
+    Globe,
+    Chapter,
+    Transition,
+}
+
+pub(super) fn map_hud(buttons: &[OcrFragment]) -> MapHud {
+    let present = |label| buttons.iter().any(|r| canonical(&r.text) == label);
+    if unique_label(buttons, "管理室").is_some() && !present("返回") {
+        MapHud::Globe
+    } else if unique_label(buttons, "返回").is_some() && !present("管理室") {
+        MapHud::Chapter
+    } else {
+        MapHud::Transition
+    }
+}
+
+// Transient frames are read-only. The caller must locate a new marker on
+// the settled frame, never reuse one observed before the transition.
+pub(super) fn settle_map_buttons(
+    mut buttons: Vec<OcrFragment>,
+    polls: usize,
+    mut refresh: impl FnMut() -> Result<Vec<OcrFragment>, String>,
+) -> Result<Vec<OcrFragment>, String> {
+    for _ in 1..polls {
+        if unique_label(&buttons, "关闭").is_some() || map_hud(&buttons) != MapHud::Transition {
+            break;
+        }
+        buttons = refresh()?;
+    }
+    Ok(buttons)
+}
+
+fn read_settled_map_buttons(
     cv: &mut SidecarClient,
     frame: &Path,
     device: &adb::Adb,
     cancel: &OperationCancellation,
-    size: (u32, u32),
-    tap_x: f64,
-    tap_y: f64,
-    fallback_tap_y: f64,
-    search: SpotSearch<'_>,
-) -> Result<Option<crate::screen::StoryQuestListView>, String> {
-    tap_and_refresh(cv, device, frame, cancel, size, Point::new(tap_x, tap_y), 950)?;
-
-    let opened_buttons = read(cv, frame, BUTTON_AREA)?;
-    let still_has_menu = cv
-        .find_element_by_name(Some(frame), "Enhancement", "terminalMenu")?
-        .found;
-    abort_if_dangerous_resource_screen(cv, frame)?;
-    let still_on_open_map = still_has_menu
-        && unique_label(&opened_buttons, "关闭").is_none()
-        && unique_label(&opened_buttons, "返回")
-            .or_else(|| unique_label(&opened_buttons, "管理室"))
-            .is_some();
-    if still_on_open_map {
-        tap_and_refresh(
-            cv,
-            device,
-            frame,
-            cancel,
-            size,
-            Point::new(tap_x, fallback_tap_y),
-            950,
-        )?;
+    polls: usize,
+) -> Result<Vec<OcrFragment>, String> {
+    settle_map_buttons(read(cv, frame, BUTTON_AREA)?, polls, || {
+        cancel.wait(Duration::from_millis(700));
+        super::super::cn_nav::capture_fresh_frame(cv, device, frame, cancel)?;
+        cancel.check()?;
         abort_if_dangerous_resource_screen(cv, frame)?;
+        read(cv, frame, BUTTON_AREA)
+    })
+}
+
+pub(super) fn refreshed_fallback(
+    marker: &crate::screen::MapNextMarkerResult,
+    kind: &str,
+    point: Point,
+) -> Option<Point> {
+    let same = |x: f64, y: f64| (point.x - x).abs() < 0.015 && (point.y - y).abs() < 0.015;
+    if kind == "下一个" {
+        return (marker.found && same(marker.tap_x, marker.tap_y))
+            .then(|| Point::new(marker.tap_x, marker.fallback_tap_y));
+    }
+    let mut badges = marker.spot_badges.iter().filter(|b| same(b.tap_x, b.tap_y));
+    let badge = badges.next()?;
+    badges.next().is_none().then(|| Point::new(badge.tap_x, badge.fallback_tap_y))
+}
+
+pub(super) enum SpotProbe {
+    Primary,
+    Fallback,
+    Poll,
+}
+
+impl SpotProbe {
+    // A fallback is a request to re-identify the target on the last guarded
+    // frame. Neither map layer retains the old fallback coordinates.
+    pub(super) fn resolve(
+        self,
+        kind: &str,
+        original: Point,
+        refresh: impl FnOnce() -> Result<crate::screen::MapNextMarkerResult, String>,
+    ) -> Result<Option<Point>, String> {
+        match self {
+            Self::Poll => Ok(None),
+            Self::Primary => Ok(Some(original)),
+            Self::Fallback => refreshed_fallback(&refresh()?, kind, original)
+                .map(Some)
+                .ok_or_else(|| "地图标记已变化，未点击原备用位置".into()),
+        }
+    }
+}
+
+// Return true exclusively for a verified globe -> chapter transition.
+pub(super) fn probe_map_spot_candidate(
+    buttons: &[OcrFragment],
+    child: bool,
+    mut observe: impl FnMut(SpotProbe) -> Result<(Vec<OcrFragment>, bool), String>,
+) -> Result<bool, String> {
+    let origin = map_hud(buttons);
+    if origin == MapHud::Transition || (child && origin != MapHud::Chapter) {
+        return Err("未确认当前地图层级，未点击地点".into());
+    }
+    if origin == MapHud::Chapter {
+        let mut next_tap = SpotProbe::Primary;
+        for poll in 0..9 {
+            let (opened, menu) = observe(std::mem::replace(&mut next_tap, SpotProbe::Poll))?;
+            if unique_label(&opened, "关闭").is_some() {
+                return Ok(false);
+            }
+            match map_hud(&opened) {
+                MapHud::Globe => return Err("奏章地图已返回白纸化地球，未重复点击".into()),
+                MapHud::Transition => continue,
+                MapHud::Chapter if poll == 0 && menu => next_tap = SpotProbe::Fallback,
+                MapHud::Chapter => return Ok(false),
+            }
+        }
+        return Err("地点转场未稳定，未重复点击".into());
     }
 
-    scan_open_spot(cv, frame, device, cancel, size, search)
+    for tap in [SpotProbe::Primary, SpotProbe::Fallback] {
+        let start = Instant::now();
+        let mut next_tap = tap;
+        let mut stayed_on_globe = true;
+        for poll in 0..9 {
+            let (opened, menu) = observe(std::mem::replace(&mut next_tap, SpotProbe::Poll))?;
+            if unique_label(&opened, "关闭").is_some() {
+                return Ok(false);
+            }
+            if map_hud(&opened) == MapHud::Chapter {
+                return Ok(true);
+            }
+            // A blank or overlapping HUD is not proof that the globe stayed put.
+            stayed_on_globe &= map_hud(&opened) == MapHud::Globe && menu;
+            if poll == 8 || start.elapsed() >= Duration::from_millis(4500) {
+                if !stayed_on_globe {
+                    return Err("白纸化地球转场未稳定，未重复点击".into());
+                }
+                break;
+            }
+        }
+    }
+    Err("未能从白纸化地球进入奏章，请手动打开章节地图后继续".into())
 }
 
 /// If the current frame is an open chapter map, locate and open the next
 /// playable 0 AP story / side-story spot:
-/// 1. Wait through map fade-in, animations, tutorial overlays, and info modals.
+/// 1. Wait for a stable map HUD before processing markers or info modals.
 /// 2. Probe the floating gold `下一个` spot and any orange `(1)/(2)` spot badges
 ///    on the current viewport. Return item-cost rows for a manual pause.
 /// 3. If nothing unlocked is visible yet, pan systematically across the map
@@ -2265,7 +2396,45 @@ fn try_open_next_map_spot(
     settle_polls: usize,
     search: SpotSearch<'_>,
 ) -> Result<Option<crate::screen::StoryQuestListView>, String> {
-    let mut map_ready = false;
+    search_map_layers(|child| {
+        if child {
+            // The Back label can appear before the zoom animation finishes.
+            cancel.wait(Duration::from_millis(450));
+            super::super::cn_nav::capture_fresh_frame(cv, device, frame, cancel)?;
+        }
+        search_map_layer(cv, frame, device, cancel, size, settle_polls, search, child)
+    })
+}
+
+// Only the zero-cost interlude route handles tutorial overlays here. During
+// a globe zoom an overlapping or duplicated map label is never a tap target.
+pub(super) fn map_tutorial_allowed(search: SpotSearch<'_>, buttons: &[OcrFragment]) -> bool {
+    matches!(search, SpotSearch::ZeroAp)
+        && !buttons.iter().any(|r| matches!(canonical(&r.text).as_str(), "返回" | "管理室" | "关闭"))
+}
+
+pub(super) fn map_tutorial_target(
+    close: Option<Point>,
+    forward: &[OcrFragment],
+    menu: bool,
+) -> Option<(Point, u64)> {
+    close.map(|point| (point, 750)).or_else(|| {
+        crate::runner::detect_cn_tutorial_forward_button(forward, menu)
+            .map(|point| (point, 650))
+    })
+}
+
+fn search_map_layer(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    size: (u32, u32),
+    settle_polls: usize,
+    search: SpotSearch<'_>,
+    child: bool,
+) -> Result<MapPass, String> {
+    let mut map_buttons = None;
     for attempt in 0..settle_polls.max(1) {
         cancel.check()?;
         abort_if_dangerous_resource_screen(cv, frame)?;
@@ -2279,58 +2448,55 @@ fn try_open_next_map_spot(
                 vec![]
             };
             if is_main_interlude_archive(&header, &buttons, &banners, false) {
-                return Ok(None);
+                if child {
+                    return Err("奏章转场后返回了物语目录，请重新核对地图".into());
+                }
+                return Ok(MapPass::Finished(None));
             }
             if let Some(view) = scan_open_spot(cv, frame, device, cancel, size, search)? {
-                return Ok(Some(view));
+                return Ok(MapPass::Finished(Some(view)));
             }
-            map_ready = true;
+            map_buttons = Some(read_settled_map_buttons(cv, frame, device, cancel, settle_polls)?);
             break;
         }
-        let on_open_map = unique_label(&buttons, "返回")
-            .or_else(|| unique_label(&buttons, "管理室"))
-            .is_some();
-        if !on_open_map {
-            // Chapter fade-in, map pan animation, tutorial overlay (`[X]`), or
-            // a safe unlock popup (`新地点开放 [关闭]`).
-            if let Ok(m) = cv.find_element_by_name(
-                Some(frame),
-                "InterludeCompletion",
-                "tutorial_close",
-            ) {
-                if m.found {
-                    tap_and_refresh(cv, device, frame, cancel, size, Point::new(m.x, m.y), 750)?;
+        if map_hud(&buttons) == MapHud::Transition {
+            if map_tutorial_allowed(search, &buttons) {
+                let close = cv.find_element_by_name(Some(frame), "InterludeCompletion", "tutorial_close")
+                    .ok().filter(|m| m.found).map(|m| Point::new(m.x, m.y));
+                let (forward, menu) = if close.is_some() {
+                    (Vec::new(), false)
+                } else {
+                    let menu = cv.find_element_by_name(Some(frame), "Enhancement", "terminalMenu")?.found;
+                    (read(cv, frame, [0.78, 0.88, 0.21, 0.11])?, menu)
+                };
+                if let Some((pt, delay)) = map_tutorial_target(close, &forward, menu) {
+                    cancel.check()?;
+                    tap_and_refresh(cv, device, frame, cancel, size, pt, delay)?;
+                    continue;
+                }
+                if dismiss_story_info_modal_if_present(cv, frame, device, cancel, size)? {
                     continue;
                 }
             }
-            let forward_rows = read(cv, frame, [0.78, 0.88, 0.21, 0.11])?;
-            let terminal_menu_visible = cv
-                .find_element_by_name(Some(frame), "Enhancement", "terminalMenu")
-                .is_ok_and(|m| m.found);
-            if let Some(pt) =
-                crate::runner::detect_cn_tutorial_forward_button(&forward_rows, terminal_menu_visible)
-            {
-                tap_and_refresh(cv, device, frame, cancel, size, pt, 650)?;
-                continue;
-            }
-            if dismiss_story_info_modal_if_present(cv, frame, device, cancel, size)? {
-                continue;
-            }
             if attempt + 1 < settle_polls {
                 cancel.wait(Duration::from_millis(700));
-                capture_frame(cv, device, frame, cancel)?;
-                continue;
+                super::super::cn_nav::capture_fresh_frame(cv, device, frame, cancel)?;
             }
-            return Ok(None);
+            continue;
         }
         if dismiss_story_info_modal_if_present(cv, frame, device, cancel, size)? {
             continue;
         }
-        map_ready = true;
+        map_buttons = Some(buttons);
         break;
     }
-    if !map_ready {
-        return Ok(None);
+    let Some(mut buttons) = map_buttons else {
+        return Ok(MapPass::Unsettled);
+    };
+
+    let origin = map_hud(&buttons);
+    if origin == MapHud::Transition || (child && origin != MapHud::Chapter) {
+        return Err("未确认当前地图层级，停止搜索".into());
     }
 
     // Sweep current viewport first, then perform a 4-row x 2-column snake scan
@@ -2353,6 +2519,12 @@ fn try_open_next_map_spot(
     for (pan_idx, pan) in PAN_MOVES.iter().enumerate() {
         cancel.check()?;
         abort_if_dangerous_resource_screen(cv, frame)?;
+        if pan_idx > 0 {
+            buttons = read_settled_map_buttons(cv, frame, device, cancel, settle_polls)?;
+            if map_hud(&buttons) != origin || unique_label(&buttons, "关闭").is_some() {
+                return Err("地图层级已变化，停止移动地图".into());
+            }
+        }
         if let Some(((fx, fy), (tx, ty))) = pan {
             let from = Point::new(*fx, *fy).to_physical(size.0, size.1);
             let to = Point::new(*tx, *ty).to_physical(size.0, size.1);
@@ -2360,7 +2532,14 @@ fn try_open_next_map_spot(
             cancel.wait(Duration::from_millis(650));
             super::super::cn_nav::capture_fresh_frame(cv, device, frame, cancel)?;
             abort_if_dangerous_resource_screen(cv, frame)?;
-            let _ = dismiss_story_info_modal_if_present(cv, frame, device, cancel, size)?;
+            buttons = read_settled_map_buttons(cv, frame, device, cancel, settle_polls)?;
+            if map_hud(&buttons) != origin || unique_label(&buttons, "关闭").is_some() {
+                return Err("移动后地图层级已变化，停止探测地点".into());
+            }
+            if dismiss_story_info_modal_if_present(cv, frame, device, cancel, size)? {
+                abort_if_dangerous_resource_screen(cv, frame)?;
+                buttons = read_settled_map_buttons(cv, frame, device, cancel, settle_polls)?;
+            }
         }
 
         // A pan invalidates screen coordinates even when the marker layout
@@ -2369,6 +2548,12 @@ fn try_open_next_map_spot(
         for probe_idx in 0..8 {
             cancel.check()?;
             abort_if_dangerous_resource_screen(cv, frame)?;
+            if probe_idx > 0 {
+                buttons = read_settled_map_buttons(cv, frame, device, cancel, settle_polls)?;
+            }
+            if map_hud(&buttons) != origin || unique_label(&buttons, "关闭").is_some() {
+                return Err("地图层级已变化，停止探测地点".into());
+            }
             let marker = cv
                 .find_cn_map_next_marker(Some(frame))
                 .map_err(|e| e.to_string())?;
@@ -2393,7 +2578,7 @@ fn try_open_next_map_spot(
                 {
                     let view = cv.read_cn_story_list(frame).map_err(|e| e.to_string())?;
                     if let Some(view) = view.into_story_map_list() {
-                        return Ok(Some(view));
+                        return Ok(MapPass::Finished(Some(view)));
                     }
                     if !ooku {
                         return Err("虚数海图未确认无消耗声呐格或 0 AP 探查关，请手动核对".into());
@@ -2405,40 +2590,61 @@ fn try_open_next_map_spot(
                     );
                 }
             }
-            let mut candidates: Vec<(&'static str, f64, f64, f64)> = Vec::new();
+            let mut candidates: Vec<(&'static str, f64, f64)> = Vec::new();
             if marker.found {
-                candidates.push(("下一个", marker.tap_x, marker.tap_y, marker.fallback_tap_y));
+                candidates.push(("下一个", marker.tap_x, marker.tap_y));
             }
             for badge in marker
                 .spot_badges
                 .iter()
                 .filter(|_| matches!(search, SpotSearch::ZeroAp))
             {
-                let dup = candidates.iter().any(|(_, cx, cy, _)| {
+                let dup = candidates.iter().any(|(_, cx, cy)| {
                     (*cx - badge.tap_x).abs() < 0.065 && (*cy - badge.tap_y).abs() < 0.085
                 });
                 if !dup {
-                    candidates.push(("橙标地点", badge.tap_x, badge.tap_y, badge.fallback_tap_y));
+                    candidates.push(("橙标地点", badge.tap_x, badge.tap_y));
                 }
             }
             let next_candidate = candidates
                 .into_iter()
-                .find(|(kind, tx, ty, _)| probes.unprobed(kind, *tx, *ty));
-            let Some((kind, tx, ty, fb_y)) = next_candidate else {
+                .find(|(kind, tx, ty)| probes.unprobed(kind, *tx, *ty));
+            let Some((kind, tx, ty)) = next_candidate else {
                 break;
             };
             eprintln!(
                 "[story auto] pan={pan_idx} probe={probe_idx} map {kind} fresh_tap=({tx:.3},{ty:.3})"
             );
-            if let Some(view) =
-                probe_map_spot_candidate(cv, frame, device, cancel, size, tx, ty, fb_y, search)?
-            {
-                return Ok(Some(view));
+            let original = Point::new(tx, ty);
+            if probe_map_spot_candidate(&buttons, child, |probe| {
+                cancel.check()?;
+                let tap = probe.resolve(kind, original, || {
+                    cv.find_cn_map_next_marker(Some(frame)).map_err(|e| e.to_string())
+                })?;
+                if let Some(point) = tap {
+                    cancel.check()?;
+                    tap_and_refresh(cv, device, frame, cancel, size, point, 950)?;
+                } else {
+                    cancel.wait(Duration::from_millis(450));
+                    super::super::cn_nav::capture_fresh_frame(cv, device, frame, cancel)?;
+                }
+                cancel.check()?;
+                abort_if_dangerous_resource_screen(cv, frame)?;
+                let buttons = read(cv, frame, BUTTON_AREA)?;
+                let menu = cv
+                    .find_element_by_name(Some(frame), "Enhancement", "terminalMenu")?
+                    .found;
+                Ok((buttons, menu))
+            })? {
+                return Ok(MapPass::Descend);
+            }
+            if let Some(view) = scan_open_spot(cv, frame, device, cancel, size, search)? {
+                return Ok(MapPass::Finished(Some(view)));
             }
             probes.record(kind, tx, ty);
         }
     }
-    Ok(None)
+    Ok(MapPass::Finished(None))
 }
 
 /// Automatically advance to the next 0 AP Main Interlude story quest list:
@@ -2466,8 +2672,16 @@ pub(super) async fn open_main_interlude_story_list(
             abort_if_dangerous_resource_screen(cv, frame)?;
             {
                 cancel.check()?;
+                let buttons = if current_map_only {
+                    let buttons = read_settled_map_buttons(cv, frame, device, cancel, 8)?;
+                    if map_hud(&buttons) == MapHud::Transition && unique_label(&buttons, "关闭").is_none() {
+                        return Err("当前地图转场未稳定，请等待画面稳定后点「重新核对并继续」".into());
+                    }
+                    buttons
+                } else {
+                    read(cv, frame, BUTTON_AREA)?
+                };
                 let header = read(cv, frame, [0.47, 0., 0.53, 0.12])?;
-                let buttons = read(cv, frame, BUTTON_AREA)?;
                 let menu = cv
                     .find_element_by_name(Some(frame), "Enhancement", "terminalMenu")?
                     .found;

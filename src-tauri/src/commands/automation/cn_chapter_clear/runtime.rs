@@ -1,7 +1,8 @@
 //! Device adapter and lifecycle coordination for the persisted first-clear & story queue.
 use super::ledger;
 use super::story_phase::{
-    drive_story_chapter, drive_story_list, find_matching_story_row, validate_story_row_eligible,
+    drive_story_chapter_with_confirmation, drive_story_list_with_confirmation, find_matching_story_row,
+    validate_story_row_eligible, UnreadApPause,
     PhaseSegmentOutcome, StoryChapterLocateOutcome, StoryChapterPort, StoryPhaseAction,
     StoryPhaseObservation, StoryPhaseRoute, StoryPort, StoryStartupCheck,
 };
@@ -54,7 +55,7 @@ use rewards::{close_clear_reward, close_clear_reward_checked, close_clear_reward
 #[cfg(test)]
 pub(super) use story_frame::evaluate_story_startup_screen;
 #[cfg(test)]
-pub(super) use story_port::verified_story_tap;
+pub(super) use story_port::{entry_debit, verified_story_entry};
 use story_frame::{evaluate_story_startup_decision, observe_story_frame};
 
 struct FailedAttempt {
@@ -612,7 +613,7 @@ pub(super) fn finish_drive(
 }
 
 pub(super) fn launch(app: crate::ProfileApp, id: String, generation: u64) {
-    launch_manual(app, id, generation, None);
+    launch_manual(app, id, generation, None, None);
 }
 
 pub(super) fn finish_launch(
@@ -668,6 +669,7 @@ pub(super) fn launch_manual(
     id: String,
     generation: u64,
     retreat: Option<RetreatAuthorization>,
+    confirmed: Option<UnreadApPause>,
 ) {
     tauri::async_runtime::spawn(async move {
         let mut port = DevicePort {
@@ -700,11 +702,11 @@ pub(super) fn launch_manual(
             ChapterClearMode::StoryPush
                 if port.checked().is_ok_and(|s| s.workflow.chapter_id == 0) =>
             {
-                drive_story_list(&mut port).await
+                drive_story_list_with_confirmation(&mut port, confirmed).await
             }
-            ChapterClearMode::StoryList => drive_story_list(&mut port).await,
+            ChapterClearMode::StoryList => drive_story_list_with_confirmation(&mut port, confirmed).await,
             ChapterClearMode::StoryChapter | ChapterClearMode::StoryPush => {
-                drive_story_chapter(&mut port).await
+                drive_story_chapter_with_confirmation(&mut port, confirmed).await
             }
         };
         let paused_by_manual_stop = port.paused_by_manual_stop;

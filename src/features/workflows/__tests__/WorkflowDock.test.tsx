@@ -713,3 +713,22 @@ it.each(["scanning", "paused", "waitingAp"] as const)("shows a natural AP push i
     expect(region).not.toHaveTextContent(/预计回体完成/);
   }
 });
+
+it.each(["light", "dark"] as const)("binds the dock confirmation to the unread AP pause in %s mode", async appearance => {
+  const user = userEvent.setup();
+  const chapterClear: NonNullable<CnActiveWorkflows["chapterClear"]> = {
+    id: "main-1", mode: "storyPush", stage: "paused", chapterId: 0, chapterName: "当前地图",
+    projectId: "p1", quests: [], currentQuestId: null, completedQuests: 0, skippedQuests: 0,
+    totalQuests: 0, battleRuns: 0, message: "未能读清关卡「格洛斯特」的当前 AP",
+    apPolicy: { kind: "naturalAp", maxApPerPhase: 40, reserve: 0 }, canForceEnterUnreadAp: true,
+    unreadApPause: { id: "pause-1", questId: 3000910, title: "格洛斯特（Ⅱ）", chapterHeader: "妖精圆桌领域", progress: 0, total: 3 },
+  };
+  vi.mocked(invoke).mockImplementation(async cmd => cmd === "get_cn_active_workflows"
+    ? emptyWorkflows({ chapterClear }) : { ...chapterClear, stage: "scanning" });
+  renderWithTheme(<Theme appearance={appearance}><WorkflowDock /></Theme>);
+  const button = await screen.findByRole("button", { name: "已核对，强制进入本关" });
+  expect(button).toHaveAttribute("title", "仅放行当前这一关，仍保留道具消耗与禁石/令咒保护");
+  await user.click(button);
+  expect(invoke).toHaveBeenCalledWith("confirm_unread_ap_once", { workflowId: "main-1", pauseId: "pause-1" });
+  await waitFor(() => expect(screen.queryByRole("button", { name: "已核对，强制进入本关" })).toBeNull());
+});

@@ -832,21 +832,23 @@ export function ChapterClearPanel({
           重新核对并继续
         </Button>
       )}
-      {selectedWorkflow && chapterPauseActions(selectedWorkflow).map(({ command, label }) => (
+      {selectedWorkflow && chapterPauseActions(selectedWorkflow).map(({ command, label, title, pauseId }) => (
         <Button
-          key={command}
+          key={pauseId ?? command}
+          title={title}
           size="2"
           variant="soft"
           color="gray"
           disabled={busy}
           onClick={() => void act(async () => {
-            const payload = command === "continue_cn_chapter_clear_without_rotation"
-              && resumeTeamOverride
-              && !selectedWorkflow.bondRotation?.needsVerification
-              ? { workflowId: selectedWorkflow.id, overrideProjectId: resumeTeamOverride }
-              : { workflowId: selectedWorkflow.id };
-            const updated = await invoke<ChapterClearWorkflow>(command, payload);
-            if (command === "continue_cn_chapter_clear_without_rotation") {
+            const canChangeTeam = command === "continue_cn_chapter_clear_without_rotation" || !!pauseId;
+            const updated = await invoke<ChapterClearWorkflow>(command, {
+              workflowId: selectedWorkflow.id,
+              ...(pauseId && { pauseId }),
+              ...(canChangeTeam && resumeTeamOverride && !selectedWorkflow.bondRotation?.needsVerification
+                && { overrideProjectId: resumeTeamOverride }),
+            });
+            if (canChangeTeam) {
               setResumeTeamOverride("");
             }
             return updated;

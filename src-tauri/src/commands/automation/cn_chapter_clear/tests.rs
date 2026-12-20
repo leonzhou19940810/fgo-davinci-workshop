@@ -1119,7 +1119,7 @@ fn interrupted_active_work_is_not_automatically_relaunched() {
 mod story_mode_tests {
     use super::super::story_phase::{
         drive_story_list, match_story_row, select_next_story_row, verify_story_progress_advanced,
-        PhaseSegmentOutcome, StoryListDecision, StoryPhaseAction, StoryPhaseObservation,
+        PhaseSegmentOutcome, StoryListDecision, StoryListScan, StoryPhaseAction, StoryPhaseObservation,
         StoryPhaseRoute, StoryPort, StoryRowMatch, StoryStartupCheck,
     };
     use super::super::workflow::{new_story_list_saved, pause, refresh_counts, BattleOutcome};
@@ -1137,6 +1137,8 @@ mod story_mode_tests {
     ) -> StoryQuestRow {
         StoryQuestRow {
             title: title.into(),
+            ap_conflict: false,
+            ap_observed: vec![],
             ap,
             item_cost: false,
             progress: Some(progress),
@@ -1154,6 +1156,7 @@ mod story_mode_tests {
     }
 
     struct StorySim {
+        confirmation_scans: usize,
         saved: Saved,
         stalled_scroll: bool,
         scroll_attempts: usize,
@@ -1209,6 +1212,7 @@ mod story_mode_tests {
                 Some("test-device".into()),
             );
             Self {
+                confirmation_scans: 0,
                 saved,
                 rows,
                 stalled_scroll: false,
@@ -1257,7 +1261,25 @@ mod story_mode_tests {
         }
     }
 
+    fn bundled_story_quests() -> &'static [(u32, String)] {
+        static QUESTS: std::sync::OnceLock<Vec<(u32, String)>> = std::sync::OnceLock::new();
+        QUESTS.get_or_init(|| {
+            let file = std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/resources/data-pack/cn-v1.json.gz")).unwrap();
+            let guide: serde_json::Value = serde_json::from_reader(flate2::read::GzDecoder::new(file)).unwrap();
+            guide["quests"].as_array().unwrap().iter()
+                .filter(|q| q["kind"] == "main" && q["chapterId"].as_u64().is_some_and(|id| id <= 405))
+                .map(|q| (q["id"].as_u64().unwrap() as u32, q["name"].as_str().unwrap().to_owned()))
+                .collect()
+        })
+    }
+
     impl StoryPort for StorySim {
+        async fn unique_main_story_id(&self, title: &str) -> Option<u32> {
+            super::super::story_phase::unique_story_id(
+                title, bundled_story_quests().iter().map(|(id, name)| (*id, name.as_str())),
+            )
+        }
+
         fn read(&self) -> Result<Saved, String> {
             Ok(self.saved.clone())
         }
@@ -1279,7 +1301,8 @@ mod story_mode_tests {
             self.rows = self.relocated_batches.remove(0);
             Ok(self.view())
         }
-        async fn scan_list(&mut self, _settle_rewards: bool) -> Result<StoryQuestListView, String> {
+        async fn scan_list(&mut self, scan: StoryListScan) -> Result<StoryQuestListView, String> {
+            self.confirmation_scans += usize::from(scan == StoryListScan::ConfirmUnreadAp);
             if let Some(err) = self.inject_scan_error.clone() {
                 return Err(err);
             }
@@ -1312,9 +1335,18 @@ mod story_mode_tests {
             _label: &str,
         ) -> Result<PhaseSegmentOutcome, String> {
             if let Some(target) = row_to_tap {
+                let live = StoryQuestListView {
+                    rows: self
+                        .pre_tap_rows
+                        .take()
+                        .unwrap_or_else(|| self.rows.clone()),
+                    ..self.view()
+                };
+                let confirmed = route.confirmed_unread_ap.take();
                 if self.saved.workflow.mode == ChapterClearMode::StoryPush {
                     assert!(
-                        target.ap.is_some_and(|ap| ap <= 40),
+                        target.ap.is_some_and(|ap| ap <= 40)
+                            || (target.ap.is_none() && confirmed.is_some()),
                         "quick map must respect its AP cap"
                     );
                 } else {
@@ -1322,19 +1354,16 @@ mod story_mode_tests {
                 }
                 assert!(!target.item_cost, "must never tap an item-cost row");
                 assert!(!target.is_free_quest, "must never tap Free Quest row");
-                if let Some(rows) = self.pre_tap_rows.take() {
-                    let live = StoryQuestListView {
-                        rows,
-                        ..self.view()
-                    };
-                    if let Err(reason) = super::super::runtime::verified_story_tap(
-                        target,
-                        &live,
-                        self.saved.workflow.story_policy(),
-                        None,
-                    ) {
-                        return Ok(PhaseSegmentOutcome::Paused(reason));
+                let policy = self.saved.workflow.story_policy();
+                let debit = super::super::runtime::verified_story_entry(
+                    target, &live, &self.saved.workflow, None, confirmed.as_ref(),
+                ).and_then(|(_, ap)| super::super::runtime::entry_debit(ap, confirmed, policy, None));
+                match debit {
+                    Err(outcome) => return Ok(outcome),
+                    Ok(ap) if Some(ap) != target.ap && !self.saved.reprice_story_entry(ap) => {
+                        return Ok(PhaseSegmentOutcome::Paused("实测体力不足".into()));
                     }
+                    Ok(_) => {}
                 }
                 self.taps += 1;
                 if let Some(reason) = self.post_tap_error.take() {
@@ -2007,6 +2036,34 @@ mod story_mode_tests {
     }
 
     #[tokio::test]
+    async fn current_map_relocation_timeout_pauses_and_retries_without_spending() {
+        // A cleared row at the bottom takes the Done branch. An empty first
+        // screen is a separate recovery route, never evidence of completion.
+        let mut sim = StorySim::new(
+            vec![make_row("第1节 平面之月", Some(0), 1, 1, false, false)],
+            vec![],
+        );
+        sim.saved.workflow.mode = ChapterClearMode::StoryPush;
+        sim.saved.workflow.ap_policy = super::super::StoryApPolicy::NaturalAp {
+            max_ap_per_phase: None,
+            reserve: 0,
+        };
+        sim.chapter_header = "虚数罗针内界 平面之月".into();
+        sim.inject_locate_error = Some("奏章子地图转场未稳定，请重新核对并继续".into());
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(sim.saved.workflow.message.contains("转场未稳定"));
+        assert_eq!(sim.auto_locate_calls, 1);
+        assert_eq!((sim.taps, sim.battle_calls), (0, 0));
+        assert_eq!((sim.ap, sim.quartz, sim.apples), (140, 50, 10));
+
+        sim.inject_locate_error = None;
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!(sim.auto_locate_calls, 2);
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+    }
+
+    #[tokio::test]
     async fn story_list_auto_locates_and_chains_across_multiple_spots_hands_free() {
         let mut sim = StorySim::new(
             // Start on an empty chapter map (like 幸福累计都市 迪拜) — 0 rows initially.
@@ -2152,6 +2209,7 @@ mod story_mode_tests {
     }
 
     struct StoryChapterSim {
+        confirmation_scans: usize,
         saved: Saved,
         spot_rows: std::collections::BTreeMap<u32, Vec<StoryQuestRow>>,
         active_spot_quest: Option<u32>,
@@ -2264,6 +2322,7 @@ mod story_mode_tests {
             )
             .unwrap();
             Self {
+                confirmation_scans: 0,
                 saved,
                 spot_rows,
                 active_spot_quest: None,
@@ -2336,7 +2395,8 @@ mod story_mode_tests {
                 self.current_view(),
             ))
         }
-        async fn scan_current_list(&mut self) -> Result<StoryQuestListView, String> {
+        async fn scan_current_list(&mut self, scan: StoryListScan) -> Result<StoryQuestListView, String> {
+            self.confirmation_scans += usize::from(scan == StoryListScan::ConfirmUnreadAp);
             Ok(self.current_view())
         }
         async fn scroll_list_down(&mut self) -> Result<(), String> {
@@ -2351,6 +2411,24 @@ mod story_mode_tests {
             _label: &str,
         ) -> Result<PhaseSegmentOutcome, String> {
             if let Some(target) = row_to_tap {
+                if let Some(offer) = route.confirmed_unread_ap.take() {
+                    let catalog_ap = self
+                        .saved
+                        .workflow
+                        .quests
+                        .iter()
+                        .find(|q| Some(q.quest_id) == self.saved.workflow.current_quest_id)
+                        .and_then(|q| q.catalog_ap);
+                    if let Err(outcome) = super::super::runtime::verified_story_entry(
+                        target,
+                        &self.current_view(),
+                        &self.saved.workflow,
+                        catalog_ap,
+                        Some(&offer),
+                    ) {
+                        return Ok(outcome);
+                    }
+                }
                 self.taps += 1;
                 let has_battle = self.phase_battles.pop_front().unwrap_or(false);
                 if has_battle {
@@ -2484,6 +2562,498 @@ mod story_mode_tests {
             proptest::prop_assert_eq!(validate_story_row_eligible(&row, StoryApPolicy::ZeroOnly, Some(catalog)).is_ok(), actual == 0);
             row.item_cost = true;
             proptest::prop_assert!(validate_story_row_eligible(&row, natural, Some(catalog)).is_err());
+        }
+    }
+
+    fn unread_story() -> StorySim {
+        let mut sim = StorySim::new(
+            vec![make_row("格洛斯特（Ⅱ）", None, 0, 2, false, false)],
+            vec![],
+        );
+        sim.saved.workflow.chapter_id = 0;
+        sim.saved.enable_story_push(Some(false), None);
+        sim.chapter_header = "妖精圆桌领域".into();
+        sim
+    }
+
+    fn pause_id(saved: &Saved) -> String {
+        let json = serde_json::to_value(&saved.workflow).unwrap();
+        assert_eq!(json["stage"], "paused");
+        assert_eq!(json["canForceEnterUnreadAp"], true);
+        json["unreadApPause"]["id"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn unread_ap_cost_evidence_vetoes_offer_and_both_live_frames() {
+        use super::super::story_phase::drive_story_list_with_confirmation;
+        for (conflict, observed) in [
+            (true, vec![24, 50]),
+            (true, vec![24, 99]),
+            (false, vec![50]),
+            (true, vec![24]), // 失败时无消耗 on the retry
+            (true, vec![]),
+            (false, vec![24]), // incomplete verification is not a missing quote
+        ] {
+            for step in ["offer", "live", "tap"] {
+                let mut sim = unread_story();
+                let mut wire = serde_json::to_value(&sim.rows[0]).unwrap();
+                wire["apConflict"] = conflict.into();
+                wire["apObserved"] = serde_json::json!(observed);
+                let veto: StoryQuestRow = serde_json::from_value(wire).unwrap();
+                assert_eq!(veto.ap_observed, observed);
+                assert_eq!(veto.ap_conflict, conflict);
+                if step == "offer" {
+                    sim.rows[0] = veto;
+                    drive_story_list(&mut sim).await.unwrap();
+                } else {
+                    drive_story_list(&mut sim).await.unwrap();
+                    let id = pause_id(&sim.saved);
+                    let confirmed = sim.saved.take_unread_ap_pause(Some(&id)).unwrap();
+                    if step == "live" {
+                        sim.rows[0] = veto;
+                    } else {
+                        sim.pre_tap_rows = Some(vec![veto]);
+                    }
+                    drive_story_list_with_confirmation(&mut sim, confirmed).await.unwrap();
+                }
+                assert_eq!(sim.taps, 0, "{step} {observed:?}");
+                assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+                assert!(!sim.saved.workflow.can_force_enter_unread_ap);
+                assert!(sim.saved.workflow.unread_ap_pause.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn story_price_evidence_defaults_for_legacy_rows_and_vetoes_conflicting_known_ap() {
+        use super::super::story_phase::validate_story_row_eligible;
+        let sim = unread_story();
+        let policy = sim.saved.workflow.story_policy();
+        let mut wire = serde_json::to_value(&sim.rows[0]).unwrap();
+        wire.as_object_mut().unwrap().remove("apConflict");
+        wire.as_object_mut().unwrap().remove("apObserved");
+        let mut row: StoryQuestRow = serde_json::from_value(wire).unwrap();
+        assert!(!row.ap_conflict && row.ap_observed.is_empty());
+        for ap in [0, 24] {
+            row.ap = Some(ap);
+            row.ap_observed = vec![ap];
+            assert!(validate_story_row_eligible(&row, policy, Some(24)).is_ok());
+            row.ap_conflict = true;
+            assert!(validate_story_row_eligible(&row, policy, Some(24)).is_err());
+            row.ap_conflict = false;
+            row.ap_observed.push(50);
+            assert!(validate_story_row_eligible(&row, policy, Some(24)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn unread_ap_zero_ceiling_requires_an_explicit_zero_at_every_step() {
+        use super::super::{runtime::entry_debit, story_phase::drive_story_chapter, StoryApPolicy};
+        for catalog in [Some(0), None] {
+            let mut sim = unread_story();
+            drive_story_list(&mut sim).await.unwrap();
+            let id = pause_id(&sim.saved);
+            let offer = sim.saved.take_unread_ap_pause(Some(&id)).unwrap().unwrap();
+            let policy = StoryApPolicy::NaturalAp {
+                max_ap_per_phase: if catalog.is_none() { Some(0) } else { Some(40) },
+                reserve: 0,
+            };
+            sim.saved.workflow.ap_policy = policy;
+            assert!(offer.verify_bound(&sim.view(), &sim.saved.workflow, catalog).is_err());
+            assert!(entry_debit(None, Some(offer), policy, catalog).is_err());
+            assert!(matches!(entry_debit(Some(0), None, policy, catalog), Ok(0)));
+            if catalog.is_none() {
+                drive_story_list(&mut sim).await.unwrap();
+                assert!(sim.saved.workflow.unread_ap_pause.is_none());
+                assert_eq!(sim.taps, 0);
+            }
+        }
+        for price in [None, Some(0), Some(1)] {
+            let row = make_row("第3节 追求永恒者", price, 0, 1, false, false);
+            let mut sim = StoryChapterSim::new([(94071004, vec![row])].into(), vec![], Some(94071004));
+            sim.saved.enable_story_push(Some(false), None);
+            sim.saved.workflow.quests.last_mut().unwrap().catalog_ap = Some(0);
+            drive_story_chapter(&mut sim).await.unwrap();
+            assert_eq!(sim.taps, u32::from(price == Some(0)));
+            assert!(!sim.saved.workflow.can_force_enter_unread_ap);
+            assert!(sim.saved.workflow.unread_ap_pause.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn unread_ap_rejects_duplicate_catalog_successors_in_both_modes() {
+        use super::super::story_phase::{drive_story_chapter, drive_story_list_with_confirmation};
+        for (name, first, second, total) in [("火酒", 3000109, 3000110, 1), ("未来", 1000819, 1000825, 2)] {
+            for id in [first, second] {
+                assert!(bundled_story_quests().iter().any(|(qid, title)| *qid == id && title == name));
+            }
+            let mut quick = unread_story();
+            let row = make_row(name, None, 0, total, false, false);
+            quick.rows = vec![row.clone()];
+            drive_story_list(&mut quick).await.unwrap();
+            assert!(quick.saved.workflow.unread_ap_pause.is_none());
+            assert!(!quick.saved.workflow.can_force_enter_unread_ap);
+            // A stale journal from a different catalog still needs a fresh lookup.
+            let mut old = unread_story();
+            drive_story_list(&mut old).await.unwrap();
+            let mut wire = serde_json::to_value(old.saved.workflow.unread_ap_pause.take()).unwrap();
+            wire["title"] = name.into();
+            wire["questId"] = first.into();
+            wire["total"] = total.into();
+            drive_story_list_with_confirmation(&mut quick, serde_json::from_value(wire).unwrap()).await.unwrap();
+            assert_eq!(quick.taps, 0);
+
+            for active in [first, second] {
+                let start = if active == first { 94071003 } else { 94071004 };
+                let mut chapter = StoryChapterSim::new([(active, vec![row.clone()])].into(), vec![], Some(start));
+                chapter.saved.enable_story_push(Some(false), None);
+                for (q, id) in chapter.saved.workflow.quests[1..].iter_mut().zip([first, second]) {
+                    q.quest_id = id;
+                    q.title = if id == first { format!("「{name}」") } else { name.into() };
+                    q.catalog_ap = Some(24);
+                }
+                drive_story_chapter(&mut chapter).await.unwrap();
+                assert_eq!(chapter.located_ids, [active]);
+                assert_eq!(chapter.taps, 0);
+                assert!(chapter.saved.workflow.unread_ap_pause.is_none());
+                assert!(!chapter.saved.workflow.can_force_enter_unread_ap);
+            }
+        }
+        let mut unknown = unread_story();
+        unknown.rows[0].title = "目录无法定位的剧情标题".into();
+        drive_story_list(&mut unknown).await.unwrap();
+        assert!(!unknown.saved.workflow.can_force_enter_unread_ap);
+    }
+
+    #[tokio::test]
+    async fn unread_ap_chapter_id_binding_survives_reload_and_rejects_replacement() {
+        use super::super::story_phase::{drive_story_chapter, drive_story_chapter_with_confirmation};
+        let row = make_row("第3节 追求永恒者", None, 0, 1, false, false);
+        let mut sim = StoryChapterSim::new([(94071004, vec![row])].into(), vec![], Some(94071004));
+        sim.saved.enable_story_push(Some(false), None);
+        drive_story_chapter(&mut sim).await.unwrap();
+        let id = pause_id(&sim.saved);
+        let mut wire = serde_json::to_value(&sim.saved).unwrap();
+        assert_eq!(wire["workflow"]["unreadApPause"]["questId"], 94071004);
+        let mut old = wire.clone();
+        old["workflow"]["unreadApPause"].as_object_mut().unwrap().remove("questId");
+        let mut legacy: Saved = serde_json::from_value(old).unwrap();
+        assert!(legacy.take_unread_ap_pause(Some(&id)).is_err());
+        wire["workflow"]["currentQuestId"] = 94071005.into();
+        let mut changed: Saved = serde_json::from_value(wire).unwrap();
+        assert!(changed.take_unread_ap_pause(Some(&id)).is_err());
+        let offer = sim.saved.take_unread_ap_pause(Some(&id)).unwrap();
+        sim.saved.workflow.quests.last_mut().unwrap().quest_id = 94071005;
+        drive_story_chapter_with_confirmation(&mut sim, offer).await.unwrap();
+        assert_eq!(sim.taps, 0);
+        assert_eq!(sim.located_ids, [94071004]);
+    }
+
+    #[tokio::test]
+    async fn quick_special_quest_precedes_unread_ap_and_does_not_consume_it() {
+        use super::super::story_phase::drive_story_list_with_confirmation;
+        let mut sim = unread_story();
+        sim.rows = vec![make_row("决战的狼烟", None, 0, 1, false, false)];
+        sim.saved.pause_on_special_quests = true;
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!(sim.taps, 0);
+        assert!(sim.saved.workflow.message.contains("特殊关卡"));
+        assert!(sim.saved.workflow.unread_ap_pause.is_none());
+        let title = sim.saved.pending_special_title.take().unwrap();
+        sim.saved.confirmed_special_titles.push(title);
+        super::super::sync_workflow_flags(&mut sim.saved);
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!(sim.taps, 0);
+        let id = pause_id(&sim.saved);
+        let offer = sim.saved.take_unread_ap_pause(Some(&id)).unwrap();
+        drive_story_list_with_confirmation(&mut sim, offer).await.unwrap();
+        assert_eq!(sim.taps, 1);
+        assert!(sim.saved.pending_special_title.is_none());
+    }
+
+    #[tokio::test]
+    async fn unread_ap_confirmation_is_bound_to_one_pause_and_one_phase() {
+        use super::super::story_phase::drive_story_list_with_confirmation;
+        for next_quest in [false, true] {
+            let mut sim = unread_story();
+            drive_story_list(&mut sim).await.unwrap();
+            assert_eq!(sim.taps, 0);
+            assert!(sim
+                .saved
+                .workflow
+                .message
+                .contains("未能读清关卡「格洛斯特（Ⅱ）」的当前 AP"));
+            sim.saved = serde_json::from_slice(&serde_json::to_vec(&sim.saved).unwrap()).unwrap();
+            super::super::sync_workflow_flags(&mut sim.saved);
+            let id = pause_id(&sim.saved);
+            assert!(sim.saved.take_unread_ap_pause(Some("obsolete")).is_err());
+            let confirmed = sim.saved.take_unread_ap_pause(Some(&id)).unwrap();
+            assert!(sim.saved.take_unread_ap_pause(Some(&id)).is_err());
+            assert!(!sim.saved.workflow.can_force_enter_unread_ap);
+            assert!(sim.saved.workflow.unread_ap_pause.is_none());
+            if next_quest {
+                sim.after_phase_override = Some(vec![make_row("决战的狼烟", None, 0, 1, false, false)]);
+            }
+            drive_story_list_with_confirmation(&mut sim, confirmed)
+                .await
+                .unwrap();
+            assert_eq!(sim.confirmation_scans, 1);
+            assert_eq!((sim.taps, sim.battle_calls), (1, 0));
+            assert!(sim.saved.workflow.message.contains(if next_quest {
+                "决战的狼烟"
+            } else {
+                "格洛斯特"
+            }));
+            assert_ne!(pause_id(&sim.saved), id);
+            assert!(sim.saved.take_unread_ap_pause(Some(&id)).is_err());
+            assert_eq!((sim.apples, sim.quartz), (10, 50));
+        }
+    }
+
+    #[tokio::test]
+    async fn unread_ap_normal_retry_stop_and_zero_only_cannot_reuse_confirmation() {
+        use super::super::StoryApPolicy;
+        let mut sim = unread_story();
+        drive_story_list(&mut sim).await.unwrap();
+        let id = pause_id(&sim.saved);
+        let mut stopped = sim.saved.clone();
+        stopped.mark_stopped();
+        assert!(stopped.workflow.unread_ap_pause.is_none());
+        assert!(!stopped.workflow.can_force_enter_unread_ap);
+        assert!(stopped.take_unread_ap_pause(Some(&id)).is_err());
+        for stage in [
+            ChapterClearStage::Scanning,
+            ChapterClearStage::Entering,
+            ChapterClearStage::Completed,
+        ] {
+            let mut saved = sim.saved.clone();
+            saved.workflow.stage = stage;
+            super::super::sync_workflow_flags(&mut saved);
+            assert!(saved.workflow.unread_ap_pause.is_none());
+        }
+        let mut zero = sim.saved.clone();
+        zero.workflow.ap_policy = StoryApPolicy::ZeroOnly;
+        assert!(zero.take_unread_ap_pause(Some(&id)).is_err());
+        assert!(sim.saved.take_unread_ap_pause(None).unwrap().is_none());
+        assert!(sim.saved.workflow.unread_ap_pause.is_none());
+        drive_story_list(&mut sim).await.unwrap();
+        assert_ne!(pause_id(&sim.saved), id);
+        assert_eq!(sim.taps, 0);
+        sim.saved.workflow.mode = ChapterClearMode::StoryList;
+        drive_story_list(&mut sim).await.unwrap();
+        assert!(!sim.saved.workflow.can_force_enter_unread_ap);
+        assert!(sim.saved.take_unread_ap_pause(Some(&id)).is_err());
+        assert_eq!(sim.taps, 0);
+    }
+
+    #[tokio::test]
+    async fn unread_ap_never_offered_for_other_pause_reasons() {
+        for case in [
+            "item",
+            "restricted",
+            "gate",
+            "cost",
+            "progress",
+            "cleared",
+            "locked",
+            "free",
+            "empty",
+            "ambiguous",
+            "mechanism",
+            "lb7",
+        ] {
+            let mut sim = unread_story();
+            let row = &mut sim.rows[0];
+            match case {
+                "item" => row.item_cost = true,
+                "restricted" => row.restricted = true,
+                "gate" => sim.point_gate_text = "虚数探查点数达100".into(),
+                "cost" => row.ap = Some(41),
+                "progress" => row.progress = None,
+                "cleared" => row.cleared = None,
+                "locked" => row.locked = true,
+                "free" => row.is_free_quest = true,
+                "empty" => row.title.clear(),
+                "ambiguous" => sim.rows.push(sim.rows[0].clone()),
+                "mechanism" => row.title = "不明机关".into(),
+                "lb7" => sim.chapter_header = "黄金树海纪行".into(),
+                _ => unreachable!(),
+            }
+            drive_story_list(&mut sim).await.unwrap();
+            assert!(!sim.saved.workflow.can_force_enter_unread_ap, "{case}");
+            assert!(sim.saved.take_unread_ap_pause(Some("fake")).is_err());
+            assert_eq!(sim.taps, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn unread_ap_rechecks_both_live_frames_without_navigating_or_tapping_on_change() {
+        use super::super::story_phase::drive_story_list_with_confirmation;
+        for last_frame in [true, false] {
+            for case in [
+                "item",
+                "cost",
+                "title",
+                "numeral",
+                "progress",
+                "total",
+                "locked",
+                "cleared",
+                "free",
+                "restricted",
+                "missing",
+                "duplicate",
+                "paid",
+            ] {
+                let mut sim = unread_story();
+                drive_story_list(&mut sim).await.unwrap();
+                let id = pause_id(&sim.saved);
+                let confirmed = sim.saved.take_unread_ap_pause(Some(&id)).unwrap();
+                let mut rows = sim.rows.clone();
+                let row = &mut rows[0];
+                match case {
+                    "item" => row.item_cost = true,
+                    "cost" => row.ap = Some(41),
+                    "title" => row.title = "另一关".into(),
+                    "numeral" => row.title = "格洛斯特（Ⅲ）".into(),
+                    "progress" => row.progress = Some(1),
+                    "total" => row.total = Some(3),
+                    "locked" => row.locked = true,
+                    "cleared" => row.cleared = Some(true),
+                    "free" => row.is_free_quest = true,
+                    "restricted" => row.restricted = true,
+                    "missing" => rows.clear(),
+                    "duplicate" => rows.push(rows[0].clone()),
+                    "paid" => row.ap = Some(24),
+                    _ => unreachable!(),
+                }
+                if last_frame {
+                    sim.pre_tap_rows = Some(rows);
+                } else {
+                    sim.rows = rows;
+                }
+                if case == "paid" {
+                    // The recovered 24 applies only to this phase. Make the next
+                    // phase unreadable, otherwise normal auto-play should continue.
+                    sim.after_phase_override =
+                        Some(vec![make_row("格洛斯特（Ⅱ）", None, 1, 2, false, false)]);
+                }
+                drive_story_list_with_confirmation(&mut sim, confirmed)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    sim.taps,
+                    u32::from(case == "paid"),
+                    "{case}, final={last_frame}"
+                );
+                assert_eq!((sim.auto_locate_calls, sim.scroll_attempts), (0, 0));
+                if case != "paid" {
+                    assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+                    assert!(!sim.saved.workflow.can_force_enter_unread_ap);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unread_ap_pre_tap_loss_and_recovery_modal_keep_resource_guards() {
+        use super::super::story_phase::drive_story_list_with_confirmation;
+        for case in ["startup", "after", "gate", "header", "defeat"] {
+            let mut sim = unread_story();
+            sim.pre_tap_rows = Some(sim.rows.clone());
+            sim.rows[0].ap = Some(24);
+            drive_story_list(&mut sim).await.unwrap();
+            let id = pause_id(&sim.saved);
+            assert_eq!(sim.taps, 0);
+            let confirmed = sim.saved.take_unread_ap_pause(Some(&id)).unwrap();
+            sim.rows[0].ap = None;
+            match case {
+                "startup" => sim.startup = StoryStartupCheck::ApRecovery,
+                "after" => sim.inject_ap_recovery = true,
+                "gate" => sim.point_gate_text = "点数不足".into(),
+                "header" => sim.chapter_header = "另一章".into(),
+                "defeat" => sim.inject_defeat = true,
+                _ => unreachable!(),
+            }
+            drive_story_list_with_confirmation(&mut sim, confirmed)
+                .await
+                .unwrap();
+            assert_eq!(sim.taps, u32::from(matches!(case, "after" | "defeat")));
+            assert_eq!((sim.battle_calls, sim.apples, sim.quartz), (0, 10, 50));
+            assert!(!sim.saved.workflow.can_force_enter_unread_ap);
+            assert_eq!(
+                sim.saved.workflow.stage,
+                if case == "after" {
+                    ChapterClearStage::WaitingAp
+                } else {
+                    ChapterClearStage::Paused
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unread_ap_reserves_the_ceiling_unless_the_live_price_is_known() {
+        use super::super::story_phase::drive_story_list_with_confirmation;
+        for (actual, balance, taps) in [
+            (None, 42, 0),
+            (None, 43, 1),
+            (Some(24), 27, 1),
+            (Some(24), 26, 0),
+        ] {
+            let mut sim = unread_story();
+            sim.saved.enable_story_push(Some(false), Some((balance, 3)));
+            drive_story_list(&mut sim).await.unwrap();
+            let id = pause_id(&sim.saved);
+            let confirmed = sim.saved.take_unread_ap_pause(Some(&id)).unwrap();
+            let mut fresh = sim.rows.clone();
+            fresh[0].ap = actual;
+            sim.pre_tap_rows = Some(fresh);
+            drive_story_list_with_confirmation(&mut sim, confirmed)
+                .await
+                .unwrap();
+            assert_eq!(sim.taps, taps);
+            if taps == 0 {
+                assert_eq!(sim.saved.workflow.stage, ChapterClearStage::WaitingAp);
+                assert_eq!(sim.saved.story_ap_balance, Some(balance));
+            } else {
+                assert_eq!(sim.saved.story_ap_balance, Some(3));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unread_ap_chapter_confirmation_never_relocates_or_overrides_catalog() {
+        use super::super::story_phase::{
+            drive_story_chapter, drive_story_chapter_with_confirmation,
+        };
+        for case in ["unread", "paid", "expensive", "missing", "restricted"] {
+            let row = make_row("第3节 追求永恒者", None, 0, 1, false, false);
+            let mut sim =
+                StoryChapterSim::new([(94071004, vec![row])].into(), vec![], Some(94071004));
+            sim.saved.enable_story_push(Some(false), None);
+            sim.saved.workflow.quests.last_mut().unwrap().catalog_ap = Some(24);
+            drive_story_chapter(&mut sim).await.unwrap();
+            let id = pause_id(&sim.saved);
+            let confirmed = sim.saved.take_unread_ap_pause(Some(&id)).unwrap();
+            let rows = sim.spot_rows.get_mut(&94071004).unwrap();
+            match case {
+                "paid" => rows[0].ap = Some(24),
+                "expensive" => rows[0].ap = Some(25),
+                "missing" => rows.clear(),
+                "restricted" => rows[0].restricted = true,
+                _ => {}
+            }
+            drive_story_chapter_with_confirmation(&mut sim, confirmed)
+                .await
+                .unwrap();
+            assert_eq!(sim.confirmation_scans, 1);
+            assert_eq!(sim.located_ids, [94071004]);
+            assert_eq!(
+                sim.taps,
+                u32::from(matches!(case, "unread" | "paid")),
+                "{case}"
+            );
         }
     }
 
@@ -6560,6 +7130,21 @@ fn story_safety_documentation_links_executable_regressions() {
         (&battle, "src-tauri/src/screen/operations.rs", "apple_slider_detection_preserves_item_identity_and_rejects_missing_screen"),
         (&chapter, workflow, "apple_stop_binding_tracks_only_the_live_battle_and_workflow"),
         (&chapter, workflow, "unknown_ap_from_map_pauses_without_scrolling_or_completing"),
+        (&chapter, workflow, "unread_ap_confirmation_is_bound_to_one_pause_and_one_phase"),
+        (&chapter, workflow, "unread_ap_rechecks_both_live_frames_without_navigating_or_tapping_on_change"),
+        (&chapter, workflow, "unread_ap_cost_evidence_vetoes_offer_and_both_live_frames"),
+        (&chapter, workflow, "unread_ap_zero_ceiling_requires_an_explicit_zero_at_every_step"),
+        (&chapter, workflow, "unread_ap_rejects_duplicate_catalog_successors_in_both_modes"),
+        (&chapter, workflow, "quick_special_quest_precedes_unread_ap_and_does_not_consume_it"),
+        (&chapter, navigation, "globe_next_unstable_hud_waits_for_fresh_marker_and_never_reuses_fallback"),
+        (&chapter, navigation, "ordinary_map_fallback_requires_the_same_fresh_marker"),
+        (&chapter, "sidecar/cv-code/tests/test_cn_story_quest.py", "test_broken_tens_cannot_authorize_weak_leading_digit"),
+        (&chapter, "sidecar/cv-code/tests/test_cn_story_quest.py", "test_standalone_item_multiplier_in_price_retry_vetoes_paid_quote"),
+        (&chapter, "sidecar/cv-code/tests/test_cn_story_quest.py", "test_story_row_exports_cost_vetoes_for_manual_confirmation"),
+        (&chapter, "sidecar/cv-code/tests/test_cn_story_quest.py", "test_dim_free_label_without_infinity_excludes_paid_story_quote"),
+        (&chapter, navigation, "globe_next_descends_once_and_uses_only_the_child_marker_after_loading"),
+        (&chapter, "sidecar/cv-code/tests/test_cn_story_quest.py", "test_explicit_paid_story_price_on_dim_card"),
+        (&battle, "src-tauri/src/commands/automation/cn_chapter_clear/runtime/story_port.rs", "unread_ap_live_modal_vetoes_submission_before_any_tap"),
         (&chapter, navigation, "unknown_ap_on_last_page_is_returned_before_exhaustion"),
         (&chapter, navigation, "unknown_ap_before_a_free_quest_page_is_never_scrolled_past"),
         (&chapter, navigation, "real_main_interlude_screen_with_empty_header_is_recognized_and_routes_dubai_and_tunguska"),

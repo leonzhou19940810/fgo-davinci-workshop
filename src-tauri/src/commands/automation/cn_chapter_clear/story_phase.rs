@@ -92,15 +92,229 @@ impl StoryQuestListView {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum StoryListDecision {
     Enter(StoryQuestRow),
+    UnreadableAp(StoryQuestRow, UnreadApPause, String),
     ScrollDown,
     Done,
     Pause(String),
+}
+
+// Persist the offer, never permission to tap. The id distinguishes two
+// consecutive pauses in the same workflow, even for identical quest titles.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct UnreadApPause {
+    id: String,
+    // Current-map progress keys are title hashes, never catalog identities.
+    #[serde(default)]
+    quest_id: Option<u32>,
+    title: String,
+    chapter_header: String,
+    progress: u32,
+    total: u32,
+}
+
+impl UnreadApPause {
+    pub(super) fn for_row(
+        row: &StoryQuestRow,
+        view: &StoryQuestListView,
+        policy: StoryApPolicy,
+        catalog_ap: Option<u32>,
+    ) -> Option<Self> {
+        if row.ap.is_some() || policy == StoryApPolicy::ZeroOnly || story_ap_ceiling(policy, catalog_ap) == 0 {
+            return None;
+        }
+        let pause = Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            quest_id: None,
+            title: row.title.clone(),
+            chapter_header: canonical_story_title(&view.chapter_header),
+            progress: row.progress?,
+            total: row.total?,
+        };
+        pause.verify(view, policy, catalog_ap).ok()?;
+        Some(pause)
+    }
+
+    fn matches_target(&self, workflow: &super::ChapterClearWorkflow) -> bool {
+        let Some(id) = self.quest_id else { return false };
+        let policy = workflow.story_policy();
+        if !matches!(policy, StoryApPolicy::NaturalAp { .. }) {
+            return false;
+        }
+        if workflow.chapter_id == 0 {
+            return story_ap_ceiling(policy, None) > 0;
+        }
+        // Include completed and skipped predecessors. A manually cleared
+        // same-name quest can be replaced by its successor while paused.
+        let Some(target) = workflow.quests.iter().find(|q| !q.status.done()) else {
+            return false;
+        };
+        target.quest_id == id
+            && workflow.current_quest_id == Some(id)
+            && unique_story_id(&self.title, workflow.quests.iter().map(|q| (q.quest_id, q.title.as_str()))) == Some(id)
+            && story_ap_ceiling(policy, target.catalog_ap) > 0
+    }
+
+    pub(super) fn verify_bound<'a>(
+        &self,
+        view: &'a StoryQuestListView,
+        workflow: &super::ChapterClearWorkflow,
+        catalog_ap: Option<u32>,
+    ) -> Result<&'a StoryQuestRow, String> {
+        if !self.matches_target(workflow) {
+            return Err("无法唯一核对原暂停节次或费用上限已变化，未点击关卡".into());
+        }
+        self.verify(view, workflow.story_policy(), catalog_ap)
+    }
+
+    fn verify<'a>(
+        &self,
+        view: &'a StoryQuestListView,
+        policy: StoryApPolicy,
+        catalog_ap: Option<u32>,
+    ) -> Result<&'a StoryQuestRow, String> {
+        let StoryApPolicy::NaturalAp {
+            max_ap_per_phase, ..
+        } = policy
+        else {
+            return Err("仅推主线可确认未读清的 AP".into());
+        };
+        if blocked_story_push_view(view, max_ap_per_phase.is_some())
+            || canonical_story_title(&view.chapter_header) != self.chapter_header
+        {
+            return Err("当前章节、地图机关或点数条件已变化，未点击关卡".into());
+        }
+        let mut rows = view
+            .rows
+            .iter()
+            .filter(|r| story_titles_fuzzy_same(&r.title, &self.title));
+        let row = rows.next().ok_or("原暂停关卡已不在当前列表，未点击关卡")?;
+        // The normal fuzzy matcher can treat Ⅱ -> Ⅲ as trailing ASCII
+        // noise. For a manual exception it may veto ambiguity, never grant it.
+        if rows.next().is_some()
+            || canonical_story_title(&row.title) != canonical_story_title(&self.title)
+            || row.restricted
+            || row.progress != Some(self.progress)
+            || row.total != Some(self.total)
+        {
+            return Err("关卡标题或阶段已变化、匹配不唯一或存在编成限制，未点击关卡".into());
+        }
+        validate_story_row(row, policy, catalog_ap, true)?;
+        Ok(row)
+    }
+}
+
+impl Saved {
+    pub(super) fn can_confirm_unread_ap(&self) -> bool {
+        let w = &self.workflow;
+        w.stage == ChapterClearStage::Paused
+            && matches!(w.story_policy(), StoryApPolicy::NaturalAp { .. })
+            && !self.needs_manual_confirmation()
+            && !w.paused_in_battle
+            && w.waiting_ap.is_none()
+            && w.unread_ap_pause.as_ref().is_some_and(|offer| offer.matches_target(w))
+    }
+
+    pub(super) fn take_unread_ap_pause(
+        &mut self,
+        requested: Option<&str>,
+    ) -> Result<Option<UnreadApPause>, String> {
+        if let Some(id) = requested {
+            if !self.can_confirm_unread_ap()
+                || !self.workflow.can_force_enter_unread_ap
+                || !self
+                    .workflow
+                    .unread_ap_pause
+                    .as_ref()
+                    .is_some_and(|p| p.id == id)
+            {
+                return Err("本次未读清 AP 的确认已失效，请重新核对关卡".into());
+            }
+        }
+        self.workflow.can_force_enter_unread_ap = false;
+        Ok(self
+            .workflow
+            .unread_ap_pause
+            .take()
+            .filter(|_| requested.is_some()))
+    }
+
+    fn pause_unread_ap(&mut self, reason: String, mut offer: Option<UnreadApPause>) {
+        pause(self, reason);
+        if self.workflow.chapter_id != 0 {
+            if let Some(offer) = &mut offer {
+                offer.quest_id = self.workflow.current_quest_id;
+            }
+        }
+        self.workflow.unread_ap_pause = offer;
+        super::sync_workflow_flags(self);
+    }
+}
+
+// This lookup runs only for an otherwise eligible quick-mode pause. A missing
+// catalog or ambiguous title never blocks normal, price-verified progression.
+async fn save_quick_pause(
+    port: &mut impl StoryPort,
+    mut saved: Saved,
+    reason: String,
+    mut offer: Option<UnreadApPause>,
+) -> Result<(), String> {
+    if let Some(offer) = &mut offer {
+        offer.quest_id = port.unique_main_story_id(&offer.title).await;
+    }
+    saved.pause_unread_ap(reason, offer);
+    port.save(saved)
+}
+
+pub(super) fn unique_story_id<'a>(
+    title: &str,
+    quests: impl Iterator<Item = (u32, &'a str)>,
+) -> Option<u32> {
+    let title = canonical_story_title(title);
+    if title.is_empty() {
+        return None;
+    }
+    let mut ids = quests.filter_map(|(id, name)| (canonical_story_title(name) == title).then_some(id));
+    let first = ids.next()?;
+    ids.next().is_none().then_some(first)
+}
+
+fn offer_after_phase(
+    before: &StoryQuestRow,
+    after: &StoryQuestListView,
+    policy: StoryApPolicy,
+    catalog_ap: Option<u32>,
+) -> Option<UnreadApPause> {
+    // Never authorize replay of an unverified settlement.
+    find_matching_story_row(&after.rows, before)
+        .filter(|r| r.total == before.total && r.progress > before.progress)
+        .and_then(|r| UnreadApPause::for_row(r, after, policy, catalog_ap))
+}
+
+pub(super) fn story_ap_ceiling(policy: StoryApPolicy, catalog_ap: Option<u32>) -> u32 {
+    let ceiling = catalog_ap.filter(|&cost| cost < 999).unwrap_or(40);
+    match policy {
+        StoryApPolicy::NaturalAp {
+            max_ap_per_phase: Some(limit),
+            ..
+        } => ceiling.min(limit),
+        _ => ceiling,
+    }
 }
 
 pub(super) fn validate_story_row_eligible(
     row: &StoryQuestRow,
     policy: StoryApPolicy,
     catalog_ap: Option<u32>,
+) -> Result<(), String> {
+    validate_story_row(row, policy, catalog_ap, false)
+}
+
+fn validate_story_row(
+    row: &StoryQuestRow,
+    policy: StoryApPolicy,
+    catalog_ap: Option<u32>,
+    confirmed_unread: bool,
 ) -> Result<(), String> {
     let label = display_title(row);
     // An AP discount does not waive an event currency price.
@@ -121,17 +335,13 @@ pub(super) fn validate_story_row_eligible(
     if row.locked {
         return Err(format!("「{label}」尚未开放（前置条件未达成），已跳过"));
     }
+    let ceiling = story_ap_ceiling(policy, catalog_ap);
+    if row.ap_conflict || row.ap_observed.iter().any(|&ap| ap > ceiling || row.ap != Some(ap)) {
+        return Err(format!("关卡「{label}」费用读数冲突、未核实或超出上限，已安全暂停，请重新核对"));
+    }
     match row.ap {
         Some(0) => {}
         Some(ap) if matches!(policy, StoryApPolicy::NaturalAp { .. }) => {
-            let ceiling = catalog_ap.filter(|&cost| cost < 999).unwrap_or(40);
-            let ceiling = match policy {
-                StoryApPolicy::NaturalAp {
-                    max_ap_per_phase: Some(limit),
-                    ..
-                } => ceiling.min(limit),
-                _ => ceiling,
-            };
             if ap > ceiling {
                 return Err(format!(
                     "「{label}」实测 {ap} AP 超过预期上限 {ceiling} AP，已安全暂停，请核对关卡"
@@ -143,6 +353,7 @@ pub(super) fn validate_story_row_eligible(
                 "关卡「{label}」当前消耗 {ap} AP，已安全暂停；仅推进 0 AP 剧情关卡"
             ));
         }
+        None if confirmed_unread && ceiling > 0 && matches!(policy, StoryApPolicy::NaturalAp { .. }) => {}
         None => {
             return Err(format!(
                 "未能读清关卡「{label}」的当前 AP，已安全暂停；请核对画面后重试"
@@ -336,7 +547,10 @@ fn select_story_row_with_policy(
     if let Some(row) = picked {
         return match validate_story_row_eligible(row, policy, None) {
             Ok(()) => StoryListDecision::Enter(row.clone()),
-            Err(reason) => StoryListDecision::Pause(reason),
+            Err(reason) => match UnreadApPause::for_row(row, view, policy, None) {
+                Some(offer) => StoryListDecision::UnreadableAp(row.clone(), offer, reason),
+                None => StoryListDecision::Pause(reason),
+            },
         };
     }
     if let Some(reason) = gate {
@@ -545,6 +759,7 @@ pub(super) enum StoryPhaseAction {
 
 #[derive(Default, Clone, Debug)]
 pub(super) struct StoryPhaseRoute {
+    pub(super) confirmed_unread_ap: Option<UnreadApPause>,
     apple_phase: Option<super::StoryApplePhase>,
     apples_used: u8,
     usage_before_run: crate::runner::BattleRunApRecoveryUsage,
@@ -781,6 +996,7 @@ pub(super) enum PhaseSegmentOutcome {
     RecoverApWithApples,
     HandOffBattle { direct_battle: bool },
     Settled(StoryQuestListView),
+    UnreadableAp(UnreadApPause, String),
     Paused(String),
 }
 
@@ -792,11 +1008,19 @@ pub(super) enum StoryStartupCheck {
     InProgressBattle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StoryListScan {
+    SettleRewards,
+    Current,
+    ConfirmUnreadAp,
+}
+
 pub(super) trait StoryPort {
+    async fn unique_main_story_id(&self, title: &str) -> Option<u32>;
     fn read(&self) -> Result<Saved, String>;
     fn save(&mut self, saved: Saved) -> Result<(), String>;
     async fn advance_map(&mut self, target: &StoryMapAction) -> Result<StoryQuestListView, String>;
-    async fn scan_list(&mut self, settle_rewards: bool) -> Result<StoryQuestListView, String>;
+    async fn scan_list(&mut self, scan: StoryListScan) -> Result<StoryQuestListView, String>;
     /// Inspect the live screen on workflow start/resume using the unified modal
     /// & battle safety classifier (immediately errors on AP recovery or real
     /// defeat/continue; never silently hijacks an in-progress battle).
@@ -825,6 +1049,13 @@ pub(super) trait StoryPort {
         config: RunConfig,
         attempt: String,
     ) -> Result<BattleOutcome, String>;
+}
+
+fn entry_cost(row: &StoryQuestRow) -> String {
+    row.ap.map_or_else(
+        || "AP 未读清，已手动确认本阶段".into(),
+        |ap| format!("{ap} AP"),
+    )
 }
 
 fn upsert_story_quest_progress(
@@ -966,8 +1197,12 @@ impl Saved {
             route.apples_used = self.story_apple_count(key);
         }
         self.story_phase_ap = None;
-        row.ap
-            .is_some_and(|actual| self.reprice_story_entry(actual))
+        match row.ap {
+            Some(actual) => self.reprice_story_entry(actual),
+            // Never record an unknown cost as zero. The final frame will
+            // reprice any recovered quote, or reserve the full phase ceiling.
+            None => route.confirmed_unread_ap.is_some(),
+        }
     }
 
     // A discount can change between the scan and the final pre-tap frame.
@@ -1140,7 +1375,15 @@ impl Saved {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), String> {
+    drive_story_list_with_confirmation(port, None).await
+}
+
+pub(super) async fn drive_story_list_with_confirmation(
+    port: &mut impl StoryPort,
+    mut confirmed: Option<UnreadApPause>,
+) -> Result<(), String> {
     const MAX_CONSECUTIVE_SAME_QUEST_PHASES: u32 = 16;
 
     let mut active_title: Option<String> = None;
@@ -1156,6 +1399,14 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
     // Generic Battle/Attack screens carry no quest-ID proof, so StoryList MUST
     // NEVER silently hijack an in-progress battle (nor credit it to battle_runs).
     match port.inspect_startup_screen().await? {
+        StoryStartupCheck::ApRecovery if confirmed.is_some() => {
+            let mut saved = port.read()?;
+            pause(
+                &mut saved,
+                "出现 AP 恢复弹窗，已取消本次确认，未点击".into(),
+            );
+            return port.save(saved);
+        }
         StoryStartupCheck::ApRecovery => {
             let mut saved = port.read()?;
             saved.attempt_id = None;
@@ -1204,14 +1455,23 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
 
         let mut view = match prefetched_view.take() {
             Some(v) => v,
-            None => port.scan_list(first_scan).await?,
+            None => {
+                let scan = if confirmed.is_some() {
+                    StoryListScan::ConfirmUnreadAp
+                } else if first_scan {
+                    StoryListScan::SettleRewards
+                } else {
+                    StoryListScan::Current
+                };
+                port.scan_list(scan).await?
+            }
         };
         if !visited_scrolls.is_empty()
             && view.rows.is_empty()
             && view.point_gate_text.is_empty()
             && view.map_action.is_none()
         {
-            view = port.scan_list(false).await?;
+            view = port.scan_list(StoryListScan::Current).await?;
         }
         first_scan = false;
         saved = port.read()?;
@@ -1223,7 +1483,19 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
             );
             return port.save(saved);
         }
-        let decision = if push {
+        let decision = if let Some(offer) = &confirmed {
+            if offer.quest_id.is_none() || port.unique_main_story_id(&offer.title).await != offer.quest_id {
+                pause(&mut saved, "无法唯一核对原暂停节次，未点击关卡".into());
+                return port.save(saved);
+            }
+            match offer.verify_bound(&view, &saved.workflow, None) {
+                Ok(row) => StoryListDecision::Enter(row.clone()),
+                Err(reason) => {
+                    pause(&mut saved, reason);
+                    return port.save(saved);
+                }
+            }
+        } else if push {
             select_story_row_with_policy(
                 &view,
                 active_title.as_deref(),
@@ -1315,6 +1587,33 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
             return port.save(saved);
         }
 
+        // Confirm formation first, so an unread-AP confirmation can never
+        // be consumed by the subsequent special-quest pause.
+        if let StoryListDecision::Enter(row) | StoryListDecision::UnreadableAp(row, ..) = &decision {
+            let label = display_title(row);
+            let canon_label = canonical_story_title(&row.title);
+            let special_quest = is_special_story_quest(&label, false, false, None);
+            if saved.pause_on_special_quests
+                && special_quest
+                && !saved.confirmed_special_titles.contains(&canon_label)
+            {
+                let idx = upsert_story_quest_progress(
+                    &mut saved,
+                    row,
+                    ChapterClearQuestStatus::Paused,
+                    "特殊关卡：等待确认或切换队伍".into(),
+                );
+                saved.workflow.current_quest_id = Some(saved.workflow.quests[idx].quest_id);
+                saved.pending_special_title = Some(canon_label);
+                pause(
+                    &mut saved,
+                    format!(
+                        "检测到特殊关卡「{label}」，已按设置暂停；请确认或切换专用队伍后点「重新核对并继续」"
+                    ),
+                );
+                return port.save(saved);
+            }
+        }
         match decision {
             StoryListDecision::Done => {
                 if relocations_since_progress == 0 {
@@ -1331,11 +1630,20 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                     }
                     .into();
                     port.save(saved)?;
-                    if let Some(relocated) = port.auto_locate_story_list().await? {
-                        prefetched_view = Some(relocated);
-                        continue;
+                    match port.auto_locate_story_list().await {
+                        Ok(Some(relocated)) => {
+                            prefetched_view = Some(relocated);
+                            continue;
+                        }
+                        Ok(None) => saved = port.read()?,
+                        Err(reason) if push => {
+                            // Only a settled, empty search can finish the current map.
+                            saved = port.read()?;
+                            pause(&mut saved, reason);
+                            return port.save(saved);
+                        }
+                        Err(reason) => return Err(reason),
                     }
-                    saved = port.read()?;
                 }
                 saved.workflow.stage = ChapterClearStage::Completed;
                 saved.workflow.current_quest_id = None;
@@ -1354,6 +1662,9 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                 port.save(saved)?;
                 port.scroll_list_down().await?;
                 continue;
+            }
+            StoryListDecision::UnreadableAp(_, offer, reason) => {
+                return save_quick_pause(port, saved, reason, Some(offer)).await;
             }
             StoryListDecision::Pause(reason) => {
                 if visited_scrolls.is_empty()
@@ -1387,27 +1698,6 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                 visited_scrolls.clear();
                 let label = display_title(&row);
                 let canon_label = canonical_story_title(&row.title);
-                let special_quest = is_special_story_quest(&label, false, false, None);
-                if saved.pause_on_special_quests
-                    && special_quest
-                    && !saved.confirmed_special_titles.contains(&canon_label)
-                {
-                    let idx = upsert_story_quest_progress(
-                        &mut saved,
-                        &row,
-                        ChapterClearQuestStatus::Paused,
-                        "特殊关卡：等待确认或切换队伍".into(),
-                    );
-                    saved.workflow.current_quest_id = Some(saved.workflow.quests[idx].quest_id);
-                    saved.pending_special_title = Some(canon_label);
-                    pause(
-                        &mut saved,
-                        format!(
-                            "检测到特殊关卡「{label}」，已按设置暂停；请确认或切换专用队伍后点「重新核对并继续」"
-                        ),
-                    );
-                    return port.save(saved);
-                }
                 if consecutive_same_title.0.as_deref() == Some(canon_label.as_str()) {
                     consecutive_same_title.1 = consecutive_same_title.1.saturating_add(1);
                 } else {
@@ -1428,14 +1718,14 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                     &row,
                     ChapterClearQuestStatus::Running,
                     format!(
-                        "核对 {} AP 后进入（{}）",
-                        row.ap.unwrap_or_default(),
+                        "核对费用后进入（{}，{}）",
+                        entry_cost(&row),
                         row.evidence
                     ),
                 );
                 saved.workflow.current_quest_id = Some(saved.workflow.quests[idx].quest_id);
                 saved.workflow.stage = ChapterClearStage::Entering;
-                saved.workflow.message = format!("进入「{label}」的 {} AP 剧情阶段", row.ap.unwrap_or_default());
+                saved.workflow.message = format!("进入「{label}」的剧情阶段（{}）", entry_cost(&row));
                 let visible_titles: Vec<&str> = view.rows.iter().map(|r| r.title.as_str()).collect();
                 let allow_verified_free_support =
                     crate::runner::story_list_verifies_free_prebattle_support(
@@ -1446,6 +1736,7 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                         &visible_titles,
                     );
                 let mut route = StoryPhaseRoute::for_chapter(allow_verified_free_support);
+                route.confirmed_unread_ap = confirmed.take();
                 if !saved.prepare_story_entry(&row, &mut route) {
                     return port.save(saved);
                 }
@@ -1459,6 +1750,10 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                         .await?
                     {
                         PhaseSegmentOutcome::Settled(after_view) => break after_view,
+                        PhaseSegmentOutcome::UnreadableAp(offer, reason) => {
+                            let saved = port.read()?;
+                            return save_quick_pause(port, saved, reason, Some(offer)).await;
+                        }
                         PhaseSegmentOutcome::Paused(reason) => {
                             let mut saved = port.read()?;
                             saved.pause_story_segment(reason);
@@ -1602,8 +1897,8 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                         }
                     }
                     Err(reason) => {
-                        pause(&mut saved, reason);
-                        return port.save(saved);
+                        let offer = offer_after_phase(&row, &after, saved.workflow.story_policy(), None);
+                        return save_quick_pause(port, saved, reason, offer).await;
                     }
                 }
             }
@@ -1713,7 +2008,7 @@ pub(super) trait StoryChapterPort {
         chapter_quest_titles: &[String],
         settle_rewards: bool,
     ) -> Result<StoryChapterLocateOutcome, String>;
-    async fn scan_current_list(&mut self) -> Result<StoryQuestListView, String>;
+    async fn scan_current_list(&mut self, scan: StoryListScan) -> Result<StoryQuestListView, String>;
     async fn scroll_list_down(&mut self) -> Result<(), String>;
     async fn drive_phase_segment(
         &mut self,
@@ -1728,10 +2023,26 @@ pub(super) trait StoryChapterPort {
     ) -> Result<BattleOutcome, String>;
 }
 
+#[cfg(test)]
 pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Result<(), String> {
+    drive_story_chapter_with_confirmation(port, None).await
+}
+
+pub(super) async fn drive_story_chapter_with_confirmation(
+    port: &mut impl StoryChapterPort,
+    mut confirmed: Option<UnreadApPause>,
+) -> Result<(), String> {
     let mut settle_first = true;
 
     match port.inspect_startup_screen().await? {
+        StoryStartupCheck::ApRecovery if confirmed.is_some() => {
+            let mut saved = port.read()?;
+            pause(
+                &mut saved,
+                "出现 AP 恢复弹窗，已取消本次确认，未点击".into(),
+            );
+            return port.save(saved);
+        }
         StoryStartupCheck::ApRecovery => {
             let mut saved = port.read()?;
             saved.attempt_id = None;
@@ -1823,10 +2134,15 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
         saved.workflow.quests[idx].message = format!("核对「{spot_hint}」的剧情列表");
         port.save(saved)?;
 
-        let mut view = match port
-            .locate_quest_list(quest_id, &all_titles, settle_first)
-            .await?
-        {
+        // A confirmation applies only to the visible row. No navigation,
+        // scrolling, reward dismissal, or automatic skip before revalidation.
+        let located = if confirmed.is_some() {
+            StoryChapterLocateOutcome::List(port.scan_current_list(StoryListScan::ConfirmUnreadAp).await?)
+        } else {
+            port.locate_quest_list(quest_id, &all_titles, settle_first)
+                .await?
+        };
+        let mut view = match located {
             StoryChapterLocateOutcome::List(view) => view,
             StoryChapterLocateOutcome::ApRecovery => {
                 let mut saved = port.read()?;
@@ -1836,8 +2152,23 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
             }
         };
         settle_first = false;
+        if let Some(offer) = &confirmed {
+            let check = offer.verify_bound(&view, &port.read()?.workflow, catalog_ap).and_then(|row| {
+                if find_story_row_for_catalog_title(&view.rows, &target_title, &other_titles)
+                    != Some(row)
+                {
+                    return Err("当前关卡与原章节目标不符，未点击关卡".into());
+                }
+                Ok(())
+            });
+            if let Err(reason) = check {
+                let mut saved = port.read()?;
+                pause(&mut saved, reason);
+                return port.save(saved);
+            }
+        }
         if view.rows.is_empty() && view.point_gate_text.is_empty() && view.map_action.is_none() {
-            view = port.scan_current_list().await?;
+            view = port.scan_current_list(StoryListScan::Current).await?;
         }
 
         let mut visited_scrolls: Vec<Vec<(String, i32)>> = Vec::new();
@@ -1869,10 +2200,10 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
             saved.workflow.message = format!("在「{spot_hint}」向下滚动查找「{target_title}」");
             port.save(saved)?;
             port.scroll_list_down().await?;
-            view = port.scan_current_list().await?;
+            view = port.scan_current_list(StoryListScan::Current).await?;
             if view.rows.is_empty() && view.point_gate_text.is_empty() && view.map_action.is_none()
             {
-                view = port.scan_current_list().await?;
+                view = port.scan_current_list(StoryListScan::Current).await?;
             }
         };
 
@@ -1929,9 +2260,12 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
             }
         }
         loop {
-            if let Err(reason) = validate_story_row_eligible(&active_row, policy, catalog_ap) {
+            if let Err(reason) =
+                validate_story_row(&active_row, policy, catalog_ap, confirmed.is_some())
+            {
                 let mut saved = port.read()?;
-                pause(&mut saved, reason);
+                let offer = UnreadApPause::for_row(&active_row, &view, policy, catalog_ap);
+                saved.pause_unread_ap(reason, offer);
                 return port.save(saved);
             }
 
@@ -1943,19 +2277,20 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
             saved.workflow.stage = ChapterClearStage::Entering;
             saved.workflow.quests[idx].observed_remaining = remaining;
             saved.workflow.quests[idx].message = format!(
-                "核对 {} AP 后进入（{}）",
-                active_row.ap.unwrap_or_default(),
+                "核对费用后进入（{}，{}）",
+                entry_cost(&active_row),
                 active_row.evidence
             );
             saved.workflow.message = format!(
-                "进入「{target_title}」的 {} AP 剧情阶段",
-                active_row.ap.unwrap_or_default()
+                "进入「{target_title}」的剧情阶段（{}）",
+                entry_cost(&active_row)
             );
             let allow_verified_free_support =
                 crate::runner::chapter_has_verified_free_prebattle_support(
                     saved.workflow.chapter_id,
                 );
             let mut route = StoryPhaseRoute::for_chapter(allow_verified_free_support);
+            route.confirmed_unread_ap = confirmed.take();
             if !saved.prepare_story_entry(&active_row, &mut route) {
                 return port.save(saved);
             }
@@ -1968,6 +2303,11 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
                     .await?
                 {
                     PhaseSegmentOutcome::Settled(after_view) => break after_view,
+                    PhaseSegmentOutcome::UnreadableAp(offer, reason) => {
+                        let mut saved = port.read()?;
+                        saved.pause_unread_ap(reason, Some(offer));
+                        return port.save(saved);
+                    }
                     PhaseSegmentOutcome::Paused(reason) => {
                         let mut saved = port.read()?;
                         saved.pause_story_segment(reason);
@@ -2145,7 +2485,7 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
                     active_row = next_row;
                 }
                 Err(reason) => {
-                    pause(&mut saved, reason);
+                    saved.pause_unread_ap(reason, offer_after_phase(&active_row, &after, policy, catalog_ap));
                     return port.save(saved);
                 }
             }

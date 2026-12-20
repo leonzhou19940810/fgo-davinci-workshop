@@ -556,15 +556,18 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                   重新核对并继续
                 </Button>
               )}
-              {chapterPauseActions(chapterClear).map(({ command, label }) => (
+              {chapterPauseActions(chapterClear).map(({ command, label, title, pauseId }) => (
                 <Button
-                  key={command}
+                  key={pauseId ?? command}
+                  title={title}
                   size="2"
                   variant="soft"
                   color="gray"
                   disabled={busyKey === "chapterClear"}
                   onClick={() => void runAction("chapterClear", async () => {
-                    const updated = await invoke<CnActiveWorkflows["chapterClear"]>(command, { workflowId: chapterClear.id });
+                    const updated = await invoke<CnActiveWorkflows["chapterClear"]>(command, {
+                      workflowId: chapterClear.id, ...(pauseId && { pauseId }),
+                    });
                     if (alive.current) setWorkflows(current => ({ ...current, chapterClear: updated }));
                   })}
                 >

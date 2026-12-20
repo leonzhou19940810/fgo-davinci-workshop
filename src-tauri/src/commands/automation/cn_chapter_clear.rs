@@ -243,6 +243,10 @@ pub(crate) struct ChapterClearWorkflow {
     #[serde(default)]
     pub(crate) can_safe_retreat_zero_ap: bool,
     #[serde(default)]
+    pub(crate) can_force_enter_unread_ap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unread_ap_pause: Option<story_phase::UnreadApPause>,
+    #[serde(default)]
     pub(crate) can_skip_current_chapter: bool,
     current_quest_id: Option<u32>,
     completed_quests: usize,
@@ -1736,7 +1740,23 @@ pub(crate) fn continue_cn_chapter_clear_without_rotation(
     )
 }
 
+#[tauri::command(async)]
+pub(crate) fn confirm_unread_ap_once(
+    app: crate::ProfileApp,
+    workflow_id: String,
+    pause_id: String,
+    override_project_id: Option<String>,
+) -> Result<ChapterClearWorkflow, String> {
+    resume_manual(
+        app,
+        workflow_id,
+        override_project_id,
+        ManualAction::ConfirmUnreadAp(pause_id),
+    )
+}
+
 enum ManualAction {
+    ConfirmUnreadAp(String),
     WithoutRotation,
     Continue,
     Skip,
@@ -1816,7 +1836,7 @@ fn resume_manual(
         }
         None => None,
     };
-    let (workflow, generation, retreat) = {
+    let (workflow, generation, retreat, confirmed) = {
         let store = app.state::<ChapterClearWorkflowStore>();
         let mut state = store.0.lock_or_recover();
         load(&app, &mut state)?;
@@ -1831,6 +1851,12 @@ fn resume_manual(
         if saved.workflow.stage != stage_before_read {
             return Err("章节清理已变化".into());
         }
+        // Consume the saved offer in the same journal write that starts this run.
+        // The worker alone gets the confirmation. A crash cannot replay it.
+        let confirmed = saved.take_unread_ap_pause(match &action {
+            ManualAction::ConfirmUnreadAp(id) => Some(id),
+            _ => None,
+        })?;
         if matches!(action, ManualAction::Continue)
             && saved.workflow.stage == ChapterClearStage::Completed
         {
@@ -1886,7 +1912,7 @@ fn resume_manual(
                 }
                 None
             }
-            ManualAction::Continue => None,
+            ManualAction::Continue | ManualAction::ConfirmUnreadAp(_) => None,
             ManualAction::Skip => {
                 workflow::skip_current(&mut saved)?;
                 None
@@ -1999,6 +2025,7 @@ fn resume_manual(
         }
         saved.workflow.stage = ChapterClearStage::Scanning;
         saved.workflow.message = match (action, &override_project) {
+            (ManualAction::ConfirmUnreadAp(_), _) => "正在重新核对本关标题、阶段与消耗".into(),
             (ManualAction::Retreat, _) => "正在核对战斗画面，撤退后重新核对本关 0 AP".into(),
             (ManualAction::Skip, _) => "已手动跳过本关，继续核对后续关卡".into(),
             (ManualAction::SkipChapter, _) => "已手动跳过本章剩余关卡，继续核对下一章".into(),
@@ -2017,10 +2044,10 @@ fn resume_manual(
         state.cancel = Arc::new(AtomicBool::new(false));
         state.working = true;
         state.generation += 1;
-        (workflow, state.generation, retreat)
+        (workflow, state.generation, retreat, confirmed)
     };
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
-    runtime::launch_manual(app, workflow_id, generation, retreat);
+    runtime::launch_manual(app, workflow_id, generation, retreat, confirmed);
     Ok(workflow)
 }
 

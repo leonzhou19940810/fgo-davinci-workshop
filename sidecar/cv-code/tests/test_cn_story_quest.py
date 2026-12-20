@@ -344,6 +344,46 @@ def _oc2_ap(*fragments, retry=(), free=False):
     )
 
 
+@pytest.mark.parametrize("price,score", [(1, .85), (24, .86), (25, .91), (40, .87)])
+@pytest.mark.parametrize("stage", ["row", "pill", "tight", "wide"])
+def test_explicit_paid_story_price_on_dim_card(stage, price, score):
+    from mash_cv.cn_story_quest import _verify_ap
+
+    token = _oc2_cost(f"消耗 AP：{price}", score)
+    row = [token] if stage == "row" else [] if stage == "pill" else [_oc2_cost("AP")]
+    def retry(_, area):
+        kind = "pill" if area["x"] == .595 else "tight" if area["x"] == .632 else "wide"
+        return {"fragments": [dict(token, region=dict(token["region"], x=.634))] if kind == stage else []}
+
+    reading = _verify_ap(np.zeros((1080, 1920, 3), np.uint8),
+                         [f for f in row if f["ocrConfidence"] >= .88], row, 175, retry)
+    assert reading.ap == price and not reading.conflict
+
+
+def test_weak_paid_story_quote_needs_consistent_ap_prefix_and_no_item():
+    paid = _oc2_cost("AP24", .86)
+    for token in ["0", "24", "AP0", "AP:0", "AP41", "AP240"]:
+        assert _oc2_ap(retry=[_oc2_cost(token, .86)])[0] is None
+    assert _oc2_ap(retry=[_oc2_cost("AP24", .849)])[0] is None
+    assert _oc2_ap(retry=[paid], free=True)[0] is None
+    for marker in ["入场券2", "失败时无消耗", "御铃行灯", "风暴罐"]:
+        assert _oc2_ap(paid, _oc2_cost(marker))[0] is None
+        assert _oc2_ap(retry=[paid, _oc2_cost(marker)])[0] is None
+    for conflict in ["0", "25", "AP0", "AP:0", "AP25", "4O"]:
+        assert _oc2_ap(paid, retry=[_oc2_cost(conflict)])[0] is None
+        assert _oc2_ap(retry=[paid, _oc2_cost(conflict)])[0] is None
+
+
+def test_split_ap_letters_require_adjacent_paid_digit_on_same_line():
+    a = _frag("A", .606, .28, .012)
+    p = _frag("P", .619, .28, .012)
+    price = _frag("24", .635, .281, .025, conf=.91)
+    assert _oc2_ap(a, p, price)[0] == 24
+    for parts in [(p, price), (a, price), (a, p, dict(price, text="0")),
+                  (a, p, _frag("24", .635, .245, .025)), (a, p, _oc2_cost("入场券2"))]:
+        assert _oc2_ap(*parts)[0] is None
+
+
 @pytest.mark.parametrize("token", ["APO", "APC", "AP"])
 @pytest.mark.parametrize("color", [(0, 205, 255), (242, 242, 242)])
 def test_fixed_cost_box_reads_digit_inside_label_without_campaign_text(token, color):
@@ -1691,3 +1731,96 @@ def test_gap_after_six_arrows_does_not_invent_a_clear_or_count_neighbour(later_a
         cv2.rectangle(img, (x, 347), (x+w, 347+h), (220, 170, 75), 3)
     progress, total, _ = _read_progress_strip(img, 1355, 347)
     assert (progress, total) == ((None, None) if later_arrow else (6, 6))
+
+
+@pytest.mark.parametrize("actual", [10, 20, 40])
+@pytest.mark.parametrize("source", ["row", "pill"])
+def test_broken_tens_cannot_authorize_weak_leading_digit(monkeypatch, actual, source):
+    from mash_cv import cn_story_quest as story
+
+    monkeypatch.setattr(story, "_partial_price", lambda *_: True)
+    price = _oc2_cost(f"AP{actual // 10}", .86)
+    row, _ = _both_cost_readers(
+        monkeypatch, [price] if source == "row" else [_oc2_cost("AP?", .7)],
+        lambda _: [price] if source == "pill" else [],
+    )
+    assert row["ap"] is None and row["apConflict"]
+    assert actual // 10 in row["apObserved"]
+
+
+@pytest.mark.parametrize("parts", [["×2"], ["x2"], ["Ｘ2"], ["×", "2"]])
+def test_standalone_item_multiplier_in_price_retry_vetoes_paid_quote(monkeypatch, parts):
+    row, free = _both_cost_readers(
+        monkeypatch, [_oc2_cost("AP24", .86)], lambda _: [_oc2_cost(part, .99) for part in parts]
+    )
+    assert row["ap"] is None and row["itemCost"] and row["apConflict"]
+    assert free["ap"] is None and free["apConflict"]
+
+
+@pytest.mark.parametrize("multiplier", ["×2", "x2", "Ｘ2"])
+def test_full_row_item_multiplier_survives_empty_retry(monkeypatch, multiplier):
+    parts = [
+        _oc2_cost("AP24", .86),
+        _frag(multiplier, .898, 330 / 1080, .03, .032, .99),
+    ]
+    row, free = _both_cost_readers(monkeypatch, parts, lambda _: [])
+    assert row["ap"] is None and row["itemCost"]
+    assert free["ap"] is None and free["apConflict"]
+
+
+@pytest.mark.parametrize("multiplier", ["×2", "x2", "Ｘ2"])
+def test_full_row_standalone_item_multiplier_blocks_manual_entry(monkeypatch, multiplier):
+    row, free = _both_cost_readers(
+        monkeypatch, [_frag(multiplier, .898, 330 / 1080, .03, .032, .99)], lambda _: []
+    )
+    assert row["ap"] is None and row["itemCost"]
+    assert free["ap"] is None and free["apConflict"]
+
+
+def test_cost_box_standalone_multiplier_blocks_manual_entry_without_retry(monkeypatch):
+    row, free = _both_cost_readers(monkeypatch, [_oc2_cost("×2", .99)], lambda _: [])
+    assert row["ap"] is None and row["itemCost"]
+    assert free["ap"] is None and free["apConflict"]
+
+
+@pytest.mark.parametrize("label", ["任务进行度", "通关报酬", "奖励"])
+def test_full_row_multiplier_on_progress_or_reward_line_is_not_item_cost(monkeypatch, label):
+    parts = [
+        _oc2_cost("AP24", .86),
+        _frag(label, .72, 330 / 1080, .07, .032, .99),
+        _frag("×2", .898, 330 / 1080, .03, .032, .99),
+    ]
+    row, _ = _both_cost_readers(monkeypatch, parts, lambda _: [])
+    assert row["ap"] == 24 and not row["itemCost"]
+
+
+@pytest.mark.parametrize("quote,retry,conflict,observed", [
+    ("AP24", "AP50", True, [24, 50]),
+    ("AP24", "AP99", True, [24, 99]),
+    ("AP50", None, False, [50]),
+    ("AP24", "失败时无消耗", True, [24]),
+    ("APO", None, False, []),
+])
+def test_story_row_exports_cost_vetoes_for_manual_confirmation(monkeypatch, quote, retry, conflict, observed):
+    row, _ = _both_cost_readers(
+        monkeypatch, [_oc2_cost(quote, .86)], lambda _: [_oc2_cost(retry, .99)] if retry else []
+    )
+    assert row["ap"] is None and not row["itemCost"]
+    assert row["apConflict"] is conflict and row["apObserved"] == observed
+
+
+def test_dim_free_label_without_infinity_excludes_paid_story_quote(monkeypatch):
+    row, _ = _both_cost_readers(
+        monkeypatch, [_frag("Free", .51, 210/1080, conf=.86), _oc2_cost("AP24", .86)], lambda _: []
+    )
+    assert row["isFreeQuest"] and row["ap"] is None
+
+
+def test_story_missing_label_does_not_erase_broken_price_or_refund(monkeypatch):
+    image = np.zeros((1080, 1920, 3), np.uint8)
+    image[316:345, 1224:1229] = 255
+    image[316:345, 1250:1255] = 255
+    broken, _ = _both_cost_readers(monkeypatch, [], lambda _: [], image=image)
+    assert broken["ap"] is None and broken["apConflict"]
+    refund, _ = _both_cost_readers(monkeypatch, [_oc2_cost("失败时无消耗")], lambda _: [])
+    assert refund["ap"] is None and refund["apConflict"] and not refund["itemCost"]

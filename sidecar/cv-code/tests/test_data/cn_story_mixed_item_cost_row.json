@@ -1,6 +1,8 @@
 {
   "title": "维护善行",
   "ap": 0,
+  "apConflict": false,
+  "apObserved": [0],
   "itemCost": true,
   "progress": 0,
   "total": 5,

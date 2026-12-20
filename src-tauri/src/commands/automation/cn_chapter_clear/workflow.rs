@@ -108,6 +108,7 @@ pub(super) fn eligible(
     Ok(())
 }
 pub(super) fn pause(saved: &mut Saved, message: String) {
+    saved.workflow.unread_ap_pause = None;
     saved.workflow.stage = ChapterClearStage::Paused;
     saved.workflow.message = message.clone();
     if let Some(row) = saved

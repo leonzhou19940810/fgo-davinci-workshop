@@ -5394,6 +5394,8 @@ fn story_spot_page(
     StoryQuestListView {
         rows: vec![StoryQuestRow {
             title: title.into(),
+            ap_conflict: false,
+            ap_observed: vec![],
             is_free_quest: free,
             cleared: Some(cleared),
             ap: Some(ap),
@@ -5625,4 +5627,293 @@ fn chapter_full_width_ascii_preserves_greek_tier_identity() {
     assert_eq!(canonical("Ｍ·光谱　追忆战ζ"), canonical("M·光谱 追忆战ζ"));
     assert_eq!(canonical("Ｌｏｓｔｂｅｌｔ－Ｎｏ．１"), "LostbeltNo1");
     assert_ne!(canonical("追忆战α"), canonical("追忆战ａ"));
+}
+
+fn next_marker(point: Point, fallback_y: f64) -> crate::screen::MapNextMarkerResult {
+    crate::screen::MapNextMarkerResult {
+        found: true,
+        score: 0.99,
+        marker_x: point.x,
+        marker_y: point.y - 0.05,
+        tap_x: point.x,
+        tap_y: point.y,
+        fallback_tap_y: fallback_y,
+        spot_badges: vec![],
+    }
+}
+
+fn stable_probe_point(probe: super::runtime::SpotProbe, target: Point) -> Result<Option<Point>, String> {
+    probe.resolve("下一个", target, || Ok(next_marker(target, 0.77)))
+}
+
+#[test]
+fn globe_fallback_rechecks_the_last_frame_before_a_second_tap() {
+    use super::runtime::probe_map_spot_candidate;
+    let globe = vec![fragment("管理室")];
+    let original = Point::new(0.35, 0.43);
+    for (found, fresh_x, may_tap) in [(false, 0.35, false), (true, 0.72, false), (true, 0.355, true)] {
+        let mut taps = vec![];
+        let mut refreshes = 0;
+        let mut observations = 0;
+        let result = probe_map_spot_candidate(&globe, false, |probe| {
+            let tap = probe.resolve("下一个", original, || {
+                assert_eq!(observations, 9);
+                refreshes += 1;
+                let mut marker = next_marker(Point::new(fresh_x, original.y), 0.62);
+                marker.found = found;
+                Ok(marker)
+            })?;
+            observations += 1;
+            taps.extend(tap);
+            if taps.len() == 2 {
+                return Ok((vec![fragment("返回")], true));
+            }
+            Ok((globe.clone(), true))
+        });
+        assert_eq!(refreshes, 1);
+        if may_tap {
+            assert!(result.unwrap());
+            assert_eq!(taps, [original, Point::new(fresh_x, 0.62)]);
+        } else {
+            assert!(result.unwrap_err().contains("标记已变化"));
+            assert_eq!(taps, [original]);
+        }
+    }
+}
+
+#[test]
+fn globe_child_timeout_is_not_an_empty_search() {
+    use super::runtime::{search_map_layers, MapPass};
+    let result = search_map_layers(|child| {
+        Ok(if child { MapPass::Unsettled } else { MapPass::Descend })
+    });
+    assert!(result.unwrap_err().contains("转场未稳定"));
+    assert!(search_map_layers(|child| {
+        Ok(if child { MapPass::Finished(None) } else { MapPass::Descend })
+    }).unwrap().is_none());
+}
+
+#[test]
+fn zero_ap_map_tutorial_restores_close_and_guarded_forward_only() {
+    use super::runtime::{map_tutorial_allowed, map_tutorial_target, SpotSearch};
+    assert!(map_tutorial_allowed(SpotSearch::ZeroAp, &[]));
+    assert!(!map_tutorial_allowed(SpotSearch::CurrentMap, &[]));
+    assert!(!map_tutorial_allowed(SpotSearch::Catalog(&[]), &[]));
+    for labels in [vec![fragment("管理室"), fragment("返回")], vec![fragment("关闭")]] {
+        assert!(!map_tutorial_allowed(SpotSearch::ZeroAp, &labels));
+    }
+    let close = Point::new(0.96, 0.06);
+    let forward = fragment("前进");
+    assert_eq!(map_tutorial_target(Some(close), &[], false), Some((close, 750)));
+    assert_eq!(map_tutorial_target(None, &[forward.clone()], false).unwrap().1, 650);
+    assert!(map_tutorial_target(None, &[forward.clone()], true).is_none());
+    assert!(map_tutorial_target(None, &[forward.clone(), forward.clone()], false).is_none());
+    assert!(map_tutorial_target(None, &[forward, fragment("使用圣晶石继续战斗")], false).is_none());
+}
+
+#[test]
+fn globe_next_descends_once_and_uses_only_the_child_marker_after_loading() {
+    use super::runtime::{
+        probe_map_spot_candidate, search_map_layers, search_spot_pages, MapPass, SpotSearch,
+    };
+    let mut taps = Vec::new();
+    let mut frames = [
+        vec![fragment("管理室")],
+        vec![],
+        vec![fragment("管理室"), fragment("返回")],
+        vec![fragment("返回")],
+        vec![fragment("关闭")],
+    ]
+    .into_iter();
+    let mut layers = Vec::new();
+    let found = search_map_layers(|child| {
+        layers.push(child);
+        let marker = if child {
+            Point::new(0.71, 0.51)
+        } else {
+            Point::new(0.35, 0.43)
+        };
+        let buttons = [fragment(if child { "返回" } else { "管理室" })];
+        if probe_map_spot_candidate(&buttons, child, |probe| {
+            let tap = stable_probe_point(probe, marker)?;
+            taps.extend(tap);
+            Ok((frames.next().unwrap(), true))
+        })? {
+            return Ok(MapPass::Descend);
+        }
+        assert!(child);
+        let mut view = story_spot_page("第1节 平面之月", false, false, 24, false);
+        view.chapter_header = "罗针内界 平面之月".into();
+        search_spot_pages(view, SpotSearch::CurrentMap, || panic!("unexpected scroll"))
+            .map(MapPass::Finished)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(found.rows[0].ap, Some(24));
+    assert_eq!(layers, [false, true]);
+    assert_eq!(taps, [Point::new(0.35, 0.43), Point::new(0.71, 0.51)]);
+    assert!(frames.next().is_none());
+}
+
+#[test]
+fn globe_next_stalls_or_returns_to_globe_without_replaying_child_coordinates() {
+    use super::runtime::{probe_map_spot_candidate, search_map_layers, MapPass};
+    let globe = [fragment("管理室")];
+    let back = [fragment("返回")];
+    let point = Point::new(0.35, 0.43);
+    let mut passes = 0;
+    assert!(search_map_layers(|_| {
+        passes += 1;
+        Ok(MapPass::Descend)
+    })
+    .is_err());
+    assert_eq!(passes, 2);
+    for (from, child, to, expected) in [
+        (&globe, false, globe.to_vec(), 2),
+        (&globe, false, vec![], 1),
+        (&globe, true, globe.to_vec(), 0),
+        (&back, true, globe.to_vec(), 1),
+    ] {
+        let mut taps = Vec::new();
+        let mut reads = 0;
+        assert!(probe_map_spot_candidate(from, child, |probe| {
+            let tap = stable_probe_point(probe, point)?;
+            reads += 1;
+            taps.extend(tap);
+            Ok((to.clone(), true))
+        })
+        .is_err());
+        assert_eq!(taps.len(), expected);
+        // In-memory frames involve no waits. A stable globe exhausts both
+        // nine-frame windows, a missing HUD only the first.
+        assert_eq!(reads, match (expected, to.is_empty()) {
+            (2, _) => 18,
+            (1, true) => 9,
+            _ => expected,
+        });
+    }
+}
+
+#[test]
+fn globe_next_guards_every_poll_and_keeps_direct_list_and_ordinary_map_routes() {
+    use super::runtime::{check_resource_modal, probe_map_spot_candidate};
+    use crate::commands::automation::cn_nav::arbitrate_cn_modal;
+    let globe = [fragment("管理室")];
+    let back = [fragment("返回")];
+    let point = Point::new(0.35, 0.43);
+    for cancel in [true, false] {
+        let mut taps = Vec::new();
+        let err = probe_map_spot_candidate(&globe, false, |probe| {
+            let tap = stable_probe_point(probe, point)?;
+            taps.extend(tap);
+            if tap.is_none() {
+                if cancel {
+                    return Err("已停止".into());
+                }
+                check_resource_modal(arbitrate_cn_modal(
+                    None,
+                    &[fragment("使用圣晶石继续战斗")],
+                    &[],
+                    &[],
+                    &[],
+                ))?;
+            }
+            Ok((vec![], false))
+        })
+        .unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(taps, [point]);
+    }
+    for (from, fallback, descend) in [
+        (&globe, false, false),
+        (&globe, true, true),
+        (&back, true, false),
+    ] {
+        let mut taps = Vec::new();
+        let child = probe_map_spot_candidate(from, false, |probe| {
+            let tap = stable_probe_point(probe, point)?;
+            taps.extend(tap);
+            Ok((
+                if fallback && taps.len() == 1 {
+                    from.to_vec()
+                } else if descend {
+                    back.to_vec()
+                } else {
+                    vec![fragment("关闭")]
+                },
+                true,
+            ))
+        })
+        .unwrap();
+        assert_eq!(child, descend);
+        assert_eq!(
+            taps,
+            if fallback {
+                vec![point, Point::new(point.x, 0.77)]
+            } else {
+                vec![point]
+            }
+        );
+    }
+}
+
+#[test]
+fn globe_next_unstable_hud_waits_for_fresh_marker_and_never_reuses_fallback() {
+    use super::runtime::{map_hud, probe_map_spot_candidate, settle_map_buttons, MapHud};
+    let back = vec![fragment("返回")];
+    let globe = vec![fragment("管理室")];
+    let overlap = vec![fragment("管理室"), fragment("返回")];
+    let stale = Point::new(0.35, 0.43);
+    let fresh = Point::new(0.71, 0.51);
+    for initial in [overlap.clone(), vec![], vec![fragment("返回"), fragment("管理室"), fragment("管理室")]] {
+        assert_eq!(map_hud(&initial), MapHud::Transition);
+        assert!(probe_map_spot_candidate(&initial, false, |_| {
+            panic!("no probe or tap from an unsettled frame")
+        }).is_err());
+        let mut frames = [vec![], overlap.clone(), back.clone()].into_iter();
+        let ready = settle_map_buttons(initial.clone(), 8, || Ok(frames.next().unwrap())).unwrap();
+        assert_eq!(map_hud(&ready), MapHud::Chapter);
+        let mut taps = Vec::new();
+        let mut opened = [initial.clone(), back.clone()].into_iter();
+        assert!(!probe_map_spot_candidate(&ready, false, |probe| {
+            let tap = stable_probe_point(probe, fresh)?;
+            taps.extend(tap);
+            Ok((opened.next().unwrap(), true))
+        }).unwrap());
+        assert_eq!(taps, [fresh]);
+        let mut reads = 0;
+        let timed_out = settle_map_buttons(initial.clone(), 8, || {
+            reads += 1;
+            Ok(initial.clone())
+        }).unwrap();
+        assert_eq!(reads, 7);
+        assert_eq!(map_hud(&timed_out), MapHud::Transition);
+
+        let mut taps = Vec::new();
+        let mut frames = [initial, globe.clone()].into_iter();
+        assert!(probe_map_spot_candidate(&globe, false, |probe| {
+            let tap = stable_probe_point(probe, stale)?;
+            taps.extend(tap);
+            Ok((frames.next().unwrap_or_else(|| globe.clone()), true))
+        }).is_err());
+        assert_eq!(taps, [stale]);
+    }
+    assert!(settle_map_buttons(overlap, 8, || Err("危险弹窗".into())).is_err());
+}
+
+#[test]
+fn ordinary_map_fallback_requires_the_same_fresh_marker() {
+    use super::runtime::refreshed_fallback;
+    let point = Point::new(0.71, 0.51);
+    let mut marker: crate::screen::MapNextMarkerResult = serde_json::from_value(serde_json::json!({
+        "found": true, "score": 0.99, "markerX": 0.71, "markerY": 0.48,
+        "tapX": 0.712, "tapY": 0.51, "fallbackTapY": 0.61,
+        "spotBadges": [{"badgeX": 0.71, "badgeY": 0.48, "tapX": 0.71, "tapY": 0.51, "fallbackTapY": 0.62, "circularity": 0.92}]
+    })).unwrap();
+    assert_eq!(refreshed_fallback(&marker, "下一个", point), Some(Point::new(0.712, 0.61)));
+    assert_eq!(refreshed_fallback(&marker, "橙标地点", point), Some(Point::new(0.71, 0.62)));
+    marker.tap_x = 0.35;
+    assert_eq!(refreshed_fallback(&marker, "下一个", point), None);
+    marker.spot_badges.push(marker.spot_badges[0].clone());
+    assert_eq!(refreshed_fallback(&marker, "橙标地点", point), None);
 }

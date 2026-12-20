@@ -213,6 +213,7 @@ pub fn run() {
             commands::automation::start_cn_story_list_workflow,
             commands::automation::start_cn_story_chapter_workflow,
             commands::automation::resume_cn_chapter_clear_workflow,
+            commands::automation::confirm_unread_ap_once,
             commands::automation::continue_cn_chapter_clear_without_rotation,
             commands::automation::skip_current_cn_chapter_clear_quest,
             commands::automation::skip_current_cn_chapter_clear_chapter,

@@ -14,6 +14,10 @@ pub(in crate::commands::automation::cn_chapter_clear) fn sync_workflow_flags(sav
     }
     // The UI receives the live capability from Control only. A saved pause is never a token.
     saved.workflow.can_safe_retreat_zero_ap = false;
+    if !saved.can_confirm_unread_ap() {
+        saved.workflow.unread_ap_pause = None;
+    }
+    saved.workflow.can_force_enter_unread_ap = saved.workflow.unread_ap_pause.is_some();
     saved.workflow.can_skip_current_chapter = can_skip_current_chapter(saved);
 }
 

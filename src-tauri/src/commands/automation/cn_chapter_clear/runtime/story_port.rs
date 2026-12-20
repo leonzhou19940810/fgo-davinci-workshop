@@ -1,4 +1,4 @@
-use super::super::story_phase::{map_target, verified_map_tap};
+use super::super::story_phase::{map_target, verified_map_tap, StoryListScan};
 use super::*;
 use super::super::{StoryApPolicy, StoryDevice};
 use crate::screen::{StoryMapAction, StoryMapKind};
@@ -113,6 +113,76 @@ pub(in crate::commands::automation::cn_chapter_clear) fn verified_story_tap(
     Ok((fresh.tap, fresh.ap.ok_or("未能核实关卡 AP")?))
 }
 
+pub(in crate::commands::automation::cn_chapter_clear) fn verified_story_entry(
+    expected: &StoryQuestRow,
+    live: &StoryQuestListView,
+    workflow: &super::super::ChapterClearWorkflow,
+    catalog_ap: Option<u32>,
+    confirmed: Option<&UnreadApPause>,
+) -> Result<(Point, Option<u32>), PhaseSegmentOutcome> {
+    if let Some(offer) = confirmed {
+        let fresh = offer
+            .verify_bound(live, workflow, catalog_ap)
+            .map_err(PhaseSegmentOutcome::Paused)?;
+        return Ok((fresh.tap, fresh.ap));
+    }
+    let policy = workflow.story_policy();
+    verified_story_tap(expected, live, policy, catalog_ap)
+        .map(|(tap, ap)| (tap, Some(ap)))
+        .map_err(|reason| {
+            if let Some(offer) = find_matching_story_row(&live.rows, expected)
+                .filter(|row| row.progress == expected.progress && row.total == expected.total
+                    && !expected.restricted && !expected.item_cost
+                    && validate_story_row_eligible(expected, policy, catalog_ap).is_ok())
+                .and_then(|row| UnreadApPause::for_row(row, live, policy, catalog_ap))
+            {
+                PhaseSegmentOutcome::UnreadableAp(offer, reason)
+            } else {
+                PhaseSegmentOutcome::Paused(reason)
+            }
+        })
+}
+
+fn entry_modal(
+    modal: crate::commands::automation::cn_nav::CnModalDecision,
+    confirming: bool,
+) -> Option<PhaseSegmentOutcome> {
+    use crate::commands::automation::cn_nav::{CnDangerKind, CnModalDecision};
+    match modal {
+        CnModalDecision::PauseDanger {
+            kind: CnDangerKind::ApRecovery,
+            ..
+        } if !confirming => Some(PhaseSegmentOutcome::ApRecovery),
+        CnModalDecision::PauseDanger { reason, .. } => Some(PhaseSegmentOutcome::Paused(reason)),
+        CnModalDecision::None => None,
+        _ if confirming => Some(PhaseSegmentOutcome::Paused(
+            "当前有弹窗，已取消本次确认".into(),
+        )),
+        _ => None,
+    }
+}
+
+// Called once outside the read-only retry boundary. Consuming the offer
+// here keeps it out of the submission and every subsequent battle segment.
+pub(in crate::commands::automation::cn_chapter_clear) fn entry_debit(
+    actual: Option<u32>,
+    confirmed: Option<UnreadApPause>,
+    policy: StoryApPolicy,
+    catalog_ap: Option<u32>,
+) -> Result<u32, PhaseSegmentOutcome> {
+    match (actual, confirmed, policy) {
+        (Some(ap), _, _) => Ok(ap),
+        (None, Some(_), StoryApPolicy::NaturalAp { .. }) => {
+            let ceiling = super::super::story_phase::story_ap_ceiling(policy, catalog_ap);
+            if ceiling == 0 {
+                return Err(PhaseSegmentOutcome::Paused("上限为 0 AP，必须读清实际费用".into()));
+            }
+            Ok(ceiling)
+        }
+        _ => Err(PhaseSegmentOutcome::Paused("未能核实关卡 AP".into())),
+    }
+}
+
 // Keep the input outside observe_with_recovery so a tap error cannot replay it.
 fn submit_story_tap(
     decision: Result<Point, PhaseSegmentOutcome>,
@@ -186,6 +256,23 @@ impl DevicePort {
 }
 
 impl StoryPort for DevicePort {
+    async fn unique_main_story_id(&self, title: &str) -> Option<u32> {
+        use crate::commands::quest_guide::{
+            get_cn_main_story_plan, list_cn_main_story_chapters, QuestGuideCache,
+        };
+        let cache = tauri::Manager::state::<QuestGuideCache>(self.app.global());
+        let catalog = list_cn_main_story_chapters(self.app.clone(), cache.clone(), None).await.ok()?;
+        let mut quests = Vec::new();
+        for chapter in catalog.chapters {
+            let plan = get_cn_main_story_plan(self.app.clone(), cache.clone(), chapter.id).await.ok()?;
+            quests.extend(plan.quests.into_iter().map(|q| (q.quest.quest_id, q.quest.name)));
+        }
+        super::super::story_phase::unique_story_id(
+            title,
+            quests.iter().map(|(id, name)| (*id, name.as_str())),
+        )
+    }
+
     fn read(&self) -> Result<Saved, String> {
         self.checked()
     }
@@ -227,10 +314,10 @@ impl StoryPort for DevicePort {
         )
         .await
     }
-    async fn scan_list(&mut self, settle_rewards: bool) -> Result<StoryQuestListView, String> {
+    async fn scan_list(&mut self, scan: StoryListScan) -> Result<StoryQuestListView, String> {
         self.checked()?;
         let cancel = self.cancel_handle();
-        if settle_rewards {
+        if scan == StoryListScan::SettleRewards {
             close_clear_reward(self.app.clone(), cancel.clone()).await?;
         }
         self.checked()?;
@@ -245,7 +332,7 @@ impl StoryPort for DevicePort {
                     device,
                     cancel,
                     frame,
-                    false,
+                    scan == StoryListScan::ConfirmUnreadAp,
                     |cv, frame, _| {
                         cancel.check()?;
                         if let crate::commands::automation::cn_nav::CnModalDecision::PauseDanger {
@@ -355,6 +442,8 @@ impl StoryPort for DevicePort {
             .find(|q| Some(q.quest_id) == saved.workflow.current_quest_id)
             .and_then(|q| q.catalog_ap);
         let target = row_to_tap.cloned();
+        // Do not copy the one-shot confirmation into any later segment.
+        let confirmed = route.confirmed_unread_ap.take();
         let mut route_state = route.clone();
         let app_for_loop = self.app.clone();
         let chapter = cancel.clone();
@@ -374,28 +463,21 @@ impl StoryPort for DevicePort {
                         device,
                         cancel,
                         frame,
-                        false,
+                        confirmed.is_some(),
                         |cv, frame, size| {
-                            use crate::commands::automation::cn_nav::{
-                                probe_cn_modal, CnDangerKind, CnModalDecision,
-                            };
-                            if let CnModalDecision::PauseDanger { kind, reason } =
-                                probe_cn_modal(cv, frame, None)?
-                            {
-                                let outcome = match kind {
-                                    CnDangerKind::ApRecovery => PhaseSegmentOutcome::ApRecovery,
-                                    _ => PhaseSegmentOutcome::Paused(reason),
-                                };
+                            let modal = crate::commands::automation::cn_nav::probe_cn_modal(cv, frame, None)?;
+                            if let Some(outcome) = entry_modal(modal, confirmed.is_some()) {
                                 return Ok((size, Err(outcome)));
                             }
                             let live = cv.read_cn_story_list(frame).map_err(|e| e.to_string())?;
-                            let tap = verified_story_tap(expected, &live, policy, catalog_ap);
-                            Ok((size, tap.map_err(PhaseSegmentOutcome::Paused)))
+                            let tap = verified_story_entry(expected, &live, &saved.workflow, catalog_ap, confirmed.as_ref());
+                            Ok((size, tap))
                         },
                     )?;
                     let decision = decision.and_then(|(point, actual)| {
-                        if expected.ap != Some(actual) {
-                            let ready = saved.reprice_story_entry(actual);
+                        let debit = entry_debit(actual, confirmed, policy, catalog_ap)?;
+                        if expected.ap != Some(debit) {
+                            let ready = saved.reprice_story_entry(debit);
                             repriced = Some(saved);
                             if !ready {
                                 return Err(PhaseSegmentOutcome::Paused(
@@ -493,6 +575,16 @@ impl StoryPort for DevicePort {
                                 frame,
                                 true,
                                 |cv, frame, _| {
+                                    if policy != StoryApPolicy::ZeroOnly {
+                                        use crate::commands::automation::cn_nav::{
+                                            probe_cn_modal, CnModalDecision,
+                                        };
+                                        if let CnModalDecision::PauseDanger { reason, .. } =
+                                            probe_cn_modal(cv, frame, None)?
+                                        {
+                                            return Err(reason);
+                                        }
+                                    }
                                     cv.read_cn_story_list(frame).map_err(|e| e.to_string())
                                 },
                             )?;
@@ -588,8 +680,8 @@ impl StoryChapterPort for DevicePort {
         .await
         .map(StoryChapterLocateOutcome::List)
     }
-    async fn scan_current_list(&mut self) -> Result<StoryQuestListView, String> {
-        <Self as StoryPort>::scan_list(self, false).await
+    async fn scan_current_list(&mut self, scan: StoryListScan) -> Result<StoryQuestListView, String> {
+        <Self as StoryPort>::scan_list(self, scan).await
     }
     async fn scroll_list_down(&mut self) -> Result<(), String> {
         <Self as StoryPort>::scroll_list_down(self).await
@@ -812,6 +904,7 @@ mod tests {
         )))
         .unwrap();
         row.item_cost = false;
+        row.ap_observed.clear();
         row.ap = Some(10);
         let policy = StoryApPolicy::NaturalAp {
             max_ap_per_phase: None,
@@ -852,6 +945,35 @@ mod tests {
         view.chapter_header.clear();
         view.rows[0].item_cost = true;
         assert!(verified_story_tap(&row, &view, policy, Some(20)).is_err());
+    }
+
+    #[test]
+    fn unread_ap_live_modal_vetoes_submission_before_any_tap() {
+        use crate::commands::automation::cn_nav::arbitrate_cn_modal;
+        for (screen, text) in [
+            (Some(Screen::APRecovery), ""),
+            (None, "是否续关"),
+            (None, "使用圣晶石继续战斗"),
+            (None, "使用令咒继续战斗"),
+        ] {
+            let body = [OcrFragment {
+                text: text.into(),
+                ocr_confidence: 0.99,
+                region: NormRect {
+                    x: 0.4,
+                    y: 0.4,
+                    w: 0.2,
+                    h: 0.1,
+                },
+            }];
+            let modal = arbitrate_cn_modal(screen, &body, &[], &[], &[]);
+            let decision = match entry_modal(modal, true) {
+                Some(outcome) => Err(outcome),
+                None => Ok(Point::new(0.7, 0.3)),
+            };
+            let outcome = submit_story_tap(decision, |_| panic!("unsafe tap: {text}")).unwrap();
+            assert!(matches!(outcome, Some(PhaseSegmentOutcome::Paused(_))));
+        }
     }
 
     #[test]
