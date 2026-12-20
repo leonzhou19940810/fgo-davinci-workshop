@@ -320,6 +320,12 @@ impl StoryPort for DevicePort {
             move |cv, frame, device, cancel| {
                 cancel.check()?;
                 let (w, h) = tap_size(device, frame)?;
+                use crate::commands::automation::cn_nav::{probe_cn_modal, CnModalDecision};
+                if let CnModalDecision::PauseDanger { reason, .. } =
+                    probe_cn_modal(cv, frame, None)?
+                {
+                    return Err(reason);
+                }
                 let from = Point::new(0.74, 0.76).to_physical(w, h);
                 let to = Point::new(0.74, 0.28).to_physical(w, h);
                 chapter_input(&app, &chapter, cancel, || {

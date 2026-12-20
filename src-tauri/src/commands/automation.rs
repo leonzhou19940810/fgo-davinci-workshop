@@ -351,17 +351,29 @@ pub(crate) fn resolve_team_verification(
 pub(crate) fn stop_automation(
     handle_state: crate::ProfileState<Mutex<RunnerHandle>>,
 ) -> Result<(), String> {
-    let handle = handle_state.lock_or_recover();
-    let run = &handle.current;
-    run.cancel.store(true, Ordering::Release);
+    signal_battle_stop(&handle_state);
     Ok(())
 }
 
+fn signal_battle_stop(battle: &Mutex<RunnerHandle>) {
+    let handle = battle.lock_or_recover();
+    handle.current.cancel.store(true, Ordering::Release);
+}
+
+pub(crate) fn signal_profile_stop(
+    chapters: &ChapterClearWorkflowStore,
+    battle: &Mutex<RunnerHandle>,
+) {
+    chapters.cancel_bound_story_battle();
+    signal_battle_stop(battle);
+}
+
 pub(crate) fn stop_all_for_profile(app: &crate::ProfileApp) {
+    // A runner may have been published after the initial close request.
+    signal_profile_stop(&app.state(), &app.state());
     crate::scheduler::stop_for_profile(app);
     cn_chapter_clear::stop_for_profile(app);
     cn_ember_workflow::stop_for_profile(app);
-    let _ = stop_automation(app.command_state());
     let _ = stop_enhancement_automation(app.command_state());
     let _ = stop_craft_essence_enhancement_automation(app.command_state());
     let _ = stop_friend_point_summon_automation(app.command_state());

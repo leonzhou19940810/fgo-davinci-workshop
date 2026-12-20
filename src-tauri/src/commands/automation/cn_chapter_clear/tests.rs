@@ -1155,6 +1155,8 @@ mod story_mode_tests {
 
     struct StorySim {
         saved: Saved,
+        stalled_scroll: bool,
+        scroll_attempts: usize,
         rows: Vec<StoryQuestRow>,
         battles_per_phase: Vec<bool>,
         battle_calls: u32,
@@ -1209,6 +1211,8 @@ mod story_mode_tests {
             Self {
                 saved,
                 rows,
+                stalled_scroll: false,
+                scroll_attempts: 0,
                 battles_per_phase,
                 battle_calls: 0,
                 taps: 0,
@@ -1245,7 +1249,7 @@ mod story_mode_tests {
             StoryQuestListView {
                 rows: self.rows.clone(),
                 at_top: true,
-                at_bottom: true,
+                at_bottom: !self.stalled_scroll,
                 chapter_header: self.chapter_header.clone(),
                 point_gate_text: self.point_gate_text.clone(),
                 map_action: self.map_action.clone(),
@@ -1298,6 +1302,7 @@ mod story_mode_tests {
             Ok(None)
         }
         async fn scroll_list_down(&mut self) -> Result<(), String> {
+            self.scroll_attempts += 1;
             Ok(())
         }
         async fn drive_phase_segment(
@@ -1662,6 +1667,33 @@ mod story_mode_tests {
         .is_err());
     }
 
+    #[tokio::test]
+    async fn unknown_ap_from_map_pauses_without_scrolling_or_completing() {
+        for at_bottom in [true, false] {
+            let mut sim = StorySim::new(vec![], vec![]);
+            let row = make_row("第15节 散热大公", None, 0, 1, false, false);
+            let mut view = StorySim::new(vec![row], vec![]).view();
+            let mut mixed = view.clone();
+            mixed
+                .rows
+                .insert(0, make_row("相邻关卡", Some(0), 0, 1, false, false));
+            assert!(
+                matches!(select_next_story_row(&mixed, Some("相邻关卡"), &[]),
+                StoryListDecision::Pause(reason) if reason.contains("当前 AP"))
+            );
+            view.at_bottom = at_bottom;
+            sim.stalled_scroll = !at_bottom;
+            sim.relocated_batches = vec![view.into_story_map_list().unwrap().rows];
+            drive_story_list(&mut sim).await.unwrap();
+            assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+            assert!(sim.saved.workflow.message.contains("当前 AP"));
+            assert_eq!(
+                (sim.auto_locate_calls, sim.scroll_attempts, sim.taps),
+                (1, 0, 0)
+            );
+        }
+    }
+
     #[test]
     fn item_cost_wire_defaults_and_unknown_ap_stay_distinct() {
         let row = make_row("未知关卡", None, 0, 1, false, false);
@@ -1994,6 +2026,26 @@ mod story_mode_tests {
     }
 
     #[tokio::test]
+    async fn stalled_story_scroll_never_completes_or_relocates_a_partial_list() {
+        for push in [false, true] {
+            let mut sim =
+                StorySim::new(vec![make_row("已清", Some(0), 1, 1, false, false)], vec![]);
+            sim.chapter_header = "妖精圆桌领域".into();
+            sim.stalled_scroll = true;
+            if push {
+                sim.saved.enable_story_push(Some(false), Some((60, 3)));
+            }
+            drive_story_list(&mut sim).await.unwrap();
+            assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+            assert!(sim.saved.workflow.message.contains("未确认到底"));
+            assert_eq!(
+                (sim.scroll_attempts, sim.auto_locate_calls, sim.taps),
+                (2, 0, 0)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn story_list_pauses_on_non_zero_ap_and_runs_restricted_zero_ap_with_auto_party() {
         let mut sim_ap = StorySim::new(
             vec![make_row("非零AP关", Some(5), 0, 1, false, false)],
@@ -2103,8 +2155,10 @@ mod story_mode_tests {
         saved: Saved,
         spot_rows: std::collections::BTreeMap<u32, Vec<StoryQuestRow>>,
         active_spot_quest: Option<u32>,
+        pages: std::collections::VecDeque<Vec<StoryQuestRow>>,
         phase_battles: std::collections::VecDeque<bool>,
         empty_after_first_phase: bool,
+        after_phase_override: Option<Vec<StoryQuestRow>>,
         located_ids: Vec<u32>,
         battle_calls: u32,
         skip_first_check: bool,
@@ -2213,8 +2267,10 @@ mod story_mode_tests {
                 saved,
                 spot_rows,
                 active_spot_quest: None,
+                pages: Default::default(),
                 phase_battles: phase_battles.into(),
                 empty_after_first_phase: false,
+                after_phase_override: None,
                 located_ids: Vec::new(),
                 battle_calls: 0,
                 skip_first_check: false,
@@ -2239,7 +2295,7 @@ mod story_mode_tests {
             StoryQuestListView {
                 rows,
                 at_top: true,
-                at_bottom: true,
+                at_bottom: self.pages.is_empty(),
                 chapter_header: String::new(),
                 point_gate_text: String::new(),
                 map_action: None,
@@ -2284,6 +2340,8 @@ mod story_mode_tests {
             Ok(self.current_view())
         }
         async fn scroll_list_down(&mut self) -> Result<(), String> {
+            let rows = self.pages.pop_front().expect("scroll past list end");
+            self.spot_rows.insert(self.active_spot_quest.unwrap(), rows);
             Ok(())
         }
         async fn drive_phase_segment(
@@ -2356,6 +2414,12 @@ mod story_mode_tests {
                         }
                     }
                 }
+            }
+            if let Some(rows) = self.after_phase_override.take() {
+                return Ok(PhaseSegmentOutcome::Settled(StoryQuestListView {
+                    rows,
+                    ..self.current_view()
+                }));
             }
             if self.empty_after_first_phase {
                 self.empty_after_first_phase = false;
@@ -2576,6 +2640,155 @@ mod story_mode_tests {
     }
 
     #[test]
+    fn cancelled_after_verification_restores_both_apple_counts_on_restart() {
+        check_apple_reservation_cancel(false);
+    }
+
+    #[test]
+    fn profile_shutdown_vetoes_apple_before_waiting_for_the_journal() {
+        check_apple_reservation_cancel(true);
+    }
+
+    fn check_apple_reservation_cancel(profile_close: bool) {
+        use super::super::Control;
+        use crate::device_operation::DeviceOperationCoordinator;
+        use crate::runner::{ApRecoveryItem::Gold, BattleRunHandle, RunnerHandle, RunnerState};
+        use std::sync::{atomic::Ordering, Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("story.json");
+        let run = Arc::new(BattleRunHandle::new(
+            uuid::Uuid::nil(),
+            RunnerState::Running,
+            Some(1),
+        ));
+        let mut saved = apple_sim(1, Some(1)).saved;
+        saved.workflow.current_quest_id = Some(42);
+        saved.story_phase_apple_key = Some((42, 0, 1));
+        let id = saved.workflow.id.clone();
+        let store = super::super::ChapterClearWorkflowStore::default();
+        *store.0.lock().unwrap() = Control {
+            working: true,
+            current: Some(saved),
+            ..Default::default()
+        };
+        let binding = store.bind_battle(&id, 0, run.clone()).unwrap();
+        assert!(store.stop_workflow("stale-id", &file, |_| Ok(())).is_err());
+        assert!(!run.cancel.load(Ordering::Acquire));
+        let (closing_tx, closing_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let (verified_tx, verified_rx) = std::sync::mpsc::channel();
+            let stop = scope.spawn(|| {
+                let rx = verified_rx;
+                rx.recv().unwrap();
+                if profile_close {
+                    let mut handle = RunnerHandle::new_idle();
+                    handle.replace_current(run.clone(), false);
+                    assert!(crate::profiles::shutdown::begin_profile_close(
+                        &DeviceOperationCoordinator::default(),
+                        &store,
+                        &Mutex::new(handle),
+                    ));
+                    closing_tx.send(()).unwrap();
+                    // Scheduler shutdown takes the journal even for a manual
+                    // battle. It cannot signal this workflow on its own.
+                    assert!(!store.0.lock().unwrap().cancel_bound(&Arc::default()));
+                }
+                store.stop_workflow(&id, &file, |_| Ok(())).unwrap()
+            });
+            let mut taps = 0;
+            let mut cancelled_before_dispatch = false;
+            let decision =
+                store
+                    .0
+                    .lock()
+                    .unwrap()
+                    .reserve_story_apple_at(&file, &run.cancel, Gold, || {
+                        let pending: Saved =
+                            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                        assert_eq!(pending.ap_recovery_usage.gold, 1);
+                        assert_eq!(pending.story_apple_count((42, 0, 1)), 1);
+                        verified_tx.send(()).unwrap();
+                        if profile_close {
+                            closing_rx
+                                .recv_timeout(std::time::Duration::from_secs(3))
+                                .unwrap();
+                            cancelled_before_dispatch = run.cancel.load(Ordering::Acquire)
+                                && binding.workflow.load(Ordering::Acquire);
+                            return Ok(());
+                        }
+                        // The real stop handler has to signal before acquiring the
+                        // journal lock. The sidecar itself reports a valid frame.
+                        let start = std::time::Instant::now();
+                        while !run.cancel.load(Ordering::Acquire)
+                            || !binding.workflow.load(Ordering::Acquire)
+                        {
+                            assert!(
+                                start.elapsed() < std::time::Duration::from_secs(3),
+                                "stop blocked on journal"
+                            );
+                            std::thread::yield_now();
+                        }
+                        Ok(())
+                    });
+            if decision.is_ok() {
+                taps += 1;
+                run.progress.lock().unwrap().ap_recovery_usage.increment(Gold);
+            }
+            assert_eq!(taps, 0, "a touch must not be dispatched");
+            if profile_close {
+                assert!(cancelled_before_dispatch);
+            }
+            assert_eq!(decision.unwrap_err(), "主线推进已停止");
+            assert_eq!(stop.join().unwrap().stage, ChapterClearStage::Stopped);
+        });
+        let restarted: Saved = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(restarted.workflow.stage, ChapterClearStage::Stopped);
+        let control = store.0.lock().unwrap();
+        for saved in [control.current.as_ref().unwrap(), &restarted] {
+            assert_eq!(saved.ap_recovery_usage.gold, 0);
+            assert_eq!(saved.story_apple_count((42, 0, 1)), 0);
+        }
+        assert_eq!(run.progress.lock().unwrap().ap_recovery_usage.gold, 0);
+    }
+
+    #[test]
+    fn apple_stop_binding_tracks_only_the_live_battle_and_workflow() {
+        use super::super::ChapterClearWorkflowStore;
+        use crate::runner::{BattleRunHandle, RunnerState};
+        use std::sync::{atomic::Ordering, Arc};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("story.json");
+        let store = ChapterClearWorkflowStore::default();
+        let saved = apple_sim(1, Some(1)).saved;
+        let id = saved.workflow.id.clone();
+        let new_run = || {
+            Arc::new(BattleRunHandle::new(
+                uuid::Uuid::new_v4(),
+                RunnerState::Running,
+                Some(1),
+            ))
+        };
+        let old = new_run();
+        let current = new_run();
+        {
+            let mut control = store.0.lock().unwrap();
+            control.current = Some(saved);
+            control.working = true;
+            control.generation = 3;
+        }
+        let previous_binding = store.bind_battle(&id, 3, old.clone()).unwrap();
+        drop(previous_binding);
+        let binding = store.bind_battle(&id, 3, current.clone()).unwrap();
+        let stale = new_run();
+        assert!(store.bind_battle(&id, 2, stale.clone()).is_none());
+        assert!(stale.cancel.load(Ordering::Acquire));
+        store.stop_workflow(&id, &file, |_| Ok(())).unwrap();
+        assert!(!old.cancel.load(Ordering::Acquire));
+        assert!(current.cancel.load(Ordering::Acquire));
+        assert!(binding.workflow.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn apple_journal_survives_stop_before_callback_and_rejects_another_run() {
         use super::super::Control;
         use crate::runner::{ApRecoveryItem::*, BattleRunHandle, RunnerState};
@@ -2597,16 +2810,25 @@ mod story_mode_tests {
             ..Default::default()
         };
         assert!(state
-            .reserve_story_apple_at(&file, &Arc::new(AtomicBool::new(false)), Gold)
+            .reserve_story_apple_at(&file, &Arc::new(AtomicBool::new(false)), Gold, || Ok(()))
             .is_err());
         assert!(state
-            .reserve_story_apple_at(&file, &run.cancel, Rainbow)
+            .reserve_story_apple_at(&file, &run.cancel, Rainbow, || Ok(()))
             .is_err());
+        let veto = state.reserve_story_apple_at(&file, &run.cancel, Gold, || {
+            let written: Saved = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(written.ap_recovery_usage.gold, 1);
+            Err("late veto".into())
+        });
+        assert_eq!(veto.unwrap_err(), "late veto");
+        let restored: Saved = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(restored.ap_recovery_usage.gold, 0);
+        assert_eq!(restored.story_apple_count((42, 0, 1)), 0);
         state
-            .reserve_story_apple_at(&file, &run.cancel, Gold)
+            .reserve_story_apple_at(&file, &run.cancel, Gold, || Ok(()))
             .unwrap();
         assert!(state
-            .reserve_story_apple_at(&file, &run.cancel, Gold)
+            .reserve_story_apple_at(&file, &run.cancel, Gold, || Ok(()))
             .is_err());
         let saved: Saved = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
         assert_eq!(saved.ap_recovery_usage.gold, 1);
@@ -2739,7 +2961,7 @@ mod story_mode_tests {
                 ..Default::default()
             };
             assert!(control
-                .reserve_story_apple_at(&file, &run.cancel, Gold)
+                .reserve_story_apple_at(&file, &run.cancel, Gold, || Ok(()))
                 .unwrap_err()
                 .contains("上限"));
             assert!(!file.exists());
@@ -2973,6 +3195,50 @@ mod story_mode_tests {
                 super::super::prepare_auto_resume(&mut loaded).unwrap();
                 assert!(loaded.workflow.waiting_ap.is_none());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_or_stalled_catalog_list_never_skips_to_a_later_quest() {
+        for unreadable in [false, true] {
+            let later = make_row("第2节 大碰撞", Some(0), 0, 1, false, false);
+            let mut sim =
+                StoryChapterSim::new([(94071002, vec![later.clone()])].into(), vec![], None);
+            let stalled = if unreadable { vec![] } else { vec![later] };
+            sim.pages = [stalled.clone(), stalled.clone(), stalled].into();
+            super::super::story_phase::drive_story_chapter(&mut sim)
+                .await
+                .unwrap();
+            assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+            assert_eq!((sim.saved.workflow.skipped_quests, sim.taps), (0, 0));
+            assert_eq!(sim.located_ids, [94071002]);
+        }
+    }
+
+    #[tokio::test]
+    async fn story_chapter_scroll_recovers_a_dropped_drag_before_section_15_in_both_modes() {
+        use super::super::story_phase::drive_story_chapter;
+        for push in [false, true] {
+            let free = make_row("自由关卡", Some(18), 0, 3, true, false);
+            let cleared = make_row("前一节", Some(0), 1, 1, false, false);
+            let title = "第15节 散热大公";
+            let target = make_row(title, Some(if push { 15 } else { 0 }), 6, 7, false, false);
+            let mut sim = StoryChapterSim::new(
+                [(94071004, vec![free.clone()])].into(),
+                vec![false],
+                Some(94071004),
+            );
+            sim.saved.workflow.quests.last_mut().unwrap().title = title.into();
+            if push {
+                sim.saved.enable_story_push(Some(false), Some((60, 3)));
+                sim.saved.workflow.quests.last_mut().unwrap().catalog_ap = Some(15);
+            }
+            sim.pages = [vec![free], vec![cleared], vec![target]].into();
+            drive_story_chapter(&mut sim).await.unwrap();
+            assert_eq!(sim.taps, 1, "{}", sim.saved.workflow.message);
+            assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+            assert!(sim.pages.is_empty());
+            assert_eq!(sim.located_ids, [94071004]);
         }
     }
 
@@ -3859,6 +4125,42 @@ mod story_mode_tests {
         assert!(sim.saved.workflow.message.contains("匹配歧义"));
         assert_eq!(sim.saved.workflow.completed_quests, 0);
         assert_ne!(sim.saved.workflow.quests[0].observed_remaining, Some(0));
+    }
+
+    #[tokio::test]
+    async fn story_list_pauses_on_unknown_ap_after_final_phase() {
+        let title = "末节剧情";
+        let before = make_row(title, Some(0), 0, 1, false, false);
+        let mut sim = StorySim::new(vec![before], vec![false]);
+        sim.after_phase_override = Some(vec![make_row(title, None, 0, 1, false, false)]);
+        drive_story_list(&mut sim).await.unwrap();
+        assert_eq!(sim.taps, 1);
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(sim.saved.workflow.message.contains("当前 AP"));
+        assert_eq!(sim.saved.workflow.completed_quests, 0);
+        let quest = &sim.saved.workflow.quests[0];
+        assert_ne!(quest.status, super::super::ChapterClearQuestStatus::Completed);
+        assert_ne!(quest.observed_remaining, Some(0));
+    }
+
+    #[tokio::test]
+    async fn story_chapter_pauses_on_unknown_ap_after_final_phase() {
+        let title = "第3节 追求永恒者";
+        let before = make_row(title, Some(0), 0, 1, false, false);
+        let mut sim =
+            StoryChapterSim::new([(94071004, vec![before])].into(), vec![true], Some(94071004));
+        sim.after_phase_override = Some(vec![make_row(title, None, 0, 1, false, false)]);
+        super::super::story_phase::drive_story_chapter(&mut sim)
+            .await
+            .unwrap();
+        assert_eq!(sim.taps, 1);
+        assert_eq!(sim.battle_calls, 1);
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(sim.saved.workflow.message.contains("当前 AP"));
+        let quest = sim.saved.workflow.quests.last().unwrap();
+        assert_eq!(quest.quest_id, 94071004);
+        assert_ne!(quest.status, super::super::ChapterClearQuestStatus::Completed);
+        assert_ne!(quest.observed_remaining, Some(0));
     }
 
     #[tokio::test]
@@ -6239,4 +6541,69 @@ fn scheduled_dock_stop_before_battle_is_manual_but_device_changes_are_not() {
         assert!(super::runtime::finish_launch(&mut state, true).is_none());
     }
     assert!(!store.stopped_manually(&id, &scheduler));
+}
+
+#[test]
+fn story_safety_documentation_links_executable_regressions() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
+    let ledger = read("docs/bug-invariants.md");
+    let battle = read("docs/state-machines/battle-automation.md");
+    let chapter = read("docs/state-machines/chapter-navigation.md");
+    let workflow = "src-tauri/src/commands/automation/cn_chapter_clear/tests.rs";
+    let navigation = "src-tauri/src/commands/automation/cn_chapter/tests.rs";
+    for (machine, file, regression) in [
+        (&battle, "sidecar/cv-code/tests/test_cv_screen_detection.py", "test_cn_apple_slider_over_battle_requires_the_same_foreground_item"),
+        (&battle, "src-tauri/src/runner/click_firewall/network_retry_tests.rs", "apple_slider_real_cn_frames_reject_battle_quartz_and_other_fruit_at_both_sizes"),
+        (&battle, "src-tauri/src/screen/operations.rs", "apple_slider_detection_preserves_item_identity_and_rejects_missing_screen"),
+        (&chapter, workflow, "apple_stop_binding_tracks_only_the_live_battle_and_workflow"),
+        (&chapter, workflow, "unknown_ap_from_map_pauses_without_scrolling_or_completing"),
+        (&chapter, navigation, "unknown_ap_on_last_page_is_returned_before_exhaustion"),
+        (&chapter, navigation, "unknown_ap_before_a_free_quest_page_is_never_scrolled_past"),
+        (&chapter, navigation, "real_main_interlude_screen_with_empty_header_is_recognized_and_routes_dubai_and_tunguska"),
+        (&chapter, navigation, "prebattle_return_scans_the_second_page_and_requires_confirmed_close"),
+        (
+            &battle,
+            "sidecar/cv-code/tests/test_stream.py",
+            "test_confirmation_uses_live_head_after_probes_not_pinned_ocr",
+        ),
+        (
+            &battle,
+            "src-tauri/src/runner/tests/firewall.rs",
+            "speed_budget_survives_unknown_and_late_double_arrow_vetoes_the_retry",
+        ),
+        (
+            &chapter,
+            workflow,
+            "cancelled_after_verification_restores_both_apple_counts_on_restart",
+        ),
+        (
+            &chapter,
+            workflow,
+            "stalled_story_scroll_never_completes_or_relocates_a_partial_list",
+        ),
+        (
+            &chapter,
+            navigation,
+            "same_screen_coordinates_are_unique_only_within_a_map_viewport",
+        ),
+        (
+            &chapter,
+            navigation,
+            "swallowed_close_or_modal_never_confirms_map_return",
+        ),
+    ] {
+        let reference = format!("`{regression}`");
+        assert!(
+            ledger.contains(&reference) && machine.contains(&reference),
+            "{regression}"
+        );
+        let keyword = if file.ends_with(".py") { "def" } else { "fn" };
+        assert!(
+            read(file).contains(&format!("{keyword} {regression}(")),
+            "{file}: {regression}"
+        );
+    }
 }

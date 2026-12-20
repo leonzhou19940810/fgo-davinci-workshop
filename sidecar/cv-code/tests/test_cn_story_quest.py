@@ -1637,3 +1637,57 @@ def test_ooku_requires_a_unique_uncleared_room_without_direction_choice():
     view = read_cn_story_list(img, lambda *_: {"fragments": rooms})
     assert view["mapAction"]["kind"] == "blocked"
     assert "手动选择" in view["mapAction"]["label"]
+
+
+@pytest.mark.parametrize("size", [(1920, 1080), (1280, 720), (2560, 1440)])
+def test_section_15_seventh_arrow_and_next_badge_are_not_a_clear(size):
+    img = _load(INTERLUDE_CN_DATA / "mixed-list.jpg")
+    arrow = _template("arrow")
+    h, w = arrow.shape[:2]
+    gray = cv2.cvtColor(arrow, cv2.COLOR_BGR2GRAY)
+    mask = (gray > 65) & (gray < 170) & (np.ptp(arrow.astype(np.int16), axis=2) < 28)
+    for idx in range(7):
+        x = round(1355 + idx * 39.3)
+        slot = img[347:347 + h, x:x + w]
+        slot[:] = arrow
+        if idx < 6:
+            slot[mask] = (220, 175, 65)
+    fragments = [
+        _frag("NEXT", .596, .232), _frag("第15节", .623, .232),
+        _frag("散热大公", .71, .232), _frag("任务进行度", .712, .308),
+        _frag("AP 0", .613, .335, .039, .036),
+        _frag("自由关卡", .50, .752), _frag("已获取", .87, .801),
+        _frag("AP 5", .613, .855, .039, .036),
+    ]
+    view = read_cn_story_list(cv2.resize(img, size, interpolation=cv2.INTER_AREA),
+                              lambda *_: {"fragments": fragments})
+    first, last = view["rows"]
+    assert first["title"] == "第15节 散热大公"
+    assert (first["progress"], first["total"], first["cleared"]) == (6, 7, False)
+    assert not first["isFreeQuest"] and first["ap"] == 0
+    assert last["isFreeQuest"] and last["cleared"]
+
+
+@pytest.mark.parametrize("later_arrow", [True, False])
+def test_gap_after_six_arrows_does_not_invent_a_clear_or_count_neighbour(later_arrow):
+    from mash_cv.cn_story_quest import _read_progress_strip
+
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    arrow = _template("arrow")
+    h, w = arrow.shape[:2]
+    filled = arrow.copy()
+    gray = cv2.cvtColor(arrow, cv2.COLOR_BGR2GRAY)
+    mask = (gray > 65) & (gray < 170) & (np.ptp(arrow.astype(np.int16), axis=2) < 28)
+    filled[mask] = (220, 175, 65)
+    for idx in range(6):
+        x = round(1355 + idx * 39.3)
+        img[347:347+h, x:x+w] = filled
+    start = round(1355 + 6 * 39.3)
+    cv2.circle(img, (start + w//2, 347 + h//2), 9, (220, 170, 75), 3)
+    x = round(1355 + 7 * 39.3)
+    if later_arrow:
+        img[347:347+h, x:x+w] = arrow
+    else:
+        cv2.rectangle(img, (x, 347), (x+w, 347+h), (220, 170, 75), 3)
+    progress, total, _ = _read_progress_strip(img, 1355, 347)
+    assert (progress, total) == ((None, None) if later_arrow else (6, 6))

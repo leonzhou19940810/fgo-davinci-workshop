@@ -177,7 +177,10 @@ fn has_structured_display_record(output: &str) -> bool {
             .strip_prefix("DisplayDeviceInfo{")
             .and_then(|rest| rest.strip_suffix('}'))
             .is_some_and(|inner| !inner.trim().is_empty());
-        logical_header || display_id_field || device_info_record
+        logical_header
+            || display_id_field
+            || device_info_record
+            || logical_display_id(line).is_some()
     })
 }
 
@@ -873,16 +876,22 @@ exit 0"#;
                 )
             }
         };
-        let (package, window) = super::running_game_package(|args| {
+        let target = super::running_game_evidence(|args| {
             let mut scoped = vec!["-s", serial, "shell"];
             scoped.extend_from_slice(args);
             run(adb_path, &scoped)
         })?;
-        let id = super::game_display_id(
+        let package = &target.package;
+        let id = super::resolve_game_screen(
             displays,
-            &package,
-            window,
-            sdk_display(&instance, &package)?,
+            &target,
+            || {
+                run(
+                    adb_path,
+                    &["-s", serial, "shell", "dumpsys", "activity", "activities"],
+                )
+            },
+            || sdk_display(&instance, package),
             || run_display_dump(adb_path, serial),
         )?;
         eprintln!(
@@ -958,17 +967,162 @@ fn resolve_for_displays(
 }
 
 #[cfg(any(windows, test))]
+fn logical_display_id(line: &str) -> Option<u32> {
+    // Match only logical records. In particular, local: IDs and
+    // DisplayDeviceInfo records must never participate in scrcpy selection.
+    if let Some(header) = line
+        .strip_prefix("Display ")
+        .and_then(|v| v.strip_suffix(':'))
+    {
+        return header.strip_prefix('#').unwrap_or(header).parse().ok();
+    }
+    if let Some(field) = line.strip_prefix("mDisplayId=") {
+        return field.split_whitespace().next()?.parse().ok();
+    }
+    let info = line.strip_prefix("mBaseDisplayInfo=DisplayInfo{")?;
+    info.split(", ")
+        .find_map(|part| part.strip_prefix("displayId ")?.parse().ok())
+}
+
+#[cfg(any(windows, test))]
 fn logical_display_ids(output: &str) -> BTreeSet<u32> {
     output
         .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            line.strip_prefix("Display ")
-                .and_then(|rest| rest.strip_suffix(':'))
-                .or_else(|| line.strip_prefix("mDisplayId="))
-                .and_then(|id| id.parse().ok())
-        })
+        .map(str::trim)
+        .filter_map(logical_display_id)
         .collect()
+}
+
+#[cfg(any(windows, test))]
+struct GameEvidence {
+    package: String,
+    window: Option<u32>,
+    user: Option<u32>,
+    other_windows: BTreeSet<u32>,
+}
+
+#[cfg(any(windows, test))]
+fn resolve_game_screen(
+    displays: &str,
+    target: &GameEvidence,
+    mut activities: impl FnMut() -> Result<String, String>,
+    sdk: impl FnOnce() -> Result<i32, String>,
+    refresh: impl FnOnce() -> Result<String, String>,
+) -> Result<u32, String> {
+    let package = &target.package;
+    if let Some(id) = target
+        .window
+        .filter(|id| !target.other_windows.contains(id))
+    {
+        return game_display_id(displays, package, Some(id), -1, refresh);
+    }
+    // Retry missing/unsupported activity data once. A different live
+    // application on the proposed display cannot be overruled by the SDK.
+    let mut failure = None;
+    let mut occupied = target.other_windows.clone();
+    for _ in 0..2 {
+        let dump = match activities() {
+            Ok(text) => text,
+            Err(error) => {
+                failure = Some(format!("无法查询 MuMu 活动窗口（{error}）"));
+                continue;
+            }
+        };
+        if !dump.lines().any(|line| {
+            line.trim().starts_with("Display #")
+                && line.trim().ends_with(" (activities from top to bottom):")
+        }) || !dump
+            .lines()
+            .any(|line| line.trim() == "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)")
+        {
+            failure = Some("无法识别 MuMu 活动窗口记录".to_owned());
+            continue;
+        }
+        failure = None;
+        if let Some(id) = resumed_game_display(&dump, package, target.user, &mut occupied)? {
+            if !occupied.contains(&id) {
+                return game_display_id(displays, package, Some(id), -1, refresh);
+            }
+            failure = Some("MuMu 游戏活动与当前窗口冲突".to_owned());
+        }
+    }
+    if let Some(reason) = failure {
+        if !occupied.is_empty() || target.user.is_some_and(|user| user != 0) {
+            return Err(format!("{reason}，请切到目标游戏后重试"));
+        }
+        // An auxiliary query failure alone does not invalidate an
+        // independently verified secondary SDK display.
+        let id = sdk()?;
+        if id <= 0 {
+            return Err(format!("{reason}，无法确认 FGO 显示屏"));
+        }
+        return game_display_id(displays, package, None, id, refresh);
+    }
+    if target.user.is_some_and(|user| user != 0) {
+        return Err("无法确认当前 Android 用户的 FGO 显示屏".into());
+    }
+    let id = sdk()?;
+    if id <= 0 || occupied.contains(&(id as u32)) {
+        return Err("MuMu 未确认 FGO 所属显示屏，请切到目标游戏后重试".into());
+    }
+    game_display_id(displays, package, None, id, refresh)
+}
+
+#[cfg(any(windows, test))]
+fn resumed_game_display(
+    output: &str,
+    package: &str,
+    expected_user: Option<u32>,
+    occupied: &mut BTreeSet<u32>,
+) -> Result<Option<u32>, String> {
+    let mut display = None;
+    let mut active = false;
+    let mut summary = false;
+    let mut games = BTreeSet::new();
+    for line in output.lines().map(str::trim) {
+        if line.starts_with("ACTIVITY MANAGER ") {
+            active = line == "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)";
+            display = None;
+            summary = false;
+        } else if active && line.starts_with("Display #") {
+            display = line
+                .strip_prefix("Display #")
+                .and_then(|s| s.strip_suffix(" (activities from top to bottom):"))
+                .and_then(|s| s.parse::<u32>().ok());
+            summary = false;
+        } else if line == "Resumed activities in task display areas (from top to bottom):" {
+            summary = true;
+        } else if let (Some(id), true, Some(record)) = (
+            display,
+            summary,
+            line.strip_prefix("Resumed: ActivityRecord{"),
+        ) {
+            let mut fields = record.split_whitespace();
+            fields.next();
+            let user = fields
+                .next()
+                .and_then(|s| s.strip_prefix('u')?.parse::<u32>().ok());
+            if let Some((name, _)) = fields.next().and_then(|s| s.split_once('/')) {
+                if is_game_package(name) {
+                    games.insert((id, user, name));
+                } else {
+                    occupied.insert(id);
+                }
+            }
+        }
+    }
+    match games.len() {
+        0 => Ok(None),
+        1 if games.first().is_some_and(|(_, user, name)| {
+            *name == package
+                && user.is_some()
+                && (expected_user.is_none() || *user == expected_user)
+        }) =>
+        {
+            Ok(games.first().map(|(id, _, _)| *id))
+        }
+        _ => Err("MuMu 当前活动中的 FGO 实例与窗口不一致，请切到目标游戏后重试".into()),
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -997,7 +1151,7 @@ fn game_display_id(
     }
     u32::try_from(sdk)
         .ok()
-        .filter(|id| live.contains(id))
+        .filter(|id| *id != 0 && live.contains(id))
         .ok_or_else(|| format!("MuMu 找不到 FGO 的显示屏（{package}），请确认游戏正在运行"))
 }
 
@@ -1020,9 +1174,9 @@ fn is_game_package(name: &str) -> bool {
 }
 
 #[cfg(any(windows, test))]
-fn running_game_package(
+fn running_game_evidence(
     mut query: impl FnMut(&[&str]) -> Result<String, String>,
-) -> Result<(String, Option<u32>), String> {
+) -> Result<GameEvidence, String> {
     let packages = query(&["pm", "list", "packages"]);
     let mut error = packages.as_ref().err().cloned();
     let mut processes = BTreeSet::new();
@@ -1085,12 +1239,15 @@ fn running_game_package(
         }
     }
 
+    let process_user = users.first().copied();
     let mut running: BTreeSet<_> = processes.iter().map(|(name, _)| name.clone()).collect();
     let mut windows = query(&["dumpsys", "window", "displays"])
         .map(|dump| game_windows(&dump))
         .unwrap_or_default();
     let mut game_has_focus = BTreeMap::new();
+    let mut other_windows = BTreeSet::new();
     let mut record_instances = |snapshot: &GameWindows| {
+        other_windows.extend(snapshot.other_windows.iter().copied());
         running.extend(snapshot.games.iter().map(|game| game.package.clone()));
         users.extend(snapshot.users.iter().copied());
         // A full dump may supply the top ID but omit a previous explicit veto.
@@ -1114,10 +1271,12 @@ fn running_game_package(
         return Err(error.unwrap_or_else(|| "请先启动 FGO".into()));
     }
     if !competing {
-        return Ok((
-            running.pop_first().unwrap(),
-            windows.games.first().and_then(|game| game.display),
-        ));
+        return Ok(GameEvidence {
+            package: running.pop_first().unwrap(),
+            window: windows.games.first().and_then(|game| game.display),
+            user: process_user.or_else(|| users.first().copied()),
+            other_windows,
+        });
     }
     if let Some(top) = windows
         .top
@@ -1128,7 +1287,12 @@ fn running_game_package(
             .iter()
             .filter(|game| game.display == Some(top));
         if let (Some(game), None) = (focused.next(), focused.next()) {
-            return Ok((game.package.clone(), Some(top)));
+            return Ok(GameEvidence {
+                package: game.package.clone(),
+                window: Some(top),
+                user: game.user,
+                other_windows,
+            });
         }
     }
     Err("检测到多个运行中的 FGO，无法确定前台目标，请切到要使用的游戏后重试".into())
@@ -1145,6 +1309,7 @@ struct GameWindow {
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct GameWindows {
+    other_windows: BTreeSet<u32>,
     top: Option<u32>,
     games: BTreeSet<GameWindow>,
     users: BTreeSet<u32>,
@@ -1232,6 +1397,9 @@ fn game_windows(output: &str) -> GameWindows {
         focus.entry(id).or_insert(names);
     }
     for (id, names) in focus {
+        if names.iter().any(|(name, _)| !is_game_package(name)) {
+            result.other_windows.extend(id);
+        }
         result.games.extend(
             names
                 .into_iter()

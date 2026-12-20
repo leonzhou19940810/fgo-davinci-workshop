@@ -403,7 +403,7 @@ pub(crate) fn capture_frame_with_size_mode(
     require_newer: bool,
 ) -> Result<(u32, u32), String> {
     cancel.check()?;
-    if cv.stream_size().is_some() {
+    if cv.stream_matches_device(device.serial(), device.display_id()) {
         let wait = if require_newer {
             FRESH_STREAM_CAPTURE_WAIT_SECS
         } else {

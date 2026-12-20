@@ -69,9 +69,20 @@ pub(crate) fn handle_event(app: &tauri::AppHandle, event: &RunEvent) {
     }
 }
 
+pub(crate) fn begin_profile_close(
+    coordinator: &DeviceOperationCoordinator,
+    chapters: &automation::ChapterClearWorkflowStore,
+    battle: &Mutex<crate::runner::RunnerHandle>,
+) -> bool {
+    // Signal synchronously. Scheduler cleanup can block on the journal
+    // while an apple confirmation is still deciding whether to dispatch.
+    automation::signal_profile_stop(chapters, battle);
+    coordinator.begin_close()
+}
+
 fn request(app: crate::ProfileApp) {
     let coordinator = app.state::<DeviceOperationCoordinator>();
-    if coordinator.begin_close() {
+    if begin_profile_close(&coordinator, &app.state(), &app.state()) {
         app.state::<Mutex<AdbDeviceSettings>>()
             .lock_or_recover()
             .set_selection_closing(true);
@@ -145,4 +156,24 @@ fn request(app: crate::ProfileApp) {
             .await;
         });
     }
+}
+
+#[test]
+fn profile_close_cancels_the_published_runner_before_story_binding() {
+    use crate::runner::{BattleRunHandle, RunnerHandle, RunnerState};
+    use std::sync::{atomic::Ordering, Arc};
+
+    let run = Arc::new(BattleRunHandle::new(
+        uuid::Uuid::new_v4(),
+        RunnerState::Running,
+        Some(1),
+    ));
+    let mut battle = RunnerHandle::new_idle();
+    battle.replace_current(run.clone(), false);
+    assert!(begin_profile_close(
+        &DeviceOperationCoordinator::default(),
+        &automation::ChapterClearWorkflowStore::default(),
+        &Mutex::new(battle),
+    ));
+    assert!(run.cancel.load(Ordering::Acquire));
 }

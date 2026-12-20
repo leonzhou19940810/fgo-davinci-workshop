@@ -378,44 +378,102 @@ impl Runner {
         true
     }
 
-    fn ensure_battle_speed_level_two(&mut self) -> AutomationResult<bool> {
-        let mut switch_requested = false;
-        let started = self.clock.now();
+    pub(in crate::runner) fn ensure_battle_speed_level_two(&mut self) -> AutomationResult<bool> {
+        const COOLDOWN: Duration = Duration::from_millis(1200);
+        const MAX_TAPS: u32 = 3;
+        let now = self.clock.now();
+        let turn = (
+            self.battle.current_scene_index,
+            self.battle.current_turn_index,
+        );
+        let mut check = self
+            .battle
+            .speed_check
+            .filter(|check| check.turn == turn)
+            .unwrap_or(SpeedCheck {
+                turn,
+                started: now,
+                next_tap: now,
+                attempts: 0,
+            });
+        self.battle.speed_check = Some(check);
+        let started = check.started;
+        let deadline = started + self.battle_input_budget();
+        let mut after = None;
+        let mut unknown_since = None;
         loop {
             if self.is_cancelled() || self.attack_read_expired(started, "检测战斗速度") {
                 return Ok(false);
             }
-            let speed_two = match self
-                .observations()
-                .element(ATTACK_SCREEN, ATTACK_SCREEN_SPEED_2_ELEMENT)
-                .recoverable()?
-            {
-                Ok(matched) => matched.found,
+            let sample = match self.observations().speed_frame(after).recoverable()? {
+                Ok(sample) => sample,
                 Err(err) => {
                     self.fail_action("Attack", "检测战斗速度", err.to_string());
                     return Ok(false);
                 }
             };
-            if speed_two {
-                return Ok(true);
+            if self.is_cancelled() || self.attack_read_expired(started, "检测战斗速度") {
+                return Ok(false);
             }
-            let speed_one = match self
-                .observations()
-                .element(ATTACK_SCREEN, ATTACK_SCREEN_SPEED_1_ELEMENT)
-                .recoverable()?
-            {
-                Ok(matched) => matched.found,
-                Err(err) => {
-                    self.fail_action("Attack", "检测战斗速度", err.to_string());
-                    return Ok(false);
+            let now = self.clock.now();
+            if let Some((id, screen, two, one)) = sample {
+                after = Some(id);
+                match screen {
+                    Screen::Unknown => {
+                        unknown_since.get_or_insert(now);
+                    }
+                    Screen::Attack if two => return Ok(true),
+                    Screen::Attack => {
+                        unknown_since = None;
+                        if now >= started + COOLDOWN * MAX_TAPS && now >= check.next_tap {
+                            self.emit_warn("Attack", "未能确认二倍速，按当前速度继续选卡。");
+                            return Ok(true);
+                        }
+                        if one && check.attempts < MAX_TAPS && now >= check.next_tap {
+                            if self.resume_pending() {
+                                return Err(checkpoint::UNPROVEN.into());
+                            }
+                            let mut live = None;
+                            let clock = &self.clock;
+                            let sent = self.touch.retry_tap_if(
+                                self.io.port(),
+                                &self.cancel,
+                                ATTACK_SCREEN_SPEED_BUTTON,
+                                |port| {
+                                    live = port.speed_frame(None)?;
+                                    Ok(clock.now() < deadline
+                                        && matches!(live, Some((_, Screen::Attack, false, true))))
+                                },
+                            )?;
+                            if self.is_cancelled()
+                                || self.attack_read_expired(started, "检测战斗速度")
+                            {
+                                return Ok(false);
+                            }
+                            if let Some((id, current, two, _)) = live {
+                                after = Some(id);
+                                match current {
+                                    Screen::Attack if two => return Ok(true),
+                                    Screen::Attack => {}
+                                    Screen::Unknown => {
+                                        unknown_since = Some(self.clock.now());
+                                    }
+                                    _ => return Ok(false),
+                                }
+                            }
+                            if sent {
+                                check.attempts += 1;
+                                check.next_tap = self.clock.now() + COOLDOWN;
+                                self.battle.speed_check = Some(check);
+                                self.emit("Attack", "检测到战斗速度为一级，现在切换为二级。");
+                            }
+                        }
+                    }
+                    _ => return Ok(false),
                 }
-            };
-            if speed_one && !switch_requested {
-                self.emit("Attack", "检测到战斗速度为一级，现在切换为二级。");
-                if !self.tap_at("Attack", ATTACK_SCREEN_SPEED_BUTTON) {
-                    return Ok(false);
-                }
-                switch_requested = true;
+            }
+            if unknown_since.is_some_and(|since| now >= since + Duration::from_millis(600)) {
+                return Ok(false);
             }
             battle_step!(
                 self,

@@ -28,6 +28,15 @@ impl TouchBackend for Counter {
 }
 
 enum DialogFrame {
+    Speed {
+        taps: Arc<AtomicUsize>,
+        after_tap: Screen,
+        succeeds_on: Option<usize>,
+        icon_visible: bool,
+        visible_screen: Option<Arc<std::sync::atomic::AtomicBool>>,
+        late_two: bool,
+        ocr_calls: usize,
+    },
     Words(&'static str),
     Animation(Screen, std::vec::IntoIter<&'static str>),
     Rechecks(
@@ -47,6 +56,18 @@ use DialogFrame::{Animation, LiveWords, Words};
 impl ObservationPort for DialogFrame {
     fn ocr(&mut self, area: NormRect) -> Reading<OcrRegionResult> {
         let text = match *self {
+            Self::Speed {
+                ref mut ocr_calls,
+                late_two,
+                ref mut succeeds_on,
+                ..
+            } => {
+                *ocr_calls += 1;
+                if late_two && *ocr_calls == 2 {
+                    *succeeds_on = Some(1);
+                }
+                ""
+            }
             Words(text) | LiveWords(text, _) => text,
             Animation(_, ref mut frames) | DialogFrame::Rechecks(_, ref mut frames) => {
                 frames.next().expect("unexpected OCR after veto")
@@ -87,6 +108,22 @@ impl ObservationPort for DialogFrame {
     }
     fn screen(&mut self) -> Reading<Screen> {
         match self {
+            Self::Speed {
+                taps,
+                after_tap,
+                visible_screen,
+                ..
+            } => Ok(
+                if visible_screen
+                    .as_ref()
+                    .is_some_and(|visible| visible.load(Ordering::Relaxed))
+                    || taps.load(Ordering::Relaxed) == 0
+                {
+                    Screen::Attack
+                } else {
+                    *after_tap
+                },
+            ),
             Words(_) => Ok(Screen::Unknown),
             Animation(screen, _) | DialogFrame::Repeating { screen, .. } => Ok(*screen),
             DialogFrame::Rechecks(screens, _) => Ok(screens.next().expect("unexpected recheck")),
@@ -101,6 +138,16 @@ impl ObservationPort for DialogFrame {
     }
     fn element(&mut self, screen: &str, name: &str) -> Reading<ElementMatch> {
         let found = match (screen, name) {
+            (ATTACK_SCREEN, ATTACK_SCREEN_SPEED_1_ELEMENT) => matches!(
+                self,
+                Self::Speed {
+                    icon_visible: true,
+                    ..
+                }
+            ),
+            (ATTACK_SCREEN, ATTACK_SCREEN_SPEED_2_ELEMENT) => {
+                matches!(self, Self::Speed { taps, succeeds_on: Some(n), .. } if taps.load(Ordering::Relaxed) >= *n)
+            }
             (BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT) => matches!(self, LiveWords(..)),
             ("InterludeCompletion", "reward_continue" | "reward_title") => true,
             _ => panic!("unexpected element {screen}/{name}"),
@@ -1316,4 +1363,121 @@ fn submitted_story_apple_does_not_retry_or_release_quota_after_six_seconds_of_un
     );
     assert_eq!(count.load(Ordering::Relaxed), 0);
     assert_eq!(run.progress.lock().unwrap().ap_recovery_usage.gold, 1);
+}
+
+#[test]
+fn speed_check_yields_to_results_retries_lost_taps_and_bounds_live_misses() {
+    use crate::sync_util::MutexExt;
+    for (screen, succeeds_on, visible, expected_taps, proceed) in [
+        (Screen::BattleResultBond, None, true, 1, false),
+        (Screen::Battle, None, true, 1, false),
+        (Screen::APRecovery, None, true, 1, false),
+        (Screen::Unknown, None, true, 1, false),
+        (Screen::Attack, Some(2), true, 2, true),
+        (Screen::Attack, None, true, 3, true),
+        (Screen::Attack, None, false, 0, true),
+    ] {
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let taps = Arc::new(AtomicUsize::new(0));
+        let mut runner = Runner::offline(
+            serde_json::from_value(minimal_run_config_json()).unwrap(),
+            vec![],
+            &run,
+            Arc::new(clock::VirtualClock::default()),
+            Box::new(DialogFrame::Speed {
+                taps: taps.clone(),
+                after_tap: screen,
+                succeeds_on,
+                icon_visible: visible,
+                visible_screen: None,
+                late_two: false,
+                ocr_calls: 0,
+            }),
+            Box::new(Counter(taps.clone())),
+        );
+        runner.transition_battle_flow(BattleFlowEvent::AttackScreenDetected);
+        let start = runner.clock.now();
+        if proceed {
+            assert!(runner.ensure_battle_speed_level_two().unwrap());
+        } else {
+            runner.handle_attack().unwrap();
+            assert!(!runner.battle.awaiting_attack_resolution());
+            let event = if screen == Screen::Battle {
+                BattleFlowEvent::BattleActionable
+            } else {
+                BattleFlowEvent::BattleResultObserved
+            };
+            assert!(runner.battle.transition(event).accepted);
+        }
+        assert_eq!(*run.state.lock_or_recover(), RunnerState::Running);
+        assert_eq!(taps.load(Ordering::Relaxed), expected_taps);
+        let elapsed = runner.clock.elapsed(start);
+        assert!(elapsed < Duration::from_secs(5));
+        if expected_taps >= 2 {
+            assert!(elapsed >= Duration::from_millis(1200));
+        }
+        if succeeds_on.is_some() {
+            assert!(elapsed < Duration::from_millis(2400));
+        }
+    }
+}
+
+#[test]
+fn speed_budget_survives_unknown_and_late_double_arrow_vetoes_the_retry() {
+    for late_two in [false, true] {
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let taps = Arc::new(AtomicUsize::new(0));
+        let visible = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut runner = Runner::offline(
+            serde_json::from_value(minimal_run_config_json()).unwrap(),
+            vec![],
+            &run,
+            Arc::new(clock::VirtualClock::default()),
+            Box::new(DialogFrame::Speed {
+                taps: taps.clone(),
+                after_tap: Screen::Unknown,
+                succeeds_on: None,
+                icon_visible: true,
+                visible_screen: Some(visible.clone()),
+                late_two,
+                ocr_calls: 0,
+            }),
+            Box::new(Counter(taps.clone())),
+        );
+        runner.touch.observe(Screen::Attack);
+        runner.transition_battle_flow(BattleFlowEvent::AttackScreenDetected);
+        let start = runner.clock.now();
+        assert!(!runner.ensure_battle_speed_level_two().unwrap());
+        assert_eq!(taps.load(Ordering::Relaxed), 1);
+        assert!(runner.clock.elapsed(start) < Duration::from_millis(1200));
+        visible.store(true, Ordering::Relaxed);
+        runner.transition_battle_flow(BattleFlowEvent::AttackScreenDetected);
+        assert!(runner.ensure_battle_speed_level_two().unwrap());
+        assert_eq!(taps.load(Ordering::Relaxed), if late_two { 1 } else { 3 });
+        assert!(runner.clock.elapsed(start) >= Duration::from_millis(1200));
+        assert!(
+            runner.clock.elapsed(start) < Duration::from_millis(if late_two { 1500 } else { 4000 })
+        );
+        if !late_two {
+            for _ in 0..4 {
+                visible.store(false, Ordering::Relaxed);
+                assert!(!runner.ensure_battle_speed_level_two().unwrap());
+                visible.store(true, Ordering::Relaxed);
+                runner.transition_battle_flow(BattleFlowEvent::AttackScreenDetected);
+                assert!(runner.ensure_battle_speed_level_two().unwrap());
+            }
+            assert_eq!(taps.load(Ordering::Relaxed), 3);
+            runner.transition_battle_flow(BattleFlowEvent::BattleActionable);
+            runner.transition_battle_flow(BattleFlowEvent::AttackScreenDetected);
+            assert!(runner.ensure_battle_speed_level_two().unwrap());
+            assert_eq!(taps.load(Ordering::Relaxed), 3);
+            runner.battle.current_turn_index += 1;
+            assert!(runner.ensure_battle_speed_level_two().unwrap());
+            assert_eq!(taps.load(Ordering::Relaxed), 6);
+        }
+        runner.transition_battle_flow(BattleFlowEvent::AttackCardsSubmitted {
+            at: runner.clock.now(),
+        });
+        assert!(runner.battle.speed_check.is_none());
+    }
 }

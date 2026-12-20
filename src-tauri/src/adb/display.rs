@@ -211,6 +211,19 @@ fn parse_physical_display_id(output: &str, logical_id: u32) -> Option<u64> {
             .strip_prefix("Display ")
             .and_then(|line| line.strip_suffix(':'))
         {
+            current = id.strip_prefix('#').unwrap_or(id).parse::<u32>().ok();
+        } else if let Some(value) = line.strip_prefix("mDisplayId=") {
+            current = value
+                .split_whitespace()
+                .next()
+                .and_then(|id| id.parse().ok());
+        } else if let Some(id) =
+            line.strip_prefix("mBaseDisplayInfo=DisplayInfo{")
+                .and_then(|info| {
+                    info.split(", ")
+                        .find_map(|part| part.strip_prefix("displayId "))
+                })
+        {
             current = id.parse::<u32>().ok();
         }
         if current != Some(logical_id) {
@@ -232,7 +245,7 @@ fn parse_physical_display_id(output: &str, logical_id: u32) -> Option<u64> {
     None
 }
 
-pub(super) fn input_command(display_id: u32) -> String {
+pub(crate) fn input_command(display_id: u32) -> String {
     if display_id == 0 {
         "input".into()
     } else {
@@ -327,6 +340,24 @@ esac
         assert_eq!(
             std::fs::read_to_string(path.with_extension("calls")).unwrap(),
             calls
+        );
+    }
+
+    #[test]
+    fn android_15_logical_display_boundaries_never_borrow_the_launcher_screenshot() {
+        let dump = "Display #0:\n mPrimaryDisplayDevice=launcher(local:123)\n\
+            Display #2:\n mPrimaryDisplayDevice=game(local:456)\n\
+            mDisplayId=3 (organized)\n mPrimaryDisplayDevice=other(local:789)\n\
+            mBaseDisplayInfo=DisplayInfo{\"screen\", displayId 4, uniqueId \"local:111\", app 1920 x 1080}";
+        for (logical, physical) in [(0, 123), (2, 456), (3, 789), (4, 111)] {
+            assert_eq!(parse_physical_display_id(dump, logical), Some(physical));
+        }
+        assert_eq!(
+            parse_physical_display_id(
+                "Display 2:\n Display #0:\n mPrimaryDisplayDevice=launcher(local:123)",
+                2
+            ),
+            None
         );
     }
 

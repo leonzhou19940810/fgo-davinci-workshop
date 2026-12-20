@@ -1066,6 +1066,44 @@ def _freeze_stream_frame(cmd: dict) -> dict:
     return {"ok": True, "streamAlive": True, **meta}
 
 
+def _verify_confirmation(cmd: dict) -> dict:
+    # A pinned OCR image is not evidence that the decoder is still alive.
+    # Never block publication while running template matching or luma probes.
+    source = stream
+    veto = {"ok": False, "error": "stale confirmation"}
+    after = cmd["afterFrameId"]
+    regions, baseline = cmd["regions"], cmd["baseline"]
+    expected = cmd["screen"]
+    if (source is None or after <= 0 or expected not in ("APRecovery", "Unknown")
+            or not regions or len(regions) != len(baseline)):
+        return veto
+    head = source.live_frame_id()
+    if head is None or head < after:
+        return veto
+    if head == after:
+        return {"ok": True, "frameId": head}
+    for _ in range(3):
+        image, meta = source.get_latest_snapshot()
+        if image is None or not meta or meta["frameId"] < head:
+            return veto
+        for region, original in zip(regions, baseline):
+            reading = _read_region_luma(image, region)
+            if (not reading.get("ok") or not 0 <= original <= 255
+                    or not 0 <= reading["meanLuma"] <= 255
+                    or abs(reading["meanLuma"] - original) > 0.25):
+                return veto
+        detected = _detect_screen(image, cmd.get("screenNames"))
+        if (detected.get("error") or detected.get("screen") != expected
+                or detected.get("apSliderTemplate") != cmd.get("apSliderTemplate")):
+            return veto
+        head = source.live_frame_id()
+        if stream is not source or head is None or head < meta["frameId"]:
+            return veto
+        if head == meta["frameId"]:
+            return {"ok": True, "frameId": head}
+    return veto
+
+
 def _load_frame(cmd: dict) -> tuple[Optional[np.ndarray], Optional[str]]:
     image_path = cmd.get("imagePath")
     if image_path:
@@ -1681,6 +1719,7 @@ def _dispatch_command_inner(action: Optional[str], cmd: dict) -> dict:
         "set_digit_recognition_mode": lambda c: _set_digit_recognition_mode(str(c.get("mode", ""))),
         "set_sequence_recognition_mode": lambda c: _set_sequence_recognition_mode(str(c.get("mode", ""))),
         "freeze_stream_frame": _freeze_stream_frame,
+        "verify_confirmation": _verify_confirmation,
         "clear_frozen_frame": lambda c: _clear_frozen_frame(),
         "start_stream": _start_stream,
         "scrcpy_touch": _scrcpy_touch,

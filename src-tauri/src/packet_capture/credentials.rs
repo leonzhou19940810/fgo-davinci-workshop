@@ -94,10 +94,19 @@ pub(super) fn authorize_automatically(
         &mut |adb_path, serial, cancellation, progress| {
             let connect = || ClipboardReader::start(adb_path, jar_path, serial, cancellation);
             let mut clipboard = connect().map_err(CopyTokenError::Other)?;
-            super::api_setup::copy_sync_token(adb_path, serial, cancellation, progress)?;
+            let display_id =
+                super::api_setup::copy_sync_token(adb_path, serial, cancellation, progress)?;
             let started = Instant::now();
             let mut next_pull = started + Duration::from_millis(300);
-            let focused = || reqable_focused(adb_path, serial);
+            let focused = || {
+                let current = reqable_input_display(&mut |cmd| {
+                    run_adb(adb_path, &["-s", serial, "shell", cmd])
+                })?;
+                if current != display_id {
+                    return Err("Reqable 前台显示屏已变化".into());
+                }
+                Ok(true)
+            };
             loop {
                 cancellation.check().map_err(CopyTokenError::Other)?;
                 if started.elapsed() > Duration::from_secs(30) {
@@ -294,35 +303,45 @@ fn authorize_interactive(
     }
     let started = Instant::now();
     let mut next_pull = started + Duration::from_secs(1);
-    let focused = || reqable_focused(adb_path, serial);
     let mut previous_auto = None;
     loop {
         cancellation.check()?;
         if started.elapsed() >= Duration::from_secs(120) {
             return Err("等待 API key 超时，请重新开始并复制或手动输入 API key".into());
         }
-        let mut text = session.take_key();
+        let mut text = session.claim_for_validation(None)?;
         if text.is_none() {
             if let Some(reader) = clipboard.as_mut() {
                 if !pull_due(&mut next_pull, Instant::now()) {
                     cancellation.wait(Duration::from_millis(100));
                     continue;
                 }
-                match reader.pull_current_text(focused, cancellation, connect) {
-                    Ok(Some(value))
-                        if candidate(&value).is_some()
-                            && retry_auto_key(&previous_auto, &value, Instant::now()) =>
-                    {
-                        previous_auto = Some((value.clone(), Instant::now()));
-                        text = Some(value);
-                    }
-                    Ok(_) => {}
+                let mut not_foreground = false;
+                let reply = reader.pull_current_text(
+                    || {
+                        let focused = reqable_focused(adb_path, serial)?;
+                        not_foreground |= !focused;
+                        Ok(focused)
+                    },
+                    cancellation,
+                    connect,
+                );
+                let automatic = match reply {
+                    Ok(value) => clipboard_candidate(
+                        &session,
+                        value,
+                        not_foreground,
+                        &mut previous_auto,
+                        Instant::now(),
+                    ),
                     Err(error) => {
                         cancellation.check()?;
                         session.feedback(&format!("{error}，请手动输入 Reqable API key"));
                         clipboard = None;
+                        None
                     }
-                }
+                };
+                text = session.claim_for_validation(automatic)?;
             } else {
                 cancellation.wait(Duration::from_millis(100));
             }
@@ -333,7 +352,6 @@ fn authorize_interactive(
         let Some(key) = candidate(&text) else {
             continue;
         };
-        session.verifying();
         let result = validate_saved_key(
             &mut |timeout| validate_with_timeout(port, key, timeout),
             &mut || cancellation.wait(Duration::from_millis(250)),
@@ -357,6 +375,32 @@ fn authorize_interactive(
             }
         }
     }
+}
+
+fn clipboard_candidate(
+    session: &manual::AuthorizationSession,
+    value: Option<String>,
+    not_foreground: bool,
+    previous: &mut Option<(String, Instant)>,
+    now: Instant,
+) -> Option<String> {
+    if not_foreground {
+        session.feedback("Reqable 不在前台，请切到 Reqable 后复制或手动输入 API key");
+        return None;
+    }
+    let text = value?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    if candidate(&text).is_none() {
+        session.feedback("复制内容格式无效，请复制 Reqable 访问令牌或手动输入 API key");
+        return None;
+    }
+    if !retry_auto_key(previous, &text, now) {
+        return None;
+    }
+    *previous = Some((text.clone(), now));
+    Some(text)
 }
 
 pub(super) fn probe_access(port: u16, cancellation: &OperationCancellation) -> Result<(), String> {
@@ -410,20 +454,76 @@ fn check_reqable_focus(
     Err("无法读取模拟器的前台窗口信息，请保持 Reqable 打开后重试".into())
 }
 
+pub(super) fn reqable_input_display(
+    shell: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<u32, String> {
+    for command in ["dumpsys window displays", "dumpsys window"] {
+        let Ok(window) = shell(command) else { continue };
+        match reqable_focus(&window) {
+            Some((true, Some(id))) => return Ok(id),
+            Some((false, _)) => return Err("Reqable 不在前台，已停止自动配置".into()),
+            _ => {}
+        }
+    }
+    Err("无法确认 Reqable 顶层显示屏，请手动输入 API key".into())
+}
+
 fn reqable_has_focus(window: &[u8]) -> Option<bool> {
+    reqable_focus(window).map(|(focused, _)| focused)
+}
+
+fn reqable_focus(window: &[u8]) -> Option<(bool, Option<u32>)> {
     let dump = String::from_utf8_lossy(window);
-    let mut focus = dump
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("mCurrentFocus="))
-        .filter(|line| !line.trim().is_empty())
+    // Each keep-alive tab has mCurrentFocus. Only the top logical display
+    // owns keyboard focus. Never infer it from the presence of a Reqable tab.
+    let mut top = None;
+    let mut display = None;
+    let mut focus = Vec::new();
+    let mut displays = std::collections::BTreeSet::new();
+    let current = dump
+        .rsplit_once("WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)")
+        .map_or(dump.as_ref(), |(_, tail)| tail);
+    for line in current.lines().map(str::trim) {
+        if let Some(value) = line.strip_prefix("mTopFocusedDisplayId=") {
+            let Ok(id) = value.trim().parse::<u32>() else {
+                return Some((false, None));
+            };
+            if top.replace(id).is_some_and(|prior| prior != id) {
+                return Some((false, None));
+            }
+        } else if let Some(value) = line
+            .strip_prefix("Display: mDisplayId=")
+            .or_else(|| line.strip_prefix("Display #"))
+            .or_else(|| line.strip_prefix("mDisplayId="))
+        {
+            display = value
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.trim_end_matches(':').parse::<u32>().ok());
+            displays.extend(display);
+        } else if let Some(value) = line
+            .strip_prefix("mCurrentFocus=")
+            .filter(|s| !s.trim().is_empty())
+        {
+            let reqable = value.split_whitespace().any(|part| {
+                part.starts_with("com.reqable.android/")
+                    || part.trim_end_matches('}') == "com.reqable.android"
+            });
+            focus.push((display, reqable));
+        }
+    }
+    if top.is_none() && displays.len() > 1 {
+        return None;
+    }
+    if top.is_some() && focus.iter().any(|(id, _)| id.is_none()) {
+        return None;
+    }
+    let mut relevant = focus
+        .iter()
+        .filter(|(id, _)| top.is_none() || *id == top)
         .peekable();
-    focus.peek()?;
-    Some(focus.all(|line| {
-        line.split_whitespace().any(|part| {
-            part.starts_with("com.reqable.android/")
-                || part.trim_end_matches('}') == "com.reqable.android"
-        })
-    }))
+    relevant.peek()?;
+    Some((relevant.all(|(_, reqable)| *reqable), top))
 }
 
 fn validate_with_timeout(port: u16, key: &str, timeout: Duration) -> Result<(), String> {

@@ -844,6 +844,33 @@ impl SidecarClient {
         ))
     }
 
+    pub(crate) fn verify_confirmation_head(
+        &mut self,
+        after: u64,
+        screen: super::Screen,
+        slider: Option<&str>,
+        regions: &[super::NormRect],
+        baseline: &[f64],
+    ) -> CvResult<u64> {
+        if !self.is_healthy() || self.stream_frame_id() != Some(after) {
+            return Err("回复确认视频会话已变化".into());
+        }
+        let req = request(
+            SidecarCommand::VerifyConfirmation,
+            serde_json::json!({
+                "afterFrameId": after, "screen": screen.to_string(), "apSliderTemplate": slider,
+                "screenNames": self.detection_screens, "regions": regions, "baseline": baseline,
+            }),
+        )?;
+        let reply = self.send_recv(&req)?;
+        let id = reply["frameId"]
+            .as_u64()
+            .filter(|id| *id >= after && reply["ok"] == true && reply.get("error").is_none())
+            .ok_or("解码器未确认最新画面")?;
+        self.stream.as_mut().ok_or("视频流已关闭")?.last_frame_id = Some(id);
+        Ok(id)
+    }
+
     pub(crate) fn freeze_stream_frame(
         &mut self,
         path: Option<&Path>,

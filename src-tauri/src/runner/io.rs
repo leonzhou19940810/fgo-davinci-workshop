@@ -30,12 +30,56 @@ pub(crate) trait DialogStream: ObservationPort {
         inspect: &mut dyn FnMut(&mut dyn DialogStream) -> Reading<()>,
     ) -> Reading<Option<u64>>;
     fn luma(&mut self, area: NormRect) -> Reading<f64>;
+    fn recovery_dialog(&mut self) -> Reading<(Screen, Option<String>)>;
+    fn verify_confirmation(
+        &mut self,
+        after: u64,
+        screen: Screen,
+        slider: Option<&str>,
+        regions: &[NormRect],
+        baseline: &[f64],
+    ) -> Reading<u64>;
 }
 
 pub(crate) trait ObservationPort: Send {
     fn dialog_stream(&mut self) -> Option<&mut dyn DialogStream> {
         None
     }
+    // None indicates a live stream with no newer frame. A stale 1x icon
+    // cannot authorize another tap or a fallback to card selection.
+    fn speed_frame(&mut self, after: Option<u64>) -> Reading<Option<(u64, Screen, bool, bool)>> {
+        fn inspect(port: &mut (impl ObservationPort + ?Sized)) -> Reading<(Screen, bool, bool)> {
+            let screen = port.screen()?;
+            if screen != Screen::Attack {
+                return Ok((screen, false, false));
+            }
+            let two = port
+                .element(ATTACK_SCREEN, ATTACK_SCREEN_SPEED_2_ELEMENT)?
+                .found;
+            let one = !two
+                && port
+                    .element(ATTACK_SCREEN, ATTACK_SCREEN_SPEED_1_ELEMENT)?
+                    .found;
+            Ok((screen, two, one))
+        }
+        if let Some(stream) = self.dialog_stream() {
+            let mut sample = None;
+            let id = stream.read_frame(after, &mut |frame| {
+                sample = Some(inspect(frame)?);
+                Ok(())
+            })?;
+            return match (id, sample) {
+                (Some(id), Some((screen, two, one))) if id > after.unwrap_or(0) => {
+                    Ok(Some((id, screen, two, one)))
+                }
+                (None, None) if after.is_some() => Ok(None),
+                _ => Err("战斗速度画面帧号无效".into()),
+            };
+        }
+        let (screen, two, one) = inspect(self)?;
+        Ok(Some((after.unwrap_or(0) + 1, screen, two, one)))
+    }
+
     fn battle_ready(&mut self) -> Reading<(bool, bool)> {
         Ok((
             self.element(BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT)?.found,
@@ -156,6 +200,21 @@ impl DialogStream for SidecarClient {
                 Ok(Some(id))
             }
         }
+    }
+
+    fn recovery_dialog(&mut self) -> Reading<(Screen, Option<String>)> {
+        self.detect_recovery_dialog()
+    }
+
+    fn verify_confirmation(
+        &mut self,
+        after: u64,
+        screen: Screen,
+        slider: Option<&str>,
+        regions: &[NormRect],
+        baseline: &[f64],
+    ) -> Reading<u64> {
+        self.verify_confirmation_head(after, screen, slider, regions, baseline)
     }
 
     fn luma(&mut self, area: NormRect) -> Reading<f64> {

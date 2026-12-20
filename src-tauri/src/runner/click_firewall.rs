@@ -60,15 +60,39 @@ const STALE_CONFIRM: &str = "确认弹窗画面在点击前发生变化，已取
 // over the entire dialog. The confirmation overlay can mask the base screen.
 fn confirmation_regions(rows: &[OcrFragment], point: Point) -> Vec<NormRect> {
     let rect = |x, y, w, h| NormRect { x, y, w, h };
-    let mut regions = vec![
-        rect(0.37, 0.18, 0.26, 0.08),
-        rect(0.26, 0.28, 0.12, 0.14),
-        rect(0.45, 0.48, 0.10, 0.07),
-        rect(0.54, 0.57, 0.08, 0.06),
-        rect(point.x - 0.05, point.y - 0.03, 0.10, 0.06),
-    ];
+    // CN 1920x1080 fixtures: the fixed card (gold/SQ) has no foreground
+    // icon. Its cost is at y=300..354. The slider card has an opaque
+    // icon at x=475..645, y=165..345 and the actual count at y=536..576.
+    let mut regions = if point == AP_RECOVERY_CONFIRM_UPPER {
+        vec![
+            rect(0.39, 0.278, 0.22, 0.05),
+            rect(0.447, 0.278, 0.019, 0.05),
+            rect(0.493, 0.278, 0.112, 0.05),
+            rect(0.425, 0.382, 0.14, 0.05),
+        ]
+    } else {
+        vec![
+            rect(0.26, 0.17, 0.065, 0.12),
+            rect(0.355, 0.17, 0.095, 0.045),
+            rect(0.386, 0.495, 0.23, 0.04),
+            rect(0.57, 0.495, 0.045, 0.04),
+            rect(0.316, 0.70, 0.36, 0.045),
+        ]
+    };
+    regions.push(rect(point.x - 0.035, point.y - 0.024, 0.07, 0.048));
     for row in rows {
         let r = row.region;
+        // OCR sees inventory counts behind the translucent margins too.
+        // Limit only the extra luma samples, never the full danger scan.
+        let (x, y) = (r.x + r.w / 2., r.y + r.h / 2.);
+        let in_quote = if point == AP_RECOVERY_CONFIRM_UPPER {
+            (0.30..=0.70).contains(&x) && (0.245..=0.62).contains(&y)
+        } else {
+            (0.18..=0.82).contains(&x) && (0.145..=0.76).contains(&y)
+        };
+        if !in_quote {
+            continue;
+        }
         if row.text.contains("消耗") || row.text.contains("果实") || row.text.contains("圣晶石")
         {
             regions.push(r);
@@ -88,7 +112,16 @@ fn confirmation_luma(
     frame: &mut dyn io::DialogStream,
     regions: &[NormRect],
 ) -> io::Reading<Vec<f64>> {
-    regions.iter().map(|r| frame.luma(*r)).collect()
+    regions
+        .iter()
+        .map(|r| {
+            let value = frame.luma(*r)?;
+            if !(0.0..=255.0).contains(&value) {
+                return Err(STALE_CONFIRM.into());
+            }
+            Ok(value)
+        })
+        .collect()
 }
 
 impl ClickFirewall {
@@ -304,7 +337,7 @@ impl ClickFirewall {
         gesture: Gesture,
         intent: Intent,
     ) -> Result<Option<RecoverySpend>, String> {
-        self.dispatch_checked(port, cancel, gesture, intent, |_| Ok(()))
+        self.dispatch_checked(port, cancel, gesture, intent, |_, submit| submit())
     }
 
     pub(super) fn dispatch_checked(
@@ -313,7 +346,10 @@ impl ClickFirewall {
         cancel: &AtomicBool,
         gesture: Gesture,
         intent: Intent,
-        before_spend: impl FnOnce(RecoverySpend) -> Result<(), String>,
+        before_spend: impl FnOnce(
+            RecoverySpend,
+            &mut dyn FnMut() -> Result<(), String>,
+        ) -> Result<(), String>,
     ) -> Result<Option<RecoverySpend>, String> {
         if cancel.load(Ordering::Acquire) {
             return Err("操作已取消".into());
@@ -327,12 +363,23 @@ impl ClickFirewall {
                 let mut regions = Vec::new();
                 let mut before = Vec::new();
                 let mut screen = Screen::Unknown;
+                let mut slider = None;
                 let id = stream
                     .read_frame(None, &mut |frame| {
                         let body = frame.ocr_with_min_score(DIALOG_AREA, 0.0)?;
                         quote = self.check(frame, intent, &gesture, Some(&body.fragments))?;
-                        screen = frame.screen()?;
-                        if !matches!(screen, Screen::APRecovery | Screen::Unknown) {
+                        let (base, icon) = frame.recovery_dialog()?;
+                        screen = base;
+                        // A raw Battle label is never a recovery authorization.
+                        // A lower button also needs the exact foreground icon.
+                        if point == AP_RECOVERY_CONFIRM_LOWER {
+                            let item = quote.ok_or(STALE_CONFIRM)?.item;
+                            slider = Some(ap_recovery::ap_recovery_template(item).template_key);
+                        }
+                        if !matches!(screen, Screen::APRecovery | Screen::Unknown)
+                            || icon.as_deref() != slider
+                            || (slider.is_some() && screen != Screen::APRecovery)
+                        {
                             return Err(STALE_CONFIRM.into());
                         }
                         regions = confirmation_regions(&body.fragments, point);
@@ -343,35 +390,61 @@ impl ClickFirewall {
                     .filter(|id| *id > 0)
                     .ok_or(STALE_CONFIRM)?;
                 let spend = quote.ok_or(STALE_CONFIRM)?;
-                let mut same = false;
-                let verified = match stream.read_frame(Some(id), &mut |frame| {
-                    same =
-                        frame.screen()? == screen && confirmation_luma(frame, &regions)? == before;
+                let mut verified = id;
+                let mut recheck = || {
+                    verified = stream
+                        .verify_confirmation(verified, screen, slider, &regions, &before)
+                        .map_err(|_| STALE_CONFIRM.to_owned())?;
                     Ok(())
-                }) {
-                    Ok(None) => id,
-                    Ok(Some(next)) if next > id && same => next,
-                    _ => return Err(STALE_CONFIRM.into()),
                 };
+                recheck()?;
                 if cancel.load(Ordering::Acquire) {
                     return Err("操作已取消".into());
                 }
-                before_spend(spend)?;
-                // No OCR, disk I/O or other work between the final live-head
-                // check and send. Keep the durable reservation on a late veto.
-                if !matches!(stream.read_frame(Some(verified), &mut |_| Ok(())), Ok(None)) {
-                    return Err(STALE_CONFIRM.into());
-                }
-                self.send_if_active(cancel, gesture)?;
+                self.submit_confirmation(cancel, gesture, spend, before_spend, recheck)?;
                 return Ok(Some(spend));
             }
         }
         let spend = self.check(port, intent, &gesture, None)?;
         if let Some(quote) = spend {
-            before_spend(quote)?;
+            self.submit_confirmation(cancel, gesture, quote, before_spend, || Ok(()))?;
+        } else {
+            self.send_if_active(cancel, gesture)?;
         }
-        self.send_if_active(cancel, gesture)?;
         Ok(spend)
+    }
+
+    fn submit_confirmation(
+        &mut self,
+        cancel: &AtomicBool,
+        gesture: Gesture,
+        spend: RecoverySpend,
+        transaction: impl FnOnce(
+            RecoverySpend,
+            &mut dyn FnMut() -> Result<(), String>,
+        ) -> Result<(), String>,
+        mut recheck: impl FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Gesture::Tap(point) = gesture else {
+            return Err("未授权的回复确认手势".into());
+        };
+        let (x, y) = point.to_physical(self.size.0, self.size.1);
+        let mut dispatched = false;
+        // Commit exactly once at the final cancellation check. After that
+        // decision the backend must be called, even if stop races the receipt.
+        transaction(spend, &mut || {
+            if dispatched {
+                return Err("回复确认已提交".into());
+            }
+            recheck()?;
+            runtime::input_if_active(cancel, || dispatched = true)
+                .ok_or_else(|| "操作已取消".to_owned())
+        })?;
+        if !dispatched {
+            return Err("回复确认未发送".into());
+        }
+        // No journal lock spans the potentially blocking touch transport.
+        self.backend.tap(x, y)
     }
 
     /// Verification must run after the potentially slow OCR round trip.

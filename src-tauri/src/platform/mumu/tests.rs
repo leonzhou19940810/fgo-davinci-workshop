@@ -1,5 +1,11 @@
 use super::*;
 
+fn running_game_package(
+    query: impl FnMut(&[&str]) -> Result<String, String>,
+) -> Result<(String, Option<u32>), String> {
+    running_game_evidence(query).map(|target| (target.package, target.window))
+}
+
 #[test]
 fn default_display_skips_all_package_and_sdk_queries() {
     for dump in [
@@ -871,4 +877,141 @@ fn discovery_uses_only_fixed_process_layouts_and_complete_installs() {
     assert!(installation_root("process", &unrelated).is_none());
     assert!(installation_root("process", &main.join("MuMuManager.exe")).is_none());
     assert!(installation_root("install", &unrelated).is_none());
+}
+
+#[test]
+fn android_15_resumed_game_overrides_sdk_launcher_only_with_live_logical_evidence() {
+    let displays = r#"Logical Displays: size=2
+      Display 0:
+        mDisplayId=0
+      Display #4:
+        mBaseDisplayInfo=DisplayInfo{"mumuScreen004", displayId 4, uniqueId "local:1234", app 1920 x 1080}
+      DisplayDeviceInfo{displayId 1234}"#;
+    assert_eq!(display_kind(displays), Ok(true));
+    assert_eq!(logical_display_ids(displays), [0, 4].into());
+    assert_eq!(
+        logical_display_ids("mBaseDisplayInfo=DisplayInfo{a, displayId 4, uniqueId 1234}"),
+        [4].into()
+    );
+    let activities = format!(
+        "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\n\
+         Display #0 (activities from top to bottom):\n\
+         * Hist #1: ActivityRecord{{x u0 {GAME}/.Old}}\n\
+         Resumed activities in task display areas (from top to bottom):\n\
+         Resumed: ActivityRecord{{a u0 com.launcher/.Home t1}}\n\
+         Display #4 (activities from top to bottom):\n\
+         Resumed activities in task display areas (from top to bottom):\n\
+         Resumed: ActivityRecord{{b u0 {GAME}/.Main t2}}"
+    );
+    let window = resumed_game_display(&activities, GAME, Some(0), &mut BTreeSet::new()).unwrap();
+    assert_eq!(window, Some(4));
+    assert_eq!(
+        resolve_for_displays(displays, || {
+            game_display_id(displays, GAME, window, 0, || panic!()).map(Some)
+        }),
+        Ok(Some(4))
+    );
+    assert!(game_display_id("Display 0:", GAME, window, 0, || Ok("Display 0:".into())).is_err());
+    let conflict = activities.replace("com.launcher", GAME);
+    assert!(resumed_game_display(&conflict, GAME, Some(0), &mut BTreeSet::new()).is_err());
+    assert!(resumed_game_display(
+        &activities,
+        "com.aniplex.fategrandorder",
+        Some(0),
+        &mut BTreeSet::new()
+    )
+    .is_err());
+    assert_eq!(
+        resumed_game_display(
+            &activities.replace("Resumed:", "mLastPausedActivity:"),
+            GAME,
+            Some(0),
+            &mut BTreeSet::new()
+        ),
+        Ok(None)
+    );
+}
+
+#[test]
+fn launcher_or_wrong_android_user_cannot_bind_a_game_on_an_unverified_display() {
+    let displays = "Display 0:\nDisplay 4:";
+    let target = running_game_evidence(|args| match args {
+        ["pm", ..] => Ok(format!("package:{GAME}")),
+        ["pidof", _] => Ok("42".into()),
+        ["ps", "-A"] => Ok(format!("USER PID NAME\nu0_a80 42 {GAME}")),
+        ["dumpsys", "window", ..] => Ok(format!(
+            "{WINDOW_HEADER}\nDisplay: mDisplayId=0\nmCurrentFocus=Window{{a u0 com.launcher/.Home}}"
+        )),
+        _ => panic!("unexpected probe"),
+    }).unwrap();
+    let header = "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\n\
+        Display #4 (activities from top to bottom):\n\
+        Resumed activities in task display areas (from top to bottom):";
+    let active = format!("{header}\nResumed: ActivityRecord{{a u0 {GAME}/.Main t1}}");
+    assert_eq!(target.user, Some(0));
+    assert!(target.other_windows.contains(&0));
+    for probe in [
+        Err("offline".into()),
+        Ok("partial".into()),
+        Ok(header.into()),
+        Ok(active.replace("u0", "u10")),
+        Ok(active.replace("#4", "#0")),
+    ] {
+        assert!(
+            resolve_game_screen(displays, &target, || probe.clone(), || Ok(0), || panic!())
+                .is_err()
+        );
+    }
+    let mut retry = [Err("offline".to_string()), Ok(active.clone())].into_iter();
+    assert_eq!(
+        resolve_game_screen(
+            displays,
+            &target,
+            || retry.next().unwrap(),
+            || panic!("no SDK override"),
+            || panic!()
+        ),
+        Ok(4)
+    );
+    let error = resolve_game_screen(
+        displays,
+        &target,
+        || Err("offline".into()),
+        || Ok(0),
+        || panic!(),
+    )
+    .unwrap_err();
+    assert!(error.contains("offline"));
+    let no_activity = resolve_game_screen(
+        displays,
+        &target,
+        || Ok(header.into()),
+        || Ok(0),
+        || panic!(),
+    )
+    .unwrap_err();
+    assert!(no_activity.contains("未确认"));
+    let conflict = GameEvidence {
+        window: Some(0),
+        ..target
+    };
+    assert!(resolve_game_screen(
+        displays,
+        &conflict,
+        || Err("offline".into()),
+        || Ok(0),
+        || panic!()
+    )
+    .is_err());
+    assert_eq!(
+        resolve_game_screen(
+            displays,
+            &conflict,
+            || Ok(active.clone()),
+            || panic!("launcher cannot override resumed game"),
+            || panic!()
+        ),
+        Ok(4)
+    );
+    assert!(game_display_id(displays, GAME, None, 0, || panic!()).is_err());
 }

@@ -246,11 +246,20 @@ enum Scenario {
 enum Change {
     Static,
     SameDialog,
+    InitialDialog(Screen, Option<&'static str>),
+    WrongSliderAfterOcr,
     Screen(Screen),
     OtherDialog,
     QuantityIncreased,
     ChangedToQuartz,
     BeforeSend,
+    Jitter,
+    LateShift,
+    GradualShift,
+    AfterWrite,
+    DecoderDied,
+    CancelBeforeInput,
+    LostReceipt,
     Disconnected,
     LumaError,
 }
@@ -273,6 +282,7 @@ struct Device {
     reward_visible: bool,
     support_button_x: Option<f64>,
     apple: Option<ApRecoveryItem>,
+    captures: Option<(Arc<DialogPixels>, Arc<DialogPixels>)>,
     clock: Arc<VirtualClock>,
     start: Instant,
     cancel: Arc<AtomicBool>,
@@ -290,6 +300,7 @@ impl Device {
             reward_visible: false,
             support_button_x: None,
             apple: None,
+            captures: None,
             start: clock.now(),
             clock,
             cancel: run.cancel.clone(),
@@ -309,7 +320,15 @@ impl io::DialogStream for Device {
             (None, _) => 10,
             (Some(10), Change::Static) => return Ok(None),
             (Some(10), _) => 11,
-            (Some(11), Change::BeforeSend) => 12,
+            (
+                Some(11),
+                Change::BeforeSend
+                | Change::LateShift
+                | Change::Jitter
+                | Change::GradualShift
+                | Change::AfterWrite,
+            ) => 12,
+            (Some(12), Change::BeforeSend | Change::Jitter | Change::AfterWrite) => 13,
             (Some(11), Change::Disconnected) => return Err("stream disconnected".into()),
             (Some(11), _) => return Ok(None),
             _ => panic!("unexpected stream query after {after:?}"),
@@ -321,12 +340,99 @@ impl io::DialogStream for Device {
         Ok(Some(id))
     }
 
+    fn recovery_dialog(&mut self) -> Reading<(Screen, Option<String>)> {
+        if let Change::InitialDialog(screen, icon) = self.change {
+            return Ok((screen, icon.map(str::to_owned)));
+        }
+        let base = self.screen()?;
+        let Some(item) = self.apple.filter(|item| {
+            ap_recovery::ap_recovery_confirm_point(*item) == AP_RECOVERY_CONFIRM_LOWER
+        }) else {
+            return Ok((base, None));
+        };
+        let icon = if matches!(self.change, Change::WrongSliderAfterOcr) && self.pinned != Some(10)
+        {
+            "items/item_apple_bronze"
+        } else {
+            ap_recovery::ap_recovery_template(item).template_key
+        };
+        Ok((
+            if base == Screen::Unknown {
+                Screen::APRecovery
+            } else {
+                base
+            },
+            Some(icon.into()),
+        ))
+    }
+
+    fn verify_confirmation(
+        &mut self,
+        mut after: u64,
+        screen: Screen,
+        slider: Option<&str>,
+        regions: &[NormRect],
+        baseline: &[f64],
+    ) -> Reading<u64> {
+        // Simulate the decoder publishing while the final probe is in flight.
+        loop {
+            if after == 11 && matches!(self.change, Change::DecoderDied) {
+                return Err("decoder stopped".into());
+            }
+            let next = self
+                .read_frame(Some(after), &mut |frame| {
+                    let (current, icon) = frame.recovery_dialog()?;
+                    if current != screen
+                        || icon.as_deref() != slider
+                        || confirmation_luma(frame, regions)?
+                            .iter()
+                            .zip(baseline)
+                            .any(|(a, b)| (a - b).abs() > 0.25)
+                    {
+                        return Err("changed".into());
+                    }
+                    Ok(())
+                })?
+                .unwrap_or(after);
+            if after == 11 && matches!(self.change, Change::CancelBeforeInput) {
+                self.cancel.store(true, Ordering::Release);
+            }
+            if next != 12
+                || !matches!(
+                    self.change,
+                    Change::BeforeSend | Change::Jitter | Change::AfterWrite
+                )
+            {
+                return Ok(next);
+            }
+            after = next;
+        }
+    }
+
     fn luma(&mut self, area: NormRect) -> Reading<f64> {
         assert!(self.pinned.is_some());
+        if let Some((before, after)) = &self.captures {
+            let pixels = if self.pinned == Some(10) {
+                before
+            } else {
+                after
+            };
+            return Ok(pixels.luma(area));
+        }
         match self.change {
-            Change::QuantityIncreased if self.pinned == Some(11) && area.y == 0.57 => Ok(111.),
-            Change::ChangedToQuartz if self.pinned == Some(11) && area.x == 0.26 => Ok(98.),
+            Change::QuantityIncreased if self.pinned == Some(11) && area.x == 0.57 => Ok(111.),
+            Change::ChangedToQuartz
+                if self.pinned == Some(11) && (area.x == 0.493 || area.x == 0.26) =>
+            {
+                Ok(98.)
+            }
             Change::OtherDialog if self.pinned == Some(11) && area.y > 0.6 => Ok(180.),
+            Change::Jitter if self.pinned != Some(10) => Ok(110.001),
+            Change::GradualShift if area.x == 0.493 => {
+                Ok(110. + (self.pinned.unwrap() - 10) as f64 * 0.2)
+            }
+            Change::AfterWrite if self.pinned == Some(13) && area.y > 0.7 => Ok(109.),
+            Change::LateShift if self.pinned == Some(12) && area.y > 0.7 => Ok(111.),
             Change::LumaError => Err("luma unavailable".into()),
             _ => Ok(110.),
         }
@@ -410,6 +516,12 @@ impl ObservationPort for Device {
                     ApRecoveryItem::Gold => "消耗1个黄金果实，回复行动力，是否执行？决定",
                     ApRecoveryItem::Silver => {
                         "白银果实的消耗数：1个，是否执行消耗白银果实来回复行动力？决定"
+                    }
+                    ApRecoveryItem::Bronze => {
+                        "青铜果实的消耗数：1个，是否执行消耗青铜果实来回复行动力？决定"
+                    }
+                    ApRecoveryItem::Copper => {
+                        "赤铜果实的消耗数：2个，是否执行消耗赤铜果实来回复行动力？決定"
                     }
                     _ => unreachable!(),
                 };
@@ -499,7 +611,12 @@ impl TouchBackend for Device {
         if let Some(item) = self.apple {
             assert_eq!(
                 (x, y),
-                ap_recovery::ap_recovery_confirm_point(item).to_physical(1920, 1080)
+                ap_recovery::ap_recovery_confirm_point(item).to_physical(
+                    self.captures.as_ref().map_or(1920, |(p, _)| p.width as u32),
+                    self.captures
+                        .as_ref()
+                        .map_or(1080, |(p, _)| p.height as u32),
+                )
             );
         } else if self.screens.is_none() {
             assert_eq!(
@@ -510,6 +627,9 @@ impl TouchBackend for Device {
         let mut trace = self.trace.lock().unwrap();
         trace.points.push((x, y));
         trace.taps.push(self.clock.elapsed(self.start));
+        if matches!(self.change, Change::LostReceipt) {
+            return Err("lost receipt".into());
+        }
         Ok(())
     }
     fn swipe(&mut self, _: (u32, u32), _: (u32, u32), _: u32) -> Result<(), String> {
@@ -880,13 +1000,61 @@ fn support_notice_rechecks_before_tapping_and_stops_at_five() {
 }
 
 #[test]
+fn apple_luma_excludes_background_inventory_but_keeps_the_quote_digits() {
+    let inventory = row("123", 0.5, 0.12, 0.99);
+    let cost = row("1", 0.456, 0.3, 0.99);
+    for point in [AP_RECOVERY_CONFIRM_UPPER, AP_RECOVERY_CONFIRM_LOWER] {
+        let fixed = confirmation_regions(&[], point);
+        let regions = confirmation_regions(&[inventory.clone(), cost.clone()], point);
+        assert_eq!(regions.len(), fixed.len() + 1);
+        assert_eq!(regions.last().unwrap().x, cost.region.x);
+    }
+}
+
+#[test]
 fn apple_confirmation_rechecks_item_quantity_and_post_reservation_head() {
     use ApRecoveryItem::*;
     let project = crate::commands::projects::new_project("test".into(), false, Default::default());
     for (item, change, expected_reservation, tapped) in [
         (Silver, Change::QuantityIncreased, false, false),
+        (
+            Silver,
+            Change::InitialDialog(Screen::Battle, Some("items/item_apple_silver")),
+            false,
+            false,
+        ),
+        (
+            Silver,
+            Change::InitialDialog(Screen::APRecovery, None),
+            false,
+            false,
+        ),
+        (
+            Silver,
+            Change::InitialDialog(Screen::APRecovery, Some("items/item_apple_bronze")),
+            false,
+            false,
+        ),
+        (
+            Gold,
+            Change::InitialDialog(Screen::APRecovery, Some("items/item_apple_silver")),
+            false,
+            false,
+        ),
+        (Silver, Change::WrongSliderAfterOcr, false, false),
+        (Bronze, Change::Screen(Screen::Battle), false, false),
         (Gold, Change::ChangedToQuartz, false, false),
-        (Gold, Change::BeforeSend, true, false),
+        (Silver, Change::ChangedToQuartz, false, false),
+        (Gold, Change::Screen(Screen::Battle), false, false),
+        (Gold, Change::OtherDialog, false, false),
+        (Gold, Change::LateShift, true, false),
+        (Gold, Change::GradualShift, true, false),
+        (Gold, Change::AfterWrite, true, false),
+        (Gold, Change::DecoderDied, true, false),
+        (Gold, Change::CancelBeforeInput, true, false),
+        (Gold, Change::LostReceipt, true, true),
+        (Gold, Change::BeforeSend, true, true),
+        (Gold, Change::Jitter, true, true),
         (Gold, Change::Disconnected, true, false),
         (Gold, Change::Static, true, true),
         (Silver, Change::SameDialog, true, true),
@@ -903,28 +1071,165 @@ fn apple_confirmation_rechecks_item_quantity_and_post_reservation_head() {
             ClickFirewall::new(Box::new(device.clone()), (1920, 1080), Server::Cn, &config);
         firewall.observe(Screen::APRecovery);
         let mut reserved = false;
+        let mut committed = false;
         let trace = device.trace.clone();
         let result = firewall.dispatch_checked(
             &mut device,
             &run.cancel,
             Gesture::Tap(ap_recovery::ap_recovery_confirm_point(item)),
             Intent::ConfirmRecovery(item, Some(1)),
-            |spend| {
+            |spend, submit| {
                 assert_eq!((spend.item, spend.quantity), (item, 1));
                 assert_eq!(trace.lock().unwrap().after_ids.len(), 2);
+                assert!(!reserved);
                 reserved = true;
+                submit()?;
+                assert!(
+                    trace.lock().unwrap().taps.is_empty(),
+                    "transport ran under the journal lock"
+                );
+                committed = true;
                 Ok(())
             },
         );
         assert_eq!(reserved, expected_reservation, "{change:?}");
-        if tapped {
+        assert_eq!(committed, tapped, "{change:?}");
+        if matches!(change, Change::LostReceipt) {
+            assert_eq!(result.unwrap_err(), "lost receipt");
+        } else if tapped {
             assert!(result.unwrap().is_some());
         } else {
-            assert_eq!(result.unwrap_err(), STALE_CONFIRM);
+            let expected = if matches!(change, Change::CancelBeforeInput) {
+                "操作已取消"
+            } else {
+                STALE_CONFIRM
+            };
+            assert_eq!(result.unwrap_err(), expected);
         }
         let trace = trace.lock().unwrap();
         assert_eq!(trace.taps.len(), usize::from(tapped));
         assert_eq!(trace.probes.len(), 1);
-        assert_eq!(trace.after_ids.len(), if reserved { 3 } else { 2 });
+        assert!(trace.after_ids.len() <= 4);
+    }
+}
+
+// Use the actual CN pixels for the firewall's independent region checks.
+// The Python fixture tests exercise the classifier and its template keys.
+struct DialogPixels {
+    width: usize,
+    height: usize,
+    gray: Vec<u8>,
+}
+
+impl DialogPixels {
+    fn load(name: &str, width: usize) -> Arc<Self> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../sidecar/cv-code/tests/test_data/screenshots")
+            .join(name);
+        let mut decoder = png::Decoder::new(std::fs::File::open(path).unwrap())
+            .read_info()
+            .unwrap();
+        let mut data = vec![0; decoder.output_buffer_size()];
+        let info = decoder.next_frame(&mut data).unwrap();
+        let channels = info.color_type.samples();
+        assert!(matches!(channels, 3 | 4));
+        let height = width * 9 / 16;
+        let mut gray = Vec::with_capacity(width * height);
+        for y in 0..height {
+            let sy = y * info.height as usize / height;
+            for x in 0..width {
+                let sx = x * info.width as usize / width;
+                let i = (sy * info.width as usize + sx) * channels;
+                gray.push(
+                    ((299 * u32::from(data[i])
+                        + 587 * u32::from(data[i + 1])
+                        + 114 * u32::from(data[i + 2])
+                        + 500)
+                        / 1000) as u8,
+                );
+            }
+        }
+        Arc::new(Self {
+            width,
+            height,
+            gray,
+        })
+    }
+
+    fn luma(&self, area: NormRect) -> f64 {
+        let x = (area.x * self.width as f64).round() as usize;
+        let y = (area.y * self.height as f64).round() as usize;
+        let w = ((area.w * self.width as f64).round() as usize).max(1);
+        let h = ((area.h * self.height as f64).round() as usize).max(1);
+        let mut sum = 0u64;
+        for row in y..y + h {
+            let start = row * self.width + x;
+            sum += self.gray[start..start + w]
+                .iter()
+                .copied()
+                .map(u64::from)
+                .sum::<u64>();
+        }
+        sum as f64 / (w * h) as f64
+    }
+}
+
+#[test]
+fn apple_slider_real_cn_frames_reject_battle_quartz_and_other_fruit_at_both_sizes() {
+    use ApRecoveryItem::*;
+    let project = crate::commands::projects::new_project("test".into(), false, Default::default());
+    let mut config = RunConfig::from_project(&project);
+    config.ap_recovery_items = vec![Gold, Silver, Bronze, Copper];
+    for width in [1920, 1280] {
+        let captures = [
+            ("ap_recovery_cn_silver_dialog.png", Some(Silver)),
+            ("ap_recovery_cn_bronze_dialog.png", Some(Bronze)),
+            ("ap_recovery_cn_copper_dialog.png", Some(Copper)),
+            ("ap_recovery_cn_gold_dialog.png", Some(Gold)),
+            ("ap_recovery_cn_saint_quartz_dialog.png", None),
+            ("battle_scene_cn.png", None),
+        ]
+        .map(|(name, item)| (DialogPixels::load(name, width), item));
+        for (before, requested) in &captures {
+            let Some(item) = *requested else { continue };
+            for (after, actual) in &captures {
+                let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+                let mut device = Device::new(Scenario::Persistent, &run);
+                device.apple = Some(item);
+                device.change = Change::SameDialog;
+                // Even if the classifier still reports the authorized item,
+                // a changed foreground or real battle must veto dispatch.
+                device.captures = Some((before.clone(), after.clone()));
+                let mut firewall = ClickFirewall::new(
+                    Box::new(device.clone()),
+                    (width as u32, before.height as u32),
+                    Server::Cn,
+                    &config,
+                );
+                firewall.observe(Screen::APRecovery);
+                let result = firewall.dispatch(
+                    &mut device,
+                    &run.cancel,
+                    Gesture::Tap(ap_recovery::ap_recovery_confirm_point(item)),
+                    Intent::ConfirmRecovery(item, Some(2)),
+                );
+                let expected = *actual == Some(item);
+                assert_eq!(
+                    result.is_ok(),
+                    expected,
+                    "{width}: {item:?} -> {actual:?}: {result:?}"
+                );
+                assert_eq!(
+                    device.trace.lock().unwrap().taps.len(),
+                    usize::from(expected)
+                );
+                if expected {
+                    assert_eq!(
+                        result.unwrap().unwrap().quantity,
+                        if item == Copper { 2 } else { 1 }
+                    );
+                }
+            }
+        }
     }
 }

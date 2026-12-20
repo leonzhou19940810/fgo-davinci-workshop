@@ -218,14 +218,17 @@ impl Runner {
         )
     }
 
-    pub(super) fn battle_input_expired(&self, start: Instant) -> bool {
-        let budget = engine::unknown_screen_budget(
+    pub(super) fn battle_input_budget(&self) -> Duration {
+        engine::unknown_screen_budget(
             self.config.unknown_screen_timeout_count,
             false,
             self.config.chapter_clear,
         )
-        .max(SKILL_WAIT_TIMEOUT);
-        self.clock.elapsed(start) >= budget
+        .max(SKILL_WAIT_TIMEOUT)
+    }
+
+    pub(super) fn battle_input_expired(&self, start: Instant) -> bool {
+        self.clock.elapsed(start) >= self.battle_input_budget()
     }
 
     pub(crate) fn tap_attack_button(&mut self) -> AutomationResult<bool> {

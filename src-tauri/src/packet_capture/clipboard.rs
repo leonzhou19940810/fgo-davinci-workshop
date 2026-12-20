@@ -130,7 +130,9 @@ impl<S: Read + Write> ClipboardReader<S> {
         reconnect: impl FnOnce() -> Result<Self, String>,
     ) -> Result<Option<String>, String> {
         let mut verify_focus = |pending: bool| {
-            let confirmed = matches!(focused(), Ok(true));
+            let confirmed = focused().map_err(|_| {
+                "无法核实 Reqable 前台窗口，请保持应用打开或手动粘贴 API key".to_owned()
+            })?;
             if !confirmed && pending {
                 return Err("无法确认 Reqable 仍在前台，已停止读取剪贴板".to_owned());
             }
@@ -293,15 +295,17 @@ mod tests {
     fn repeated_pulls_read_unchanged_text_and_discard_a_reply_after_focus_loss() {
         let mut reader = ClipboardReader::with_test_socket(std::io::Cursor::new(Vec::new()));
         let cancel = OperationCancellation::default();
-        for focus in [Ok(false), Err("unknown".into())] {
-            assert_eq!(
-                reader
-                    .pull_current_text(|| focus.clone(), &cancel, unexpected_reconnect)
-                    .unwrap(),
-                None
-            );
-            assert_eq!(reader.socket.position(), 0);
-        }
+        assert_eq!(
+            reader
+                .pull_current_text(|| Ok(false), &cancel, unexpected_reconnect)
+                .unwrap(),
+            None
+        );
+        let error = reader
+            .pull_current_text(|| Err("private".into()), &cancel, unexpected_reconnect)
+            .unwrap_err();
+        assert!(error.contains("前台窗口") && !error.contains("private"));
+        assert_eq!(reader.socket.position(), 0);
         for accept in [true, true, false] {
             let start = reader.socket.position() as usize;
             reader.socket.get_mut().extend([0xff, 0xff]);

@@ -199,6 +199,72 @@ class TestDetectScreen:
             result = mash_cv._detect_screen(frame, ["SupportSelect"])
             assert result["screen"] == "Unknown", (frame.shape, result)
 
+    @pytest.mark.parametrize("width", [1920, 1280])
+    @pytest.mark.parametrize("fruit,icon", [
+        ("silver", "items/item_apple_silver"),
+        ("bronze", "items/item_apple_bronzed_cobalt"),
+        ("copper", "items/item_apple_bronze"),
+    ])
+    def test_cn_apple_slider_over_battle_requires_the_same_foreground_item(self, monkeypatch, width, fruit, icon):
+        from mash_cv import cv
+        from mash_cv.stream import ScrcpyStream
+
+        _load_cn_support_select_assets()
+        cv._set_server("CN")
+        folder = Path(__file__).parent / "test_data"
+        def read(name):
+            src = cv2.imread(str(folder / name))
+            assert src is not None
+            return cv2.resize(src, (width, width * 9 // 16), interpolation=cv2.INTER_AREA)
+
+        image = read(f"screenshots/ap_recovery_cn_{fruit}_dialog.png")
+        # The exposed wave counter still independently matches the battle template.
+        assert cv._detect_screen(image, ["Battle"])["screen"] == "Battle"
+        detected = cv._detect_screen(image)
+        assert detected["screen"] == "APRecovery"
+        assert detected["apSliderTemplate"] == icon
+
+        source = ScrcpyStream("unused", serial="offline")
+        monkeypatch.setattr(cv, "stream", source)
+        monkeypatch.setattr(source, "is_decoder_alive", lambda: True)
+        source._publish_frame(image)
+        monkeypatch.setattr(cv, "_frozen_snapshot", source.get_latest_snapshot())
+        assert cv._dispatch_command_inner("detect", {})["apSliderTemplate"] == icon
+        region = dict(x=0.26, y=0.17, w=0.065, h=0.12)
+
+        def verify(frame, expected_icon=icon):
+            source._publish_frame(frame)
+            # Give even a wrong frame matching luma to exercise the independent
+            # screen + item check, not just the stale brightness veto.
+            req = dict(afterFrameId=1, screen="APRecovery", apSliderTemplate=expected_icon,
+                       regions=[region], baseline=[cv._read_region_luma(frame, region)["meanLuma"]])
+            return cv._dispatch_command_inner("verify_confirmation", req)["ok"]
+
+        assert verify(image)
+        assert not verify(image, None)
+        assert not verify(image, "items/item_apple_gold")
+        other = "silver" if fruit != "silver" else "bronze"
+        assert not verify(read(f"screenshots/ap_recovery_cn_{other}_dialog.png"))
+        for fixed in ("gold", "saint_quartz"):
+            frame = read(f"screenshots/ap_recovery_cn_{fixed}_dialog.png")
+            assert cv._detect_screen(frame)["screen"] == "APRecovery"
+            assert verify(frame, None)
+            assert not verify(frame)
+        for name in ("screenshots/battle_scene_cn.png",
+                     "real_feedback/images/cn_revive_retreat_confirm_dialog_real.jpg"):
+            frame = read(name)
+            assert cv._detect_screen(frame)["screen"] == "Battle"
+            assert not verify(frame)
+            assert not verify(frame, None)
+        for left, top, right, bottom in [(0.24, 0.15, 0.35, 0.32), (0.25, 0.35, 0.32, 0.48),
+                                         (0.68, 0.35, 0.75, 0.48), (0.67, 0.76, 0.76, 0.86)]:
+            incomplete = image.copy()
+            h = image.shape[0]
+            incomplete[round(top*h):round(bottom*h), round(left*width):round(right*width)] = 0
+            assert not verify(incomplete)
+        cv._set_server("JP")
+        assert "apSliderTemplate" not in cv._detect_screen(image)
+
     def test_cn_speed_one_card_screen_detects_as_attack(self):
         repo_root = Path(__file__).resolve().parents[3]
         templates_dir = repo_root / "src-tauri/resources/servers/cn/templates"

@@ -38,12 +38,11 @@ _ARROW_SCAN_Y0 = 180
 _ARROW_SCAN_Y1 = 980
 _ARROW_DETECT_THRESHOLD = 0.76
 _ARROW_STRIDE_PX = 39.3
-_MAX_STORY_PHASES = 6
 _INFINITY_THRESHOLD = 0.80
 _ROW_MIN_TOP = 110
 _ROW_MAX_TOP = 815
 
-_TITLE_NOISE = {"推荐", "职阶", "倾向", "新", "上次执行", "自由", "关卡", "FREE", "QUEST", "EVENT", "MAIN"}
+_TITLE_NOISE = {"推荐", "职阶", "倾向", "新", "上次执行", "自由", "关卡", "FREE", "QUEST", "EVENT", "MAIN", "NEXT", "进行度", "任务进行度"}
 _RESTRICTION_MARKERS = ("编制需符合要求", "编成制限", "出击限制", "编队制限", "只能选择")
 _SUPPORT_ONLY_MARKERS = ("仅限助战可出击", "仅限支援可出击", "仅限助战")
 _LOCKED_MARKERS = ("后开放", "后解锁", "未开放", "以上开放", "条件未达成", "需达成")
@@ -161,10 +160,17 @@ def _read_progress_strip(
 ) -> tuple[int | None, int | None, bool]:
     states: list[bool | None] = []
     last_x = base_x
-    for idx in range(_MAX_STORY_PHASES):
+    # Read contiguous slots to the card edge. Stopping at six turns a
+    # partially completed 6/7 strip into a false clear (6/6).
+    for idx in range(int((_REF_WIDTH - base_x) / _ARROW_STRIDE_PX) + 1):
         x = round(base_x + idx * _ARROW_STRIDE_PX)
         matched, filled = _arrow_state(image, x, arrow_y)
         if not matched:
+            # A missing slot followed by a real arrow is not a shorter,
+            # completed quest. Never infer the colour of the missing slot.
+            following = round(base_x + (idx + 1) * _ARROW_STRIDE_PX)
+            if _arrow_state(image, following, arrow_y)[0]:
+                return None, None, _has_infinity(image, last_x, arrow_y)
             break
         states.append(filled)
         last_x = x

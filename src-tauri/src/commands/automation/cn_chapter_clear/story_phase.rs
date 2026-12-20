@@ -44,11 +44,49 @@ pub(super) fn story_quest_key(title: &str) -> u32 {
     }
 }
 
-pub(super) fn scroll_signature(view: &StoryQuestListView) -> Vec<(String, i32)> {
-    view.rows
-        .iter()
-        .map(|r| (canonical_title(&r.title), r.row_top / 20))
-        .collect()
+impl StoryQuestListView {
+    pub(in crate::commands::automation) fn scroll_signature(&self) -> Vec<(String, i32)> {
+        self.rows
+            .iter()
+            .map(|row| {
+                // Successive sub-quests can have the same title at the same Y.
+                let key = format!(
+                    "{}:{:?}/{:?}:{:?}:{}:{}:{}",
+                    canonical_title(&row.title),
+                    row.progress,
+                    row.total,
+                    row.cleared,
+                    row.locked,
+                    row.is_free_quest,
+                    row.item_cost
+                );
+                (key, row.row_top / 20)
+            })
+            .collect()
+    }
+
+    pub(in crate::commands::automation) fn can_scroll_story(
+        &self,
+        visited: &[Vec<(String, i32)>],
+    ) -> Result<bool, String> {
+        if self.rows.is_empty() {
+            return Err("未读清地点列表，未找到可核实的关卡，无法确认已到底，请核对后继续".into());
+        }
+        if self.at_bottom {
+            return Ok(false);
+        }
+        if visited.len() >= 10 {
+            return Err("已滑动 10 次仍未确认列表底部，请手动核对后继续".into());
+        }
+        // Retry a swallowed gesture once. A repeat before the last
+        // page means either a cycle or a second failed swipe.
+        if let Some((_, earlier)) = visited.split_last() {
+            if earlier.contains(&self.scroll_signature()) {
+                return Err("地点列表滑动无进展或回到旧页，未确认到底，请手动核对后继续".into());
+            }
+        }
+        Ok(true)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -124,7 +162,10 @@ pub(super) fn validate_story_row_eligible(
     }
 }
 
-pub(super) fn blocked_story_push_view(view: &StoryQuestListView, quick: bool) -> bool {
+pub(in crate::commands::automation) fn blocked_story_push_view(
+    view: &StoryQuestListView,
+    quick: bool,
+) -> bool {
     // The sidecar omits header fragments below 0.85. Empty maps still need
     // their Next marker, but an actionable row must carry a readable title.
     let header = canonical_title(&view.chapter_header)
@@ -269,6 +310,18 @@ fn select_story_row_with_policy(
     });
     let gate = imaginary_point_gate(view);
     let pending_item = candidates.clone().find(|r| r.item_cost);
+    // An unknown quote in a zero-AP spot needs review before a neighbouring
+    // row can move us away from it. Preserve item-cost and map-gate handling.
+    if policy == StoryApPolicy::ZeroOnly && pending_item.is_none() && gate.is_none() {
+        if let Some(row) = candidates
+            .clone()
+            .find(|r| r.ap.is_none() && !is_non_story_activity_title(&r.title))
+        {
+            if let Err(reason) = validate_story_row_eligible(row, policy, None) {
+                return StoryListDecision::Pause(reason);
+            }
+        }
+    }
     let active = active_title.filter(|title| !canonical_story_title(title).is_empty());
     // An unreadable or paid neighbour must not mask a pending item cost.
     // Preserve the active phase and list order among genuinely playable rows.
@@ -290,7 +343,6 @@ fn select_story_row_with_policy(
         return StoryListDecision::Pause(reason);
     }
 
-    let sig = scroll_signature(view);
     if view.rows.is_empty() && visited_scrolls.is_empty() {
         return StoryListDecision::Pause(
             if policy == StoryApPolicy::ZeroOnly {
@@ -301,10 +353,11 @@ fn select_story_row_with_policy(
             .into(),
         );
     }
-    if view.at_bottom || visited_scrolls.len() >= 10 || visited_scrolls.contains(&sig) {
-        return StoryListDecision::Done;
+    match view.can_scroll_story(visited_scrolls) {
+        Ok(true) => StoryListDecision::ScrollDown,
+        Ok(false) => StoryListDecision::Done,
+        Err(reason) => StoryListDecision::Pause(reason),
     }
-    StoryListDecision::ScrollDown
 }
 
 pub(super) fn story_titles_fuzzy_same(a: &str, b: &str) -> bool {
@@ -418,10 +471,16 @@ pub(super) fn verify_story_progress_advanced(
     if row.cleared == Some(true) {
         return Ok(true);
     }
-    if row.item_cost {
+    // An unreadable quote is no evidence of a different same-title quest,
+    // even when the previous tap was on the final phase.
+    if row.item_cost || row.ap.is_none() {
         validate_story_row_eligible(row, StoryApPolicy::ZeroOnly, None)?;
     }
-    if row.ap != before.ap {
+    if before
+        .ap
+        .zip(row.ap)
+        .is_some_and(|(prev, curr)| prev != curr)
+    {
         // A zero-cost story phase may unlock a paid battle under the same title.
         if policy != StoryApPolicy::ZeroOnly
             && before.total == row.total
@@ -1143,10 +1202,17 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
         .into();
         port.save(saved)?;
 
-        let view = match prefetched_view.take() {
+        let mut view = match prefetched_view.take() {
             Some(v) => v,
             None => port.scan_list(first_scan).await?,
         };
+        if !visited_scrolls.is_empty()
+            && view.rows.is_empty()
+            && view.point_gate_text.is_empty()
+            && view.map_action.is_none()
+        {
+            view = port.scan_list(false).await?;
+        }
         first_scan = false;
         saved = port.read()?;
 
@@ -1283,14 +1349,15 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                 return port.save(saved);
             }
             StoryListDecision::ScrollDown => {
-                visited_scrolls.push(scroll_signature(&view));
+                visited_scrolls.push(view.scroll_signature());
                 saved.workflow.message = "当前页未找到待推进剧情关，向下滚动列表".into();
                 port.save(saved)?;
                 port.scroll_list_down().await?;
                 continue;
             }
             StoryListDecision::Pause(reason) => {
-                if view.rows.is_empty()
+                if visited_scrolls.is_empty()
+                    && view.rows.is_empty()
                     && view.point_gate_text.is_empty()
                     && relocations_since_progress == 0
                 {
@@ -1312,12 +1379,6 @@ pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), St
                         continue;
                     }
                     saved = port.read()?;
-                    if !push && !saved.workflow.quests.is_empty() {
-                        saved.workflow.stage = ChapterClearStage::Completed;
-                        saved.workflow.current_quest_id = None;
-                        saved.workflow.message = "主线物语可推进的 0 AP 剧情关卡已全部完成".into();
-                        return port.save(saved);
-                    }
                 }
                 pause(&mut saved, reason);
                 return port.save(saved);
@@ -1775,6 +1836,9 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
             }
         };
         settle_first = false;
+        if view.rows.is_empty() && view.point_gate_text.is_empty() && view.map_action.is_none() {
+            view = port.scan_current_list().await?;
+        }
 
         let mut visited_scrolls: Vec<Vec<(String, i32)>> = Vec::new();
         let mut saw_later_quest = false;
@@ -1791,16 +1855,25 @@ pub(super) async fn drive_story_chapter(port: &mut impl StoryChapterPort) -> Res
             } else {
                 view_shows_later_quest(&view.rows, &later_titles, &non_later_titles)
             };
-            let sig = scroll_signature(&view);
-            if view.at_bottom || visited_scrolls.len() >= 10 || visited_scrolls.contains(&sig) {
-                break None;
+            match view.can_scroll_story(&visited_scrolls) {
+                Ok(true) => {}
+                Ok(false) => break None,
+                Err(reason) => {
+                    let mut saved = port.read()?;
+                    pause(&mut saved, reason);
+                    return port.save(saved);
+                }
             }
-            visited_scrolls.push(sig);
+            visited_scrolls.push(view.scroll_signature());
             let mut saved = port.read()?;
             saved.workflow.message = format!("在「{spot_hint}」向下滚动查找「{target_title}」");
             port.save(saved)?;
             port.scroll_list_down().await?;
             view = port.scan_current_list().await?;
+            if view.rows.is_empty() && view.point_gate_text.is_empty() && view.map_action.is_none()
+            {
+                view = port.scan_current_list().await?;
+            }
         };
 
         let Some(mut active_row) = found_row else {

@@ -174,17 +174,15 @@ impl DevicePort {
         if run.team_verification.lock_or_recover().run_id() != run_id {
             return Err("运行中的战斗已变化".into());
         }
-        {
-            let store = self.app.state::<ChapterClearWorkflowStore>();
-            let mut state = store.0.lock_or_recover();
-            if state.generation != self.generation || state.cancel.load(Ordering::Relaxed) {
-                run.cancel.store(true, Ordering::Relaxed);
-            }
-            state.battle = Some(run);
-        }
+        let binding = self.app.state::<ChapterClearWorkflowStore>().bind_battle(
+            &self.id,
+            self.generation,
+            run,
+        );
         let finished = rx
             .await
             .map_err(|_| "本场运行结果未返回，请重新核对游戏画面")?;
+        drop(binding);
         let outcome = BattleOutcome::from_run(&finished, attempt);
         self.paused_by_manual_stop = outcome.manually_stopped();
         Ok(outcome)

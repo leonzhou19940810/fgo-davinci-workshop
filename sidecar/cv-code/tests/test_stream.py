@@ -851,3 +851,51 @@ def test_backup_changes_as_original_is_checked(monkeypatch, change):
     assert streams[1].stopped and result["frameBlack"]
     assert (result["width"], result["height"]) == (48, 24)
     assert checks == [[True, True], [False, False]]
+
+
+def test_scrcpy_handshake_logs_requested_logical_display(monkeypatch, capsys):
+    stream = ScrcpyStream("unused", display_id=4)
+    chunks = iter([b"device".ljust(64, b"\0"), struct.pack(">4sII", b"h264", 1920, 1080)])
+    monkeypatch.setattr(stream, "_recv_exact", lambda *args, **kwargs: next(chunks))
+    monkeypatch.setattr(stream, "_startup_remaining", lambda: 1)
+    stream._sock = SimpleNamespace(settimeout=lambda _: None)
+    stream._read_device_meta()
+    assert "display_id=4" in stream._server_command()
+    assert "display_id=4" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("change", ["quartz", "dead", "same", "churn", "screen"])
+def test_confirmation_uses_live_head_after_probes_not_pinned_ocr(monkeypatch, change):
+    from pathlib import Path
+    folder = Path(__file__).with_name("test_data") / "screenshots"
+    gold = cv2.imread(str(folder / "ap_recovery_cn_gold_dialog.png"))
+    quartz = cv2.imread(str(folder / "ap_recovery_cn_saint_quartz_dialog.png"))
+    source = ScrcpyStream("unused", serial="offline")
+    monkeypatch.setattr(cv, "stream", source)
+    monkeypatch.setattr(source, "is_decoder_alive", lambda: True)
+    source._publish_frame(gold)
+    monkeypatch.setattr(cv, "_frozen_snapshot", source.get_latest_snapshot())
+    region = dict(x=.493, y=.278, w=.112, h=.05)
+    value = cv._read_region_luma(gold, region)["meanLuma"]
+    cmd = dict(afterFrameId=1, screen="Unknown", regions=[region], baseline=[value])
+    assert cv._verify_confirmation(cmd) == {"ok": True, "frameId": 1}
+    source._publish_frame(gold)
+    calls = []
+
+    def detect(image, _):
+        calls.append(True)
+        if change == "dead":
+            monkeypatch.setattr(source, "is_decoder_alive", lambda: False)
+        elif change == "churn" or len(calls) == 1:
+            source._publish_frame(quartz if change == "quartz" else gold)
+        return {"screen": "Battle" if change == "screen" else "Unknown"}
+
+    monkeypatch.setattr(cv, "_detect_screen", detect)
+    result = cv._verify_confirmation(cmd)
+    assert result["ok"] == (change == "same")
+    if change == "same":
+        assert result["frameId"] == 3
+    assert len(calls) == {"churn": 3, "same": 2}.get(change, 1)
+    assert cv._read_region_luma(cv._load_frame({})[0], region)["meanLuma"] == value
+    if change == "dead":
+        assert not cv._verify_confirmation(dict(cmd, afterFrameId=2))["ok"]

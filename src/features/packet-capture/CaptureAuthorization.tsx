@@ -21,7 +21,7 @@ export function CaptureAuthorization({ prompt, submit, open, onOpenChange }: {
       <Dialog.Description size="2" mb="3">{prompt.message}</Dialog.Description>
       <form aria-label="API key 授权" onSubmit={event => {
         event.preventDefault();
-        if (pending) return;
+        if (pending || !prompt.acceptingInput || !draft.trim()) return;
         setVisible(false);
         setPending(true);
         setError(null);
@@ -37,7 +37,8 @@ export function CaptureAuthorization({ prompt, submit, open, onOpenChange }: {
               autoComplete="off"
               spellCheck={false}
               value={draft}
-              disabled={pending || !prompt.acceptingInput}
+              autoFocus
+              disabled={pending}
               onChange={event => setDraft(event.target.value)}
             />
             <Button type="button" variant="soft" color="gray" disabled={pending}
@@ -45,7 +46,7 @@ export function CaptureAuthorization({ prompt, submit, open, onOpenChange }: {
               {visible ? "隐藏" : "显示"}
             </Button>
           </Flex>
-          <Text size="1" color="gray">自动读取模拟器剪贴板时无需电脑 Ctrl+V，也可选「手动导入抓包」。</Text>
+          <Text size="1" color="gray">在模拟器打开 Reqable「设置 → API 服务 → 管理访问令牌」，点令牌或旁边的「复制」。若未自动读取，开启剪贴板共享后按 Ctrl+V 粘贴，或关闭弹窗后选「手动导入抓包」。</Text>
           {error && <Text size="2" color="red" role="alert">{error}</Text>}
           <Flex gap="3" justify="end">
             <Dialog.Close><Button type="button" variant="soft" color="gray">关闭</Button></Dialog.Close>

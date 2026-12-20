@@ -250,24 +250,32 @@ impl Runner {
                 return Err(checkpoint::UNPROVEN.into());
             }
             let app = self.app().clone();
-            self.touch
-                .dispatch_checked(self.io.port(), &self.cancel, gesture, intent, |quote| {
+            let mut attempted = None;
+            let result = self.touch.dispatch_checked(
+                self.io.port(),
+                &self.cancel,
+                gesture,
+                intent,
+                |quote, submit| {
                     crate::commands::automation::cn_chapter_clear::reserve_story_apple(
                         &app,
                         &self.cancel,
                         quote.item,
-                    )
-                })?
+                        submit,
+                    )?;
+                    attempted = Some(quote);
+                    Ok(())
+                },
+            );
+            if let Some(quote) = attempted {
+                self.config.story_apple_attempts += 1;
+                self.record_ap_recovery_usage(quote);
+            }
+            result?
         } else {
             self.try_gesture(gesture, intent)?
         }
         .ok_or("未能核对回复道具确认信息")?;
-        // Charge once at the confirmed dispatch boundary. A lost closing
-        // frame must never authorize another apple against the same limit.
-        if self.config.story_clear {
-            self.config.story_apple_attempts += 1;
-            self.record_ap_recovery_usage(spend);
-        }
         self.clock.sleep(AP_RECOVERY_TAP_SETTLE);
         self.wait_for_ap_recovery_to_close(spend)
     }

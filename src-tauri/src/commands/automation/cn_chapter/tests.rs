@@ -1624,6 +1624,13 @@ fn real_main_interlude_screen_with_empty_header_is_recognized_and_routes_dubai_a
     ];
     let close = vec![fragment("关闭")];
 
+    use super::runtime::{interlude_page, InterludePage};
+    assert_eq!(
+        interlude_page(&[], &close, &banners, false, || panic!(
+            "archive must bypass spot scan"
+        )),
+        Ok(InterludePage::Archive)
+    );
     assert!(is_main_interlude_archive(&[], &close, &banners, false));
     assert!(!is_main_interlude_archive(&[], &close, &banners, true));
     assert!(!is_main_interlude_archive(&[], &[fragment("通知")], &banners, false));
@@ -5343,4 +5350,241 @@ fn oc3_after_pan_recovers_full_edge_anchors_and_pans_away_from_master_hud() {
         || Ok(())
     )
     .is_err());
+}
+
+fn story_spot_page(
+    title: &str,
+    free: bool,
+    cleared: bool,
+    ap: u32,
+    item_cost: bool,
+) -> crate::screen::StoryQuestListView {
+    use crate::screen::{StoryQuestListView, StoryQuestRow};
+    StoryQuestListView {
+        rows: vec![StoryQuestRow {
+            title: title.into(),
+            is_free_quest: free,
+            cleared: Some(cleared),
+            ap: Some(ap),
+            progress: Some(if cleared { 7 } else { 6 }),
+            total: Some(7),
+            restricted: false,
+            pre_battle_formation: false,
+            support_only: false,
+            locked: false,
+            tap: Point::new(0.7, 0.25),
+            row_top: 180,
+            item_cost,
+            evidence: String::new(),
+        }],
+        at_top: false,
+        at_bottom: false,
+        chapter_header: "妖精圆桌领域".into(),
+        map_action: None,
+        point_gate_text: String::new(),
+    }
+}
+
+#[test]
+fn prebattle_return_scans_the_second_page_and_requires_confirmed_close() {
+    use super::runtime::{
+        interlude_page, search_spot_pages, verify_spot_closed, InterludePage, SpotSearch,
+    };
+    let close = [fragment("关闭")];
+    for mut first in [
+        story_spot_page("自由关卡", true, false, 15, false),
+        story_spot_page("已完成", false, true, 0, false),
+    ] {
+        assert_eq!(
+            interlude_page(&[], &close, &[], false, || Ok(first.clone())).unwrap(),
+            InterludePage::Spot
+        );
+        let mut second = story_spot_page("第15节 散热大公", false, false, 0, false);
+        second.at_bottom = true;
+        let found = search_spot_pages(first.clone(), SpotSearch::ZeroAp, || {
+            Ok(Some(second.clone()))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(found.rows, second.rows);
+        second.rows[0].cleared = Some(true);
+        assert!(
+            search_spot_pages(first.clone(), SpotSearch::ZeroAp, || Ok(Some(
+                second.clone()
+            )))
+            .unwrap()
+            .is_none()
+        );
+        assert!(verify_spot_closed(|| Ok(false)).is_err());
+        first.rows.clear();
+        assert_eq!(
+            interlude_page(&[], &close, &[], false, || Ok(first.clone())).unwrap(),
+            InterludePage::Spot
+        );
+        assert!(search_spot_pages(first, SpotSearch::ZeroAp, || panic!("unreadable")).is_err());
+    }
+    assert_eq!(
+        interlude_page(&[fragment("御主任务")], &close, &[], false, || panic!(
+            "known subpage"
+        ))
+        .unwrap(),
+        InterludePage::Other
+    );
+}
+
+#[test]
+fn unknown_ap_on_last_page_is_returned_before_exhaustion() {
+    use super::runtime::{search_spot_pages, SpotSearch};
+    let first = story_spot_page("上一节", false, true, 0, false);
+    let mut unknown = story_spot_page("费用不明", false, false, 0, false);
+    unknown.rows[0].ap = None;
+    unknown.at_bottom = true;
+    let result = search_spot_pages(first, SpotSearch::ZeroAp, || Ok(Some(unknown.clone())))
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.rows, unknown.rows);
+}
+
+#[test]
+fn unknown_ap_before_a_free_quest_page_is_never_scrolled_past() {
+    use super::runtime::{search_spot_pages, SpotSearch};
+    let mut unknown = story_spot_page("费用不明", false, false, 0, false);
+    unknown.rows[0].ap = None;
+    let mut last = story_spot_page("自由关卡", true, false, 15, false);
+    last.at_bottom = true;
+    let mut swipes = 0;
+    let page = search_spot_pages(unknown.clone(), SpotSearch::ZeroAp, || {
+        swipes += 1;
+        Ok(Some(last.clone()))
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(swipes, 0);
+    assert_eq!(page.rows, unknown.rows);
+}
+
+#[test]
+fn next_spot_search_scrolls_mixed_pages_and_never_reopens_exhausted_coordinates() {
+    use super::runtime::{search_spot_pages, SpotSearch};
+    let page = story_spot_page;
+    let free = page("自由关卡", true, false, 15, false);
+    let cleared = page("上一节", false, true, 0, false);
+    let titles = ["第15节 散热大公".to_owned()];
+    for (search, ap) in [
+        (SpotSearch::ZeroAp, 0),
+        (SpotSearch::CurrentMap, 15),
+        (SpotSearch::Catalog(&titles), 15),
+    ] {
+        for second_page in [true, false] {
+            let mut pending = page(&titles[0], false, false, ap, false);
+            pending.at_bottom = true;
+            let mut pages = vec![pending];
+            if !second_page {
+                pages.push(cleared.clone());
+            }
+            let result = search_spot_pages(free.clone(), search, || Ok(pages.pop()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.rows[0].title, titles[0]);
+            assert!(pages.is_empty());
+        }
+    }
+    let paid = page("收费关卡", false, false, 20, false);
+    let item = page("道具关卡", false, false, 0, true);
+    let guarded = search_spot_pages(paid, SpotSearch::ZeroAp, || Ok(Some(item.clone())))
+        .unwrap()
+        .unwrap();
+    assert!(guarded.rows[0].item_cost);
+    let mut attempts = 0;
+    assert!(search_spot_pages(free.clone(), SpotSearch::ZeroAp, || {
+        attempts += 1;
+        Ok(Some(free.clone()))
+    })
+    .is_err());
+    assert_eq!(attempts, 2);
+    let mut cycle = [cleared.clone(), free.clone()].into_iter();
+    assert!(search_spot_pages(free.clone(), SpotSearch::ZeroAp, || {
+        Ok(Some(
+            cycle
+                .next()
+                .expect("should stop on returning to the first page"),
+        ))
+    })
+    .is_err());
+    let mut swipes = 0;
+    assert!(search_spot_pages(free.clone(), SpotSearch::ZeroAp, || {
+        swipes += 1;
+        assert!(swipes <= 10);
+        Ok(Some(page(
+            &format!("已完成{swipes}"),
+            false,
+            true,
+            0,
+            false,
+        )))
+    })
+    .is_err());
+    assert_eq!(swipes, 10);
+    let mut blocked = free.clone();
+    blocked.chapter_header = "LB7".into();
+    assert!(
+        search_spot_pages(blocked, SpotSearch::CurrentMap, || panic!("blocked map"))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        search_spot_pages(cleared, SpotSearch::CurrentMap, || Err("续关".into())).unwrap_err(),
+        "续关"
+    );
+    let mut bottom = free.clone();
+    bottom.at_bottom = true;
+    assert!(
+        search_spot_pages(bottom.clone(), SpotSearch::ZeroAp, || panic!("at bottom"))
+            .unwrap()
+            .is_none()
+    );
+    bottom.rows.clear();
+    assert!(search_spot_pages(bottom, SpotSearch::ZeroAp, || panic!("unreadable")).is_err());
+    assert!(search_spot_pages(free, SpotSearch::ZeroAp, || Ok(None)).is_err());
+}
+
+#[test]
+fn same_screen_coordinates_are_unique_only_within_a_map_viewport() {
+    use super::runtime::ViewportProbes;
+    for x in [0.35, 0.351] {
+        let mut viewport = ViewportProbes::default();
+        assert!(viewport.unprobed("橙标地点", x, 0.45));
+        viewport.record("橙标地点", x, 0.45);
+        assert!(!viewport.unprobed("橙标地点", 0.351, 0.45));
+        assert!(viewport.unprobed("橙标地点", 0.55, 0.45));
+    }
+}
+
+#[test]
+fn swallowed_close_or_modal_never_confirms_map_return() {
+    use super::runtime::{returned_to_story_map, verify_spot_closed};
+    let back = [fragment("返回")];
+    assert!(returned_to_story_map(&back, true, false, false));
+    assert!(!returned_to_story_map(&back, true, false, true));
+    assert!(!returned_to_story_map(&back, true, true, false));
+    assert!(!returned_to_story_map(&[], true, false, false));
+    assert!(!returned_to_story_map(
+        &[fragment("关闭"), fragment("返回")],
+        true,
+        false,
+        false
+    ));
+    let mut reads = 0;
+    assert!(verify_spot_closed(|| {
+        reads += 1;
+        Ok(false)
+    })
+    .is_err());
+    assert_eq!(reads, 3);
+    assert_eq!(
+        verify_spot_closed(|| Err("续关".into())).unwrap_err(),
+        "续关"
+    );
+    let mut animation = [false, true].into_iter();
+    verify_spot_closed(|| Ok(animation.next().unwrap())).unwrap();
 }

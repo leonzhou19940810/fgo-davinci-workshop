@@ -602,3 +602,65 @@ fn license_agreement_error_never_falls_back_to_manual_api_key_prompt() {
     assert!(err.contains("许可协议"));
     assert!(authorization.prompt().is_none());
 }
+
+#[test]
+fn only_the_top_display_can_authorize_reqable_clipboard_on_multi_tab_android() {
+    let dump = "WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)\n\
+        Display: mDisplayId=0\nmCurrentFocus=Window{a u0 com.launcher/.Home}\n\
+        Display: mDisplayId=4 (organized)\nmCurrentFocus=Window{b u0 com.reqable.android/.Main}\n";
+    let top = format!("{dump}mTopFocusedDisplayId=4");
+    assert_eq!(reqable_has_focus(top.as_bytes()), Some(true));
+    assert_eq!(
+        reqable_has_focus(format!("{dump}mTopFocusedDisplayId=0").as_bytes()),
+        Some(false)
+    );
+    assert_eq!(
+        reqable_has_focus(format!("{top}\nmTopFocusedDisplayId=0").as_bytes()),
+        Some(false)
+    );
+    assert_eq!(reqable_has_focus(dump.as_bytes()), None);
+    assert_eq!(
+        reqable_has_focus(
+            top.replace("Window{b u0 com.reqable.android/.Main}", "null")
+                .as_bytes()
+        ),
+        Some(false)
+    );
+    let mut replies = [dump.as_bytes(), top.as_bytes()].into_iter();
+    assert_eq!(
+        check_reqable_focus(&mut |_| Ok(replies.next().unwrap().to_vec())),
+        Ok(true)
+    );
+}
+
+#[test]
+fn clipboard_feedback_distinguishes_invalid_text_background_and_empty_reads() {
+    let store = AuthorizationStore::default();
+    let session = store.begin("offline", &OperationCancellation::default());
+    let prompt = || serde_json::to_value(store.prompt().unwrap()).unwrap();
+    let mut previous = None;
+    let mut read = |value: Option<&str>, background| {
+        clipboard_candidate(
+            &session,
+            value.map(String::from),
+            background,
+            &mut previous,
+            Instant::now(),
+        )
+    };
+    let initial = prompt();
+    assert!(read(None, false).is_none() && read(Some(" "), false).is_none());
+    assert_eq!(prompt(), initial);
+    assert!(read(Some("sensitive invalid text"), false).is_none());
+    assert!(prompt()["message"].as_str().unwrap().contains("格式无效"));
+    assert!(!prompt().to_string().contains("sensitive"));
+    assert!(read(None, true).is_none());
+    assert!(prompt()["message"].as_str().unwrap().contains("不在前台"));
+    let auto = read(Some("valid-auto-key"), false);
+    assert_eq!(
+        session.claim_for_validation(auto).unwrap().as_deref(),
+        Some("valid-auto-key")
+    );
+    assert_eq!(prompt()["acceptingInput"], false);
+    assert!(!prompt().to_string().contains("valid-auto-key"));
+}

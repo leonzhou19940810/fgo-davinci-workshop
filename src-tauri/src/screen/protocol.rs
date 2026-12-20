@@ -23,6 +23,7 @@ pub(super) enum SidecarCommand {
     FindSupports,
     GetFrame,
     FreezeStreamFrame,
+    VerifyConfirmation,
     ClearFrozenFrame,
     LoadConfig,
     LoadTemplates,

@@ -69,6 +69,7 @@ pub(crate) use rotation::ChapterRotationOwner;
 use rotation::ChapterRotationState;
 mod runtime;
 mod story_phase;
+pub(super) use story_phase::blocked_story_push_view;
 #[cfg(test)]
 mod tests;
 mod workflow;
@@ -417,10 +418,11 @@ pub(crate) fn reserve_story_apple(
     app: &crate::ProfileApp,
     run_cancel: &Arc<AtomicBool>,
     item: crate::runner::ApRecoveryItem,
+    submit: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let store = app.state::<ChapterClearWorkflowStore>();
     let mut control = store.0.lock_or_recover();
-    control.reserve_story_apple_at(&path(app), run_cancel, item)
+    control.reserve_story_apple_at(&path(app), run_cancel, item, submit)
 }
 
 impl Control {
@@ -429,6 +431,7 @@ impl Control {
         file: &std::path::Path,
         run_cancel: &Arc<AtomicBool>,
         item: crate::runner::ApRecoveryItem,
+        submit: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         if !self.working
             || self.scheduler_binding.is_some()
@@ -469,6 +472,21 @@ impl Control {
         saved.record_story_apples(key, used + 1);
         saved.ap_recovery_usage.increment(item);
         write_json_atomic(file, &Some(&saved), "主线苹果用量")?;
+        // The independent stop handle can fire while the sidecar is checking
+        // the latest frame. Commit dispatch here, not on receipt from ADB.
+        let decision = submit().and_then(|()| {
+            if self.cancel.load(Ordering::Acquire) || run_cancel.load(Ordering::Acquire) {
+                return Err("主线推进已停止".into());
+            }
+            Ok(())
+        });
+        if let Err(reason) = decision {
+            if let Err(error) = write_json_atomic(file, &self.current, "撤回主线苹果预扣") {
+                self.current = Some(saved);
+                return Err(format!("{reason}；{error}，已保留本次额度占用"));
+            }
+            return Err(reason);
+        }
         self.current = Some(saved);
         Ok(())
     }
@@ -930,13 +948,53 @@ impl Control {
     }
 }
 
+// The battle future owns the binding. A weak reference cannot remain
+// actionable when that future finishes or a workflow is relaunched.
+struct StoryBattleStop {
+    id: String,
+    workflow: Arc<AtomicBool>,
+    run: Arc<AtomicBool>,
+}
+
+impl StoryBattleStop {
+    fn cancel(&self) {
+        self.run.store(true, Ordering::Release);
+        self.workflow.store(true, Ordering::Release);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ChapterClearWorkflowStore(
     Mutex<Control>,
     // Serialize device selection with the synchronous launch of a bound story battle.
     Mutex<()>,
+    Mutex<std::sync::Weak<StoryBattleStop>>,
 );
 impl ChapterClearWorkflowStore {
+    fn bind_battle(
+        &self,
+        id: &str,
+        generation: u64,
+        run: Arc<BattleRunHandle>,
+    ) -> Option<Arc<StoryBattleStop>> {
+        let mut state = self.0.lock_or_recover();
+        if state.generation != generation
+            || !state.current.as_ref().is_some_and(|s| s.workflow.id == id)
+            || state.cancel.load(Ordering::Acquire)
+        {
+            run.cancel.store(true, Ordering::Release);
+            return None;
+        }
+        let binding = Arc::new(StoryBattleStop {
+            id: id.into(),
+            workflow: state.cancel.clone(),
+            run: run.cancel.clone(),
+        });
+        *self.2.lock_or_recover() = Arc::downgrade(&binding);
+        state.battle = Some(run);
+        Some(binding)
+    }
+
     pub(crate) fn select_device(
         &self,
         app: &crate::ProfileApp,
@@ -2147,28 +2205,65 @@ pub(crate) fn stop_cn_chapter_clear_workflow(
     workflow_id: String,
 ) -> Result<ChapterClearWorkflow, String> {
     let store = app.state::<ChapterClearWorkflowStore>();
-    let mut state = store.0.lock_or_recover();
-    load(&app, &mut state)?;
-    let mut saved = state
-        .current
-        .clone()
-        .filter(|s| s.workflow.id == workflow_id)
-        .ok_or("章节清理已变化")?;
-    state.retreat_authorization = None;
-    state.cancel.store(true, Ordering::Relaxed);
-    if let Some(run) = &state.battle {
-        run.cancel.store(true, Ordering::Relaxed);
-        // A stopped workflow rejects the battle callback's subsequent read.
-        saved.skip_team_verification |= run.team_verification.lock_or_recover().is_skipped();
-    }
-    saved.mark_stopped();
-    write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
-    let workflow = saved.workflow.clone();
-    state.current = Some(saved);
-    drop(state);
+    let workflow = store.stop_workflow(&workflow_id, &path(&app), |state| load(&app, state))?;
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
     Ok(workflow)
 }
+
+impl ChapterClearWorkflowStore {
+    pub(super) fn cancel_bound_story_battle(&self) {
+        if let Some(target) = self.2.lock_or_recover().upgrade() {
+            target.cancel();
+        }
+    }
+
+    fn stop_workflow(
+        &self,
+        workflow_id: &str,
+        file: &std::path::Path,
+        load_state: impl FnOnce(&mut Control) -> Result<(), String>,
+    ) -> Result<ChapterClearWorkflow, String> {
+        // Signal the active run before waiting for a reservation's final CV
+        // check. Never wait for the journal while holding the binding lock.
+        let target = self
+            .2
+            .lock_or_recover()
+            .upgrade()
+            .filter(|t| t.id == workflow_id);
+        if let Some(target) = &target {
+            target.cancel();
+        }
+        let mut state = self.0.lock_or_recover();
+        load_state(&mut state)?;
+        if target.is_some_and(|t| {
+            !Arc::ptr_eq(&state.cancel, &t.workflow)
+                || state
+                    .battle
+                    .as_ref()
+                    .is_some_and(|r| !Arc::ptr_eq(&r.cancel, &t.run))
+        }) {
+            return Err("章节清理已变化".into());
+        }
+        let mut saved = state
+            .current
+            .clone()
+            .filter(|s| s.workflow.id == workflow_id)
+            .ok_or("章节清理已变化")?;
+        state.retreat_authorization = None;
+        state.cancel.store(true, Ordering::Release);
+        if let Some(run) = &state.battle {
+            run.cancel.store(true, Ordering::Release);
+            // A stopped workflow rejects the battle callback's subsequent read.
+            saved.skip_team_verification |= run.team_verification.lock_or_recover().is_skipped();
+        }
+        saved.mark_stopped();
+        write_json_atomic(file, &Some(&saved), "章节首通流程")?;
+        let workflow = saved.workflow.clone();
+        state.current = Some(saved);
+        Ok(workflow)
+    }
+}
+
 pub(super) fn stop_for_profile(app: &crate::ProfileApp) {
     let id = app
         .state::<ChapterClearWorkflowStore>()

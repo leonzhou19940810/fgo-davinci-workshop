@@ -314,6 +314,13 @@ class ScrcpyStream:
                 return None
             return self._video_encoder
 
+    def live_frame_id(self) -> Optional[int]:
+        """Check decoder health and the publication counter at the same boundary."""
+        with self._latest_lock:
+            if self._latest_frame is None or not self.is_stream_live():
+                return None
+            return self._frame_id
+
     def latest_frame_meta(self) -> Optional[dict]:
         """Read dimensions and status from one decoded frame without copying it."""
         with self._latest_lock:
@@ -739,7 +746,7 @@ class ScrcpyStream:
         self.height = height
         self._sock.settimeout(None)
         print(
-            f"[scrcpy] connected to {self.device_name!r} @ {width}x{height}",
+            f"[scrcpy] connected to {self.device_name!r} @ {width}x{height} display_id={self.display_id}",
             file=sys.stderr,
             flush=True,
         )

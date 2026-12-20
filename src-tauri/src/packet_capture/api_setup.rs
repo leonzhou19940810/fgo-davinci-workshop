@@ -98,7 +98,7 @@ impl Rect {
             .clamp(self.left as i32 + 1, self.right as i32 - 1);
         let y = ((self.top + self.bottom) as i32 / 2 + dy)
             .clamp(self.top as i32 + 1, self.bottom as i32 - 1);
-        format!("input tap {x} {y}")
+        format!("tap {x} {y}")
     }
 }
 
@@ -218,6 +218,50 @@ impl Ui {
         self.nodes.iter().find(|node| Self::matches_any(node, names))
     }
 
+    fn token_copy_target(&self) -> Result<Option<Rect>, String> {
+        let title = self.title(TOKEN_TITLES).ok_or("未能识别访问令牌列表")?;
+        let mut rows = self.nodes.iter().filter(|node| {
+            node.label.lines().next().map(str::trim) == Some(TOKEN_NAME)
+                && node.rect.top >= title.rect.bottom
+        });
+        let Some(row) = rows.next() else {
+            return Ok(None);
+        };
+        if rows.next().is_some() {
+            return Err("有多个同名 Mash-Sync 令牌，请手动选择并复制".into());
+        }
+        // Some hierarchies expose a non-clickable label and a separate
+        // action. Never borrow a neighbouring token's copy button.
+        let mut copies = self.nodes.iter().filter(|node| {
+            let y = (node.rect.top + node.rect.bottom) / 2;
+            node.clickable
+                && (row.rect.top..row.rect.bottom).contains(&y)
+                && Self::matches_any(
+                    node,
+                    &[
+                        "Copy",
+                        "Copy token",
+                        "Copy access token",
+                        "Copy API key",
+                        "复制",
+                        "复制令牌",
+                        "复制访问令牌",
+                        "复制 API key",
+                        "複製",
+                        "複製存取權杖",
+                    ],
+                )
+        });
+        if let Some(copy) = copies.next() {
+            if copies.next().is_none() {
+                return Ok(Some(copy.rect));
+            }
+        } else if row.clickable {
+            return Ok(Some(row.rect));
+        }
+        Err("已找到 Mash-Sync，但未能确定复制按钮，请手动复制".into())
+    }
+
     fn header_bottom_limit(&self) -> u32 {
         let height = self.screen.bottom - self.screen.top;
         self.scroll_bounds
@@ -328,8 +372,29 @@ impl Ui {
         let high = high.clamp(container.top as i32 + 8, container.bottom as i32 - 8);
         let low = low.clamp(container.top as i32 + 8, container.bottom as i32 - 8);
         let (from, to) = if down { (low, high) } else { (high, low) };
-        format!("input swipe {x} {from} {x} {to} 480")
+        format!("swipe {x} {from} {x} {to} 480")
     }
+}
+
+fn current_display(serial: &str, run: &mut AdbCommand<'_>) -> Result<u32, String> {
+    super::credentials::reqable_input_display(&mut |cmd| run(&["-s", serial, "shell", cmd]))
+}
+
+fn send_input(
+    serial: &str,
+    run: &mut AdbCommand<'_>,
+    cancel: &OperationCancellation,
+    display: u32,
+    action: &str,
+) -> Result<(), CopyTokenError> {
+    cancel.check()?;
+    if current_display(serial, run)? != display {
+        return Err("Reqable 前台显示屏已变化，已停止自动配置".into());
+    }
+    let command = format!("{} {action}", crate::adb::input_command(display));
+    cancel.check()?;
+    run(&["-s", serial, "shell", &command]).map_err(|_| "Reqable API 界面操作失败，请重试")?;
+    Ok(())
 }
 
 pub(super) fn copy_sync_token(
@@ -337,7 +402,7 @@ pub(super) fn copy_sync_token(
     serial: &str,
     cancellation: &OperationCancellation,
     progress: &mut dyn FnMut(&str),
-) -> Result<(), CopyTokenError> {
+) -> Result<u32, CopyTokenError> {
     let started = Instant::now();
     drive(
         serial,
@@ -356,7 +421,9 @@ fn drive(
     progress: &mut dyn FnMut(&str),
     pause: &mut dyn FnMut(),
     elapsed: &dyn Fn() -> Duration,
-) -> Result<(), CopyTokenError> {
+) -> Result<u32, CopyTokenError> {
+    cancellation.check()?;
+    let display = current_display(serial, run)?;
     let mut api_ready = false;
     let mut created = false;
     let mut pending_enable = false;
@@ -383,21 +450,21 @@ fn drive(
                 "请先在 Reqable 阅读并确认许可协议，再重试同步".into(),
             ));
         }
-        let command = if ui.title(TOKEN_TITLES).is_some() {
+        let command = if ui.title(TOKEN_TITLES).is_some()
+            && !ui
+                .nodes
+                .iter()
+                .any(|node| node.class == "android.widget.EditText")
+        {
             if !api_ready {
                 ui.header_button(false)?.tap()
             } else {
-                let matches: Vec<_> = ui
-                    .nodes
-                    .iter()
-                    .filter(|node| node.clickable && node.label.lines().next() == Some(TOKEN_NAME))
-                    .collect();
-                if let Some(node) = matches.first() {
-                    run(&["-s", serial, "shell", &node.rect.tap()])
-                        .map_err(|_| "无法自动复制 Reqable 专用令牌")?;
+                if let Some(target) = ui.token_copy_target()? {
                     cancellation.check()?;
-                    progress("专用令牌已自动复制，正在验证本机控制接口…");
-                    return Ok(());
+                    send_input(serial, run, cancellation, display, &target.tap())?;
+                    cancellation.check()?;
+                    progress("已点击复制，正在读取并验证 Reqable 专用令牌…");
+                    return Ok(display);
                 }
                 if created {
                     return Err("Reqable 未显示刚创建的专用令牌，请重试".into());
@@ -422,10 +489,9 @@ fn drive(
             } else if edit.label.is_empty() {
                 // Flutter exposes the whole dialog as EditText. Its middle is
                 // the verified name field; never send a key or password as input.
-                run(&["-s", serial, "shell", &edit.rect.tap()])
-                    .map_err(|_| "无法选择令牌名称输入框")?;
+                send_input(serial, run, cancellation, display, &edit.rect.tap())?;
                 cancellation.check()?;
-                format!("input text {TOKEN_NAME}")
+                format!("text {TOKEN_NAME}")
             } else if edit.label == TOKEN_NAME {
                 ui.named(DONE_LABELS)
                     .filter(|node| node.clickable)
@@ -499,7 +565,7 @@ fn drive(
             return Err("Reqable 当前页面无法自动配置，请返回流量或调试页后重试".into());
         };
         cancellation.check()?;
-        run(&["-s", serial, "shell", &command]).map_err(|_| "Reqable API 界面操作失败，请重试")?;
+        send_input(serial, run, cancellation, display, &command)?;
         pause();
     }
 }
@@ -538,6 +604,9 @@ mod tests {
             "device",
             &mut |args| {
                 assert_eq!(&args[..3], &["-s", "device", "shell"]);
+                if args[3].starts_with("dumpsys window") {
+                    return Ok(focus_dump(0));
+                }
                 if args[3].contains("uiautomator dump") {
                     return Ok(pages.next().expect("unexpected page request"));
                 }
@@ -549,7 +618,80 @@ mod tests {
             &mut || {},
             &|| Duration::ZERO,
         );
-        (result, commands)
+        (result.map(|_| ()), commands)
+    }
+
+    fn focus_dump(id: u32) -> Vec<u8> {
+        format!("Display: mDisplayId={id} (organized)\nmCurrentFocus=Window{{a u0 com.reqable.android/.Main}}\nmTopFocusedDisplayId={id}").into_bytes()
+    }
+
+    #[test]
+    fn secondary_display_is_bound_for_all_inputs_and_drift_stops_before_injection() {
+        for drift_at in [None, Some(1), Some(8)] {
+            let mut pages = [
+                "home.xml",
+                "drawer.xml",
+                "settings-top.xml",
+                "api-disabled.xml",
+                "api-enabled.xml",
+                "tokens-empty.xml",
+                "create-empty.xml",
+                "create-named.xml",
+                "tokens-existing.xml",
+            ]
+            .into_iter();
+            let mut inputs = Vec::new();
+            let mut checks = 0;
+            let result = drive(
+                "device",
+                &mut |args| {
+                    let cmd = args[3];
+                    if cmd.starts_with("dumpsys window") {
+                        let changed = drift_at == Some(checks);
+                        checks += 1;
+                        return Ok(focus_dump(if changed { 0 } else { 4 }));
+                    }
+                    if cmd.contains("uiautomator dump") {
+                        return Ok(fixture(pages.next().unwrap()));
+                    }
+                    assert!(cmd.starts_with("input -d 4 "), "{cmd}");
+                    inputs.push(cmd.to_owned());
+                    Ok(vec![])
+                },
+                &OperationCancellation::default(),
+                &mut |_| {},
+                &mut || {},
+                &|| Duration::ZERO,
+            );
+            if let Some(at) = drift_at {
+                assert!(result.is_err());
+                assert_eq!(inputs.len(), at - 1);
+            } else {
+                assert_eq!(result, Ok(4));
+                for kind in ["tap", "swipe", "text"] {
+                    assert!(inputs
+                        .iter()
+                        .any(|cmd| cmd.starts_with(&format!("input -d 4 {kind} "))));
+                }
+            }
+        }
+        for focus in [
+            b"mCurrentFocus=com.reqable.android".as_slice(),
+            b"Display: mDisplayId=0\nmCurrentFocus=com.launcher/.Home\nmTopFocusedDisplayId=0",
+        ] {
+            let result = drive(
+                "device",
+                &mut |args| {
+                    assert!(args[3].starts_with("dumpsys window"));
+                    Ok(focus.to_vec())
+                },
+                &OperationCancellation::default(),
+                &mut |_| {},
+                &mut || {},
+                &|| Duration::ZERO,
+            );
+            assert!(result.is_err());
+        }
     }
 
     #[test]
@@ -605,6 +747,38 @@ mod tests {
         assert!(commands
             .iter()
             .all(|command| command.starts_with("input tap")));
+    }
+
+    #[test]
+    fn token_copy_uses_only_the_dedicated_button_on_the_named_row() {
+        for label in ["Copy", "复制", "複製存取權杖"] {
+            let page = format!(
+                r#"<hierarchy>
+                <node package="com.reqable.android" bounds="[0,0][1080,1920]">
+                <node package="com.reqable.android" text="管理访问令牌" bounds="[140,60][500,120]"/>
+                <node package="com.reqable.android" text="Mash-Sync" bounds="[32,320][500,405]"/>
+                <node package="com.reqable.android" content-desc="复制" enabled="true" clickable="true" bounds="[900,190][1040,255]"/>
+                <node package="com.reqable.android" content-desc="{label}" enabled="true" clickable="true" bounds="[900,330][1040,398]"/>
+                </node></hierarchy>"#
+            );
+            let (result, commands) = replay_xml(
+                vec![fixture("api-enabled.xml"), page.as_bytes().to_vec()],
+                &OperationCancellation::default(),
+            );
+            result.unwrap();
+            assert_eq!(commands.len(), 2);
+            let coords: Vec<u32> = commands[1]
+                .split_whitespace()
+                .skip(2)
+                .map(|part| part.parse().unwrap())
+                .collect();
+            assert!((900..1040).contains(&coords[0]) && (330..398).contains(&coords[1]));
+            let missing = page.replace("[900,330][1040,398]", "[900,510][1040,578]");
+            assert!(inspect(missing.as_bytes())
+                .unwrap()
+                .token_copy_target()
+                .is_err());
+        }
     }
 
     #[test]
@@ -835,7 +1009,7 @@ mod tests {
         );
         assert!(!sw.checked);
         let swipe = ui.swipe(true, false);
-        let x: i32 = swipe.split_whitespace().nth(2).unwrap().parse().unwrap();
+        let x: i32 = swipe.split_whitespace().nth(1).unwrap().parse().unwrap();
         assert!(
             (428..=1492).contains(&x),
             "swipe x={x} must stay inside ScrollView [420..1500], not pillarbox margin"

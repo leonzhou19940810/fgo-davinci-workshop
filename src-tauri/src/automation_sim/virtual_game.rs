@@ -405,6 +405,19 @@ impl ObservationPort for VirtualCamera {
             levels: points.iter().map(|&p| g.luma(g.slot(p), now)).collect(),
         })
     }
+    fn speed_frame(&mut self, after: Option<u64>) -> Reading<Option<(u64, Screen, bool, bool)>> {
+        // A frozen decoder supplies no new frames, unlike a live Attack
+        // screen whose speed templates happen to miss.
+        let mut rig = self.0.lock_or_recover();
+        if rig.game.event.fault == Fault::StalledSpeed {
+            rig.frame();
+            rig.game.fault_fired = true;
+            return Ok(None);
+        }
+        drop(rig);
+        let two = self.element("Attack", "battle_speed_2")?.found;
+        Ok(Some((after.unwrap_or(0) + 1, self.screen()?, two, false)))
+    }
     fn screen(&mut self) -> Reading<Screen> {
         let mut rig = self.0.lock_or_recover();
         let now = rig.frame();
@@ -449,10 +462,6 @@ impl ObservationPort for VirtualCamera {
             ("Battle", "attack_button" | "battle_action_menu") => {
                 g.page == Page::Battle
                     || (g.page == Page::Returning && g.event.fault == Fault::PhantomBattle)
-            }
-            ("Attack", "battle_speed_2") if g.event.fault == Fault::StalledSpeed => {
-                g.fault_fired = true;
-                false
             }
             ("Attack", "battle_speed_2") => g.page == Page::Attack,
             ("Enhancement", "terminalMenu") => g.page == Page::Map,

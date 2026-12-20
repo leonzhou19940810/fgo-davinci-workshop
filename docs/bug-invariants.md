@@ -19,6 +19,21 @@
 | **P7** | macOS Packaging, Signing & Runtime Hygiene | Any `*.app/Contents/Resources` bundle path strictly prefers bundled ADB/resources ahead of development checkout paths (preventing macOS TCC Documents prompts). |
 | **P8** | Concurrency, Crash Isolation & Bounded Memory | Zero production `.lock().unwrap()` calls (`MutexExt::lock_or_recover` enforced by hard guard test); `BoundedLruCache` strictly respects `len <= maxsize` across arbitrary operation traces; frontend battle-turn normalizers are idempotent and slot parsers reject malformed inputs. |
 
+## 回复、选卡、地点列表与模拟器授权回归
+
+- P1 / P6　`test_cn_apple_slider_over_battle_requires_the_same_foreground_item`、`apple_slider_real_cn_frames_reject_battle_quartz_and_other_fruit_at_both_sizes`、`apple_slider_detection_preserves_item_identity_and_rejects_missing_screen` 覆盖国服 1080p 和 720p 滑条图标、前景控件、费用核对及切换到战斗、圣晶石或错误道具时的否决。
+- P2　`real_main_interlude_screen_with_empty_header_is_recognized_and_routes_dubai_and_tunguska`、`prebattle_return_scans_the_second_page_and_requires_confirmed_close` 区分归档横幅和助战、编队返回的多页地点。
+- P1 / P2　`unknown_ap_on_last_page_is_returned_before_exhaustion`、`unknown_ap_before_a_free_quest_page_is_never_scrolled_past`、`unknown_ap_from_map_pauses_without_scrolling_or_completing` 覆盖费用未知时保留原页并暂停。
+- P1 / P3　`test_confirmation_uses_live_head_after_probes_not_pinned_ocr`、`apple_confirmation_rechecks_item_quantity_and_post_reservation_head` 覆盖复核期间换帧、断流、亮度微差、费用变化和回执丢失。
+- P1 / P8　`cancelled_after_verification_restores_both_apple_counts_on_restart`、`apple_stop_binding_tracks_only_the_live_battle_and_workflow`、`apple_journal_survives_stop_before_callback_and_rejects_another_run` 覆盖独立停止句柄、复核中取消并重启，以及已决定派发后的额度保留。
+- P4　`speed_budget_survives_unknown_and_late_double_arrow_vetoes_the_retry`、`speed_check_yields_to_results_retries_lost_taps_and_bounds_live_misses` 覆盖同回合重入、迟到的二倍速回执、转场与有界降级。
+- P2　`same_screen_coordinates_are_unique_only_within_a_map_viewport`、`swallowed_close_or_modal_never_confirms_map_return` 核对视口内去重和关闭后返图。
+- P2　`stalled_story_scroll_never_completes_or_relocates_a_partial_list`、`unreadable_or_stalled_catalog_list_never_skips_to_a_later_quest`、`story_chapter_scroll_recovers_a_dropped_drag_before_section_15_in_both_modes` 区分已到底、滑动失败和列表不可读。
+- P6　`test_section_15_seventh_arrow_and_next_badge_are_not_a_clear`、`test_gap_after_six_arrows_does_not_invent_a_clear_or_count_neighbour` 核对第七箭头、单槽漏检和相邻非箭头图形。
+- P8　`launcher_or_wrong_android_user_cannot_bind_a_game_on_an_unverified_display`、`android_15_logical_display_boundaries_never_borrow_the_launcher_screenshot` 核对活动查询失败、用户冲突和截图归属。
+- P8　`secondary_display_is_bound_for_all_inputs_and_drift_stops_before_injection`、`token_copy_uses_only_the_dedicated_button_on_the_named_row` 核对副屏输入和令牌行。
+- P8　`accepted_manual_key_wins_while_clipboard_read_is_blocked`、`clipboard_feedback_distinguishes_invalid_text_background_and_empty_reads`、`preserves a manual paste during automatic verification in %s mode` 核对手动提交优先、剪贴板反馈及粘贴草稿。
+
 ## 真机问题回归守卫（v0.39.1）
 
 | 范围 | 必须保持的行为 | 可执行测试 |

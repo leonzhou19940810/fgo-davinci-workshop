@@ -357,6 +357,46 @@ def _find_element_by_name(
 # ---------------------------------------------------------------------------
 
 
+def _cn_apple_slider(img: np.ndarray) -> Optional[dict]:
+    """Identify the foreground quantity dialog over the still-visible battle HUD."""
+    h, w = img.shape[:2]
+    if img.ndim != 3 or img.shape[2] != 3 or w < 192 or h < 108:
+        return None
+
+    # Sample the interiors of the red minus and blue plus triangles above
+    # their white glyphs. Coordinates are relative to the CN 1920x1080 card.
+    def control(x: int):
+        patch = img[round(420*h/1080):round(435*h/1080),
+                    round(x*w/1920):round((x+22)*w/1920)]
+        return cv2.mean(patch)[:3]
+
+    b, g, r = control(551)
+    if r < 150 or r - max(b, g) < 75:
+        return None
+    b, g, r = control(1341)
+    if b < 95 or b - r < 75 or b - g < 20:
+        return None
+
+    # Both fixed and slider dialogs use button_dialog. Require the lower
+    # button centre and exactly one matching foreground item as well.
+    button = _find_element(img, "shared/button_dialog",
+                           dict(x=0.675, y=0.763, w=0.079, h=0.092), 0.90)
+    if not button["found"] or not 0.798 <= button["y"] <= 0.819:
+        return None
+    icons = []
+    for key in ("items/item_apple_silver", "items/item_apple_bronzed_cobalt",
+                "items/item_apple_bronze"):
+        item = _find_element(img, "shared/" + key,
+                             dict(x=0.24, y=0.15, w=0.105, h=0.17), 0.90)
+        if item["found"]:
+            icons.append((key, item["score"]))
+    if len(icons) != 1:
+        return None
+    key, score = icons[0]
+    return {"screen": "APRecovery", "score": min(score, button["score"]),
+            "apSliderTemplate": key}
+
+
 def _detect_screen(
     img: np.ndarray,
     screen_names: Optional[list[str]] = None,
@@ -473,4 +513,10 @@ def _detect_screen(
             best_score = screen_score
             best_name = screen_name
             best_priority = priority
+    if (_runtime._current_server == "CN" and best_name in ("Battle", "APRecovery", "Unknown")
+            and "APRecovery" in _runtime.config.get("screens", {})
+            and (screen_names is None or "APRecovery" in screen_names)):
+        slider = _cn_apple_slider(img)
+        if slider is not None:
+            return slider
     return {"screen": best_name, "score": best_score}

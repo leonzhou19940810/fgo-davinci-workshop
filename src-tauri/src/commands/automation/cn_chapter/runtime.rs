@@ -30,7 +30,7 @@ use crate::commands::automation::{
 use crate::commands::quest_guide::{chapter_map_for, QuestGuideCache};
 use crate::commands::quest_map::ChapterMap;
 use crate::device_operation::OperationCancellation;
-use crate::screen::{NormRect, OcrFragment, Point, SidecarClient};
+use crate::screen::{NormRect, OcrFragment, Point, SidecarClient, StoryQuestListView};
 use std::{
     path::Path,
     sync::{
@@ -1710,7 +1710,7 @@ fn verified_next_story_spot(
     }
     let size = input_size_for_frame(device, frame)?;
     Ok(
-        try_open_next_map_spot(cv, frame, device, cancel, size, 6, true)?
+        try_open_next_map_spot(cv, frame, device, cancel, size, 6, SpotSearch::Catalog(chapter_quest_titles))?
             .filter(|view| view_matches_any_chapter_title(view, chapter_quest_titles)),
     )
 }
@@ -1860,35 +1860,49 @@ fn has_uncleared_story_row(view: &crate::screen::StoryQuestListView) -> bool {
 impl crate::screen::StoryQuestListView {
     // Both newly opened spots and lists already on screen must be returned to
     // story_phase for item-price decisions. Keeping a list does not permit a tap.
+    fn has_story_gate_or_cost(&self) -> bool {
+        self.map_action.is_some()
+            || !self.point_gate_text.is_empty()
+            || self
+                .rows
+                .iter()
+                .any(|r| pending_story_row(r) && (r.item_cost || r.ap.is_none()))
+    }
+
+    fn has_zero_ap_story(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|r| pending_story_row(r) && r.ap == Some(0))
+    }
+
     pub(in crate::commands::automation) fn into_story_map_list(self) -> Option<Self> {
-        let keep = self.map_action.is_some() || !self.point_gate_text.is_empty()
-            || self.rows.iter().any(|r| pending_story_row(r) && (r.item_cost || r.ap == Some(0)));
-        keep.then_some(self)
+        (self.has_story_gate_or_cost() || self.has_zero_ap_story()).then_some(self)
     }
 }
 
+const SAFE_SUBPAGES: [&str; 19] = [
+    "御主任务",
+    "礼物盒",
+    "个人空间",
+    "编队",
+    "强化",
+    "商店",
+    "活动报酬",
+    "好友",
+    "道具",
+    "魔术礼装",
+    "图鉴",
+    "圣晶片交换",
+    "达芬奇工房",
+    "公告",
+    "通知",
+    "从者",
+    "概念礼装",
+    "指令纹章",
+    "灵衣",
+];
+
 fn is_safe_closable_subpage_header(rows: &[crate::screen::OcrFragment]) -> bool {
-    const SAFE_SUBPAGES: [&str; 19] = [
-        "御主任务",
-        "礼物盒",
-        "个人空间",
-        "编队",
-        "强化",
-        "商店",
-        "活动报酬",
-        "好友",
-        "道具",
-        "魔术礼装",
-        "图鉴",
-        "圣晶片交换",
-        "达芬奇工房",
-        "公告",
-        "通知",
-        "从者",
-        "概念礼装",
-        "指令纹章",
-        "灵衣",
-    ];
     rows.iter().any(|f| {
         if f.ocr_confidence < 0.85 {
             return false;
@@ -1943,6 +1957,202 @@ pub(super) fn check_resource_modal(modal: CnModalDecision) -> Result<(), String>
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum SpotSearch<'a> {
+    ZeroAp,
+    CurrentMap,
+    Catalog(&'a [String]),
+}
+
+pub(super) fn search_spot_pages(
+    mut view: StoryQuestListView,
+    search: SpotSearch<'_>,
+    mut scroll: impl FnMut() -> Result<Option<StoryQuestListView>, String>,
+) -> Result<Option<StoryQuestListView>, String> {
+    let mut visited = Vec::new();
+    loop {
+        // Return price and gate evidence to the normal decision path. A
+        // successful search never authorizes tapping a row.
+        if view.has_story_gate_or_cost() {
+            return Ok(Some(view));
+        }
+        let found = match search {
+            SpotSearch::ZeroAp => view.has_zero_ap_story(),
+            SpotSearch::CurrentMap => {
+                super::super::cn_chapter_clear::blocked_story_push_view(&view, true)
+                    || has_uncleared_story_row(&view)
+            }
+            SpotSearch::Catalog(titles) => view_matches_any_chapter_title(&view, titles),
+        };
+        if found {
+            return Ok(Some(view));
+        }
+        if !view.can_scroll_story(&visited)? {
+            return Ok(None);
+        }
+        visited.push(view.scroll_signature());
+        let Some(next) = scroll()? else {
+            return Err("未能核实地点列表，未确认到底，请手动核对后继续".into());
+        };
+        view = next;
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum InterludePage {
+    Archive,
+    Spot,
+    Map,
+    Other,
+}
+
+// The archive and ordinary spots share the top-left close button. Identify
+// banners before attempting to read rows, including after pre-battle Back.
+pub(super) fn interlude_page(
+    header: &[OcrFragment],
+    buttons: &[OcrFragment],
+    banners: &[OcrFragment],
+    terminal: bool,
+    read_list: impl FnOnce() -> Result<StoryQuestListView, crate::screen::CvError>,
+) -> Result<InterludePage, String> {
+    if is_main_interlude_archive(header, buttons, banners, terminal) {
+        return Ok(InterludePage::Archive);
+    }
+    if terminal
+        || archive_number(header).is_some()
+        || header.iter().any(|f| {
+            f.ocr_confidence >= 0.85 && SAFE_SUBPAGES.contains(&canonical(&f.text).as_str())
+        })
+        || is_non_story_activity_chrome(header, read_list)?
+    {
+        return Ok(InterludePage::Other);
+    }
+    if unique_label(buttons, "关闭").is_some() {
+        Ok(InterludePage::Spot)
+    } else {
+        Ok(InterludePage::Map)
+    }
+}
+
+fn scan_open_spot(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    size: (u32, u32),
+    search: SpotSearch<'_>,
+) -> Result<Option<StoryQuestListView>, String> {
+    let read_page = |cv: &mut SidecarClient| -> Result<StoryQuestListView, String> {
+        for attempt in 0..3 {
+            if attempt > 0 {
+                cancel.wait(Duration::from_millis(350));
+                super::super::cn_nav::capture_fresh_frame(cv, device, frame, cancel)?;
+            }
+            abort_if_dangerous_resource_screen(cv, frame)?;
+            let view = cv.read_cn_story_list(frame).map_err(|e| e.to_string())?;
+            if view.has_story_gate_or_cost()
+                || (!view.rows.is_empty()
+                    && unique_label(&read(cv, frame, BUTTON_AREA)?, "关闭").is_some())
+            {
+                return Ok(view);
+            }
+        }
+        Err("未读清地点列表或关闭按钮，未确认到底，请手动核对后继续".into())
+    };
+    let found = search_spot_pages(read_page(cv)?, search, || {
+        abort_if_dangerous_resource_screen(cv, frame)?;
+        cancel.check()?;
+        let from = Point::new(0.74, 0.76).to_physical(size.0, size.1);
+        let to = Point::new(0.74, 0.28).to_physical(size.0, size.1);
+        crate::touch::swipe_settled_with_cv(device, cv, size, from, to, 420, 240)?;
+        cancel.wait(Duration::from_millis(750));
+        super::super::cn_nav::capture_fresh_frame(cv, device, frame, cancel)?;
+        read_page(cv).map(Some)
+    })?;
+    // Returning None always means both a confirmed bottom and a fresh
+    // observation of the map. No caller may fall through to generic Back.
+    if found.is_none() {
+        close_story_spot(cv, frame, device, cancel, size)?;
+    }
+    Ok(found)
+}
+
+pub(super) fn returned_to_story_map(
+    buttons: &[OcrFragment],
+    menu: bool,
+    terminal: bool,
+    list_visible: bool,
+) -> bool {
+    menu && !list_visible
+        && !is_cn_terminal(terminal, menu, buttons)
+        && !buttons.iter().any(|row| canonical(&row.text) == "关闭")
+        && unique_label(buttons, "返回")
+            .or_else(|| unique_label(buttons, "管理室"))
+            .is_some()
+}
+
+pub(super) fn verify_spot_closed(
+    mut observe: impl FnMut() -> Result<bool, String>,
+) -> Result<(), String> {
+    for _ in 0..3 {
+        if observe()? {
+            return Ok(());
+        }
+    }
+    Err("未确认地点列表已关闭并返回地图，已停止寻路，请核对后继续".into())
+}
+
+fn close_story_spot(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    size: (u32, u32),
+) -> Result<(), String> {
+    abort_if_dangerous_resource_screen(cv, frame)?;
+    let close =
+        unique_label(&read(cv, frame, BUTTON_AREA)?, "关闭").ok_or("地点列表已变化，未点击关闭")?;
+    tap_and_refresh(cv, device, frame, cancel, size, close, 500)?;
+    verify_spot_closed(|| {
+        cancel.wait(Duration::from_millis(200));
+        super::super::cn_nav::capture_fresh_frame(cv, device, frame, cancel)?;
+        abort_if_dangerous_resource_screen(cv, frame)?;
+        let buttons = read(cv, frame, BUTTON_AREA)?;
+        let menu = cv
+            .find_element_by_name(Some(frame), "Enhancement", "terminalMenu")?
+            .found;
+        let terminal = cv
+            .find_element_by_name(Some(frame), "Enhancement", "terminalTitle")?
+            .found;
+        let list_visible = !cv
+            .read_cn_story_list(frame)
+            .map_err(|e| e.to_string())?
+            .rows
+            .is_empty();
+        Ok(returned_to_story_map(
+            &buttons,
+            menu,
+            terminal,
+            list_visible,
+        ))
+    })
+}
+
+#[derive(Default)]
+pub(super) struct ViewportProbes(Vec<(&'static str, f64, f64)>);
+
+impl ViewportProbes {
+    pub(super) fn unprobed(&self, kind: &str, x: f64, y: f64) -> bool {
+        !self.0.iter().any(|(prior, px, py)| {
+            *prior == kind && (px - x).abs() < 0.015 && (py - y).abs() < 0.015
+        })
+    }
+
+    pub(super) fn record(&mut self, kind: &'static str, x: f64, y: f64) {
+        self.0.push((kind, x, y));
+    }
+}
+
 fn probe_map_spot_candidate(
     cv: &mut SidecarClient,
     frame: &Path,
@@ -1952,7 +2162,7 @@ fn probe_map_spot_candidate(
     tap_x: f64,
     tap_y: f64,
     fallback_tap_y: f64,
-    story_push: bool,
+    search: SpotSearch<'_>,
 ) -> Result<Option<crate::screen::StoryQuestListView>, String> {
     tap_and_refresh(cv, device, frame, cancel, size, Point::new(tap_x, tap_y), 950)?;
 
@@ -1979,38 +2189,7 @@ fn probe_map_spot_candidate(
         abort_if_dangerous_resource_screen(cv, frame)?;
     }
 
-    for read_try in 0..2 {
-        let opened_view = cv.read_cn_story_list(frame).map_err(|e| e.to_string())?;
-        eprintln!(
-            "[story auto] probe read_try={read_try} rows={}",
-            opened_view
-                .rows
-                .iter()
-                .map(|r| format!(
-                    "{}(ap={:?},prog={:?}/{:?},clr={:?},lock={},free={},rest={})",
-                    r.title, r.ap, r.progress, r.total, r.cleared, r.locked, r.is_free_quest, r.restricted
-                ))
-                .collect::<Vec<_>>()
-                .join(" | ")
-        );
-        if story_push && !opened_view.rows.is_empty() {
-            return Ok(Some(opened_view));
-        }
-        if let Some(list) = opened_view.into_story_map_list() {
-            return Ok(Some(list));
-        }
-        if read_try == 0 && unique_label(&read(cv, frame, BUTTON_AREA)?, "关闭").is_some() {
-            cancel.wait(Duration::from_millis(600));
-            capture_frame(cv, device, frame, cancel)?;
-        } else {
-            break;
-        }
-    }
-    // No pending story item cost, point gate or 0 AP row remains here.
-    if let Some(close) = unique_label(&read(cv, frame, BUTTON_AREA)?, "关闭") {
-        tap_and_refresh(cv, device, frame, cancel, size, close, 650)?;
-    }
-    Ok(None)
+    scan_open_spot(cv, frame, device, cancel, size, search)
 }
 
 /// If the current frame is an open chapter map, locate and open the next
@@ -2027,7 +2206,7 @@ fn try_open_next_map_spot(
     cancel: &OperationCancellation,
     size: (u32, u32),
     settle_polls: usize,
-    story_push: bool,
+    search: SpotSearch<'_>,
 ) -> Result<Option<crate::screen::StoryQuestListView>, String> {
     let mut map_ready = false;
     for attempt in 0..settle_polls.max(1) {
@@ -2035,12 +2214,21 @@ fn try_open_next_map_spot(
         abort_if_dangerous_resource_screen(cv, frame)?;
         let buttons = read(cv, frame, BUTTON_AREA)?;
         if unique_label(&buttons, "关闭").is_some() {
-            let view = cv.read_cn_story_list(frame).map_err(|e| e.to_string())?;
-            return Ok(if story_push {
-                Some(view)
+            // A closing animation can reveal an archive during settling.
+            let header = read(cv, frame, [0.47, 0., 0.53, 0.12])?;
+            let banners = if header_is_empty(&header) {
+                read(cv, frame, BANNER_AREA)?
             } else {
-                view.into_story_map_list()
-            });
+                vec![]
+            };
+            if is_main_interlude_archive(&header, &buttons, &banners, false) {
+                return Ok(None);
+            }
+            if let Some(view) = scan_open_spot(cv, frame, device, cancel, size, search)? {
+                return Ok(Some(view));
+            }
+            map_ready = true;
+            break;
         }
         let on_open_map = unique_label(&buttons, "返回")
             .or_else(|| unique_label(&buttons, "管理室"))
@@ -2104,7 +2292,6 @@ fn try_open_next_map_spot(
         Some(((0.50, 0.24), (0.50, 0.78))), // step up to row 0 top-left
         Some(((0.80, 0.50), (0.22, 0.50))), // row 0: top-right
     ];
-    let mut prev_signature: Option<Vec<(i32, i32)>> = None;
 
     for (pan_idx, pan) in PAN_MOVES.iter().enumerate() {
         cancel.check()?;
@@ -2114,12 +2301,14 @@ fn try_open_next_map_spot(
             let to = Point::new(*tx, *ty).to_physical(size.0, size.1);
             crate::touch::swipe_settled_with_cv(device, cv, size, from, to, 420, 220)?;
             cancel.wait(Duration::from_millis(650));
-            capture_frame(cv, device, frame, cancel)?;
+            super::super::cn_nav::capture_fresh_frame(cv, device, frame, cancel)?;
             abort_if_dangerous_resource_screen(cv, frame)?;
             let _ = dismiss_story_info_modal_if_present(cv, frame, device, cancel, size)?;
         }
 
-        let mut probed_spots: Vec<(i32, i32)> = Vec::new();
+        // A pan invalidates screen coordinates even when the marker layout
+        // looks identical. Keep no screen-space keys outside this viewport.
+        let mut probes = ViewportProbes::default();
         for probe_idx in 0..8 {
             cancel.check()?;
             abort_if_dangerous_resource_screen(cv, frame)?;
@@ -2163,7 +2352,11 @@ fn try_open_next_map_spot(
             if marker.found {
                 candidates.push(("下一个", marker.tap_x, marker.tap_y, marker.fallback_tap_y));
             }
-            for badge in marker.spot_badges.iter().filter(|_| !story_push) {
+            for badge in marker
+                .spot_badges
+                .iter()
+                .filter(|_| matches!(search, SpotSearch::ZeroAp))
+            {
                 let dup = candidates.iter().any(|(_, cx, cy, _)| {
                     (*cx - badge.tap_x).abs() < 0.065 && (*cy - badge.tap_y).abs() < 0.085
                 });
@@ -2171,34 +2364,21 @@ fn try_open_next_map_spot(
                     candidates.push(("橙标地点", badge.tap_x, badge.tap_y, badge.fallback_tap_y));
                 }
             }
-            if probe_idx == 0 {
-                let sig: Vec<(i32, i32)> = candidates
-                    .iter()
-                    .map(|(_, x, y, _)| ((x * 40.0).round() as i32, (y * 40.0).round() as i32))
-                    .collect();
-                if pan_idx > 0 && !sig.is_empty() && prev_signature.as_ref() == Some(&sig) {
-                    break;
-                }
-                prev_signature = Some(sig);
-            }
-            let next_candidate = candidates.into_iter().find(|(_, tx, ty, _)| {
-                let key = ((tx * 16.0).round() as i32, (ty * 16.0).round() as i32);
-                !probed_spots
-                    .iter()
-                    .any(|(px, py)| (*px - key.0).abs() <= 1 && (*py - key.1).abs() <= 1)
-            });
+            let next_candidate = candidates
+                .into_iter()
+                .find(|(kind, tx, ty, _)| probes.unprobed(kind, *tx, *ty));
             let Some((kind, tx, ty, fb_y)) = next_candidate else {
                 break;
             };
-            probed_spots.push(((tx * 16.0).round() as i32, (ty * 16.0).round() as i32));
             eprintln!(
                 "[story auto] pan={pan_idx} probe={probe_idx} map {kind} fresh_tap=({tx:.3},{ty:.3})"
             );
             if let Some(view) =
-                probe_map_spot_candidate(cv, frame, device, cancel, size, tx, ty, fb_y, story_push)?
+                probe_map_spot_candidate(cv, frame, device, cancel, size, tx, ty, fb_y, search)?
             {
                 return Ok(Some(view));
             }
+            probes.record(kind, tx, ty);
         }
     }
     Ok(None)
@@ -2222,6 +2402,8 @@ pub(super) async fn open_main_interlude_story_list(
         move |cv, frame, device, cancel| {
             let size = input_size_for_frame(device, frame)?;
 
+            let mut in_archive = false;
+            let search = if current_map_only { SpotSearch::CurrentMap } else { SpotSearch::ZeroAp };
             // Phase 0: Check current chapter map first (closing a finished spot list once if needed).
             // First abort immediately on any AP-recovery or defeat/continue screen before any input.
             abort_if_dangerous_resource_screen(cv, frame)?;
@@ -2239,7 +2421,7 @@ pub(super) async fn open_main_interlude_story_list(
                 if menu && !terminal {
                     // Dismiss any centered info/unlock modal (`[关闭]`) that leaves
                     // outer `管理室` / `菜单` chrome undimmed in the background.
-                    let _ = dismiss_story_info_modal_if_present(cv, frame, device, cancel, size)?;
+                    let dismissed = dismiss_story_info_modal_if_present(cv, frame, device, cancel, size)?;
                     // If resuming while a pure-story start confirmation dialog
                     // (`该任务没有战斗 / 是否开始任务？ [取消] [任务开始]`) or duplicate
                     // reward replacement dialog (`关于灵衣的替换 [取消] [开始]`) is
@@ -2276,25 +2458,26 @@ pub(super) async fn open_main_interlude_story_list(
                             }
                         }
                     }
-                    let close_btn = unique_label(&buttons, "关闭");
-                    let maybe_archive = close_btn.is_some() && header_is_empty(&header);
-                    let mut post_close_header = header;
-                    if let Some(close) = close_btn {
-                        if !maybe_archive && archive_number(&post_close_header).is_none() {
-                            let current = cv.read_cn_story_list(frame).map_err(|e| e.to_string())?;
-                            if current_map_only && has_uncleared_story_row(&current) { return Ok(Some(current)); }
-                            if let Some(list) = current.into_story_map_list() {
-                                return Ok(Some(list));
-                            }
-                            tap_and_refresh(cv, device, frame, cancel, size, close, 750)?;
-                            post_close_header = read(cv, frame, [0.47, 0., 0.53, 0.12])?;
+                    let (header, buttons) = if dismissed || has_story_confirm {
+                        abort_if_dangerous_resource_screen(cv, frame)?;
+                        (read(cv, frame, [0.47, 0., 0.53, 0.12])?, read(cv, frame, BUTTON_AREA)?)
+                    } else {
+                        (header, buttons)
+                    };
+                    let banners = if unique_label(&buttons, "关闭").is_some() && header_is_empty(&header) {
+                        read(cv, frame, BANNER_AREA)?
+                    } else {
+                        vec![]
+                    };
+                    let page = interlude_page(&header, &buttons, &banners, terminal, || cv.read_cn_story_list(frame))?;
+                    in_archive = page == InterludePage::Archive;
+                    if page == InterludePage::Spot {
+                        if let Some(list) = scan_open_spot(cv, frame, device, cancel, size, search)? {
+                            return Ok(Some(list));
                         }
                     }
-                    if !is_non_story_activity_chrome(&post_close_header, || {
-                        cv.read_cn_story_list(frame)
-                    })? {
-                        if let Some(view) = try_open_next_map_spot(cv, frame, device, cancel, size, 8, current_map_only)?
-                        {
+                    if matches!(page, InterludePage::Map | InterludePage::Spot) {
+                        if let Some(view) = try_open_next_map_spot(cv, frame, device, cancel, size, 8, search)? {
                             return Ok(Some(view));
                         }
                     }
@@ -2309,8 +2492,8 @@ pub(super) async fn open_main_interlude_story_list(
             let mut scrolls: usize = 0;
             let mut back_steps: usize = 0;
             let mut missing_menu: usize = 0;
-            let mut in_archive = false;
             for _ in 0..48 {
+                if in_archive { break; }
                 cancel.check()?;
                 abort_if_dangerous_resource_screen(cv, frame)?;
                 if dismiss_story_info_modal_if_present(cv, frame, device, cancel, size)? {
@@ -2487,18 +2670,9 @@ pub(super) async fn open_main_interlude_story_list(
                         .is_some()
                     && !is_non_story_activity_chrome(&header, || cv.read_cn_story_list(frame))?
                 {
-                    if let Some(view) = try_open_next_map_spot(cv, frame, device, cancel, size, 6, false)?
+                    if let Some(view) = try_open_next_map_spot(cv, frame, device, cancel, size, 6, SpotSearch::ZeroAp)?
                     {
                         return Ok(Some(view));
-                    }
-                }
-
-                // If backing out of TeamConfirm/SupportSelect returned straight onto an
-                // open quest list with uncleared story quests, resume it immediately!
-                if back_steps > 0 && !terminal && unique_label(&buttons, "关闭").is_some() {
-                    let current_list = cv.read_cn_story_list(frame).map_err(|e| e.to_string())?;
-                    if !current_list.point_gate_text.is_empty() || has_uncleared_story_row(&current_list) {
-                        return Ok(Some(current_list));
                     }
                 }
 
@@ -2511,9 +2685,20 @@ pub(super) async fn open_main_interlude_story_list(
                     vec![]
                 };
 
-                if is_main_interlude_archive(&header, &buttons, &banners, terminal) {
-                    in_archive = true;
-                    break;
+                if !terminal && unique_label(&buttons, "关闭").is_some() {
+                    match interlude_page(&header, &buttons, &banners, terminal, || cv.read_cn_story_list(frame))? {
+                        InterludePage::Archive => {
+                            in_archive = true;
+                            break;
+                        }
+                        InterludePage::Spot => {
+                            if let Some(view) = scan_open_spot(cv, frame, device, cancel, size, search)? {
+                                return Ok(Some(view));
+                            }
+                            continue;
+                        }
+                        InterludePage::Other | InterludePage::Map => {}
+                    }
                 }
 
                 if terminal {
@@ -2608,7 +2793,7 @@ pub(super) async fn open_main_interlude_story_list(
                     if !opened_view.point_gate_text.is_empty() || has_uncleared_story_row(&opened_view) {
                         return Ok(Some(opened_view));
                     }
-                    if let Some(view) = try_open_next_map_spot(cv, frame, device, cancel, size, 14, false)?
+                    if let Some(view) = try_open_next_map_spot(cv, frame, device, cancel, size, 14, SpotSearch::ZeroAp)?
                     {
                         return Ok(Some(view));
                     }

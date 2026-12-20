@@ -18,6 +18,41 @@ pub(super) fn parse_detect_response(resp: &serde_json::Value) -> Result<(String,
     Ok((screen.to_string(), score))
 }
 
+fn parse_recovery_dialog(reply: &serde_json::Value) -> Result<(Screen, Option<String>), CvError> {
+    // The general detector maps unrecognized labels to Unknown. Only an
+    // explicit Unknown from the classifier may stand for a masked dialog.
+    let (name, _) = parse_detect_response(reply)?;
+    let screen = name.parse::<Screen>().map_err(|_| "无法核对回复确认画面")?;
+    if screen == Screen::Unknown && reply["screen"].as_str() != Some("Unknown") {
+        return Err("回复确认画面类别无效".into());
+    }
+    let slider = match &reply["apSliderTemplate"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(key) => Some(key.clone()),
+        _ => return Err("回复确认道具图标无效".into()),
+    };
+    Ok((screen, slider))
+}
+
+#[test]
+fn apple_slider_detection_preserves_item_identity_and_rejects_missing_screen() {
+    use serde_json::json;
+    let key = "items/item_apple_bronzed_cobalt";
+    let response = json!({"screen":"APRecovery","apSliderTemplate":key});
+    assert_eq!(
+        parse_recovery_dialog(&response).unwrap(),
+        (Screen::APRecovery, Some(key.into()))
+    );
+    for invalid in [
+        json!({}),
+        json!({"screen":"Unrecognized"}),
+        json!({"screen":"Unknown","apSliderTemplate":false}),
+        json!({"screen":"APRecovery","error":"decoder stopped"}),
+    ] {
+        assert!(parse_recovery_dialog(&invalid).is_err());
+    }
+}
+
 fn parse_storm_stock_response(response: &serde_json::Value) -> Result<Option<u32>, CvError> {
     if let Some(error) = response["error"].as_str() {
         return Err(error.into());
@@ -197,6 +232,15 @@ impl SidecarClient {
         &mut self,
         image_path: Option<&Path>,
     ) -> Result<(String, f64), CvError> {
+        parse_detect_response(&self.detect_response(image_path)?)
+    }
+
+    pub(crate) fn detect_recovery_dialog(&mut self) -> Result<(Screen, Option<String>), CvError> {
+        let reply = self.detect_response(None)?;
+        parse_recovery_dialog(&reply)
+    }
+
+    fn detect_response(&mut self, image_path: Option<&Path>) -> Result<serde_json::Value, CvError> {
         let mut req = request(
             SidecarCommand::Detect,
             serde_json::json!({"diagnostics": self.diagnostic_enabled}),
@@ -211,7 +255,7 @@ impl SidecarClient {
         if image_path.is_none() {
             self.observe_frame_status(&resp);
         }
-        parse_detect_response(&resp)
+        Ok(resp)
     }
 
     /// Search for a template element within a region. Pass `None` to use the

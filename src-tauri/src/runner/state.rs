@@ -9,7 +9,16 @@ use super::*;
 // Battle state
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+pub(crate) struct SpeedCheck {
+    pub turn: (usize, usize),
+    pub started: Instant,
+    pub next_tap: Instant,
+    pub attempts: u32,
+}
+
 pub(crate) struct BattleState {
+    pub(crate) speed_check: Option<SpeedCheck>,
     /// Explicit finite state for the battle runner's screen/action flow.
     /// Counters below are context carried by this state machine; transient
     /// "where are we in the flow?" facts live in `flow` instead of booleans.
@@ -92,6 +101,7 @@ pub(crate) struct BattleState {
 impl BattleState {
     pub(crate) fn new() -> Self {
         Self {
+            speed_check: None,
             flow: BattleFlowState::PreBattle,
             attack_animation_skip_at: None,
             current_scene_index: 0,
@@ -129,6 +139,13 @@ impl BattleState {
         let transition = battle_flow_transition(self.flow, event);
         if transition.accepted {
             self.flow = transition.next;
+            if matches!(
+                event,
+                BattleFlowEvent::AttackCardsSubmitted { .. }
+                    | BattleFlowEvent::BattleResultObserved
+            ) {
+                self.speed_check = None;
+            }
             match event {
                 BattleFlowEvent::AttackButtonTapped { at } => {
                     self.first_attack_tap.get_or_insert(at);
@@ -387,6 +404,7 @@ pub(crate) fn battle_flow_transition(
             BattleFlowState::PreBattle
             | BattleFlowState::AwaitingBattleLoad { .. }
             | BattleFlowState::BattleReady
+            | BattleFlowState::AttackScreen
             | BattleFlowState::AwaitingAttackResolution { .. },
             BattleFlowEvent::BattleActionable,
         ) => Some(BattleFlowState::BattleReady),
