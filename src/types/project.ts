@@ -132,6 +132,8 @@ export interface GrandServantConfig {
   lancerRole?: LancerGrandRole | null;
 }
 
+export type ApRecoveryOrder = "largeFirst" | "smallFirst";
+
 export type BattleApRecoveryItem =
   | "gold"
   | "silver"
@@ -232,6 +234,7 @@ export interface Project {
   repeatMode?: BattleRepeatMode | null;
   repeatCount?: number | null;
   apRecoveryItems?: BattleApRecoveryItem[];
+  apRecoveryOrder?: ApRecoveryOrder;
   /** Per-item cap for one automation run. `null`/missing means unlimited. */
   apRecoveryLimits?: Partial<Record<BattleApRecoveryItem, number | null>>;
 }

@@ -341,25 +341,28 @@ export function SupportSettingsDialog({
                 <DiamondSwitch size="1" checked={grandMode} onCheckedChange={setGrandMode} aria-label="冠位从者" />
                 <span>{grandMode ? "冠位" : "非冠位"}</span>
               </div>
-              {!servant && !grandMode && (
+              {!servant && (
                 <div className="support-settings-class-row">
                   <span>筛选职阶</span>
                   <Select.Root
                     size="1"
-                    value={supportClassFilter ?? "auto"}
+                    value={supportClassFilter === "none" ? "keep" : supportClassFilter ?? "auto"}
                     onValueChange={(value) => setSupportClassFilter(value === "auto" ? null : value)}
                   >
                     <Select.Trigger aria-label="筛选职阶" className="support-settings-class-select" />
                     <Select.Content position="popper" className="settings-select-menu">
                       {SUPPORT_CLASS_FILTER_OPTIONS.map((option) => (
                         <Select.Item key={option.value} value={option.value}>
-                          {option.label}
+                          {grandMode && option.value === "auto" ? "默认（不切换）" : option.label}
                         </Select.Item>
                       ))}
                     </Select.Content>
                   </Select.Root>
                 </div>
               )}
+              {!servant && grandMode && <Text size="1" color="gray">
+                冠位戴冠战请保持「不切换」；终章柱子战等混搭助战可指定职阶页签
+              </Text>}
               <div className="support-settings-score-row">
                 <div>
                   <label className="support-settings-field">

@@ -82,6 +82,47 @@ fn first_page_with_only_ordinary_rows_already_ends_the_grand_scan() {
 }
 
 #[test]
+fn mixed_grand_raid_or_explicit_tab_scans_past_ordinary_rows_but_only_accepts_grand() {
+    let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+    config.support_grand_mode = true;
+    let mut row = support_row(None, vec![], vec![]);
+    row.score_anchor = Some(anchor_at_y(0.33));
+    for (raid, tab) in [
+        (true, None),
+        (true, Some("keep")),
+        (false, Some("berserker")),
+        (false, Some("all")),
+        (false, Some("extra")),
+        (false, Some("caster")),
+    ] {
+        config.support_class_filter = tab.map(str::to_owned);
+        let mixed = mixed_grand_support(&config, raid);
+        assert!(mixed);
+        let first = grand_page_probe(&[0.33, 0.61], &[Some(0.2), Some(0.3)]).with_mixed_sort(mixed);
+        assert!(!first.allows_candidate(true, &row));
+        assert!(!support_list_exhausted(first.exhausted(), || Ok(false)).unwrap());
+        assert!(support_list_exhausted(first.exhausted(), || Ok(true)).unwrap());
+        assert!(!first.mixed_scroll_limit(2, 3));
+        assert!(first.mixed_scroll_limit(3, 3));
+        assert!(support_grand_section_probe_message(&first).contains("混排列表"));
+        let second =
+            grand_page_probe(&[0.33, 0.61], &[Some(0.95), Some(0.2)]).with_mixed_sort(mixed);
+        assert!(second.allows_candidate(true, &row));
+        assert!(!second.exhausted());
+    }
+    for tab in [None, Some("none"), Some("keep"), Some("auto")] {
+        config.support_class_filter = tab.map(str::to_owned);
+        let mixed = mixed_grand_support(&config, false);
+        assert!(!mixed);
+        let single = grand_page_probe(&[0.33], &[Some(0.2)]).with_mixed_sort(mixed);
+        assert!(single.exhausted());
+        assert!(!single.mixed_scroll_limit(3, 3));
+    }
+    config.support_grand_mode = false;
+    assert!(!mixed_grand_support(&config, true));
+}
+
+#[test]
 fn all_grand_rows_continue_scanning() {
     let probe = grand_page_probe(&[0.33, 0.61], &[Some(0.96), Some(0.94)]);
     assert!(!probe.exhausted());
@@ -363,11 +404,22 @@ fn unrestricted_teatime_support_defaults_to_caster_and_honors_explicit_overrides
         Some(("all".to_string(), SupportClassFilterMode::AllClasses))
     );
 
-    // Grand mode never taps ordinary class tabs.
+    // Grand mode never infers Caster, but mixed lists allow explicit tabs.
     let mut grand_payload = payload.clone();
     grand_payload["supportGrandMode"] = serde_json::json!(true);
     let grand_cfg: RunConfig = serde_json::from_value(grand_payload).unwrap();
     assert_eq!(unrestricted_support_class_filter(&grand_cfg), None);
+    let mut grand_cfg = grand_cfg;
+    for key in ["keep", "none", "auto"] {
+        grand_cfg.support_class_filter = Some(key.into());
+        assert_eq!(unrestricted_support_class_filter(&grand_cfg), None);
+    }
+    for key in ["berserker", "caster", "extra", "all"] {
+        grand_cfg.support_class_filter = Some(key.into());
+        let (tab, mode) = unrestricted_support_class_filter(&grand_cfg).unwrap();
+        assert_eq!(tab, key);
+        assert_eq!(mode == SupportClassFilterMode::AllClasses, key == "all");
+    }
 
     // Non-Teatime CE without explicit class keeps the current tab untouched.
     let mut other_ce_payload = minimal_run_config_json();

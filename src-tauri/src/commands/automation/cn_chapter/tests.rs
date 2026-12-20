@@ -1,6 +1,6 @@
 use super::readings::{
-    archive_entry, archive_for, archive_number, banner_match, banner_point, chapter_matches,
-    chapter_suffix, evaluate_banner_clear_status, is_bottom_right_map_hud,
+    archive_entry, archive_for, archive_number, banner_match, banner_point, canonical,
+    chapter_matches, chapter_suffix, evaluate_banner_clear_status, is_bottom_right_map_hud,
     is_main_interlude_archive, is_map_hud_zone, map_geometry_trust, map_pan_swipe_endpoints,
     map_spots_confirm_chapter, pick_uncompleted_main_interlude_banner, resolve_unique_anchor,
     spot_point, spot_point_disambiguated, spot_tap_point, unique_label, validate_free_entry,
@@ -4566,6 +4566,37 @@ fn bundled_chapter_maps() -> Vec<ChapterMap> {
 }
 
 #[test]
+fn raid_navigation_ends_at_verified_spot_even_when_only_decisive_battle_remains() {
+    use super::runtime::{raid_spot_target, verify_open_listing};
+    use crate::commands::automation::cn_activity::{raid_list, RaidList};
+    let maps = bundled_chapter_maps();
+    let map = maps
+        .iter()
+        .find(|m| m.spots.iter().any(|s| s.id == 40712))
+        .unwrap();
+    let title = "大蛇·冻土 追忆战α";
+    let spot = raid_spot_target(map, 4000806, title).unwrap();
+    assert_eq!(spot.id, 40712);
+    assert!(raid_spot_target(map, 4000801, title).is_err());
+    assert!(raid_spot_target(map, 4000741, title).is_err());
+    let outcome = verify_open_listing(
+        map,
+        &spot.name,
+        std::slice::from_ref(&spot.name),
+        |_| Ok(Some((Point::new(0.05, 0.05), vec![fragment(&spot.name)]))),
+        || Ok(()),
+    )
+    .unwrap();
+    assert!(matches!(outcome, OpenListingOutcome::Matched));
+    let mut rows = [fragment("大蛇·冻土 决断战"), fragment("AP 26")];
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.region.x = 0.6;
+        row.region.y = 0.2 + i as f64 * 0.08;
+    }
+    assert_eq!(raid_list(&rows, title, 40), RaidList::Defeated);
+}
+
+#[test]
 fn bundled_pseudo_singularities_distinguish_seraph_from_numbered_chapters() {
     use super::readings::ChapterCatalog;
     use super::runtime::other_chapter_visible;
@@ -5587,4 +5618,11 @@ fn swallowed_close_or_modal_never_confirms_map_return() {
     );
     let mut animation = [false, true].into_iter();
     verify_spot_closed(|| Ok(animation.next().unwrap())).unwrap();
+}
+
+#[test]
+fn chapter_full_width_ascii_preserves_greek_tier_identity() {
+    assert_eq!(canonical("Ｍ·光谱　追忆战ζ"), canonical("M·光谱 追忆战ζ"));
+    assert_eq!(canonical("Ｌｏｓｔｂｅｌｔ－Ｎｏ．１"), "LostbeltNo1");
+    assert_ne!(canonical("追忆战α"), canonical("追忆战ａ"));
 }

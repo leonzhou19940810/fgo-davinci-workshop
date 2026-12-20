@@ -43,6 +43,20 @@ pub(crate) struct ActivityReturn {
     pub kind: String,
 }
 
+impl BondRoute {
+    pub(super) fn zero_pod_raid_preview(&self) -> bool {
+        self.awaiting_entry
+            && self
+                .activity
+                .as_ref()
+                .is_some_and(|a| a.kind == "raid" && a.storm_pods == 0)
+    }
+
+    pub(crate) fn is_raid(&self) -> bool {
+        !self.awaiting_entry && self.activity.as_ref().is_some_and(|a| a.kind == "raid")
+    }
+}
+
 pub(crate) fn remember_activity_route(
     app: &crate::ProfileApp,
     quest: &crate::commands::quest_guide::ActivityQuest,
@@ -156,17 +170,41 @@ pub(crate) fn take_route(
     app: &crate::ProfileApp,
     token: Option<&str>,
 ) -> Result<Option<BondRoute>, String> {
+    route_for_use(app, token, None)
+}
+
+pub(super) fn route_for_use(
+    app: &crate::ProfileApp,
+    token: Option<&str>,
+    starting: Option<&RunConfig>,
+) -> Result<Option<BondRoute>, String> {
     let path = root(app).join("last-quest.json");
-    let lock = open_lock_file(&path.with_extension("lock")).map_err(|e| e.to_string())?;
-    lock.lock().map_err(|e| e.to_string())?;
-    let route: Option<BondRoute> = read_json_or_default(&path, "关卡返回位置")?;
     let serial = app
         .state::<Mutex<AdbDeviceSettings>>()
         .lock_or_recover()
         .selected_adb_serial
         .clone();
-    let route = bind_route(route, serial.as_deref(), token)?;
-    write_json_atomic(&path, &Option::<BondRoute>::None, "关卡返回位置")?;
+    read_bound_route(&path, serial.as_deref(), token, starting)
+}
+
+fn read_bound_route(
+    path: &Path,
+    serial: Option<&str>,
+    token: Option<&str>,
+    starting: Option<&RunConfig>,
+) -> Result<Option<BondRoute>, String> {
+    let lock = open_lock_file(&path.with_extension("lock")).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    let route = bind_route(read_json_or_default(path, "关卡返回位置")?, serial, token)?;
+    if let Some(config) = starting {
+        cn_battle_maintenance::preview_entry(config, route.as_ref())?;
+        // This quotation is replaced only by the verified arrival receipt.
+        // Catalog, device and team preflight errors must leave it retryable.
+        if route.as_ref().is_some_and(BondRoute::zero_pod_raid_preview) {
+            return Ok(route);
+        }
+    }
+    write_json_atomic(path, &Option::<BondRoute>::None, "关卡返回位置")?;
     Ok(route)
 }
 

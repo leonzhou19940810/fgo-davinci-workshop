@@ -1,4 +1,5 @@
 import type {
+  ApRecoveryOrder,
   BattleApRecoveryItem,
   BattleApRecoveryLimits,
   GrandChainPriorityItem,
@@ -48,6 +49,7 @@ export interface ProjectRunConfigOptions {
   repeatMission?: boolean;
   maxMissionRuns?: number | null;
   apRecoveryItems?: BattleApRecoveryItem[];
+  apRecoveryOrder?: ApRecoveryOrder;
   apRecoveryLimits?: BattleApRecoveryLimits;
 }
 
@@ -128,6 +130,7 @@ export function buildProjectRunConfig(
     maxSupportScrolls: 3,
     repeatMission: options.repeatMission ?? false,
     maxMissionRuns: options.maxMissionRuns ?? null,
+    apRecoveryOrder: options.apRecoveryOrder ?? project.apRecoveryOrder ?? "largeFirst",
     apRecoveryItems: options.apRecoveryItems ?? orderedApRecoveryItems(project),
     apRecoveryLimits: options.apRecoveryLimits ?? projectApRecoveryLimits(project),
     stopOnFiveStarCeDrop,

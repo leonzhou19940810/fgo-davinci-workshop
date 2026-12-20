@@ -57,6 +57,7 @@ fn test_project(id: &str, name: &str, advanced_mode: bool) -> Project {
         repeat_mode: Some(ProjectRepeatMode::Single),
         repeat_count: None,
         ap_recovery_items: Vec::new(),
+        ap_recovery_order: Default::default(),
         ap_recovery_limits: Default::default(),
     }
 }

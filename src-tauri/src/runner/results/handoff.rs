@@ -1,4 +1,5 @@
 use super::*;
+use crate::runner::click_firewall::Gesture;
 use crate::runner::engine::CompletionMessage;
 
 /// After a transient warning, discard the entire poll, including any other
@@ -285,5 +286,335 @@ impl Runner {
         Ok(Some(self.finish_story_clear_post_battle_handoff(
             "本场剧情战斗已返回关卡列表，交回核对进度",
         )))
+    }
+}
+
+use crate::commands::automation::cn_activity::{
+    raid_list, raid_map_chrome, RaidList, RAID_DEPLETED,
+};
+
+/// One settlement owns the map until a single verified row tap reaches support/AP.
+/// This is separate from Continue's own latch, which must retain its existing semantics.
+#[derive(Default)]
+pub(in crate::runner) struct RaidReturn {
+    accounted: bool,
+    submitted: bool,
+    polls: u32,
+    stable: Option<RaidList>,
+    previous_list: Option<String>,
+    upward: bool,
+}
+
+impl RaidReturn {
+    fn same_list(a: &RaidList, b: &RaidList) -> bool {
+        match (a, b) {
+            (RaidList::Target(a), RaidList::Target(b)) => {
+                (a.y - b.y).abs() <= 0.015 && (a.x - b.x).abs() <= 0.015
+            }
+            _ => a == b,
+        }
+    }
+
+    fn stable_list(&mut self, list: RaidList) -> Option<RaidList> {
+        let stable = self
+            .stable
+            .as_ref()
+            .is_some_and(|a| Self::same_list(a, &list));
+        self.stable = Some(list);
+        if stable {
+            self.stable.take()
+        } else {
+            None
+        }
+    }
+}
+
+fn read_raid_map(
+    port: &mut dyn io::ObservationPort,
+    title: &str,
+    ap: u32,
+) -> io::Reading<RaidList> {
+    let rows = port
+        .ocr(NormRect {
+            x: 0.,
+            y: 0.,
+            w: 1.,
+            h: 1.,
+        })?
+        .fragments;
+    let list = raid_list(&rows, title, ap);
+    if list == RaidList::Unreadable {
+        return Ok(list);
+    }
+    let (close, menu) = raid_map_chrome(&rows);
+    // Both anchors can prove a map return without authorizing list input.
+    let confirmed = if matches!(list, RaidList::Outside | RaidList::NeedsTierEvidence) {
+        close && (menu || port.element("Enhancement", "terminalMenu")?.found)
+    } else {
+        close || menu || port.element("Enhancement", "terminalMenu")?.found
+    };
+    Ok(if confirmed {
+        list
+    } else {
+        RaidList::Unreadable
+    })
+}
+
+impl Runner {
+    fn raid_map_observation(
+        port: &mut dyn io::ObservationPort,
+        title: &str,
+        ap: u32,
+    ) -> io::Reading<RaidList> {
+        if let Some(stream) = port.dialog_stream() {
+            // The chrome, absence of a dialog, title, siblings and AP must all
+            // describe the same frame, even if the list moves during OCR.
+            let mut reading = RaidList::Unreadable;
+            stream.read_frame(None, &mut |frame| {
+                if frame.screen()? == Screen::Unknown {
+                    reading = read_raid_map(frame, title, ap)?;
+                }
+                Ok(())
+            })?;
+            Ok(reading)
+        } else {
+            read_raid_map(port, title, ap)
+        }
+    }
+
+    fn finish_raid_as_planned(&self) -> GuardedPoll {
+        self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+        GuardedPoll::Stop(Some(("RaidMap", "柱子战已结算，按计划结束任务")))
+    }
+
+    fn send_raid_input(
+        &mut self,
+        gesture: Gesture,
+        expected: &RaidList,
+        title: &str,
+        ap: u32,
+    ) -> AutomationResult<GuardedPoll> {
+        if self.resume_pending() {
+            return Err(checkpoint::UNPROVEN.into());
+        }
+        // Accounting, maintenance and the ordinary resource firewall can take
+        // time. Recheck the exact list immediately before the one permitted input.
+        let stop = &self.stop_after_current;
+        let sent = self
+            .touch
+            .dispatch_if(self.io.port(), &self.cancel, gesture, |port| {
+                let live = Self::raid_map_observation(port, title, ap);
+                // A stop request can arrive during the final full-frame OCR.
+                if stop.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                Ok(live
+                    .recoverable()?
+                    .is_ok_and(|list| RaidReturn::same_list(expected, &list)))
+            })?;
+        Ok(if sent {
+            GuardedPoll::Proceed
+        } else if self.should_stop_after_current() {
+            self.finish_raid_as_planned()
+        } else {
+            GuardedPoll::Reobserve
+        })
+    }
+
+    /// Standard farming can reach setup without a Continue dialog or a
+    /// bound route. The accepted result, not a screen change alone, arms it.
+    pub(in crate::runner) fn observe_regular_reentry(
+        &mut self,
+        screen: Screen,
+    ) -> AutomationResult<GuardedPoll> {
+        if self.config.chapter_clear
+            || self.config.story_clear
+            || self.interlude.is_some()
+            || self.rank_up_quest_active()
+        {
+            return Ok(GuardedPoll::Proceed);
+        }
+        if is_battle_result_screen(screen) && !self.battle_result_continue_handled {
+            self.battle.settlement_pending = true;
+        }
+        if !self.battle.settlement_pending
+            || !matches!(screen, Screen::SupportSelect | Screen::TeamConfirm)
+        {
+            return Ok(GuardedPoll::Proceed);
+        }
+        if !self.account_regular_result()? {
+            self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+            return Ok(GuardedPoll::Stop(Some((
+                "BattleResult",
+                "本场已结算，按计划结束任务",
+            ))));
+        }
+        if self.maintenance_rotation_due {
+            if self.bond_route.is_none() {
+                return Err(
+                    "原任务未绑定关卡，无法自动返回同关；请从关卡资料绑定后重新开始".into(),
+                );
+            }
+            return self.handoff_after_settlement();
+        }
+        self.reset_for_next_mission();
+        Ok(GuardedPoll::Proceed)
+    }
+
+    pub(in crate::runner) fn bound_cn_raid(&self) -> bool {
+        self.server == Server::Cn && self.bond_route.as_ref().is_some_and(|r| r.is_raid())
+    }
+
+    pub(in crate::runner) fn poll_raid_return(
+        &mut self,
+        state: &mut RaidReturn,
+        screen: Screen,
+    ) -> AutomationResult<GuardedPoll> {
+        if !self.bound_cn_raid() {
+            return Ok(GuardedPoll::Proceed);
+        }
+        if matches!(screen, Screen::SupportSelect | Screen::TeamConfirm)
+            || (state.submitted && screen == Screen::APRecovery)
+        {
+            // The user can also select the row while we are inspecting the map.
+            // If accounting already happened, only the per-battle reset is owed.
+            if state.accounted && !state.submitted {
+                self.reset_for_next_mission();
+            }
+            *state = RaidReturn::default();
+            return Ok(GuardedPoll::Proceed);
+        }
+        if !state.accounted {
+            // Only results accepted after the battle-load gate can arm a
+            // return. A raw Loot label during loading is not settlement.
+            if !self.battle.settlement_pending || is_battle_result_screen(screen) {
+                *state = RaidReturn::default();
+                return Ok(GuardedPoll::Proceed);
+            }
+            if screen == Screen::APRecovery {
+                return Err("柱子战尚未确认返回地图，出现 AP 回复弹窗，已安全暂停".into());
+            }
+        }
+        if self.is_cancelled() {
+            return Ok(GuardedPoll::Stop(None));
+        }
+        state.polls += 1;
+        if state.polls > 32 {
+            return Err(if state.submitted {
+                "柱子战关卡已点击一次，未能核对助战或 AP 回复页，已停止，未重复点击"
+            } else {
+                "无法核对柱子战地图、弹窗、难度顺序或 AP，已安全停止，请检查关卡列表"
+            }
+            .into());
+        }
+        if state.submitted || screen != Screen::Unknown {
+            state.stable = None;
+            return Ok(GuardedPoll::Reobserve);
+        }
+        let route = self.bond_route.as_ref().unwrap();
+        let (title, ap) = (route.title.clone(), route.ap);
+        let reading = Self::raid_map_observation(self.observations(), &title, ap)
+            .recoverable()?
+            .unwrap_or(RaidList::Unreadable);
+        if reading == RaidList::Unreadable {
+            state.stable = None;
+            return Ok(GuardedPoll::Reobserve);
+        }
+        if reading == RaidList::NeedsTierEvidence {
+            // The target is visible. Discard any earlier missing-row scroll proof.
+            state.previous_list = None;
+            state.upward = false;
+        }
+        let Some(list) = state.stable_list(reading) else {
+            return Ok(GuardedPoll::Reobserve);
+        };
+        let may_repeat = if state.accounted {
+            self.may_repeat_after(self.completed_mission_runs)
+        } else {
+            state.accounted = true;
+            self.account_regular_result()?
+        };
+        // An already verified defeat is terminal even on the very last run.
+        // Never scroll to investigate a missing row after reaching the cap.
+        if matches!(list, RaidList::Defeated) {
+            return Ok(self.finish_depleted_raid());
+        }
+        if !may_repeat || self.is_cancelled() || self.should_stop_after_current() {
+            return Ok(self.finish_raid_as_planned());
+        }
+        if list == RaidList::NeedsTierEvidence {
+            return Ok(GuardedPoll::Reobserve);
+        }
+        if self.maintenance_rotation_due {
+            return self.handoff_after_settlement();
+        }
+        match list {
+            RaidList::Target(point) => {
+                self.emit("RaidMap", "已核对原柱子战关卡与 AP，重新出击");
+                let input = self.send_raid_input(Gesture::Tap(point), &list, &title, ap)?;
+                if input != GuardedPoll::Proceed {
+                    return Ok(input);
+                }
+                state.submitted = true;
+                state.polls = 0;
+                self.battle_result_continue_handled = false;
+                self.reset_for_next_mission();
+            }
+            RaidList::Siblings(ref key) => {
+                if state.previous_list.as_ref() == Some(key) {
+                    if state.upward {
+                        return Ok(self.finish_depleted_raid());
+                    }
+                    state.upward = true;
+                }
+                let top = Point::new(0.75, 0.34);
+                let bottom = Point::new(0.75, 0.72);
+                let (from, to) = if state.upward {
+                    (top, bottom)
+                } else {
+                    (bottom, top)
+                };
+                let input = self.send_raid_input(
+                    Gesture::Swipe(from, to, 420, Some(260)),
+                    &list,
+                    &title,
+                    ap,
+                )?;
+                if input != GuardedPoll::Proceed {
+                    state.previous_list = None;
+                    return Ok(input);
+                }
+                state.previous_list = Some(key.clone());
+            }
+            RaidList::Outside => return Ok(GuardedPoll::Reobserve),
+            RaidList::WrongAp => return Err("柱子战 AP 与原关不符，已停止，未点击其他关卡".into()),
+            _ => unreachable!(),
+        }
+        Ok(GuardedPoll::Reobserve)
+    }
+
+    fn handoff_after_settlement(&mut self) -> AutomationResult<GuardedPoll> {
+        self.maintenance_team_checked = false;
+        // The game has already left settlement. Request the same durable
+        // rotation handoff without clicking Continue's close button.
+        if let Some(app) = self.io.app() {
+            crate::commands::automation::cn_battle_maintenance::request_rotation(
+                app,
+                &self.config,
+                self.completed_mission_runs,
+                &self.ap_recovery_usage,
+            )?;
+        }
+        self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+        Ok(GuardedPoll::Stop(Some((
+            "BattleMaintenance",
+            "已结算本场，返回原关编队核对羁绊与候补",
+        ))))
+    }
+
+    fn finish_depleted_raid(&self) -> GuardedPoll {
+        self.progress.lock_or_recover().raid_depleted = true;
+        self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+        GuardedPoll::Stop(Some(("RaidMap", RAID_DEPLETED)))
     }
 }

@@ -81,6 +81,8 @@ fn quest(kind: &str) -> ActivityQuest {
         quest_id: 94150841,
         title: "冠位钻研战〔弓兵〕 Ⅰ".into(),
         war: "冠位戴冠战\n弓兵".into(),
+        spot: String::new(),
+        recommend_lv: None,
         kind: kind.into(),
         ap: 40,
         storm_pods: 1,
@@ -1121,6 +1123,8 @@ fn cost_dialog_fade_in_unreadable_retries_bounded_frames_while_confirmed_mismatc
         quest_id: 94151247,
         title: "冠位钻研战〔魔术师〕 Ⅶ".into(),
         war: "冠位戴冠战\n魔术师".into(),
+        spot: String::new(),
+        recommend_lv: None,
         kind: "grand".into(),
         ap: 40,
         storm_pods: 0,
@@ -1323,6 +1327,8 @@ fn cost_dialog_fade_in_unreadable_retries_bounded_frames_while_confirmed_mismatc
         quest_id: 94151307,
         title: "冠位钻研战〔额外职阶Ⅰ〕 地Ⅶ".into(),
         war: "冠位戴冠战\n额外职阶Ⅰ".into(),
+        spot: String::new(),
+        recommend_lv: None,
         kind: "grand".into(),
         ap: 40,
         storm_pods: 0,
@@ -1590,6 +1596,8 @@ mod prop_tests {
                 quest_id: 94151200 + (class_idx * 10 + tier_idx) as u32,
                 title: format!("冠位钻研战〔{cls}〕 {tier}"),
                 war: format!("冠位戴冠战\n{cls}"),
+                spot: String::new(),
+                recommend_lv: None,
                 kind: "grand".into(),
                 ap: 40,
                 storm_pods: required_pods,
@@ -1831,6 +1839,8 @@ mod prop_tests {
             quest_id: 94151299,
             title: "冠位钻研战〔额外职阶Ⅰ〕 风Ⅲ".into(),
             war: "冠位戴冠战\n额外职阶Ⅰ".into(),
+            spot: String::new(),
+            recommend_lv: None,
             kind: "grand".into(),
             ap: 40,
             storm_pods: 1,
@@ -2075,4 +2085,229 @@ fn missing_grand_arrows_wait_without_consuming_a_visit() {
             matches!(state.next(&live, &q, false), Ok(Action::Tap(p)) if Some(p) == if upward { live.up } else { live.down })
         );
     }
+}
+
+pub(crate) fn raid_rows(tiers: &str) -> Vec<OcrFragment> {
+    let row = |text: String, x, y| OcrFragment {
+        text,
+        region: area(x, y, 0.18, 0.03),
+        ocr_confidence: 0.98,
+    };
+    let mut rows = vec![
+        row("关闭".into(), 0.03, 0.04),
+        row("菜单".into(), 0.87, 0.92),
+    ];
+    for (i, tier) in tiers.chars().enumerate() {
+        let y = 0.15 + 0.12 * i as f64;
+        rows.push(row(format!("M·光谱 追忆战{tier}"), 0.58, y));
+        rows.push(row("ＡＰ　４０".into(), 0.59, y + 0.065));
+    }
+    rows
+}
+
+#[test]
+fn raid_all_six_tiers_in_both_orders_require_exact_unique_same_row_ap() {
+    assert_eq!(canonical("Ｍ·光谱 追忆战ζ"), canonical("M·光谱 追忆战ζ"));
+    for order in ["ζεδγβα", "αβγδεζ"] {
+        let mut v = view("loading");
+        v.rows = raid_rows(order);
+        for (i, tier) in order.chars().enumerate() {
+            let q = ActivityQuest {
+                title: format!("Ｍ·光谱 追忆战{tier}"),
+                storm_pods: 0,
+                ..quest("raid")
+            };
+            let mut state = RouteState::default();
+            assert!(matches!(state.next(&v, &q, false).unwrap(),
+                Action::Quote(p) if p.ap == 40 && p.confirmation_required && p.storm_pods == 0));
+            let Action::EnterRow(p) = state.next(&v, &q, true).unwrap() else {
+                panic!()
+            };
+            assert!((p.y - (0.165 + i as f64 * 0.12)).abs() < 0.001);
+        }
+    }
+    let mut rows = raid_rows("αβ");
+    rows.remove(3);
+    assert_eq!(raid_list(&rows, "Ｍ光谱追忆战α", 40), RaidList::Unreadable);
+    rows.insert(3, raid_rows("α")[3].clone());
+    rows[3].text = "AP 26".into();
+    assert_eq!(raid_list(&rows, "Ｍ光谱追忆战α", 40), RaidList::WrongAp);
+}
+
+#[test]
+fn raid_confusables_duplicates_and_nonmonotone_siblings_retry_without_input() {
+    for (seen, wanted) in [
+        ("a", "α"),
+        ("B", "β"),
+        ("y", "γ"),
+        ("e", "ε"),
+        ("8", "ζ"),
+        ("αα", "α"),
+        ("ζεδβγα", "β"),
+        ("ζεδγγα", "α"),
+        ("αβδεγζ", "α"),
+    ] {
+        let mut v = view("loading");
+        v.rows = raid_rows(seen);
+        let q = ActivityQuest {
+            title: format!("Ｍ·光谱 追忆战{wanted}"),
+            storm_pods: 0,
+            ..quest("raid")
+        };
+        let mut route = RouteState::default();
+        for _ in 0..10 {
+            assert!(matches!(route.next(&v, &q, true).unwrap(), Action::Wait));
+        }
+        assert!(route.next(&v, &q, true).is_err());
+    }
+    let mut rows = raid_rows("ζεδγβα");
+    rows[6].text = "其他空想树 追忆战α".into();
+    assert!(matches!(
+        raid_list(&rows, "Ｍ光谱追忆战α", 40),
+        RaidList::Target(_)
+    ));
+}
+
+#[test]
+fn raid_danger_and_unknown_dialog_veto_the_underlying_list() {
+    for text in [
+        "使用圣晶石",
+        "行动力回复",
+        "是否续关",
+        "确认",
+        "关闭",
+        "取消",
+        "复活",
+    ] {
+        let mut rows = raid_rows("α");
+        rows.push(OcrFragment {
+            text: text.into(),
+            region: area(0.4, 0.72, 0.12, 0.04),
+            ocr_confidence: 1.,
+        });
+        assert_eq!(raid_list(&rows, "Ｍ光谱追忆战α", 40), RaidList::Unreadable);
+    }
+    for text in ["已击退", "讨伐完成", "剩余 0", "决断战"] {
+        let mut rows = raid_rows("α");
+        rows[2].text = text.into();
+        rows[3].text = "AP 26".into();
+        assert_eq!(raid_list(&rows, "Ｍ光谱追忆战α", 40), RaidList::Unreadable);
+        rows[2].text = format!("Ｍ·光谱 {text}");
+        assert_eq!(raid_list(&rows, "Ｍ光谱追忆战α", 40), RaidList::Defeated);
+    }
+}
+
+#[test]
+fn raid_foreign_defeat_relocates_instead_of_stopping_target_tree() {
+    let q = ActivityQuest {
+        title: "大蛇·冻土 追忆战α".into(),
+        storm_pods: 0,
+        ..quest("raid")
+    };
+    let mut opened = view("loading");
+    opened.rows = raid_rows("α");
+    opened.rows[2].text = "大蛇·冻土 决断战".into();
+    opened.rows[3].text = "AP 26".into();
+    for submit in [false, true] {
+        assert_eq!(
+            RouteState::default().next(&opened, &q, submit).unwrap_err(),
+            RAID_DEPLETED
+        );
+    }
+    for other in ["Ｍ·光谱 决断战", "Ｍ·光谱 追忆战β", "Ｍ·光谱 已击退"] {
+        let mut v = view("loading");
+        v.rows = raid_rows("β");
+        v.rows[2].text = other.into();
+        v.rows[3].text = "AP 26".into();
+        let mut status = v.rows[2].clone();
+        status.text = "已击退".into();
+        v.rows.push(status);
+        assert_eq!(raid_preflight(&v, &q).unwrap(), RaidList::Outside);
+        assert!(matches!(
+            RouteState::default().next(&v, &q, true),
+            Ok(Action::Wait)
+        ));
+        v.rows[2].text = "大蛇·冻土 追忆战β".into();
+        assert_eq!(raid_preflight(&v, &q).unwrap(), RaidList::Defeated);
+        v.rows[4].text = other.into();
+        assert_eq!(raid_preflight(&v, &q).unwrap(), RaidList::Unreadable);
+    }
+}
+
+#[test]
+fn raid_two_visible_tiers_require_distinguishing_level_or_stars_and_reject_swap() {
+    for (order, a, b) in [
+        ("βα", "推荐 Lv.110★★★", "Lv.120★★★"),
+        ("αβ", "推荐等级120", "推荐Ｌｖ．１１０"),
+        ("εδ", "Lv.100★", "Lv.100★★"),
+    ] {
+        let mut rows = raid_rows(order);
+        let title = rows[2].text.clone();
+        assert_eq!(raid_list(&rows, &title, 40), RaidList::NeedsTierEvidence);
+        let mut mixed = rows.clone();
+        mixed.push(OcrFragment {
+            text: "已击退".into(),
+            region: area(0.62, 0.53, 0.18, 0.03),
+            ocr_confidence: 0.99,
+        });
+        assert_eq!(raid_list(&mixed, &title, 40), RaidList::NeedsTierEvidence);
+        for (i, label) in [(3, a), (5, b)] {
+            let mut level = rows[i].clone();
+            level.region.x = 0.78;
+            level.text = label.into();
+            rows.push(level);
+        }
+        assert!(matches!(raid_list(&rows, &title, 40), RaidList::Target(_)));
+        let second = rows[4].text.clone();
+        rows[4].text = title.clone();
+        rows[2].text = second;
+        assert_eq!(raid_list(&rows, &title, 40), RaidList::Unreadable);
+    }
+}
+
+#[test]
+fn raid_preflight_bypasses_map_only_for_verified_list_and_never_resubmits() {
+    let q = ActivityQuest {
+        title: "Ｍ·光谱 追忆战α".into(),
+        storm_pods: 0,
+        ..quest("raid")
+    };
+    let mut v = view("loading");
+    assert_eq!(raid_preflight(&v, &q).unwrap(), RaidList::Outside);
+    v.rows = raid_rows("βα");
+    assert_eq!(raid_preflight(&v, &q).unwrap(), RaidList::NeedsTierEvidence);
+    for submit in [false, true] {
+        assert!(matches!(
+            RouteState::default().next(&v, &q, submit).unwrap(),
+            Action::Wait
+        ));
+    }
+    v.rows = raid_rows("γβα");
+    assert!(matches!(
+        raid_preflight(&v, &q).unwrap(),
+        RaidList::Target(_)
+    ));
+    v.support = true;
+    assert!(raid_preflight(&v, &q).is_err());
+    v.support = false;
+    let mut sent = RouteState {
+        sent: Some(Sent::Row),
+        ..Default::default()
+    };
+    assert!(matches!(sent.next(&v, &q, true).unwrap(), Action::Wait));
+    v.rows[7].text = "AP 26".into();
+    assert_eq!(raid_preflight(&v, &q).unwrap(), RaidList::WrongAp);
+    assert!(RouteState::default().next(&v, &q, true).is_err());
+    for tiers in ["αα", "γαβ", "a"] {
+        v.rows = raid_rows(tiers);
+        assert_eq!(raid_preflight(&v, &q).unwrap(), RaidList::Unreadable);
+    }
+    v.rows = raid_rows("γβ");
+    assert!(matches!(
+        raid_preflight(&v, &q).unwrap(),
+        RaidList::Siblings(_)
+    ));
+    v.rows = raid_rows("α");
+    v.rows[1].text = "是否复活".into();
+    assert_eq!(raid_preflight(&v, &q).unwrap(), RaidList::Unreadable);
 }

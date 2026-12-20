@@ -270,9 +270,10 @@ pub(super) fn prepare_run(
     Ok(None)
 }
 
-/// A checked preview may be entered only through the user's enabled replenishment task.
+/// Only a pod preview needs a replenishment handoff. A zero-pod raid quote
+/// is routed through the selected-activity ingress before starting the runner.
 pub(crate) fn preview_entry(config: &RunConfig, route: Option<&BondRoute>) -> Result<bool, String> {
-    if !route.is_some_and(|r| r.awaiting_entry) {
+    if !route.is_some_and(|r| r.awaiting_entry && !r.zero_pod_raid_preview()) {
         return Ok(false);
     }
     if !config.storm_pod_restock.as_ref().is_some_and(|s| s.enabled) {
@@ -616,11 +617,18 @@ pub(crate) fn required_pods(config: &RunConfig, route: Option<&BondRoute>) -> u3
     route
         .and_then(|r| r.activity.as_ref())
         .map_or(u32::from(config.use_storm_pod), |r| {
-            r.storm_pods.max(u32::from(config.use_storm_pod))
+            if r.kind == "raid" {
+                r.storm_pods
+            } else {
+                r.storm_pods.max(u32::from(config.use_storm_pod))
+            }
         })
 }
 
 pub(crate) fn checkpoint_pods(config: &RunConfig, route: Option<&BondRoute>, repeat: bool) -> u32 {
+    if route.is_some_and(BondRoute::is_raid) && !repeat {
+        return 0;
+    }
     if repeat {
         required_pods(config, route)
     } else {

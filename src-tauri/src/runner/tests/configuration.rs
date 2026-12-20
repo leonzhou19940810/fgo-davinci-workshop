@@ -15,6 +15,7 @@ fn battle_run_progress_serializes_all_recovery_counts() {
     let value = serde_json::to_value(BattleRunProgressEvent {
         bond_observations: vec![],
         returned_to_map: false,
+        raid_depleted: false,
         reached_settlement: true,
         ap_recovery_seen: true,
         story_ap_recovery: Some(StoryApRecoveryOutcome::ConsumedAndClosed),
@@ -28,6 +29,7 @@ fn battle_run_progress_serializes_all_recovery_counts() {
     assert!(value.get("apRecoverySeen").is_none());
     assert!(value.get("storyApRecovery").is_none());
     assert!(value.get("returnedToMap").is_none());
+    assert!(value.get("raidDepleted").is_none());
     assert_eq!(value["completedRuns"], 15);
     assert_eq!(value["maxRuns"], 30);
     for key in ["gold", "silver", "bronze", "copper", "rainbow"] {

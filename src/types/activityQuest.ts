@@ -8,6 +8,8 @@ export interface ActivityQuest extends ActivityQuestTarget {
   title: string;
   war: string;
   kind: string;
+  spot?: string;
+  recommendLv?: string | null;
 }
 
 export interface ActivityQuestQuote {
@@ -24,4 +26,8 @@ export interface ActivityQuestRollover {
   expiredTitle: string;
   successor: ActivityQuest;
   message: string;
+}
+
+export function activityGroup(q: ActivityQuest) {
+  return q.kind === "raid" && q.spot ? [q.war, q.spot].join(" · ") : q.war;
 }

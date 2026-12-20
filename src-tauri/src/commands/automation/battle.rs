@@ -138,7 +138,8 @@ pub(super) fn start_battle_transaction(
     };
     let maintenance_resume = config.maintenance_id.is_some();
     let server = *app.state::<Mutex<Server>>().lock_or_recover();
-    let selected_activity = cn_activity_start::selected(&config, route_token.as_deref(), server)?;
+    let mut selected_activity =
+        cn_activity_start::selected(&config, route_token.as_deref(), server)?;
     let mut bond_route = if attempt.as_ref().is_some_and(|a| a.is_resume()) {
         // Never consume a pending route or run a new entry during a takeover.
         if route_token.is_some()
@@ -153,12 +154,26 @@ pub(super) fn start_battle_transaction(
         }
         None
     } else {
-        cn_bond_workflow::take_route(app, route_token.as_deref())?
+        cn_bond_workflow::route_for_use(app, route_token.as_deref(), Some(&config))?
     };
+    let raid_preview = bond_route.take_if(|r| r.zero_pod_raid_preview());
+    if let Some(preview) = raid_preview.as_ref() {
+        selected_activity = Some(cn_activity_start::select_raid_preview(
+            &mut config,
+            preview,
+            server,
+        )?);
+    }
     if bond_route.is_none() {
         if let Some(id) = config.maintenance_id.as_deref() {
             bond_route = cn_battle_maintenance::stored_route(app, id)?;
         }
+    }
+    if bond_route
+        .as_ref()
+        .is_some_and(cn_bond_workflow::BondRoute::is_raid)
+    {
+        config.use_storm_pod = false;
     }
     let entry_preflight = cn_battle_maintenance::preview_entry(&config, bond_route.as_ref())?;
     let selected_adb_serial = app
@@ -298,7 +313,13 @@ pub(super) fn start_battle_transaction(
             };
             let selected_quest = match selected_activity
                 .as_ref()
-                .map(|target| cn_activity_start::resolve(&app, target))
+                .map(|target| {
+                    let quest = cn_activity_start::resolve(&app, target)?;
+                    if let Some(preview) = raid_preview.as_ref() {
+                        cn_activity_start::check_raid_preview(preview, &quest)?;
+                    }
+                    Ok::<_, String>(quest)
+                })
                 .transpose()
             {
                 Ok(quest) => quest,
@@ -353,6 +374,16 @@ pub(super) fn start_battle_transaction(
                 return;
             };
             if let Some(quest) = selected_quest {
+                if let Some(preview) = raid_preview.as_ref() {
+                    let valid = cn_bond_workflow::get_pending_bond_route(app.clone())
+                        .is_ok_and(|r| r.is_some_and(|r| r.token == preview.token
+                            && cn_activity_start::check_raid_preview(&r, &quest).is_ok()));
+                    if !valid {
+                        cn_battle_maintenance::discard_unentered_activity_start(&app, &config);
+                        fail_automation_start(&app, &run.state, "柱子战预览或设备已变化，请重新核对关卡".into());
+                        return;
+                    }
+                }
                 let cancel = automation_lease.cancellation();
                 let _link = crate::device_operation::CancellationLink::new(
                     Some(run.cancel.clone()),
@@ -375,6 +406,9 @@ pub(super) fn start_battle_transaction(
                 )
                 .and_then(|entry| {
                     let route = cn_activity_start::consume_route(&app, &entry)?;
+                    if route.is_raid() {
+                        config.use_storm_pod = false;
+                    }
                     config.activity_quest = None; // The verified route now owns all continuations.
                     cn_battle_maintenance::bind_initial_route(&app, &config, route.clone())?;
                     bond_route = Some(route);
@@ -472,7 +506,11 @@ pub(super) fn start_battle_transaction(
                     }
                     Err(error) => {
                         cn_battle_maintenance::discard_unentered_activity_start(&app, &config);
-                        if run.cancel.load(Ordering::Relaxed) {
+                        if error == cn_activity::RAID_DEPLETED {
+                            run.progress.lock_or_recover().raid_depleted = true;
+                            *run.state.lock_or_recover() = RunnerState::Finished;
+                            emit_automation_status(&app, &run.state, "RaidMap", cn_activity::RAID_DEPLETED);
+                        } else if run.cancel.load(Ordering::Relaxed) {
                             stop_automation_start(&app, &run.state);
                         } else {
                             fail_automation_start(&app, &run.state, error);
@@ -563,13 +601,9 @@ pub(super) fn start_battle_transaction(
                     maintenance_id,
                     completion,
                 );
-                if standalone {
-                    if let Some((event, title, message)) =
-                        battle_end_notification(&complete_run, outcome, entry_handoff)
-                    {
-                        crate::webhook::notify_async(&complete_app, event, title, message);
-                    }
-                }
+                notify_battle_end(&complete_run, outcome, entry_handoff, standalone, |event, title, message| {
+                    crate::webhook::notify_async(&complete_app, event, title, message)
+                });
                 if entry_handoff {
                     let handle = complete_app.state::<Mutex<RunnerHandle>>();
                     let handle = handle.lock_or_recover();
@@ -610,12 +644,34 @@ pub(crate) enum MaintenanceCompletionOutcome {
     Cancelled,
 }
 
+fn notify_battle_end(
+    run: &BattleRunHandle,
+    outcome: MaintenanceCompletionOutcome,
+    entry_handoff: bool,
+    standalone: bool,
+    send: impl FnOnce(&'static str, &'static str, String),
+) {
+    if standalone || run.progress.lock_or_recover().raid_depleted {
+        if let Some((event, title, message)) = battle_end_notification(run, outcome, entry_handoff)
+        {
+            send(event, title, message);
+        }
+    }
+}
+
 fn battle_end_notification(
     run: &BattleRunHandle,
     outcome: MaintenanceCompletionOutcome,
     entry_handoff: bool,
 ) -> Option<(&'static str, &'static str, String)> {
     use MaintenanceCompletionOutcome::*;
+    if run.progress.lock_or_recover().raid_depleted {
+        return Some((
+            "battle_completed",
+            "柱子战已安全停止",
+            cn_activity::RAID_DEPLETED.into(),
+        ));
+    }
     match outcome {
         HandedOff | Cancelled => None,
         RecordUnavailable { message } => {
@@ -670,6 +726,38 @@ fn battle_notification(
         )),
         _ => None,
     }
+}
+
+#[test]
+fn raid_depletion_notifies_even_when_maintenance_or_stop_would_suppress_completion() {
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Finished, Some(1));
+    run.progress.lock_or_recover().completed_runs = 1;
+    run.progress.lock_or_recover().raid_depleted = true;
+    run.stop_after_current.store(true, Ordering::Release);
+    for standalone in [true, false] {
+        let mut notices = vec![];
+        notify_battle_end(
+            &run,
+            MaintenanceCompletionOutcome::Cancelled,
+            false,
+            standalone,
+            |event, title, message| {
+                notices.push((event, title, message));
+            },
+        );
+        assert_eq!(notices.len(), 1);
+        let (event, title, message) = &notices[0];
+        assert_eq!(*event, "battle_completed");
+        assert!(title.contains("柱子战") && message.contains("决断战") && message.contains("切换"));
+    }
+    run.progress.lock_or_recover().raid_depleted = false;
+    notify_battle_end(
+        &run,
+        MaintenanceCompletionOutcome::NotManaged,
+        false,
+        false,
+        |_, _, _| panic!("ordinary scheduled completion"),
+    );
 }
 
 #[test]

@@ -23,8 +23,7 @@ use crate::commands::automation::{
 };
 use crate::commands::projects::{read_config_snapshot, read_projects, ConfigExportEntry};
 use crate::commands::quest_guide::{
-    activity_quest_for, resolve_cn_activity_quest_rollover, ActivityQuest, ActivityQuestRollover,
-    QuestGuideCache,
+    activity_quest_for, resolve_cn_activity_quest_rollover, ActivityQuestRollover, QuestGuideCache,
 };
 use crate::device_operation::{DeviceOperationCoordinator, OperationCancellation};
 use crate::models::{Action, AdvancedAction};
@@ -528,7 +527,15 @@ async fn execute_battle_runs(
             ap_cost,
             pods_per_run,
         })
-        .map_err(battle_failure)
+        .map_err(|reason| activity_stop(quest_id, reason))
+}
+
+pub(super) fn activity_stop(quest_id: u32, reason: String) -> TaskOutcome {
+    if reason == cn_activity::RAID_DEPLETED {
+        TaskOutcome::ReselectActivity { quest_id, reason }
+    } else {
+        battle_failure(reason)
+    }
 }
 
 async fn enter_scheduled_quest(
@@ -543,11 +550,9 @@ async fn enter_scheduled_quest(
         BattleRoute::Activity { storm_pods } => {
             let cache = app.global().state::<QuestGuideCache>();
             let quest = match activity_quest_for(app, &cache, quest_id).await {
-                Ok(quest) => ActivityQuest {
-                    ap: task.config.ap_cost,
-                    storm_pods,
-                    ..quest
-                },
+                Ok(quest) => quest
+                    .with_entry_cost(task.config.ap_cost, storm_pods)
+                    .map_err(battle_failure)?,
                 Err(reason) => {
                     let rollover = resolve_cn_activity_quest_rollover(app.clone(), cache, quest_id)
                         .await
@@ -558,7 +563,17 @@ async fn enter_scheduled_quest(
             };
             let quote = cn_activity::enter_scheduled_activity(app.clone(), quest, cancel, recover)
                 .await
-                .map_err(battle_failure)?;
+                .map_err(|reason| {
+                    if reason == cn_activity::RAID_DEPLETED {
+                        crate::webhook::notify_async(
+                            app,
+                            "battle_completed",
+                            "柱子战已安全停止",
+                            reason.clone(),
+                        );
+                    }
+                    activity_stop(quest_id, reason)
+                })?;
             let (token, ap, pods) = verified_activity_route(
                 cn_bond_workflow::get_pending_bond_route(app.clone()).map_err(battle_failure)?,
                 quest_id,
@@ -625,7 +640,11 @@ async fn wait_for_scheduled_battle(
     let finished = finished.map_err(|_| "调度战斗结果未返回，请核对游戏画面".to_string())?;
 
     let state = finished.state.lock_or_recover().clone();
-    let completed = finished.progress.lock_or_recover().completed_runs;
+    let progress = finished.progress.lock_or_recover();
+    if progress.raid_depleted {
+        return Err(cn_activity::RAID_DEPLETED.into());
+    }
+    let completed = progress.completed_runs;
     let was_cancelled = finished.cancel.load(Ordering::Relaxed);
     if was_cancelled {
         return Err("已按要求停止当前战斗".into());
@@ -762,7 +781,12 @@ async fn run_task_once(
                 return (TaskOutcome::Failed { reason: "未配置出击队伍".into() }, None);
             };
             let Some(quest_id) = task.config.quest_id else {
-                return (TaskOutcome::Failed { reason: "未配置白纸化或戴冠目标关卡".into() }, None);
+                return (
+                    TaskOutcome::Failed {
+                        reason: "未配置白纸化或活动目标关卡".into(),
+                    },
+                    None,
+                );
             };
             if recovering {
                 let outcome = match execute_battle_runs(
@@ -1441,8 +1465,10 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                         if ctrl.generation != generation {
                             break;
                         }
-                        if task_entry.kind == ScheduledTaskKind::StoryPush {
-                            // The queue may have consumed several phases at different discounts.
+                        if task_entry.kind == ScheduledTaskKind::StoryPush
+                            || matches!(&outcome, TaskOutcome::ReselectActivity { reason, .. } if reason == cn_activity::RAID_DEPLETED)
+                        {
+                            // Story phases or completed raid runs may have consumed AP.
                             ctrl.state.hud = None;
                         }
                         if let Some(hud) = updated_hud {

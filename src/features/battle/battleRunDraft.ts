@@ -1,4 +1,5 @@
 import type {
+  ApRecoveryOrder,
   BattleApRecoveryItem,
   BattleApRecoveryLimits,
   BattleRepeatMode,
@@ -12,6 +13,7 @@ export interface BattleProjectDraft {
   repeatMode: BattleRepeatMode;
   repeatCount: number | null;
   apRecoveryItems: BattleApRecoveryItem[];
+  apRecoveryOrder: ApRecoveryOrder;
   apRecoveryLimits: BattleApRecoveryLimits;
 }
 
@@ -58,6 +60,7 @@ export function projectDraftFromProject(project: Project): BattleProjectDraft {
     repeatMode: projectRepeatMode(project),
     repeatCount: projectRepeatCount(project),
     apRecoveryItems: orderedApRecoveryItems(project),
+    apRecoveryOrder: project.apRecoveryOrder ?? "largeFirst",
     apRecoveryLimits: projectApRecoveryLimits(project),
   };
 }

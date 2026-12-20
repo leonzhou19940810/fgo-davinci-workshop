@@ -162,9 +162,16 @@ struct SupportGrandRowProbe {
     kind: SupportGrandRowKind,
 }
 
+/// A raid or an explicitly chosen tab can interleave ordinary and Grand rows.
+/// In Grand mode the class resolver never infers a tab from a CE.
+pub(crate) fn mixed_grand_support(config: &RunConfig, raid: bool) -> bool {
+    config.support_grand_mode && (raid || unrestricted_support_class_filter(config).is_some())
+}
+
 #[derive(Debug)]
 pub(crate) struct SupportGrandPageProbe {
     rows: Vec<SupportGrandRowProbe>,
+    mixed_sort: bool,
 }
 
 impl SupportGrandPageProbe {
@@ -198,15 +205,28 @@ impl SupportGrandPageProbe {
                 }
             })
             .collect();
-        Self { rows }
+        Self {
+            rows,
+            mixed_sort: false,
+        }
+    }
+
+    pub(crate) fn with_mixed_sort(mut self, mixed_sort: bool) -> Self {
+        self.mixed_sort = mixed_sort;
+        self
+    }
+
+    pub(crate) fn mixed_scroll_limit(&self, count: u32, max: u32) -> bool {
+        self.mixed_sort && count >= max
     }
 
     pub(crate) fn exhausted(&self) -> bool {
-        // Grand rows precede ordinary rows. A mixed page already contains
-        // the boundary, so scan its Grand candidates and never scroll again.
-        self.rows
-            .iter()
-            .any(|row| row.kind == SupportGrandRowKind::Ordinary)
+        // Only a Grand-first list has a reliable ordinary-row boundary.
+        !self.mixed_sort
+            && self
+                .rows
+                .iter()
+                .any(|row| row.kind == SupportGrandRowKind::Ordinary)
     }
 
     pub(crate) fn allows_candidate(&self, grand_mode: bool, row: &SupportRowMatch) -> bool {
@@ -326,7 +346,9 @@ pub(crate) fn support_grand_section_probe_message(probe: &SupportGrandPageProbe)
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let decision = if probe.exhausted() {
+    let decision = if probe.mixed_sort {
+        "混排列表，普通行不代表冠位区域结束"
+    } else if probe.exhausted() {
         "已出现普通助战，冠位区域扫描结束"
     } else {
         "尚未确认普通助战，继续查找"

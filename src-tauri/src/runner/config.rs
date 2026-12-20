@@ -90,6 +90,14 @@ pub enum ApRecoveryItem {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApRecoveryOrder {
+    #[default]
+    LargeFirst,
+    SmallFirst,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ApRecoveryLimits {
     pub rainbow: Option<u32>,
@@ -225,6 +233,9 @@ pub struct BattleRunProgressEvent {
     /// Only the in-process first-clear continuation consumes this observation.
     #[serde(skip)]
     pub(crate) returned_to_map: bool,
+    /// Terminal reason for the battle completion and scheduler owners.
+    #[serde(skip)]
+    pub(crate) raid_depleted: bool,
     #[serde(skip)]
     pub(crate) reached_settlement: bool,
     /// Retain the runner's observation even if the next frame is unavailable.
@@ -464,6 +475,8 @@ pub struct RunConfig {
     /// insufficient-AP dialog. Empty means stop on that dialog.
     #[serde(default)]
     pub ap_recovery_items: Vec<ApRecoveryItem>,
+    #[serde(default)]
+    pub ap_recovery_order: ApRecoveryOrder,
     /// Maximum uses per recovery item for this run. `None` means unlimited.
     #[serde(default)]
     pub ap_recovery_limits: ApRecoveryLimits,
@@ -577,6 +590,7 @@ impl RunConfig {
             repeat_mission,
             max_mission_runs,
             ap_recovery_items: project.ap_recovery_items.clone(),
+            ap_recovery_order: project.ap_recovery_order,
             ap_recovery_limits: ApRecoveryLimits {
                 rainbow: positive(limits.rainbow),
                 gold: positive(limits.gold),

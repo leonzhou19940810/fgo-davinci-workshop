@@ -10,7 +10,9 @@ impl RouteState {
         enter: bool,
     ) -> Result<Action, String> {
         let grand_list = grand_difficulty_list(&v.rows);
-        if v.support || v.terminal || v.grand || grand_list || v.leave.is_some() {
+        if q.kind != "raid"
+            && (v.support || v.terminal || v.grand || grand_list || v.leave.is_some())
+        {
             self.unrecognized = 0;
         }
         if v.support {
@@ -18,6 +20,40 @@ impl RouteState {
                 Ok(Action::Arrived)
             } else {
                 Err("当前已在助战页，无法从该页核对活动身份，请返回活动目录定位".into())
+            };
+        }
+        if q.kind == "raid" {
+            if self.sent.is_some() {
+                return Ok(Action::Wait);
+            }
+            return match raid_preflight(v, q)? {
+                RaidList::Target(point) if self.wait_until_scroll_settled(point.y) => {
+                    Ok(Action::Wait)
+                }
+                RaidList::Target(point) if enter => Ok(Action::EnterRow(point)),
+                // Both battle and scheduler still owe a single row submission.
+                RaidList::Target(_) => Ok(Action::Quote(ActivityPreview {
+                    confirmation_required: true,
+                    ..preview(q, false)
+                })),
+                RaidList::WrongAp => Err("柱子战 AP 与目标不一致，未点击关卡".into()),
+                RaidList::Defeated => Err(RAID_DEPLETED.into()),
+                RaidList::Siblings(key) => {
+                    self.unrecognized = 0;
+                    self.scroll(key).map_err(|_| RAID_DEPLETED.into())
+                }
+                RaidList::Outside if self.unrecognized >= 10 => {
+                    Err("请先在游戏中打开目标空想树的关卡列表，或在关卡资料定位后重试".into())
+                }
+                RaidList::NeedsTierEvidence | RaidList::Unreadable | RaidList::Outside => {
+                    self.pending_scroll_target_y = None;
+                    self.unrecognized += 1;
+                    if self.unrecognized > 10 {
+                        Err("柱子战标题、难度顺序或 AP 无法核实，请检查弹窗和目标列表".into())
+                    } else {
+                        Ok(Action::Wait)
+                    }
+                }
             };
         }
         match cost_checked(&v.rows, q, enter) {
@@ -83,19 +119,6 @@ impl RouteState {
             // quest (such as 5 AP `冠位认定战`) under the tap coordinate.
             if self.wait_until_scroll_settled(point.y) {
                 return Ok(Action::Wait);
-            }
-            if q.kind == "raid" {
-                let ap = row_ap(&v.rows, &q.title).ok_or("未能核对活动列表的实际 AP")?;
-                if !enter {
-                    return Ok(Action::Quote(ActivityPreview {
-                        ap,
-                        ..preview(q, false)
-                    }));
-                }
-                if ap != q.ap {
-                    return Err("活动AP与已确认预览不一致，请重新定位".into());
-                }
-                return Ok(Action::EnterRow(point));
             }
             self.reset_scroll_search();
             self.clicked = Some(key);

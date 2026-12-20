@@ -317,7 +317,19 @@ impl Runner {
             if self.is_cancelled() {
                 return Ok(false);
             }
-            if !self.tap_at(screen_label, point) {
+            if self.bound_cn_raid() && from_screen == Screen::BattleResultExp {
+                if self.resume_pending() {
+                    return Err(checkpoint::UNPROVEN.into());
+                }
+                if !self
+                    .touch
+                    .retry_tap_if(self.io.port(), &self.cancel, point, |port| {
+                        Ok(port.screen().recoverable()?.ok() == Some(from_screen))
+                    })?
+                {
+                    return Ok(true);
+                }
+            } else if !self.tap_at(screen_label, point) {
                 return Ok(false);
             }
             taps += 1;
@@ -362,17 +374,29 @@ impl Runner {
             if self.is_cancelled() {
                 return Ok(false);
             }
-            if !self.tap_at(screen_label, point) {
+            if self.bound_cn_raid() {
+                if self.resume_pending() {
+                    return Err(checkpoint::UNPROVEN.into());
+                }
+                if !self
+                    .touch
+                    .retry_tap_if(self.io.port(), &self.cancel, point, |port| {
+                        Ok(port
+                            .label()
+                            .recoverable()?
+                            .is_ok_and(|(label, _)| label == from_label))
+                    })?
+                {
+                    return Ok(true);
+                }
+            } else if !self.tap_at(screen_label, point) {
                 return Ok(false);
             }
             taps += 1;
             self.clock.sleep(interval);
-            let detected = self
-                .observations()
-                .label()
-                .recoverable()?
-                .map(|(label, _)| label)
-                .unwrap_or_else(|_| from_label.to_string());
+            let Ok((detected, _)) = self.observations().label().recoverable()? else {
+                return Ok(false);
+            };
             if detected != from_label {
                 return Ok(true);
             }

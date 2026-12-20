@@ -155,6 +155,7 @@ impl Runner {
         let mut network_retry = battle::NetworkRetry::default();
         let mut last_detected_screen = Screen::Unknown;
         let mut screens = debouncer::ScreenDebouncer::default();
+        let mut raid_return = RaidReturn::default();
         let single_chapter = self.config.chapter_clear && self.config.max_mission_runs == Some(1);
         let settlement_budget = unknown_screen_budget(
             self.config.unknown_screen_timeout_count,
@@ -220,7 +221,9 @@ impl Runner {
                     };
                     support_trace.finish(outcome);
                 }
-                if !(screen == Screen::TeamConfirm && self.should_defer_support_ocr_release()) {
+                if self.io.app().is_some()
+                    && !(screen == Screen::TeamConfirm && self.should_defer_support_ocr_release())
+                {
                     self.release_support_ocr()?;
                 }
                 self.support_selected = false;
@@ -235,6 +238,20 @@ impl Runner {
                 support_dismissals = 0;
             }
             self.resolve_pending_ap_recovery(screen);
+
+            // Own the entire Unknown interval, including the wait after a single
+            // submission. No popup, animation or network fallback may tap the map.
+            match self.poll_raid_return(&mut raid_return, screen)? {
+                GuardedPoll::Proceed => {}
+                GuardedPoll::Stop(message) => return Ok(message),
+                GuardedPoll::Reobserve => {
+                    unknown_count = 0;
+                    unknown_since = None;
+                    last_detected_screen = Screen::Unknown;
+                    self.clock.sleep(Duration::from_millis(350));
+                    continue;
+                }
+            }
 
             // Keep detecting recovery, but don't send story, animation or
             // settlement fallback taps through a confirmed connection dialog.
@@ -456,7 +473,14 @@ impl Runner {
                     .attack_animation_skip_due(screen, false, self.clock.now());
             }
 
-            if screen != Screen::BattleResultContinue {
+            // Only accepted results can arm manual re-entry. A spurious result
+            // during the quest-start loading guard must not count a battle.
+            if let GuardedPoll::Stop(message) = self.observe_regular_reentry(screen)? {
+                return Ok(message);
+            }
+            if screen != Screen::BattleResultContinue
+                && (screen != Screen::Unknown || self.rank_up_quest_active())
+            {
                 self.battle_result_continue_handled = false;
             }
             if screen != Screen::BattleResultLoot {
@@ -867,6 +891,7 @@ impl Runner {
                     if self.interlude.is_none()
                         && !self.rank_up_quest_active()
                         && !self.config.chapter_clear
+                        && !self.bound_cn_raid()
                         && is_battle_result_screen(last_detected_screen)
                     {
                         self.emit_debug("Unknown", "结算页可能被弹窗遮挡，尝试点击跳过区域");

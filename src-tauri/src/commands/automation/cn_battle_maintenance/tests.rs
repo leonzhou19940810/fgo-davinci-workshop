@@ -1532,3 +1532,18 @@ fn arrived_resume_preserves_outstanding_purchase_and_rotation_receipt_priority()
     .unwrap();
     assert!(rotation_task.rotation_record.is_some());
 }
+
+#[test]
+fn raid_zero_pods_does_not_inherit_optional_chapter_restock() {
+    let mut config = task().config;
+    config.use_storm_pod = true;
+    let mut raid = route(false, "raid");
+    let activity = raid.activity.as_mut().unwrap();
+    activity.kind = "raid".into();
+    activity.storm_pods = 0;
+    assert_eq!(required_pods(&config, Some(&raid)), 0);
+    for repeat in [false, true] {
+        assert_eq!(checkpoint_pods(&config, Some(&raid), repeat), 0);
+    }
+    assert_eq!(required_pods(&config, None), 1);
+}

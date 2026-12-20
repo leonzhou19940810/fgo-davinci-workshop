@@ -156,7 +156,7 @@ pub(crate) fn support_class_tab_label(class_name: &str) -> &str {
 }
 
 /// Resolve the class tab to tap when no support servant is pinned ("从者不限").
-/// - Grand mode keeps the game's Grand class list untouched (`None`).
+/// - Grand mode only changes tabs for an explicit filter.
 /// - An explicit project `support_class_filter` wins (`"keep"`/`"none"` stays on
 ///   the current tab; any valid class key taps that tab).
 /// - When unset (`None`) on an ordinary team searching for Chaldea Teatime
@@ -165,9 +165,6 @@ pub(crate) fn support_class_tab_label(class_name: &str) -> &str {
 pub(crate) fn unrestricted_support_class_filter(
     config: &RunConfig,
 ) -> Option<(String, SupportClassFilterMode)> {
-    if config.support_grand_mode {
-        return None;
-    }
     if let Some(raw) = config.support_class_filter.as_deref() {
         let normalized = raw.trim().to_ascii_lowercase();
         if normalized.is_empty() || matches!(normalized.as_str(), "keep" | "none" | "auto") {
@@ -187,7 +184,9 @@ pub(crate) fn unrestricted_support_class_filter(
             return None;
         }
     }
-    if ordinary_support_ce_ids(config).contains(&CHALDEA_TEATIME_CE_ID) {
+    if !config.support_grand_mode
+        && ordinary_support_ce_ids(config).contains(&CHALDEA_TEATIME_CE_ID)
+    {
         return Some(("caster".to_string(), config.support_class_filter_mode));
     }
     None

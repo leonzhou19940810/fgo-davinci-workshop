@@ -29,6 +29,25 @@ async function pick(title = QUESTS[1].title) {
   await user.click(await screen.findByRole("option", { name: title }));
 }
 describe("ActivityQuestSettings", () => {
+  it("refreshes the catalog and saves only the selected full-width raid tier with no pods", async () => {
+    const raid = { questId: 4000848, title: "Ｍ·光谱 追忆战α", war: "终章", kind: "raid",
+      spot: "Lostbelt-NO_No.", ap: 40, stormPods: 0, recommendLv: "120★★★" };
+    const otherRaid = { ...raid, questId: 94071195, title: "历史讨伐战", war: "通古斯卡" };
+    vi.mocked(invoke).mockResolvedValueOnce([...QUESTS, otherRaid]).mockResolvedValue([...QUESTS, raid]);
+    const { save } = mount();
+    expect(await screen.findByText(/未看到终章/)).toBeVisible();
+    await userEvent.click(await screen.findByRole("button", { name: "刷新关卡目录" }));
+    expect(invoke).toHaveBeenCalledWith("get_cn_activity_quests", { refresh: true });
+    await userEvent.type(await screen.findByRole("textbox", { name: "搜索活动关卡" }), "M·光谱");
+    await userEvent.click(await screen.findByRole("combobox", { name: "关卡难度" }));
+    expect(screen.getByText("终章 · Lostbelt-NO_No.")).toBeVisible();
+    await userEvent.click(screen.getByRole("option", { name: "Ｍ·光谱 追忆战α · 推荐 Lv.120★★★ · 40 AP" }));
+    expect(save).toHaveBeenCalledWith({ ...PROJECT, activityQuest: { questId: raid.questId, ap: 40, stormPods: 0 } });
+    expect(screen.queryByText(/未看到终章/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "刷新关卡目录" })).toBeEnabled();
+    expect(screen.getByRole("status")).toHaveTextContent("每场 40 AP · 请先打开目标空想树");
+  });
+
   it("saves an exact catalog target, shows costs, clears and isolates projects", async () => {
     vi.mocked(invoke).mockResolvedValue(QUESTS);
     const { save } = mount();

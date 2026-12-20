@@ -458,6 +458,28 @@ describe("SchedulerPage", () => {
     }];
   }
 
+  it("refreshes raid groups and cautions only for a selected P20 raid", async () => {
+    showPodTask();
+    const user = userEvent.setup();
+    renderWithTheme(<SchedulerPage onBack={vi.fn()} projects={sampleProjects} />);
+    await user.click(await screen.findByRole("button", { name: "配置" }));
+    const raid = { questId: 4000806, title: "大蛇·冻土 追忆战α", war: "终章", spot: "Lostbelt-No.1",
+      kind: "raid", ap: 40, stormPods: 0, recommendLv: "120★★★" };
+    vi.mocked(invoke).mockResolvedValueOnce([...grandQuests, raid]);
+    await user.click(await screen.findByRole("button", { name: "刷新关卡目录" }));
+    expect(invoke).toHaveBeenCalledWith("get_cn_activity_quests", { refresh: true });
+    expect(screen.queryByText(/有人值守跑通/)).not.toBeInTheDocument();
+    await user.click(await screen.findByRole("combobox", { name: "冠位戴冠战与柱子战" }));
+    expect(screen.getByText("终章 · Lostbelt-No.1")).toBeVisible();
+    vi.mocked(invoke).mockResolvedValueOnce({ ...current.tasks[0].config, questId: raid.questId,
+      questLabel: raid.title, apCost: 40, activityStormPods: 0, minStormPods: 0 });
+    await user.click(screen.getByRole("option", { name: /追忆战α · 推荐 Lv.120★★★ · 40 AP/ }));
+    expect(await screen.findByText(/有人值守跑通 2 场/)).toBeVisible();
+    expect(screen.queryByText(/未看到终章/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "刷新关卡目录" })).toBeEnabled();
+    expect(screen.getByLabelText("最低风暴罐起刷数")).toHaveValue("0");
+  });
+
   it.each(grandQuests)("binds an advanced P20 team and saves the $stormPods-pod activity cost", async (quest) => {
     showPodTask();
     const user = userEvent.setup();
@@ -603,7 +625,7 @@ describe("SchedulerPage", () => {
     const edit = await screen.findByRole("button", { name: "配置" });
     vi.mocked(invoke).mockRejectedValueOnce(new Error("离线"));
     await user.click(edit);
-    expect(await screen.findByRole("alert")).toHaveTextContent("戴冠战目录读取失败");
+    expect(await screen.findByRole("alert")).toHaveTextContent("活动关卡目录读取失败");
     const input = screen.getByLabelText("目标关卡 ID");
     expect(input).toHaveValue("93040401");
     await user.clear(input);

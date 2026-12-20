@@ -685,11 +685,51 @@
       }
     },
     "TeamConfirm": {
+      "detect": {
+        "requiredTemplates": [
+          {
+            "template": "shared/screen_team_party",
+            "region": {
+              "x": 0.169,
+              "y": 0.15,
+              "w": 0.023,
+              "h": 0.037
+            },
+            "threshold": 0.75
+          },
+          {
+            "templateOptions": [
+              {
+                "template": "screen_team_confirm/button_mission_start"
+              },
+              {
+                "template": "screen_team_confirm/button_battle_start",
+                "templateReferenceWidth": 1920
+              }
+            ],
+            "region": {
+              "x": 0.818,
+              "y": 0.851,
+              "w": 0.187,
+              "h": 0.161
+            },
+            "threshold": 0.8
+          }
+        ]
+      },
       "variants": {
         "main": {
           "elements": {
             "mission_start": {
-              "template": "screen_team_confirm/button_mission_start",
+              "templateOptions": [
+                {
+                  "template": "screen_team_confirm/button_mission_start"
+                },
+                {
+                  "template": "screen_team_confirm/button_battle_start",
+                  "templateReferenceWidth": 1920
+                }
+              ],
               "region": {
                 "x": 0.818,
                 "y": 0.851,

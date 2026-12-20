@@ -3,7 +3,8 @@ import { Box, Button, Flex, Select, Text, TextField } from "@radix-ui/themes";
 import { MagnifyingGlassIcon } from "@radix-ui/react-icons";
 import { SectionHeading } from "../../components/common/SectionHeading";
 import { invoke } from "../../tauri";
-import type { ActivityQuest, ActivityQuestRollover, ActivityQuestTarget } from "../../types/activityQuest";
+import { activityGroup, type ActivityQuest, type ActivityQuestRollover, type ActivityQuestTarget } from "../../types/activityQuest";
+import { ActivityQuestOptions, RaidCatalogHint } from "./ActivityQuestOptions";
 import type { Project } from "../../types/project";
 
 export interface ActivitySelectionState {
@@ -11,6 +12,12 @@ export interface ActivitySelectionState {
   busy: boolean;
   blocked: boolean;
   title: string | null;
+}
+
+// Fold only full-width ASCII and space. General compatibility folding
+// would also turn distinct Grand Roman numerals into substrings of each other.
+function searchText(text: string) {
+  return text.replace(/[\u3000\uff01-\uff5e]/g, char => char.normalize("NFKC")).toLowerCase();
 }
 
 /** Catalog filtering is presentation-only; the backend validates every saved/started target. */
@@ -36,7 +43,9 @@ export function ActivityQuestSettings({ project, disabled, onUpdate, onStateChan
   useEffect(() => {
     let live = true;
     setLoading(true); setCatalogError("");
-    invoke<ActivityQuest[]>("get_cn_activity_quests").then(result => {
+    const request = reload ? invoke<ActivityQuest[]>("get_cn_activity_quests", { refresh: true })
+      : invoke<ActivityQuest[]>("get_cn_activity_quests");
+    request.then(result => {
       if (live) setQuests(result ?? []);
     }).catch(error => { if (live) setCatalogError(String(error)); })
       .finally(() => { if (live) setLoading(false); });
@@ -87,8 +96,10 @@ export function ActivityQuestSettings({ project, disabled, onUpdate, onStateChan
     catch (error) { if (mounted.current) setSaveError(`选关未保存：${String(error)}`); }
     finally { busyRef.current = false; if (mounted.current) setSaving(false); }
   }
-  const matches = quests.filter(quest => (war === "all" || quest.war === war)
-    && `${quest.title} ${quest.war}`.toLowerCase().includes(query.trim().toLowerCase()));
+  const hasRaids = quests.some(q => q.kind === "raid");
+  const search = searchText(query.trim());
+  const matches = quests.filter(quest => (war === "all" || activityGroup(quest) === war)
+    && searchText(`${quest.title} ${activityGroup(quest)}`).includes(search));
   const titleCounts = new Map<string, number>();
   for (const quest of matches) {
     titleCounts.set(quest.title, (titleCounts.get(quest.title) ?? 0) + 1);
@@ -97,18 +108,18 @@ export function ActivityQuestSettings({ project, disabled, onUpdate, onStateChan
     ? `${quest.title}（${quest.ap} AP · ${quest.stormPods} 风暴罐）`
     : quest.title;
   const controlsDisabled = disabled || saving || awaitingSavedProject;
-  return <Box className="battle-panel battle-activity-panel" aria-label="戴冠战选关">
-    <SectionHeading rail stacked english="QUEST">戴冠战关卡</SectionHeading>
+  return <Box className="battle-panel battle-activity-panel" aria-label={hasRaids ? "戴冠战与柱子战选关" : "戴冠战选关"}>
+    <SectionHeading rail stacked english="QUEST">戴冠战 / 柱子战</SectionHeading>
     <Flex direction="column" gap="3">
       <Flex gap="2" wrap="wrap">
-        <TextField.Root aria-label="搜索戴冠战" placeholder="搜索关卡或难度" value={query} disabled={controlsDisabled}
+        <TextField.Root aria-label={hasRaids ? "搜索活动关卡" : "搜索戴冠战"} placeholder="搜索关卡或难度" value={query} disabled={controlsDisabled}
           style={{ flex: "1 1 12rem", minWidth: 0 }} onChange={event => setQuery(event.target.value)}>
           <TextField.Slot><MagnifyingGlassIcon /></TextField.Slot>
         </TextField.Root>
         <Select.Root value={war} onValueChange={setWar} disabled={controlsDisabled || loading}>
-          <Select.Trigger aria-label="戴冠职阶" placeholder="全部职阶" style={{ flex: "1 1 12rem", minWidth: 0 }} />
-          <Select.Content><Select.Item value="all">全部职阶</Select.Item>
-            {[...new Set(quests.map(quest => quest.war))].map(value => <Select.Item key={value} value={value}>{value}</Select.Item>)}
+          <Select.Trigger aria-label="活动地点或戴冠职阶" placeholder="全部地点与职阶" style={{ flex: "1 1 12rem", minWidth: 0 }} />
+          <Select.Content><Select.Item value="all">全部地点与职阶</Select.Item>
+            {[...new Set(quests.map(activityGroup))].map(value => <Select.Item key={value} value={value}>{value}</Select.Item>)}
           </Select.Content>
         </Select.Root>
       </Flex>
@@ -119,13 +130,17 @@ export function ActivityQuestSettings({ project, disabled, onUpdate, onStateChan
           if (quest) void save({ questId: quest.questId, ap: quest.ap, stormPods: quest.stormPods });
         }}>
         <Select.Trigger aria-label="关卡难度" placeholder={loading ? "正在读取关卡…" : matches.length ? "选择关卡与难度" : "没有匹配的开放关卡"} style={{ width: "100%", minWidth: 0 }} />
-        <Select.Content>{matches.map(quest => <Select.Item key={quest.questId} value={String(quest.questId)}>{formatOptionLabel(quest)}</Select.Item>)}</Select.Content>
+        <Select.Content><ActivityQuestOptions quests={matches} grandLabel={formatOptionLabel} /></Select.Content>
       </Select.Root>
+      {!loading && <RaidCatalogHint quests={quests} disabled={controlsDisabled}
+        refresh={() => { setWar("all"); setReload(value => value + 1); }} />}
       <Flex align="center" justify="between" gap="3" wrap="wrap">
         <Flex direction="column" gap="1" role="status" style={{ flex: "1 1 18rem", minWidth: 0, overflowWrap: "anywhere" }}>
           {target ? <>
-            <Text size="2" weight="medium">{title ?? "已保存的戴冠战关卡"}{saving ? " · 保存中…" : ""}</Text>
-            <Text size="1" color="gray">每场最多 {target.ap} AP · {target.stormPods} 个风暴罐 · 开始后自动前往助战</Text>
+            <Text size="2" weight="medium">{title ?? "已保存的活动关卡"}{saving ? " · 保存中…" : ""}</Text>
+            <Text size="1" color="gray">{selected?.kind === "raid"
+              ? <>每场 {target.ap} AP · 请先打开目标空想树的关卡列表，开始后自动前往助战</>
+              : <>每场最多 {target.ap} AP · {target.stormPods} 个风暴罐 · 开始后自动前往助战</>}</Text>
           </> : <Text size="2" color="gray">未选关 · 从助战或战斗画面接手{saving ? " · 保存中…" : ""}</Text>}
         </Flex>
         {(target || project.activityQuest || attempt) && <Button size="1" variant="ghost" color="gray" disabled={controlsDisabled} onClick={() => void save(null)}>清除选关</Button>}

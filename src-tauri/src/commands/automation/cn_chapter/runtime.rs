@@ -1024,6 +1024,63 @@ fn open_chapter_spot_listing(
     Ok(size)
 }
 
+pub(super) fn raid_spot_target<'a>(
+    map: &'a ChapterMap,
+    id: u32,
+    title: &str,
+) -> Result<&'a crate::commands::quest_map::MapSpot, String> {
+    let mut matches = map.spots.iter().filter(|spot| {
+        spot.quests
+            .iter()
+            .any(|q| q.id == id && q.kind == "raid" && q.name == title)
+    });
+    let spot = matches
+        .next()
+        .ok_or("未找到目标柱子战地点，请刷新关卡目录")?;
+    if matches.next().is_some() || spot_label(&spot.name).is_empty() || canonical(title).is_empty()
+    {
+        return Err("无法唯一核对柱子战地点".into());
+    }
+    Ok(spot)
+}
+
+pub(super) async fn locate_raid_spot(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    quest: &crate::commands::quest_guide::ActivityQuest,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<(), String> {
+    let map = chapter_map_for(app.clone(), cache.clone(), quest.quest_id, true).await?;
+    let catalog = cache
+        .with_chapter_maps(|maps| ChapterCatalog::new(maps, &map))
+        .await?;
+    let spot = raid_spot_target(&map, quest.quest_id, &quest.title)?;
+    let name = spot.name.clone();
+    let names: Vec<_> = std::iter::once(name.clone())
+        .chain(spot.aliases.iter().cloned())
+        .collect();
+    let target = (spot.x, spot.y);
+    with_cn_menu_linked(app.clone(), cancel, move |cv, frame, device, cancel| {
+        open_chapter_spot_listing(
+            &app,
+            cv,
+            frame,
+            device,
+            cancel,
+            &map,
+            &catalog,
+            &name,
+            &names,
+            target,
+            format!("当前地图无法继续定位，请将「{name}」移至画面中央或核对开放进度"),
+            false,
+        )
+        .map(|_| ())
+        .map_err(NavError::into_message)
+    })
+    .await
+}
+
 pub(super) async fn chapter_quest(
     app: crate::ProfileApp,
     cache: tauri::State<'_, QuestGuideCache>,

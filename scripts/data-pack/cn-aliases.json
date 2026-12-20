@@ -1,7 +1,16 @@
 {
   "schemaVersion": 1,
   "note": "Factual chapter shorthand identifiers only (no wiki prose or copyrighted images). Reviewed manually for CN search and Main Interlude routing.",
+  "raidSpotNote": "War 407 的 40712–40719 是地点 ID。在下列对应数组填写实测国服地图别名，重建数据包即可。空数组沿用 Atlas 名称。",
   "chapterAliases": {
+    "40712": [],
+    "40713": [],
+    "40714": [],
+    "40715": [],
+    "40716": [],
+    "40717": [],
+    "40718": [],
+    "40719": [],
     "100": ["冬木", "特异点F", "序章"],
     "101": ["奥尔良", "第一章", "1.1"],
     "102": ["罗马", "七丘之城", "第二章", "1.2"],

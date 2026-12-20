@@ -1,4 +1,4 @@
-//! Selected Grand quest ingress and battle use one owned/cancellable session.
+//! Selected activity quest ingress and battle use one owned/cancellable session.
 use super::cn_activity::{self, ActivityPreview};
 use super::*;
 use crate::commands::quest_guide::{activity_quest_for, ActivityQuest, QuestGuideCache};
@@ -23,15 +23,50 @@ pub(super) fn selected(
         return Ok(None);
     };
     if server != Server::Cn {
-        return Err("已选戴冠关卡使用国服页面，请切回国服或清除目标关卡".into());
+        return Err("已选活动关卡使用国服页面，请切回国服或清除目标关卡".into());
     }
     if route_token.is_some() {
         return Err("本次已选择目标关卡，请清除旧关卡绑定后重试".into());
     }
     if target.quest_id == 0 {
-        return Err("请选择有效的戴冠关卡".into());
+        return Err("请选择有效的活动关卡".into());
     }
     Ok(Some(target))
+}
+
+/// Turn a quotation into a transient selected target, never a paid battle
+/// route. The ordinary ingress coordinator still has to verify the live row.
+pub(super) fn select_raid_preview(
+    config: &mut RunConfig,
+    route: &cn_bond_workflow::BondRoute,
+    server: Server,
+) -> Result<ActivityQuestTarget, String> {
+    if !route.zero_pod_raid_preview() || config.activity_quest.is_some() {
+        return Err("活动关卡绑定与预览不一致".into());
+    }
+    config.activity_quest = Some(ActivityQuestTarget {
+        quest_id: route.quest_id,
+        ap: route.ap,
+        storm_pods: 0,
+    });
+    config.use_storm_pod = false;
+    selected(config, None, server)?.ok_or_else(|| "当前任务无法使用柱子战预览".into())
+}
+
+pub(super) fn check_raid_preview(
+    preview: &cn_bond_workflow::BondRoute,
+    quest: &ActivityQuest,
+) -> Result<(), String> {
+    if !preview.zero_pod_raid_preview()
+        || quest.kind != "raid"
+        || quest.quest_id != preview.quest_id
+        || quest.title != preview.title
+        || quest.ap != preview.ap
+        || quest.storm_pods != 0
+    {
+        return Err("柱子战目录与预览不一致，请重新定位".into());
+    }
+    Ok(())
 }
 
 pub(super) fn resolve(
@@ -39,14 +74,8 @@ pub(super) fn resolve(
     target: &ActivityQuestTarget,
 ) -> Result<ActivityQuest, String> {
     let cache = tauri::Manager::state::<QuestGuideCache>(app.global());
-    let mut quest =
-        tauri::async_runtime::block_on(activity_quest_for(app, &cache, target.quest_id))?;
-    if quest.kind != "grand" {
-        return Err("本次选关启动支持戴冠战，请重新选择戴冠关卡".into());
-    }
-    quest.ap = target.ap;
-    quest.storm_pods = target.storm_pods;
-    Ok(quest)
+    tauri::async_runtime::block_on(activity_quest_for(app, &cache, target.quest_id))?
+        .with_entry_cost(target.ap, target.storm_pods)
 }
 
 pub(super) enum EntryResult {
@@ -73,6 +102,9 @@ trait EntryGame {
 fn check_quote(quest: &ActivityQuest, quote: &ActivityPreview) -> Result<(), String> {
     if quote.quest_id != quest.quest_id || quote.title != quest.title {
         return Err("现场关卡与所选目标不一致，未启动战斗".into());
+    }
+    if quest.kind == "raid" && (quote.ap != quest.ap || quote.storm_pods != quest.storm_pods) {
+        return Err("柱子战实价与目标不一致，请重新核对".into());
     }
     if quote.ap > quest.ap || quote.storm_pods > quest.storm_pods {
         return Err(format!(
@@ -226,6 +258,7 @@ pub(super) fn consume_route(
     let route = cn_bond_workflow::get_pending_bond_route(app.clone())?
         .filter(|r| {
             r.quest_id == q.quest_id
+                && r.title == q.title
                 && r.ap == q.ap
                 && r.activity
                     .as_ref()
@@ -245,6 +278,8 @@ mod tests {
             quest_id: 700,
             title: "冠位钻研战〔魔术师〕Ⅰ".into(),
             war: "冠位戴冠战\n魔术师".into(),
+            spot: String::new(),
+            recommend_lv: None,
             kind: "grand".into(),
             ap: 40,
             storm_pods: 1,
@@ -304,6 +339,92 @@ mod tests {
             resources: (0, 0),
         }
     }
+    #[test]
+    fn zero_pod_raid_preview_uses_verified_ingress_once_without_restock() {
+        let project =
+            crate::commands::projects::new_project("raid".into(), false, Default::default());
+        let mut config = RunConfig::from_project(&project);
+        config.use_storm_pod = true;
+        config.storm_pod_restock = None;
+        let preview: cn_bond_workflow::BondRoute = serde_json::from_value(serde_json::json!({
+            "questId":4000806, "title":"大蛇·冻土 追忆战α", "ap":40, "ember":false,
+            "awaitingEntry":true, "activity":{"kind":"raid","stormPods":0},
+            "token":"preview","serial":"device","enteredAt":1
+        }))
+        .unwrap();
+        assert!(!cn_battle_maintenance::preview_entry(&config, Some(&preview)).unwrap());
+        let target = select_raid_preview(&mut config, &preview, Server::Cn).unwrap();
+        assert!(!config.use_storm_pod);
+        let q = ActivityQuest {
+            quest_id: target.quest_id,
+            title: preview.title.clone(),
+            kind: "raid".into(),
+            storm_pods: 0,
+            ..quest()
+        };
+        check_raid_preview(&preview, &q).unwrap();
+        for bad in [
+            ActivityQuest {
+                title: "大蛇·冻土 追忆战β".into(),
+                ..q.clone()
+            },
+            ActivityQuest {
+                quest_id: 4000805,
+                ..q.clone()
+            },
+            ActivityQuest {
+                ap: 26,
+                ..q.clone()
+            },
+            ActivityQuest {
+                storm_pods: 1,
+                ..q.clone()
+            },
+            ActivityQuest {
+                kind: "grand".into(),
+                ..q.clone()
+            },
+        ] {
+            assert!(check_raid_preview(&preview, &bad).is_err());
+        }
+        let live = |confirm| ActivityPreview {
+            quest_id: target.quest_id,
+            title: preview.title.clone(),
+            ..quote(40, 0, confirm)
+        };
+        let mut game = sim(vec![Ok(live(true)), Ok(live(false))], None);
+        assert!(matches!(
+            drive(&mut game, q.clone(), false),
+            Ok(EntryResult::Arrived(_))
+        ));
+        assert_eq!(game.calls, [(false, 40, 0), (true, 40, 0)]);
+        assert_eq!(game.resources, (40, 0));
+        let mut resumed = sim(vec![Ok(live(false))], None);
+        assert!(matches!(
+            drive(&mut resumed, q, false),
+            Ok(EntryResult::Arrived(_))
+        ));
+        assert_eq!(resumed.calls, [(false, 40, 0)]);
+        assert_eq!(resumed.resources, (0, 0));
+    }
+
+    #[test]
+    fn raid_row_quote_requires_one_submission_and_never_reads_pod_inventory() {
+        let mut q = quest();
+        q.kind = "raid".into();
+        q.storm_pods = 0;
+        let mut g = sim(vec![Ok(quote(40, 0, true)), Ok(quote(40, 0, false))], None);
+        assert!(matches!(
+            drive(&mut g, q.clone(), false),
+            Ok(EntryResult::Arrived(_))
+        ));
+        assert_eq!(g.calls, [(false, 40, 0), (true, 40, 0)]);
+        assert_eq!(g.resources, (40, 0));
+        let mut g = sim(vec![Ok(quote(26, 0, true))], None);
+        assert!(drive(&mut g, q, false).is_err());
+        assert_eq!(g.resources, (0, 0));
+    }
+
     #[test]
     fn scheduler_first_entry_submits_only_the_verified_discount_and_resumes_without_repaying() {
         for pods in [0, 1] {

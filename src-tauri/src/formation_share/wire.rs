@@ -170,6 +170,7 @@ pub(super) fn portable_entry(input: &Value) -> Result<Value, String> {
         "ownedGrand",
         "apRecoveryItems",
         "apRecoveryLimits",
+        "apRecoveryOrder",
         "server",
         "sourceServer",
         "region",
@@ -470,6 +471,7 @@ mod tests {
             "repeatCount",
             "apRecoveryItems",
             "apRecoveryLimits",
+            "apRecoveryOrder",
         ] {
             assert!(!longs.contains(local), "local field in protocol: {local}");
         }

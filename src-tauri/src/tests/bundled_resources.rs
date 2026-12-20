@@ -203,6 +203,39 @@ fn shared_cv_uses_the_server_team_confirm_template_path() {
 }
 
 #[test]
+fn cn_team_confirm_requires_party_and_either_bundled_start_button() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let json = |path: &str| -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(root.join(path)).unwrap()).unwrap()
+    };
+    let cn = json("resources/servers/cn/cv.json");
+    let team = &cn["screens"]["TeamConfirm"];
+    let required = team["detect"]["requiredTemplates"].as_array().unwrap();
+    assert_eq!(required.len(), 2);
+    assert_eq!(required[0]["template"], "shared/screen_team_party");
+    assert_eq!(required[0]["threshold"], 0.75);
+    let button = &team["variants"]["main"]["elements"]["mission_start"];
+    assert_eq!(&required[1], button);
+    assert_eq!(button["threshold"], 0.8);
+    assert_eq!(
+        button["templateOptions"],
+        serde_json::json!([
+            {"template":"screen_team_confirm/button_mission_start"},
+            {"template":"screen_team_confirm/button_battle_start","templateReferenceWidth":1920}
+        ])
+    );
+    let dir = "resources/servers/cn/templates/screen_team_confirm/";
+    let tauri = json("tauri.conf.json");
+    assert_eq!(tauri["bundle"]["resources"][format!("{dir}*")], dir);
+    for option in button["templateOptions"].as_array().unwrap() {
+        let key = option["template"].as_str().unwrap();
+        assert!(root
+            .join(format!("resources/servers/cn/templates/{key}.png"))
+            .is_file());
+    }
+}
+
+#[test]
 fn server_cv_inherits_battle_from_shared_config() {
     for server in ["jp", "cn"] {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

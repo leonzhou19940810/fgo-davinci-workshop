@@ -214,16 +214,39 @@ impl Runner {
         )
     }
 
+    fn account_regular_result(&mut self) -> AutomationResult<bool> {
+        self.battle.settlement_pending = false;
+        self.completed_mission_runs += 1;
+        self.emit_run_progress();
+        self.maintenance_checkpoint()?;
+        Ok(self.may_repeat_after(self.completed_mission_runs))
+    }
+
+    fn reset_for_next_mission(&mut self) {
+        // Run-level AP usage, drop counters and maintenance ownership survive.
+        // Keep Continue's own tap latch until we actually leave that dialog.
+        self.last_attack_plan = None;
+        self.battle_result_loot_handled = false;
+        self.battle_result_bond_handled = false;
+        self.friend_request = FriendRequestProgress::default();
+        self.support_selected = false;
+        self.support_selected_at = None;
+        self.support_scroll_count = 0;
+        self.support_refresh_count = 0;
+        self.support_scroll_end_progress = SupportScrollEndProgress::default();
+        self.support_class_search = SupportClassSearchProgress::default();
+        self.support_level_progress = SupportLevelPanelProgress::default();
+        self.team_changed = false;
+        self.servants_placed.clear();
+        self.battle = BattleState::new();
+    }
+
     fn finish_regular_result(
         &mut self,
         restock: impl FnOnce(&mut Self) -> AutomationResult<bool>,
         return_to_team: impl FnOnce(&mut Self) -> AutomationResult<()>,
     ) -> AutomationResult<()> {
-        self.completed_mission_runs += 1;
-        self.emit_run_progress();
-        self.maintenance_checkpoint()?;
-
-        let may_repeat = self.may_repeat_after(self.completed_mission_runs);
+        let may_repeat = self.account_regular_result()?;
         if may_repeat && self.maintenance_rotation_due {
             self.maintenance_team_checked = false;
             if self.bond_route.is_none() {
@@ -256,9 +279,7 @@ impl Runner {
             if !self.tap_at("BattleResultContinue", BATTLE_RESULT_CONTINUE_REPEAT) {
                 return Ok(());
             }
-            self.team_changed = false;
-            self.servants_placed.clear();
-            self.battle = BattleState::new();
+            self.reset_for_next_mission();
             self.clock.sleep(ACTION_DELAY);
         } else {
             self.emit(

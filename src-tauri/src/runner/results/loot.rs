@@ -137,12 +137,15 @@ impl Runner {
         // Screen as BattleResultLoot. Keep the raw label here so an event
         // rewards page counts as a real transition, while a missed tap on
         // the current page gets retried instead of leaving the runner idle.
-        let detected_label = self
-            .observations()
-            .label()
-            .recoverable()?
-            .map(|(label, _score)| label)
-            .unwrap_or_else(|_| Screen::BattleResultLoot.to_string());
+        let Ok((detected_label, _)) = self.observations().label().recoverable()? else {
+            return Ok(());
+        };
+        if !matches!(
+            detected_label.as_str(),
+            "BattleResultLoot" | "BattleResultLootEvent"
+        ) {
+            return Ok(());
+        }
         self.tap_until_screen_label_changes(
             "BattleResultLoot",
             &detected_label,

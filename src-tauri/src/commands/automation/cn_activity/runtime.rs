@@ -13,33 +13,63 @@ pub(super) fn tap(
     crate::touch::tap_humanized_with_cv(device, cv, size, p)
 }
 
-pub(super) async fn leave_enhancement(
+/// Only a verified row may bypass navigation for a quote/submission.
+/// Siblings keep us inside the open list for scrolling, never for a tap.
+pub(super) fn raid_preflight(view: &View, quest: &ActivityQuest) -> Result<RaidList, String> {
+    if view.support {
+        return Err("当前已在助战页，无法核对柱子战身份".into());
+    }
+    Ok(raid_list(&view.rows, &quest.title, quest.ap))
+}
+
+pub(super) async fn locate_raid(
     app: crate::ProfileApp,
+    quest: &ActivityQuest,
     external_cancel: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
     let app_for_loop = app.clone();
-    with_cn_menu_linked(app, external_cancel, move |cv, frame, device, cancel| {
-        let mut need_fresh = false;
-        for _ in 0..7 {
-            let (size, view) = super::super::cn_nav::observe_with_recovery(
-                &app_for_loop,
-                cv,
-                device,
-                cancel,
-                frame,
-                need_fresh,
-                |cv, frame, size| Ok((size, read(cv, Some(frame), None)?)),
-            )?;
-            let Some(point) = view.leave else {
-                return Ok(());
-            };
-            tap(cv, device, size, cancel, point)?;
-            need_fresh = true;
-            cancel.wait(Duration::from_millis(700));
-        }
-        Err("未能从梦火返回活动地图".into())
-    })
-    .await
+    let target = quest.clone();
+    let listed = with_cn_menu_linked(
+        app.clone(),
+        external_cancel.clone(),
+        move |cv, frame, device, cancel| {
+            let mut need_fresh = false;
+            for _ in 0..7 {
+                let (size, view) = super::super::cn_nav::observe_with_recovery(
+                    &app_for_loop,
+                    cv,
+                    device,
+                    cancel,
+                    frame,
+                    need_fresh,
+                    |cv, frame, size| Ok((size, read(cv, Some(frame), Some(&target))?)),
+                )?;
+                match raid_preflight(&view, &target)? {
+                    RaidList::Target(_) | RaidList::Siblings(_) => return Ok(true),
+                    RaidList::NeedsTierEvidence | RaidList::Unreadable => {
+                        need_fresh = true;
+                        cancel.wait(Duration::from_millis(200));
+                        continue;
+                    }
+                    RaidList::Outside => {}
+                    RaidList::WrongAp => return Err("柱子战 AP 与目标不一致，未点击关卡".into()),
+                    RaidList::Defeated => return Err(RAID_DEPLETED.into()),
+                }
+                let Some(point) = view.leave else {
+                    return Ok(false);
+                };
+                tap(cv, device, size, cancel, point)?;
+                need_fresh = true;
+                cancel.wait(Duration::from_millis(700));
+            }
+            Err("无法核实柱子战列表或弹窗，请检查当前画面".into())
+        },
+    )
+    .await?;
+    if !listed {
+        super::super::cn_chapter::locate_cn_raid_spot(app, quest, external_cancel).await?;
+    }
+    Ok(())
 }
 
 pub(in crate::commands::automation) fn has_pending_ingress(
@@ -122,7 +152,7 @@ pub(super) fn drive_travel(
         .or(owned_frame.as_deref())
         .ok_or("缺少活动截图路径")?;
     let mut route = RouteState::default();
-    let mut need_fresh_frame = false;
+    let mut need_fresh_frame = quest.kind == "raid" && enter;
     let has_prior = prior.is_some();
     if let Some(prior) = prior {
         if prior.quest_id != quest.quest_id || Some(prior.serial.as_str()) != device.serial() {
@@ -130,8 +160,9 @@ pub(super) fn drive_travel(
         }
         // A persisted result check must retain the actual (possibly discounted)
         // cost. It must not replace it with a later catalog price.
-        quest.ap = prior.ap.unwrap_or(quest.ap);
-        quest.storm_pods = prior.storm_pods.unwrap_or(quest.storm_pods);
+        let ap = prior.ap.unwrap_or(quest.ap);
+        let pods = prior.storm_pods.unwrap_or(quest.storm_pods);
+        quest = quest.with_entry_cost(ap, pods)?;
         route.sent = Some(prior.sent);
     }
     let mut sent_deadline = None;
@@ -240,7 +271,7 @@ pub(super) fn drive_travel(
             require_newer,
             |cv, path, size| Ok((size, read(cv, Some(path), Some(&quest))?)),
         )?;
-        need_fresh_frame = false;
+        need_fresh_frame = quest.kind == "raid";
         let action = match route.next(&view, &quest, enter) {
             Ok(action) => action,
             Err(err) => {
@@ -294,7 +325,11 @@ pub(super) fn drive_travel(
                 let mut quoted = quest.clone();
                 quoted.ap = p.ap;
                 quoted.storm_pods = p.storm_pods;
-                super::super::cn_bond_workflow::remember_activity_preview(app, &quoted)?;
+                // A battle-session recheck is internal. Keep the user's
+                // preview token until we actually arrive on SupportSelect.
+                if stream_input_size.is_none() || quoted.kind != "raid" || quoted.storm_pods != 0 {
+                    super::super::cn_bond_workflow::remember_activity_preview(app, &quoted)?;
+                }
                 return Ok(p);
             }
             Action::Arrived => {
@@ -384,13 +419,7 @@ pub(super) async fn travel(
 ) -> Result<ActivityPreview, String> {
     let (path, lock, prior) = open_entry(&app)?;
     if quest.kind == "raid" && prior.is_none() {
-        leave_enhancement(app.clone(), external_cancel.clone()).await?;
-        super::super::cn_chapter::locate_cn_chapter_quest_controlled(
-            app.clone(),
-            quest.quest_id,
-            external_cancel.clone(),
-        )
-        .await?;
+        locate_raid(app.clone(), &quest, external_cancel.clone()).await?;
     }
     with_cn_menu_linked(
         app.clone(),

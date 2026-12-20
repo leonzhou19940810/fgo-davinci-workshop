@@ -129,22 +129,30 @@ pub(crate) fn ap_recovery_template(item: ApRecoveryItem) -> ApRecoveryTemplate {
     }
 }
 
-pub(crate) fn ap_recovery_candidates_for_page(
-    configured: &[ApRecoveryItem],
-    page: ApRecoveryPage,
-) -> Vec<ApRecoveryTemplate> {
-    [
-        ApRecoveryItem::Gold,
-        ApRecoveryItem::Silver,
-        ApRecoveryItem::Bronze,
-        ApRecoveryItem::Copper,
-        ApRecoveryItem::Rainbow,
-    ]
-    .into_iter()
-    .filter(|item| configured.contains(item))
-    .map(ap_recovery_template)
-    .filter(|template| template.page == page)
-    .collect()
+/// Plan in spending order, not page order. Quartz may require a second visit to Top.
+pub(crate) fn ap_recovery_plan(
+    available: &[ApRecoveryItem],
+    order: ApRecoveryOrder,
+) -> Vec<(ApRecoveryTemplate, Option<(Point, Point)>)> {
+    use ApRecoveryItem::*;
+    let priority = match order {
+        ApRecoveryOrder::LargeFirst => [Gold, Silver, Bronze, Copper, Rainbow],
+        ApRecoveryOrder::SmallFirst => [Copper, Bronze, Silver, Gold, Rainbow],
+    };
+    let mut page = ApRecoveryPage::Top;
+    priority
+        .into_iter()
+        .filter(|item| available.contains(item))
+        .map(|item| {
+            let template = ap_recovery_template(item);
+            let swipe = (template.page != page).then_some(match template.page {
+                ApRecoveryPage::Bottom => (AP_RECOVERY_SCROLL_FROM, AP_RECOVERY_SCROLL_TO),
+                ApRecoveryPage::Top => (AP_RECOVERY_SCROLL_TO, AP_RECOVERY_SCROLL_FROM),
+            });
+            page = template.page;
+            (template, swipe)
+        })
+        .collect()
 }
 
 pub(crate) fn available_ap_recovery_items(
@@ -170,10 +178,6 @@ impl Runner {
             self.config.ap_recovery_limits,
             &self.ap_recovery_usage,
         )
-    }
-
-    pub(crate) fn ap_recovery_candidates(&self, page: ApRecoveryPage) -> Vec<ApRecoveryTemplate> {
-        ap_recovery_candidates_for_page(&self.available_ap_recovery_items(), page)
     }
 
     pub(crate) fn find_ap_recovery_item(
@@ -328,23 +332,32 @@ impl Runner {
     // None means every configured row was checked and disabled. In story
     // mode a missing icon or an unclassified row is a recognition error.
     fn recover_from_visible_list(&mut self) -> AutomationResult<Option<ApRecoveryUseOutcome>> {
-        for page in [ApRecoveryPage::Top, ApRecoveryPage::Bottom] {
-            let items = self.ap_recovery_candidates(page);
-            if items.is_empty() {
-                continue;
-            }
-            if page == ApRecoveryPage::Bottom {
-                self.emit("APRecovery", "上半页未找到可用道具，滚动到底部继续查找");
-                self.try_gesture(
-                    Gesture::Swipe(AP_RECOVERY_SCROLL_FROM, AP_RECOVERY_SCROLL_TO, 350, None),
-                    Intent::Recovery(None),
-                )?;
+        let plan = ap_recovery_plan(
+            &self.available_ap_recovery_items(),
+            self.config.ap_recovery_order,
+        );
+        for (item, swipe) in plan {
+            if let Some((from, to)) = swipe {
+                self.emit(
+                    "APRecovery",
+                    match item.page {
+                        ApRecoveryPage::Bottom => "滚动到下页查找回复道具",
+                        ApRecoveryPage::Top => "返回上页查找回复道具",
+                    },
+                );
+                if let Err(err) =
+                    self.try_gesture(Gesture::Swipe(from, to, 350, None), Intent::Recovery(None))
+                {
+                    if err == click_firewall::STALE_RECOVERY_LIST {
+                        self.emit("APRecovery", &err);
+                        return Ok(Some(ApRecoveryUseOutcome::Failed));
+                    }
+                    return Err(err.into());
+                }
                 self.clock.sleep(AP_RECOVERY_SCROLL_SETTLE);
             }
-            for item in items {
-                if let Some(point) = self.find_ap_recovery_item(item)? {
-                    return self.tap_ap_recovery_item(item, point).map(Some);
-                }
+            if let Some(point) = self.find_ap_recovery_item(item)? {
+                return self.tap_ap_recovery_item(item, point).map(Some);
             }
         }
         Ok(None)

@@ -167,6 +167,23 @@ impl Runner {
         )
     }
 
+    fn opening_actionable(&mut self, raid_opening: bool) -> AutomationResult<bool> {
+        if raid_opening {
+            // A remaining-kills overlay can leave Attack visible. An already
+            // hidden menu cannot prove a subsequent skill tap started casting.
+            return Ok(self
+                .observations()
+                .battle_ready()
+                .recoverable()?
+                .is_ok_and(|(attack, menu)| attack && menu));
+        }
+        Ok(self
+            .observations()
+            .element(BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT)
+            .recoverable()?
+            .is_ok_and(|m| m.found))
+    }
+
     pub(in crate::runner) fn handle_battle(&mut self) -> AutomationResult<()> {
         if self
             .battle
@@ -192,21 +209,26 @@ impl Runner {
         }
 
         // Check if the attack button is present (our turn to act)
+        let raid_opening = self.server == Server::Cn
+            && self.bond_route.as_ref().is_some_and(|r| r.is_raid())
+            && needs_opening_confirmation(
+                &self.battle,
+                None,
+                self.battle.awaiting_attack_resolution(),
+            );
         let attack_present = battle_step!(
             self,
             "battle.actionable_probe",
-            self.observations()
-                .element(BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT)
-        )
-        .recoverable()?
-        .map(|m| m.found)
-        .unwrap_or(false);
+            self.opening_actionable(raid_opening)
+        )?;
 
         if self.resume_pending() && !attack_present {
             return Err(checkpoint::UNPROVEN.into());
         }
         // Start and check the deadline before a guard can discard this poll.
-        if !attack_present {
+        // An intermittent overlay can hide the menu only on every recheck.
+        // Keep the normal deadline until both opening probes have passed.
+        if !attack_present || raid_opening {
             let since = *self
                 .battle
                 .inactive_since
@@ -246,7 +268,9 @@ impl Runner {
             self.emit("Battle", "等待战斗动作…");
             return Ok(());
         }
-        self.battle.inactive_since = None;
+        if !raid_opening {
+            self.battle.inactive_since = None;
+        }
         self.battle.battle_not_actionable_polls = 0;
 
         let attack_returned_after_submit = self.battle.awaiting_attack_resolution();
@@ -333,11 +357,7 @@ impl Runner {
             );
             if self.is_cancelled()
                 || self.detect_run_screen().recoverable()?.ok() != Some(Screen::Battle)
-                || !self
-                    .observations()
-                    .element(BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT)
-                    .recoverable()?
-                    .is_ok_and(|m| m.found)
+                || !self.opening_actionable(raid_opening)?
             {
                 return Ok(());
             }
@@ -345,6 +365,7 @@ impl Runner {
         if self.is_cancelled() {
             return Ok(());
         }
+        self.battle.inactive_since = None;
         let tick = tick_scene_state(
             self.battle.last_screen_scene,
             self.battle.current_scene_index,

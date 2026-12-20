@@ -6,6 +6,15 @@
 use super::*;
 
 impl Runner {
+    fn mixed_grand_list(&self) -> bool {
+        mixed_grand_support(
+            &self.config,
+            self.bond_route
+                .as_ref()
+                .is_some_and(|route| route.is_raid()),
+        )
+    }
+
     pub(crate) fn handle_support_select(&mut self) -> AutomationResult<()> {
         if self.support_selected {
             if support_selection_transition_pending(self.support_selected_at, self.clock.now()) {
@@ -16,10 +25,10 @@ impl Runner {
             self.support_selected = false;
             self.support_selected_at = None;
         }
-        // No servant pinned → preserve the legacy top-row pick unless a CE
-        // is configured, in which case the CE alone identifies the row.
+        // Mixed Grand lists need the row badge check even without a CE.
+        // The legacy first-row tap cannot distinguish ordinary supports.
         let Some(servant_id) = self.config.support_servant_id else {
-            if self.support_ce_filter_enabled() {
+            if self.support_ce_filter_enabled() || self.mixed_grand_list() {
                 self.handle_support_ce_only_select()?;
             } else {
                 self.legacy_pick_first_support()?;
@@ -88,7 +97,8 @@ impl Runner {
         // `supports` is already sorted top-down by the sidecar. Default
         // pick = first match, but optional CE / level filters can reject
         // rows before we tap.
-        let grand_page = SupportGrandPageProbe::from_diagnostics(&result.diagnostics);
+        let grand_page = SupportGrandPageProbe::from_diagnostics(&result.diagnostics)
+            .with_mixed_sort(self.mixed_grand_list());
         let ce_filter_enabled = self.support_ce_filter_enabled();
         let mut waiting_for_skill_panel = false;
         let mut ce_filter_reasons: Vec<String> = Vec::new();
@@ -236,16 +246,17 @@ impl Runner {
             );
         }
 
-        // Finish this page's Grand candidates before acting on an ordinary
-        // row boundary. A mixed page ends the scan without another swipe.
+        // Evaluate all eligible candidates before testing the list boundary.
         if self.try_interlude_fixed_support()? {
             return Ok(());
         }
         let grand_section_exhausted =
             self.config.support_grand_mode && self.support_grand_page_exhausted(&grand_page);
+        let scroll_limit = grand_page
+            .mixed_scroll_limit(self.support_scroll_count, self.config.max_support_scrolls);
         // Grand exhaustion must not skip the scrollbar diagnostic probe.
         Ok(
-            if !support_list_exhausted(grand_section_exhausted, || {
+            if !support_list_exhausted(grand_section_exhausted || scroll_limit, || {
                 self.support_scroll_bar_at_end()
             })? {
                 self.emit(
@@ -281,6 +292,8 @@ impl Runner {
                     tracing::info_span!(target: "mash::support", "support.refresh").entered();
                 let reason = if grand_section_exhausted {
                     "当前页已出现普通助战，冠位区域已扫完"
+                } else if scroll_limit {
+                    "已达到混排助战滚动上限"
                 } else {
                     "已到底部"
                 };
@@ -450,7 +463,8 @@ impl Runner {
             }
         };
 
-        let grand_page = SupportGrandPageProbe::from_diagnostics(&result.diagnostics);
+        let grand_page = SupportGrandPageProbe::from_diagnostics(&result.diagnostics)
+            .with_mixed_sort(self.mixed_grand_list());
         let mut mismatch_reasons = Vec::new();
         let mut mismatch_debug_summaries = Vec::new();
         for (index, row) in result.supports.iter().enumerate() {
@@ -528,9 +542,11 @@ impl Runner {
         }
         let grand_section_exhausted =
             self.config.support_grand_mode && self.support_grand_page_exhausted(&grand_page);
+        let scroll_limit = grand_page
+            .mixed_scroll_limit(self.support_scroll_count, self.config.max_support_scrolls);
         // Grand exhaustion must not skip the scrollbar diagnostic probe.
         Ok(
-            if !support_list_exhausted(grand_section_exhausted, || {
+            if !support_list_exhausted(grand_section_exhausted || scroll_limit, || {
                 self.support_scroll_bar_at_end()
             })? {
                 self.emit(
@@ -570,6 +586,8 @@ impl Runner {
                     tracing::info_span!(target: "mash::support", "support.refresh").entered();
                 let reason = if grand_section_exhausted {
                     "当前页已出现普通助战，冠位区域已扫完"
+                } else if scroll_limit {
+                    "已达到混排助战滚动上限"
                 } else {
                     "已到底部"
                 };

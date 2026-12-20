@@ -21,7 +21,8 @@ import {
 import { InlineError } from "../../components/common/InlineError";
 import { PageHeader } from "../../components/common/PageHeader";
 import { invoke, listen } from "../../tauri";
-import type { ActivityQuest } from "../../types/activityQuest";
+import { activityGroup, type ActivityQuest } from "../../types/activityQuest";
+import { ActivityQuestOptions, RaidCatalogHint } from "../battle/ActivityQuestOptions";
 import type { FreeChapterCatalog, ZeroApQueuePreset } from "../../types/chapterClear";
 import type { Project } from "../../types/project";
 import type {
@@ -541,6 +542,7 @@ function TaskConfigDialog({
   const [dialogContainer, setDialogContainer] = useState<HTMLDivElement | null>(null);
   const [chapterOptions, setChapterOptions] = useState<ChapterPresetOption[]>(STATIC_STORY_PRESETS);
   const [activities, setActivities] = useState<ActivityQuest[] | null>(null);
+  const [refreshCatalog, setRefreshCatalog] = useState(0);
   const [grandWar, setGrandWar] = useState("all");
   const grandWarInitialized = useRef(false);
   const [activityError, setActivityError] = useState("");
@@ -549,14 +551,16 @@ function TaskConfigDialog({
 
   const isPodTask = task.kind === "stormPodClear";
   const isActivity = isPodTask && config.activityStormPods != null;
+  const hasRaids = activities?.some(q => q.kind === "raid");
   const missingActivity = isActivity && !activities?.some((q) => q.questId === config.questId);
   const grandWars = useMemo(() => {
     const seen = new Set<string>();
     const list: { war: string; label: string }[] = [];
     for (const q of activities ?? []) {
-      if (!seen.has(q.war)) {
-        seen.add(q.war);
-        list.push({ war: q.war, label: q.war.trim().split("\n").pop() || q.war });
+      const war = activityGroup(q);
+      if (!seen.has(war)) {
+        seen.add(war);
+        list.push({ war, label: q.kind === "raid" ? war : war.trim().split("\n").pop() || war });
       }
     }
     return list;
@@ -564,7 +568,7 @@ function TaskConfigDialog({
   const visibleActivities = useMemo(() => {
     const list = activities ?? [];
     if (grandWar === "all") return list;
-    return list.filter((q) => q.war === grandWar || (isActivity && q.questId === config.questId));
+    return list.filter((q) => activityGroup(q) === grandWar || (isActivity && q.questId === config.questId));
   }, [activities, grandWar, isActivity, config.questId]);
   const needsQuest = isPodTask || task.kind === "naturalApFarm";
   const needsChapter = task.kind === "zeroApChapterClear";
@@ -573,20 +577,23 @@ function TaskConfigDialog({
   useEffect(() => {
     if (!isPodTask) return;
     let live = true;
-    void invoke<ActivityQuest[]>("get_cn_activity_quests")
+    setActivityError("");
+    const request = refreshCatalog ? invoke<ActivityQuest[]>("get_cn_activity_quests", { refresh: true })
+      : invoke<ActivityQuest[]>("get_cn_activity_quests");
+    void request
       .then((quests) => {
         if (!live) return;
         const resolved = quests ?? [];
         setActivities(resolved);
         if (!grandWarInitialized.current && task.config.activityStormPods != null && task.config.questId != null) {
           const matched = resolved.find((q) => q.questId === task.config.questId);
-          if (matched) setGrandWar(matched.war);
+          if (matched) setGrandWar(activityGroup(matched));
           grandWarInitialized.current = true;
         }
       })
       .catch((err) => { if (live) setActivityError(formatInvokeError(err)); });
     return () => { live = false; };
-  }, [isPodTask, task.config.activityStormPods, task.config.questId]);
+  }, [refreshCatalog, isPodTask, task.config.activityStormPods, task.config.questId]);
 
   async function selectPodQuest(value: string) {
     setDraftingTarget(true);
@@ -701,7 +708,7 @@ function TaskConfigDialog({
 
           {isPodTask && (
             <Box className="scheduler-field-row">
-              <Text size="1" weight="medium">冠位戴冠战</Text>
+              <Text size="1" weight="medium">冠位戴冠战 / 柱子战</Text>
               {grandWars.length > 1 && (
                 <Select.Root
                   disabled={draftingTarget || saving}
@@ -711,9 +718,9 @@ function TaskConfigDialog({
                     setGrandWar(value);
                   }}
                 >
-                  <Select.Trigger aria-label="戴冠职阶" placeholder="全部职阶" style={{ width: "100%", minWidth: 0 }} />
+                  <Select.Trigger aria-label={hasRaids ? "活动地点或戴冠职阶" : "戴冠职阶"} placeholder="全部职阶" style={{ width: "100%", minWidth: 0 }} />
                   <Select.Content container={dialogContainer} position="popper" className="scheduler-select-menu">
-                    <Select.Item value="all">全部职阶</Select.Item>
+                    <Select.Item value="all">{hasRaids ? "全部地点与职阶" : "全部职阶"}</Select.Item>
                     {grandWars.map((item) => (
                       <Select.Item key={item.war} value={item.war}>{item.label}</Select.Item>
                     ))}
@@ -725,7 +732,7 @@ function TaskConfigDialog({
                 value={isActivity ? String(config.questId) : "manual"}
                 onValueChange={selectPodQuest}
               >
-                <Select.Trigger aria-label="冠位戴冠战" style={{ width: "100%", minWidth: 0 }} />
+                <Select.Trigger aria-label={hasRaids ? "冠位戴冠战与柱子战" : "冠位戴冠战"} style={{ width: "100%", minWidth: 0 }} />
                 <Select.Content container={dialogContainer} position="popper" className="scheduler-select-menu">
                   <Select.Item value="manual">手动输入普通白纸化自由本 ID</Select.Item>
                   {missingActivity && (
@@ -733,26 +740,28 @@ function TaskConfigDialog({
                       {config.questLabel || `#${config.questId}`}（已保存）
                     </Select.Item>
                   )}
-                  {visibleActivities.map((q) => (
-                    <Select.Item key={q.questId} value={String(q.questId)}>
-                      {q.war.trim().split("\n").pop()} · {q.title} · {q.ap} AP · {q.stormPods} 风暴罐
-                    </Select.Item>
-                  ))}
+                  <ActivityQuestOptions quests={visibleActivities} grandLabel={q =>
+                    [q.war.trim().split("\n").pop(), q.title, q.ap + " AP", q.stormPods + " 风暴罐"].join(" · ")} />
                 </Select.Content>
               </Select.Root>
+              {(activities || activityError) && <RaidCatalogHint quests={activities ?? []} disabled={draftingTarget || saving}
+                refresh={() => { setActivities(null); setGrandWar("all"); setRefreshCatalog(n => n + 1); }} />}
+              {isActivity && activities?.some(q => q.questId === config.questId && q.kind === "raid") && (
+                <Text size="1" color="amber">终章柱子战首日建议先在「编队出击」有人值守跑通 2 场确认国服界面，再开启无人值守；柱子击退后将自动停机通知</Text>
+              )}
               {draftingTarget && <Text size="1" color="gray">正在核对关卡费用…</Text>}
               {isActivity && !draftingTarget && (
                 <Text size="1">本次配置的单场上限为 {config.apCost} AP、{config.activityStormPods} 风暴罐。</Text>
               )}
               {targetError && <Text size="1" color="red" role="alert">未切换关卡，请重试。{targetError}</Text>}
               {activityError ? (
-                <Text size="1" color="red" role="alert">戴冠战目录读取失败，仍可手动配置自由本。{activityError}</Text>
+                <Text size="1" color="red" role="alert">活动关卡目录读取失败，仍可手动配置自由本。{activityError}</Text>
               ) : activities == null ? (
-                <Text size="1" color="gray">正在读取戴冠战目录…</Text>
+                <Text size="1" color="gray">正在读取活动关卡目录…</Text>
               ) : missingActivity ? (
                 <Text size="1" color="amber" role="alert">已选关卡不在当前开放目录中，请重新选择并核对费用。</Text>
               ) : activities.length === 0 && (
-                <Text size="1" color="gray">当前暂无开放的戴冠战。</Text>
+                <Text size="1" color="gray">当前暂无开放的活动关卡。</Text>
               )}
             </Box>
           )}

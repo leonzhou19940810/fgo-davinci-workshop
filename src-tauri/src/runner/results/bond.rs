@@ -74,7 +74,7 @@ pub(crate) fn bond_level_up_screenshot_filename(
 
 impl Runner {
     pub(crate) fn handle_battle_result_bond(&mut self) -> AutomationResult<()> {
-        let detected_label = match self.sidecar().detect_label_full(None).recoverable()? {
+        let detected_label = match self.observations().label().recoverable()? {
             Ok((label, _score)) => label,
             Err(err) => {
                 self.emit_warn(
@@ -84,6 +84,10 @@ impl Runner {
                 Screen::BattleResultBond.to_string()
             }
         };
+        if self.bound_cn_raid() && detected_label.parse::<Screen>() != Ok(Screen::BattleResultBond)
+        {
+            return Ok(());
+        }
         let is_level_up_overlay = detected_label == BATTLE_RESULT_BOND_LEVEL_UP_LABEL;
 
         if is_level_up_overlay {

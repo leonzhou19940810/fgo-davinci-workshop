@@ -97,9 +97,9 @@ pub(crate) async fn enter_cn_activity_quest(
     expected_ap: u32,
     expected_storm_pods: u32,
 ) -> Result<String, String> {
-    let mut q = activity_quest_for(&app, &cache, quest_id).await?;
-    q.ap = expected_ap;
-    q.storm_pods = expected_storm_pods;
+    let q = activity_quest_for(&app, &cache, quest_id)
+        .await?
+        .with_entry_cost(expected_ap, expected_storm_pods)?;
     let result = travel(app.clone(), q.clone(), true, None).await?;
     Ok(result.message)
 }
@@ -128,9 +128,9 @@ pub(crate) async fn return_to_activity_controlled(
     cancel: Arc<AtomicBool>,
 ) -> Result<String, String> {
     let cache = tauri::Manager::state::<QuestGuideCache>(app.global());
-    let mut q = activity_quest_for(&app, &cache, quest_id).await?;
-    q.ap = expected_ap;
-    q.storm_pods = expected_storm_pods;
+    let q = activity_quest_for(&app, &cache, quest_id)
+        .await?
+        .with_entry_cost(expected_ap, expected_storm_pods)?;
     Ok(travel(app, q, true, Some(cancel)).await?.message)
 }
 
@@ -177,13 +177,7 @@ pub(crate) async fn enter_scheduled_activity(
     let (path, lock, prior) = open_entry(&app)?;
     check_scheduled_entry_mode(prior.as_ref(), quest.quest_id, recover)?;
     if quest.kind == "raid" && prior.is_none() {
-        leave_enhancement(app.clone(), Some(cancel.clone())).await?;
-        super::cn_chapter::locate_cn_chapter_quest_controlled(
-            app.clone(),
-            quest.quest_id,
-            Some(cancel.clone()),
-        )
-        .await?;
+        locate_raid(app.clone(), &quest, Some(cancel.clone())).await?;
     }
     with_cn_menu_linked(app.clone(), Some(cancel), move |cv, frame, device, op| {
         let _lock = lock;
@@ -229,13 +223,12 @@ impl ScheduledEntry<'_> {
         // The receipt lock spans both calls. A prior submission only checks
         // arrival, so a second call can follow a preview only.
         let prior = self.prior.take();
-        let raid_preview = quest.kind == "raid" && !enter && prior.is_none();
         let size = fast_confirm.and_then(|_| {
             device
                 .cached_screen_size()
                 .or_else(|| super::cn_nav::input_size_for_frame(device, self.frame).ok())
         });
-        let mut preview = drive_travel(
+        drive_travel(
             app,
             quest,
             enter,
@@ -247,12 +240,7 @@ impl ScheduledEntry<'_> {
             cancel,
             size,
             fast_confirm,
-        )?;
-        // A raid row quote has no dialog, but still needs the single row tap.
-        if raid_preview {
-            preview.confirmation_required = true;
-        }
-        Ok(preview)
+        )
     }
 }
 
@@ -273,6 +261,9 @@ pub(crate) mod tests;
 
 mod readings;
 use readings::*;
+pub(crate) use readings::{raid_list, raid_map_chrome, RaidList};
+pub(crate) const RAID_DEPLETED: &str =
+    "目标柱子战关卡已消失或已击退（未找到原追忆战或检测到决断战），已安全停止，请切换下一棵空想树";
 mod routing;
 mod runtime;
 use runtime::*;

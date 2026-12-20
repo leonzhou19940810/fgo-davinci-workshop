@@ -127,38 +127,73 @@ fn ap_recovery_list_label_probes_keep_old_cn_template_and_add_new_one() {
 }
 
 #[test]
-fn ap_recovery_candidates_for_page_preserves_priority_within_page() {
-    let top = ap_recovery_candidates_for_page(
-        &[
-            ApRecoveryItem::Silver,
-            ApRecoveryItem::Copper,
-            ApRecoveryItem::Gold,
-            ApRecoveryItem::Rainbow,
-        ],
-        ApRecoveryPage::Top,
-    );
+fn ap_recovery_order_visits_only_needed_pages_and_always_leaves_quartz_last() {
+    use ApRecoveryItem::*;
+    use ApRecoveryOrder::*;
+    let down = Some((AP_RECOVERY_SCROLL_FROM, AP_RECOVERY_SCROLL_TO));
+    let up = Some((AP_RECOVERY_SCROLL_TO, AP_RECOVERY_SCROLL_FROM));
+    let plan = |items: &[ApRecoveryItem], order| {
+        ap_recovery_plan(items, order)
+            .into_iter()
+            .map(|(t, gesture)| (t.item, gesture))
+            .collect::<Vec<_>>()
+    };
+    let all = [Rainbow, Silver, Bronze, Gold, Copper];
     assert_eq!(
-        top.iter().map(|item| item.item).collect::<Vec<_>>(),
-        vec![
-            ApRecoveryItem::Gold,
-            ApRecoveryItem::Silver,
-            ApRecoveryItem::Rainbow,
+        plan(&all, LargeFirst),
+        [
+            (Gold, None),
+            (Silver, None),
+            (Bronze, down),
+            (Copper, None),
+            (Rainbow, up)
         ]
     );
-
-    let bottom = ap_recovery_candidates_for_page(
-        &[
-            ApRecoveryItem::Silver,
-            ApRecoveryItem::Copper,
-            ApRecoveryItem::Gold,
-            ApRecoveryItem::Bronze,
-        ],
-        ApRecoveryPage::Bottom,
+    assert_eq!(
+        plan(&all, SmallFirst),
+        [
+            (Copper, down),
+            (Bronze, None),
+            (Silver, up),
+            (Gold, None),
+            (Rainbow, None)
+        ]
     );
     assert_eq!(
-        bottom.iter().map(|item| item.item).collect::<Vec<_>>(),
-        vec![ApRecoveryItem::Bronze, ApRecoveryItem::Copper]
+        plan(&[Gold, Silver], SmallFirst),
+        [(Silver, None), (Gold, None)]
     );
+    let limits = ApRecoveryLimits {
+        copper: Some(1),
+        bronze: Some(0),
+        ..Default::default()
+    };
+    let usage = BattleRunApRecoveryUsage {
+        copper: 1,
+        ..Default::default()
+    };
+    let available = available_ap_recovery_items(&all, limits, &usage);
+    assert_eq!(
+        plan(&available, SmallFirst),
+        [(Silver, None), (Gold, None), (Rainbow, None)]
+    );
+}
+
+#[test]
+fn ap_recovery_order_defaults_for_legacy_projects_and_run_payloads() {
+    let project = crate::commands::projects::new_project("order".into(), false, Default::default());
+    let mut value = serde_json::to_value(project).unwrap();
+    value.as_object_mut().unwrap().remove("apRecoveryOrder");
+    let mut project: crate::models::Project = serde_json::from_value(value).unwrap();
+    assert_eq!(project.ap_recovery_order, ApRecoveryOrder::LargeFirst);
+    project.ap_recovery_order = ApRecoveryOrder::SmallFirst;
+    let config = RunConfig::from_project(&project);
+    assert_eq!(
+        serde_json::to_value(&config).unwrap()["apRecoveryOrder"],
+        "smallFirst"
+    );
+    let legacy: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+    assert_eq!(legacy.ap_recovery_order, ApRecoveryOrder::LargeFirst);
 }
 
 #[test]

@@ -632,8 +632,10 @@ impl TouchBackend for Device {
         }
         Ok(())
     }
-    fn swipe(&mut self, _: (u32, u32), _: (u32, u32), _: u32) -> Result<(), String> {
-        unreachable!()
+    fn swipe(&mut self, from: (u32, u32), to: (u32, u32), ms: u32) -> Result<(), String> {
+        assert_eq!(ms, 350);
+        self.trace.lock().unwrap().points.extend([from, to]);
+        Ok(())
     }
     fn swipe_with_settle(
         &mut self,
@@ -1232,4 +1234,73 @@ fn apple_slider_real_cn_frames_reject_battle_quartz_and_other_fruit_at_both_size
             }
         }
     }
+}
+
+#[test]
+fn ap_recovery_swipes_recheck_live_screen_after_settle_and_never_swipe_underneath() {
+    let mut project =
+        crate::commands::projects::new_project("order".into(), false, Default::default());
+    project.ap_recovery_items = vec![ApRecoveryItem::Copper, ApRecoveryItem::Silver];
+    let config = RunConfig::from_project(&project);
+    for changed in [Screen::SupportSelect, Screen::Battle, Screen::Unknown] {
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let mut device = Device::new(Scenario::Persistent, &run);
+        device.screens = Some([changed, Screen::APRecovery, changed, Screen::APRecovery].into());
+        let mut firewall =
+            ClickFirewall::new(Box::new(device.clone()), (1920, 1080), Server::Cn, &config);
+        firewall.observe(Screen::APRecovery);
+        let down = || Gesture::Swipe(AP_RECOVERY_SCROLL_FROM, AP_RECOVERY_SCROLL_TO, 350, None);
+        let up = || Gesture::Swipe(AP_RECOVERY_SCROLL_TO, AP_RECOVERY_SCROLL_FROM, 350, None);
+        let mut send = |device: &mut Device, gesture| {
+            firewall.dispatch(device, &run.cancel, gesture, Intent::Recovery(None))
+        };
+        assert_eq!(send(&mut device, down()).unwrap_err(), STALE_RECOVERY_LIST);
+        assert!(device.trace.lock().unwrap().points.is_empty());
+        send(&mut device, down()).unwrap();
+        device.clock.sleep(Duration::from_millis(500));
+        let before = device.trace.lock().unwrap().points.clone();
+        assert_eq!(before.len(), 2);
+        assert_eq!(send(&mut device, up()).unwrap_err(), STALE_RECOVERY_LIST);
+        assert_eq!(device.trace.lock().unwrap().points, before);
+        send(&mut device, up()).unwrap();
+        assert_eq!(device.trace.lock().unwrap().points.len(), 4);
+    }
+}
+
+#[test]
+fn ap_recovery_reverse_swipe_requires_exact_gesture_intent_and_screen() {
+    let project = crate::commands::projects::new_project("order".into(), false, Default::default());
+    let mut config = RunConfig::from_project(&project);
+    config.ap_recovery_items = vec![ApRecoveryItem::Copper, ApRecoveryItem::Silver];
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+    let mut device = Device::new(Scenario::Persistent, &run);
+    let mut firewall =
+        ClickFirewall::new(Box::new(device.clone()), (1920, 1080), Server::Cn, &config);
+    let back = Gesture::Swipe(AP_RECOVERY_SCROLL_TO, AP_RECOVERY_SCROLL_FROM, 350, None);
+    let check = |fw: &ClickFirewall, d: &mut Device, intent, gesture: &Gesture| {
+        fw.check(d, intent, gesture, Some(&[])).is_ok()
+    };
+    assert!(!check(
+        &firewall,
+        &mut device,
+        Intent::Recovery(None),
+        &back
+    ));
+    firewall.observe(Screen::APRecovery);
+    assert!(check(&firewall, &mut device, Intent::Recovery(None), &back));
+    assert!(!check(&firewall, &mut device, Intent::Ordinary, &back));
+    for bad in [
+        Gesture::Swipe(AP_RECOVERY_SCROLL_TO, AP_RECOVERY_SCROLL_FROM, 351, None),
+        Gesture::Swipe(AP_RECOVERY_SCROLL_TO, Point::new(0.4, 0.4), 350, None),
+    ] {
+        assert!(!check(&firewall, &mut device, Intent::Recovery(None), &bad));
+    }
+    firewall.observe(Screen::Unknown);
+    assert!(!check(
+        &firewall,
+        &mut device,
+        Intent::Recovery(None),
+        &back
+    ));
+    assert!(!check(&firewall, &mut device, Intent::Ordinary, &back));
 }

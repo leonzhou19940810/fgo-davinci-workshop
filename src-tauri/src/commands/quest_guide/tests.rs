@@ -416,14 +416,19 @@ fn bundled_data_pack_verifies_offline_and_tampered_user_pack_falls_back() {
     assert!(guide.quests.len() > 10_000, "bundled CN guide should contain full quest catalog");
     assert!(guide.maps.as_ref().is_some_and(|m| m.len() > 100));
     assert!(!guide.chapter_aliases.is_empty());
-    // Bundled offline pack must never ship forceFalse Grand Duel dummy clones (94150811..17, 94151211..17).
-    assert!(
-        !guide
-            .quests
-            .iter()
-            .any(|q| (94150811..=94150817).contains(&q.id) || (94151211..=94151217).contains(&q.id)),
-        "bundled CN pack must exclude forceFalse Grand Duel placeholder quests"
-    );
+    // The projected pack does not retain releaseConditions. The 2026.12.20
+    // catalog includes historical zero-pod variants for both of these wars.
+    // No such clone may still be actionable at publication, even via a saved ID.
+    let offers = open_activities(&guide.quests, manifest.built_at);
+    for id in (94150811..=94150817).chain(94151211..=94151217) {
+        if let Some(row) = guide.quests.iter().find(|q| q.id == id) {
+            assert!(row.closed_at > 0 && row.closed_at <= manifest.built_at);
+            assert!(activity_by_id(&guide, id, manifest.built_at).is_err());
+            assert!(!offers.iter().any(|offer| offer.quest_id == id));
+            let successor = find_open_grand_successor(&guide, row, manifest.built_at).unwrap();
+            assert_eq!((successor.quest_id, successor.storm_pods), (id + 30, 1));
+        }
+    }
 
     let catalog = guide.main_interludes();
     let ids: Vec<u32> = catalog.chapters.iter().map(|c| c.id).collect();
@@ -856,4 +861,134 @@ fn part2_to_oc4_queue_preset_and_queue_plans_cover_all_14_chapters_from_bundled_
     assert_eq!(plans[1].chapter_id, 307);
     assert_eq!(plans[2].chapter_id, 405);
     assert!(guide.clear_queue_plans(&[999999]).is_err());
+}
+
+#[test]
+fn bundled_final_raid_excludes_empty_historical_titles_from_picker_and_lookup() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/data-pack");
+    let (mut guide, _) = pack::verify_and_decode_pack(&dir).unwrap();
+    let opened = 1798012800;
+    let visible = open_activities(&guide.quests, opened);
+    assert!(visible
+        .iter()
+        .filter(|q| q.kind == "raid")
+        .all(|q| { !crate::commands::automation::cn_nav::canonical_alnum(&q.title).is_empty() }));
+    for id in 4000801..=4000848 {
+        let q = activity_by_id(&guide, id, opened).unwrap();
+        assert_eq!(
+            (q.kind.as_str(), q.war.as_str(), q.ap, q.storm_pods),
+            ("raid", "终章", 40, 0)
+        );
+        assert_eq!(visible.iter().filter(|row| row.quest_id == id).count(), 1);
+        assert!(activity_by_id(&guide, id, opened - 1).is_err());
+    }
+    for id in [94071191, 94071192, 94071194] {
+        let row = guide.quests.iter_mut().find(|row| row.id == id).unwrap();
+        assert_eq!(row.kind, "raid");
+        // Retain the old-pack fixture even if a later catalog restores these names.
+        row.name.clear();
+        assert!(activity_projection(row).is_none());
+        row.name = "　·！？".into();
+        assert!(activity_projection(row).is_none());
+        assert!(activity_by_id(&guide, id, opened).is_err());
+    }
+    assert!(!open_activities(&guide.quests, opened)
+        .iter()
+        .any(|q| matches!(q.quest_id, 94071191 | 94071192 | 94071194)));
+}
+
+#[test]
+fn raid_picker_keeps_all_open_war_407_tiers_and_legacy_grand() {
+    let mut rows = Vec::new();
+    for spot in 0..8 {
+        for (tier, suffix) in "ζεδγβα".chars().enumerate() {
+            rows.push(
+                serde_json::from_value::<Row>(serde_json::json!({
+                    "chapterId":407, "id":4000801+spot*6+tier, "kind":"raid",
+                    "spot":format!("Lostbelt-No.{spot}"), "war":"终章",
+                    "name":format!("Ｍ·光谱 追忆战{suffix}"), "ap":40,
+                    "recommendLv":([100,100,100,100,110,120][tier]),
+                    "openedAt":1798012800, "closedAt":2145888000, "runs":0, "rates":{}
+                }))
+                .unwrap(),
+            );
+        }
+    }
+    assert!(open_activities(&rows, 1798012799).is_empty());
+    assert!(open_activities(&rows, 2145888000).is_empty());
+    rows.push(Row {
+        kind: "grand".into(),
+        id: 700,
+        storm_pods: 1,
+        ..rows[0].clone()
+    });
+    rows.push(Row {
+        ap: None,
+        ..rows[0].clone()
+    });
+    rows.push(Row {
+        kind: "main".into(),
+        ap: Some(26),
+        ..rows[0].clone()
+    });
+    let open = open_activities(&rows, 1798012800);
+    assert_eq!(open.len(), 49);
+    for tree in open[..48].chunks_exact(6) {
+        assert!(tree
+            .iter()
+            .all(|q| q.spot == tree[0].spot && q.ap == 40 && q.storm_pods == 0));
+        assert_eq!(
+            tree.iter()
+                .map(|q| q.recommend_lv.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            ["100", "100★", "100★★", "100★★★", "110★★★", "120★★★"]
+        );
+    }
+    assert_eq!(open[48].storm_pods, 1);
+    let legacy: ActivityQuest = serde_json::from_value(serde_json::json!({
+        "questId":700, "kind":"grand", "title":"旧关卡", "war":"戴冠", "ap":40, "stormPods":1
+    }))
+    .unwrap();
+    assert!(legacy.spot.is_empty() && legacy.recommend_lv.is_none());
+}
+
+#[test]
+fn raid_spot_aliases_are_additive_and_scoped_to_final_raid_navigation() {
+    let guide: Guide = serde_json::from_value(serde_json::json!({
+        "version":6, "quests":[], "items":{}, "updated":1,
+        "chapterAliases":{"40712":["实测甲","Atlas","原名"],"40713":["他树"],"407":["终章"]},
+        "maps":[{"war":"终章","width":0,"height":0,"image":null,"spots":[
+            {"id":40712,"name":"原名","x":1.0,"y":2.0,"aliases":["Atlas"],
+             "quests":[{"id":4000801,"name":"追忆战ζ","kind":"raid"}]},
+            {"id":40713,"name":"其他","x":1.0,"y":3.0,
+             "quests":[{"id":4000901,"name":"决断战","kind":"main"}]}
+        ]}]
+    }))
+    .unwrap();
+    let map = guide.navigation_map(4000801).unwrap();
+    assert_eq!(map.spots[0].aliases, ["Atlas", "实测甲"]);
+    assert!(map.spots[1].aliases.is_empty());
+    assert_eq!(
+        guide.map_for_quest(4000801).unwrap().spots[0].aliases,
+        ["Atlas"]
+    );
+    assert!(guide.navigation_map(999).is_none());
+}
+
+#[test]
+fn raid_entry_cost_rejects_stale_targets_and_preserves_grand_discounts() {
+    let raid: ActivityQuest = serde_json::from_value(serde_json::json!({
+        "questId":4000801, "title":"追忆战ζ", "war":"终章", "kind":"raid", "ap":40, "stormPods":0
+    }))
+    .unwrap();
+    assert_eq!(raid.clone().with_entry_cost(40, 0).unwrap(), raid);
+    for (ap, pods) in [(26, 0), (40, 1), (41, 0)] {
+        assert!(raid.clone().with_entry_cost(ap, pods).is_err());
+    }
+    let grand = ActivityQuest {
+        kind: "grand".into(),
+        storm_pods: 1,
+        ..raid
+    };
+    assert_eq!(grand.with_entry_cost(20, 0).unwrap().ap, 20);
 }

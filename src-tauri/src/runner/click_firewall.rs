@@ -1,12 +1,15 @@
 //! One exit for taps, holds and both swipe types. The transport below this
 //! layer retains its existing device-specific gesture and jitter behavior.
 use super::*;
+
 use crate::touch::TouchTiming;
 use crate::screen::OcrFragment;
 
 mod network_retry;
 mod support_unavailable;
 pub(super) use network_retry::NetworkRetryAction;
+
+pub(super) const STALE_RECOVERY_LIST: &str = "AP 回复列表已变化或无法确认，重新观察画面";
 
 pub(super) const DIALOG_AREA: NormRect = NormRect {
     x: 0.12,
@@ -185,13 +188,21 @@ impl ClickFirewall {
         if self.protected && intent != Intent::Ordinary && !story_recovery {
             return Err("当前任务禁止使用回复道具或令咒".into());
         }
+        if matches!(gesture, Gesture::Swipe(from, to, 350, None)
+            if (*from == AP_RECOVERY_SCROLL_TO && *to == AP_RECOVERY_SCROLL_FROM)
+                || (*from == AP_RECOVERY_SCROLL_FROM && *to == AP_RECOVERY_SCROLL_TO))
+            && intent != Intent::Recovery(None)
+        {
+            return Err("滚动回复道具列表需要 AP 回复操作授权".into());
+        }
         let recovery = match intent {
             Intent::Recovery(item) => {
                 let configured = match (item, gesture) {
-                    (None, Gesture::Swipe(from, to, _, None)) => {
+                    (None, Gesture::Swipe(from, to, 350, None)) => {
                         !self.recovery_items.is_empty()
-                            && *from == AP_RECOVERY_SCROLL_FROM
-                            && *to == AP_RECOVERY_SCROLL_TO
+                            && ((*from == AP_RECOVERY_SCROLL_FROM && *to == AP_RECOVERY_SCROLL_TO)
+                                || (*from == AP_RECOVERY_SCROLL_TO
+                                    && *to == AP_RECOVERY_SCROLL_FROM))
                     }
                     (Some(item), Gesture::Tap(point)) => {
                         let row = AP_RECOVERY_ITEMS_REGION;
@@ -406,6 +417,11 @@ impl ClickFirewall {
             }
         }
         let spend = self.check(port, intent, &gesture, None)?;
+        // The cached screen authorizes the intent, not the live destination.
+        // The list may have closed during the previous page's settle or OCR.
+        if intent == Intent::Recovery(None) && !matches!(port.screen(), Ok(Screen::APRecovery)) {
+            return Err(STALE_RECOVERY_LIST.into());
+        }
         if let Some(quote) = spend {
             self.submit_confirmation(cancel, gesture, quote, before_spend, || Ok(()))?;
         } else {
@@ -456,10 +472,19 @@ impl ClickFirewall {
         point: Point,
         still_needed: impl FnOnce(&mut P) -> AutomationResult<bool>,
     ) -> AutomationResult<bool> {
+        self.dispatch_if(port, cancel, Gesture::Tap(point), still_needed)
+    }
+
+    pub(super) fn dispatch_if<P: io::ObservationPort + ?Sized>(
+        &mut self,
+        port: &mut P,
+        cancel: &AtomicBool,
+        gesture: Gesture,
+        still_needed: impl FnOnce(&mut P) -> AutomationResult<bool>,
+    ) -> AutomationResult<bool> {
         if cancel.load(Ordering::Acquire) {
             return Err("操作已取消".into());
         }
-        let gesture = Gesture::Tap(point);
         self.check(port, Intent::Ordinary, &gesture, None)?;
         if cancel.load(Ordering::Acquire) {
             return Err("操作已取消".into());

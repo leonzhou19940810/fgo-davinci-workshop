@@ -850,6 +850,8 @@ fn activity(id: u32, ap: u32, storm_pods: u32) -> crate::commands::quest_guide::
         quest_id: id,
         title: "术冠Ⅰ".into(),
         war: "冠位戴冠战".into(),
+        spot: String::new(),
+        recommend_lv: None,
         kind: "grand".into(),
         ap,
         storm_pods,
@@ -1787,4 +1789,28 @@ fn scheduler_pause_uses_safe_summaries_and_skips_cancelled_sessions() {
         assert!(!text.contains("USB_XY7") && !text.contains("Volumes"));
         assert!(super::runtime::exit_alert(&state, true).is_none());
     }
+}
+
+#[test]
+fn raid_depletion_pauses_only_the_bound_p20_and_ocr_failures_remain_retryable() {
+    use super::runtime::activity_stop;
+    use crate::commands::automation::cn_activity::RAID_DEPLETED;
+    let mut state = SchedulerState {
+        tasks: vec![pod_task(Some(0))],
+        ..Default::default()
+    };
+    let outcome = activity_stop(700, RAID_DEPLETED.into());
+    apply_task_outcome(&mut state, "storm_pod_clear", outcome.clone(), 100);
+    assert!(!state.tasks[0].enabled);
+    assert!(state.tasks[0].last_message.contains("决断战"));
+    assert_eq!(state.consecutive_global_failures, 0);
+    state.tasks[0] = pod_task(Some(0));
+    state.tasks[0].config.quest_id = Some(701);
+    apply_task_outcome(&mut state, "storm_pod_clear", outcome, 101);
+    assert!(state.tasks[0].enabled);
+    let unreadable = activity_stop(701, "无法核实柱子战列表".into());
+    assert!(matches!(unreadable, TaskOutcome::Failed { .. }));
+    apply_task_outcome(&mut state, "storm_pod_clear", unreadable, 102);
+    assert!(state.tasks[0].enabled);
+    assert_eq!(state.consecutive_global_failures, 1);
 }

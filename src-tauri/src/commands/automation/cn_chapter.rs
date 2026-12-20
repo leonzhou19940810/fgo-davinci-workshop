@@ -158,15 +158,16 @@ pub(crate) async fn return_to_cn_chapter_quest_controlled(
     let view = chapter_quest(app, cache, quest_id, Some(expected_ap), false, Some(cancel)).await?;
     Ok(format!("已到达「{}」的助战列表", view.title))
 }
-pub(crate) async fn locate_cn_chapter_quest_controlled(
+/// Raid navigation ends at the verified spot. The activity navigator owns
+/// the live list, including a replacement decisive battle after depletion.
+pub(super) async fn locate_cn_raid_spot(
     app: crate::ProfileApp,
-    quest_id: u32,
+    quest: &crate::commands::quest_guide::ActivityQuest,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
     let global = app.global().clone();
     let cache = tauri::Manager::state::<QuestGuideCache>(&global);
-    chapter_quest(app, cache, quest_id, None, false, cancel).await?;
-    Ok(())
+    runtime::locate_raid_spot(app, cache, quest, cancel).await
 }
 
 pub(crate) async fn locate_cn_story_chapter_quest(

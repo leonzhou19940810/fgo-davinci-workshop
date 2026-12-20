@@ -75,6 +75,8 @@ impl BondGame for Game {
                         quest_id: route.quest_id,
                         title: route.title.clone(),
                         war: "冠位戴冠战\n弓兵".into(),
+                        spot: String::new(),
+                        recommend_lv: None,
                         kind: activity.kind.clone(),
                         ap: route.ap,
                         storm_pods: activity.storm_pods,
@@ -159,6 +161,55 @@ fn fixture() -> (BondWorkflow, Game) {
         },
     )
 }
+#[test]
+fn raid_preview_token_survives_failed_preflight_and_only_arrival_is_consumed() {
+    let (mut state, _) = fixture();
+    state.config.storm_pod_restock = None;
+    let mut quote = state.route.take().unwrap();
+    quote.awaiting_entry = true;
+    quote.activity = Some(ActivityReturn {
+        kind: "raid".into(),
+        storm_pods: 0,
+    });
+    quote.quest_id = 4000806;
+    quote.title = "大蛇·冻土 追忆战α".into();
+    quote.ap = 40;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("last-quest.json");
+    let read =
+        |token, device| read_bound_route(&path, Some(device), Some(token), Some(&state.config));
+    write_json_atomic(&path, &Some(&quote), "test").unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(read("stale", "test-device").is_err());
+    assert!(read("route-test", "other-device").is_err());
+    for _ in 0..2 {
+        let preview = read("route-test", "test-device").unwrap().unwrap();
+        assert!(!preview.is_raid());
+        let mut config = state.config.clone();
+        assert!(cn_activity_start::select_raid_preview(&mut config, &preview, Server::Jp).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    let preview = read("route-test", "test-device").unwrap().unwrap();
+    let mut config = state.config.clone();
+    let target = cn_activity_start::select_raid_preview(&mut config, &preview, Server::Cn).unwrap();
+    assert_eq!(
+        (target.quest_id, target.ap, target.storm_pods),
+        (4000806, 40, 0)
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    quote.awaiting_entry = false;
+    quote.token = "arrival".into();
+    write_json_atomic(&path, &Some(&quote), "test").unwrap();
+    assert!(read("route-test", "test-device").is_err());
+    assert!(
+        read_bound_route(&path, Some("test-device"), Some("arrival"), None)
+            .unwrap()
+            .unwrap()
+            .is_raid()
+    );
+    assert!(read("arrival", "test-device").is_err());
+}
+
 #[test]
 fn only_explicit_matching_one_time_route_can_bind_a_battle() {
     let (state, _) = fixture();

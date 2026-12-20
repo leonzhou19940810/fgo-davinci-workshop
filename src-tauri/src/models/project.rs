@@ -1,6 +1,6 @@
 //! Persisted project, support, Grand, recognition, and catalog wire models.
 
-use crate::runner::{ApRecoveryItem, ApRecoveryLimits};
+use crate::runner::{ApRecoveryItem, ApRecoveryLimits, ApRecoveryOrder};
 
 /// One cell of the team-builder grid. The frontend stores six of these per
 /// project (5 servant slots + 1 support slot) along with their order, so
@@ -551,6 +551,8 @@ pub struct Project {
     /// Persisted AP recovery items in UI priority order.
     #[serde(default)]
     pub ap_recovery_items: Vec<ApRecoveryItem>,
+    #[serde(default)]
+    pub ap_recovery_order: ApRecoveryOrder,
     /// Persisted per-run use caps. Missing/null item limits mean unlimited.
     #[serde(default)]
     pub ap_recovery_limits: ApRecoveryLimits,

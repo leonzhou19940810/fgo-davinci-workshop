@@ -208,9 +208,25 @@ pub(crate) struct ActivityQuest {
     pub quest_id: u32,
     pub title: String,
     pub war: String,
+    #[serde(default)]
+    pub spot: String,
+    #[serde(default)]
+    pub recommend_lv: Option<String>,
     pub kind: String,
     pub ap: u32,
     pub storm_pods: u32,
+}
+
+impl ActivityQuest {
+    /// Grand can have discounted quotes. A raid must always match its bound row.
+    pub(crate) fn with_entry_cost(mut self, ap: u32, storm_pods: u32) -> Result<Self, String> {
+        if self.kind == "raid" && (self.ap != ap || self.storm_pods != storm_pods) {
+            return Err("柱子战费用与保存的目标不一致，请重新选关".into());
+        }
+        self.ap = ap;
+        self.storm_pods = storm_pods;
+        Ok(self)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +235,44 @@ pub(crate) struct ActivityQuestRollover {
     pub expired_title: String,
     pub successor: ActivityQuest,
     pub message: String,
+}
+
+fn has_activity_identity(q: &Row) -> bool {
+    q.kind == "grand"
+        || (q.kind == "raid"
+            && !crate::commands::automation::cn_nav::canonical_alnum(&q.name).is_empty())
+}
+
+fn activity_projection(q: &Row) -> Option<ActivityQuest> {
+    if !has_activity_identity(q) {
+        return None;
+    }
+    let recommend_lv = q.recommend_lv.map(|lv| {
+        // Existing v6 packs store only the numeric part. The six verified War 407
+        // tiers differ even where that number is identical.
+        let stars =
+            if q.chapter_id == 407 && q.kind == "raid" && (4000801..=4000848).contains(&q.id) {
+                match q.name.trim_end().chars().last() {
+                    Some('ε') => "★",
+                    Some('δ') => "★★",
+                    Some('γ' | 'β' | 'α') => "★★★",
+                    _ => "",
+                }
+            } else {
+                ""
+            };
+        format!("{lv}{stars}")
+    });
+    Some(ActivityQuest {
+        quest_id: q.id,
+        title: q.name.clone(),
+        war: q.war.clone(),
+        spot: q.spot.clone(),
+        recommend_lv,
+        kind: q.kind.clone(),
+        ap: q.ap?,
+        storm_pods: q.storm_pods,
+    })
 }
 
 fn find_open_grand_successor(guide: &Guide, q: &Row, now: i64) -> Option<ActivityQuest> {
@@ -232,14 +286,8 @@ fn find_open_grand_successor(guide: &Guide, q: &Row, now: i64) -> Option<Activit
             && other.name == q.name
             && other.ap.is_some()
             && validate_activity_window(other.opened_at, other.closed_at, now).is_ok())
-        .then(|| ActivityQuest {
-            quest_id: other.id,
-            title: other.name.clone(),
-            war: other.war.clone(),
-            kind: other.kind.clone(),
-            ap: other.ap.unwrap(),
-            storm_pods: other.storm_pods,
-        })
+        .then(|| activity_projection(other))
+        .flatten()
     })
 }
 
@@ -281,20 +329,17 @@ pub(crate) async fn activity_quest_for(
     pack::ensure_loaded_guide(app, cache, false, FORCE_FALSE_FILTERED_GUIDE_VERSION).await?;
     let memory = cache.inner.lock().await;
     let guide = memory.as_ref().ok_or("关卡目录未加载")?;
+    activity_by_id(guide, id, chrono::Utc::now().timestamp())
+}
+
+fn activity_by_id(guide: &Guide, id: u32, now: i64) -> Result<ActivityQuest, String> {
     let q = guide
         .quests
         .iter()
-        .find(|q| q.id == id && matches!(q.kind.as_str(), "grand" | "raid"))
+        .find(|q| q.id == id && has_activity_identity(q))
         .ok_or("国服目录中没有此可重复活动关卡")?;
-    validate_activity_quest_window(guide, q, chrono::Utc::now().timestamp())?;
-    Ok(ActivityQuest {
-        quest_id: id,
-        title: q.name.clone(),
-        war: q.war.clone(),
-        kind: q.kind.clone(),
-        ap: q.ap.ok_or("该活动使用未支持的入场资源")?,
-        storm_pods: q.storm_pods,
-    })
+    validate_activity_quest_window(guide, q, now)?;
+    activity_projection(q).ok_or_else(|| "该活动使用未支持的入场资源".into())
 }
 
 /// Check whether a saved expired Grand Duel target has an active open successor
@@ -322,29 +367,30 @@ pub(crate) async fn resolve_cn_activity_quest_rollover(
 pub(crate) async fn get_cn_activity_quests(
     app: crate::ProfileApp,
     cache: tauri::State<'_, QuestGuideCache>,
+    refresh: Option<bool>,
 ) -> Result<Vec<ActivityQuest>, String> {
-    pack::ensure_loaded_guide(&app, &cache, false, FORCE_FALSE_FILTERED_GUIDE_VERSION).await?;
+    pack::ensure_loaded_guide(
+        &app,
+        &cache,
+        refresh.unwrap_or(false),
+        FORCE_FALSE_FILTERED_GUIDE_VERSION,
+    )
+    .await?;
     let memory = cache.inner.lock().await;
-    let now = chrono::Utc::now().timestamp();
-    Ok(memory
-        .as_ref()
-        .ok_or("关卡目录未加载")?
-        .quests
-        .iter()
+    let guide = memory.as_ref().ok_or("关卡目录未加载")?;
+    Ok(open_activities(
+        &guide.quests,
+        chrono::Utc::now().timestamp(),
+    ))
+}
+
+fn open_activities(rows: &[Row], now: i64) -> Vec<ActivityQuest> {
+    rows.iter()
         .filter(|q| {
-            q.kind == "grand"
-                && q.ap.is_some()
-                && validate_activity_window(q.opened_at, q.closed_at, now).is_ok()
+            q.ap.is_some() && validate_activity_window(q.opened_at, q.closed_at, now).is_ok()
         })
-        .map(|q| ActivityQuest {
-            quest_id: q.id,
-            title: q.name.clone(),
-            war: q.war.clone(),
-            kind: q.kind.clone(),
-            ap: q.ap.unwrap(),
-            storm_pods: q.storm_pods,
-        })
-        .collect())
+        .filter_map(activity_projection)
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -392,6 +438,35 @@ pub(crate) async fn get_cn_chapter_map(
     chapter_map_for(app, cache, quest_id, false).await
 }
 
+impl Guide {
+    fn navigation_map(&self, quest_id: u32) -> Option<ChapterMap> {
+        let mut map = self.map_for_quest(quest_id)?.clone();
+        // v6 keeps this alias table across live Atlas refreshes. Only consume
+        // the eight reserved spot keys on the verified final raid map.
+        for spot in &mut map.spots {
+            if !(40712..=40719).contains(&spot.id)
+                || !spot
+                    .quests
+                    .iter()
+                    .any(|q| q.kind == "raid" && (4000801..=4000848).contains(&q.id))
+            {
+                continue;
+            }
+            if let Some(names) = self.chapter_aliases.get(&spot.id) {
+                for alias in names {
+                    if alias != &spot.name
+                        && !alias.trim().is_empty()
+                        && !spot.aliases.contains(alias)
+                    {
+                        spot.aliases.push(alias.clone());
+                    }
+                }
+            }
+        }
+        Some(map)
+    }
+}
+
 pub(super) async fn chapter_map_for(
     app: crate::ProfileApp,
     cache: tauri::State<'_, QuestGuideCache>,
@@ -415,8 +490,7 @@ pub(super) async fn chapter_map_for(
         .lock()
         .await
         .as_ref()
-        .and_then(|g| g.map_for_quest(quest_id))
-        .cloned()
+        .and_then(|g| g.navigation_map(quest_id))
         .ok_or_else(|| "国服目录中此关卡没有关联地图".into())
 }
 

@@ -185,6 +185,61 @@ class TestDetectScreen:
             assert result["screen"] == "SupportSelect", (frame.shape, result)
             assert result["score"] >= 0.85
 
+    @pytest.mark.parametrize("width", [1280, 1920, 2560])
+    @pytest.mark.parametrize("screenshot,battle_start", [
+        ("team/cn_confirm_battle_start.png", True),
+        ("team_confirm_cn_olga.png", False),
+    ])
+    def test_cn_team_confirm_start_options(self, screenshot, battle_start, width):
+        from mash_cv import cv
+        from mash_cv.recognition_diagnostics import RecognitionDiagnostics
+
+        _load_cn_support_select_assets()
+        cv._set_server("CN")
+        image = cv2.imread(str(Path(__file__).parent / "test_data/screenshots" / screenshot))
+        assert image is not None
+        frame = cv2.resize(image, (width, width * 9 // 16), interpolation=cv2.INTER_AREA)
+        assert cv._detect_screen(frame)["screen"] == "TeamConfirm"
+        diagnostics = RecognitionDiagnostics()
+        result = diagnostics.detect(frame, {}, cv._detect_screen, ["TeamConfirm"])
+        assert result["screen"] == "TeamConfirm"
+        probes = diagnostics.samples["last"][0]["candidates"][0]["probes"]
+        assert [p["template"] for p in probes] == [
+            "shared/screen_team_party", "screen_team_confirm/button_mission_start",
+            "screen_team_confirm/button_battle_start",
+        ]
+        assert [p["passed"] for p in probes] == [True, not battle_start, battle_start]
+        if battle_start:
+            assert probes[2]["templateReferenceWidth"] == 1920
+            assert probes[2]["scaledTemplateSize"]["w"] == width // 8
+            # Retain the independent story formation probe.
+            assert cv._find_element_by_name(frame, "TeamConfirmBattleStart", "battle_start")["found"]
+        else:
+            assert probes[2]["reason"] == "not_evaluated"
+        button = cv._find_element_by_name(frame, "TeamConfirm", "mission_start")
+        assert button["found"] and button["score"] >= 0.8
+        assert button["x"] == pytest.approx(0.912, abs=0.005)
+        assert button["y"] == pytest.approx(0.932, abs=0.005)
+
+        # Neither a button alone nor a party marker alone proves TeamConfirm.
+        no_party = frame.copy()
+        # Remove the party marker alone. The independent story fallback
+        # still requires its own return arrow and the battle-start button.
+        height = frame.shape[0]
+        no_party[round(height * 0.14):round(height * 0.20),
+                 round(width * 0.165):round(width * 0.20)] = 0
+        expected = "TeamConfirmBattleStart" if battle_start else "Unknown"
+        assert cv._detect_screen(no_party)["screen"] == expected
+        no_return = no_party.copy()
+        no_return[:round(height * 0.14), :round(width * 0.16)] = 0
+        assert cv._detect_screen(no_return)["screen"] == "Unknown"
+        assert diagnostics.detect(no_party, {}, cv._detect_screen, ["TeamConfirm"])["screen"] == "Unknown"
+        missed = diagnostics.samples["last"][0]["candidates"][0]["probes"]
+        assert [p["reason"] for p in missed[1:]] == ["not_evaluated", "not_evaluated"]
+        frame[round(frame.shape[0] * 0.85):, round(width * 0.81):] = 0
+        assert cv._detect_screen(frame, ["TeamConfirm"])["screen"] == "Unknown"
+        assert not cv._find_element_by_name(frame, "TeamConfirm", "mission_start")["found"]
+
     @pytest.mark.parametrize("screenshot", [
         "team_confirm_cn_olga.png",
         "battle_scene_cn.png",

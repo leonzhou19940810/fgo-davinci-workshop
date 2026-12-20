@@ -7,6 +7,7 @@ import {
   Box,
   Button,
   CheckboxCards,
+  SegmentedControl,
   Flex,
   Text,
   TextField,
@@ -49,7 +50,7 @@ import { resourceQuantity, useAccountResourceCounts } from "./useAccountResource
 export const MAX_AP_RECOVERY_LIMIT = 4_294_967_295;
 
 const AP_RECOVERY_HELP_TEXT =
-  "选中恢复道具后默认为无限使用；点击无限图标可设置本次运行的使用数量。某种道具达到上限后会继续尝试其他已选道具，全部达到上限后停止。";
+  "选中恢复道具后默认为无限使用；点击无限图标可设置本次运行的使用数量。某种道具达到上限后会继续尝试其他已选道具，全部达到上限后停止。已勾选的圣晶石始终最后使用。";
 
 interface BattlePageProps {
   projects: Project[];
@@ -140,22 +141,37 @@ export function BattlePage({
     if (!running) startingRef.current = false;
   }, [running]);
   const draftRef = useRef<BattleProjectDraft | null>(null);
-  const [routeSnapshot, setRouteSnapshot] = useState<{ projectId: string | null; route: PendingBattleRoute | null } | null>(null);
+  // A new attempt or project needs its own read, even when returning to the same team.
+  const routeRequest = useMemo(() => (
+    server === "CN" && !running && !starting ? { projectId: activeProjectId } : null
+  ), [server, running, starting, activeProjectId]);
+  const [routeSnapshot, setRouteSnapshot] = useState<{
+    request: NonNullable<typeof routeRequest>;
+    route: PendingBattleRoute | null;
+    failed?: boolean;
+  } | null>(null);
   const [bindPendingRoute, setBindPendingRoute] = useState(true);
+  // A resolved null route allows manual start. An absent snapshot is still loading.
+  const currentRoute = routeSnapshot?.request === routeRequest ? routeSnapshot : null;
+  const routeLoading = routeRequest !== null && !currentRoute;
   useEffect(() => {
+    if (!routeLoading) return;
     let current = true;
-    if (server === "CN" && !running) {
-      void invoke<PendingBattleRoute | null>("get_pending_bond_route").then(route => {
-        if (current) {
-          setRouteSnapshot({ projectId: activeProjectId, route });
-          setBindPendingRoute(true);
-        }
-      }).catch(console.error);
-    }
+    void invoke<PendingBattleRoute | null>("get_pending_bond_route").then(route => {
+      if (!current) return;
+      setRouteSnapshot({ request: routeRequest, route });
+      setBindPendingRoute(true);
+    }).catch(error => {
+      if (!current) return;
+      console.error(error);
+      setRouteSnapshot({ request: routeRequest, route: null, failed: true });
+      setBindPendingRoute(true);
+    });
     return () => { current = false; };
-  }, [server, running, activeProjectId]);
-  const pendingRoute = server === "CN" && !running && routeSnapshot?.projectId === activeProjectId ? routeSnapshot.route : null;
+  }, [routeRequest, routeLoading]);
+  const pendingRoute = currentRoute?.route;
   const savedActivity = server === "CN" ? projects.find(project => project.id === activeProjectId)?.activityQuest : null;
+  const routeBlocked = !savedActivity && (routeLoading || (currentRoute?.failed && bindPendingRoute));
   const selectedRoute = !savedActivity && bindPendingRoute ? pendingRoute : null;
   const activeActivityState = activityState?.projectId === activeProjectId ? activityState : null;
   const activityBlocked = activeActivityState?.blocked || (savedActivity != null && !activeActivityState);
@@ -212,7 +228,7 @@ export function BattlePage({
 
   const startAutomation = useCallback(() => {
     const activity = activityStateRef.current;
-    if (!selectedProject || running || startingRef.current || savingMaintenance || savingStormPod
+    if (!selectedProject || running || startingRef.current || routeBlocked || savingMaintenance || savingStormPod
       || (server === "CN" && (activity?.projectId === selectedProject.id ? activity.blocked : selectedProject.activityQuest != null))) return;
     if (!validateGrandServants()) return;
     startingRef.current = true;
@@ -230,6 +246,7 @@ export function BattlePage({
       repeatMission: latestDraft.repeatMode === "infinite",
       maxMissionRuns,
       apRecoveryItems: latestDraft.apRecoveryItems,
+      apRecoveryOrder: latestDraft.apRecoveryOrder,
       apRecoveryLimits: latestDraft.apRecoveryLimits,
     });
 
@@ -247,6 +264,7 @@ export function BattlePage({
     onLogEntry,
     selectedProject,
     selectedRoute,
+    routeBlocked,
     running,
     savingMaintenance,
     savingStormPod,
@@ -255,14 +273,14 @@ export function BattlePage({
   ]);
 
   const handleStart = useCallback(() => {
-    if (!selectedProject || controlsBusy || activityBlocked || savingMaintenance) return;
+    if (!selectedProject || controlsBusy || activityBlocked || routeBlocked || savingMaintenance) return;
     if (!validateGrandServants()) return;
     if (apRecoveryItems.includes("rainbow")) {
       setRainbowConfirmOpen(true);
       return;
     }
     startAutomation();
-  }, [activityBlocked, apRecoveryItems, controlsBusy, savingMaintenance, selectedProject, startAutomation, validateGrandServants]);
+  }, [activityBlocked, apRecoveryItems, controlsBusy, routeBlocked, savingMaintenance, selectedProject, startAutomation, validateGrandServants]);
 
   const handleStop = useCallback(() => {
     invoke("stop_automation")
@@ -522,6 +540,21 @@ export function BattlePage({
           >
             行动力恢复
           </SectionHeading>
+          <SegmentedControl.Root
+            size="1"
+            aria-label="苹果使用顺序"
+            style={{ width: "100%", height: "auto", minHeight: "2rem", whiteSpace: "normal" }}
+            value={activeDraft?.apRecoveryOrder ?? "largeFirst"}
+            disabled={controlsBusy || !selectedProject}
+            onValueChange={(value) => {
+              if (value === "largeFirst" || value === "smallFirst") {
+                updateSelectedProject(project => ({ ...project, apRecoveryOrder: value }));
+              }
+            }}
+          >
+            <SegmentedControl.Item value="largeFirst">大苹果优先<wbr />（金→银→青铜→赤铜）</SegmentedControl.Item>
+            <SegmentedControl.Item value="smallFirst">小苹果优先<wbr />（赤铜→青铜→银→金）</SegmentedControl.Item>
+          </SegmentedControl.Root>
           <AccountResourceSnapshot {...resources} />
           <CheckboxCards.Root
             value={apRecoveryItems}
@@ -631,6 +664,15 @@ export function BattlePage({
       </Flex>
 
       <Flex justify="end" align="center" className="battle-footer" gap="3">
+        {!savedActivity && currentRoute?.failed && (
+          <Flex align="center" gap="2">
+            <Text size="2">{bindPendingRoute ? "关卡绑定读取失败" : "本次任务不关联返关路线"}</Text>
+            <Button size="1" variant="ghost" onClick={() => setRouteSnapshot(null)}>重新读取</Button>
+            {bindPendingRoute && (
+              <Button size="1" variant="ghost" color="gray" onClick={() => setBindPendingRoute(false)}>不关联此关卡</Button>
+            )}
+          </Flex>
+        )}
         {!running && savedActivity && pendingRoute && (
           <Text size="1" color="gray" style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
             本次使用队伍选关；不关联此前的「{pendingRoute.title}」路线
@@ -656,7 +698,7 @@ export function BattlePage({
           <TaskActionButton
             running={running}
             label={!running && selectedRoute ? `开始「${selectedRoute.title}」` : undefined}
-            disabled={!running && (!selectedProject || savingMaintenance || controlsBusy || Boolean(activityBlocked))}
+            disabled={!running && (!selectedProject || savingMaintenance || controlsBusy || routeBlocked || Boolean(activityBlocked))}
             onClick={running ? handleStop : handleStart}
           />
         </Flex>
@@ -678,6 +720,7 @@ export function BattlePage({
               <Button
                 type="button"
                 color="red"
+                disabled={routeBlocked}
                 onClick={() => {
                   setRainbowConfirmOpen(false);
                   startAutomation();

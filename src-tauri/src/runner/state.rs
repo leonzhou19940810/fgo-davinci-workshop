@@ -18,6 +18,9 @@ pub(crate) struct SpeedCheck {
 }
 
 pub(crate) struct BattleState {
+    /// Armed only by a result accepted after the battle-load guard. A transient
+    /// Unknown or AP recovery between settlement and setup must not lose it.
+    pub(crate) settlement_pending: bool,
     pub(crate) speed_check: Option<SpeedCheck>,
     /// Explicit finite state for the battle runner's screen/action flow.
     /// Counters below are context carried by this state machine; transient
@@ -101,6 +104,7 @@ pub(crate) struct BattleState {
 impl BattleState {
     pub(crate) fn new() -> Self {
         Self {
+            settlement_pending: false,
             speed_check: None,
             flow: BattleFlowState::PreBattle,
             attack_animation_skip_at: None,

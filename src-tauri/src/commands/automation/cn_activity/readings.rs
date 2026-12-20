@@ -483,26 +483,290 @@ pub(super) fn cost(
         CostReadError::Unreadable(msg) | CostReadError::ConfirmedMismatch(msg) => msg,
     })
 }
-pub(super) fn row_ap(rows: &[OcrFragment], title: &str) -> Option<u32> {
-    let row = rows
-        .iter()
-        .find(|r| r.ocr_confidence >= 0.85 && canonical(&r.text) == canonical(title))?;
-    let mut values = rows
-        .iter()
-        .filter(|r| {
-            r.ocr_confidence >= 0.88
-                && r.region.y > row.region.y
-                && r.region.y < row.region.y + 0.18
-                && r.region.x < 0.78
+/// A raid observation is local to one frame. Never infer a missing tier or
+/// pick a "nearest" title. A readable sibling only permits a list scroll.
+#[derive(Debug, PartialEq)]
+pub(crate) enum RaidList {
+    Target(Point),
+    Siblings(String),
+    Defeated,
+    WrongAp,
+    /// Title and AP are readable, but the pair does not yet authorize input.
+    NeedsTierEvidence,
+    Unreadable,
+    Outside,
+}
+
+pub(crate) fn raid_obscured(rows: &[OcrFragment]) -> bool {
+    use crate::commands::automation::cn_nav::{arbitrate_cn_modal_from_unified, CnModalDecision};
+    !matches!(
+        arbitrate_cn_modal_from_unified(None, rows),
+        CnModalDecision::None
+    ) || crate::runner::contains_ap_recovery_prompt(rows)
+        || crate::runner::contains_defeat_revive_prompt(rows)
+        || rows.iter().any(|r| {
+            let text = canonical(&r.text);
+            let center = r.region.x + r.region.w / 2.;
+            let top_close = text == "关闭" && r.region.x < 0.16 && r.region.y < 0.12;
+            !top_close
+                && ([
+                    "确认",
+                    "确定",
+                    "取消",
+                    "关闭",
+                    "重试",
+                    "决定",
+                    "任务开始",
+                    "是",
+                    "否",
+                    "返回标题",
+                    "OK",
+                    "提示",
+                    "注意",
+                    "公告",
+                    "未知弹窗",
+                ]
+                .contains(&text.as_str())
+                    || [
+                        "圣晶石",
+                        "令咒",
+                        "复活",
+                        "续关",
+                        "撤退",
+                        "是否",
+                        "回复AP",
+                        "AP回复",
+                        "通信错误",
+                    ]
+                    .iter()
+                    .any(|s| text.contains(s))
+                    || ((0.32..0.58).contains(&center)
+                        && (0.65..0.84).contains(&r.region.y)
+                        && r.region.x < 0.47
+                        && !text.is_empty()))
         })
-        .filter_map(|r| {
-            r.text
-                .replace(' ', "")
-                .strip_prefix("AP")
-                .and_then(|s| s.parse().ok())
-        });
-    let ap = values.next()?;
-    values.next().is_none().then_some(ap)
+}
+
+pub(crate) fn raid_map_chrome(rows: &[OcrFragment]) -> (bool, bool) {
+    let close = unique(rows, "关闭", area(0., 0., 0.16, 0.12)).is_some();
+    let menu = rows.iter().any(|r| {
+        r.ocr_confidence >= 0.85
+            && r.region.x >= 0.80
+            && r.region.y >= 0.83
+            && matches!(canonical(&r.text).as_str(), "菜单" | "MENU" | "菜单MENU")
+    });
+    (close, menu)
+}
+
+fn raid_ap(rows: &[OcrFragment], y: f64, next: f64) -> Option<u32> {
+    let mut costs = rows.iter().filter_map(|r| {
+        if !(0.47..0.94).contains(&r.region.x)
+            || r.region.y <= y
+            || r.region.y >= next.min(y + 0.18)
+        {
+            return None;
+        }
+        let text: String = r
+            .text
+            .chars()
+            .map(crate::commands::automation::cn_nav::fold_full_width)
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let amount = text.strip_prefix("AP")?;
+        Some(
+            (r.ocr_confidence >= 0.88 && amount.bytes().all(|c| c.is_ascii_digit()))
+                .then(|| amount.parse().ok())
+                .flatten(),
+        )
+    });
+    let amount = costs.next()??;
+    costs.next().is_none().then_some(amount)
+}
+
+enum PairEvidence {
+    Verified,
+    Missing,
+    Conflict,
+}
+
+/// Either vertical direction fits a pair. A missing level or star can be
+/// re-read on a confirmed map. A contradictory level invalidates the frame.
+fn raid_pair_evidence(
+    rows: &[OcrFragment],
+    siblings: &[(f64, usize)],
+    boundaries: &[f64],
+) -> PairEvidence {
+    let levels = [(100, 0), (100, 1), (100, 2), (100, 3), (110, 3), (120, 3)];
+    let mut evidence = PairEvidence::Missing;
+    for (i, &(top, rank)) in siblings.iter().enumerate() {
+        let bottom = boundaries
+            .iter()
+            .copied()
+            .filter(|y| *y > top)
+            .fold(top + 0.18, f64::min);
+        let (lv, stars) = levels[rank];
+        for row in rows.iter().filter(|r| {
+            (0.47..0.96).contains(&r.region.x)
+                && (top..bottom).contains(&r.region.y)
+                && r.ocr_confidence >= 0.85
+        }) {
+            let name = canonical(&row.text).to_ascii_lowercase();
+            let Some(value) = ["推荐等级", "推荐lv", "lv"]
+                .iter()
+                .find_map(|s| name.strip_prefix(s))
+            else {
+                continue;
+            };
+            let Ok(read_lv) = value.parse::<u32>() else {
+                continue;
+            };
+            let read_stars = row.text.matches('★').count();
+            if read_lv != lv || (read_stars > 0 && read_stars != stars) {
+                return PairEvidence::Conflict;
+            }
+            if lv != levels[siblings[1 - i].1].0 || read_stars > 0 {
+                evidence = PairEvidence::Verified;
+            }
+        }
+    }
+    evidence
+}
+
+pub(crate) fn raid_list(rows: &[OcrFragment], title: &str, expected_ap: u32) -> RaidList {
+    if raid_obscured(rows) {
+        return RaidList::Unreadable;
+    }
+    let expected = canonical(title);
+    let tiers = "ζεδγβα";
+    let prefix = expected.strip_suffix(|c: char| tiers.contains(c));
+    let tree = prefix
+        .and_then(|p| p.strip_suffix("追忆战"))
+        .filter(|s| !s.is_empty());
+    let mut siblings = Vec::new();
+    let mut target = None;
+    let mut defeated = false;
+    let mut target_identity = false;
+    let mut other_tree = false;
+    let mut boundary = Vec::new();
+    for row in rows {
+        let b = row.region;
+        if !(0.47..0.96).contains(&b.x) || !(0.10..0.93).contains(&b.y) {
+            continue;
+        }
+        let name = canonical(&row.text);
+        if name.contains("追忆战") || name.contains("决断战") {
+            boundary.push(b.y);
+        }
+        let mut marker = false;
+        if let Some(tree) = tree {
+            if name == tree && row.ocr_confidence >= 0.85 {
+                target_identity = true;
+            }
+            for label in ["追忆战", "决断战", "已击退", "讨伐完成", "剩余0"] {
+                let Some((owner, rest)) = name.split_once(label) else {
+                    continue;
+                };
+                if label == "剩余0" && !matches!(rest, "" | "体" | "次") {
+                    continue;
+                }
+                if row.ocr_confidence < 0.85 {
+                    return RaidList::Unreadable;
+                }
+                if !owner.is_empty() {
+                    if owner == tree {
+                        target_identity = true;
+                    } else {
+                        other_tree = true;
+                    }
+                }
+                marker = label != "追忆战";
+                break;
+            }
+        }
+        defeated |= marker;
+        if let Some(suffix) = prefix.and_then(|p| name.strip_prefix(p)) {
+            let Some(rank) = tiers.chars().position(|c| suffix == c.to_string()) else {
+                return RaidList::Unreadable;
+            };
+            if row.ocr_confidence < 0.85 {
+                return RaidList::Unreadable;
+            }
+            siblings.push((b.y, rank));
+        }
+        if name == expected {
+            if target.is_some() || row.ocr_confidence < 0.85 || !(0.12..0.89).contains(&b.y) {
+                return RaidList::Unreadable;
+            }
+            target = Some(b);
+        }
+    }
+    if other_tree && (defeated || target.is_none()) {
+        return if target_identity {
+            RaidList::Unreadable
+        } else {
+            RaidList::Outside
+        };
+    }
+    siblings.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if !siblings
+        .windows(2)
+        .all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1)
+        && !siblings
+            .windows(2)
+            .all(|w| w[0].0 < w[1].0 && w[0].1 > w[1].1)
+    {
+        return RaidList::Unreadable;
+    }
+    let cost = |y| {
+        raid_ap(
+            rows,
+            y,
+            boundary
+                .iter()
+                .copied()
+                .filter(|b| *b > y)
+                .fold(1., f64::min),
+        )
+    };
+    let target_ap = target.and_then(|b| cost(b.y));
+    // While the original row is visible but ambiguous, even a simultaneous
+    // defeat label must wait for a fresh list before disabling the schedule.
+    if target_ap == Some(expected_ap) && siblings.len() == 2 {
+        match raid_pair_evidence(rows, &siblings, &boundary) {
+            PairEvidence::Verified => {}
+            PairEvidence::Missing => return RaidList::NeedsTierEvidence,
+            PairEvidence::Conflict => return RaidList::Unreadable,
+        }
+    }
+    if defeated {
+        return if target_identity {
+            RaidList::Defeated
+        } else {
+            RaidList::Unreadable
+        };
+    }
+    if let Some(b) = target {
+        return match target_ap {
+            Some(ap) if ap == expected_ap => {
+                RaidList::Target(Point::new(b.x + b.w / 2., b.y + b.h / 2.))
+            }
+            Some(_) => RaidList::WrongAp,
+            None => RaidList::Unreadable,
+        };
+    }
+    if siblings.is_empty() {
+        return RaidList::Outside;
+    }
+    if !siblings.iter().any(|(y, _)| cost(*y) == Some(expected_ap)) {
+        return RaidList::Unreadable;
+    }
+    RaidList::Siblings(
+        siblings
+            .iter()
+            .map(|(y, rank)| format!("{rank}@{:.0}", y * 40.))
+            .collect::<Vec<_>>()
+            .join("|"),
+    )
 }
 
 pub(super) fn preview(q: &ActivityQuest, dialog: bool) -> ActivityPreview {
@@ -615,6 +879,10 @@ pub(in crate::commands::automation) fn read(
             up: None,
         });
     }
+    let raid = target.is_some_and(|q| q.kind == "raid");
+    if raid && detected_screen == Screen::APRecovery {
+        return Err("出现 AP 恢复弹窗，已暂停柱子战定位".into());
+    }
     let team_confirm_screen = detected_screen == Screen::TeamConfirm;
     let probe = |cv: &mut SidecarClient, screen, key| {
         cv.find_element_by_name(frame, screen, key)
@@ -627,7 +895,15 @@ pub(in crate::commands::automation) fn read(
     let enhancement = probe(cv, "ServantEnhancement", "detect")?.is_some()
         || probe(cv, "Enhancement", "synthesisMenuTitle")?.is_some();
     let mut rows = cv
-        .ocr_activity(frame, area(0.14, 0., 0.86, 0.88), target_title)?
+        .ocr_activity(
+            frame,
+            if raid {
+                area(0., 0., 1., 1.)
+            } else {
+                area(0.14, 0., 0.86, 0.88)
+            },
+            target_title,
+        )?
         .fragments;
     let top = if team_confirm_screen
         || needs_top_ocr(

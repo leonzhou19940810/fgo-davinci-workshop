@@ -380,3 +380,47 @@ test("buildCnDataPack and selectIntelTargetQuests exclude forceFalse placeholder
   assert.deepEqual(decoded.quests.map((q) => q.id), [94151247]);
   assert.deepEqual(decoded.maps[0].spots[0].quests.map((q) => q.id), [94151247]);
 });
+
+test("War 407 keeps spot overrides, six raid tiers per tree and decisive battles separate", () => {
+  const { chapterAliases } = JSON.parse(fs.readFileSync(
+    path.join(REPO_ROOT, "scripts/data-pack/cn-aliases.json"), "utf8",
+  ));
+  const spots = Array.from({ length: 8 }, (_, i) => {
+    const id = 40712 + i;
+    assert.ok(Array.isArray(chapterAliases[id]));
+    chapterAliases[id] = [" 实测" + id, "实测" + id];
+    const prefix = i === 7 ? "Ｍ·光谱" : "树" + i;
+    const common = {
+      type: "main", consumeType: "ap", consume: 40, afterClear: "repeatLast",
+      flags: ["raid", "userEventDeck"], openedAt: 1798012800, closedAt: 2145888000,
+    };
+    return {
+      id, mapId: 40707, name: i === 7 ? "Lostbelt-NO_No." : "Lostbelt-No." + (i + 1),
+      spotAdds: [{ overrideType: "name", targetText: "Atlas" + id }],
+      quests: [
+        ...[..."ζεδγβα"].map((tier, j) => ({
+          ...common, id: 4000801 + i * 6 + j, name: prefix + " 追忆战" + tier,
+          recommendLv: ["100", "100★", "100★★", "100★★★", "110★★★", "120★★★"][j],
+        })),
+        { ...common, id: 4000901 + i, name: prefix + " 决断战", consume: 26, afterClear: "close" },
+      ],
+    };
+  });
+  const pack = buildCnDataPack({
+    wars: [{ id: 407, name: "终章", eventId: 80593, maps: [{ id: 40707 }], spots }],
+    items: SAMPLE_ITEMS, domus: SAMPLE_DOMUS, chapterAliases, builtAt: 1798012800,
+  });
+  assert.ok(verifyPackIntegrity(pack.manifest, pack.gzipBytes).ok);
+  const guide = JSON.parse(zlib.gunzipSync(pack.gzipBytes));
+  assert.equal(guide.maps[0].spots.length, 8);
+  for (const spot of guide.maps[0].spots) {
+    assert.deepEqual(guide.chapterAliases[spot.id], ["实测" + spot.id]);
+    assert.deepEqual(spot.aliases, ["Atlas" + spot.id]);
+    assert.equal(spot.quests.filter(q => q.kind === "raid").length, 6);
+  }
+  const raids = guide.quests.filter(q => q.kind === "raid");
+  assert.equal(raids.length, 48);
+  assert.ok(raids.every(q => q.ap === 40 && q.stormPods === 0 && q.chapterId === 407));
+  assert.equal(raids.find(q => q.id === 4000848).name, "Ｍ·光谱 追忆战α");
+  assert.equal(guide.quests.filter(q => q.ap === 26 && q.kind !== "raid").length, 8);
+});

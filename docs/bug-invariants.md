@@ -19,6 +19,26 @@
 | **P7** | macOS Packaging, Signing & Runtime Hygiene | Any `*.app/Contents/Resources` bundle path strictly prefers bundled ADB/resources ahead of development checkout paths (preventing macOS TCC Documents prompts). |
 | **P8** | Concurrency, Crash Isolation & Bounded Memory | Zero production `.lock().unwrap()` calls (`MutexExt::lock_or_recover` enforced by hard guard test); `BoundedLruCache` strictly respects `len <= maxsize` across arbitrary operation traces; frontend battle-turn normalizers are idempotent and slot parsers reject malformed inputs. |
 
+## 终章柱子战与回复顺序
+
+| 必须保持的行为 | 回归用例 |
+| --- | --- |
+| 开放目录保留 48 个独立难度，地点别名只追加到对应树，零罐不补购 | `raid_picker_keeps_all_open_war_407_tiers_and_legacy_grand`、`raid_spot_aliases_are_additive_and_scoped_to_final_raid_navigation`、`raid_zero_pods_does_not_inherit_optional_chapter_restock` |
+| 全角 ASCII 等价，希腊难度不近似匹配。重复、错序、弹窗和错价时不提交 | `chapter_full_width_ascii_preserves_greek_tier_identity`、`raid_all_six_tiers_in_both_orders_require_exact_unique_same_row_ap`、`raid_confusables_duplicates_and_nonmonotone_siblings_retry_without_input`、`raid_preflight_bypasses_map_only_for_verified_list_and_never_resubmits`、`raid_entry_cost_rejects_stale_targets_and_preserves_grand_discounts` |
+| 随包终章 48 关可按开放时间选择，历史空标题不可按 ID 绑定 | `bundled_final_raid_excludes_empty_historical_titles_from_picker_and_lookup`、`bundled_data_pack_verifies_offline_and_tampered_user_pack_falls_back` |
+| 仅目标树击退可停用任务，地点导航允许决断战替代原行。仅两档可见时，点击需独立等级或星数证据 | `raid_foreign_defeat_relocates_instead_of_stopping_target_tree`、`raid_navigation_ends_at_verified_spot_even_when_only_decisive_battle_remains`、`raid_two_visible_tiers_require_distinguishing_level_or_stars_and_reject_swap` |
+| 双行缺等级或同级缺星时，两帧地图双控件可记账。封顶正常结束，继续时只重读直到证据充分 | `raid_pair_without_levels_finishes_at_cap_with_no_map_input`、`raid_pair_same_level_without_stars_finishes_at_cap_with_no_map_input`、`raid_pair_needs_both_anchors_to_count_and_new_evidence_to_reenter`、`raid_pair_missing_evidence_times_out_without_input_or_depletion` |
+| 最终地图 OCR 期间请求本轮后停止，点击和滚动均不发送 | `raid_stop_after_current_during_final_map_ocr_vetoes_tap_and_scroll` |
+| 绑定读取中禁止无令牌启动，读回预览后可带原令牌重试或手动取消关联 | `BattlePage.test.tsx` 中的 `blocks unbound start while reloading the zero-pod raid preview after failed preflight`、`waits for the initial route read and permits a manual start (has route=%s)` |
+| 末场击退优先通知，加载误识和结算转场不触发地图点击 | `raid_depleted_at_cap_still_reports_defeat_once_without_reentry`、`raid_loading_flicker_cannot_arm_settlement_or_intercept_the_real_battle`、`raid_fast_settlement_or_page_changed_during_loot_never_taps_the_map_or_support` |
+| 零罐预览入场保留失败重试，回复跨页前必须核对实时画面 | `raid_preview_token_survives_failed_preflight_and_only_arrival_is_consumed`、`zero_pod_raid_preview_uses_verified_ingress_once_without_restock`、`ap_recovery_swipes_recheck_live_screen_after_settle_and_never_swipe_underneath` |
+| 战后回图只记一场，原行最多点一次。场数已满或需换人时不点，弹窗和错误读数不触发跳过 | `raid_loot_map_reenters_once_then_support_and_second_settlement_finish_at_cap`、`raid_map_cap_and_rotation_never_tap_continue_close_or_reenter`、`raid_transition_retains_guard_and_rechecks_after_a_late_modal_or_list_change`、`raid_friend_return_danger_bad_ap_swapped_tiers_and_stale_submission_never_blind_tap` |
+| 连续出击、回图、手动回到助战或编队共用一次结算。下一场从首回合执行，保留累计回复用量 | `manual_reentry_after_loot_replays_first_turn_once_and_stops_before_team_at_cap`、`manual_reentry_stops_before_selection_for_single_or_completed_counted_run`、`manual_reentry_consumes_one_pending_result_and_resets_only_per_battle_state`、`reentry_after_continue_or_accounted_raid_map_does_not_count_again` |
+| 国服编队页须同时识别队伍标记与任一开始键。柱子战开场须两次同帧确认菜单与攻击按钮 | `cn_team_confirm_requires_party_and_either_bundled_start_button`、`test_cn_team_confirm_start_options`、`raid_opening_banner_waits_for_attack_and_menu_twice_before_skill_and_attack`、`raid_opening_unacknowledged_skill_never_advances_to_attack` |
+| 混排冠位可越过普通行，候选仍须确认冠位。单职阶戴冠战保留提前停止 | `mixed_grand_raid_or_explicit_tab_scans_past_ordinary_rows_but_only_accepts_grand`、`first_page_with_only_ordinary_rows_already_ends_the_grand_scan` |
+| 击退不进决断战，通知用户并仅停对应 P20，读不清不可判击退 | `raid_decisive_or_exhausted_list_finishes_and_signals_notification`、`raid_depletion_notifies_even_when_maintenance_or_stop_would_suppress_completion`、`raid_depletion_pauses_only_the_bound_p20_and_ocr_failures_remain_retryable`、`raid_confirmed_map_without_readable_list_counts_once_but_never_assumes_depletion` |
+| 圣晶石最后，限额优先，跨页手势只在回复页授权。冠位混搭允许明确职阶，旧配置不自动切术阶 | `ap_recovery_order_visits_only_needed_pages_and_always_leaves_quartz_last`、`ap_recovery_reverse_swipe_requires_exact_gesture_intent_and_screen`、`ap_recovery_order_defaults_for_legacy_projects_and_run_payloads`、`unrestricted_teatime_support_defaults_to_caster_and_honors_explicit_overrides` |
+
 ## 回复、选卡、地点列表与模拟器授权回归
 
 - P1 / P6　`test_cn_apple_slider_over_battle_requires_the_same_foreground_item`、`apple_slider_real_cn_frames_reject_battle_quartz_and_other_fruit_at_both_sizes`、`apple_slider_detection_preserves_item_identity_and_rejects_missing_screen` 覆盖国服 1080p 和 720p 滑条图标、前景控件、费用核对及切换到战斗、圣晶石或错误道具时的否决。

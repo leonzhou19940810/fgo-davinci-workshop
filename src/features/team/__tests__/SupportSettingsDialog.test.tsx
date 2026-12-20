@@ -97,6 +97,17 @@ describe("SupportSettingsDialog", () => {
     expect(onConfirm).toHaveBeenCalledWith(expect.objectContaining({ supportClassFilter: "caster" }));
   });
 
+  it("keeps the Grand list by default and saves an explicit mixed-list tab", async () => {
+    const { user, onConfirm } = mount({ ...PROJECT, supportGrandMode: true });
+    expect(screen.getByText(/终章柱子战等混搭助战/)).toBeVisible();
+    const trigger = screen.getByRole("combobox", { name: "筛选职阶" });
+    expect(trigger).toHaveTextContent("不切换");
+    await user.click(trigger);
+    await user.click(screen.getByRole("option", { name: /狂阶/ }));
+    await user.click(screen.getByRole("button", { name: "应用并关闭" }));
+    expect(onConfirm).toHaveBeenCalledWith(expect.objectContaining({ grandMode: true, supportClassFilter: "berserker" }));
+  });
+
   it("opens the selected grand CE group from the combined summary", async () => {
     const { user, onCraftEssenceOpen, onConfirm } = mount({ ...PROJECT, supportGrandMode: true });
     expect(screen.getByRole("button", { name: "配置冠位助战礼装" })).toHaveTextContent("2/3 已配置");

@@ -50,7 +50,7 @@ def _declared_probes(rule: dict) -> list[str]:
     if rule.get("templateOptions"):
         return [str(p.get("template")) for p in rule["templateOptions"] if isinstance(p, dict) and p.get("template")]
     if rule.get("requiredTemplates"):
-        return [str(p.get("template")) for p in rule["requiredTemplates"] if isinstance(p, dict) and p.get("template")]
+        return [key for p in rule["requiredTemplates"] if isinstance(p, dict) for key in _declared_probes(p)]
     return [str(p) for p in rule.get("templates", [rule.get("template")]) if p]
 
 
@@ -79,9 +79,14 @@ class RecognitionDiagnostics:
             for candidate in collector["candidates"]:
                 probes = candidate["probes"]
                 # Preserve ordered alternatives / required-template short circuits.
-                for key in _declared_probes(candidate["rule"])[len(probes):]:
-                    probes.append({"template": key, "score": None, "passed": False,
-                                   "reason": "template_load_failed" if error and key == error.get("templateKey") else "not_evaluated"})
+                index = 0
+                for key in _declared_probes(candidate["rule"]):
+                    if index >= len(probes) or probes[index]["template"] != key:
+                        probes.insert(index, {
+                            "template": key, "score": None, "passed": False,
+                            "reason": "template_load_failed" if error and key == error.get("templateKey") else "not_evaluated",
+                        })
+                    index += 1
             if result and result.get("screen") != "Unknown":
                 self.samples.clear()
                 self.unknown_count = 0
