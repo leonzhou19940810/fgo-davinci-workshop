@@ -1,7 +1,6 @@
 [app]
-version = "0.39.7"
+version = "0.39.8"
 
 [mash_cv.runtime]
 darwin-aarch64 = "0.2.0"
-darwin-x86_64 = "2026.05.08-runtime1"
 windows-x86_64 = "0.2.0"
