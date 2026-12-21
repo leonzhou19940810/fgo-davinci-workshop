@@ -13,9 +13,10 @@ Every row observation is grounded purely in live screen pixels and OCR:
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, NamedTuple
+from typing import Callable, Literal, NamedTuple
 
 import cv2
 import numpy as np
@@ -193,6 +194,8 @@ def _recognize_ap_digit_from_mask(
     text_recognizer: Callable[[list[np.ndarray]], tuple] | None,
     low_conf_out: set[int] | None = None,
     detect: Callable | None = None,
+    *,
+    checks: _ApCropChecks,
 ) -> int | None:
     if len(xs) < 20:
         return None
@@ -227,10 +230,10 @@ def _recognize_ap_digit_from_mask(
             items = read(binary_crop())
         if items:
             # Batch recognition has no boxes. Each result covers the entire crop.
-            _check_ap_crop([{"text": str(raw), "region": _FULL_CROP} for raw, _ in items])
+            checks.check([{"text": str(raw), "region": _FULL_CROP} for raw, _ in items])
     elif detect is not None:
         parts = detect(binary_crop(), _FULL_CROP).get("fragments", [])
-        _check_ap_crop(parts)
+        checks.check(parts)
         items = [(f["text"], f["ocrConfidence"]) for f in parts]
     else:
         return None
@@ -297,6 +300,7 @@ def _recognize_ap_digit(
     detect: Callable | None = None,
     *,
     partial_price: bool | None = None,
+    checks: _ApCropChecks | None = None,
 ) -> int | None:
     if text_recognizer is None and detect is None:
         return None
@@ -314,7 +318,11 @@ def _recognize_ap_digit(
     # Saturation alone also selects the blue progress strip and the green pill.
     yellow = cv2.inRange(hsv, (10, 76, 136), (40, 255, 255))
     ys, xs = np.where(yellow)
-    val = _recognize_ap_digit_from_mask(crop, ys, xs, text_recognizer, low_conf_out, detect)
+    if checks is None:
+        checks = _ApCropChecks()
+    val = _recognize_ap_digit_from_mask(
+        crop, ys, xs, text_recognizer, low_conf_out, detect, checks=checks,
+    )
     if val is not None:
         return None if val == 0 and partial_price else val
     # Naturally 0-AP pure-story quests and non-discounted quests render the
@@ -335,7 +343,9 @@ def _recognize_ap_digit(
         if 6 <= cw <= 45 and 16 <= ch <= 55 and area >= 25:
             digit_mask |= labels == lbl
     wys, wxs = np.where(digit_mask)
-    val = _recognize_ap_digit_from_mask(crop, wys, wxs, text_recognizer, low_conf_out, detect)
+    val = _recognize_ap_digit_from_mask(
+        crop, wys, wxs, text_recognizer, low_conf_out, detect, checks=checks,
+    )
     return None if val == 0 and partial_price else val
 
 
@@ -346,10 +356,14 @@ _FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789"
 _AMBIGUOUS_ZERO_GLYPHS = {"O", "Q", "D", "〇"}
 _EXPLICIT_AP = re.compile(r"(?:消耗)?AP[:：·.]?(\d+)")
 _PUNCTUATED_ZERO = re.compile(r"(?:消耗)?AP[:：·.]0+")
+_REFUND_BADGE = re.compile(r"(?:消耗)?失败时无消耗")
 
 
 def _normalize_ap_token(text: str) -> str:
-    return re.sub(r"\s+", "", text.translate(_FULLWIDTH_DIGITS)).upper()
+    token = re.sub(r"\s+", "", text.translate(_FULLWIDTH_DIGITS)).upper()
+    # OCR can join the badge and AP quote. Keep the raw badge for safety
+    # checks, and never turn a badge plus an unlabelled count into an AP quote.
+    return _REFUND_BADGE.sub("", token) if "AP" in token else token
 
 
 def _collect_nonzero_hint(text: str, observed: set[int]) -> None:
@@ -397,6 +411,7 @@ class _ApReading(NamedTuple):
     conflict: bool
     observed: list[int]
     crop_item_cost: bool = False
+    crop_refund: bool = False
 
 
 class _ApRetryFailed(Exception):
@@ -407,18 +422,27 @@ class _ApCropItem(Exception):
     """An AP retry revealed a different currency, even if row OCR missed it."""
 
 
-def _check_ap_crop(parts: list[dict]) -> None:
-    text = _point_text(parts)
-    # These crops are already clipped to the price box. A ticket icon
-    # may be invisible to OCR, leaving its multiplier as the only evidence.
-    multiplier = re.fullmatch(r"[×XＸ]\d+", text) or any(
-        re.fullmatch(r"[×XＸ]\d+", _key(f["text"])) for f in parts
-    )
-    if (multiplier or _item_price_text(text) or _unmarked_item_cost(parts)
-            or re.fullmatch(r"消耗[1-9]\d*", text)):
-        raise _ApCropItem()
-    if "失败时无消耗" in text:
-        raise _ApRetryFailed()
+@dataclass
+class _ApCropChecks:
+    """One row's evidence, shared by the pill, digit and masked OCR passes."""
+
+    is_free_quest: bool = False
+    refund: bool = False
+
+    def check(self, parts: list[dict]) -> None:
+        text = _point_text(parts)
+        self.refund |= "失败时无消耗" in text
+        price = _REFUND_BADGE.sub("", text)
+        # The crop is clipped to the price box. A ticket icon may leave
+        # only a multiplier, including a split multiplication sign and count.
+        multiplier = re.fullmatch(r"[×XＸ]\d+", price) or any(
+            re.fullmatch(r"[×XＸ]\d+", _key(f["text"])) for f in parts
+        )
+        if (multiplier or _item_price_text(text) or _unmarked_item_cost(parts)
+                or re.fullmatch(r"消耗[1-9]\d*", price)):
+            raise _ApCropItem()
+        if self.is_free_quest and self.refund:
+            raise _ApRetryFailed()
 
 
 def _cost_right(fragments: list[dict], row_top: int, arrow_x: int) -> float:
@@ -442,6 +466,7 @@ def _verify_ap(
     is_free_quest: bool = False,
     *,
     arrow_x: int = _FIRST_ARROW_X,
+    item_cost: bool | None = None,
 ) -> _ApReading:
     def checked(fn, *args):
         remaining = ocr_budget_remaining()
@@ -455,20 +480,26 @@ def _verify_ap(
             raise _ApRetryFailed()
         return result
 
+    price_fragments = _strip_continue_inventory_fragments(raw_fragments)
+    if price_fragments is not raw_fragments:
+        fragments = [f for f in fragments if f in price_fragments]
+        raw_fragments = price_fragments
     right = _cost_right(raw_fragments, row_top, arrow_x)
     observed: set[int] = set()
+    checks = _ApCropChecks(is_free_quest)
     try:
-        return _read_ap(
+        reading = _read_ap(
             image, fragments, raw_fragments, row_top,
             lambda img, area: checked(recognize, img, area),
             (lambda crops: checked(text_recognizer, crops)) if text_recognizer else None,
-            is_free_quest, right, observed,
+            checks, right, observed, item_cost,
         )
     except _ApCropItem:
-        return _ApReading(None, True, sorted(observed), crop_item_cost=True)
+        reading = _ApReading(None, True, sorted(observed), crop_item_cost=True)
     except _ApRetryFailed:
         # Free Quest must not merge a failed verification as Missing + Unique(0).
-        return _ApReading(None, True, sorted(observed))
+        reading = _ApReading(None, True, sorted(observed))
+    return reading._replace(crop_refund=checks.refund)
 
 
 def _parse_ap(
@@ -527,10 +558,13 @@ def _read_ap(
     row_top: int,
     recognize: Callable,
     text_recognizer: Callable | None,
-    is_free_quest: bool,
+    checks: _ApCropChecks,
     right: float,
     low_conf_values: set[int],
+    item_cost: bool | None,
 ) -> _ApReading:
+    is_free_quest = checks.is_free_quest
+
     def _in_cost_band(f: dict) -> bool:
         return (
             0.55 <= f["region"]["x"] < 0.73
@@ -545,7 +579,8 @@ def _read_ap(
     labels = _cost_labels(raw_fragments, row_top)
     label_text = _point_text(labels)
     item_counts = list(_unmarked_item_counts(_item_band(raw_fragments, row_top)))
-    incompatible = _item_price_text(label_text) or "失败时无消耗" in label_text
+    # Uncleared story cards normally show this refund badge above the AP pill.
+    incompatible = _item_price_text(label_text) or (is_free_quest and "失败时无消耗" in label_text)
     _BARE_AP_TOKENS = ("AP", "AP:", "AP：", "AP.", "消耗AP", "消耗AP:", "消耗AP：")
     # At low resolution PP-OCRv6 can truncate the final loop to C or I.
     # These are anchors for numeric verification only, never evidence of zero.
@@ -613,7 +648,9 @@ def _read_ap(
 
     # Free Quest has no separate itemCost flag. Missing can be overridden by
     # Rust's other OCR pass, so incompatible cost evidence must be a conflict.
-    if is_free_quest and (incompatible or _has_item_cost(image, raw_fragments, row_top, recognize)):
+    if item_cost is None and not incompatible:
+        item_cost = _has_item_cost(image, raw_fragments, row_top, recognize)
+    if is_free_quest and (incompatible or item_cost):
         return _ApReading(None, True, sorted(low_conf_values))
     if any(m in label_text for m in _NON_AP_COST_MARKERS):
         return _ApReading(None, False, sorted(low_conf_values))
@@ -679,8 +716,7 @@ def _read_ap(
     _observe_paid(raw_fragments)
 
     # Dim gray `AP` labels on dark/busy quest cards occasionally score 0.75..0.87.
-    # Never trust those directly as a numeric value, and never trigger on Ooku
-    # `失败时无消耗` rows or low-confidence explicit `AP<digits>` fragments.
+    # These anchors trigger a digit retry, never a numeric value by themselves.
     if not ambiguous_apo and not bare_ap_frags:
         for f in raw_fragments:
             if not (0.75 <= f.get("ocrConfidence", 0) < 0.88 and _in_cost_band(f)):
@@ -696,7 +732,7 @@ def _read_ap(
             and area["y"] <= f["region"]["y"] + f["region"]["h"] / 2 <= area["y"] + area["h"]
         ]
 
-        _check_ap_crop(parts)
+        checks.check(parts)
         _observe_paid(parts)
         for part in parts:
             token = _normalize_ap_token(part["text"])
@@ -706,9 +742,8 @@ def _read_ap(
                 low_conf_values.add(int(match[1] if match else token))
         return parts
 
-    # When whole-row OCR completely missed the gray `AP` box on a busy card
-    # (and there is no Ooku lantern `失败时无消耗` marker), run one tight OCR
-    # pass on the fixed CN AP pill `[0.595..0.690]`. Require an explicit `AP`
+    # When whole-row OCR missed the gray `AP` box, run one tight OCR pass
+    # on the fixed CN AP pill `[0.595..0.690]`. Require an explicit `AP`
     # glyph inside the pill so non-AP item/lantern rows never match.
     if not ambiguous_apo and not bare_ap_frags:
         pill_area = {
@@ -801,8 +836,16 @@ def _read_ap(
                 return _ApReading(None, True, sorted(low_conf_values | digits))
 
         for area in areas:
+            # The refund badge can leave yellow pixels in the upper padding.
+            # Keep both full OCR passes above, but exclude that padding from
+            # the mask without clipping the AP box or any price strokes.
+            if checks.refund or "失败时无消耗" in label_text:
+                top = min(ap_frag["region"]["y"], (row_top + 120) / _REF_HEIGHT)
+                if top > area["y"]:
+                    area = dict(area, y=top, h=area["h"] - (top - area["y"]))
             direct = _recognize_ap_digit(
                 image, area, text_recognizer, low_conf_values, recognize, partial_price=partial_price,
+                checks=checks,
             )
             if direct is not None:
                 return _accept_value(direct)
@@ -814,26 +857,64 @@ def _read_ap(
             and not requires_digit
             and (not weak_digits or any(low_conf_values))
             and re.fullmatch(r"(?:消耗)?AP[:：·.]?[O〇]?", _normalize_ap_token(ap_frag["text"]))
-            and not _has_item_cost(image, raw_fragments, row_top, recognize)
+            and not item_cost
             and _zero_discount(labels, raw_fragments, row_top)
         ):
             return _accept_value(0)
 
-    if len(paid_quotes) == 1 and not _has_item_cost(image, raw_fragments, row_top, recognize):
+    if len(paid_quotes) == 1 and not item_cost:
         return _accept_value(next(iter(paid_quotes)))
 
     conflict = requires_digit or partial_price or len(low_conf_values) > 1
     return _ApReading(None, conflict, sorted(low_conf_values))
 
 
-def _has_ooku_lantern_cost(image, row_top: int, recognize) -> bool:
+_HeaderKind = Literal["ooku", "other", "unknown"]
+_HEADER_NOISE = re.compile(
+    r"主线|记录\d*|物语|活动|关卡|自由|任务|返回|关闭|菜单|通知|管理室|下一个|"
+    r"推荐|职阶|倾向|上次执行|进行度|进度|FREE|QUEST|EVENT|MAIN|NEXT|(?<![A-Z])AP(?![A-Z])\d*"
+)
+_OOKU_TITLE = "德川回天迷宫大奥"
+_OOKU_PAIRS = tuple(_OOKU_TITLE[i:i + 2] for i in range(len(_OOKU_TITLE) - 1))
+
+
+def _classify_ooku_header(image, recognize, header=()) -> _HeaderKind:
+    # A narrow pass can reveal an Ooku hint even if the wide pass read
+    # an era. Join adjacent words within each pass only, never across crops.
+    tight = recognize(image, {"x": .87, "y": 0., "w": .11, "h": .14}).get("fragments", [])
+    partial = other_title = False
+    lone_ao = confident_ao = other_ao = False
+    for parts in (header, tight):
+        words = []
+        for f in parts:
+            token = re.sub(r"[^\u4e00-\u9fffA-Z0-9]", "", _key(f["text"]))
+            words.append((_HEADER_NOISE.sub("", token), f.get("ocrConfidence", 0)))
+        # Strip controls after joining too, e.g. 主 / 线物 / 语.
+        raw = _HEADER_NOISE.sub("", "".join(word for word, _ in words))
+        title = _HEADER_NOISE.sub("", "".join(word for word, score in words if score >= .85))
+        if "大奥" in title or "德川回天迷宫" in title:
+            return "ooku"
+        # Every longer truncation contains at least one adjacent pair.
+        # Even a dim pair vetoes using unrelated text to rule out Ooku.
+        partial |= any(pair in raw for pair in _OOKU_PAIRS)
+        other_ao |= "奥林" in raw or "奥尔良" in raw or raw in ("林匹斯", "尔良")
+        lone_ao |= raw == "奥" or any(word == "奥" for word, _ in words)
+        confident_ao |= title == "奥" or any(word == "奥" and score >= .85 for word, score in words)
+        other_title |= len(title) >= 2 and not title.isdigit() and title not in _OOKU_TITLE
+
+    if lone_ao and not other_ao:
+        return "ooku" if confident_ao else "unknown"
+    if partial or not other_title:
+        return "unknown"
+    return "other"
+
+
+def _has_ooku_lantern_cost(image, row_top: int, recognize, *, header_kind: _HeaderKind | None = None) -> bool:
     # The lantern icon can be the only indication of the currency. Its quantity
     # is never an AP reading, even if the broad pass also reported AP 0.
-    header = recognize(image, {"x": 0.87, "y": 0.0, "w": 0.11, "h": 0.14}).get("fragments", [])
-    if "奥林" in _point_text(header) or not any(
-        f.get("ocrConfidence", 0) >= .85 and
-        (_key(f["text"]) == "奥" or "大奥" in _key(f["text"])) for f in header
-    ):
+    if header_kind is None:
+        header_kind = _classify_ooku_header(image, recognize)
+    if header_kind == "other":
         return False
     tight = recognize(image, {
         "x": .59, "y": (row_top + 75) / _REF_HEIGHT,
@@ -843,8 +924,8 @@ def _has_ooku_lantern_cost(image, row_top: int, recognize) -> bool:
         return True
     values = [
         f for f in tight
-        if row_top + 110 <= (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT
-        <= row_top + 178
+        if row_top + 110 <= _center_y(f) <= row_top + 178
+        and _key(f["text"]) not in ("消耗", "失败时无消耗", "消耗失败时无消耗")
     ]
     return (
         any(f.get("ocrConfidence", 0) >= .92 and "失败时无消耗" in _key(f["text"]) for f in tight)
@@ -859,13 +940,62 @@ _REWARD_LABEL = re.compile(r"报酬|奖励|掉落|已获取")
 _ROW_LABEL = re.compile(
     r"等级|推荐|剩余|期间|任务进(?:行)?度|仅限|首次通关|限定|自由关卡|减半|只能选择|出击限制"
 )
+_CONTINUE_INVENTORY = re.compile(r"(?:可使用)?续关道具|持有(?:[×XＸ]?\d+)?")
 _ITEM_MULTIPLIER = re.compile(r"[×XＸ][1-9]\d*")
+
+
+def _center_y(fragment: dict) -> float:
+    rect = fragment["region"]
+    # Undo floating-point drift from normalized box coordinates. Inclusive
+    # alignment limits must not depend on the card's position in the list.
+    return round((rect["y"] + rect["h"] / 2) * _REF_HEIGHT, 6)
+
+
+def _horizontal_gap(left: dict, right: dict) -> float:
+    return round(right["region"]["x"] - left["region"]["x"] - left["region"]["w"], 9)
+
+
+def _strip_continue_inventory_fragments(fragments: list[dict]) -> list[dict]:
+    """Remove only the ribbon's own inventory before grouping price lines."""
+    removed = set()
+    for i, label in enumerate(fragments):
+        if "持" not in label["text"] and "续" not in label["text"]:
+            continue
+        token = _key(label["text"])
+        if not re.fullmatch(r"(?:(?:可使用)?续关道具)?持有(?:[×XＸ]?\d+)?(?:剩余\d+日)?", token):
+            if token in ("可使用续关道具", "续关道具"):
+                removed.add(i)
+            continue
+        removed.add(i)
+        rect = label["region"]
+        # Price and inventory baselines can overlap. Reserve ticket counts
+        # first, then match at most one inventory count by baseline and x.
+        candidates = []
+        for j, part in enumerate(fragments):
+            x = part["region"]["x"]
+            dy = abs(_center_y(part) - _center_y(label))
+            if j == i or x < rect["x"] or dy > 12:
+                continue
+            text = _key(part["text"])
+            if re.fullmatch(r"剩余\d+日", text):
+                removed.add(j)
+            elif (token.endswith("持有") and _horizontal_gap(label, part) <= .06
+                  and re.fullmatch(r"[×XＸ]?\d+(?:剩余\d+日)?", text)
+                  and not _has_price_label(part, fragments)):
+                candidates.append((dy, x, j))
+        if candidates:
+            removed.add(min(candidates)[2])
+    if not removed:
+        return fragments
+    return [f for i, f in enumerate(fragments) if i not in removed]
 
 
 def _explicit_item_cost(text: str) -> bool:
     # A reward can have its own name and multiplier. Only resume looking
     # for a price at an explicit cost label after a reward.
-    text = _NO_COST.sub("", _key(text))
+    # Preserve a boundary so removing the ribbon cannot attach its count
+    # to an AP quote, or an inventory prefix to a separate ticket name.
+    text = _CONTINUE_INVENTORY.sub(" ", _NO_COST.sub("", _key(text)))
     text = re.sub(rf"(?:{_REWARD_LABEL.pattern}).*?(?=消耗|$)", "", text)
     if any(key in text for key in ("御铃行灯", "御鈴行燈", "消耗道具")):
         return True
@@ -884,20 +1014,21 @@ def _unmarked_item_cost(fragments: list[dict]) -> bool:
     return any(_unmarked_item_counts(fragments))
 
 
-def _unmarked_item_counts(fragments: list[dict]):
+def _item_lines(fragments: list[dict]):
     # At 1080p the progress label sits about 44 px above the AP / item row.
     # Bound each line's full height spread so a stray box cannot bridge rows.
-    def center_y(f):
-        rect = f["region"]
-        return (rect["y"] + rect["h"] / 2) * _REF_HEIGHT
-
     lines: list[list[dict]] = []
-    for fragment in sorted(fragments, key=center_y):
-        if not lines or center_y(fragment) - center_y(lines[-1][0]) > 27:
+    for fragment in sorted(fragments, key=_center_y):
+        if not lines or _center_y(fragment) - _center_y(lines[-1][0]) > 27:
             lines.append([])
         lines[-1].append(fragment)
     for line in lines:
-        yield from _unmarked_line_counts(sorted(line, key=lambda f: f["region"]["x"]))
+        yield sorted(line, key=lambda f: f["region"]["x"])
+
+
+def _unmarked_item_counts(fragments: list[dict]):
+    for line in _item_lines(fragments):
+        yield from _unmarked_line_counts(line)
 
 
 def _unmarked_line_counts(fragments: list[dict]):
@@ -907,7 +1038,8 @@ def _unmarked_line_counts(fragments: list[dict]):
     previous_name = None
     for fragment in fragments:
         rect = fragment["region"]
-        token = _NO_COST.sub("", _key(fragment["text"])).translate(_FULLWIDTH_DIGITS)
+        token = _CONTINUE_INVENTORY.sub("", _NO_COST.sub("", _key(fragment["text"])))
+        token = token.translate(_FULLWIDTH_DIGITS)
         if "消耗" in token:
             token = token.rsplit("消耗", 1)[-1]
             reward = False
@@ -934,34 +1066,51 @@ def _unmarked_line_counts(fragments: list[dict]):
                 previous_name = rect
 
 
+def _in_multiplier_column(rect: dict) -> bool:
+    return .58 <= rect["x"] <= .84 and rect["x"] + rect["w"] / 2 <= .845
+
+
+def _has_price_label(multiplier: dict, band: list[dict]) -> bool:
+    """Use the same price ownership test at the inventory and reward edges."""
+    x = multiplier["region"]["x"]
+    for label in band:
+        if (label["region"]["x"] >= x or _horizontal_gap(label, multiplier) > .045
+                or abs(_center_y(label) - _center_y(multiplier)) > 18):
+            continue
+        name = _key(label["text"])
+        if "AP" in name or _NO_COST.search(name) or _CONTINUE_INVENTORY.search(name):
+            continue
+        if _explicit_item_cost(name + _key(multiplier["text"])):
+            return True
+    return False
+
+
 def _item_band(fragments: list[dict], row_top: int) -> list[dict]:
-    return [
+    band = [
         f for f in fragments
-        if 0.48 <= f["region"]["x"] <= 0.84
-        and row_top + 60 <= (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT
-        <= row_top + 185
+        if .48 <= f["region"]["x"] <= .85 and row_top + 60 <= _center_y(f) <= row_top + 185
+    ]
+    return [
+        f for f in band
+        if f["region"]["x"] + f["region"]["w"] / 2 <= .845
+        or not _ITEM_MULTIPLIER.fullmatch(_key(f["text"]))
+        or _has_price_label(f, band)
     ]
 
 
 def _standalone_item_multiplier(fragments: list[dict], row_top: int) -> bool:
-    # CN may render the ticket quantity in the AP pill or at the far right of
-    # the card (around x=.90), outside the AP/item band. Keep only the lower
-    # price line; nearby progress text and same-line reward text veto the
-    # otherwise ambiguous standalone multiplier.
-    def center_y(fragment: dict) -> float:
-        rect = fragment["region"]
-        return (rect["y"] + rect["h"] / 2) * _REF_HEIGHT
-
+    # The unlabelled stack near x=.90 is the first-clear reward. Only use
+    # context on the price line, clear of progress and the continue ribbon.
     for fragment in fragments:
         rect = fragment["region"]
         if not (
-            0.60 <= rect["x"] <= 0.94
-            and row_top + 120 <= center_y(fragment) <= row_top + 185
+            _in_multiplier_column(rect)
+            and row_top + 120 <= _center_y(fragment) <= row_top + 185
         ):
             continue
         if not _ITEM_MULTIPLIER.fullmatch(_key(fragment["text"])):
             continue
-        line = [f for f in fragments if abs(center_y(f) - center_y(fragment)) <= 45]
+        line = [f for f in fragments if abs(_center_y(f) - _center_y(fragment)) <= 27]
         line_text = _point_text(line)
         if (
             _NO_COST.search(line_text)
@@ -973,22 +1122,27 @@ def _standalone_item_multiplier(fragments: list[dict], row_top: int) -> bool:
     return False
 
 
-def _has_item_cost(image, fragments: list[dict], row_top: int, recognize) -> bool:
+def _has_item_cost(image, fragments: list[dict], row_top: int, recognize, *, header_kind=None) -> bool:
+    fragments = _strip_continue_inventory_fragments(fragments)
     band = _item_band(fragments, row_top)
-    band.sort(key=lambda f: f["region"]["x"])
-    text = _point_text(band)
+    lines = list(_item_lines(band))
+    line_texts = [_point_text(line) for line in lines]
+    text = "".join(line_texts)
     if not _REWARD_LABEL.search(text):
-        local = _point_text(_cost_labels(band, row_top))
+        local = _point_text(sorted(_cost_labels(band, row_top), key=lambda f: f["region"]["x"]))
         if any(m in local for m in (*_NON_AP_COST_MARKERS, "虚数之")):
             return True
-    if _explicit_item_cost(text) or _unmarked_item_cost(band) or re.fullmatch(r"消耗[1-9]\d*", text):
+        if len(lines) > 1 and any(_explicit_item_cost(line) for line in line_texts):
+            return True
+    if _explicit_item_cost(text) or re.fullmatch(r"消耗[1-9]\d*", text):
         return True
+    for line in lines:
+        if any(_unmarked_line_counts(line)):
+            return True
     if _standalone_item_multiplier(fragments, row_top):
         return True
-    if any("失败时无消耗" in _key(f["text"]) and f.get("ocrConfidence", 0) >= .92
-           and .58 <= f["region"]["x"] <= .74 for f in band):
-        if _has_ooku_lantern_cost(image, row_top, recognize):
-            return True
+    if "失败时无消耗" in _point_text([f for f in band if .55 <= f["region"]["x"] <= .74]):
+        return _has_ooku_lantern_cost(image, row_top, recognize, header_kind=header_kind)
     return False
 
 
@@ -1190,6 +1344,14 @@ def read_cn_story_list(
             ).get("fragments", []))
 
     gate_text = _point_text(all_fragments)
+    # Keep weak fragments for lantern safety only. The exported chapter
+    # identity below still requires a confident reading.
+    header = [
+        f for f in all_fragments
+        if (f["region"]["y"] + f["region"]["h"] / 2) <= .12
+        and str(f.get("text", "")).strip()
+    ]
+    header_kind = None
     for base_x, arrow_y in anchors:
         row_top = arrow_y - 120
         progress, total, has_infinity = _read_progress_strip(img, base_x, arrow_y)
@@ -1261,13 +1423,22 @@ def read_cn_story_list(
         else:
             cleared = None
 
+        price_fragments = _strip_continue_inventory_fragments(raw_fragments)
+        cost_labels = _cost_labels(price_fragments, row_top)
+        cost_text = _point_text(cost_labels)
+        refund = "失败时无消耗" in cost_text
+        if refund and header_kind is None:
+            header_kind = _classify_ooku_header(img, recognize, header)
+        item_cost = _has_item_cost(
+            img, price_fragments, row_top, recognize, header_kind=header_kind,
+        )
         # A campaign price may trigger a pill read when the AP label is
         # missing. It cannot authorize entry by itself. Skip title-only rows.
-        has_cost_hint = any(
-            "AP" in _normalize_ap_token(f["text"]) or "失败时无消耗" in _key(f["text"])
+        has_cost_hint = refund or any(
+            "AP" in _normalize_ap_token(f["text"])
             or (.595 <= f["region"]["x"] + f["region"]["w"] / 2 < .690
                 and re.fullmatch(r"P?[0-9O〇]+", _normalize_ap_token(f["text"])))
-            for f in _cost_labels(raw_fragments, row_top)
+            for f in cost_labels
         ) or any(
             f["region"]["x"] >= .62
             and (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT >= row_top + 150
@@ -1277,30 +1448,37 @@ def read_cn_story_list(
         if has_cost_hint or (row_only and raw_fragments):
             reading = _verify_ap(
                 img,
-                confident,
-                raw_fragments,
+                [f for f in price_fragments if f.get("ocrConfidence", 0) >= .88],
+                price_fragments,
                 row_top,
                 recognize,
                 text_recognizer,
                 is_free_quest=is_free_quest,
                 arrow_x=base_x,
+                item_cost=item_cost,
             )
         else:
             # Even when OCR drops the entire AP label, broken-price pixels
             # must not be exported as a clean missing quote.
-            right = _cost_right(raw_fragments, row_top, base_x)
+            right = _cost_right(price_fragments, row_top, base_x)
             reading = _ApReading(None, _partial_price(img, row_top, right), [])
 
         ap = reading.ap
-        item_cost = reading.crop_item_cost or _has_item_cost(img, raw_fragments, row_top, recognize)
-        # A confirmed lantern keeps its separate AP quote and itemCost flag.
-        # If the icon cannot be confirmed, a refund still cannot authorize 0.
-        cost_text = _point_text(_cost_labels(raw_fragments, row_top))
-        refund = "失败时无消耗" in cost_text
-        if ap == 0 and not item_cost and refund:
+        item_cost = item_cost or reading.crop_item_cost
+        if reading.crop_refund and not refund:
+            refund = True
+            if header_kind is None:
+                header_kind = _classify_ooku_header(img, recognize, header)
+            item_cost = item_cost or _has_ooku_lantern_cost(
+                img, row_top, recognize, header_kind=header_kind,
+            )
+        # A missing header or quantity cannot rule out a lantern. Block
+        # both automatic zero-AP entry and manual confirmation in that case.
+        uncertain_lantern = refund and header_kind != "other" and not item_cost and ap in (None, 0)
+        if uncertain_lantern:
             ap = None
-        conflict = reading.conflict or (
-            not item_cost and (refund or (ap is None and _item_price_text(cost_text)))
+        conflict = reading.conflict or uncertain_lantern or (
+            not item_cost and ap is None and _item_price_text(cost_text)
         )
         evidence_parts: list[str] = []
         if is_free_quest:
@@ -1350,15 +1528,9 @@ def read_cn_story_list(
             }
         )
 
-    chapter_header = ""
-    if rows:
-        chapter_header = " ".join(
-            str(f.get("text", "")).strip()
-            for f in all_fragments
-            if f.get("ocrConfidence", 0) >= 0.85
-            and (f["region"]["y"] + f["region"]["h"] / 2) <= 0.12
-            and str(f.get("text", "")).strip()
-        )
+    chapter_header = " ".join(
+        str(f["text"]).strip() for f in header if f.get("ocrConfidence", 0) >= .85
+    ) if rows else ""
 
     # Keep lock evidence separate from the chapter identity used for buffs.
     if not any(key in gate_text for key in ("虚数探查点数达", "到达下个局面所需点数")):

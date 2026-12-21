@@ -366,7 +366,7 @@ def test_weak_paid_story_quote_needs_consistent_ap_prefix_and_no_item():
         assert _oc2_ap(retry=[_oc2_cost(token, .86)])[0] is None
     assert _oc2_ap(retry=[_oc2_cost("AP24", .849)])[0] is None
     assert _oc2_ap(retry=[paid], free=True)[0] is None
-    for marker in ["入场券2", "失败时无消耗", "御铃行灯", "风暴罐"]:
+    for marker in ["入场券2", "御铃行灯", "风暴罐"]:
         assert _oc2_ap(paid, _oc2_cost(marker))[0] is None
         assert _oc2_ap(retry=[paid, _oc2_cost(marker)])[0] is None
     for conflict in ["0", "25", "AP0", "AP:0", "AP25", "4O"]:
@@ -487,7 +487,7 @@ def test_discount_cannot_overrule_nonzero_cost_or_neighbor(price, score):
 
 
 @pytest.mark.parametrize("marker", [
-    "失败时无消耗", "K P", "风暴罐", "虚数道具", "虚数之鱼鳞", "御铃行灯", "消耗道具", "入场券×2",
+    "K P", "风暴罐", "虚数道具", "虚数之鱼鳞", "御铃行灯", "消耗道具", "入场券×2",
 ])
 def test_discount_and_zero_retry_cannot_waive_item_cost(marker):
     evidence = [
@@ -503,7 +503,7 @@ def test_discount_and_zero_retry_cannot_waive_item_cost(marker):
     assert _oc2_ap(_oc2_cost(), evidence[-1], retry=tight, free=True)[:2] == (None, True)
 
 
-@pytest.mark.parametrize("marker", ["失败时无消耗", "KP", "风暴罐", "虚数道具", "御铃行灯"])
+@pytest.mark.parametrize("marker", ["KP", "风暴罐", "虚数道具", "御铃行灯"])
 def test_explicit_ap_zero_does_not_authorize_other_prices(marker):
     img = _load(INTERLUDE_CN_DATA / "returned.jpg")
     row = read_cn_story_list(img, _row_mock_recognizer({
@@ -522,8 +522,9 @@ def _both_cost_readers(monkeypatch, row, retry, *, image=None, direct=None, arro
         image = np.zeros((1080, 1920, 3), np.uint8)
     title = _frag("幻想巡游", .61, (top + 23)/1080, .08, 34/1080)
 
-    def recognize(_, area):
-        fragments = [title, *row] if area["w"] >= .48 else retry(area)
+    def recognize(pixels, area):
+        # A full-width binary digit crop is not a full-frame list pass.
+        fragments = [title, *row] if pixels.shape[0] == 1080 and area["w"] >= .48 else retry(area)
         return {"fragments": fragments}
 
     story_row, = read_cn_story_list(image, recognize, text_recognizer=direct)["rows"]
@@ -536,6 +537,76 @@ def _discount_row():
         _frag("APO", .611, 313/1080, .040, 43/1080),
         _frag("消耗APO！举办期间12日", .731, 365/1080, .21, conf=.94),
     ]
+
+
+@pytest.mark.parametrize("source,expected", [
+    ("explicit", 0), ("yellow", 0), ("campaign", 0), ("paid", 22), ("missing", None),
+])
+def test_story_refund_badge_preserves_verified_ap_only(monkeypatch, source, expected):
+    parts = [_frag("第六特异点", .77, .072), _frag("消耗失败时无消耗", .609, .246, .098, .031)]
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    if source == "explicit":
+        parts.append(_oc2_cost("AP 0"))
+    elif source == "paid":
+        parts.append(_oc2_cost("AP22", .86))
+    elif source != "missing":
+        parts.append(_oc2_cost("APO"))
+    if source == "yellow":
+        frame[312:337, 1225:1243] = (0, 225, 255)
+        # The bottom of the refund badge bleeds into the padded crop.
+        frame[293:296, 1316:1321] = (0, 225, 255)
+    if source in ("campaign", "missing"):
+        parts.append(_frag("消耗AP0！举办期间10日", .729, .328, .219, .043))
+    row, free = _both_cost_readers(
+        monkeypatch, parts, lambda _: [], image=frame, direct=lambda _: ([("0", .99)], 0),
+    )
+    assert row["ap"] == expected and not row["apConflict"] and not row["itemCost"]
+    assert free["ap"] is None and free["apConflict"]
+
+
+@pytest.mark.parametrize("stage", ["paid", "pill", "digit", "masked"])
+def test_refund_in_ap_retry_is_incompatible_only_for_free_quest(monkeypatch, stage):
+    badge = _frag("失败时无消耗", .635, .289, .03, .015, conf=.81)
+    apo, promo = _discount_row()
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    if stage == "masked":
+        frame[322:347, 1225:1243] = (0, 225, 255)
+
+    def retry(area):
+        if stage == "paid":
+            return [badge]
+        if stage == "pill" and area["x"] == .595:
+            return [badge, _oc2_cost("AP22", .86)]
+        if stage == "digit" and area["x"] == .632:
+            return [badge, _frag("0", .64, .30, .015)]
+        return []
+
+    parts = {"paid": [_oc2_cost("AP24", .86)], "pill": [promo]}.get(stage, [apo, promo])
+    parts.append(_frag("奥尔良", .88, .03))
+    row, free = _both_cost_readers(
+        monkeypatch, parts, retry,
+        image=frame, direct=lambda _: ([("失败时无消耗", .99)], 0),
+    )
+    assert row["ap"] == {"paid": 24, "pill": 22}.get(stage, 0)
+    assert not row["apConflict"] and not row["itemCost"]
+    assert free["ap"] is None and free["apConflict"]
+
+
+@pytest.mark.parametrize("price", [["消耗2"], ["×", "2"], ["入场券2"], ["虚数之鱼鳞"]])
+def test_story_refund_in_ap_crop_cannot_hide_a_price(monkeypatch, price):
+    retry = [_oc2_cost(t) for t in ["消耗失败时无消耗", *price]]
+    row, free = _both_cost_readers(monkeypatch, [_oc2_cost("AP22", .86)], lambda _: retry)
+    assert row["ap"] is None and row["itemCost"] and row["apConflict"]
+    assert free["ap"] is None and free["apConflict"]
+
+
+def test_merged_refund_and_paid_retry_veto_a_different_quote(monkeypatch):
+    parts = [_frag("卡美洛", .88, .03), _oc2_cost("AP24", .86)]
+    row, free = _both_cost_readers(
+        monkeypatch, parts, lambda _: [_oc2_cost("失败时无消耗AP40")],
+    )
+    assert row["ap"] is None and row["apConflict"] and row["apObserved"] == [24, 40]
+    assert free["ap"] is None and free["apConflict"]
 
 
 @pytest.mark.parametrize("gap", [12, 13])
@@ -775,7 +846,7 @@ def test_cost_crops_exclude_progress_reward_and_adjacent_rows(monkeypatch, size)
     areas = []
     noise = [
         _frag("任务进行度", .682, .25, .08), _frag("1/3", .692, .29, .03),
-        _frag("x3", .83, .29, .025), _frag("40", .64, .55, .02),
+        _frag("x3", .899, .309, .025), _frag("40", .64, .55, .02),
         _frag("消耗AP40！", .73, .61, .16),
     ]
     def retry(area):
@@ -890,7 +961,9 @@ def test_ooku_lantern_is_an_item_cost_not_a_zero_ap_reading():
         header_frags=ooku_header,
         tight_cost_frags=ooku_tight_cost,
     )
-    assert read_cn_story_list(img, rec_low_conf_ap40)["rows"][0]["ap"] is None
+    low_paid = read_cn_story_list(img, rec_low_conf_ap40)["rows"][0]
+    assert low_paid["ap"] is None and low_paid["itemCost"]
+    assert low_paid["apObserved"] == [1, 40]
 
     # Codex blocking counterexample 2: low-confidence (0.87) KP alongside 0.98 失败时无消耗 MUST stay None.
     rec_low_conf_kp = ooku_recognizer(
@@ -902,7 +975,8 @@ def test_ooku_lantern_is_an_item_cost_not_a_zero_ap_reading():
         header_frags=ooku_header,
         tight_cost_frags=ooku_tight_cost,
     )
-    assert read_cn_story_list(img, rec_low_conf_kp)["rows"][0]["ap"] is None
+    kp = read_cn_story_list(img, rec_low_conf_kp)["rows"][0]
+    assert kp["ap"] is None and kp["itemCost"]
 
     # Codex Round-2 counterexamples: spaced/split low-confidence `A P 40`, `K P`,
     # split `["A", "P", "40"]`, split `["K", "P"]`, and `AP 1` inside tight cost MUST stay None.
@@ -928,7 +1002,8 @@ def test_ooku_lantern_is_an_item_cost_not_a_zero_ap_reading():
             header_frags=ooku_header,
             tight_cost_frags=ooku_tight_cost,
         )
-        assert read_cn_story_list(img, rec_spaced)["rows"][0]["ap"] is None
+        spaced = read_cn_story_list(img, rec_spaced)["rows"][0]
+        assert spaced["ap"] is None and spaced["itemCost"]
 
     # Tight cost pill containing an AP 1 indicator (ASCII letters) MUST NOT pass as 0 AP.
     rec_ap1_tight = ooku_recognizer(
@@ -943,7 +1018,8 @@ def test_ooku_lantern_is_an_item_cost_not_a_zero_ap_reading():
             _frag("1", 0.636, 0.332, 0.016, 0.036, conf=0.99),
         ],
     )
-    assert read_cn_story_list(img, rec_ap1_tight)["rows"][0]["ap"] is None
+    ambiguous = read_cn_story_list(img, rec_ap1_tight)["rows"][0]
+    assert ambiguous["ap"] is None and ambiguous["apConflict"] and not ambiguous["itemCost"]
 
     # Olympus header (`奥林匹斯`) MUST NOT trigger the Ooku lantern detector.
     rec_olympus = ooku_recognizer(
@@ -956,8 +1032,9 @@ def test_ooku_lantern_is_an_item_cost_not_a_zero_ap_reading():
     )
     olympus = read_cn_story_list(img, rec_olympus)["rows"][0]
     assert olympus["ap"] is None and not olympus["itemCost"]
+    assert olympus["apObserved"] == [1] and not olympus["apConflict"]
 
-    # Outside Ooku (missing `奥` header) MUST stay None even with `失败时无消耗` + `1`.
+    # A missing header cannot rule out Ooku. Keep a confirmed lantern as an item.
     rec_non_ooku = ooku_recognizer(
         [
             _frag("其他活动道具关", 0.608, 0.232),
@@ -967,7 +1044,8 @@ def test_ooku_lantern_is_an_item_cost_not_a_zero_ap_reading():
         tight_cost_frags=ooku_tight_cost,
     )
     other = read_cn_story_list(img, rec_non_ooku)["rows"][0]
-    assert other["ap"] is None and not other["itemCost"]
+    assert other["ap"] is None and other["itemCost"]
+    assert other["apObserved"] == [1] and not other["apConflict"]
 
     # High-confidence AP40, Storm Pod, and Free Quest rows MUST NEVER be read as 0 AP.
     rec_ap40 = ooku_recognizer(
@@ -979,7 +1057,8 @@ def test_ooku_lantern_is_an_item_cost_not_a_zero_ap_reading():
         header_frags=ooku_header,
         tight_cost_frags=ooku_tight_cost,
     )
-    assert read_cn_story_list(img, rec_ap40)["rows"][0]["ap"] == 40
+    paid = read_cn_story_list(img, rec_ap40)["rows"][0]
+    assert paid["ap"] == 40 and paid["itemCost"]
 
     rec_pod = ooku_recognizer(
         [
@@ -990,7 +1069,8 @@ def test_ooku_lantern_is_an_item_cost_not_a_zero_ap_reading():
         header_frags=ooku_header,
         tight_cost_frags=ooku_tight_cost,
     )
-    assert read_cn_story_list(img, rec_pod)["rows"][0]["ap"] is None
+    pod = read_cn_story_list(img, rec_pod)["rows"][0]
+    assert pod["ap"] is None and pod["itemCost"]
 
     rec_free = ooku_recognizer(
         [
@@ -1002,7 +1082,148 @@ def test_ooku_lantern_is_an_item_cost_not_a_zero_ap_reading():
     )
     free_row = read_cn_story_list(img, rec_free)["rows"][0]
     assert free_row["isFreeQuest"] is True
-    assert free_row["ap"] is None
+    assert free_row["ap"] is None and free_row["apConflict"]
+
+
+@pytest.mark.parametrize("header", ["大奥", "德川回天迷宫", "德川回天", "奥", "德川", "回天", "迷宫", ""])
+@pytest.mark.parametrize("has_zero", [False, True])
+def test_ooku_refund_without_lantern_reading_stays_blocked(monkeypatch, header, has_zero):
+    parts = [_frag(header, .89, .03), _frag("消耗失败时无消耗", .61, .25, .10)]
+    if has_zero:
+        parts.append(_oc2_cost("AP 0"))
+    row, _ = _both_cost_readers(monkeypatch, parts, lambda _: [])
+    assert row["ap"] is None and row["apConflict"] and not row["itemCost"]
+
+
+@pytest.mark.parametrize("wide,tight,expected", [
+    ([], [], "unknown"), (["德川"], [], "unknown"), (["回天"], [], "unknown"),
+    (["迷宫"], [], "unknown"), (["菜单", "AP"], [], "unknown"),
+    (["大"], ["大"], "unknown"), (["任务进行度"], [], "unknown"),
+    (["德川回天"], [], "unknown"), (["德川"], ["回天"], "unknown"), ([], ["奥"], "ooku"),
+    (["德川", "回天迷宫"], [], "ooku"), (["大奥"], [], "ooku"),
+    (["天迷", "主线物语"], ["天迷"], "unknown"),
+    (["主线", "物语"], ["活动", "任务", "自由关卡"], "unknown"),
+    (["主", "线物", "语"], ["管理", "室", "通知", "返回", "菜单", "关闭"], "unknown"),
+    (["活动关卡"], ["主线任务"], "unknown"),
+    (["奥"], ["奥尔良"], "other"), (["奥"], ["林匹斯"], "other"),
+    (["奥", "尔良"], [], "other"), (["邪龙百年战争奥尔良"], ["奥"], "other"),
+    *[([name], [], "other") for name in (
+        "卡美洛", "奥尔良", "魔剑强袭后篇", "第七特异点 巴比伦尼亚", "第四特异点 伦敦",
+        "特异点F", "亚种特异点", "异闻带", "Lostbelt No.7", "奏章", "A.D.1273",
+        "B.C.2655", "SE.RA.PH", "虚数大海战", "通古斯卡", "迪拜", "圣诞节2018",
+    )],
+])
+def test_ooku_header_needs_chapter_evidence(wide, tight, expected):
+    from mash_cv.cn_story_quest import _classify_ooku_header
+
+    header = [_frag(t, .74 + i * .05, .03) for i, t in enumerate(wide)]
+    def recognize(_, area):
+        return {"fragments": [_frag(t, .88, .03) for t in tight]}
+
+    assert _classify_ooku_header(None, recognize, header) == expected
+
+
+@pytest.mark.parametrize("fragment", ["天迷", "川回", "宫大"])
+@pytest.mark.parametrize("has_zero", [False, True])
+@pytest.mark.parametrize("lantern", [False, True])
+def test_repeated_ooku_fragment_never_clears_a_refund(monkeypatch, fragment, has_zero, lantern):
+    header = _frag(fragment, .88, .03)
+    badge = _frag("消耗失败时无消耗", .61, .25, .10)
+    parts = [header, badge]
+    if has_zero:
+        parts.append(_oc2_cost("AP0"))
+
+    def retry(area):
+        if area["x"] == .87:
+            return [header]
+        if area["x"] == .59 and lantern:
+            return [badge, _frag("1", .63, .29, .018)]
+        return []
+
+    row, _ = _both_cost_readers(monkeypatch, parts, retry)
+    assert row["itemCost"] is lantern
+    if not lantern:
+        assert row["ap"] is None and row["apConflict"]
+
+
+@pytest.mark.parametrize("hint", ["大奥", "奥", "主线奥", "德川回天迷宫", "天迷", "川回", "宫大"])
+@pytest.mark.parametrize("tight_hint", [False, True])
+def test_dim_ooku_hint_survives_navigation_and_other_header_text(monkeypatch, hint, tight_hint):
+    from mash_cv.cn_story_quest import _classify_ooku_header
+
+    nav = [_frag("主线", .62, .03), _frag("物语", .68, .03)]
+    dim = [_frag(hint, .88, .03, conf=.70)]
+    wide, tight = (nav, dim) if tight_hint else (nav + dim, [])
+
+    def retry(area):
+        return tight if area["x"] == .87 else []
+
+    assert _classify_ooku_header(None, lambda _, a: {"fragments": retry(a)}, wide) == "unknown"
+    # Even a readable era cannot erase an Ooku hint from either OCR pass.
+    for header in (wide, [*wide, _frag("A.D.1670", .79, .08)]):
+        parts = [*header, _frag("消耗失败时无消耗", .61, .25, .10), _oc2_cost("AP0")]
+        row, _ = _both_cost_readers(monkeypatch, parts, retry)
+        assert row["ap"] is None and row["apConflict"] and not row["itemCost"]
+
+
+@pytest.mark.parametrize("wide", [["奥", "尔良"], ["邪龙百年战争奥尔良"], ["奥林匹斯"]])
+def test_split_orleans_and_olympus_override_a_tight_single_ao(monkeypatch, wide):
+    parts = [_frag(t, .75 + i * .06, .03) for i, t in enumerate(wide)]
+    parts.extend([_frag("消耗失败时无消耗", .61, .25, .10), _oc2_cost("AP 0")])
+    row, _ = _both_cost_readers(monkeypatch, parts, lambda _: [_frag("奥", .89, .03)])
+    assert row["ap"] == 0 and not row["apConflict"] and not row["itemCost"]
+
+
+@pytest.mark.parametrize("lantern", [False, True])
+@pytest.mark.parametrize("header", [None, "卡美洛"])
+def test_missing_or_dim_header_cannot_clear_a_refund_with_ap_zero(monkeypatch, lantern, header):
+    badge = _frag("消耗失败时无消耗", .61, .25, .10)
+    parts = [badge, _oc2_cost("AP 0")]
+    if header:
+        parts.append(_frag(header, .88, .03, conf=.70))
+
+    def retry(area):
+        if area["x"] == .87:
+            return [_frag("卡美洛", .88, .03, conf=.70)]
+        # The tall refund box can overlap the top of the quantity band.
+        return [_frag("消耗失败时无消耗", .61, .262, .10), _frag("1", .63, .29, .018)] if lantern else []
+
+    row, _ = _both_cost_readers(monkeypatch, parts, retry)
+    assert row["itemCost"] is lantern
+    if not lantern:
+        assert row["ap"] is None and row["apConflict"]
+
+
+@pytest.mark.parametrize("stage", ["pill", "digit", "wide", "mask", "binary"])
+@pytest.mark.parametrize("lantern", [False, True])
+def test_ooku_refund_first_seen_on_retry_still_checks_lantern(monkeypatch, stage, lantern):
+    apo, promo = _discount_row()
+    parts = [_frag("大奥", .89, .03), promo]
+    if stage != "pill":
+        parts.append(apo)
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    if stage in ("mask", "binary"):
+        frame[322:347, 1225:1243] = (0, 225, 255)
+    badge = _frag("失败时无消耗", .635, .29, .03, .015)
+
+    def retry(area):
+        if area["x"] == .59:
+            return ([_frag("消耗失败时无消耗", .61, .25, .10),
+                     _frag("1", .63, .29, .018)] if lantern else [])
+        if stage == "pill" and area["x"] == .595:
+            return [badge, _oc2_cost("AP0")]
+        if (stage == "digit" and area["x"] == .632) or (stage == "wide" and .595 < area["x"] < .632):
+            return [badge, _frag("0", .64, .30, .015)]
+        if stage == "binary" and area["w"] == 1:
+            return [badge]
+        return []
+
+    direct = (lambda _: ([("失败时无消耗", .99)], 0)) if stage == "mask" else None
+    row, free = _both_cost_readers(monkeypatch, parts, retry, image=frame, direct=direct)
+    assert row["itemCost"] is lantern
+    if not lantern:
+        assert row["ap"] is None and row["apConflict"]
+    assert free["ap"] is None and free["apConflict"]
 
 
 def test_split_ap_o_bare_ap_and_non_numeric_tight_crop_recover_zero_ap_safely():
@@ -1222,7 +1443,8 @@ def test_ap_fallback_never_overrides_conflicting_low_conf_nonzero_evidence():
             }
         return {"fragments": []}
 
-    assert read_cn_story_list(img, rec_conflict_with_ooku_label)["rows"][0]["ap"] is None
+    conflict = read_cn_story_list(img, rec_conflict_with_ooku_label)["rows"][0]
+    assert conflict["ap"] is None and conflict["apConflict"] and conflict["apObserved"] == [0, 40]
 
     # 4) APO + primary 40@0.88 + direct recognizer 0@0.99 -> conflict -> must stay None.
     rec_direct_conflict = _row_mock_recognizer(
@@ -1644,12 +1866,13 @@ def test_sonar_modal_and_ooku_room_require_new_evidence():
     modal = [_frag("是否进行探查", .4, .32), _frag("确定", .6, .74), _frag("AP0", .42, .46)]
     assert read(*modal)["kind"] == "blocked"
     assert read(*modal, _frag("无消耗", .42, .53))["kind"] == "sonarConfirm"
-    assert read(*modal, _frag("无消耗", .42, .53), _frag("消耗虚数之鳞", .4, .6))["kind"] == "blocked"
+    for danger in ("消耗虚数之鳞", "可使用续关道具！", "持有×23"):
+        assert read(*modal, _frag("无消耗", .42, .53), _frag(danger, .4, .6))["kind"] == "blocked"
     room = [_frag("德川回天迷宫 大奥", .7, .03), _frag("未通关房间", .4, .5)]
     assert not read(*room)
     room.append(_frag("AP0", .41, .53))
     assert read(*room)["kind"] == "ookuRoom"
-    for text in ("死胡同", "机关", "御铃行灯×1"):
+    for text in ("死胡同", "机关", "御铃行灯×1", "可使用续关道具！", "持有×23"):
         assert read(*room, _frag(text, .41, .56))["kind"] == "blocked"
 
 
@@ -1761,7 +1984,7 @@ def test_standalone_item_multiplier_in_price_retry_vetoes_paid_quote(monkeypatch
 def test_full_row_item_multiplier_survives_empty_retry(monkeypatch, multiplier):
     parts = [
         _oc2_cost("AP24", .86),
-        _frag(multiplier, .898, 330 / 1080, .03, .032, .99),
+        _frag(multiplier, .72, 330 / 1080, .03, .032, .99),
     ]
     row, free = _both_cost_readers(monkeypatch, parts, lambda _: [])
     assert row["ap"] is None and row["itemCost"]
@@ -1771,7 +1994,7 @@ def test_full_row_item_multiplier_survives_empty_retry(monkeypatch, multiplier):
 @pytest.mark.parametrize("multiplier", ["×2", "x2", "Ｘ2"])
 def test_full_row_standalone_item_multiplier_blocks_manual_entry(monkeypatch, multiplier):
     row, free = _both_cost_readers(
-        monkeypatch, [_frag(multiplier, .898, 330 / 1080, .03, .032, .99)], lambda _: []
+        monkeypatch, [_frag(multiplier, .65, 330 / 1080, .03, .032, .99)], lambda _: []
     )
     assert row["ap"] is None and row["itemCost"]
     assert free["ap"] is None and free["apConflict"]
@@ -1788,17 +2011,159 @@ def test_full_row_multiplier_on_progress_or_reward_line_is_not_item_cost(monkeyp
     parts = [
         _oc2_cost("AP24", .86),
         _frag(label, .72, 330 / 1080, .07, .032, .99),
-        _frag("×2", .898, 330 / 1080, .03, .032, .99),
+        _frag("×2", .80, 330 / 1080, .03, .032, .99),
     ]
     row, _ = _both_cost_readers(monkeypatch, parts, lambda _: [])
     assert row["ap"] == 24 and not row["itemCost"]
+
+
+@pytest.mark.parametrize("multiplier", ["x5", "×5", "×3"])
+@pytest.mark.parametrize("x", [.834, .835, .840, .855, .899])
+def test_unlabelled_first_clear_reward_is_not_a_price(monkeypatch, multiplier, x):
+    parts = [_oc2_cost("AP 0"), _frag(multiplier, x, .309, .024, .022)]
+    row, free = _both_cost_readers(monkeypatch, parts, lambda _: [])
+    assert row["ap"] == 0 and not row["itemCost"] and not row["apConflict"]
+    assert free["ap"] == 0 and not free["apConflict"]
+
+
+@pytest.mark.parametrize("name", ["入场券", "消耗"])
+@pytest.mark.parametrize("x", [.834, .835, .840, .850])
+def test_edge_multiplier_belongs_to_adjacent_price_label(monkeypatch, name, x):
+    parts = [_oc2_cost("AP 0"), _frag(name, .766, .29), _frag("×2", x, .29, .024)]
+    row, free = _both_cost_readers(monkeypatch, parts, lambda _: [])
+    assert row["ap"] == 0 and row["itemCost"]
+    assert free["ap"] is None and free["apConflict"]
+
+
+@pytest.mark.parametrize("name", ["入场券", "消耗"])
+@pytest.mark.parametrize("x", [.834, .835, .840])
+@pytest.mark.parametrize("inventory_count", [True, False])
+def test_ticket_claim_precedes_overlapping_inventory(monkeypatch, name, x, inventory_count):
+    def part(text, left, cy, width):
+        return _frag(text, left, (184 + cy - 15) / 1080, width, 30 / 1080)
+
+    parts = [
+        part("AP 0", .610, 155, .04), part(name, .766, 155, .06),
+        part("×2", x, 168, .024), part("持有", .778, 180, .04),
+    ]
+    if inventory_count:
+        parts.append(part("×23", .865, 180, .03))
+    row, free = _both_cost_readers(monkeypatch, parts, lambda _: [])
+    assert row["ap"] == 0 and row["itemCost"]
+    assert free["ap"] is None and free["apConflict"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_inventory_prefers_its_own_baseline_over_a_closer_price(monkeypatch, reverse):
+    parts = [
+        _oc2_cost("AP0"), _frag("持有", .778, .32, .04),
+        _frag("×2", .805, .32 - 12 / 1080, .024), _frag("×23", .865, .32, .03),
+    ]
+    row, free = _both_cost_readers(monkeypatch, parts[::-1] if reverse else parts, lambda _: [])
+    assert row["itemCost"] and free["apConflict"] and free["ap"] is None
+
+
+@pytest.mark.parametrize("name_x,dy", [(.70, 0), (.766, 19)])
+def test_edge_multiplier_does_not_borrow_a_remote_name(monkeypatch, name_x, dy):
+    parts = [_oc2_cost("AP 0"), _frag("入场券", name_x, .29 - dy / 1080),
+             _frag("×2", .835, .29, .024)]
+    row, _ = _both_cost_readers(monkeypatch, parts, lambda _: [])
+    assert row["ap"] == 0 and not row["itemCost"]
+
+
+@pytest.mark.parametrize("top", [175, 227, 710, 790])
+def test_price_and_inventory_alignment_limits_apply_on_every_row(monkeypatch, top):
+    def part(text, x, cy, width):
+        return _frag(text, x, (top + cy - 15) / 1080, width, 30 / 1080)
+
+    base = [part("AP0", .61, 145, .04)]
+    inventory = [part("持有", .68, 180, .04), part("×23", .78, 168, .03)]
+    ticket = [part("入场券", .745, 140, .045), part("×2", .835, 158, .024)]
+    for extra, expected in [(inventory, False), (ticket, True)]:
+        row, free = _both_cost_readers(monkeypatch, base + extra, lambda _: [], top=top)
+        assert row["itemCost"] is expected and free["apConflict"] is expected
+
+
+@pytest.mark.parametrize("x,expected", [(.58, True), (.83, True), (.84, False), (.855, False)])
+def test_standalone_multiplier_must_fit_the_price_column(monkeypatch, x, expected):
+    parts = [_oc2_cost("AP 0"), _frag("×2", x, .29, .024)]
+    row, _ = _both_cost_readers(monkeypatch, parts, lambda _: [])
+    assert row["itemCost"] is expected
+
+
+@pytest.mark.parametrize("inventory", [
+    ["持有×23"], ["持有 23"], ["持有", "×23"], ["持有", "23"],
+    ["可使用续关道具！", "持有", "×23"], ["续关道具", "持有×23剩余10日"],
+])
+@pytest.mark.parametrize("price", [None, "×2", "入场券×2", "消耗通行证×2"])
+def test_continue_inventory_never_masks_a_ticket(monkeypatch, inventory, price):
+    parts = [_oc2_cost("AP 0")]
+    if price:
+        parts.append(_frag(price, .72, (184 + 145 - 15) / 1080, .04, 30 / 1080))
+    # Even if the ribbon drifts up into the item band, its line is 35 px below the price.
+    parts.extend(_frag(t, .68 + i * .065, (184 + 180 - 15) / 1080, .05, 30 / 1080)
+                 for i, t in enumerate(inventory))
+    row, free = _both_cost_readers(monkeypatch, parts, lambda _: [])
+    assert row["ap"] == 0 and row["itemCost"] is (price is not None)
+    assert free["apConflict"] is (price is not None)
+
+
+@pytest.mark.parametrize("gap", [20, 26, 27, 28, 35])
+@pytest.mark.parametrize("split", [True, False])
+def test_ticket_above_continue_ribbon_survives_close_baselines(monkeypatch, gap, split):
+    y = (184 + 180 - 15) / 1080
+    parts = [
+        _frag("AP 0", .610, y - gap / 1080, .04, 30/1080),
+        _frag("×2", .720, y - gap / 1080, .03, 30/1080),
+        _frag("可使用续关道具！", .621, y, .115, 30/1080),
+    ]
+    if split:
+        parts.extend([_frag("持有", .778, y, .04, 30/1080), _frag("×23", .82, y, .03, 30/1080)])
+    else:
+        parts.append(_frag("持有×23", .778, y, .08, 30/1080))
+    row, free = _both_cost_readers(monkeypatch, parts, lambda _: [])
+    assert row["ap"] == 0 and row["itemCost"]
+    assert free["ap"] is None and free["apConflict"]
+
+
+@pytest.mark.parametrize("countdown", [True, False])
+@pytest.mark.parametrize("y", [.329, .306])
+def test_split_leyline_inventory_with_or_without_days(monkeypatch, countdown, y):
+    parts = [_oc2_cost("AP 0"), _frag("可使用续关道具！", .621, y + .001, .115, .041),
+             _frag("持有", .778, y, .044, .043), _frag("×23", .82, y, .036, .043)]
+    if countdown:
+        parts.append(_frag("剩余10日", .86, y, .09, .043))
+    row, free = _both_cost_readers(monkeypatch, parts, lambda _: [])
+    assert row["ap"] == 0 and not row["itemCost"] and not row["apConflict"]
+    assert free["ap"] == 0 and not free["apConflict"]
+
+
+@pytest.mark.parametrize("label,x,dy,expected", [
+    ("持有", .65, 12, False), ("持有", .62, 0, False),
+    ("持有", .65, 13, True), ("持有", .58, 0, True),
+    ("持有", .76, 0, True), ("续关道具", .65, 0, True),
+])
+def test_only_the_adjacent_inventory_count_is_exempt(monkeypatch, label, x, dy, expected):
+    parts = [_oc2_cost("AP0"), _frag(label, x, .29 + dy / 1080, .04),
+             _frag("×2", .72, .29, .025)]
+    row, free = _both_cost_readers(monkeypatch, parts, lambda _: [])
+    assert row["itemCost"] is expected and free["apConflict"] is expected
+
+
+def test_continue_inventory_and_progress_leave_ticket_visible_without_ap(monkeypatch):
+    parts = [
+        _frag("任务进行度", .712, .25), _frag("入场券×2", .66, .29),
+        _frag("持有", .72, .322), _frag("×23", .79, .322),
+    ]
+    row, free = _both_cost_readers(monkeypatch, parts, lambda _: [])
+    assert row["ap"] is None and row["itemCost"]
+    assert free["ap"] is None and free["apConflict"]
 
 
 @pytest.mark.parametrize("quote,retry,conflict,observed", [
     ("AP24", "AP50", True, [24, 50]),
     ("AP24", "AP99", True, [24, 99]),
     ("AP50", None, False, [50]),
-    ("AP24", "失败时无消耗", True, [24]),
     ("APO", None, False, []),
 ])
 def test_story_row_exports_cost_vetoes_for_manual_confirmation(monkeypatch, quote, retry, conflict, observed):
@@ -1816,11 +2181,14 @@ def test_dim_free_label_without_infinity_excludes_paid_story_quote(monkeypatch):
     assert row["isFreeQuest"] and row["ap"] is None
 
 
-def test_story_missing_label_does_not_erase_broken_price_or_refund(monkeypatch):
+def test_story_missing_label_distinguishes_broken_price_from_refund(monkeypatch):
     image = np.zeros((1080, 1920, 3), np.uint8)
     image[316:345, 1224:1229] = 255
     image[316:345, 1250:1255] = 255
     broken, _ = _both_cost_readers(monkeypatch, [], lambda _: [], image=image)
     assert broken["ap"] is None and broken["apConflict"]
-    refund, _ = _both_cost_readers(monkeypatch, [_oc2_cost("失败时无消耗")], lambda _: [])
-    assert refund["ap"] is None and refund["apConflict"] and not refund["itemCost"]
+    refund, free = _both_cost_readers(
+        monkeypatch, [_frag("卡美洛", .88, .03), _oc2_cost("失败时无消耗")], lambda _: [],
+    )
+    assert refund["ap"] is None and not refund["apConflict"] and not refund["itemCost"]
+    assert free["ap"] is None and free["apConflict"]
