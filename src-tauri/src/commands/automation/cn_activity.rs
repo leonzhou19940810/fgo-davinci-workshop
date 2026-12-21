@@ -269,6 +269,12 @@ mod runtime;
 use runtime::*;
 
 pub(super) use readings::quantity;
+
+pub(super) fn is_grand_page(rows: &[OcrFragment]) -> bool {
+    unique(rows, "冠位戴冠战", area(0.72, 0., 0.28, 0.12)).is_some()
+        || grand_difficulty_list(rows)
+}
+
 pub(super) const CONFIRM_AREA: NormRect = NormRect {
     x: 0.18,
     y: 0.10,

@@ -220,6 +220,8 @@ pub(crate) struct ChapterClearWorkflow {
     pub(crate) waiting_ap: Option<WaitingApStatus>,
     pub(crate) id: String,
     #[serde(default)]
+    pub(crate) dock_revision: u64,
+    #[serde(default)]
     pub(crate) mode: ChapterClearMode,
     pub(crate) chapter_id: u32,
     pub(crate) chapter_name: String,
@@ -497,6 +499,22 @@ impl Control {
 }
 
 impl ChapterClearWorkflow {
+    pub(super) fn dock_token(&self) -> String {
+        format!("{}:{}", self.id, self.dock_revision)
+    }
+
+    fn restart_scanning(&mut self) {
+        if matches!(
+            self.stage,
+            ChapterClearStage::Completed | ChapterClearStage::Stopped
+        ) {
+            // The journal ID survives a retry. Publish the new execution in the
+            // same atomic write as Scanning, even if the dock never polls it.
+            self.dock_revision = self.dock_revision.wrapping_add(1);
+        }
+        self.stage = ChapterClearStage::Scanning;
+    }
+
     fn story_policy(&self) -> StoryApPolicy {
         match self.mode {
             ChapterClearMode::StoryPush => self.ap_policy,
@@ -515,6 +533,13 @@ impl ChapterClearWorkflow {
 }
 
 impl Saved {
+    fn begin_skipped_retry(&mut self) -> Result<(), String> {
+        let reopened = prepare_retry_skipped(self)?;
+        self.workflow.restart_scanning();
+        self.workflow.message = format!("仅重新核对 {reopened} 个此前跳过的自由关");
+        Ok(())
+    }
+
     fn needs_rotation_verification(&self) -> bool {
         self.bond_rotation
             .as_ref()
@@ -1063,9 +1088,34 @@ impl ChapterClearWorkflowStore {
     }
 }
 
+const CHAPTER_JOURNAL: &str = "chapter-clear-workflow.json";
+
 fn path(app: &crate::ProfileApp) -> PathBuf {
-    crate::paths::profile_data_dir(app).join("chapter-clear-workflow.json")
+    crate::paths::profile_data_dir(app).join(CHAPTER_JOURNAL)
 }
+
+// Read only the active journal and its rotation receipt, without recovery or
+// loading Control. An unverified receipt takes precedence over a stale summary.
+pub(super) fn read_dock_history(
+    root: &std::path::Path,
+) -> Result<Option<ChapterClearWorkflow>, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Journal {
+        workflow: ChapterClearWorkflow,
+        bond_rotation: Option<ChapterRotationState>,
+    }
+    let saved =
+        read_json_or_default::<Option<Journal>>(&root.join(CHAPTER_JOURNAL), "章节首通流程")?;
+    Ok(saved
+        .filter(|s| {
+            !s.bond_rotation
+                .as_ref()
+                .is_some_and(ChapterRotationState::unverified)
+        })
+        .map(|s| s.workflow))
+}
+
 #[cfg(test)]
 pub(super) fn test_rotation_journal(mut project: crate::Project) -> serde_json::Value {
     project.id = "team".into();
@@ -1122,13 +1172,17 @@ fn interrupted(saved: &mut Saved) -> bool {
     true
 }
 fn load(app: &crate::ProfileApp, state: &mut Control) -> Result<(), String> {
+    load_at(&path(app), state)
+}
+
+fn load_at(file: &std::path::Path, state: &mut Control) -> Result<(), String> {
     if !state.loaded {
-        state.current = read_json_or_default(&path(app), "章节首通流程")?;
+        state.current = read_json_or_default(file, "章节首通流程")?;
         if let Some(saved) = state.current.as_mut() {
             let changed = interrupted(saved);
             sync_workflow_flags(saved);
             if changed {
-                write_json_atomic(&path(app), &state.current, "章节首通流程")?;
+                write_json_atomic(file, &state.current, "章节首通流程")?;
             }
         }
         state.loaded = true;
@@ -1381,10 +1435,8 @@ pub(crate) fn retry_skipped_cn_chapter_clear_workflow(
         if saved.rotation_blocked().is_some() || saved.needs_rotation_verification() {
             return Err("请先处理满绊换人提示，再重试跳过关卡".into());
         }
-        let reopened = prepare_retry_skipped(&mut saved)?;
+        saved.begin_skipped_retry()?;
         saved.sync_project_config(&app, true)?;
-        saved.workflow.stage = ChapterClearStage::Scanning;
-        saved.workflow.message = format!("仅重新核对 {reopened} 个此前跳过的自由关");
         refresh_counts(&mut saved.workflow);
         sync_workflow_flags(&mut saved);
         write_json_atomic(&path(&app), &Some(&saved), "章节首通流程")?;
@@ -2023,7 +2075,7 @@ fn resume_manual(
                 }
             }
         }
-        saved.workflow.stage = ChapterClearStage::Scanning;
+        saved.workflow.restart_scanning();
         saved.workflow.message = match (action, &override_project) {
             (ManualAction::ConfirmUnreadAp(_), _) => "正在重新核对本关标题、阶段与消耗".into(),
             (ManualAction::Retreat, _) => "正在核对战斗画面，撤退后重新核对本关 0 AP".into(),
@@ -2289,18 +2341,25 @@ impl ChapterClearWorkflowStore {
         state.current = Some(saved);
         Ok(workflow)
     }
+
+    fn stop_for_profile(&self, file: &std::path::Path) -> Option<ChapterClearWorkflow> {
+        let id = self
+            .0
+            .lock_or_recover()
+            .current
+            .as_ref()
+            .filter(|s| s.workflow.stage != ChapterClearStage::Completed)
+            .map(|s| s.workflow.id.clone())?;
+        self.stop_workflow(&id, file, |state| load_at(file, state))
+            .ok()
+    }
 }
 
 pub(super) fn stop_for_profile(app: &crate::ProfileApp) {
-    let id = app
+    if let Some(workflow) = app
         .state::<ChapterClearWorkflowStore>()
-        .0
-        .lock_or_recover()
-        .current
-        .as_ref()
-        .filter(|s| s.workflow.stage != ChapterClearStage::Completed)
-        .map(|s| s.workflow.id.clone());
-    if let Some(id) = id {
-        let _ = stop_cn_chapter_clear_workflow(app.clone(), id);
+        .stop_for_profile(&path(app))
+    {
+        let _ = app.emit("cn-chapter-clear-workflow", &workflow);
     }
 }

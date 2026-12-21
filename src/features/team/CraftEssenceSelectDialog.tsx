@@ -379,8 +379,8 @@ function OpenCraftEssenceSelectDialog({
                   <Select.Trigger aria-label="冠位牵绊礼装形态" />
                   <Select.Content>
                     <Select.Item value="any">任意</Select.Item>
-                    <Select.Item value="bond">原始牵绊</Select.Item>
-                    <Select.Item value="bondNp">冠位连接牵绊</Select.Item>
+                    <Select.Item value="bond">通常效果（原始牵绊）</Select.Item>
+                    <Select.Item value="bondNp">自充 50%（冠位连接）</Select.Item>
                   </Select.Content>
                 </Select.Root>
               </Flex>

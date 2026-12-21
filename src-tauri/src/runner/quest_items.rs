@@ -8,6 +8,7 @@ use crate::sync_util::MutexExt;
 
 const ITEM_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const ROTATION: Duration = Duration::from_secs(8);
+const FIXED_ABSENCE: Duration = Duration::from_secs(1);
 const FRESH_WINDOW: Duration = Duration::from_millis(1200);
 const POLL: Duration = Duration::from_millis(140);
 const DIALOG_APPEAR_GRACE: Duration = Duration::from_secs(2);
@@ -61,6 +62,8 @@ struct ItemCheck {
     icon_seen: bool,
     seen_on: bool,
     uncertain_since: Option<Instant>,
+    rotation_since: Option<Instant>,
+    fixed_absent_since: Option<Instant>,
     tapped: bool,
     last_hidden: Option<Instant>,
     visible_since: Option<Instant>,
@@ -77,6 +80,14 @@ impl ItemCheck {
             PodUnlock::Unlocked,
             PodSource::TeamConfirm,
         ))
+    }
+
+    fn mark_uncertain(&mut self, now: Instant) {
+        // Diagnostics retain the first ambiguity, but rotating evidence must
+        // still span a full cycle after the most recent interruption.
+        self.uncertain_since.get_or_insert(now);
+        self.rotation_since = Some(now);
+        self.fixed_absent_since = None;
     }
 
     fn observe(
@@ -99,7 +110,7 @@ impl ItemCheck {
                 // other across cycles.
                 // A single ambiguous animation frame is not proof that a
                 // locked item exists. Require a new full absence interval.
-                self.uncertain_since = Some(now);
+                self.mark_uncertain(now);
                 self.visible_since = None;
                 return None;
             }
@@ -141,13 +152,89 @@ impl ItemCheck {
     }
 
     fn observe_rotating_absence(&mut self, now: Instant, other_confirmed: bool) {
-        if let Some(since) = self.uncertain_since {
+        if let Some(since) = self.rotation_since {
             if !other_confirmed {
-                self.uncertain_since = Some(now);
+                self.rotation_since = Some(now);
             } else if now.duration_since(since) >= ROTATION {
+                self.rotation_since = None;
                 self.uncertain_since = None;
             }
         }
+    }
+
+    fn observe_repeat(&mut self, state: TeapotState, wanted: bool, now: Instant) -> Option<Point> {
+        // Repeat switches are side by side. A missing switch cannot inherit a
+        // previous match. Both icon flags were recorded before reading switches.
+        let absent = matches!(state, TeapotState::Absent);
+        if absent {
+            self.matched = false;
+        }
+        if absent
+            && !wanted
+            && !self.icon_seen
+            && !self.seen_on
+            && !self.tapped
+            && self.uncertain_since.is_some()
+        {
+            let since = *self.fixed_absent_since.get_or_insert(now);
+            if now.duration_since(since) >= FIXED_ABSENCE {
+                self.uncertain_since = None;
+                self.rotation_since = None;
+            }
+        } else {
+            self.fixed_absent_since = None;
+        }
+        self.observe(state, wanted, true, now)
+    }
+}
+
+fn observe_item_icons(controls: &QuestItems, checks: &mut [ItemCheck; 2]) -> Option<PodEvidence> {
+    checks[0].icon_seen |= controls.teapot_icon_visible;
+    checks[1].observe_icon(controls)
+}
+
+// Preserve the last observation without formatting every frame or logging tap coordinates.
+struct ItemSnapshot {
+    teapot: &'static str,
+    storm_pod: &'static str,
+    teapot_icon_visible: bool,
+    storm_pod_icon_visible: bool,
+}
+
+impl ItemSnapshot {
+    fn from_controls(controls: &QuestItems) -> Self {
+        let name = |state: &TeapotState| match state {
+            TeapotState::On { .. } => "On",
+            TeapotState::Off { .. } => "Off",
+            TeapotState::Unknown => "Unknown",
+            TeapotState::Absent => "Absent",
+        };
+        Self {
+            teapot: name(&controls.teapot),
+            storm_pod: name(&controls.storm_pod),
+            teapot_icon_visible: controls.teapot_icon_visible,
+            storm_pod_icon_visible: controls.storm_pod_icon_visible,
+        }
+    }
+
+    fn timeout(
+        &self,
+        checks: &[ItemCheck; 2],
+        now: Instant,
+        layout: &str,
+        wanted: [bool; 2],
+    ) -> String {
+        let repeat = layout == "repeat";
+        let icon_seen = checks.each_ref().map(|c| c.icon_seen);
+        let uncertain_ms = checks.each_ref().map(|c| {
+            c.uncertain_since
+                .map(|t| now.saturating_duration_since(t).as_millis())
+        });
+        format!(
+            "道具核对超时 layout={layout} teapot={} storm_pod={} teapot_icon_visible={} storm_pod_icon_visible={} \
+             icon_seen={icon_seen:?} uncertain_since_ms_ago={uncertain_ms:?} repeat={repeat} wanted={wanted:?}",
+            self.teapot, self.storm_pod, self.teapot_icon_visible, self.storm_pod_icon_visible,
+        )
     }
 }
 
@@ -250,8 +337,8 @@ impl Runner {
         ));
     }
 
-    fn observe_pod_icon(&mut self, controls: &QuestItems, pod: &mut ItemCheck) {
-        if let Some(evidence) = pod.observe_icon(controls) {
+    fn record_item_icons(&mut self, controls: &QuestItems, checks: &mut [ItemCheck; 2]) {
+        if let Some(evidence) = observe_item_icons(controls, checks) {
             self.record_pod(evidence);
         }
     }
@@ -306,11 +393,10 @@ impl Runner {
         &mut self,
         close_point: Point,
         wanted: [bool; 2],
-        prior: &ItemCheck,
+        prior: &[ItemCheck; 2],
     ) -> AutomationResult<bool> {
         let names = ["茶壶", "风暴罐"];
-        let mut checks: [ItemCheck; 2] = Default::default();
-        checks[1] = prior.after_modal();
+        let mut checks = prior.each_ref().map(ItemCheck::after_modal);
         let dialog_start = self.clock.now();
         let mut last_tap = dialog_start;
         self.emit("TeamConfirm", "已打开道具自动使用设定弹窗，核对开关状态…");
@@ -318,7 +404,8 @@ impl Runner {
             // The settings modal lays out storm pod and teapot side-by-side in the
             // exact same center band used by the BattleResultContinue dialog.
             let controls = self.sidecar().read_quest_items(None, true)?;
-            self.observe_pod_icon(&controls, &mut checks[1]);
+            self.record_item_icons(&controls, &mut checks);
+            let last = ItemSnapshot::from_controls(&controls);
             let now = self.clock.now();
             let mut change = None;
             let mut ready = [false; 2];
@@ -377,6 +464,7 @@ impl Runner {
                 return Ok(false);
             }
             if now.duration_since(dialog_start) >= DIALOG_TIMEOUT {
+                self.emit_debug("TeamConfirm", &last.timeout(&checks, now, "dialog", wanted));
                 let pending = (0..2)
                     .filter(|&i| !ready[i])
                     .map(|i| names[i])
@@ -439,7 +527,7 @@ impl Runner {
                 if !repeat {
                     probed_dialog_ocr = true;
                     if let Some(close_point) = self.probe_cn_quest_items_dialog()? {
-                        return self.sync_cn_quest_items_dialog(close_point, wanted, &checks[1]);
+                        return self.sync_cn_quest_items_dialog(close_point, wanted, &checks);
                     }
                     if tapped_any && self.clock.now().duration_since(last_tap) < DIALOG_APPEAR_GRACE {
                         self.clock.sleep(POLL);
@@ -453,7 +541,8 @@ impl Runner {
                 return Ok(false);
             }
             let controls = self.sidecar().read_quest_items(None, repeat)?;
-            self.observe_pod_icon(&controls, &mut checks[1]);
+            self.record_item_icons(&controls, &mut checks);
+            let mut last = ItemSnapshot::from_controls(&controls);
             let now = self.clock.now();
             let non_rotating = !repeat && tea.observe(&controls, now);
             let pod_absent = !repeat && tea.confirmed_absence(&controls, now);
@@ -491,7 +580,7 @@ impl Runner {
                 last_dialog_probe = now;
                 probed_dialog_ocr = true;
                 if let Some(close_point) = self.probe_cn_quest_items_dialog()? {
-                    return self.sync_cn_quest_items_dialog(close_point, wanted, &checks[1]);
+                    return self.sync_cn_quest_items_dialog(close_point, wanted, &checks);
                 }
             }
             if self.config.story_clear
@@ -512,7 +601,7 @@ impl Runner {
                         self.clock.sleep(Duration::from_millis(900));
                         return Ok(false);
                     }
-                    checks = [ItemCheck::default(), checks[1].after_modal()];
+                    checks = checks.each_ref().map(ItemCheck::after_modal);
                     tea = SingleTeapot::default();
                     start = self.clock.now();
                     last_tap = start;
@@ -544,15 +633,16 @@ impl Runner {
             {
                 let absent = matches!(state, TeapotState::Absent);
                 let unknown = matches!(state, TeapotState::Unknown);
-                if let Some(point) = checks[i].observe(state, wanted[i], repeat, now) {
+                let point = if repeat {
+                    checks[i].observe_repeat(state, wanted[i], now)
+                } else {
+                    checks[i].observe(state, wanted[i], false, now)
+                };
+                if let Some(point) = point {
                     change.get_or_insert((i, point));
                 }
-                let stable = now.duration_since(last_tap)
-                    >= if repeat {
-                        Duration::from_secs(1)
-                    } else {
-                        ROTATION
-                    };
+                let stable =
+                    now.duration_since(last_tap) >= if repeat { FIXED_ABSENCE } else { ROTATION };
                 let allow_absence = absent && stable && (repeat || i != 1 || pod_absent);
                 ready[i] = !unknown && checks[i].ready(wanted[i], allow_absence);
             }
@@ -577,6 +667,7 @@ impl Runner {
                 let deadline = start + ITEM_CHECK_TIMEOUT;
                 match self.read_special_story_items(deadline).recoverable()? {
                     Ok(Some(raw)) => {
+                        last = ItemSnapshot::from_controls(&raw);
                         self.emit_debug(
                             tag,
                             &format!(
@@ -587,7 +678,7 @@ impl Runner {
                         let still_off = tea.observe(&raw, self.clock.now());
                         ready[1] = self.clock.now() < deadline
                             && story_pod_verified(&raw, &checks[1], still_off);
-                        self.observe_pod_icon(&raw, &mut checks[1]);
+                        self.record_item_icons(&raw, &mut checks);
                         if ready[1] && still_off {
                             self.record_pod(PodEvidence::new(
                                 PodUnlock::Locked,
@@ -604,7 +695,7 @@ impl Runner {
                                     check.matched = false;
                                 }
                                 TeapotState::Unknown => {
-                                    check.uncertain_since = Some(now);
+                                    check.mark_uncertain(now);
                                     empty_since = None;
                                 }
                                 _ => {}
@@ -642,6 +733,8 @@ impl Runner {
                 }
                 return Ok(true);
             } else if self.clock.elapsed(start) >= ITEM_CHECK_TIMEOUT {
+                let layout = if repeat { "repeat" } else { "team_confirm" };
+                self.emit_debug(tag, &last.timeout(&checks, self.clock.now(), layout, wanted));
                 let pending = (0..2)
                     .filter(|&i| !ready[i])
                     .map(|i| names[i])
@@ -669,6 +762,160 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_visible_unknown_teapot_cannot_be_omitted_or_unlock_a_pod() {
+        let dimmed: QuestItems = serde_json::from_str(
+            r#"{"teapot":{"state":"unknown"},"teapotIconVisible":true,"stormPod":{"state":"absent"}}"#,
+        ).unwrap();
+        assert!(dimmed.teapot_icon_visible && !dimmed.storm_pod_icon_visible);
+        let mut checks: [ItemCheck; 2] = Default::default();
+        let start = Instant::now();
+        assert!(observe_item_icons(&dimmed, &mut checks).is_none());
+        checks[0].observe_repeat(dimmed.teapot, false, start);
+        for elapsed in [POLL, POLL + FIXED_ABSENCE, ITEM_CHECK_TIMEOUT] {
+            let absent: QuestItems = serde_json::from_str(
+                r#"{"teapot":{"state":"absent"},"stormPod":{"state":"absent"}}"#,
+            ).unwrap();
+            assert!(!absent.teapot_icon_visible);
+            assert!(observe_item_icons(&absent, &mut checks).is_none());
+            checks[0].observe_repeat(absent.teapot, false, start + elapsed);
+            assert!(!checks[0].ready(false, true));
+            assert!(checks[0].uncertain_since.is_some());
+            assert!(!checks[1].icon_seen);
+        }
+        assert!(!checks[0].after_modal().ready(false, true));
+    }
+
+    #[test]
+    fn rotating_check_still_needs_a_full_cycle_after_the_last_unknown() {
+        let mut check = ItemCheck::default();
+        let t = Instant::now();
+        check.observe(TeapotState::Unknown, false, false, t);
+        check.observe(TeapotState::Unknown, false, false, t + ROTATION - POLL);
+        check.observe_rotating_absence(t + ROTATION, true);
+        assert!(!check.ready(false, true));
+        assert_eq!(check.uncertain_since, Some(t));
+        check.observe_rotating_absence(t + 2 * ROTATION, true);
+        assert!(check.ready(false, true));
+    }
+
+    #[test]
+    fn timeout_reports_current_readings_and_elapsed_uncertainty_in_item_order() {
+        let start = Instant::now();
+        let controls = QuestItems {
+            teapot: TeapotState::Absent,
+            storm_pod: TeapotState::Unknown,
+            teapot_icon_visible: false,
+            storm_pod_icon_visible: true,
+        };
+        let last = ItemSnapshot::from_controls(&controls);
+        let mut checks: [ItemCheck; 2] = Default::default();
+        checks[1].observe_icon(&controls);
+        checks[1].observe_repeat(controls.storm_pod, false, start);
+        let now = start + Duration::from_millis(140);
+        checks[1].observe_repeat(TeapotState::Unknown, false, now);
+        let log = last.timeout(&checks, now, "repeat", [true, false]);
+        assert!(log.contains("layout=repeat teapot=Absent storm_pod=Unknown teapot_icon_visible=false storm_pod_icon_visible=true"));
+        assert!(log.contains("icon_seen=[false, true]"));
+        assert!(log.contains("uncertain_since_ms_ago=[None, Some(140)]"));
+        assert!(log.contains("repeat=true wanted=[true, false]"));
+        for layout in ["team_confirm", "dialog"] {
+            let log = last.timeout(&checks, now, layout, [true, false]);
+            assert!(log.contains(&format!("layout={layout} ")));
+            assert!(log.contains("repeat=false"));
+        }
+    }
+
+    fn repeat_pod(
+        pod: &mut ItemCheck,
+        now: Instant,
+        storm_pod: TeapotState,
+        storm_pod_icon_visible: bool,
+        wanted: bool,
+    ) -> bool {
+        let controls = QuestItems {
+            teapot: TeapotState::Absent,
+            storm_pod,
+            teapot_icon_visible: false,
+            storm_pod_icon_visible,
+        };
+        pod.observe_icon(&controls);
+        let absent = matches!(controls.storm_pod, TeapotState::Absent);
+        let unknown = matches!(controls.storm_pod, TeapotState::Unknown);
+        pod.observe_repeat(controls.storm_pod, wanted, now);
+        !unknown && pod.ready(wanted, absent)
+    }
+
+    #[test]
+    fn repeat_unknown_recovers_only_after_a_second_of_continuous_absence() {
+        use TeapotState::*;
+        let t = Instant::now();
+        let mut pod = ItemCheck::default();
+        assert!(!repeat_pod(&mut pod, t, Unknown, false, false));
+        let mut absent = |ms| {
+            let now = t + POLL + Duration::from_millis(ms);
+            repeat_pod(&mut pod, now, Absent, false, false)
+        };
+        assert!(!absent(0));
+        assert!(!absent(999));
+        assert!(absent(1000));
+    }
+
+    #[test]
+    fn repeat_another_unknown_restarts_absence() {
+        use TeapotState::*;
+        let t = Instant::now();
+        let mut pod = ItemCheck::default();
+        let mut frame = |ms, state| {
+            let now = t + Duration::from_millis(ms);
+            repeat_pod(&mut pod, now, state, false, false)
+        };
+        assert!(!frame(0, Unknown));
+        assert!(!frame(100, Absent));
+        assert!(!frame(950, Unknown));
+        assert!(!frame(1100, Absent));
+        assert!(!frame(2099, Absent));
+        assert!(frame(2100, Absent));
+    }
+
+    #[test]
+    fn repeat_dimmed_icon_or_prior_switch_evidence_prevents_absence_recovery() {
+        use TeapotState::*;
+        let t = Instant::now();
+        for (visible, tapped, seen_on) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let mut pod = ItemCheck {
+                tapped,
+                seen_on,
+                ..Default::default()
+            };
+            assert!(!repeat_pod(&mut pod, t, Unknown, false, false));
+            assert!(!repeat_pod(&mut pod, t + POLL, Absent, visible, false));
+            for now in [t + ROTATION, t + 2 * ROTATION] {
+                assert!(!repeat_pod(&mut pod, now, Absent, false, false));
+            }
+            assert!(pod.uncertain_since.is_some());
+        }
+    }
+
+    #[test]
+    fn repeat_requested_pod_needs_an_explicit_on() {
+        use TeapotState::*;
+        let t = Instant::now();
+        let mut pod = ItemCheck::default();
+        assert!(!repeat_pod(&mut pod, t, Unknown, false, true));
+        assert!(!repeat_pod(&mut pod, t + POLL, Absent, false, true));
+        assert!(!repeat_pod(&mut pod, t + ROTATION, Absent, false, true));
+        let on = On {
+            point: Point::new(0.6, 0.5),
+        };
+        assert!(repeat_pod(&mut pod, t + ROTATION + POLL, on, true, true));
+        assert!(!repeat_pod(&mut pod, t + 2 * ROTATION, Absent, false, true));
+    }
 
     #[test]
     fn dimmed_pod_raw_recheck_allows_battle_start_with_custom_story_commands() {
@@ -706,6 +953,7 @@ mod tests {
             storm_pod: TeapotState::Off {
                 point: Point::new(0.69, 0.94),
             },
+            teapot_icon_visible: false,
             storm_pod_icon_visible: true,
         };
         assert!(story_pod_verified(&raw, &pod, false));
@@ -718,29 +966,32 @@ mod tests {
             crate::commands::projects::new_project("test".into(), false, Default::default());
         let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
         let mut runner = Runner::cancel_on_detection(RunConfig::from_project(&project), &run);
-        let mut pod = ItemCheck::default();
+        let mut checks: [ItemCheck; 2] = Default::default();
         let point = Point::new(0.69, 0.94);
         let frame = |storm_pod, storm_pod_icon_visible| QuestItems {
             teapot: Off { point },
             storm_pod,
+            teapot_icon_visible: false,
             storm_pod_icon_visible,
         };
         let dimmed = frame(Unknown, true);
-        runner.observe_pod_icon(&dimmed, &mut pod);
+        runner.record_item_icons(&dimmed, &mut checks);
+        let pod = &mut checks[1];
         pod.observe(Unknown, false, false, Instant::now());
         assert!(pod.icon_seen && !pod.seen_on);
         assert!(!pod.ready(false, true));
-        assert!(!can_omit_pod(&pod, false, true, true));
+        assert!(!can_omit_pod(pod, false, true, true));
         assert!(pod.can_recheck_raw());
-        assert!(!story_pod_verified(&frame(Absent, false), &pod, true));
-        assert!(!story_pod_verified(&dimmed, &pod, true));
+        assert!(!story_pod_verified(&frame(Absent, false), pod, true));
+        assert!(!story_pod_verified(&dimmed, pod, true));
         let off = frame(Off { point }, true);
-        assert!(story_pod_verified(&off, &pod, false));
-        runner.observe_pod_icon(&frame(On { point }, true), &mut pod);
+        assert!(story_pod_verified(&off, pod, false));
+        runner.record_item_icons(&frame(On { point }, true), &mut checks);
+        let pod = &checks[1];
         assert!(pod.seen_on);
         assert!(!pod.can_recheck_raw());
-        assert!(!can_omit_pod(&pod, false, true, true));
-        assert!(!story_pod_verified(&off, &pod, false));
+        assert!(!can_omit_pod(pod, false, true, true));
+        assert!(!story_pod_verified(&off, pod, false));
         let mut next = pod.after_modal();
         next.observe(Unknown, false, false, Instant::now());
         assert!(!next.can_recheck_raw());
@@ -787,6 +1038,7 @@ mod tests {
         let raw = |storm_pod| QuestItems {
             teapot: Absent,
             storm_pod,
+            teapot_icon_visible: false,
             storm_pod_icon_visible: false,
         };
         assert!(story_pod_verified(&raw(Off { point }), &pod, false));
@@ -797,6 +1049,7 @@ mod tests {
             assert!(!story_pod_verified(
                 &QuestItems {
                     teapot,
+                    teapot_icon_visible: false,
                     storm_pod_icon_visible: false,
                     storm_pod: Off { point }
                 },
@@ -825,6 +1078,7 @@ mod tests {
                 let items = QuestItems {
                     teapot: Off { point },
                     storm_pod: state,
+                    teapot_icon_visible: false,
                     storm_pod_icon_visible: false,
                 };
                 if let Some(live) = pod.observe_icon(&items) {
@@ -866,6 +1120,7 @@ mod tests {
         let mut controls = QuestItems {
             teapot: Off { point },
             storm_pod: Unknown,
+            teapot_icon_visible: false,
             storm_pod_icon_visible: false,
         };
         let start = Instant::now();

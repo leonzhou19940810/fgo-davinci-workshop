@@ -69,7 +69,7 @@ export const THRESHOLD_CONFIGS: ThresholdConfig[] = [
     key: "supportBondIconThreshold",
     label: "牵绊图标匹配阈值",
     description: (defaultValue) =>
-      `用于匹配冠位礼装牵绊 / 冠位连接牵绊图标；默认 ${defaultValue.toFixed(2)}`,
+      `用于匹配冠位羁绊礼装「通常效果 / 自充 50%」装饰图标；默认 ${defaultValue.toFixed(2)}`,
     ariaLabel: "牵绊图标匹配阈值数值",
     command: "set_support_bond_icon_threshold",
     defaultValue: SUPPORT_THRESHOLD_DEFAULT,

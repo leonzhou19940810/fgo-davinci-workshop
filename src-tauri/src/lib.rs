@@ -77,6 +77,19 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .on_page_load(|webview, payload| {
+            // Capture disk history only. Do not activate workflow stores before readiness.
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+                && profiles::windows::is_account_window(webview.label())
+            {
+                if let Ok(profile) = ProfileApp::for_window(webview.app_handle(), webview.label()) {
+                    webview
+                        .app_handle()
+                        .state::<commands::automation::WorkflowDockDismissalStore>()
+                        .seed_workflow_dock(profile.data_root());
+                }
+            }
+        })
         .setup(move |app| {
             let data_root = paths::app_data_dir(app.handle());
             sync_util::install_global_panic_hook(data_root.clone());
@@ -125,6 +138,7 @@ pub fn run() {
             app.manage(migration);
             app.manage(device_operation::GameOperationGeneration::default());
             app.manage(commands::automation::LegacyBondTicketSuspects::default());
+            app.manage(commands::automation::WorkflowDockDismissalStore::default());
             app.manage(profiles::windows::ProfileWindows::default());
             commands::catalog::initialize_catalogs(app.handle());
             platform::configure_app_menu(app)?;
@@ -150,6 +164,13 @@ pub fn run() {
                         .state::<profiles::windows::ProfileWindows>()
                         .focused(&handle);
                     if let Some(profile_app) = focused {
+                        if let Err(error) = handle
+                            .state::<commands::automation::WorkflowDockDismissalStore>()
+                            .seed_workflow_dock(profile_app.data_root())
+                            .await
+                        {
+                            eprintln!("[workflow-dock] {error}");
+                        }
                         match commands::automation::get_cn_chapter_clear_workflow(profile_app.clone()) {
                             Ok(Some(wf))
                                 if wf.mode != commands::automation::ChapterClearMode::StoryPush
@@ -235,6 +256,7 @@ pub fn run() {
             commands::automation::read_cn_servant_level,
             commands::automation::read_cn_ember_stock,
             commands::automation::get_cn_active_workflows,
+            commands::automation::dismiss_cn_workflow_dock_items,
             scheduler::get_webhook_url,
             scheduler::set_webhook_url,
             scheduler::test_webhook_notification,

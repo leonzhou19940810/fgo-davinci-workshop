@@ -1,4 +1,5 @@
 import { preview } from "./bondCalculator";
+import { dismissibleItems, type CnActiveWorkflows, type DismissWorkflowDockItem } from "../types/activeWorkflows";
 import type { ChaldeaWorkspace } from "../types/chaldeaAccount";
 import type { SchedulerPolicyPatch, SchedulerState, SchedulerTaskConfig, SchedulerTaskPatch } from "../types/scheduler";
 import type { InvokeArgs } from "./shared";
@@ -12,6 +13,7 @@ const devActivityQuests = [
 
 const devNow = Math.floor(Date.now() / 1000);
 const devSchedulerState: SchedulerState = {
+  stateRevision: 0,
   phase: "sleeping",
   activeTaskId: null,
   nextWakeAt: devNow + 18 * 60,
@@ -145,6 +147,28 @@ const devSchedulerState: SchedulerState = {
   ],
   serial: "127.0.0.1:5555",
 };
+
+export function createMockWorkflowDock() {
+  const dismissed = new Map<DismissWorkflowDockItem["kind"], string>();
+  return (live: CnActiveWorkflows, items: readonly DismissWorkflowDockItem[] = [], includeDismissed = false) => {
+    if (includeDismissed) return live;
+    const visible = { ...live };
+    for (const { kind, token } of dismissibleItems(live)) {
+      if (items.some(item => item.kind === kind && item.token === token)) dismissed.set(kind, token);
+      if (dismissed.get(kind) === token) visible[kind] = null;
+    }
+    return visible;
+  };
+}
+
+const mockWorkflowDock = createMockWorkflowDock();
+
+function setSchedulerPhase(phase: SchedulerState["phase"]) {
+  if (devSchedulerState.phase !== phase) {
+    devSchedulerState.stateRevision++;
+    devSchedulerState.phase = phase;
+  }
+}
 
 function mockWebhookUrl(raw: string): string | null {
   const url = raw.trim();
@@ -355,14 +379,18 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
     case "resume_cn_chapter_clear_workflow":
     case "stop_cn_chapter_clear_workflow":
       throw new Error("请在桌面版使用推图");
-    case "get_cn_active_workflows":
-      return {
+    case "dismiss_cn_workflow_dock_items":
+    case "get_cn_active_workflows": {
+      const { phase, stateRevision } = devSchedulerState;
+      const dockToken = `${phase[0].toUpperCase()}${phase.slice(1)}:${stateRevision}`;
+      const live: CnActiveWorkflows = {
         ember: null,
         bond: null,
         maintenance: null,
         chapterClear: null,
-        scheduler: devSchedulerState.phase === "stopped" ? null : {
-          phase: devSchedulerState.phase,
+        scheduler: phase === "stopped" ? null : {
+          phase,
+          dockToken,
           activeTaskTitle: devSchedulerState.tasks.find(t => t.id === devSchedulerState.activeTaskId)?.title ?? null,
           nextWakeAt: devSchedulerState.nextWakeAt ?? null,
           apCurrent: devSchedulerState.hud?.apCurrent ?? null,
@@ -371,7 +399,11 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
           stormPodsMax: devSchedulerState.hud?.stormPodsMax ?? null,
           message: devSchedulerState.message,
         },
-      } as T;
+      };
+      return cmd === "dismiss_cn_workflow_dock_items"
+        ? mockWorkflowDock(live, args.items as DismissWorkflowDockItem[]) as T
+        : mockWorkflowDock(live, [], args.includeDismissed === true) as T;
+    }
     case "get_webhook_url":
       return devSchedulerState.policy.webhookUrl as T;
     case "set_webhook_url":
@@ -385,11 +417,11 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
     case "get_cn_scheduler_snapshot":
       return clone(devSchedulerState) as T;
     case "start_cn_scheduler":
-      devSchedulerState.phase = "running";
+      setSchedulerPhase("running");
       devSchedulerState.message = "调度器已启动，正在评估队列与终端体力";
       return clone(devSchedulerState) as T;
     case "stop_cn_scheduler":
-      devSchedulerState.phase = "stopped";
+      setSchedulerPhase("stopped");
       devSchedulerState.activeTaskId = null;
       devSchedulerState.nextWakeAt = null;
       devSchedulerState.message = "已手动停止自动调度";
@@ -438,7 +470,7 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
     case "run_cn_scheduler_task_now": {
       const taskId = String(args.taskId ?? "");
       const target = devSchedulerState.tasks.find(t => t.id === taskId);
-      devSchedulerState.phase = "running";
+      setSchedulerPhase("running");
       devSchedulerState.activeTaskId = taskId;
       devSchedulerState.message = `已将「${target?.title ?? taskId}」插队到队首立即执行`;
       return clone(devSchedulerState) as T;

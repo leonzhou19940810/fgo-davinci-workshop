@@ -155,7 +155,7 @@ pub(crate) fn stop_for_profile(app: &crate::ProfileApp) {
     ctrl.generation += 1;
     ctrl.working = false;
     if ctrl.state.phase.active() {
-        ctrl.state.phase = SchedulerPhase::Stopped;
+        ctrl.state.set_phase(SchedulerPhase::Stopped);
         ctrl.state.active_task_id = None;
         ctrl.state.next_wake_at = None;
         ctrl.state.message = "已停止自动调度".into();
@@ -196,7 +196,7 @@ pub(crate) fn start_cn_scheduler(app: crate::ProfileApp) -> Result<SchedulerStat
         if ctrl.working && ctrl.state.phase.active() {
             return Ok(ctrl.state.clone());
         }
-        ctrl.state.phase = SchedulerPhase::Running;
+        ctrl.state.set_phase(SchedulerPhase::Running);
         ctrl.state.consecutive_global_failures = 0;
         ctrl.state.message = "调度器已启动，正在评估队列与终端体力".into();
         ctrl.state.push_log(
@@ -224,7 +224,7 @@ pub(crate) fn stop_cn_scheduler(app: crate::ProfileApp) -> Result<SchedulerState
     crate::commands::automation::cn_chapter_clear::stop_scheduled_chapter(&app, &ctrl.cancel);
     ctrl.generation += 1;
     ctrl.working = false;
-    ctrl.state.phase = SchedulerPhase::Stopped;
+    ctrl.state.set_phase(SchedulerPhase::Stopped);
     ctrl.state.active_task_id = None;
     ctrl.state.next_wake_at = None;
     ctrl.state.message = "已手动停止自动调度".into();
@@ -482,7 +482,7 @@ pub(crate) fn run_cn_scheduler_task_now(
         ctrl.state.consecutive_global_failures = 0;
         let mut launch_now = false;
         if !ctrl.working || !ctrl.state.phase.active() {
-            ctrl.state.phase = SchedulerPhase::Running;
+            ctrl.state.set_phase(SchedulerPhase::Running);
             ctrl.cancel = Arc::new(AtomicBool::new(false));
             ctrl.working = true;
             ctrl.generation += 1;

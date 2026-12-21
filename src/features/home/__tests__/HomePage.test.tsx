@@ -1,9 +1,10 @@
-import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderWithTheme } from "../../../test/renderWithTheme";
 import type { MysticCode } from "../../../types/mysticCode";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { snapshot } from "../../chaldea/__tests__/fixtures";
 import { EMPTY_AP_RECOVERY_USAGE } from "../../../types/battleRunStatus";
 import { HomePage } from "../HomePage";
@@ -112,6 +113,23 @@ describe("HomePage", () => {
     expect(team).toHaveBeenCalledOnce();
   });
 
+  it("refreshes the companion immediately when a paused scheduler is dismissed", async () => {
+    let dismissed = false;
+    vi.mocked(invoke).mockImplementation(async command => command === "get_cn_active_workflows"
+      ? { scheduler: dismissed ? null : { phase: "paused", message: "已中断" } }
+      : null);
+    renderHome({ server: "CN" });
+    const companion = within(screen.getByRole("region", { name: "工坊伴侣" }));
+    expect(await companion.findByText("待确认")).toBeVisible();
+    const event = "cn-workflow-dock-updated";
+    const subscription = vi.mocked(listen).mock.calls.slice().reverse().find(([name]) => name === event);
+    expect(subscription).toBeDefined();
+    dismissed = true;
+    await act(async () => subscription![1]({ event, id: 1, payload: null }));
+    expect(companion.getByText("空闲中")).toBeVisible();
+    expect(companion.queryByText("待确认")).toBeNull();
+  });
+
   it("keeps a sleeping CN schedule active and shows its next step", async () => {
     vi.mocked(invoke).mockImplementation(async command => command === "get_cn_active_workflows"
       ? { scheduler: { phase: "sleeping" } }
@@ -162,6 +180,15 @@ describe("HomePage", () => {
     expect(screen.queryByText(/0 AP/)).not.toBeInTheDocument();
     expect(invoke).not.toHaveBeenCalledWith("get_cn_zero_ap_queue_preset");
     expect(invoke).not.toHaveBeenCalledWith("get_cn_active_workflows");
+  });
+
+  it("keeps a stopped chapter awaiting rotation verification visible to the companion", async () => {
+    vi.mocked(invoke).mockImplementation(async cmd => cmd === "get_cn_active_workflows"
+      ? { chapterClear: { stage: "stopped", bondRotation: { needsVerification: true } } }
+      : null);
+    renderHome({ server: "CN" });
+    const companion = within(screen.getByRole("region", { name: "工坊伴侣" }));
+    expect(await companion.findByText("待确认")).toBeVisible();
   });
 
   it.each(["completed", "stopped"])("discards stale confirmation flags for a %s chapter queue", async stage => {

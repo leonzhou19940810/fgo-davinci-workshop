@@ -197,7 +197,7 @@ export function GrandCraftEssenceOverlay({
 }: GrandCraftEssenceOverlayProps) {
   const [failedCardSrcs, setFailedCardSrcs] = useState<Record<number, string>>({});
   const bondSrc = grandBondCeMode === "bond" ? bondIconSrc : bondNpIconSrc;
-  const bondLabel = grandBondCeMode === "bond" ? "原始牵绊" : "冠位连接牵绊";
+  const bondLabel = grandBondCeMode === "bond" ? "通常效果（原始牵绊）" : "自充 50%（冠位连接）";
   return (
     <div className="grand-ce-overlay" aria-label="冠位礼装设置">
       {craftEssenceGroups.map((craftEssences, index) => {

@@ -526,7 +526,7 @@ pub(crate) fn apply_task_outcome(
             }
 
             if state.consecutive_global_failures >= global_limit {
-                state.phase = SchedulerPhase::CircuitBroken;
+                state.set_phase(SchedulerPhase::CircuitBroken);
                 state.next_wake_at = None;
                 state.message = format!(
                     "连续失败达到 {global_limit} 次，触发全局熔断保护并挂起，请检查模拟器画面后恢复：{reason}"
@@ -539,7 +539,7 @@ pub(crate) fn apply_task_outcome(
         TaskOutcome::ManualChapterStop => {
             state.tasks[idx].status = TaskStatus::Idle;
             state.tasks[idx].next_run_at = None;
-            state.phase = SchedulerPhase::Stopped;
+            state.set_phase(SchedulerPhase::Stopped);
             state.next_wake_at = None;
             state.message = "已手动停止推图和本次调度，章节进度已保留".into();
             state.tasks[idx].last_message = state.message.clone();
@@ -548,7 +548,7 @@ pub(crate) fn apply_task_outcome(
         TaskOutcome::FatalSafetyPause { reason } => {
             state.tasks[idx].last_message = reason.clone();
             state.tasks[idx].status = TaskStatus::Idle;
-            state.phase = SchedulerPhase::CircuitBroken;
+            state.set_phase(SchedulerPhase::CircuitBroken);
             state.next_wake_at = None;
             state.message = format!("安全闸触发暂停（零误耗保护）：{reason}");
             state.push_log(now_ts, "error", Some(task_id), state.message.clone());
@@ -561,7 +561,7 @@ pub(crate) fn mark_interrupted_on_load(state: &mut SchedulerState) -> bool {
     if !state.phase.active() {
         return false;
     }
-    state.phase = SchedulerPhase::Paused;
+    state.set_phase(SchedulerPhase::Paused);
     state.active_task_id = None;
     state.next_wake_at = None;
     for task in &mut state.tasks {

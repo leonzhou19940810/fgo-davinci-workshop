@@ -41,7 +41,7 @@ async function automationIdle(server: Server) {
       "get_friend_point_summon_automation_status",
     ].map(command => invoke<AutomationStatusPayload>(command))),
     invoke<LotteryDrawStatus>("get_lottery_draw_status"),
-    server === "CN" ? invoke<CnActiveWorkflows>("get_cn_active_workflows") : null,
+    server === "CN" ? invoke<CnActiveWorkflows>("get_cn_active_workflows", { includeDismissed: true }) : null,
   ]);
   const { chapterClear, scheduler, ember, bond, maintenance } = workflows ?? {};
   return runners.every(isAutomationTerminal)

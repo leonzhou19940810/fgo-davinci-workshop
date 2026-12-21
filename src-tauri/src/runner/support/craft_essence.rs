@@ -193,8 +193,8 @@ pub(crate) fn mismatch_from_ce_result(
     } else if let Some(check) = result.icon_checks.iter().find(|check| !check.passed) {
         let kind = match check.kind.as_str() {
             "mlb" => "满破图标",
-            "grandBond" => "原始牵绊图标",
-            "grandBondNp" => "冠位连接牵绊图标",
+            "grandBond" => "通常效果（原始牵绊）图标",
+            "grandBondNp" => "自充 50%（冠位连接）图标",
             other => other,
         };
         format!("{label} {kind}不匹配")
@@ -269,6 +269,26 @@ pub(crate) fn grand_ce_search_region(row: &SupportRowMatch, slot: usize) -> Opti
 #[cfg(test)]
 mod grand_bond_wire_tests {
     use super::*;
+
+    #[test]
+    fn grand_bond_icon_failures_name_the_selected_effect() {
+        for (kind, effect) in [
+            ("grandBond", "通常效果（原始牵绊）"),
+            ("grandBondNp", "自充 50%（冠位连接）"),
+        ] {
+            let result = serde_json::from_value(serde_json::json!({
+                "score": 0.9, "passed": false,
+                "iconChecks": [{
+                    "kind": kind, "templateKey": kind,
+                    "region": {"x": 0.1, "y": 0.2, "w": 0.1, "h": 0.1},
+                    "score": 0.4, "threshold": 0.7, "passed": false
+                }]
+            }))
+            .unwrap();
+            let mismatch = mismatch_from_ce_result("冠位礼装 2", &result, 0.65).unwrap();
+            assert_eq!(mismatch.reason(), format!("冠位礼装 2 {effect}图标不匹配"));
+        }
+    }
 
     #[test]
     fn legacy_all_true_mlb_flags_only_apply_to_non_bond_slots() {

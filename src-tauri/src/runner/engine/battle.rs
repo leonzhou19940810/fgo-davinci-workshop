@@ -167,7 +167,7 @@ impl Runner {
         )
     }
 
-    fn opening_actionable(&mut self, raid_opening: bool) -> AutomationResult<bool> {
+    pub(super) fn opening_actionable(&mut self, raid_opening: bool) -> AutomationResult<bool> {
         if raid_opening {
             // A remaining-kills overlay can leave Attack visible. An already
             // hidden menu cannot prove a subsequent skill tap started casting.
@@ -177,21 +177,19 @@ impl Runner {
                 .recoverable()?
                 .is_ok_and(|(attack, menu)| attack && menu));
         }
-        Ok(self
-            .observations()
-            .element(BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT)
-            .recoverable()?
-            .is_ok_and(|m| m.found))
+        Ok(self.battle_element(ATTACK_BUTTON_ELEMENT)?.is_some())
+    }
+
+    pub(super) fn battle_element(
+        &mut self,
+        name: &str,
+    ) -> AutomationResult<Option<crate::screen::ElementMatch>> {
+        let reading = self.observations().element(BATTLE_SCREEN, name);
+        Ok(self.recoverable_probe(reading)?.ok().filter(|m| m.found))
     }
 
     pub(in crate::runner) fn handle_battle(&mut self) -> AutomationResult<()> {
-        if self
-            .battle
-            .first_attack_tap
-            .is_some_and(|start| self.battle_input_expired(start))
-        {
-            return Err("反复点击攻击仍未进入指令卡画面，已保留现场".into());
-        }
+        self.check_attack_retry_time()?;
         match attack_screen_wait_gate(
             self.battle.attack_screen_wait_started_at(),
             self.clock.now(),
@@ -203,6 +201,13 @@ impl Runner {
             }
             AttackScreenWaitGate::TimedOut => {
                 self.transition_battle_flow(BattleFlowEvent::AttackScreenWaitTimedOut);
+                let dismissed = self.server == Server::Cn && self.try_dismiss_skill_notice()?;
+                self.check_attack_retry_time()?;
+                if dismissed {
+                    // Reobserve Battle before retrying. Preserve first_attack_tap
+                    // and the executed turn keys so no recovery renews the budget.
+                    return Ok(());
+                }
                 self.emit_warn("Battle", "等待指令卡画面超时，恢复 Battle 处理");
             }
             AttackScreenWaitGate::NotWaiting => {}
@@ -556,5 +561,379 @@ impl Runner {
         }
         battle_step!(self, "battle.poll_wait", self.clock.sleep(ACTION_DELAY));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod skill_recovery_tests {
+    use super::*;
+    use crate::runner::io::{ObservationPort, Reading, SkillSample};
+    use crate::screen::{ElementMatch, OcrFragment, OcrRegionResult};
+    use std::collections::VecDeque;
+
+    struct Camera {
+        frames: VecDeque<&'static str>,
+        clock: Arc<dyn clock::Clock>,
+        sample_id: u64,
+    }
+    impl ObservationPort for Camera {
+        fn screen(&mut self) -> Reading<Screen> {
+            Ok(Screen::Battle)
+        }
+        fn element(&mut self, screen: &str, name: &str) -> Reading<ElementMatch> {
+            assert_eq!(screen, BATTLE_SCREEN);
+            // Attack still matches behind the notice.
+            Ok(ElementMatch {
+                found: name == ATTACK_BUTTON_ELEMENT,
+                x: 0.5,
+                y: 0.5,
+                score: 1.,
+                region: None,
+            })
+        }
+        fn scene(&mut self) -> Reading<Option<(u32, u32)>> {
+            Ok(Some((1, 1)))
+        }
+        fn ocr(&mut self, _: NormRect) -> Reading<OcrRegionResult> {
+            // Independent live resource check by ClickFirewall.
+            if self.frames.front() == Some(&"slow-firewall") {
+                self.frames.pop_front();
+                self.clock.sleep(Duration::from_secs(600));
+            }
+            Ok(OcrRegionResult {
+                fragments: vec![],
+                full_text: String::new(),
+            })
+        }
+        fn ocr_with_min_score(&mut self, _: NormRect, _: f64) -> Reading<OcrRegionResult> {
+            let frame = self
+                .frames
+                .pop_front()
+                .expect("unexpected skill notice OCR");
+            let frame = if let Some(text) = frame.strip_prefix("slow:") {
+                self.clock.sleep(Duration::from_secs(600));
+                text
+            } else {
+                frame
+            };
+            if frame == "error" {
+                return Err("OCR unavailable".into());
+            }
+            let fragments = frame
+                .split('|')
+                .filter(|s| !s.is_empty())
+                .map(|text| OcrFragment {
+                    text: text.into(),
+                    region: NormRect {
+                        x: 0.45,
+                        y: if text == "关闭" { 0.76 } else { 0.42 },
+                        w: 0.1,
+                        h: 0.04,
+                    },
+                    ocr_confidence: 0.98,
+                })
+                .collect();
+            Ok(OcrRegionResult {
+                fragments,
+                full_text: frame.into(),
+            })
+        }
+        fn battle_frame(&mut self, _: &[Point]) -> Reading<checkpoint::BattleFrame> {
+            unreachable!()
+        }
+        fn label(&mut self) -> Reading<(String, f64)> {
+            unreachable!()
+        }
+        fn slot_luma(&mut self, _: Point) -> Reading<f64> {
+            Ok(120.)
+        }
+        fn skill_frame(
+            &mut self,
+            slot: Option<Point>,
+            _: &mut Option<tempfile::TempDir>,
+        ) -> AutomationResult<io::SkillFrame> {
+            assert_eq!(slot, Some(SERVANT_SKILLS[0][0]));
+            self.sample_id += 1;
+            Ok(io::SkillFrame {
+                sample: SkillSample {
+                    frame_id: Some(self.sample_id),
+                    core: Some(80.),
+                    menu: Some(true),
+                    slot: Some(42.),
+                    ..Default::default()
+                },
+                dialog_probe: Some(SkillUseDialogProbe {
+                    found: false,
+                    score: 0.,
+                    mean_luma: 0.,
+                    region: None,
+                    error: None,
+                }),
+            })
+        }
+        fn skill_sample(
+            &mut self,
+            _: Option<Point>,
+            _: &mut Option<tempfile::TempDir>,
+        ) -> AutomationResult<SkillSample> {
+            unreachable!()
+        }
+        fn skill_dialog(&mut self, _: Option<&Path>) -> Reading<SkillUseDialogProbe> {
+            unreachable!()
+        }
+        fn cards(
+            &mut self,
+            _: &[u32],
+            _: Option<&Path>,
+            _: bool,
+            _: bool,
+        ) -> Reading<Vec<CommandCardMatch>> {
+            unreachable!()
+        }
+    }
+
+    type Taps = Arc<Mutex<Vec<(u32, u32)>>>;
+    struct Recorder(Taps);
+    impl TouchBackend for Recorder {
+        fn name(&self) -> &'static str {
+            "record"
+        }
+        fn tap(&mut self, x: u32, y: u32) -> Result<(), String> {
+            self.0.lock_or_recover().push((x, y));
+            Ok(())
+        }
+        fn swipe(&mut self, _: (u32, u32), _: (u32, u32), _: u32) -> Result<(), String> {
+            unreachable!()
+        }
+        fn swipe_with_settle(
+            &mut self,
+            _: (u32, u32),
+            _: (u32, u32),
+            _: u32,
+            _: u32,
+        ) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+
+    const NOTICE: &str = "由于能量不足，无法使用技能|关闭";
+    const HUD: &str = "玛修|赫拉克勒斯";
+    const CLOSE: Point = Point::new(0.50, 0.78);
+
+    fn runner(story: bool, frames: Vec<&'static str>) -> (Runner, Taps) {
+        let project =
+            crate::commands::projects::new_project("test".into(), false, Default::default());
+        let mut config = RunConfig::from_project(&project);
+        config.story_clear = story;
+        config.story_universal_auto = story;
+        config.noble_phantasm_detection_mode =
+            crate::commands::settings::NoblePhantasmDetectionMode::Card;
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let taps = Taps::default();
+        let clock = Arc::new(clock::VirtualClock::default());
+        let mut runner = Runner::offline(
+            config,
+            vec![],
+            &run,
+            clock.clone(),
+            Box::new(Camera {
+                frames: frames.into(),
+                clock,
+                sample_id: 0,
+            }),
+            Box::new(Recorder(taps.clone())),
+        );
+        runner.touch.observe(Screen::Battle);
+        (runner, taps)
+    }
+
+    fn near(tap: (u32, u32), point: Point) -> bool {
+        let (x, y) = point.to_physical(1920, 1080);
+        tap.0.abs_diff(x) <= 12 && tap.1.abs_diff(y) <= 12
+    }
+
+    #[test]
+    fn story_skips_unavailable_servant_and_mystic_skills_even_with_visible_attack() {
+        let mut frames = vec![NOTICE, NOTICE, NOTICE, HUD];
+        frames.extend([HUD; 8]);
+        frames.extend([NOTICE, NOTICE, HUD, HUD]);
+        let (mut r, taps) = runner(true, frames);
+        r.auto_cast_story_support_only_skills().unwrap();
+        let taps = taps.lock_or_recover();
+        assert!(near(taps[0], SERVANT_SKILLS[0][0]));
+        assert!(near(taps[1], CLOSE));
+        assert!(near(taps[2], SERVANT_SKILLS[0][1]));
+        assert!(near(
+            taps[11],
+            equipment_skill_position(Some("skill_1")).unwrap()
+        ));
+        assert!(near(taps[12], CLOSE));
+        assert!(near(taps[13], EQUIPMENT_BUTTON));
+        assert!(near(
+            taps[14],
+            equipment_skill_position(Some("skill_2")).unwrap()
+        ));
+        assert_eq!(taps.iter().filter(|&&p| near(p, CLOSE)).count(), 2);
+    }
+
+    #[test]
+    fn story_stops_at_the_first_fatal_skill_probe_without_further_taps() {
+        use crate::{automation_error::AutomationError, screen::CvError};
+        use serde_json::json;
+        for template in [true, false] {
+            let (mut r, taps) = runner(true, vec![]);
+            let cv = SidecarClient::scripted(move |req| match req["cmd"].as_str().unwrap() {
+                "ocr_region" => Ok(json!({"fragments":[]})),
+                "find_element_by_name" if template => Ok(json!({
+                    "errorCode":"template_load_failed", "error":"broken template",
+                    "templateKey":SKILL_TARGET_CLOSE_BUTTON_ELEMENT, "templatePath":"close.png"
+                })),
+                "find_element_by_name" => Err("broken pipe".into()),
+                cmd => panic!("unexpected request {cmd}"),
+            });
+            r.io = io::RunnerIo::Scripted(Box::new(cv));
+            let error = r.auto_cast_story_support_only_skills().unwrap_err();
+            if template {
+                assert!(matches!(
+                    error,
+                    AutomationError::Cv(CvError::TemplateLoad { .. })
+                ));
+            } else {
+                assert!(error.to_string().contains("broken pipe"));
+            }
+            assert!(!r.sidecar().is_healthy());
+            let taps = taps.lock_or_recover();
+            assert_eq!(taps.len(), 1);
+            assert!(near(taps[0], SERVANT_SKILLS[0][0]));
+        }
+    }
+
+    #[test]
+    fn slow_timeout_ocr_cannot_authorize_close_or_another_attack_after_deadline() {
+        for frames in [
+            vec!["slow:由于能量不足，无法使用技能|关闭"],
+            vec!["slow:玛修"],
+            vec![NOTICE, "slow:由于能量不足，无法使用技能|关闭"],
+            vec![NOTICE, "slow-firewall"],
+            vec![HUD, "slow-firewall"],
+        ] {
+            let (mut r, taps) = runner(false, frames.clone());
+            r.handle_battle().unwrap();
+            r.clock.sleep(ATTACK_SCREEN_WAIT_TIMEOUT);
+            let error = r.handle_battle().unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "反复点击攻击仍未进入指令卡画面，已保留现场",
+                "{frames:?}"
+            );
+            assert!(r.battle_input_expired(r.battle.first_attack_tap.unwrap()));
+            let taps = taps.lock_or_recover();
+            assert_eq!(taps.len(), 1, "{frames:?}");
+            assert!(near(taps[0], ATTACK_BUTTON));
+        }
+    }
+
+    #[test]
+    fn scripted_turn_does_not_recast_its_skill_after_timeout_recovery() {
+        let (mut r, taps) = runner(false, vec![NOTICE, NOTICE, HUD]);
+        r.config.servant_selections = vec![ServantSlotConfig {
+            member_id: None,
+            slot_index: 0,
+            servant_id: 123,
+        }];
+        r.scenes = serde_json::from_value(serde_json::json!([{
+            "id":"wave1", "turns":[{
+                "id":"first",
+                "preparationActions":[{"id":"skill","type":"servant","servant":"servant_1","skill":"skill_1"}],
+                "attackPriority":[{"id":"np","card":"servant_1_np"}]
+            }]
+        }])).unwrap();
+        r.handle_battle().unwrap();
+        assert_eq!(r.battle.executed_turn_key, Some((0, 0)));
+        r.clock.sleep(ATTACK_SCREEN_WAIT_TIMEOUT);
+        r.handle_battle().unwrap();
+        r.handle_battle().unwrap();
+        let taps = taps.lock_or_recover();
+        let expected = [SERVANT_SKILLS[0][0], ATTACK_BUTTON, CLOSE, ATTACK_BUTTON];
+        assert_eq!(taps.len(), expected.len());
+        assert!(taps
+            .iter()
+            .zip(expected)
+            .all(|(&tap, point)| near(tap, point)));
+        assert_eq!(r.battle.executed_turn_key, Some((0, 0)));
+    }
+
+    #[test]
+    fn regular_battle_only_probes_on_timeout_and_reobserves_without_renewing_deadline() {
+        let (mut r, taps) = runner(false, vec![NOTICE, NOTICE, HUD]);
+        r.handle_battle().unwrap();
+        let first = r.battle.first_attack_tap.unwrap();
+        r.handle_battle().unwrap();
+        assert_eq!(taps.lock_or_recover().len(), 1);
+        r.clock.sleep(ATTACK_SCREEN_WAIT_TIMEOUT);
+        r.handle_battle().unwrap();
+        assert_eq!(r.battle.attack_screen_wait_started_at(), None);
+        assert_eq!(r.battle.first_attack_tap, Some(first));
+        assert_eq!(taps.lock_or_recover().len(), 2);
+        assert!(near(taps.lock_or_recover()[1], CLOSE));
+        r.handle_battle().unwrap();
+        assert!(near(taps.lock_or_recover()[2], ATTACK_BUTTON));
+        assert_eq!(r.battle.first_attack_tap, Some(first));
+        r.clock.sleep(r.battle_input_budget());
+        assert!(r
+            .handle_battle()
+            .unwrap_err()
+            .to_string()
+            .contains("反复点击攻击"));
+        assert_eq!(taps.lock_or_recover().len(), 3);
+    }
+
+    #[test]
+    fn timeout_without_a_notice_keeps_the_normal_retry_and_non_cn_skips_ocr() {
+        for (server, frames) in [(Server::Cn, vec![HUD]), (Server::Jp, vec![])] {
+            let (mut r, taps) = runner(false, frames);
+            r.server = server;
+            r.handle_battle().unwrap();
+            r.clock.sleep(ATTACK_SCREEN_WAIT_TIMEOUT);
+            r.handle_battle().unwrap();
+            let taps = taps.lock_or_recover();
+            assert_eq!(taps.len(), 2);
+            assert!(taps.iter().all(|&p| near(p, ATTACK_BUTTON)));
+        }
+    }
+
+    #[test]
+    fn late_story_notice_does_not_replay_the_turn_after_recovery() {
+        let mut frames = vec![HUD; 11];
+        frames.extend([NOTICE, NOTICE, HUD]);
+        let (mut r, taps) = runner(true, frames);
+        r.handle_battle().unwrap();
+        assert_eq!(r.battle.story_auto_skill_turn_key, Some((0, 0)));
+        let before = taps.lock_or_recover().len();
+        r.clock.sleep(ATTACK_SCREEN_WAIT_TIMEOUT);
+        r.handle_battle().unwrap();
+        r.handle_battle().unwrap();
+        let taps = taps.lock_or_recover();
+        assert_eq!(taps.len(), before + 2);
+        assert!(near(taps[before], CLOSE));
+        assert!(near(taps[before + 1], ATTACK_BUTTON));
+        assert_eq!(r.battle.current_turn_index, 0);
+    }
+
+    #[test]
+    fn unsafe_or_unconfirmed_notice_never_triggers_an_attack_or_second_close() {
+        for (frames, closes) in [
+            (vec!["无法使用技能|确定|关闭"], 0),
+            (vec![NOTICE, "无法使用技能|取消|确定|关闭"], 0),
+            (vec![NOTICE, HUD], 0),
+            (vec![NOTICE; 5], 1),
+            (vec![NOTICE, NOTICE, "error", "", "关闭"], 1),
+        ] {
+            let (mut r, taps) = runner(false, frames);
+            r.handle_battle().unwrap();
+            r.clock.sleep(ATTACK_SCREEN_WAIT_TIMEOUT);
+            assert!(r.handle_battle().is_err());
+            assert_eq!(taps.lock_or_recover().len(), 1 + closes);
+        }
     }
 }

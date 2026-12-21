@@ -94,6 +94,8 @@ struct DialogReading {
 }
 
 pub struct SidecarClient {
+    #[cfg(test)]
+    scripted_reply: Option<tests::ScriptedReply>,
     transport: Arc<Mutex<SidecarTransport>>,
     touch_settings: Arc<Mutex<TouchControlSettings>>,
     server: crate::Server,
@@ -259,6 +261,8 @@ impl SidecarClient {
         });
 
         let mut client = Self {
+            #[cfg(test)]
+            scripted_reply: None,
             transport: Arc::new(Mutex::new(SidecarTransport {
                 child: Some(child),
                 line_rx,
@@ -532,12 +536,7 @@ impl SidecarClient {
     ) -> Result<serde_json::Value, CvError> {
         self.touch_activity();
         let request = self.observation_request(request);
-        let response = match self
-            .transport
-            .lock()
-            .map_err(|_| CvError::from("sidecar transport lock poisoned"))
-            .and_then(|mut transport| transport.send_recv(&request, timeout))
-        {
+        let response = match self.exchange(&request, timeout) {
             Ok(resp) => {
                 self.consecutive_timeouts = 0;
                 resp
@@ -549,6 +548,21 @@ impl SidecarClient {
         };
         self.check_response(&response)?;
         Ok(response)
+    }
+
+    fn exchange(
+        &mut self,
+        request: &serde_json::Value,
+        timeout: Duration,
+    ) -> CvResult<serde_json::Value> {
+        #[cfg(test)]
+        if let Some(reply) = &mut self.scripted_reply {
+            return reply(request);
+        }
+        self.transport
+            .lock()
+            .map_err(|_| CvError::from("sidecar transport lock poisoned"))?
+            .send_recv(request, timeout)
     }
 
     /// Helper to inject `imagePath` into the request when the caller provided one.
@@ -939,13 +953,18 @@ impl SidecarClient {
         &mut self,
         read: impl FnOnce(&mut Self) -> Result<T, CvError>,
     ) -> Result<T, CvError> {
+        if !self.is_healthy() {
+            return Err("识别进程不可用，无法读取快照".into());
+        }
         match self.freeze_stream_frame(None, 0.45, false)? {
             StreamFrameSaveOutcome::Saved { .. } => {
-                let result = self.read_frozen(read);
+                // Drop still clears the frame on error. Preserve the original
+                // typed failure even if cleanup also poisons the client.
+                let result = self.read_frozen(read)?;
                 if !self.is_healthy() {
                     return Err("释放助战快照失败".into());
                 }
-                result
+                Ok(result)
             }
             StreamFrameSaveOutcome::StreamDead(reason) => Err(reason.into()),
             StreamFrameSaveOutcome::StaticScreenNoNewerFrame => Err("没有可用助战快照".into()),

@@ -284,6 +284,68 @@ def test_cn_interlude_reuses_normal_battle_and_results(name, expected):
     assert cv._detect_screen(screenshot(name, (1920, 1080), CN_DATA))["screen"] == expected
 
 
+@pytest.fixture
+def cn_return_ocr(request):
+    previous_server = cv._current_server
+    request.addfinalizer(lambda: cv._set_server(previous_server))
+    cv._set_server("CN")
+
+
+@pytest.mark.parametrize("interlude_assets", ["cn"], indirect=True)
+@pytest.mark.parametrize("width", [1280, 1920, 2560])
+def test_cn_summon_home_shares_navigation_controls_but_has_a_summon_header(cn_return_ocr, width):
+    # Same regions as terminal_return.rs. The Rust zero-tap test replays this
+    # combination even when the dedicated summon template misses at 720p.
+    frame = cv2.imread(str(DATA.parent / "friend_point_summon/home_limited.png"))
+    frame = cv2.resize(frame, (width, width * 9 // 16), interpolation=cv2.INTER_AREA)
+    assert cv._detect_screen(frame)["screen"] == "Unknown"
+    assert cv._find_element_by_name(frame, "Enhancement", "terminalMenu")["found"]
+    assert not cv._find_element_by_name(frame, "Enhancement", "terminalTitle")["found"]
+    top = cv._ocr_region(frame, dict(x=0, y=0, w=.14, h=.12))["fragments"]
+    assert [r["text"] for r in top if r["ocrConfidence"] >= .90] == ["关闭"]
+    header = cv._ocr_region(frame, dict(x=.47, y=0, w=.53, h=.12))["fragments"]
+    assert any(r["text"] == "灵基召唤" and r["ocrConfidence"] >= .85 for r in header)
+
+
+@pytest.mark.parametrize("interlude_assets", ["cn"], indirect=True)
+@pytest.mark.parametrize("image,screen,button,identity", [
+    ("screenshots/interlude-cn/map.jpg", "InterludeMap", "关闭", "燃烧污染都市"),
+    ("screenshots/interlude-cn/list.jpg", "InterludeList", "关闭", "幕间物语"),
+    ("real_feedback/images/cn_oc4_map_spot_badge_real.jpg", "Unknown", "返回", "梅塔特洛尼俄斯"),
+    ("real_feedback/images/cn_oc3_non_zero_ap_free_quest_real.jpg", "Unknown", "关闭", "原型肇始"),
+    ("real_feedback/images/cn_oc3_locked_story_card_real.jpg", "Unknown", "关闭", "幸福累计都市"),
+    ("cn_activity/grand-archer-list.png", "Unknown", "返回", "冠位戴冠战"),
+    ("cn_activity/grand-selector.png", "Unknown", "返回", "冠位戴冠战"),
+    ("cn_activity/grand-terminal.png", "Unknown", "通知", "终端"),
+])
+def test_cn_return_page_identity(cn_return_ocr, image, screen, button, identity):
+    frame = cv2.imread(str(DATA.parents[1] / image))
+    frame = cv2.resize(frame, (1920, 1080), interpolation=cv2.INTER_AREA)
+    assert cv._detect_screen(frame)["screen"] == screen
+    top = cv._ocr_region(frame, dict(x=0, y=0, w=.14, h=.12))["fragments"]
+    assert [r["text"] for r in top if r["ocrConfidence"] >= .90] == [button]
+    header = cv._ocr_region(frame, dict(x=.47, y=0, w=.53, h=.12))["fragments"]
+    assert any(identity in r["text"] and r["ocrConfidence"] >= .90 for r in header)
+    if identity != "冠位戴冠战":
+        assert cv._find_element_by_name(frame, "Enhancement", "terminalMenu")["found"]
+    for key in ("start_confirm", "start_button"):
+        assert not cv._find_element_by_name(frame, "InterludeList", key)["found"]
+
+
+@pytest.mark.parametrize("interlude_assets", ["cn"], indirect=True)
+def test_cn_start_confirmation_overlays_a_navigable_list_and_close_button(cn_return_ocr):
+    frame = cv2.imread(str(CN_DATA / "start-confirm.jpg"))
+    assert frame is not None
+    assert cv._detect_screen(frame)["screen"] == "InterludeList"
+    assert cv._find_element_by_name(frame, "Enhancement", "terminalMenu")["found"]
+    top = cv._ocr_region(frame, dict(x=0, y=0, w=.14, h=.12))
+    assert "关闭" in top["fullText"]
+    assert cv._find_element_by_name(frame, "InterludeList", "start_confirm")["found"]
+    assert cv._find_element_by_name(frame, "InterludeList", "start_button")["found"]
+    center = cv._ocr_region(frame, dict(x=.16, y=.08, w=.70, h=.84), min_score=0.0)
+    assert "是否开始关卡" in "".join(center["fullText"].split())
+
+
 @pytest.mark.parametrize("interlude_assets", ["cn"], indirect=True)
 @pytest.mark.parametrize("size", [(1920, 1080), (1280, 720), (2560, 1440)])
 def test_cn_skips_formation_restrictions_and_identifies_the_start_dialog(size):

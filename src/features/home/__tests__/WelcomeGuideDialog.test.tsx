@@ -82,7 +82,28 @@ describe("新手教程与功能指南", () => {
   ] as const)("does not interrupt an active task reported by %s", async (name, state) => {
     vi.mocked(invoke).mockImplementation(async cmd => cmd === name ? state : idle(cmd));
     renderWithTheme(<StartupWelcomeGuide ready server="CN" />);
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith(name));
+    await waitFor(() => {
+      if (name === "get_cn_active_workflows") {
+        expect(invoke).toHaveBeenCalledWith(name, { includeDismissed: true });
+      } else {
+        expect(invoke).toHaveBeenCalledWith(name);
+      }
+    });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { scheduler: { phase: "paused" } },
+    { scheduler: { phase: "circuitBroken" } },
+    { ember: { stage: "interrupted" } },
+    { ember: { stage: "awaitingResources" } },
+  ])("does not treat a dismissed workflow as idle (%o)", async raw => {
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "get_cn_active_workflows") return args?.includeDismissed ? raw : {};
+      return idle(cmd);
+    });
+    await act(async () => { renderWithTheme(<StartupWelcomeGuide ready server="CN" />); });
+    expect(invoke).toHaveBeenCalledWith("get_cn_active_workflows", { includeDismissed: true });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 

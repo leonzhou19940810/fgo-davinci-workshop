@@ -9,6 +9,8 @@ use super::click_firewall::{Gesture, Intent};
 use super::*;
 use crate::sync_util::MutexExt;
 
+const ATTACK_RETRY_EXPIRED: &str = "反复点击攻击仍未进入指令卡画面，已保留现场";
+
 pub(super) fn input_if_active<T>(cancel: &AtomicBool, touch: impl FnOnce() -> T) -> Option<T> {
     (!cancel.load(Ordering::Acquire)).then(touch)
 }
@@ -231,7 +233,50 @@ impl Runner {
         self.clock.elapsed(start) >= self.battle_input_budget()
     }
 
+    pub(super) fn check_attack_retry_time(&self) -> AutomationResult<()> {
+        if self
+            .battle
+            .first_attack_tap
+            .is_some_and(|at| self.battle_input_expired(at))
+        {
+            return Err(ATTACK_RETRY_EXPIRED.into());
+        }
+        Ok(())
+    }
+
+    /// The firewall and the live target check can each block on OCR. Neither
+    /// can authorize a tap once the original Attack wait has expired.
+    pub(super) fn tap_with_attack_deadline(
+        &mut self,
+        point: Point,
+        verify: impl FnOnce(&mut dyn io::ObservationPort) -> AutomationResult<bool>,
+    ) -> AutomationResult<bool> {
+        if self.resume_pending() {
+            return Err(checkpoint::UNPROVEN.into());
+        }
+        let deadline = self
+            .battle
+            .first_attack_tap
+            .map(|at| at + self.battle_input_budget());
+        let clock = &self.clock;
+        let check = || -> AutomationResult<()> {
+            if deadline.is_some_and(|end| clock.now() >= end) {
+                return Err(ATTACK_RETRY_EXPIRED.into());
+            }
+            Ok(())
+        };
+        check()?;
+        self.touch
+            .retry_tap_if(self.io.port(), &self.cancel, point, |port| {
+                check()?;
+                let verified = verify(port)?;
+                check()?;
+                Ok(verified)
+            })
+    }
+
     pub(crate) fn tap_attack_button(&mut self) -> AutomationResult<bool> {
+        self.check_attack_retry_time()?;
         if !self.prepare_noble_phantasm_gauge_before_attack()? {
             return Ok(false);
         }
@@ -239,7 +284,11 @@ impl Runner {
         if !battle_step!(
             self,
             "battle.tap_attack",
-            self.tap_at("Battle", ATTACK_BUTTON)
+            if self.battle.first_attack_tap.is_some() {
+                self.tap_with_attack_deadline(ATTACK_BUTTON, |_| Ok(true))?
+            } else {
+                self.tap_at("Battle", ATTACK_BUTTON)
+            }
         ) {
             return Ok(false);
         }

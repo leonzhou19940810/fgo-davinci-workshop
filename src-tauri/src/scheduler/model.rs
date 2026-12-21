@@ -353,6 +353,8 @@ pub(crate) struct SchedulerLogEntry {
 pub(crate) struct SchedulerState {
     #[serde(default)]
     pub phase: SchedulerPhase,
+    #[serde(default)]
+    pub state_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -379,6 +381,7 @@ impl Default for SchedulerState {
     fn default() -> Self {
         Self {
             phase: SchedulerPhase::Stopped,
+            state_revision: 0,
             active_task_id: None,
             next_wake_at: None,
             message: "调度器未启动；配置任务并开启后将按体力与优先级自动值守".into(),
@@ -394,6 +397,15 @@ impl Default for SchedulerState {
 }
 
 impl SchedulerState {
+    // Only transitions identify a new dock notification. Re-reading a saved
+    // pause, updating settings or refreshing the HUD must keep its token.
+    pub(crate) fn set_phase(&mut self, phase: SchedulerPhase) {
+        if self.phase != phase {
+            self.phase = phase;
+            self.state_revision = self.state_revision.wrapping_add(1);
+        }
+    }
+
     pub(super) fn select_device(&mut self, serial: Option<String>, revision: u64) {
         self.serial = serial;
         self.selection_revision = revision;
@@ -491,6 +503,7 @@ impl SchedulerState {
             .and_then(|id| self.tasks.iter().find(|t| t.id == id))
             .map(|t| t.title.clone());
         Some(SchedulerDockSummary {
+            dock_token: format!("{:?}:{}", self.phase, self.state_revision),
             phase: self.phase,
             active_task_title,
             next_wake_at: self.next_wake_at,
@@ -649,6 +662,8 @@ pub(crate) fn default_tasks() -> Vec<ScheduledTaskEntry> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SchedulerDockSummary {
+    #[serde(default)]
+    pub dock_token: String,
     pub phase: SchedulerPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_task_title: Option<String>,

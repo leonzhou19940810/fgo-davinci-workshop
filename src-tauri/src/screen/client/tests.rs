@@ -1,9 +1,25 @@
 use super::*;
 use crate::automation_error::{AutomationError, AutomationResult, AutomationResultExt};
+use serde_json::{json, Value};
+
+pub(super) type ScriptedReply = Box<dyn FnMut(&Value) -> CvResult<Value> + Send + Sync>;
+
+impl SidecarClient {
+    /// Replace only the wire exchange. Real protocol parsing, health tracking
+    /// and frozen-frame cleanup still run for each scripted response.
+    pub(crate) fn scripted(
+        reply: impl FnMut(&Value) -> CvResult<Value> + Send + Sync + 'static,
+    ) -> Self {
+        let mut cv = client_without_process();
+        cv.scripted_reply = Some(Box::new(reply));
+        cv
+    }
+}
 
 fn client_without_process() -> SidecarClient {
     let (_, line_rx) = mpsc::channel();
     SidecarClient {
+        scripted_reply: None,
         transport: Arc::new(Mutex::new(SidecarTransport {
             child: None,
             line_rx,
@@ -25,6 +41,39 @@ fn client_without_process() -> SidecarClient {
         diagnostic_enabled: false,
         recognition_context: serde_json::json!({}),
         recognition_device: serde_json::json!({}),
+    }
+}
+
+#[test]
+fn live_snapshot_preserves_probe_error_and_never_returns_data_after_failed_release() {
+    for fail_probe in [true, false] {
+        let mut cv = SidecarClient::scripted(|req| match req["cmd"].as_str().unwrap() {
+            "freeze_stream_frame" => Ok(json!({
+                "ok":true, "frameId":1, "width":1920, "height":1080, "streamAlive":true
+            })),
+            "clear_frozen_frame" => Ok(json!({"ok":false})),
+            cmd => panic!("unexpected request {cmd}"),
+        });
+        let original = CvError::TemplateLoad {
+            key: Some("support_scroll_end".into()),
+            path: Some("scroll.png".into()),
+            message: "missing template".into(),
+        };
+        let error = cv
+            .read_live_snapshot(|_| {
+                if fail_probe {
+                    Err(original.clone())
+                } else {
+                    Ok(42)
+                }
+            })
+            .unwrap_err();
+        assert!(!cv.is_healthy());
+        if fail_probe {
+            assert_eq!(error, original);
+        } else {
+            assert_eq!(error, CvError::from("释放助战快照失败"));
+        }
     }
 }
 

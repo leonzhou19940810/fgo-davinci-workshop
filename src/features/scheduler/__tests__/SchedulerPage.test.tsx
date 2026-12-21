@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithTheme } from "../../../test/renderWithTheme";
 import { invoke, listen } from "../../../tauri";
+import type { CnActiveWorkflows } from "../../../types/activeWorkflows";
 import type { Project } from "../../../types/project";
 import type { SchedulerPolicyPatch, SchedulerState } from "../../../types/scheduler";
 import { SchedulerPage } from "../SchedulerPage";
@@ -34,6 +35,7 @@ function makeState(overrides: Partial<SchedulerState> = {}): SchedulerState {
   const now = 1_796_700_000;
   return {
     phase: "stopped",
+    stateRevision: 0,
     activeTaskId: null,
     nextWakeAt: null,
     message: "调度器未启动；配置任务并开启后将按体力与优先级自动值守",
@@ -105,6 +107,11 @@ function makeState(overrides: Partial<SchedulerState> = {}): SchedulerState {
 describe("SchedulerPage", () => {
   let current: SchedulerState;
 
+  function transition(phase: SchedulerState["phase"], message: string) {
+    if (current.phase !== phase) current.stateRevision++;
+    current = { ...current, phase, message };
+  }
+
   beforeEach(() => {
     vi.resetAllMocks();
     current = makeState();
@@ -113,11 +120,11 @@ describe("SchedulerPage", () => {
       if (cmd === "get_cn_scheduler_snapshot") return structuredClone(current);
       if (cmd === "get_cn_activity_quests") return grandQuests;
       if (cmd === "start_cn_scheduler") {
-        current = { ...current, phase: "running", message: "调度器已启动" };
+        transition("running", "调度器已启动");
         return structuredClone(current);
       }
       if (cmd === "stop_cn_scheduler") {
-        current = { ...current, phase: "stopped", message: "已手动停止自动调度" };
+        transition("stopped", "已手动停止自动调度");
         return structuredClone(current);
       }
       if (cmd === "update_cn_scheduler_task") {
@@ -133,7 +140,8 @@ describe("SchedulerPage", () => {
         return structuredClone(current);
       }
       if (cmd === "run_cn_scheduler_task_now") {
-        current = { ...current, phase: "running", activeTaskId: (args as { taskId: string }).taskId, message: "已插队执行" };
+        transition("running", "已插队执行");
+        current.activeTaskId = (args as { taskId: string }).taskId;
         return structuredClone(current);
       }
       if (cmd === "probe_cn_terminal_hud") {
@@ -789,5 +797,24 @@ describe("SchedulerPage", () => {
         }),
       ),
     );
+  });
+
+  it("uses the persisted scheduler revision in the mock dock summary", async () => {
+    const { invokeDevMock } = await import("../../../devMock");
+    const initial = await invokeDevMock<SchedulerState>("get_cn_scheduler_snapshot");
+    expect(initial.stateRevision).toBe(0);
+    const getDock = () => invokeDevMock<CnActiveWorkflows>("get_cn_active_workflows");
+    const sleeping = (await getDock()).scheduler!;
+    expect(sleeping.dockToken).toBe(`Sleeping:${initial.stateRevision}`);
+    const running = await invokeDevMock<SchedulerState>("start_cn_scheduler");
+    expect(running.stateRevision).toBe(initial.stateRevision + 1);
+    const now = await invokeDevMock<SchedulerState>("run_cn_scheduler_task_now", { taskId: "terminal_hud_check" });
+    expect(now.stateRevision).toBe(running.stateRevision);
+    const items = [{ kind: "scheduler", token: sleeping.dockToken }];
+    await invokeDevMock("dismiss_cn_workflow_dock_items", { items });
+    expect((await getDock()).scheduler?.dockToken).toBe(`Running:${now.stateRevision}`);
+    const stopped = await invokeDevMock<SchedulerState>("stop_cn_scheduler");
+    expect(stopped.stateRevision).toBe(now.stateRevision + 1);
+    expect((await getDock()).scheduler).toBeNull();
   });
 });

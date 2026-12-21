@@ -1,4 +1,103 @@
 use super::*;
+use crate::commands::automation::cn_nav::canonical_alnum;
+use crate::screen::OcrFragment;
+
+const SKILL_NOTICE_AREA: NormRect = NormRect {
+    x: 0.14,
+    y: 0.12,
+    w: 0.72,
+    h: 0.78,
+};
+
+#[derive(Debug, PartialEq)]
+enum SkillNotice {
+    Clear,
+    Other,
+    Unverified,
+    Close(Point),
+}
+
+/// A translucent notice does not hide the Attack template. Read the whole
+/// dialog in one pass, keeping faint text for vetoes but never for permission.
+fn cn_skill_notice(fragments: &[OcrFragment]) -> SkillNotice {
+    let mut rows: Vec<_> = fragments.iter().collect();
+    rows.sort_by_key(|f| {
+        (
+            (f.region.y * 25.).round() as i32,
+            (f.region.x * 1000.) as i32,
+        )
+    });
+    let mut dialog = String::new();
+    let mut body = String::new();
+    let mut button = None;
+    let mut extra_label = false;
+    for f in rows {
+        let r = f.region;
+        let (x, y) = (r.x + r.w / 2., r.y + r.h / 2.);
+        if !(0.14..=0.86).contains(&x) || !(0.12..=0.90).contains(&y) {
+            continue;
+        }
+        let text = canonical_alnum(&f.text).to_ascii_uppercase();
+        dialog.push_str(&text);
+        if f.ocr_confidence >= 0.90 {
+            if (0.16..=0.84).contains(&x) && (0.25..=0.66).contains(&y) {
+                body.push_str(&text);
+            }
+            if (0.34..=0.66).contains(&x) && (0.68..=0.89).contains(&y) {
+                if text == "关闭" {
+                    button = Some(Point::new(x, y));
+                } else if !f.text.trim().is_empty() {
+                    extra_label = true;
+                }
+            }
+        }
+    }
+    // A button fragment can sort between two halves of a split warning.
+    let warning = dialog.replace("关闭", "");
+    let veto = [
+        "撤退",
+        "令咒",
+        "圣晶石",
+        "续关",
+        "恢复",
+        "体力",
+        "AP",
+        "放弃",
+        "退出",
+        "确认",
+        "确定",
+        "决定",
+        "取消",
+        "是",
+        "否",
+        "重试",
+        "再试一次",
+        "果实",
+        "苹果",
+        "行动力",
+        "连接",
+        "网络",
+        "通信",
+        "返回",
+        "跳过",
+    ]
+    .iter()
+    .any(|word| warning.contains(word));
+    let unavailable = |s: &str| s.contains("无法使用技能") || s.contains("无法发动技能");
+    if unavailable(&body) {
+        if !veto && !extra_label && dialog.matches("关闭").count() == 1 {
+            if let Some(point) = button {
+                return SkillNotice::Close(point);
+            }
+        }
+        return SkillNotice::Unverified;
+    }
+    if dialog.is_empty() || veto || unavailable(&dialog) || dialog.contains("关闭") {
+        SkillNotice::Other
+    } else {
+        SkillNotice::Clear
+    }
+}
 
 // A fresh editor wave and a normalized legacy empty wave both have turns.
 // Ignore generated IDs and empty card slots, but retain the whole timeline
@@ -155,6 +254,73 @@ impl Runner {
         Ok(false)
     }
 
+    fn read_skill_notice(&mut self) -> AutomationResult<SkillNotice> {
+        let reading = self
+            .observations()
+            .ocr_with_min_score(SKILL_NOTICE_AREA, SUPPORT_MODAL_SAFETY_OCR_MIN_SCORE);
+        let result = self.recoverable_probe(reading)?;
+        self.check_attack_retry_time()?;
+        Ok(match result {
+            Ok(ocr) => cn_skill_notice(&ocr.fragments),
+            Err(_) => SkillNotice::Other,
+        })
+    }
+
+    pub(super) fn try_dismiss_skill_notice(&mut self) -> AutomationResult<bool> {
+        if self.server != Server::Cn || self.is_cancelled() {
+            return Ok(false);
+        }
+        let result = self.dismiss_skill_notice_if_verified();
+        // Live streams share the idle-bounded worker. Release standalone OCR
+        // on every exit, including a failed tap or inconclusive recheck.
+        if self.io.app().is_some() && self.sidecar().is_healthy() {
+            let release = self.release_support_ocr();
+            if result.is_ok() {
+                release?;
+            }
+        }
+        result
+    }
+
+    fn dismiss_skill_notice_if_verified(&mut self) -> AutomationResult<bool> {
+        let point = match self.read_skill_notice()? {
+            SkillNotice::Close(point) => point,
+            SkillNotice::Unverified => {
+                return Err("技能不可用提示未能核实唯一安全关闭按钮，已保留现场".into())
+            }
+            SkillNotice::Clear | SkillNotice::Other => return Ok(false),
+        };
+        // OCR in the click firewall may take long enough for the game to
+        // replace the prompt. The original tap must still land on 关闭.
+        let sent = self.tap_with_attack_deadline(point, |port| {
+            let live =
+                port.ocr_with_min_score(SKILL_NOTICE_AREA, SUPPORT_MODAL_SAFETY_OCR_MIN_SCORE)?;
+            Ok(
+                matches!(cn_skill_notice(&live.fragments), SkillNotice::Close(_))
+                    && live.fragments.iter().any(|f| {
+                        let r = f.region;
+                        canonical_alnum(&f.text) == "关闭"
+                            && (r.x..=r.x + r.w).contains(&point.x)
+                            && (r.y..=r.y + r.h).contains(&point.y)
+                    }),
+            )
+        })?;
+        if !sent {
+            return Err("技能提示在点击前发生变化，已保留现场".into());
+        }
+        for _ in 0..3 {
+            self.clock.sleep(Duration::from_millis(350));
+            if self.is_cancelled() {
+                return Ok(false);
+            }
+            if self.read_skill_notice()? == SkillNotice::Clear && self.opening_actionable(false)? {
+                self.emit("Battle", "技能当前不满足发动条件，已关闭提示并跳过");
+                return Ok(true);
+            }
+        }
+        Err("无法确认技能不可用提示已关闭，已保留现场".into())
+    }
+
     pub(super) fn auto_cast_story_support_only_skills(&mut self) -> AutomationResult<()> {
         self.emit("Battle", "剧情战斗自动施放可用从者技能");
         for slot in 1..=3usize {
@@ -176,37 +342,31 @@ impl Runner {
                 }
                 // If an ally-target modal opened, target self first then fallback slots,
                 // or dismiss cleanly if no valid target accepts the tap.
-                if let Ok(close_btn) = self.sidecar().find_element_by_name(
-                    None,
-                    BATTLE_SCREEN,
-                    SKILL_TARGET_CLOSE_BUTTON_ELEMENT,
-                ) {
-                    if close_btn.found {
-                        let preferred = [slot - 1, 0, 1, 2];
-                        let mut resolved = false;
-                        for idx in preferred {
-                            if !self.tap_at("Battle", SKILL_TARGETS[idx]) {
-                                return Ok(());
-                            }
-                            self.clock.sleep(Duration::from_millis(380));
-                            let still_open = self
-                                .sidecar()
-                                .find_element_by_name(
-                                    None,
-                                    BATTLE_SCREEN,
-                                    SKILL_TARGET_CLOSE_BUTTON_ELEMENT,
-                                )
-                                .is_ok_and(|m| m.found);
-                            if !still_open {
-                                resolved = true;
-                                break;
-                            }
+                if let Some(close_btn) = self.battle_element(SKILL_TARGET_CLOSE_BUTTON_ELEMENT)? {
+                    let preferred = [slot - 1, 0, 1, 2];
+                    let mut resolved = false;
+                    for idx in preferred {
+                        if !self.tap_at("Battle", SKILL_TARGETS[idx]) {
+                            return Ok(());
                         }
-                        if !resolved {
-                            let _ = self.tap_at("Battle", Point::new(close_btn.x, close_btn.y));
-                            self.clock.sleep(Duration::from_millis(350));
+                        self.clock.sleep(Duration::from_millis(380));
+                        let still_open = self
+                            .battle_element(SKILL_TARGET_CLOSE_BUTTON_ELEMENT)?
+                            .is_some();
+                        if !still_open {
+                            resolved = true;
+                            break;
                         }
                     }
+                    if !resolved {
+                        if !self.tap_at("Battle", Point::new(close_btn.x, close_btn.y)) {
+                            return Ok(());
+                        }
+                        self.clock.sleep(Duration::from_millis(350));
+                    }
+                }
+                if self.try_dismiss_skill_notice()? {
+                    continue;
                 }
                 // Wait briefly for skill animation to finish and Attack button to return.
                 let wait_start = self.clock.now();
@@ -215,26 +375,23 @@ impl Runner {
                     if self.is_cancelled() {
                         return Ok(());
                     }
-                    let attack_back = self
-                        .sidecar()
-                        .find_element_by_name(None, BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT)
-                        .is_ok_and(|m| m.found);
+                    let attack_back = self.battle_element(ATTACK_BUTTON_ELEMENT)?.is_some();
                     if attack_back {
                         break;
                     }
-                    if let Ok(close_btn) = self.sidecar().find_element_by_name(
-                        None,
-                        BATTLE_SCREEN,
-                        SKILL_TARGET_CLOSE_BUTTON_ELEMENT,
-                    ) {
-                        if close_btn.found {
-                            let _ = self.tap_at("Battle", Point::new(close_btn.x, close_btn.y));
-                            self.clock.sleep(Duration::from_millis(350));
-                            continue;
+                    if let Some(close_btn) =
+                        self.battle_element(SKILL_TARGET_CLOSE_BUTTON_ELEMENT)?
+                    {
+                        if !self.tap_at("Battle", Point::new(close_btn.x, close_btn.y)) {
+                            return Ok(());
                         }
+                        self.clock.sleep(Duration::from_millis(350));
+                        continue;
                     }
                     if self.clock.elapsed(last_skip) >= Duration::from_millis(900) {
-                        let _ = self.tap_skip_animation_button("自动技能动画跳过");
+                        if !self.tap_skip_animation_button("自动技能动画跳过") {
+                            return Ok(());
+                        }
                         last_skip = self.clock.now();
                     }
                     self.clock.sleep(Duration::from_millis(250));
@@ -266,52 +423,39 @@ impl Runner {
                 return Ok(());
             }
             let mut cast_triggered = false;
-            if let Ok(close_btn) = self.sidecar().find_element_by_name(
-                None,
-                BATTLE_SCREEN,
-                SKILL_TARGET_CLOSE_BUTTON_ELEMENT,
-            ) {
-                if close_btn.found {
-                    cast_triggered = true;
-                    let mut resolved = false;
-                    for idx in 0..3 {
-                        if !self.tap_at("Battle", SKILL_TARGETS[idx]) {
-                            return Ok(());
-                        }
-                        self.clock.sleep(Duration::from_millis(380));
-                        let still_open = self
-                            .sidecar()
-                            .find_element_by_name(
-                                None,
-                                BATTLE_SCREEN,
-                                SKILL_TARGET_CLOSE_BUTTON_ELEMENT,
-                            )
-                            .is_ok_and(|m| m.found);
-                        if !still_open {
-                            resolved = true;
-                            break;
-                        }
+            if let Some(close_btn) = self.battle_element(SKILL_TARGET_CLOSE_BUTTON_ELEMENT)? {
+                cast_triggered = true;
+                let mut resolved = false;
+                for idx in 0..3 {
+                    if !self.tap_at("Battle", SKILL_TARGETS[idx]) {
+                        return Ok(());
                     }
-                    if !resolved {
-                        let _ = self.tap_at("Battle", Point::new(close_btn.x, close_btn.y));
-                        self.clock.sleep(Duration::from_millis(350));
+                    self.clock.sleep(Duration::from_millis(380));
+                    let still_open = self
+                        .battle_element(SKILL_TARGET_CLOSE_BUTTON_ELEMENT)?
+                        .is_some();
+                    if !still_open {
+                        resolved = true;
+                        break;
                     }
                 }
-            }
-            if let Ok(oc_close) = self.sidecar().find_element_by_name(
-                None,
-                BATTLE_SCREEN,
-                ORDER_CHANGE_CLOSE_BUTTON_ELEMENT,
-            ) {
-                if oc_close.found {
-                    let _ = self.tap_at("Battle", Point::new(oc_close.x, oc_close.y));
+                if !resolved {
+                    if !self.tap_at("Battle", Point::new(close_btn.x, close_btn.y)) {
+                        return Ok(());
+                    }
                     self.clock.sleep(Duration::from_millis(350));
                 }
             }
-            let attack_still_visible = self
-                .sidecar()
-                .find_element_by_name(None, BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT)
-                .is_ok_and(|m| m.found);
+            if self.try_dismiss_skill_notice()? {
+                continue;
+            }
+            if let Some(oc_close) = self.battle_element(ORDER_CHANGE_CLOSE_BUTTON_ELEMENT)? {
+                if !self.tap_at("Battle", Point::new(oc_close.x, oc_close.y)) {
+                    return Ok(());
+                }
+                self.clock.sleep(Duration::from_millis(350));
+            }
+            let attack_still_visible = self.battle_element(ATTACK_BUTTON_ELEMENT)?.is_some();
             if !attack_still_visible {
                 cast_triggered = true;
             }
@@ -322,22 +466,22 @@ impl Runner {
                     if self.is_cancelled() {
                         return Ok(());
                     }
-                    if self
-                        .sidecar()
-                        .find_element_by_name(None, BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT)
-                        .is_ok_and(|m| m.found)
-                    {
+                    if self.battle_element(ATTACK_BUTTON_ELEMENT)?.is_some() {
                         break;
                     }
                     if self.clock.elapsed(last_skip) >= Duration::from_millis(900) {
-                        let _ = self.tap_skip_animation_button("自动御主技能动画跳过");
+                        if !self.tap_skip_animation_button("自动御主技能动画跳过") {
+                            return Ok(());
+                        }
                         last_skip = self.clock.now();
                     }
                     self.clock.sleep(Duration::from_millis(250));
                 }
             } else {
                 // Skill was on cooldown or absent; close the Master Skill drawer cleanly.
-                let _ = self.tap_at("Battle", EQUIPMENT_BUTTON);
+                if !self.tap_at("Battle", EQUIPMENT_BUTTON) {
+                    return Ok(());
+                }
                 self.clock.sleep(Duration::from_millis(350));
             }
         }
@@ -641,5 +785,159 @@ impl Runner {
         let _ = self.tap_at("StoryClear", point);
         self.clock.sleep(ACTION_DELAY);
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod skill_notice_tests {
+    use super::*;
+
+    fn fragment(text: &str, x: f64, y: f64) -> OcrFragment {
+        OcrFragment {
+            text: text.into(),
+            ocr_confidence: 0.98,
+            region: NormRect {
+                x: x - 0.04,
+                y: y - 0.02,
+                w: 0.08,
+                h: 0.04,
+            },
+        }
+    }
+
+    fn body() -> OcrFragment {
+        fragment("由于能量不足，无法使用技能", 0.5, 0.45)
+    }
+
+    fn close() -> OcrFragment {
+        fragment("关闭", 0.51, 0.78)
+    }
+
+    #[test]
+    fn cn_resource_notices_require_body_and_one_centered_close() {
+        for text in [
+            "由于能量不足，无法使用技能",
+            "由于暴击星不足，无法使用技能",
+            "由于NP不足，无法使用技能",
+            "由于HP不足，无法发动技能",
+            "無 法　使 用 技 能。",
+        ] {
+            assert_eq!(
+                cn_skill_notice(&[fragment(text, 0.5, 0.4), close()]),
+                SkillNotice::Close(Point::new(0.51, 0.78)),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            cn_skill_notice(&[
+                fragment("发动技能", 0.55, 0.4),
+                close(),
+                fragment("无法", 0.41, 0.4)
+            ]),
+            SkillNotice::Close(Point::new(0.51, 0.78))
+        );
+    }
+
+    #[test]
+    fn real_split_energy_notice_requires_close_as_the_only_confident_label() {
+        let mut rows = vec![
+            fragment("由于能量不足，", 0.50, 0.38),
+            fragment("无法使用技能", 0.50, 0.46),
+            fragment("关闭", 0.50, 0.782),
+        ];
+        for row in &mut rows {
+            row.ocr_confidence = 0.9998;
+        }
+        assert_eq!(
+            cn_skill_notice(&rows),
+            SkillNotice::Close(Point::new(0.50, 0.782))
+        );
+        let mut extra = fragment("继续", 0.63, 0.78);
+        extra.ocr_confidence = 0.90;
+        rows.push(extra);
+        assert_eq!(cn_skill_notice(&rows), SkillNotice::Unverified);
+        rows.reverse();
+        assert_eq!(cn_skill_notice(&rows), SkillNotice::Unverified);
+        rows[0].ocr_confidence = 0.70;
+        assert!(matches!(cn_skill_notice(&rows), SkillNotice::Close(_)));
+    }
+
+    #[test]
+    fn danger_anywhere_in_the_dialog_vetoes_even_faint_or_split_text() {
+        for word in [
+            "撤退",
+            "令咒",
+            "圣晶石",
+            "续关",
+            "恢复",
+            "体力",
+            "AP",
+            "ａ　ｐ",
+            "放弃",
+            "退出",
+            "确认",
+            "确定",
+            "决定",
+            "取消",
+            "是",
+            "否",
+            "重试",
+            "再试一次",
+            "果实",
+            "苹果",
+            "行动力",
+            "连接",
+            "网络",
+            "通信",
+            "返回",
+            "跳过",
+        ] {
+            let mut veto = fragment(word, 0.82, 0.16);
+            veto.ocr_confidence = 0.35;
+            assert_eq!(
+                cn_skill_notice(&[body(), close(), veto]),
+                SkillNotice::Unverified,
+                "{word}"
+            );
+        }
+        for pair in [["取消", "确定"], ["圣晶", "石"], ["恢", "复AP"]] {
+            assert_eq!(
+                cn_skill_notice(&[
+                    body(),
+                    close(),
+                    fragment(pair[1], 0.7, 0.78),
+                    fragment(pair[0], 0.3, 0.78)
+                ]),
+                SkillNotice::Unverified
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_buttons_or_wrong_body_never_authorize_input() {
+        let mut faint = close();
+        faint.ocr_confidence = 0.62;
+        let mut weak_body = body();
+        weak_body.ocr_confidence = 0.65;
+        for rows in [
+            vec![],
+            vec![body()],
+            vec![close()],
+            vec![weak_body, close()],
+            vec![body(), close(), close()],
+            vec![body(), close(), faint.clone()],
+            vec![body(), faint],
+            vec![body(), fragment("关闭", 0.27, 0.78)],
+            vec![body(), fragment("关闭", 0.5, 0.62)],
+            vec![body(), fragment("关闭窗口", 0.5, 0.78)],
+            vec![fragment("无法使用技能", 0.5, 0.19), close()],
+            vec![fragment("无法使用技能", 0.15, 0.45), close()],
+            vec![fragment("无法使用宝具", 0.5, 0.45), close()],
+        ] {
+            assert!(
+                !matches!(cn_skill_notice(&rows), SkillNotice::Close(_)),
+                "{rows:?}"
+            );
+        }
     }
 }

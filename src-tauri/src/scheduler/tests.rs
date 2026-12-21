@@ -1814,3 +1814,57 @@ fn raid_depletion_pauses_only_the_bound_p20_and_ocr_failures_remain_retryable() 
     assert!(state.tasks[0].enabled);
     assert_eq!(state.consecutive_global_failures, 1);
 }
+
+#[test]
+fn dock_token_survives_repeated_loads_but_changes_on_the_next_interruption() {
+    for phase in [SchedulerPhase::Running, SchedulerPhase::Sleeping] {
+        let mut state: SchedulerState = serde_json::from_value(serde_json::json!({
+            "phase": phase
+        }))
+        .unwrap();
+        assert_eq!(state.state_revision, 0);
+        assert!(mark_interrupted_on_load(&mut state));
+        let first = state.dock_summary().unwrap();
+        assert_eq!(state.state_revision, 1);
+        assert_eq!(
+            serde_json::to_value(&first).unwrap()["dockToken"],
+            first.dock_token
+        );
+        for _ in 0..3 {
+            state = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            assert!(!mark_interrupted_on_load(&mut state));
+            assert_eq!(state.dock_summary().unwrap(), first);
+        }
+        state.set_phase(SchedulerPhase::Stopped);
+        assert!(state.dock_summary().is_none());
+        state.set_phase(SchedulerPhase::Running);
+        assert!(mark_interrupted_on_load(&mut state));
+        let next = state.dock_summary().unwrap();
+        assert_eq!(next.message, first.message);
+        assert_ne!(next.dock_token, first.dock_token);
+        assert_eq!(state.state_revision, 4);
+    }
+}
+
+#[test]
+fn repeated_safety_breaks_have_distinct_tokens_even_for_the_same_reason() {
+    let mut state = SchedulerState::default();
+    let mut trip = || {
+        state.set_phase(SchedulerPhase::Running);
+        apply_task_outcome(
+            &mut state,
+            "natural_ap_farm",
+            TaskOutcome::FatalSafetyPause {
+                reason: "需要核对".into(),
+            },
+            100,
+        );
+        assert_eq!(state.phase, SchedulerPhase::CircuitBroken);
+        assert!(!mark_interrupted_on_load(&mut state));
+        state.dock_summary().unwrap()
+    };
+    let first = trip();
+    let second = trip();
+    assert_eq!(first.message, second.message);
+    assert_ne!(first.dock_token, second.dock_token);
+}

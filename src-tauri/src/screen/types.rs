@@ -25,6 +25,8 @@ pub struct QuestItems {
     pub teapot: TeapotState,
     pub storm_pod: TeapotState,
     #[serde(default)]
+    pub teapot_icon_visible: bool,
+    #[serde(default)]
     pub storm_pod_icon_visible: bool,
 }
 

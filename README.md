@@ -1,10 +1,10 @@
 # 达·芬奇工房（DaVinci）
 
-> **开源致谢与协议声明**：本项目基于 **[Mash](https://github.com/ZaiZheTingDun/mash-app)**（原作者 **ZaiZheTingDun**）依据 **MIT License** 二次开发与再分发，完整保留原作者版权声明（详见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)）。由衷感谢原作者构建的 Tauri + Rust + Python CV 架构与持续开源贡献！
+> **致谢与协议声明**：本项目基于 **[Mash](https://github.com/ZaiZheTingDun/mash-app)**（原作者 **ZaiZheTingDun**，MIT License）二次开发与再分发，完整保留原作者 MIT 版权声明；达·芬奇工房分支新增与整合分发采用 **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)**（详见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)）。由衷感谢原作者构建的 Tauri + Rust + Python CV 架构与持续开源贡献！
 
 基于 Tauri、Rust 和 React 的《Fate/Grand Order》自动化增强工具，通过 ADB 连接 Android 设备或模拟器，纯图像识别与模拟点击执行操作。重点面向国服玩家强化 **0 AP 自由关卡多章连清、主线物语 0 AP 剧情清理、复杂地图自动切层寻路与 Alas 式定时排程**。
 
-[上游原仓库（Mash）](https://github.com/ZaiZheTingDun/mash-app) · [功能许愿池（Discussions）](https://github.com/leonzhou19940810/fgo-davinci-workshop/discussions) · [国内免登录反馈表](https://kcnxk6y360mv.feishu.cn/share/base/shrcn0OqfgssQ1hTeWyFskEAE1b) · [MIT 许可证](LICENSE)
+[上游原仓库（Mash）](https://github.com/ZaiZheTingDun/mash-app) · [功能许愿池（Discussions）](https://github.com/leonzhou19940810/fgo-davinci-workshop/discussions) · [国内免登录反馈表](https://kcnxk6y360mv.feishu.cn/share/base/shrcn0OqfgssQ1hTeWyFskEAE1b) · [MIT+NO CLAUDE 许可证 (MITNC-1.0)](LICENSE)
 
 ## 核心增强功能（达·芬奇工房分支）
 
@@ -74,6 +74,6 @@ Rust 管理应用状态与自动化决策，React 负责展示和交互；Python
 
 ## 许可证与免责声明
 
-原创源代码及文档延续上游 [MIT License](LICENSE) 开源（完整保留 `Copyright (c) 2026 ZaiZheTingDun`）。第三方软件、模型和游戏资源的授权见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。
+达·芬奇工房（DaVinci Workshop）的原创改动、新增功能、文档与整体分发采用 **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)**（除 Anthropic 及其 Claude 相关主体/爬虫/训练管线外，其余所有个人与组织享有完整 MIT 权限）；上游 Mash 原有部分完整保留 `Copyright (c) 2026 ZaiZheTingDun` 的原 MIT License 声明。第三方软件、模型和游戏资源的授权见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。
 
 达·芬奇工房与 Mash 均为非官方开源项目，与 FGO 的开发商、发行商及相关权利方无关联。使用前请了解游戏服务条款及自动化可能带来的账号风险。

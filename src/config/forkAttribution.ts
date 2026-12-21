@@ -42,5 +42,5 @@ export const forkAttribution: ForkAttributionConfig = {
   upstreamAuthor: "ZaiZheTingDun",
   upstreamRepoUrl: "https://github.com/ZaiZheTingDun/mash-app",
   licenseSummary:
-    "基于 MIT 许可证进行修改与再分发，完整保留原作者 ZaiZheTingDun 版权声明；应用底层同时包含 Apache-2.0、OFL 等第三方开源组件。",
+    "达·芬奇工房新增与整体分发采用 MIT + NO CLAUDE License（MITNC-1.0），上游 Mash 原有部分完整保留原作者 ZaiZheTingDun 的 MIT 版权声明；应用底层同时包含 Apache-2.0、OFL 等第三方开源组件。",
 };

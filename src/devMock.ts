@@ -208,6 +208,7 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "stop_cn_chapter_clear_workflow":
     case "get_pending_bond_route":
     case "get_cn_active_workflows":
+    case "dismiss_cn_workflow_dock_items":
     case "get_webhook_url":
     case "set_webhook_url":
     case "test_webhook_notification":

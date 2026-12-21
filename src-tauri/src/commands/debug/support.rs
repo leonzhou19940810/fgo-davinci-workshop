@@ -1,8 +1,9 @@
 //! Support-list OCR and craft-essence verification debug command.
 
-use crate::sync_util::MutexExt;
 use super::*;
 use crate::commands::catalog::ce_card_path;
+use crate::sync_util::MutexExt;
+use std::path::Path;
 
 /// Per-row CE verification info computed by `debug_find_supports` when a
 /// `craft_essence_id` is supplied. Surfaces both the search region (so
@@ -90,8 +91,37 @@ fn ce_search_region(row: &SupportRowMatch) -> Option<NormRect> {
     row.score_anchor.map(runner::ce_search_region)
 }
 
-fn grand_ce_search_region(row: &SupportRowMatch, slot: usize) -> Option<NormRect> {
-    runner::grand_ce_search_region(row, slot)
+fn inspect_grand_ces(
+    templates: &[Option<PathBuf>; 3],
+    regions: [Option<NormRect>; 3],
+    grand_craft_essence_mlb_required: Option<[bool; 3]>,
+    mut verify: impl FnMut(usize, NormRect, &Path, bool) -> DebugSupportCeInfo,
+) -> Vec<DebugSupportCeInfo> {
+    let flags = grand_craft_essence_mlb_required.unwrap_or([true; 3]);
+    let mut check = |index: usize, region_index: usize| {
+        let path = templates[index].as_deref()?;
+        let region = regions[region_index]?;
+        let mlb_required = runner::grand_ce_mlb_required(flags, index);
+        Some(verify(index, region, path, mlb_required))
+    };
+    let failed = |info: &Option<DebugSupportCeInfo>| info.as_ref().is_some_and(|ce| !ce.passed);
+
+    // Keep all configured diagnostics in slot order, even on a failed row.
+    let bond = check(1, 1);
+    let mut first = check(0, 0);
+    let mut third = check(2, 2);
+    let identical = templates[0] == templates[2] && flags[0] == flags[2];
+    if !failed(&bond) && !identical && (failed(&first) || failed(&third)) {
+        let swapped_first = check(0, 2);
+        if !failed(&swapped_first) {
+            let swapped_third = check(2, 0);
+            if !failed(&swapped_third) {
+                first = swapped_first;
+                third = swapped_third;
+            }
+        }
+    }
+    [first, bond, third].into_iter().flatten().collect()
 }
 
 /// Run the OCR-based support-row detector against the most recent debug
@@ -296,23 +326,16 @@ pub fn debug_find_supports(
             }
             _ => None,
         };
-        let mut grand_ces = Vec::new();
-        for (index, template_path) in grand_ce_template_paths.iter().enumerate() {
-            let Some(template_path) = template_path.as_deref() else {
-                continue;
-            };
-            let Some(region) = grand_ce_search_region(&row, index) else {
-                continue;
-            };
+        let verify_grand_ce = |index: usize, region, template_path: &Path, mlb_required| {
             let template_path_str = Some(template_path.to_string_lossy().to_string());
-            let info = if template_path.is_file() {
+            if template_path.is_file() {
                 match client.verify_support_ce(
                     Some(&image_path),
                     region,
                     template_path,
                     support_ce_threshold,
                     SupportCeVerificationOptions {
-                        mlb_required: grand_craft_essence_mlb_required.unwrap_or([true; 3])[index],
+                        mlb_required,
                         grand_bond_ce_mode: if index == 1 {
                             Some(
                                 grand_bond_ce_mode
@@ -383,9 +406,14 @@ pub fn debug_find_supports(
                     template_path: template_path_str,
                     error: Some("礼装模板不存在".into()),
                 }
-            };
-            grand_ces.push(info);
-        }
+            }
+        };
+        let grand_ces = inspect_grand_ces(
+            &grand_ce_template_paths,
+            [0, 1, 2].map(|index| runner::grand_ce_search_region(&row, index)),
+            grand_craft_essence_mlb_required,
+            verify_grand_ce,
+        );
         let score_filter_reason = score_filter_configured
             .then(|| {
                 runner::support_score_filter_mismatch(
@@ -415,4 +443,114 @@ pub fn debug_find_supports(
             grand_star_map_score_min: support_grand_star_map_score_min,
         },
     })
+}
+
+#[cfg(test)]
+mod grand_ce_tests {
+    use super::*;
+
+    fn inspect(
+        slots: [Option<&str>; 3],
+        flags: Option<[bool; 3]>,
+        frame: [&str; 3],
+        calls: &mut Vec<(usize, usize, bool)>,
+    ) -> Vec<DebugSupportCeInfo> {
+        let regions = [0, 1, 2].map(|i| runner::grand_ce_search_region_from_third_center(0.6, i));
+        inspect_grand_ces(
+            &slots.map(|slot| slot.map(PathBuf::from)),
+            regions,
+            flags,
+            |slot, region, path, mlb_required| {
+                let index = regions
+                    .iter()
+                    .position(|r| r.unwrap().y == region.y)
+                    .unwrap();
+                calls.push((slot, index, mlb_required));
+                let passed = path == Path::new(frame[index]);
+                DebugSupportCeInfo {
+                    region,
+                    score: if passed { 1.0 } else { 0.0 },
+                    passed,
+                    artwork_checks: vec![],
+                    icon_checks: vec![],
+                    threshold: 0.7,
+                    template_path: Some(path.display().to_string()),
+                    error: None,
+                }
+            },
+        )
+    }
+
+    #[test]
+    fn direct_hit_skips_swap_and_legacy_flags_never_require_bond_mlb() {
+        let mut calls = vec![];
+        let infos = inspect(
+            [Some("A"), Some("Bond"), Some("B")],
+            None,
+            ["A", "Bond", "B"],
+            &mut calls,
+        );
+        assert!(infos.iter().all(|info| info.passed));
+        assert_eq!(calls, [(1, 1, false), (0, 0, true), (2, 2, true)]);
+    }
+
+    #[test]
+    fn swapped_results_keep_slot_order_and_report_the_matching_regions() {
+        let mut calls = vec![];
+        let slots = [Some("A"), Some("Bond"), Some("B")];
+        let infos = inspect(
+            slots,
+            Some([true, true, false]),
+            ["B", "Bond", "A"],
+            &mut calls,
+        );
+        assert_eq!(infos.len(), 3);
+        for (slot, info) in infos.iter().enumerate() {
+            assert_eq!(info.template_path.as_deref(), slots[slot]);
+            assert!(info.passed);
+            let region = runner::grand_ce_search_region_from_third_center(0.6, 2 - slot).unwrap();
+            assert_eq!(info.region.y, region.y);
+        }
+        assert!(calls.ends_with(&[(0, 2, true), (2, 0, false)]));
+    }
+
+    #[test]
+    fn single_outer_slot_reports_only_the_actual_match() {
+        for slot in [0, 2] {
+            let mut slots = [None; 3];
+            slots[slot] = Some("A");
+            let mut frame = [""; 3];
+            frame[2 - slot] = "A";
+            let infos = inspect(slots, None, frame, &mut vec![]);
+            assert_eq!(infos.len(), 1);
+            assert!(infos[0].passed);
+            let region = runner::grand_ce_search_region_from_third_center(0.6, 2 - slot).unwrap();
+            assert_eq!(infos[0].region.y, region.y);
+        }
+    }
+
+    #[test]
+    fn failed_pair_retains_direct_diagnostics_and_bond_failure_skips_swaps() {
+        let mut calls = vec![];
+        let infos = inspect(
+            [Some("A"), None, Some("B")],
+            None,
+            ["C", "", "A"],
+            &mut calls,
+        );
+        assert_eq!(infos.len(), 2);
+        assert!(infos.iter().all(|info| !info.passed));
+        assert!(infos[0].region.y < infos[1].region.y);
+
+        calls.clear();
+        let infos = inspect(
+            [Some("A"), Some("Bond"), Some("B")],
+            None,
+            ["B", "C", "A"],
+            &mut calls,
+        );
+        assert_eq!(infos.len(), 3);
+        assert!(!infos[1].passed);
+        assert_eq!(calls, [(1, 1, false), (0, 0, true), (2, 2, true)]);
+    }
 }

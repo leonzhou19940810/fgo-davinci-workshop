@@ -220,8 +220,8 @@ export function DebugSupportControls({
           <Select.Trigger aria-label="Debug 冠位第二礼装牵绊形态" />
           <Select.Content>
             <Select.Item value="any">任意</Select.Item>
-            <Select.Item value="bond">原始</Select.Item>
-            <Select.Item value="bondNp">连接</Select.Item>
+            <Select.Item value="bond">通常效果</Select.Item>
+            <Select.Item value="bondNp">自充 50%</Select.Item>
           </Select.Content>
         </Select.Root>
       </Flex>

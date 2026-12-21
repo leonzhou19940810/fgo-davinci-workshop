@@ -458,6 +458,65 @@ fn capture_adb_frame(
     write_adb_frame(frame, &device.screenshot_png()?)
 }
 
+// Call only after the input has been submitted. The frame last read by OCR
+// may be several frames behind the decoder head when the tap reaches the game.
+fn refresh_after_input_with<C>(
+    cv: &mut C,
+    snapshot_head: impl FnOnce(&mut C) -> Option<u64>,
+    wait: impl FnOnce() -> Result<(), String>,
+    save_newer: impl FnOnce(&mut C) -> Option<u64>,
+    capture_adb: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let baseline = snapshot_head(cv);
+    wait()?;
+    if let Some(after) = baseline {
+        if save_newer(cv).is_some_and(|id| id > after) {
+            return Ok(());
+        }
+    }
+    capture_adb()
+}
+
+pub(super) fn refresh_after_input(
+    cv: &mut SidecarClient,
+    device: &adb::Adb,
+    frame: &Path,
+    cancel: &OperationCancellation,
+    delay: Duration,
+) -> Result<(), String> {
+    cancel.check()?;
+    refresh_after_input_with(
+        cv,
+        |cv| {
+            // A zero-wait freeze samples the live head and sets last_frame_id
+            // for the next get_frame(afterFrameId). Release it before waiting.
+            if cv.stream_matches_device(device.serial(), device.display_id())
+                && matches!(
+                    cv.freeze_stream_frame(None, 0., false),
+                    Ok(StreamFrameSaveOutcome::Saved { .. })
+                )
+            {
+                cv.read_frozen(|cv| cv.stream_frame_id())
+            } else {
+                None
+            }
+        },
+        || {
+            cancel.wait(delay);
+            cancel.check()
+        },
+        |cv| match cv.save_stream_frame_png_checked(frame, FRESH_STREAM_CAPTURE_WAIT_SECS, true) {
+            Ok(StreamFrameSaveOutcome::Saved { .. }) => cv.stream_frame_id(),
+            _ => None,
+        },
+        || capture_adb_frame(device, frame, cancel).map(|_| ()),
+    )?;
+    if !cv.is_healthy() {
+        return Err("返回终端时画面连接中断".into());
+    }
+    Ok(())
+}
+
 /// Recheck a glyph lost in the encoded stream on the original display PNG.
 /// Display lookup and screencap share the caller's remaining observation time.
 pub(crate) fn capture_original_frame_until(
@@ -816,6 +875,44 @@ mod tests {
     use super::*;
     use crate::screen::SidecarRecoveryBudget;
     use proptest::prelude::*;
+
+    #[test]
+    fn post_tap_refresh_rejects_a_stalled_frame_decoded_during_ocr() {
+        use std::cell::Cell;
+        for (next, needs_adb) in [(2, true), (3, false)] {
+            let head = Cell::new(1);
+            let mut observed = head.get();
+            head.set(2); // Frame 2 arrives during OCR, before touch submission.
+            let head_at_tap = head.get();
+            assert_eq!((observed, head_at_tap), (1, 2));
+            let wait_started = Cell::new(false);
+            let adb = Cell::new(false);
+            refresh_after_input_with(
+                &mut observed,
+                |last| {
+                    assert!(!wait_started.get());
+                    *last = head.get();
+                    Some(*last)
+                },
+                || {
+                    wait_started.set(true);
+                    head.set(next);
+                    Ok(())
+                },
+                |last| {
+                    assert!(wait_started.get());
+                    assert_eq!(*last, head_at_tap);
+                    Some(head.get()) // Even a stale "success" must fall back.
+                },
+                || {
+                    adb.set(true);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(adb.get(), needs_adb);
+        }
+    }
 
     fn frag(text: &str, x: f64, y: f64) -> OcrFragment {
         OcrFragment {

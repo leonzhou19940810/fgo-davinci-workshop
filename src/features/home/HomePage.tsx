@@ -496,6 +496,7 @@ function useWorkshopProgress(cn: boolean) {
     const subscriptions = [
       listen("cn-chapter-clear-workflow", refresh),
       listen("cn-scheduler-updated", refreshWorkflows),
+      listen("cn-workflow-dock-updated", refreshWorkflows),
       listen("profile-changed", reset),
     ];
     return () => {
@@ -544,12 +545,12 @@ function WorkshopCompanion({ workflows, battle, connected, hasTeam }: {
   const { chapterClear: chapter, scheduler, ember, bond, maintenance } = workflows ?? {};
   const chapterClear = chapter?.stage === "completed" || chapter?.stage === "stopped" ? null : chapter;
   const phases = Object.values(states);
-  const waiting = phases.includes("paused") || battle?.phase === "paused" || chapterClear?.awaitingManualConfirmation
+  const waiting = chapter?.bondRotation?.needsVerification || phases.includes("paused") || battle?.phase === "paused" || chapterClear?.awaitingManualConfirmation
     || chapterClear?.stage === "paused" || chapterClear?.stage === "interrupted"
     || scheduler?.phase === "paused" || scheduler?.phase === "circuitBroken"
     || ember?.stage.startsWith("awaiting") || ember?.stage === "interrupted"
     || bond?.phase === "awaitingApproval" || bond?.phase === "submitted" || bond?.phase === "opened"
-    || maintenance?.canRetry || maintenance?.phase === "paused" || maintenance?.phase === "restockPending";
+    || maintenance?.canRetry || maintenance?.needsVerification || maintenance?.phase === "paused" || maintenance?.phase === "restockPending";
   const running = isBattleRunActive(battle) || phases.some(s => s === "starting" || s === "running" || s === "stopping")
     || !!chapterClear
     || scheduler?.phase === "running" || scheduler?.phase === "sleeping"

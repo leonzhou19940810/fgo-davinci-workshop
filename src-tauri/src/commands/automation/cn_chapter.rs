@@ -5,6 +5,7 @@ use std::sync::{atomic::AtomicBool, Arc};
 mod readings;
 mod routing;
 mod runtime;
+mod terminal_return;
 #[cfg(test)]
 mod tests;
 
@@ -12,7 +13,7 @@ use runtime::{
     chapter_quest, chapter_quest_typed, locate_story_chapter_quest, open_main_interlude_story_list,
 };
 pub(super) use runtime::{enter_probed_card, LocatedCard};
-pub(crate) use runtime::return_story_to_terminal;
+pub(crate) use terminal_return::return_to_terminal;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NavError {

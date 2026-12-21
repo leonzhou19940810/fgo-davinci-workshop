@@ -379,6 +379,8 @@ pub(super) struct Desktop {
 pub(super) enum RunnerIo {
     Device(Box<Desktop>),
     #[cfg(test)]
+    Scripted(Box<SidecarClient>),
+    #[cfg(test)]
     Offline(Box<dyn ObservationPort>),
 }
 
@@ -387,7 +389,7 @@ impl RunnerIo {
         match self {
             Self::Device(host) => Some(host),
             #[cfg(test)]
-            Self::Offline(_) => None,
+            Self::Offline(_) | Self::Scripted(_) => None,
         }
     }
 
@@ -395,7 +397,7 @@ impl RunnerIo {
         match self {
             Self::Device(host) => Some(&host.app),
             #[cfg(test)]
-            Self::Offline(_) => None,
+            Self::Offline(_) | Self::Scripted(_) => None,
         }
     }
 
@@ -403,7 +405,19 @@ impl RunnerIo {
         match self {
             Self::Device(host) => host.cv.as_mut().expect("runner sidecar missing"),
             #[cfg(test)]
+            Self::Scripted(cv) => cv.as_mut(),
+            #[cfg(test)]
             Self::Offline(port) => port.as_mut(),
+        }
+    }
+
+    fn client(&mut self) -> Option<&mut SidecarClient> {
+        match self {
+            Self::Device(host) => host.cv.as_mut(),
+            #[cfg(test)]
+            Self::Scripted(cv) => Some(cv),
+            #[cfg(test)]
+            Self::Offline(_) => None,
         }
     }
 }
@@ -418,9 +432,19 @@ impl Runner {
     }
 
     pub(crate) fn sidecar(&mut self) -> &mut SidecarClient {
-        self.io
-            .desktop()
-            .and_then(|host| host.cv.as_mut())
-            .expect("desktop-only CV operation")
+        self.io.client().expect("desktop-only CV operation")
+    }
+
+    /// Only a healthy client can turn a transient observation failure into a
+    /// miss. Keep the original error (including template metadata) on failure.
+    pub(super) fn recoverable_probe<T>(
+        &mut self,
+        reading: Reading<T>,
+    ) -> AutomationResult<AutomationResult<T>> {
+        let result = reading.recoverable()?;
+        if self.io.client().is_some_and(|cv| !cv.is_healthy()) {
+            return Err(result.err().unwrap_or_else(|| "识别进程已不可用".into()));
+        }
+        Ok(result)
     }
 }

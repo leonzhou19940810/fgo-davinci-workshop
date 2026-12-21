@@ -9,7 +9,7 @@ use crate::sync_util::MutexExt;
 use super::engine::{
     apply_task_outcome, compute_safe_cycle_runs, hud_is_fresh, next_cn_daily_reset,
     next_cn_midnight_reset, pick_next_decision, projected_ap, recovers_activity, sync_waiting_task_messages,
-    evaluate_task_readiness, SchedulerDecision, TaskOutcome, TaskReadiness,
+    SchedulerDecision, TaskOutcome,
 };
 use super::model::{
     BattleRoute, ScheduledTaskEntry, ScheduledTaskKind, SchedulerPhase, SchedulerState, TaskStatus,
@@ -520,15 +520,144 @@ async fn execute_battle_runs(
     )
     .await?;
 
-    wait_for_scheduled_battle(app, start, route_token, cancel)
+    let completed = wait_for_scheduled_battle(app, start, route_token, cancel)
         .await
-        .map(|completed| BattleResult {
-            completed,
-            ap_cost,
-            pods_per_run,
-        })
-        .map_err(|reason| activity_stop(quest_id, reason))
+        .map_err(|reason| activity_stop(quest_id, reason))?;
+    Ok(BattleResult {
+        completed,
+        ap_cost,
+        pods_per_run,
+    })
 }
+
+struct TaskSettlement {
+    outcome: TaskOutcome,
+    updated_hud: Option<TerminalHudSnapshot>,
+    return_to_terminal: bool,
+}
+
+impl TaskSettlement {
+    fn new(
+        kind: ScheduledTaskKind,
+        outcome: TaskOutcome,
+        updated_hud: Option<TerminalHudSnapshot>,
+    ) -> Self {
+        let return_to_terminal = matches!(
+            kind,
+            ScheduledTaskKind::StormPodClear | ScheduledTaskKind::NaturalApFarm
+        ) && matches!(outcome, TaskOutcome::Succeeded { .. });
+        Self {
+            outcome,
+            updated_hud,
+            return_to_terminal,
+        }
+    }
+
+    fn chapter(workflow: &ChapterClearWorkflow, outcome: TaskOutcome) -> Self {
+        let yields_to_scheduler = matches!(
+            workflow.stage,
+            ChapterClearStage::Completed | ChapterClearStage::WaitingAp
+        ) || (workflow.stage == ChapterClearStage::Paused && workflow.paused_by_activity_end);
+        Self {
+            return_to_terminal: yields_to_scheduler
+                && !workflow.completed_from_ledger()
+                && !matches!(
+                    outcome,
+                    TaskOutcome::ManualChapterStop | TaskOutcome::FatalSafetyPause { .. }
+                ),
+            outcome,
+            updated_hud: None,
+        }
+    }
+}
+
+struct TaskRun<'a> {
+    store: &'a SchedulerStore,
+    generation: u64,
+    cancel: &'a AtomicBool,
+    task: &'a ScheduledTaskEntry,
+}
+
+impl TaskRun<'_> {
+    // Save under the scheduler lock. Start navigation after releasing it so
+    // stop can run during any wait or OCR pass.
+    async fn settle<F: std::future::Future<Output = Result<(), String>>>(
+        self,
+        result: TaskSettlement,
+        selected: impl FnOnce() -> (Option<String>, u64),
+        persist: impl Fn(&SchedulerState) -> Result<(), String>,
+        navigate: impl FnOnce() -> F,
+    ) -> bool {
+        let stopped = |ctrl: &super::Control| {
+            ctrl.generation != self.generation || self.cancel.load(Ordering::Acquire)
+        };
+        let task_id = &self.task.id;
+        {
+            let mut ctrl = self.store.0.lock_or_recover();
+            if stopped(&ctrl) {
+                return true;
+            }
+            let state = &mut ctrl.state;
+            if self.task.kind == ScheduledTaskKind::StoryPush
+                || matches!(&result.outcome, TaskOutcome::ReselectActivity { reason, .. } if reason == cn_activity::RAID_DEPLETED)
+            {
+                // Story phases or completed raid runs may have consumed AP.
+                state.hud = None;
+            }
+            if let Some(hud) = result.updated_hud {
+                state.hud = Some(hud);
+            }
+            let (serial, revision) = selected();
+            state.select_device(serial, revision);
+            apply_task_outcome(state, task_id, result.outcome, chrono::Utc::now().timestamp());
+            if let Err(error) = persist(state) {
+                eprintln!("[scheduler] 保存任务结算失败，跳过返回终端：{error}");
+                return !state.phase.active();
+            }
+            if !state.phase.active() {
+                return true;
+            }
+        }
+        if result.return_to_terminal && !self.cancel.load(Ordering::Acquire) {
+            if let Err(error) = navigate().await {
+                // Never restore a pre-navigation snapshot over a stop or a new run.
+                let mut ctrl = self.store.0.lock_or_recover();
+                if stopped(&ctrl) || !ctrl.state.phase.active() {
+                    return true;
+                }
+                ctrl.state.push_log(
+                    chrono::Utc::now().timestamp(),
+                    "warn",
+                    Some(task_id),
+                    format!("下一次巡检前请核对终端画面。{error}"),
+                );
+                if let Err(error) = persist(&ctrl.state) {
+                    eprintln!("[scheduler] 保存返回终端警告失败：{error}");
+                }
+            }
+        }
+        self.cancel.load(Ordering::Acquire)
+    }
+}
+
+async fn return_between_tasks(
+    app: &crate::ProfileApp,
+    cancel: &Arc<AtomicBool>,
+    bound: (Option<String>, u64),
+) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) || bound.0.is_none() || super::selected_device(app) != bound {
+        return Ok(());
+    }
+    let result = cn_chapter::return_to_terminal(app.clone(), cancel.clone(), bound.clone()).await;
+    // Switching devices may also interrupt acquisition of the menu lease.
+    if result.is_err() && super::selected_device(app) != bound {
+        return Ok(());
+    }
+    result
+}
+
+#[cfg(test)]
+mod settlement_tests;
 
 pub(super) fn activity_stop(quest_id: u32, reason: String) -> TaskOutcome {
     if reason == cn_activity::RAID_DEPLETED {
@@ -744,10 +873,11 @@ async fn run_task_once(
     snapshot: &SchedulerState,
     recovering: bool,
     cancel: Arc<AtomicBool>,
-) -> (TaskOutcome, Option<TerminalHudSnapshot>) {
+) -> TaskSettlement {
+    let finish = |outcome, hud| TaskSettlement::new(task.kind, outcome, hud);
     let now = chrono::Utc::now().timestamp();
     if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
-        return (
+        return finish(
             TaskOutcome::FatalSafetyPause {
                 reason: "当前区服不是国服，自动调度仅支持国服".into(),
             },
@@ -759,7 +889,7 @@ async fn run_task_once(
         ScheduledTaskKind::TerminalHudCheck => match read_live_terminal_hud(app.clone(), Some(cancel)).await {
             Ok(hud) if hud.on_terminal => {
                 let next_at = now + i64::from(task.config.interval_minutes.max(5)) * 60;
-                (
+                finish(
                     TaskOutcome::Succeeded {
                         message: hud.evidence.clone(),
                         next_run_at: Some(next_at),
@@ -767,21 +897,21 @@ async fn run_task_once(
                     Some(hud),
                 )
             }
-            Ok(hud) => (
+            Ok(hud) => finish(
                 TaskOutcome::Failed {
                     reason: hud.evidence.clone(),
                 },
                 Some(hud),
             ),
-            Err(err) => (TaskOutcome::Failed { reason: err }, None),
+            Err(err) => finish(TaskOutcome::Failed { reason: err }, None),
         },
 
         ScheduledTaskKind::StormPodClear => {
             let Some(project_id) = task.config.project_id.as_deref() else {
-                return (TaskOutcome::Failed { reason: "未配置出击队伍".into() }, None);
+                return finish(TaskOutcome::Failed { reason: "未配置出击队伍".into() }, None);
             };
             let Some(quest_id) = task.config.quest_id else {
-                return (
+                return finish(
                     TaskOutcome::Failed {
                         reason: "未配置白纸化或活动目标关卡".into(),
                     },
@@ -799,10 +929,10 @@ async fn run_task_once(
                     },
                     Err(outcome) => outcome,
                 };
-                return (outcome, None);
+                return finish(outcome, None);
             }
             let Some(hud) = snapshot.hud.as_ref().filter(|h| hud_is_fresh(h, now)) else {
-                return (
+                return finish(
                     TaskOutcome::Deferred {
                         wake_at: now + 10,
                         reason: "等待先读取终端体力与风暴罐".into(),
@@ -811,7 +941,7 @@ async fn run_task_once(
                 );
             };
             let Some((ap_cur, _)) = projected_ap(hud, now) else {
-                return (
+                return finish(
                     TaskOutcome::Deferred {
                         wake_at: hud.captured_at + HUD_FRESHNESS_SECS + 1,
                         reason: "暂未读到自然体力，等待下一次终端巡检".into(),
@@ -821,28 +951,28 @@ async fn run_task_once(
             };
             let runs = match plan_pod_runs(task, ap_cur, hud.storm_pods, now) {
                 Ok(runs) => runs,
-                Err(outcome) => return (outcome, None),
+                Err(outcome) => return finish(outcome, None),
             };
             match execute_battle_runs(
                 app, task, project_id, quest_id, BattlePlan::New(runs), snapshot.policy.allow_teapot, cancel,
             ).await {
                 Ok(result) => {
                     let (outcome, updated_hud) = finish_pod_runs(task, hud, ap_cur, result, now);
-                    (outcome, Some(updated_hud))
+                    finish(outcome, Some(updated_hud))
                 }
-                Err(outcome) => (outcome, None),
+                Err(outcome) => finish(outcome, None),
             }
         }
 
         ScheduledTaskKind::NaturalApFarm => {
             let Some(project_id) = task.config.project_id.as_deref() else {
-                return (TaskOutcome::Failed { reason: "未配置出击队伍".into() }, None);
+                return finish(TaskOutcome::Failed { reason: "未配置出击队伍".into() }, None);
             };
             let Some(quest_id) = task.config.quest_id else {
-                return (TaskOutcome::Failed { reason: "未配置目标关卡".into() }, None);
+                return finish(TaskOutcome::Failed { reason: "未配置目标关卡".into() }, None);
             };
             let Some(hud) = snapshot.hud.as_ref().filter(|h| hud_is_fresh(h, now)) else {
-                return (
+                return finish(
                     TaskOutcome::Deferred {
                         wake_at: now + 10,
                         reason: "等待先读取终端体力".into(),
@@ -851,7 +981,7 @@ async fn run_task_once(
                 );
             };
             let Some((ap_cur, _)) = projected_ap(hud, now) else {
-                return (TaskOutcome::Deferred {
+                return finish(TaskOutcome::Deferred {
                     wake_at: hud.captured_at + HUD_FRESHNESS_SECS + 1,
                     reason: "暂未读到自然体力，等待下一次终端巡检".into(),
                 }, None);
@@ -871,7 +1001,7 @@ async fn run_task_once(
                     .max(ap_cost)
                     .saturating_add(task.config.ap_reserve);
                 let wake_at = now + i64::from(needed.saturating_sub(ap_cur)) * SECONDS_PER_AP;
-                return (
+                return finish(
                     TaskOutcome::Deferred {
                         wake_at,
                         reason: format!("自然体 {ap_cur} 不足 {needed} AP，按 5 分钟/点休眠等待回体"),
@@ -906,7 +1036,7 @@ async fn run_task_once(
                     } else {
                         Some(now + 60)
                     };
-                    (
+                    finish(
                         TaskOutcome::Succeeded {
                             message: format!("已完成 {completed} 场自然体清体（预计余 {est_ap} AP）"),
                             next_run_at: next_at,
@@ -914,7 +1044,7 @@ async fn run_task_once(
                         Some(updated_hud),
                     )
                 }
-                Err(outcome) => (outcome, None),
+                Err(outcome) => finish(outcome, None),
             }
         }
 
@@ -922,10 +1052,10 @@ async fn run_task_once(
             let push = task.kind == ScheduledTaskKind::StoryPush;
             let budget = if push {
                 if let Some(pause) = story_safety_pause(app, task, now) {
-                    return (pause, None);
+                    return finish(pause, None);
                 }
                 let Some(id) = task.config.chapter_id.filter(|id| *id > 0) else {
-                    return (
+                    return finish(
                         TaskOutcome::Failed {
                             reason: "未选择主线章节".into(),
                         },
@@ -933,7 +1063,7 @@ async fn run_task_once(
                     );
                 };
                 if let Err(reason) = crate::commands::quest_guide::validate_story_push_chapter(id) {
-                    return (TaskOutcome::FatalSafetyPause { reason }, None);
+                    return finish(TaskOutcome::FatalSafetyPause { reason }, None);
                 }
                 let fresh = if task.config.ap_reserve > 0 || snapshot.story_hud(now).is_none() {
                     // Neither projected regeneration nor another task's estimate funds a reserve.
@@ -954,7 +1084,7 @@ async fn run_task_once(
                     })
                     .and_then(|hud| hud.ap_current);
                 let Some(ap) = ap else {
-                    return (
+                    return finish(
                         TaskOutcome::Deferred {
                             wake_at: now + 10,
                             reason: "主线等待同设备终端体力核对".into(),
@@ -967,11 +1097,11 @@ async fn run_task_once(
                 None
             };
             let Some(project_id) = task.config.project_id.as_deref() else {
-                return (TaskOutcome::Failed { reason: "未配置清理队伍".into() }, None);
+                return finish(TaskOutcome::Failed { reason: "未配置清理队伍".into() }, None);
             };
             let config = match load_scheduled_battle_config(app, project_id, task, 1, false) {
                 Ok(c) => c,
-                Err(reason) => return (TaskOutcome::Failed { reason }, None),
+                Err(reason) => return finish(TaskOutcome::Failed { reason }, None),
             };
             let mode = if push { ChapterClearMode::StoryPush } else { match task.config.chapter_clear_mode.as_deref() {
                 Some("free") => ChapterClearMode::Free,
@@ -995,7 +1125,7 @@ async fn run_task_once(
                 Ok(view) => view
                     .filter(|view| !push || bound_story_push(task, view))
                     .map(|view| view.workflow),
-                Err(reason) => return (TaskOutcome::Failed { reason }, None),
+                Err(reason) => return finish(TaskOutcome::Failed { reason }, None),
             };
             if let Some(prev) = existing.as_ref().filter(|wf| {
                 task.active_workflow_id.as_ref() == Some(&wf.id)
@@ -1008,7 +1138,7 @@ async fn run_task_once(
                         .as_ref()
                         .is_some_and(|b| b.blocked.is_some())
             }) {
-                return (
+                return finish(
                     map_chapter_clear_pause_outcome(prev, chrono::Utc::now().timestamp()),
                     None,
                 );
@@ -1019,7 +1149,7 @@ async fn run_task_once(
                     ChapterClearStage::Paused | ChapterClearStage::Interrupted
                 ) || prev.awaiting_manual_confirmation
                 {
-                    return (map_chapter_clear_pause_outcome(prev, now), None);
+                    return finish(map_chapter_clear_pause_outcome(prev, now), None);
                 }
             }
             let started = if let Some(prev) = existing.filter(|wf| {
@@ -1060,7 +1190,7 @@ async fn run_task_once(
                     }
                     ChapterClearMode::Free => {
                         let Some(chapter_id) = task.config.chapter_id else {
-                            return (TaskOutcome::Failed { reason: "未指定自由关首通章节".into() }, None);
+                            return finish(TaskOutcome::Failed { reason: "未指定自由关首通章节".into() }, None);
                         };
                         cn_chapter_clear::begin_chapter_clear(
                             app.clone(),
@@ -1074,7 +1204,7 @@ async fn run_task_once(
                     }
                     ChapterClearMode::FreeQueue => {
                         if task.config.chapter_ids.is_empty() {
-                            return (TaskOutcome::Failed { reason: "未指定多章首通队列".into() }, None);
+                            return finish(TaskOutcome::Failed { reason: "未指定多章首通队列".into() }, None);
                         }
                         cn_chapter_clear::begin_chapter_clear_queue(
                             app.clone(),
@@ -1089,7 +1219,7 @@ async fn run_task_once(
                     }
                     ChapterClearMode::StoryChapter => {
                         let Some(chapter_id) = task.config.chapter_id else {
-                            return (TaskOutcome::Failed { reason: "未指定主线物语章节".into() }, None);
+                            return finish(TaskOutcome::Failed { reason: "未指定主线物语章节".into() }, None);
                         };
                         cn_chapter_clear::begin_story_chapter(
                             app.clone(),
@@ -1117,7 +1247,8 @@ async fn run_task_once(
             };
             let workflow = match started {
                 Ok(wf) if wf.stage == ChapterClearStage::WaitingAp => {
-                    return (map_chapter_clear_pause_outcome(&wf, now), None);
+                    let outcome = map_chapter_clear_pause_outcome(&wf, now);
+                    return TaskSettlement::chapter(&wf, outcome);
                 }
                 Ok(wf) => wf,
                 Err(reason) => {
@@ -1132,7 +1263,7 @@ async fn run_task_once(
                     } else {
                         reason
                     };
-                    return (chapter_start_error(reason, now), None);
+                    return finish(chapter_start_error(reason, now), None);
                 }
             };
             let wf_id = workflow.id.clone();
@@ -1141,7 +1272,7 @@ async fn run_task_once(
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 if cancel.load(Ordering::Acquire) {
-                    return (
+                    return finish(
                         TaskOutcome::Deferred {
                             wake_at: now,
                             reason: "调度已停止".into(),
@@ -1159,14 +1290,14 @@ async fn run_task_once(
                     if cn_chapter_clear::get_cn_chapter_clear_workflow(app.clone())
                         .is_ok_and(|other| other.is_some_and(|wf| wf.id != wf_id))
                     {
-                        return (chapter_start_error(
+                        return finish(chapter_start_error(
                             cn_chapter_clear::CHAPTER_BUSY.into(),
                             chrono::Utc::now().timestamp(),
                         ), None);
                     }
                     if !still_running {
                         set_task_active_workflow_id(app, &cancel, &task.id, None);
-                        return (
+                        return finish(
                             TaskOutcome::Failed {
                                 reason: "章节清理任务状态丢失".into(),
                             },
@@ -1179,71 +1310,37 @@ async fn run_task_once(
                     continue;
                 }
                 if store.stopped_manually(&wf_id, &cancel) {
-                    return (TaskOutcome::ManualChapterStop, None);
+                    return finish(TaskOutcome::ManualChapterStop, None);
                 }
                 if cur.awaiting_manual_confirmation {
-                    return (map_chapter_clear_pause_outcome(&cur, now), None);
-                }
-                let yields_to_scheduler = matches!(
-                    cur.stage,
-                    ChapterClearStage::Completed | ChapterClearStage::WaitingAp
-                ) || (cur.stage == ChapterClearStage::Paused
-                    && cur.paused_by_activity_end);
-                let p25_waiting = snapshot.tasks.iter().any(|t| {
-                    t.kind == ScheduledTaskKind::StoryPush
-                        && t.enabled
-                        && matches!(
-                            evaluate_task_readiness(t, snapshot, now),
-                            TaskReadiness::WaitUntil { .. }
-                        )
-                });
-                if yields_to_scheduler && (push || p25_waiting) {
-                    if let Err(error) =
-                        cn_chapter::return_story_to_terminal(app.clone(), cancel.clone()).await
-                    {
-                        let store = app.state::<SchedulerStore>();
-                        let mut ctrl = store.0.lock_or_recover();
-                        ctrl.state.push_log(
-                            chrono::Utc::now().timestamp(),
-                            "warn",
-                            Some(&task.id),
-                            format!("下一次巡检前请核对终端画面。{error}"),
-                        );
-                    }
+                    return finish(map_chapter_clear_pause_outcome(&cur, now), None);
                 }
                 match cur.stage {
                     ChapterClearStage::Completed => {
                         set_task_active_workflow_id(app, &cancel, &task.id, None);
-                        return (
-                            TaskOutcome::Succeeded {
-                                message: cur.message,
-                                next_run_at: Some(next_cn_daily_reset(chrono::Utc::now().timestamp())),
-                            },
-                            None,
-                        );
+                        let outcome = TaskOutcome::Succeeded {
+                            message: cur.message.clone(),
+                            next_run_at: Some(next_cn_daily_reset(chrono::Utc::now().timestamp())),
+                        };
+                        return TaskSettlement::chapter(&cur, outcome);
                     }
                     ChapterClearStage::WaitingAp
                     | ChapterClearStage::Paused
                     | ChapterClearStage::Interrupted => {
-                        return (
-                            map_chapter_clear_pause_outcome(
-                                &cur,
-                                chrono::Utc::now().timestamp(),
-                            ),
-                            None,
-                        );
+                        let outcome = map_chapter_clear_pause_outcome(&cur, chrono::Utc::now().timestamp());
+                        return TaskSettlement::chapter(&cur, outcome);
                     }
                     ChapterClearStage::Stopped => {
                         set_task_active_workflow_id(app, &cancel, &task.id, None);
                         if !push && dispatch.peer_id.is_some() {
                             // Keep the original five-minute retry delay without tripping
                             // the global breaker while the waiting P25 regains its slot.
-                            return (TaskOutcome::Deferred {
+                            return finish(TaskOutcome::Deferred {
                                 wake_at: chrono::Utc::now().timestamp() + 300,
                                 reason: cur.message,
                             }, None);
                         }
-                        return (TaskOutcome::Failed { reason: cur.message }, None);
+                        return finish(TaskOutcome::Failed { reason: cur.message }, None);
                     }
                     _ => {}
                 }
@@ -1252,7 +1349,7 @@ async fn run_task_once(
 
         ScheduledTaskKind::DailyFriendSummon => {
             let result = cn_daily_friend_summon::run_daily_free_friend_summon(app, cancel).await;
-            (friend_summon_outcome(result, chrono::Utc::now().timestamp()), None)
+            finish(friend_summon_outcome(result, chrono::Utc::now().timestamp()), None)
         }
     }
 }
@@ -1335,7 +1432,7 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                         break;
                     }
                     sync_waiting_task_messages(&mut ctrl.state, now);
-                    ctrl.state.phase = SchedulerPhase::Paused;
+                    ctrl.state.set_phase(SchedulerPhase::Paused);
                     ctrl.state.active_task_id = None;
                     ctrl.state.next_wake_at = None;
                     ctrl.state.message = reason;
@@ -1354,7 +1451,7 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                             break;
                         }
                         sync_waiting_task_messages(&mut ctrl.state, now);
-                        ctrl.state.phase = SchedulerPhase::Sleeping;
+                        ctrl.state.set_phase(SchedulerPhase::Sleeping);
                         ctrl.state.active_task_id = None;
                         ctrl.state.next_wake_at = Some(wake_at);
                         ctrl.state.message = reason;
@@ -1403,7 +1500,7 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                             if ctrl.generation != generation {
                                 break;
                             }
-                            ctrl.state.phase = SchedulerPhase::Sleeping;
+                            ctrl.state.set_phase(SchedulerPhase::Sleeping);
                             ctrl.state.message = format!("等待当前设备操作完成：{busy_msg}");
                             let _ = persist_and_emit(&app, &ctrl.state);
                         }
@@ -1436,7 +1533,7 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                         task.status = TaskStatus::Running;
                         let title = task.title.clone();
                         let cloned = task.clone();
-                        ctrl.state.phase = SchedulerPhase::Running;
+                        ctrl.state.set_phase(SchedulerPhase::Running);
                         ctrl.state.active_task_id = Some(task_id.clone());
                         ctrl.state.next_wake_at = None;
                         if recovering {
@@ -1452,41 +1549,24 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                         (cloned, ctrl.state.clone(), recovering)
                     };
 
-                    let (outcome, updated_hud) =
+                    let settlement =
                         run_task_once(&app, &task_entry, &run_snapshot, recovering, cancel.clone()).await;
-
-                    if cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-
-                    let should_exit = {
-                        let store = app.state::<SchedulerStore>();
-                        let mut ctrl = store.0.lock_or_recover();
-                        if ctrl.generation != generation {
-                            break;
-                        }
-                        if task_entry.kind == ScheduledTaskKind::StoryPush
-                            || matches!(&outcome, TaskOutcome::ReselectActivity { reason, .. } if reason == cn_activity::RAID_DEPLETED)
-                        {
-                            // Story phases or completed raid runs may have consumed AP.
-                            ctrl.state.hud = None;
-                        }
-                        if let Some(hud) = updated_hud {
-                            ctrl.state.hud = Some(hud);
-                        }
-                        super::sync_device(&app, &mut ctrl.state);
-                        apply_task_outcome(
-                            &mut ctrl.state,
-                            &task_id,
-                            outcome,
-                            chrono::Utc::now().timestamp(),
-                        );
-                        let _ = persist_and_emit(&app, &ctrl.state);
-                        matches!(
-                            ctrl.state.phase,
-                            SchedulerPhase::CircuitBroken | SchedulerPhase::Stopped
-                        )
+                    let bound = (run_snapshot.serial, run_snapshot.selection_revision);
+                    let store = app.state::<SchedulerStore>();
+                    let run = TaskRun {
+                        store: &store,
+                        generation,
+                        cancel: &cancel,
+                        task: &task_entry,
                     };
+                    let should_exit = run
+                        .settle(
+                            settlement,
+                            || super::selected_device(&app),
+                            |state| persist_and_emit(&app, state),
+                            || return_between_tasks(&app, &cancel, bound),
+                        )
+                        .await;
                     if should_exit {
                         break;
                     }

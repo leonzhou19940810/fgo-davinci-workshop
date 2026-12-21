@@ -83,6 +83,7 @@ export interface SchedulerLogEntry {
 }
 
 export interface SchedulerState {
+  stateRevision: number;
   phase: SchedulerPhase;
   activeTaskId?: string | null;
   nextWakeAt?: number | null;
@@ -96,6 +97,7 @@ export interface SchedulerState {
 }
 
 export interface SchedulerDockSummary {
+  dockToken?: string;
   phase: SchedulerPhase;
   activeTaskTitle?: string | null;
   nextWakeAt?: number | null;

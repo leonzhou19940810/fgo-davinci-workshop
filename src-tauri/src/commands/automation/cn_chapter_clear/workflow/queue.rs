@@ -1,5 +1,20 @@
 use super::*;
 
+impl ChapterClearWorkflow {
+    // new_free_queue_saved pre-skips ledger hits before drive_queue can navigate.
+    // AlreadyClaimed, by contrast, requires an in-game inspection.
+    pub(crate) fn completed_from_ledger(&self) -> bool {
+        self.mode == ChapterClearMode::FreeQueue
+            && self.stage == ChapterClearStage::Completed
+            && self.battle_runs == 0
+            && !self.quests.is_empty()
+            && self.quests.iter().all(|q| {
+                q.status == ChapterClearQuestStatus::Skipped
+                    && q.skip_reason == Some(ChapterClearSkipReason::ClaimedLedger)
+            })
+    }
+}
+
 fn format_queue_completion_message(w: &ChapterClearWorkflow) -> String {
     let mut manual = 0usize;
     let mut claimed = 0usize;

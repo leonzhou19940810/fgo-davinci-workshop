@@ -34,6 +34,22 @@ def test_teapot_absent_and_unreadable_are_distinct():
     assert read_teapot(frame)["state"] == "unknown"
 
 
+def test_repeat_keeps_visible_teapot_when_switch_is_unreadable():
+    from mash_cv.teapot import read_quest_items
+
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    crop = read_image(str(DATA / "teapot/off.png"))
+    frame[620:620+crop.shape[0], 780:780+crop.shape[1]] = crop
+    before = read_quest_items(frame, True)
+    assert before["teapotIconVisible"] and not before["stormPodIconVisible"]
+    point = before["teapot"]["point"]
+    x, y = round(point["x"] * 1920), round(point["y"] * 1080)
+    frame[y-30:y+30, x-30:x+30] = 90
+    after = read_quest_items(frame, True)
+    assert after["teapot"] == {"state": "unknown", "iconVisible": True}
+    assert after["teapotIconVisible"] and not after["stormPodIconVisible"]
+
+
 @pytest.mark.parametrize("width", [1280, 1920, 2560])
 def test_distinguishes_storm_pod_and_teapot_on_actual_cn_screens(width):
     from mash_cv.teapot import read_quest_items

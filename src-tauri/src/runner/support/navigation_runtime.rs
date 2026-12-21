@@ -1,6 +1,49 @@
 //! Support-list scrolling, exhaustion probes, refresh flow, and legacy selection.
 
 use super::*;
+use crate::SupportClassFilterMode;
+
+fn cn_fixed_support_search(server: Server, story: bool, interlude: bool, grand: bool) -> bool {
+    server == Server::Cn && (story || interlude) && !grand
+}
+
+/// Only an exhausted, empty corresponding-class search can widen a user's
+/// single-tab setting. Reuse the existing one-way Both stage until refresh.
+fn advance_after_support_miss(
+    progress: &mut SupportClassSearchProgress,
+    mode: Option<SupportClassFilterMode>,
+    cn_fixed: bool,
+    empty: bool,
+) -> bool {
+    use SupportClassFilterMode::*;
+    let scan_all = mode == Some(Both)
+        || (cn_fixed && empty && matches!(mode, Some(CorrespondingClass) | None));
+    scan_all && progress.advance_to_all_classes(Both)
+}
+
+fn probe_on_arrival(enabled: bool, tab_done: bool, refreshes: u32, scrolls: u32) -> bool {
+    enabled && !tab_done && refreshes == 0 && scrolls == 0
+}
+
+fn probe_after_miss(
+    mut stage: SupportClassSearchProgress,
+    filter: Option<(&str, SupportClassFilterMode)>,
+    scrolls: u32,
+) -> bool {
+    // A later page may hide player rows already seen on the first page.
+    if scrolls != 0 {
+        return false;
+    }
+    let Some((class, mode)) = filter else {
+        return true;
+    };
+    // Resolve the active tab from a copy without re-arming the live tap.
+    stage.tab_done = false;
+    matches!(
+        stage.filter_action(Server::Cn, Some(class), mode, false, false),
+        Some(SupportClassFilterAction::Tap(tab)) if tab == SUPPORT_TAB_ALL
+    )
+}
 
 impl Runner {
     /// Scroll the support list by an adaptive distance so the last
@@ -66,7 +109,7 @@ impl Runner {
             .map(|element| cv.find_element_by_name(None, SUPPORT_SELECT_SCREEN, element))
             .collect::<Result<Vec<_>, _>>()
         });
-        let matches = match matches.recoverable()? {
+        let matches = match self.recoverable_probe(matches)? {
             Ok(matches) => matches,
             Err(error) => {
                 self.support_scroll_end_progress = SupportScrollEndProgress::default();
@@ -96,12 +139,71 @@ impl Runner {
         ))
     }
 
-    /// Run only after the configured support / CE search missed. Never
-    /// combine labels from a moving list with anchors from a previous frame.
-    pub(super) fn try_interlude_fixed_support(&mut self) -> AutomationResult<bool> {
-        if self.interlude.is_none() || self.is_cancelled() {
+    pub(super) fn cn_fixed_support_enabled(&self) -> bool {
+        cn_fixed_support_search(
+            self.server,
+            self.config.story_clear,
+            self.interlude.is_some(),
+            self.config.support_grand_mode,
+        )
+    }
+
+    pub(super) fn advance_exhausted_support_search(
+        &mut self,
+        mode: Option<SupportClassFilterMode>,
+        empty: bool,
+    ) -> AutomationResult<bool> {
+        let cn_fixed = self.cn_fixed_support_enabled();
+        if !advance_after_support_miss(&mut self.support_class_search, mode, cn_fixed, empty) {
             return Ok(false);
         }
+        self.support_scroll_count = 0;
+        self.support_level_progress = SupportLevelPanelProgress::default();
+        if cn_fixed {
+            self.support_scroll_end_progress = SupportScrollEndProgress::default();
+            // Finish the switch here, including CE-only searches without a
+            // class filter. The next poll must match the user's pin first.
+            self.apply_support_class_filter("all", SupportClassFilterMode::AllClasses)?;
+        }
+        Ok(true)
+    }
+
+    pub(super) fn try_initial_fixed_support(&mut self) -> AutomationResult<bool> {
+        if !probe_on_arrival(
+            self.cn_fixed_support_enabled(),
+            self.support_class_search.tab_done,
+            self.support_refresh_count,
+            self.support_scroll_count,
+        ) {
+            return Ok(false);
+        }
+        self.try_fixed_support()
+    }
+
+    /// A filtered miss is not evidence that the other classes have no
+    /// friends. Check the unfiltered page only after normal matching.
+    pub(super) fn try_interlude_fixed_support(
+        &mut self,
+        filter: Option<(&str, SupportClassFilterMode)>,
+    ) -> AutomationResult<bool> {
+        if self.server == Server::Cn {
+            if !self.cn_fixed_support_enabled()
+                || !probe_after_miss(self.support_class_search, filter, self.support_scroll_count)
+            {
+                return Ok(false);
+            }
+        } else if self.interlude.is_none() {
+            return Ok(false);
+        }
+        self.try_fixed_support()
+    }
+
+    /// Never combine labels from a moving list with filtered or stale rows.
+    fn try_fixed_support(&mut self) -> AutomationResult<bool> {
+        if self.is_cancelled() {
+            return Ok(false);
+        }
+        let cn = self.server == Server::Cn;
         let full_list = self.config.support_full_list_ocr_fallback;
         let probe = self.sidecar().read_live_snapshot(|cv| {
             if cv.detect(None)? != Screen::SupportSelect {
@@ -121,18 +223,42 @@ impl Runner {
             if !labels.iter().any(is_cn_npc_support_marker) {
                 return Ok(None);
             }
+            // A visible thumb means player rows can be outside the OCR area.
+            // Inspect both tips before accepting an otherwise pure viewport.
+            let scrollbar = cn
+                && (cv
+                    .find_element_by_name(
+                        None,
+                        SUPPORT_SELECT_SCREEN,
+                        SUPPORT_SCROLL_THUMB_START_ELEMENT,
+                    )?
+                    .found
+                    || cv
+                        .find_element_by_name(
+                            None,
+                            SUPPORT_SELECT_SCREEN,
+                            SUPPORT_SCROLL_THUMB_END_ELEMENT,
+                        )?
+                        .found);
             let rows = cv
                 .find_supports(None, "", &[], &[], &[], false, false, full_list, true)?
                 .supports;
-            Ok(interlude_fixed_row(&rows, &labels))
+            Ok(if cn {
+                cn_fixed_row(scrollbar, &rows, &labels)
+            } else {
+                interlude_fixed_row(&rows, &labels)
+            })
         });
-        let Ok(Some(point)) = probe.recoverable()? else {
+        let Ok(Some(point)) = self.recoverable_probe(probe)? else {
             return Ok(false);
         };
+        if !self.should_defer_support_ocr_release() {
+            self.release_support_ocr()?;
+        }
         if self.is_cancelled() {
             return Ok(true);
         }
-        self.emit("SupportSelect", "幕间物语已核实固定剧情助战，选择该行 NPC");
+        self.emit("SupportSelect", "已逐行核实固定剧情助战，选择 NPC");
         if support_phase!("support.select", self.tap_at("SupportSelect", point)) {
             self.support_selected = true;
             self.support_selected_at = Some(self.clock.now());
@@ -141,98 +267,21 @@ impl Runner {
         Ok(true)
     }
 
-    pub(crate) fn handle_story_support_refresh_timeout(
-        &mut self,
-        supports: &[SupportRowMatch],
-    ) -> AutomationResult<()> {
-        if self.interlude.is_some() {
-            if !self.try_interlude_fixed_support()? && !self.is_cancelled() {
-                self.fail_action(
-                    "SupportSelect",
-                    "等待助战刷新",
-                    "幕间助战无法刷新，未能核实可选的固定助战，请手动选择后继续".into(),
-                );
-            }
+    pub(crate) fn handle_story_support_refresh_timeout(&mut self) -> AutomationResult<()> {
+        if (self.cn_fixed_support_enabled()
+            || (self.server != Server::Cn && self.interlude.is_some()))
+            && self.try_fixed_support()?
+        {
             return Ok(());
         }
-        let ocr_fragments: Vec<crate::screen::OcrFragment> =
-            if !self.config.story_support_only && self.server == Server::Cn {
-                self.sidecar()
-                    .ocr_region(
-                        None,
-                        crate::screen::NormRect {
-                            x: 0.08,
-                            y: 0.16,
-                            w: 0.84,
-                            h: 0.78,
-                        },
-                    )
-                    .map(|r| r.fragments)
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-        let has_npc_evidence = if self.config.story_support_only {
-            true
-        } else if self.server == Server::Cn {
-            has_cn_story_npc_support_evidence(&ocr_fragments)
-        } else {
-            false
-        };
-        let fallback_rows: Vec<SupportRowMatch> =
-            if self.config.story_clear && has_npc_evidence && supports.is_empty() {
-                let full_list_fallback = self.config.support_full_list_ocr_fallback;
-                self.sidecar()
-                    .find_supports(
-                        None,
-                        "",
-                        &[],
-                        &[],
-                        &[],
-                        false,
-                        false,
-                        full_list_fallback,
-                        true,
-                    )
-                    .recoverable()?
-                    .map(|r| r.supports)
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-        let effective_supports = if supports.is_empty() {
-            fallback_rows.as_slice()
-        } else {
-            supports
-        };
-        if !self.should_defer_support_ocr_release() {
-            self.release_support_ocr()?;
+        if !self.is_cancelled() {
+            self.fail_action(
+                "SupportSelect",
+                "等待助战刷新",
+                "助战无法刷新，未能逐行核实纯固定 NPC 助战，请手动选择后继续".into(),
+            );
         }
-        match decide_story_support_refresh_timeout(
-            self.config.story_clear,
-            self.config.story_support_only,
-            has_npc_evidence,
-            effective_supports,
-            &ocr_fragments,
-        ) {
-            StorySupportRefreshTimeoutAction::SelectFirst(tap) => {
-                self.emit(
-                    "SupportSelect",
-                    "剧情关卡助战列表不可刷新（已按行核实固定 NPC 剧情助战），选择已确认的 NPC 助战",
-                );
-                if !support_phase!("support.select", self.tap_at("SupportSelect", tap)) {
-                    return Ok(());
-                }
-                self.support_selected = true;
-                self.support_selected_at = Some(self.clock.now());
-                self.clock.sleep(ACTION_DELAY);
-                Ok(())
-            }
-            StorySupportRefreshTimeoutAction::Pause(reason) => {
-                self.fail_action("SupportSelect", "等待助战刷新", reason.into());
-                Ok(())
-            }
-        }
+        Ok(())
     }
 
     #[cfg_attr(
@@ -460,7 +509,7 @@ impl Runner {
                 support_phase!("support.legacy_wait", self.clock.sleep(ACTION_DELAY));
                 return Ok(());
             }
-            if self.try_interlude_fixed_support()? {
+            if self.try_interlude_fixed_support(None)? {
                 return Ok(());
             }
             // Template miss → fall through to scroll/refresh below.
@@ -508,12 +557,6 @@ impl Runner {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum StorySupportRefreshTimeoutAction {
-    SelectFirst(Point),
-    Pause(&'static str),
-}
-
 fn is_cn_player_support_marker(f: &crate::screen::OcrFragment) -> bool {
     if f.ocr_confidence < 0.75 {
         return false;
@@ -521,6 +564,7 @@ fn is_cn_player_support_marker(f: &crate::screen::OcrFragment) -> bool {
     let compact = f.text.replace(' ', "");
     if compact.contains("最后登录")
         || compact.contains("好友")
+        || compact.contains("友情点")
         || compact.contains("关注")
         || compact.contains("跟随")
         || compact.contains("フレンド")
@@ -540,11 +584,11 @@ fn is_cn_player_support_marker(f: &crate::screen::OcrFragment) -> bool {
 }
 
 fn is_cn_npc_support_marker(f: &crate::screen::OcrFragment) -> bool {
-    if f.ocr_confidence < 0.88 {
+    if !(0.88..=1.).contains(&f.ocr_confidence) {
         return false;
     }
-    let compact = f.text.replace(' ', "");
-    let upper = compact.to_uppercase().replace("ＮＰＣ", "NPC");
+    let compact = crate::commands::automation::cn_nav::canonical_alnum(&f.text);
+    let upper = compact.to_ascii_uppercase();
     upper == "NPC"
         || compact.contains("剧情助战")
         || compact.contains("限定助战")
@@ -574,7 +618,10 @@ fn row_has_verified_npc_identity(
         let cy = f.region.y + f.region.h / 2.0;
         cy >= top && cy <= bottom
     };
-    if fragments.iter().any(|f| in_row(f) && is_cn_player_support_marker(f)) {
+    if fragments
+        .iter()
+        .any(|f| in_row(f) && is_cn_player_support_marker(f))
+    {
         return false;
     }
     fragments
@@ -586,7 +633,7 @@ fn interlude_fixed_row(
     rows: &[SupportRowMatch],
     labels: &[crate::screen::OcrFragment],
 ) -> Option<Point> {
-    // On mixed lists an explicit story/fixed label is needed. A plain NPC
+    // Legacy non-CN interludes: a mixed list needs an explicit label. A plain NPC
     // badge alone is sufficient only in the absence of player evidence.
     let mixed = labels.iter().any(is_cn_player_support_marker);
     rows.iter()
@@ -616,52 +663,49 @@ fn interlude_fixed_row(
 /// Positive on-screen evidence that the CN SupportSelect list is locked to
 /// story-only fixed NPC supports (not an ordinary friend-support list whose
 /// refresh button transiently timed out, nor a mixed NPC+player list).
-pub(crate) fn has_cn_story_npc_support_evidence(
-    fragments: &[crate::screen::OcrFragment],
-) -> bool {
-    if fragments.iter().any(is_cn_player_support_marker) {
+pub(crate) fn has_cn_story_npc_support_evidence(fragments: &[crate::screen::OcrFragment]) -> bool {
+    if !fragments.iter().any(is_cn_npc_support_marker) {
         return false;
     }
-    fragments.iter().any(is_cn_npc_support_marker)
+    // Veto split or faint player labels too. Only positive badges need
+    // high confidence. Relative login times still require the right column.
+    let text = fragments
+        .iter()
+        .map(|f| crate::commands::automation::cn_nav::canonical_alnum(&f.text))
+        .collect::<String>();
+    !["最后登录", "好友", "关注", "跟随", "友情点"]
+        .iter()
+        .any(|word| text.contains(word))
+        && !fragments.iter().any(is_cn_player_support_marker)
 }
 
-pub(crate) fn decide_story_support_refresh_timeout(
-    story_clear: bool,
-    story_support_only: bool,
-    has_npc_evidence: bool,
-    supports: &[SupportRowMatch],
-    ocr_fragments: &[crate::screen::OcrFragment],
-) -> StorySupportRefreshTimeoutAction {
-    if !story_clear || (!story_support_only && !has_npc_evidence) {
-        return StorySupportRefreshTimeoutAction::Pause(
-            "刷新按钮仍不可用且未检测到固定 NPC 剧情助战，已安全暂停",
-        );
+/// Every visible row needs its own unambiguous badge. A shared badge in
+/// overlapping card bands cannot authorize either row.
+fn cn_fixed_row(
+    scrollbar: bool,
+    rows: &[SupportRowMatch],
+    labels: &[crate::screen::OcrFragment],
+) -> Option<Point> {
+    if scrollbar || !has_cn_story_npc_support_evidence(labels) {
+        return None;
     }
-    if story_support_only {
-        return match supports.first() {
-            Some(first) => {
-                StorySupportRefreshTimeoutAction::SelectFirst(support_row_tap_point(first))
+    let mut verified = vec![false; rows.len()];
+    for label in labels.iter().filter(|f| is_cn_npc_support_marker(f)) {
+        let y = label.region.y + label.region.h / 2.;
+        let mut hits = rows.iter().enumerate().filter(|(_, row)| {
+            let (top, bottom) = row_card_y_bounds(row);
+            (top..=bottom).contains(&y)
+        });
+        if let Some((index, _)) = hits.next() {
+            if hits.next().is_none() {
+                verified[index] = true;
             }
-            None => StorySupportRefreshTimeoutAction::Pause(
-                "助战列表不可刷新且未识别到可选助战行，已安全暂停",
-            ),
-        };
-    }
-    if !has_cn_story_npc_support_evidence(ocr_fragments) {
-        return StorySupportRefreshTimeoutAction::Pause(
-            "刷新按钮仍不可用且助战列表存在玩家标识或缺少纯 NPC 证据，已安全暂停",
-        );
-    }
-    match supports
-        .iter()
-        .find(|row| row_has_verified_npc_identity(row, ocr_fragments))
-    {
-        Some(npc_row) => {
-            StorySupportRefreshTimeoutAction::SelectFirst(support_row_tap_point(npc_row))
         }
-        None => StorySupportRefreshTimeoutAction::Pause(
-            "助战列表不可刷新且未能按行确认固定 NPC 助战，已安全暂停",
-        ),
+    }
+    if verified.iter().all(|&ok| ok) {
+        rows.first().map(support_row_tap_point)
+    } else {
+        None
     }
 }
 
@@ -732,13 +776,18 @@ mod story_support_timeout_tests {
 
     fn support_row_at(y: f64, h: f64) -> SupportRowMatch {
         let mut row = sample_support();
-        row.row_region = NormRect { x: 0.05, y, w: 0.90, h };
+        row.row_region = NormRect {
+            x: 0.05,
+            y,
+            w: 0.90,
+            h,
+        };
         row.tap = Point::new(0.45, y + h / 2.0);
         row
     }
 
     #[test]
-    fn interlude_selects_only_confirmed_cn_or_jp_npc_rows() {
+    fn non_cn_interlude_keeps_legacy_explicit_fixed_row_policy() {
         let rows = [support_row_at(0.38, 0.10), support_row_at(0.68, 0.10)];
         for label in [
             "NPC",
@@ -794,61 +843,138 @@ mod story_support_timeout_tests {
             frag("好友", 0.97),
             frag("伊吹童子", 0.98),
         ]));
-        assert!(matches!(
-            decide_story_support_refresh_timeout(true, false, false, &supports, &[]),
-            StorySupportRefreshTimeoutAction::Pause(_)
-        ));
-        assert!(matches!(
-            decide_story_support_refresh_timeout(false, false, true, &supports, &[frag("NPC", 0.95)]),
-            StorySupportRefreshTimeoutAction::Pause(_)
-        ));
-        // Even if has_npc_evidence were true, mixed 「NPC + 最后登录」 in OCR fragments forces Pause.
-        assert!(matches!(
-            decide_story_support_refresh_timeout(
-                true,
+        assert_eq!(cn_fixed_row(false, &supports, &[]), None);
+        assert_eq!(
+            cn_fixed_row(
                 false,
-                true,
                 &supports,
-                &[
-                    frag_at("NPC", 0.96, 0.22, 0.28),
-                    frag_at("最后登录", 0.95, 0.65, 0.56),
-                ]
+                &[frag("NPC", 0.96), frag_at("最后登录", 0.97, 0.65, 0.56)]
             ),
-            StorySupportRefreshTimeoutAction::Pause(_)
-        ));
-        // Per-row identity verification: NPC badge on row 1 (y=0.28) must NOT authorize tapping
-        // an unrelated row 2 (y=0.64..0.74) that has no NPC marker in its own band.
-        let row2_only = vec![support_row_at(0.64, 0.10)];
-        assert!(matches!(
-            decide_story_support_refresh_timeout(
-                true,
+            None
+        );
+        assert_eq!(
+            cn_fixed_row(
                 false,
-                true,
-                &row2_only,
+                &[support_row_at(0.64, 0.10)],
                 &[frag_at("NPC", 0.96, 0.22, 0.26)]
             ),
-            StorySupportRefreshTimeoutAction::Pause(_)
-        ));
+            None
+        );
     }
 
     #[test]
-    fn fixed_npc_story_support_with_positive_evidence_selects_first_identified_row() {
-        let supports = vec![support_row_at(0.38, 0.10)];
-        let npc_frags = vec![frag_at("NPC", 0.95, 0.22, 0.27)];
-        assert!(has_cn_story_npc_support_evidence(&npc_frags));
-        assert!(has_cn_story_npc_support_evidence(&[frag("剧情助战", 0.96)]));
+    fn relative_login_time_needs_the_right_column_and_sufficient_confidence() {
+        for (x, confidence, veto) in [(0.68, 0.75, true), (0.67, 0.98, false), (0.72, 0.74, false)]
+        {
+            let labels = [frag("NPC", 0.96), frag_at("3 分钟前", confidence, x, 0.35)];
+            assert_eq!(has_cn_story_npc_support_evidence(&labels), !veto);
+        }
+    }
+
+    #[test]
+    fn fixed_npc_needs_one_independent_badge_for_every_visible_row() {
+        let rows = [support_row_at(0.38, 0.10), support_row_at(0.68, 0.10)];
+        let labels = [frag("剧情助战", 0.96), frag_at("ＮＰＣ", 0.96, 0.22, 0.56)];
+        assert_eq!(
+            cn_fixed_row(false, &rows, &labels),
+            Some(support_row_tap_point(&rows[0]))
+        );
+        assert_eq!(cn_fixed_row(true, &rows, &labels), None);
+        assert_eq!(cn_fixed_row(false, &rows, &labels[..1]), None);
+        assert_eq!(cn_fixed_row(false, &rows, &labels[1..]), None);
+        assert_eq!(cn_fixed_row(false, &[], &labels), None);
+        assert_eq!(cn_fixed_row(false, &rows[..1], &[frag("NPC", 0.75)]), None);
+        let overlapping = [support_row_at(0.38, 0.10), support_row_at(0.46, 0.10)];
+        assert_eq!(
+            cn_fixed_row(false, &overlapping, &[frag_at("NPC", 0.98, 0.2, 0.38)]),
+            None
+        );
+        for marker in [
+            "最后登录",
+            "好友",
+            "关注",
+            "非好友",
+            "友情点",
+            "跟随",
+            "1小时前",
+        ] {
+            let mut mixed = labels.to_vec();
+            mixed.push(frag_at(marker, 0.98, 0.75, 0.83));
+            assert_eq!(cn_fixed_row(false, &rows, &mixed), None, "{marker}");
+        }
+    }
+
+    #[test]
+    fn initial_pure_list_precedes_class_filter_but_mixed_rows_leave_the_pin_in_control() {
+        let rows = [sample_support()];
+        let npc = frag("固定助战", 0.98);
+        let enabled = cn_fixed_support_search(Server::Cn, true, false, false);
+        let mut stage = SupportClassSearchProgress::default();
+        assert!(probe_on_arrival(enabled, stage.tab_done, 0, 0));
+        assert_eq!(
+            cn_fixed_row(false, &rows, &[npc.clone()]),
+            Some(support_row_tap_point(&rows[0]))
+        );
+        for labels in [
+            vec![npc.clone(), frag("好友", 0.98)],
+            vec![npc.clone(), frag("非 好　友", 0.50)],
+            vec![npc.clone(), frag("最后", 0.96), frag("登录", 0.96)],
+            vec![npc.clone(), frag("友情点", 0.62)],
+        ] {
+            assert_eq!(cn_fixed_row(false, &rows, &labels), None);
+        }
+        let mode = SupportClassFilterMode::CorrespondingClass;
         assert!(matches!(
-            decide_story_support_refresh_timeout(true, false, true, &supports, &npc_frags),
-            StorySupportRefreshTimeoutAction::SelectFirst(_)
+            stage.filter_action(Server::Cn, Some("berserker"), mode, false, false),
+            Some(SupportClassFilterAction::Tap(tab)) if tab == SUPPORT_TAB_BERSERKER
         ));
-        assert!(matches!(
-            decide_story_support_refresh_timeout(true, true, false, &supports, &[]),
-            StorySupportRefreshTimeoutAction::SelectFirst(_)
+        stage.tab_done = true;
+        assert!(!probe_on_arrival(enabled, stage.tab_done, 0, 0));
+        assert!(!probe_after_miss(stage, Some(("berserker", mode)), 0));
+        assert!(!probe_on_arrival(enabled, false, 1, 0));
+    }
+
+    #[test]
+    fn all_stage_checks_fixed_rows_after_pin_miss_then_refreshes_on_player_evidence() {
+        use SupportClassFilterMode::*;
+        for (story, interlude) in [(true, false), (false, true)] {
+            let enabled = cn_fixed_support_search(Server::Cn, story, interlude, false);
+            for mode in [Some(CorrespondingClass), Some(Both), None] {
+                let mut stage = SupportClassSearchProgress::default();
+                stage.tab_done = true;
+                assert!(advance_after_support_miss(&mut stage, mode, enabled, true));
+                stage.tab_done = true;
+                let filter = mode.map(|m| ("berserker", m));
+                assert!(!probe_on_arrival(enabled, stage.tab_done, 0, 0));
+                assert!(probe_after_miss(stage, filter, 0));
+                let rows = [sample_support()];
+                assert_eq!(
+                    cn_fixed_row(false, &rows, &[frag("NPC", 0.98)]),
+                    Some(rows[0].tap)
+                );
+                assert_eq!(cn_fixed_row(false, &rows, &[frag("非好友", 0.98)]), None);
+                assert!(!probe_after_miss(stage, filter, 1));
+                assert!(!advance_after_support_miss(&mut stage, mode, enabled, true));
+            }
+        }
+        let mut stage = SupportClassSearchProgress::default();
+        assert!(!advance_after_support_miss(
+            &mut stage,
+            Some(AllClasses),
+            true,
+            true
         ));
-        // Empty support list MUST still pause with zero taps even when NPC evidence exists.
-        assert!(matches!(
-            decide_story_support_refresh_timeout(true, true, true, &[], &npc_frags),
-            StorySupportRefreshTimeoutAction::Pause(_)
+        assert!(!advance_after_support_miss(
+            &mut stage,
+            Some(CorrespondingClass),
+            true,
+            false
+        ));
+        assert!(advance_after_support_miss(
+            &mut stage,
+            Some(Both),
+            false,
+            false
         ));
     }
 }

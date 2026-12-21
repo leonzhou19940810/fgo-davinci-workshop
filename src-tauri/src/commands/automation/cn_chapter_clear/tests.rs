@@ -334,6 +334,124 @@ fn saved_team_verification_decision_round_trips_independently_of_battle_config()
     assert!(!restored.config.skip_team_verification);
 }
 
+mod cn_active_workflows {
+    use super::super::{load_at, ChapterClearWorkflow, ChapterClearWorkflowStore, CHAPTER_JOURNAL};
+    use super::*;
+    use crate::commands::automation::{
+        CnActiveWorkflows, DismissWorkflowDockItem, WorkflowDockDismissalStore,
+    };
+
+    fn dock_chapter(
+        store: &WorkflowDockDismissalStore,
+        root: &std::path::Path,
+        items: &[DismissWorkflowDockItem],
+    ) -> Option<ChapterClearWorkflow> {
+        store
+            .snapshot(
+                root,
+                || {
+                    let mut state = super::super::Control::default();
+                    load_at(&root.join(CHAPTER_JOURNAL), &mut state)?;
+                    Ok(CnActiveWorkflows {
+                        chapter_clear: state.view(),
+                        ..Default::default()
+                    })
+                },
+                items,
+                false,
+            )
+            .unwrap()
+            .chapter_clear
+    }
+
+    #[tokio::test]
+    async fn early_shutdown_after_read_only_seed_preserves_recoverable_journals() {
+        for stage in [ChapterClearStage::Paused, ChapterClearStage::Interrupted] {
+            let mut sim = Simulation::new(1);
+            sim.saved.workflow.stage = stage;
+            let root = sim.disk.path();
+            let file = root.join(CHAPTER_JOURNAL);
+            write_json_atomic(&file, &sim.saved, "test").unwrap();
+            let before = std::fs::read(&file).unwrap();
+            let runtime = ChapterClearWorkflowStore::default();
+            let dock = WorkflowDockDismissalStore::default();
+            dock.seed_workflow_dock(root).await.unwrap();
+            assert!(!runtime.0.lock().unwrap().loaded);
+            assert!(runtime.stop_for_profile(&file).is_none());
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+            assert!(!root.join("workflow-dock-dismissals.json").exists());
+
+            let restarted = WorkflowDockDismissalStore::default();
+            let restored = dock_chapter(&restarted, root, &[]).unwrap();
+            assert_eq!(restored.stage, stage);
+            assert_eq!(restored.id, sim.saved.workflow.id);
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_finishing_between_polls_rejects_the_previous_execution_token() {
+        let mut sim = Simulation::new(1);
+        let root = sim.disk.path().to_owned();
+        let file = root.join(CHAPTER_JOURNAL);
+        sim.saved.workflow.stage = ChapterClearStage::Completed;
+        sim.saved.workflow.quests[0].status = ChapterClearQuestStatus::Skipped;
+        sim.saved.workflow.quests[0].skip_reason = Some(ChapterClearSkipReason::Locked);
+        let mut legacy = serde_json::to_value(&sim.saved).unwrap();
+        legacy["workflow"]
+            .as_object_mut()
+            .unwrap()
+            .remove("dockRevision");
+        write_json_atomic(&file, &legacy, "test").unwrap();
+        let dock = WorkflowDockDismissalStore::default();
+        dock.seed_workflow_dock(&root).await.unwrap();
+        assert!(dock_chapter(&dock, &root, &[]).is_none());
+
+        sim.saved = read_json_or_default::<Option<Saved>>(&file, "test")
+            .unwrap()
+            .unwrap();
+        let id = sim.saved.workflow.id.clone();
+        assert_eq!(sim.saved.workflow.dock_token(), format!("{id}:0"));
+        sim.saved.begin_skipped_retry().unwrap();
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Scanning);
+        assert_eq!(sim.saved.workflow.dock_revision, 1);
+        // No dock read between starting the retry and persisting its completion.
+        sim.execute().await;
+        sim.reload();
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+        write_json_atomic(&file, &sim.saved, "test").unwrap();
+        let completed = dock_chapter(&dock, &root, &[]).unwrap();
+        assert_eq!(completed.dock_token(), format!("{id}:1"));
+        assert_eq!(serde_json::json!(completed)["dockRevision"], 1);
+        let click = |revision| {
+            serde_json::from_value(serde_json::json!({
+                "kind": "chapterClear", "token": format!("{id}:{revision}")
+            }))
+            .unwrap()
+        };
+        assert!(dock_chapter(&dock, &root, &[click(0)]).is_some());
+        assert!(dock_chapter(&dock, &root, &[click(1)]).is_none());
+        assert_eq!(
+            read_json_or_default::<Option<Saved>>(&file, "test")
+                .unwrap()
+                .unwrap()
+                .workflow
+                .stage,
+            ChapterClearStage::Completed
+        );
+    }
+
+    #[test]
+    fn resuming_a_stopped_journal_changes_the_dock_token() {
+        let mut workflow = Simulation::new(1).saved.workflow;
+        let original = workflow.dock_token();
+        workflow.stage = ChapterClearStage::Stopped;
+        workflow.restart_scanning();
+        assert_ne!(workflow.dock_token(), original);
+        assert_eq!(workflow.stage, ChapterClearStage::Scanning);
+    }
+}
+
 #[tokio::test]
 async fn skipping_team_check_survives_battles_and_resume_but_not_a_new_workflow() {
     let mut sim = Simulation::new(2);

@@ -1691,43 +1691,6 @@ pub(super) async fn chapter_quest_typed(
     Ok(result)
 }
 
-/// Leave only verified chapter/list menus so the scheduler can refresh the
-/// terminal HUD and run other tasks while P25 waits. Never dismiss a modal here.
-pub(crate) async fn return_story_to_terminal(
-    app: crate::ProfileApp,
-    cancel: Arc<AtomicBool>,
-) -> Result<(), String> {
-    with_cn_menu_linked(app, Some(cancel), |cv, frame, device, cancel| {
-        let size = input_size_for_frame(device, frame)?;
-        for _ in 0..10 {
-            cancel.check()?;
-            if !matches!(probe_cn_modal(cv, frame, None)?, CnModalDecision::None) {
-                return Err("存在未处理弹窗，未自动返回终端".into());
-            }
-            let buttons = read(cv, frame, BUTTON_AREA)?;
-            let menu = cv
-                .find_element_by_name(Some(frame), "Enhancement", "terminalMenu")?
-                .found;
-            let title = cv
-                .find_element_by_name(Some(frame), "Enhancement", "terminalTitle")?
-                .found;
-            if is_cn_terminal(title, menu, &buttons) {
-                return Ok(());
-            }
-            if !menu {
-                return Err("未核实章节菜单，请手动返回终端".into());
-            }
-            let back = unique_label(&buttons, "关闭")
-                .or_else(|| unique_label(&buttons, "返回"))
-                .or_else(|| unique_label(&buttons, "管理室"))
-                .ok_or("未核实返回按钮，请手动返回终端")?;
-            tap_and_refresh(cv, device, frame, cancel, size, back, 950)?;
-        }
-        Err("尚未回到终端，请手动核对".into())
-    })
-    .await
-}
-
 fn view_matches_any_chapter_title(
     view: &crate::screen::StoryQuestListView,
     chapter_quest_titles: &[String],

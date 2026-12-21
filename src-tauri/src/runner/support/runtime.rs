@@ -25,6 +25,9 @@ impl Runner {
             self.support_selected = false;
             self.support_selected_at = None;
         }
+        if self.try_initial_fixed_support()? {
+            return Ok(());
+        }
         // Mixed Grand lists need the row badge check even without a CE.
         // The legacy first-row tap cannot distinguish ordinary supports.
         let Some(servant_id) = self.config.support_servant_id else {
@@ -85,7 +88,7 @@ impl Runner {
                 false,
             )
         );
-        let result = match response.recoverable()? {
+        let result = match self.recoverable_probe(response)? {
             Ok(r) => r,
             Err(e) => {
                 self.release_support_ocr()?;
@@ -247,7 +250,10 @@ impl Runner {
         }
 
         // Evaluate all eligible candidates before testing the list boundary.
-        if self.try_interlude_fixed_support()? {
+        if self.try_interlude_fixed_support(Some((
+            &meta.class_name,
+            self.config.support_class_filter_mode,
+        )))? {
             return Ok(());
         }
         let grand_section_exhausted =
@@ -276,16 +282,14 @@ impl Runner {
                     "support.scroll_redraw_wait",
                     self.clock.sleep(support_scroll_redraw_wait(self.touch.timing()))
                 );
-            } else if self
-                .support_class_search
-                .advance_to_all_classes(self.config.support_class_filter_mode)
-            {
+            } else if self.advance_exhausted_support_search(
+                Some(self.config.support_class_filter_mode),
+                result.supports.is_empty(),
+            )? {
                 self.emit(
                     "SupportSelect",
                     "对应职阶未找到匹配助战，切换全职阶继续查找…",
                 );
-                self.support_scroll_count = 0;
-                self.support_level_progress = SupportLevelPanelProgress::default();
             } else if self.support_refresh_count < SUPPORT_MAX_REFRESHES {
                 #[cfg(dev)]
                 let _span =
@@ -308,7 +312,7 @@ impl Runner {
                 if !self.wait_for_support_refresh_available()? {
                     if (self.config.story_clear || self.interlude.is_some()) && !self.is_cancelled()
                     {
-                        self.handle_story_support_refresh_timeout(&result.supports)?;
+                        self.handle_story_support_refresh_timeout()?;
                     }
                     return Ok(());
                 }
@@ -425,7 +429,7 @@ impl Runner {
             None
         };
         if let Some(reason) = missing_template {
-            if self.try_interlude_fixed_support()? {
+            if self.try_interlude_fixed_support(None)? {
                 return Ok(());
             }
             self.fail_action("SupportSelect", "按礼装查找助战", reason);
@@ -437,6 +441,8 @@ impl Runner {
             if self.apply_support_class_filter(class_name, filter_mode)? {
                 return Ok(());
             }
+        } else if self.cn_fixed_support_enabled() {
+            self.support_class_search.tab_done = true;
         }
 
         let support_full_list_ocr_fallback = self.config.support_full_list_ocr_fallback;
@@ -454,7 +460,7 @@ impl Runner {
                 true,
             )
         );
-        let result = match response.recoverable()? {
+        let result = match self.recoverable_probe(response)? {
             Ok(result) => result,
             Err(error) => {
                 self.release_support_ocr()?;
@@ -537,7 +543,11 @@ impl Runner {
             }
         }
 
-        if self.try_interlude_fixed_support()? {
+        if self.try_interlude_fixed_support(
+            class_filter
+                .as_ref()
+                .map(|(name, mode)| (name.as_str(), *mode)),
+        )? {
             return Ok(());
         }
         let grand_section_exhausted =
@@ -569,17 +579,14 @@ impl Runner {
                     "support.scroll_redraw_wait",
                     self.clock.sleep(support_scroll_redraw_wait(self.touch.timing()))
                 );
-            } else if class_filter.as_ref().is_some_and(|(class_name, filter_mode)| {
-                class_name != "all"
-                    && self
-                        .support_class_search
-                        .advance_to_all_classes(*filter_mode)
-            }) {
+            } else if self.advance_exhausted_support_search(
+                class_filter.as_ref().map(|(_, mode)| *mode),
+                result.supports.is_empty(),
+            )? {
                 self.emit(
                     "SupportSelect",
                     "对应职阶未找到匹配礼装，切换全职阶继续查找…",
                 );
-                self.support_scroll_count = 0;
             } else if self.support_refresh_count < SUPPORT_MAX_REFRESHES {
                 #[cfg(dev)]
                 let _span =
@@ -602,7 +609,7 @@ impl Runner {
                 if !self.wait_for_support_refresh_available()? {
                     if (self.config.story_clear || self.interlude.is_some()) && !self.is_cancelled()
                     {
-                        self.handle_story_support_refresh_timeout(&result.supports)?;
+                        self.handle_story_support_refresh_timeout()?;
                     }
                     return Ok(());
                 }
@@ -632,11 +639,11 @@ impl Runner {
         if self.sidecar().stream_size().is_some() {
             return Ok(());
         }
-        Ok(
-            if let Err(error) = self.sidecar().release_ocr().recoverable()? {
-                eprintln!("[mash-cv] release support-search OCR worker failed: {error}");
-            },
-        )
+        let release = self.sidecar().release_ocr();
+        if let Err(error) = self.recoverable_probe(release)? {
+            eprintln!("[mash-cv] release support-search OCR worker failed: {error}");
+        }
+        Ok(())
     }
 
     pub(crate) fn has_support_level_requirements(&self) -> bool {
@@ -655,5 +662,273 @@ impl Runner {
                 .support_append_skill_level_mins
                 .iter()
                 .any(Option::is_some)
+    }
+}
+
+#[cfg(test)]
+mod fixed_support_runtime_tests {
+    use super::*;
+    use crate::SupportClassFilterMode::CorrespondingClass;
+    use serde_json::{json, Value};
+
+    #[derive(Default, Clone)]
+    struct TabTaps(Arc<Mutex<Vec<(u32, u32)>>>, Arc<Mutex<usize>>);
+
+    impl TouchBackend for TabTaps {
+        fn name(&self) -> &'static str {
+            "tab-recorder"
+        }
+        fn tap(&mut self, x: u32, y: u32) -> Result<(), String> {
+            self.0.lock().unwrap().push((x, y));
+            Ok(())
+        }
+        fn swipe(&mut self, _: (u32, u32), _: (u32, u32), _: u32) -> Result<(), String> {
+            unreachable!()
+        }
+        fn swipe_with_settle(
+            &mut self,
+            _: (u32, u32),
+            _: (u32, u32),
+            _: u32,
+            _: u32,
+        ) -> Result<(), String> {
+            *self.1.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    fn search(story: bool, interlude: bool, grand: bool) -> (Runner, TabTaps) {
+        let project =
+            crate::commands::projects::new_project("test".into(), false, Default::default());
+        let mut config = RunConfig::from_project(&project);
+        config.story_clear = story;
+        config.story_universal_auto = story;
+        config.interlude = interlude.then_some(InterludeWorkflowConfig::All);
+        config.support_grand_mode = grand;
+        config.support_class_filter_mode = CorrespondingClass;
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let mut runner = Runner::cancel_on_detection(config, &run);
+        let taps = TabTaps::default();
+        runner.touch = click_firewall::ClickFirewall::new(
+            Box::new(taps.clone()),
+            (1920, 1080),
+            Server::Cn,
+            &runner.config,
+        );
+        runner.touch.observe(Screen::SupportSelect);
+        (runner, taps)
+    }
+
+    fn filtered_search(ce_only: bool) -> (Runner, TabTaps) {
+        let (mut r, taps) = search(!ce_only, ce_only, false);
+        if ce_only {
+            r.config.support_class_filter = Some("berserker".into());
+            r.config.support_craft_essence_id = Some(CHALDEA_TEATIME_CE_ID);
+            r.support_ce_templates = Some(vec!["ce.png".into()]);
+        } else {
+            r.config.support_servant_id = Some(386);
+            r.support_meta = Some(ServantMetadata {
+                id: 386,
+                name: "阿尔托莉雅".into(),
+                names: vec![],
+                excluded_names: vec![],
+                np_names: vec![],
+                require_np_match: false,
+                class_name: "berserker".into(),
+            });
+        }
+        (r, taps)
+    }
+
+    fn support_list(npc: bool) -> Value {
+        let rect = json!({"x":0.05,"y":0.22,"w":0.90,"h":0.22});
+        let mut rows = vec![];
+        if npc {
+            rows.push(json!({
+                "rowRegion":rect,"tap":{"x":0.45,"y":0.33},
+                "nameText":"玛修","nameScore":0.98,"nameRegion":rect,
+                "npText":"","npScore":0.0,"npRegion":rect,"npMatchedName":"",
+                "scoreAnchor":{"x":0.80,"y":0.26,"w":0.10,"h":0.08}
+            }));
+        }
+        json!({"supports":rows,"diagnostics":{
+            "listRegion":rect,"nameCandidates":[],"npCandidates":[],"fragmentCount":0
+        }})
+    }
+
+    fn support_response(cmd: &str) -> Value {
+        match cmd {
+            "freeze_stream_frame" => {
+                json!({"ok":true,"streamAlive":true,"width":1920,"height":1080,"frameId":1})
+            }
+            "clear_frozen_frame" | "release_ocr" => json!({"ok":true}),
+            "detect" => json!({"screen":"SupportSelect","score":1.0}),
+            "find_element_by_name" => json!({"found":false}),
+            "ocr_region" => json!({"fragments":[]}),
+            "find_supports" => support_list(false),
+            _ => panic!("unexpected request {cmd}"),
+        }
+    }
+
+    #[test]
+    fn empty_class_then_all_checks_pin_before_selecting_fixed_npc_for_servant_and_ce() {
+        for ce_only in [false, true] {
+            let (mut r, taps) = filtered_search(ce_only);
+            let observed = taps.clone();
+            let mut matched_on_all = false;
+            let cv = SidecarClient::scripted(move |req| {
+                let all = observed.0.lock().unwrap().len() == 2;
+                Ok(match req["cmd"].as_str().unwrap() {
+                    "find_supports" if all => {
+                        if !ce_only && req["matchAnyServant"] == false {
+                            assert_eq!(req["expectedName"], "阿尔托莉雅");
+                            matched_on_all = true;
+                        }
+                        support_list(req["matchAnyServant"] == true)
+                    }
+                    "verify_support_ce" if all && ce_only => {
+                        matched_on_all = true;
+                        json!({"score":0.05,"passed":false})
+                    }
+                    "ocr_region" if all && req["region"]["x"] == 0.06 => {
+                        assert!(
+                            matched_on_all,
+                            "fixed NPC must not preempt pinned support search"
+                        );
+                        json!({"fragments":[{"text":"NPC","ocrConfidence":0.99,
+                            "region":{"x":0.2,"y":0.28,"w":0.1,"h":0.04}}]})
+                    }
+                    cmd => support_response(cmd),
+                })
+            });
+            r.io = io::RunnerIo::Scripted(Box::new(cv));
+            // The public handler also routes the unpinned case to CE-only search.
+            r.handle_support_select().unwrap();
+            r.handle_support_select().unwrap();
+            assert_eq!(r.support_scroll_count, 1);
+            r.handle_support_select().unwrap();
+            assert_eq!(r.support_scroll_count, 0);
+            r.handle_support_select().unwrap();
+            assert!(r.support_selected);
+            assert!(!r.config.story_support_only);
+            assert_eq!(r.config.story_universal_auto, !ce_only);
+            assert_eq!(r.support_refresh_count, 0);
+            assert_eq!(*taps.1.lock().unwrap(), 1);
+            let taps = taps.0.lock().unwrap();
+            let expected = [
+                SUPPORT_TAB_BERSERKER,
+                SUPPORT_TAB_ALL,
+                Point::new(0.77, 0.30),
+            ];
+            assert_eq!(taps.len(), expected.len());
+            for (&(a, b), point) in taps.iter().zip(expected) {
+                let (x, y) = point.to_physical(1920, 1080);
+                assert!(a.abs_diff(x) <= 12 && b.abs_diff(y) <= 12);
+            }
+        }
+    }
+
+    #[test]
+    fn unhealthy_fixed_or_scrollbar_probe_stops_before_switching_or_swiping() {
+        use crate::{automation_error::AutomationError, screen::CvError};
+        #[derive(Clone, Copy)]
+        enum Fault {
+            Template,
+            Release,
+            Disconnect,
+        }
+        for scrollbar in [false, true] {
+            for fault in [Fault::Template, Fault::Release, Fault::Disconnect] {
+                let (mut r, taps) = filtered_search(false);
+                r.support_class_search.tab_done = scrollbar;
+                let cv = SidecarClient::scripted(move |req| {
+                    let probe = if scrollbar {
+                        "find_element_by_name"
+                    } else {
+                        "detect"
+                    };
+                    Ok(match req["cmd"].as_str().unwrap() {
+                        "clear_frozen_frame" => json!({"ok": matches!(fault, Fault::Disconnect)}),
+                        cmd if matches!(fault, Fault::Disconnect) && cmd == probe => {
+                            return Err("broken pipe".into())
+                        }
+                        cmd if matches!(fault, Fault::Template) && cmd == probe => json!({
+                            "errorCode":"template_load_failed","error":"broken template",
+                            "templateKey":"support","templatePath":"support.png"
+                        }),
+                        cmd => support_response(cmd),
+                    })
+                });
+                r.io = io::RunnerIo::Scripted(Box::new(cv));
+                let error = r.handle_support_select().unwrap_err();
+                match fault {
+                    Fault::Template => assert!(matches!(
+                        error,
+                        AutomationError::Cv(CvError::TemplateLoad { .. })
+                    )),
+                    Fault::Release => assert!(error.to_string().contains("释放助战快照失败")),
+                    Fault::Disconnect => assert!(error.to_string().contains("broken pipe")),
+                }
+                assert!(!r.sidecar().is_healthy());
+                assert!(taps.0.lock().unwrap().is_empty());
+                assert_eq!(*taps.1.lock().unwrap(), 0);
+                assert_eq!(r.support_scroll_count, 0);
+                assert_eq!(r.support_refresh_count, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn cn_empty_berserker_or_ce_tab_taps_all_once_before_refresh() {
+        for (story, interlude) in [(true, false), (false, true)] {
+            for mode in [Some(CorrespondingClass), None] {
+                let (mut r, taps) = search(story, interlude, false);
+                for cycle in 0..2 {
+                    r.support_refresh_count = cycle;
+                    r.support_class_search = SupportClassSearchProgress::default();
+                    r.support_class_search.tab_done = true;
+                    r.support_scroll_count = 1;
+                    assert!(r.advance_exhausted_support_search(mode, true).unwrap());
+                    assert_eq!(r.support_scroll_count, 0);
+                    assert_eq!(r.support_refresh_count, cycle);
+                    assert!(!r.try_initial_fixed_support().unwrap());
+                    assert!(!r
+                        .apply_support_class_filter("berserker", CorrespondingClass)
+                        .unwrap());
+                    assert!(!r.advance_exhausted_support_search(mode, true).unwrap());
+                    assert!(!r.config.story_support_only);
+                    assert_eq!(r.config.story_universal_auto, story);
+                }
+                let taps = taps.0.lock().unwrap();
+                let (x, y) = SUPPORT_TAB_ALL.to_physical(1920, 1080);
+                assert_eq!(taps.len(), 2);
+                assert!(taps
+                    .iter()
+                    .all(|&(a, b)| a.abs_diff(x) <= 12 && b.abs_diff(y) <= 12));
+            }
+        }
+    }
+
+    #[test]
+    fn normal_farming_grand_and_non_cn_skip_discovery_and_extra_tab() {
+        for (server, story, grand) in [
+            (Server::Cn, false, false),
+            (Server::Cn, true, true),
+            (Server::Jp, true, false),
+            (Server::Tw, true, false),
+        ] {
+            // No sidecar in this runner: any unexpected list OCR would panic.
+            let (mut r, taps) = search(story, false, grand);
+            r.server = server;
+            assert!(!r.try_initial_fixed_support().unwrap());
+            assert!(!r
+                .try_interlude_fixed_support(Some(("berserker", CorrespondingClass)))
+                .unwrap());
+            assert!(!r
+                .advance_exhausted_support_search(Some(CorrespondingClass), true)
+                .unwrap());
+            assert!(!r.advance_exhausted_support_search(None, true).unwrap());
+            assert!(taps.0.lock().unwrap().is_empty());
+        }
     }
 }

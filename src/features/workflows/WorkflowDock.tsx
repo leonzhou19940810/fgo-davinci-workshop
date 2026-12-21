@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Box, Button, Flex, Text } from "@radix-ui/themes";
 import { InlineError } from "../../components/common/InlineError";
 import { invoke, listen } from "../../tauri";
-import type { CnActiveWorkflows as ActiveWorkflows } from "../../types/activeWorkflows";
+import { dismissibleItems, schedulerToken, type CnActiveWorkflows as ActiveWorkflows } from "../../types/activeWorkflows";
 import type { DreamfireReceipt } from "../../types/battleMaintenance";
 import { chapterCanDiscard, chapterCanResume, chapterPauseActions, type ChapterClearStage } from "../../types/chapterClear";
 import { StoryPushSafety, StoryPushStatus } from "../quests/StoryPushStatus";
@@ -61,11 +61,15 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
   const preparedBondIds = useRef(new Set<string>());
   const suspectBondIds = useRef(new Set<string>());
   const alive = useRef(true);
+  const snapshotRequest = useRef(0);
+  const appliedRequest = useRef(0);
 
   const refresh = useCallback(async () => {
+    const request = ++snapshotRequest.current;
     try {
       const value = (await invoke<CnActiveWorkflows | null>("get_cn_active_workflows")) ?? EMPTY;
-      if (!alive.current) return;
+      if (!alive.current || request < appliedRequest.current) return;
+      appliedRequest.current = request;
       if (value.bond?.legacyChapterSuspect) {
         suspectBondIds.current.add(value.bond.id);
       }
@@ -110,7 +114,10 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
     const timer = window.setInterval(() => { void refresh(); }, 1500);
     const unlistenChapter = listen("cn-chapter-clear-workflow", () => { void refresh(); });
     const unlistenScheduler = listen("cn-scheduler-updated", () => { void refresh(); });
+    const unlistenDock = listen("cn-workflow-dock-updated", () => { void refresh(); });
     const unlistenProfile = listen("profile-changed", () => {
+      appliedRequest.current = ++snapshotRequest.current;
+      setWorkflows(EMPTY);
       preparedBondIds.current.clear();
       suspectBondIds.current.clear();
       setDismissed({});
@@ -125,22 +132,45 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
       window.clearInterval(timer);
       void unlistenChapter.then((stop) => stop()).catch(() => {});
       void unlistenScheduler.then((stop) => stop()).catch(() => {});
+      void unlistenDock.then((stop) => stop()).catch(() => {});
       void unlistenProfile.then((stop) => stop()).catch(() => {});
     };
   }, [refresh]);
 
-  const ember = workflows.ember && dismissed.ember !== workflows.ember.id ? workflows.ember : null;
-  const bond = workflows.bond && dismissed.bond !== workflows.bond.id
-    && !(workflows.bond.phase === "cancelled" && (workflows.bond.config?.chapterClear || workflows.bond.origin === "chapterClear"))
-    ? workflows.bond : null;
-  const maintenance = workflows.maintenance && dismissed.maintenance !== workflows.maintenance.id ? workflows.maintenance : null;
-  const chapterClear = workflows.chapterClear && dismissed.chapterClear !== workflows.chapterClear.id ? workflows.chapterClear : null;
-  const scheduler = !hideSchedulerCard && workflows.scheduler && dismissed.scheduler !== `${workflows.scheduler.phase}:${workflows.scheduler.message}` ? workflows.scheduler : null;
-
+  const visible = { ...workflows };
+  if (hideSchedulerCard) visible.scheduler = null;
+  if (visible.bond?.phase === "cancelled" && (visible.bond.config?.chapterClear || visible.bond.origin === "chapterClear")) {
+    visible.bond = null;
+  }
+  // A legacy bridge can return no snapshot. Never apply its local fallback to
+  // a card that has since moved to a protected stage, even with the same ID.
+  const dismissible = dismissibleItems(visible).filter(({ kind, token }) => {
+    if (dismissed[kind] !== token) return true;
+    visible[kind] = null;
+    return false;
+  });
+  const { ember, bond, maintenance, chapterClear, scheduler } = visible;
   if (!ember && !bond && !maintenance && !chapterClear && !scheduler) return null;
 
-  const dismiss = (key: keyof CnActiveWorkflows, id: string) => {
-    setDismissed((current) => ({ ...current, [key]: id }));
+  const canDismiss = (kind: keyof CnActiveWorkflows) => dismissible.some(item => item.kind === kind);
+  const dismiss = async (kind?: keyof CnActiveWorkflows) => {
+    const items = kind ? dismissible.filter(item => item.kind === kind) : dismissible;
+    if (!items.length) return;
+    const request = ++snapshotRequest.current;
+    const errorKey = items[0].kind;
+    setErrors(current => ({ ...current, [errorKey]: "" }));
+    try {
+      const next = await invoke<CnActiveWorkflows | null>("dismiss_cn_workflow_dock_items", { items });
+      if (!alive.current || request < appliedRequest.current) return;
+      appliedRequest.current = request;
+      if (next) {
+        setWorkflows(next);
+      } else {
+        setDismissed(current => ({ ...current, ...Object.fromEntries(items.map(item => [item.kind, item.token])) }));
+      }
+    } catch (error) {
+      if (alive.current) setErrors(current => ({ ...current, [errorKey]: formatInvokeError(error) }));
+    }
   };
 
   async function runAction(
@@ -199,10 +229,9 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
     }
   }
 
-  const emberFinished = ember != null && ["completed", "stopped", "failed", "interrupted", "awaitingResources"].includes(ember.stage);
   const emberAttention = ember?.stage === "awaitingApproval";
 
-  const bondTerminal = bond != null && (bond.phase === "finished" || bond.phase === "cancelled");
+  const bondTerminal = canDismiss("bond");
   const bondLegacySuspect = Boolean(bond && (bond.legacyChapterSuspect || suspectBondIds.current.has(bond.id)));
   const interruptedReturn = bond?.phase === "resuming" && !bond.executing && busyKey !== "bond";
   const bondAttention = bond != null && (
@@ -214,17 +243,22 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
     || interruptedReturn
   );
 
-  const maintenanceTerminal = maintenance != null && (maintenance.phase === "finished" || maintenance.phase === "cancelled");
-  const maintenanceAttention = maintenance?.canRetry === true;
+  const maintenanceAttention = maintenance?.canRetry === true || maintenance?.needsVerification === true;
 
   const storyPush = chapterClear?.mode === "storyPush";
   const chapterTerminal = chapterClear != null && (chapterClear.stage === "completed" || chapterClear.stage === "stopped");
   const chapterResumable = chapterClear != null && chapterCanResume(chapterClear);
-  const schedulerAttention = scheduler?.phase === "circuitBroken" || scheduler?.phase === "paused";
+  const schedulerId = scheduler ? schedulerToken(scheduler) : "";
+  const schedulerAttention = canDismiss("scheduler");
   const schedulerActive = scheduler?.phase === "running" || scheduler?.phase === "sleeping";
 
   return (
     <Box className="workflow-dock" role="region" aria-label="后台任务进度">
+      {dismissible.length >= 2 && (
+        <Flex className="workflow-dock-toolbar" justify="end">
+          <Button size="1" variant="soft" color="gray" onClick={() => void dismiss()}>全部收起</Button>
+        </Flex>
+      )}
       {ember && (
         <Box
           className={`workflow-dock-card${emberAttention ? " workflow-dock-card--attention" : ""}`}
@@ -261,8 +295,8 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                   确认本批强化
                 </Button>
               )}
-              {emberFinished ? (
-                <Button size="1" variant="ghost" color="gray" onClick={() => dismiss("ember", ember.id)}>收起</Button>
+              {canDismiss("ember") ? (
+                <Button size="1" variant="ghost" color="gray" onClick={() => void dismiss("ember")}>收起</Button>
               ) : (
                 <Button
                   size="1"
@@ -391,7 +425,7 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                 })}>已手动返回，继续</Button>
               </>}
               {bondTerminal ? (
-                <Button size="2" variant="ghost" color="gray" onClick={() => dismiss("bond", bond.id)}>收起</Button>
+                <Button size="2" variant="ghost" color="gray" onClick={() => void dismiss("bond")}>收起</Button>
               ) : bond.phase !== "submitted" && (bond.phase !== "resuming" || interruptedReturn) && (
                 <Button
                   size="2"
@@ -462,8 +496,8 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                   {exportingKeys.maintenance === maintenance.id ? "导出中…" : "导出脱敏诊断包"}
                 </Button>
               )}
-              {maintenanceTerminal ? (
-                <Button size="2" variant="ghost" color="gray" onClick={() => dismiss("maintenance", maintenance.id)}>收起</Button>
+              {canDismiss("maintenance") ? (
+                <Button size="2" variant="ghost" color="gray" onClick={() => void dismiss("maintenance")}>收起</Button>
               ) : (
                 <Button
                   size="2"
@@ -592,11 +626,12 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                 <Button size="2" variant="soft" color="red" disabled={busyKey === "chapterClear"}
                   onClick={() => void runAction("chapterClear", async () => {
                     await invoke("cancel_cn_chapter_clear_workflow", { workflowId: chapterClear.id });
-                    if (alive.current) dismiss("chapterClear", chapterClear.id);
+                    if (alive.current) setWorkflows(current =>
+                      current.chapterClear?.id === chapterClear.id ? { ...current, chapterClear: null } : current);
                   })}>取消并清除任务</Button>
               )}
-              {chapterTerminal && !chapterClear.bondRotation?.needsVerification && (
-                <Button size="2" variant="ghost" color="gray" onClick={() => dismiss("chapterClear", chapterClear.id)}>收起</Button>
+              {canDismiss("chapterClear") && (
+                <Button size="2" variant="ghost" color="gray" onClick={() => void dismiss("chapterClear")}>收起</Button>
               )}
               {!chapterTerminal && (
                 <Button
@@ -662,10 +697,10 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                   size="2"
                   variant="soft"
                   color="gray"
-                  disabled={exportingKeys.scheduler === `${scheduler.phase}:${scheduler.message}`}
-                  onClick={() => void exportDiagnostic("scheduler", `${scheduler.phase}:${scheduler.message}`, "scheduler", scheduler.message)}
+                  disabled={exportingKeys.scheduler === schedulerId}
+                  onClick={() => void exportDiagnostic("scheduler", schedulerId, "scheduler", scheduler.message)}
                 >
-                  {exportingKeys.scheduler === `${scheduler.phase}:${scheduler.message}` ? "导出中…" : "导出脱敏诊断包"}
+                  {exportingKeys.scheduler === schedulerId ? "导出中…" : "导出脱敏诊断包"}
                 </Button>
               )}
               {onOpenScheduler && (
@@ -684,22 +719,22 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                 >
                   停止调度
                 </Button>
-              ) : (
+              ) : canDismiss("scheduler") && (
                 <Button
                   size="2"
                   variant="ghost"
                   color="gray"
-                  onClick={() => dismiss("scheduler", `${scheduler.phase}:${scheduler.message}`)}
+                  onClick={() => void dismiss("scheduler")}
                 >
                   收起
                 </Button>
               )}
             </Flex>
           </Flex>
-          {notices.scheduler?.id === `${scheduler.phase}:${scheduler.message}` && (
+          {notices.scheduler?.id === schedulerId && (
             <Text as="p" size="1" color="gray" role="status" mt="1" mb="0">{notices.scheduler.text}</Text>
           )}
-          <InlineError message={errors.scheduler || (exportErrors.scheduler?.id === `${scheduler.phase}:${scheduler.message}` ? exportErrors.scheduler.text : "")} />
+          <InlineError message={errors.scheduler || (exportErrors.scheduler?.id === schedulerId ? exportErrors.scheduler.text : "")} />
         </Box>
       )}
     </Box>

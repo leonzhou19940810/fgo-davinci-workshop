@@ -168,6 +168,7 @@ export interface ChapterClearChapterSummary {
 }
 
 export interface ChapterClearWorkflow {
+  dockRevision?: number;
   allowAppleRecovery?: boolean;
   readonly bondRotation?: {
     readonly enabled: boolean;

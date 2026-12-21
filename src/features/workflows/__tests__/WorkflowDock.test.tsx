@@ -1,9 +1,9 @@
 import { Theme } from "@radix-ui/themes";
-import { screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithTheme } from "../../../test/renderWithTheme";
-import { invoke } from "../../../tauri";
+import { invoke, listen } from "../../../tauri";
 import type { CnActiveWorkflows } from "../../../types/activeWorkflows";
 import type { BondWorkflow } from "../../../types/bondWorkflow";
 import { WorkflowDock } from "../WorkflowDock";
@@ -731,4 +731,151 @@ it.each(["light", "dark"] as const)("binds the dock confirmation to the unread A
   await user.click(button);
   expect(invoke).toHaveBeenCalledWith("confirm_unread_ap_once", { workflowId: "main-1", pauseId: "pause-1" });
   await waitFor(() => expect(screen.queryByRole("button", { name: "已核对，强制进入本关" })).toBeNull());
+});
+
+describe("persistent workflow dock dismissal", () => {
+  const scheduler = { phase: "paused" as const, message: "上次自动调度会话已中断", dockToken: "paused:42" };
+  const chapterClear = {
+    id: "same", stage: "completed" as const, chapterId: 1, chapterName: "奏章", projectId: "p", quests: [],
+    currentQuestId: null, completedQuests: 1, skippedQuests: 0, totalQuests: 1, battleRuns: 1, message: "已完成",
+  };
+
+  it("sends the exact token for one card and applies the returned snapshot", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(emptyWorkflows({ scheduler })).mockResolvedValueOnce(emptyWorkflows());
+    renderWithTheme(<WorkflowDock />);
+    const dismiss = await screen.findByRole("button", { name: "收起" });
+    expect(screen.queryByRole("button", { name: "全部收起" })).toBeNull();
+    await userEvent.setup().click(dismiss);
+    expect(invoke).toHaveBeenCalledWith("dismiss_cn_workflow_dock_items", {
+      items: [{ kind: "scheduler", token: "paused:42" }],
+    });
+    expect(screen.queryByRole("region", { name: "后台任务进度" })).toBeNull();
+  });
+
+  it.each(["light", "dark"] as const)("dismisses only eligible cards in one batch in %s mode", async appearance => {
+    const ember: NonNullable<CnActiveWorkflows["ember"]> = {
+      id: "active", stage: "farming", message: "正在补刷",
+      target: { servant: "测试", current: 80, cap: 90, remaining: 0, portrait: [], thumbnail: [], serial: "s" },
+      goal: 90, questId: 1, expectedAp: 20, runs: 1, completedRuns: 0, budget: null, batch: null,
+      serial: "s", bondTicket: null, spentCards: 0, spentQp: 0, batches: 0, batchesSinceFarm: 0, refillRuns: 0,
+    };
+    vi.mocked(invoke).mockResolvedValueOnce(emptyWorkflows({
+      ember,
+      bond: {
+        id: "b", phase: "cancelled", servant: "测试", level: 10, completedRuns: 1,
+        remainingRuns: 1, quote: null, message: "已取消梦火", route: null,
+      },
+      maintenance: {
+        id: "m", phase: "cancelled", message: "已停止续刷", completedRuns: 1, remainingRuns: null, purchased: 0,
+        manaPrismsSpent: 0, purchaseLimit: 0, manaPrismLimit: 0, rotations: 0, dreamfiresUsed: 0,
+        dreamfireLimit: 0, needsVerification: false, canRetry: false,
+      },
+      chapterClear: { ...chapterClear, id: "c" },
+      scheduler,
+    })).mockResolvedValueOnce(emptyWorkflows({ ember }));
+    renderWithTheme(<WorkflowDock />, { wrapper: ({ children }) => <Theme appearance={appearance}>{children}</Theme> });
+    await userEvent.setup().click(await screen.findByRole("button", { name: "全部收起" }));
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenLastCalledWith("dismiss_cn_workflow_dock_items", {
+      items: [
+        { kind: "bond", token: "b" }, { kind: "maintenance", token: "m" },
+        { kind: "chapterClear", token: "c:0" }, { kind: "scheduler", token: "paused:42" },
+      ],
+    });
+    expect(screen.getByText("正在补刷")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /收起/ })).toBeNull();
+  });
+
+  it("keeps raw mock workflows and reopens a retried chapter despite stale clicks", async () => {
+    const { createMockWorkflowDock } = await import("../../../devMock/workflows");
+    const dock = createMockWorkflowDock();
+    const live = emptyWorkflows({ chapterClear, scheduler: { phase: "paused", message: "中断", dockToken: "Paused:4" } });
+    const items = [{ kind: "chapterClear", token: "same:0" }, { kind: "scheduler", token: "Paused:4" }] as const;
+    expect(dock(live, items)).toMatchObject({ chapterClear: null, scheduler: null });
+    expect(dock(live, [], true)).toEqual(live);
+    expect(dock(live)).toMatchObject({ chapterClear: null, scheduler: null });
+    const retry = { ...live, chapterClear: { ...chapterClear, dockRevision: 1 } };
+    expect(dock(retry, items).chapterClear).toEqual(retry.chapterClear);
+    const paused = { ...live, chapterClear: { ...chapterClear, stage: "paused" as const } };
+    expect(dock(paused, items).chapterClear).toEqual(paused.chapterClear);
+  });
+
+  it("uses the new chapter execution token even if a retry finishes between polls", async () => {
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(emptyWorkflows({ chapterClear }))
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(emptyWorkflows({ chapterClear: { ...chapterClear, dockRevision: 1 } }))
+      .mockResolvedValueOnce(emptyWorkflows());
+    renderWithTheme(<WorkflowDock />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "收起" }));
+    expect(invoke).toHaveBeenLastCalledWith("dismiss_cn_workflow_dock_items", {
+      items: [{ kind: "chapterClear", token: "same:0" }],
+    });
+    const event = "cn-chapter-clear-workflow";
+    const subscription = vi.mocked(listen).mock.calls.find(([name]) => name === event);
+    await act(async () => subscription![1]({ event, id: 1, payload: null }));
+    await user.click(screen.getByRole("button", { name: "收起" }));
+    expect(invoke).toHaveBeenLastCalledWith("dismiss_cn_workflow_dock_items", {
+      items: [{ kind: "chapterClear", token: "same:1" }],
+    });
+    expect(screen.queryByText("已完成")).toBeNull();
+  });
+
+  it("applies a newer dock event even when an older dismissal reply arrives last", async () => {
+    let finish!: (value: CnActiveWorkflows) => void;
+    const reply = new Promise<CnActiveWorkflows>(resolve => { finish = resolve; });
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(emptyWorkflows({ scheduler }))
+      .mockReturnValueOnce(reply)
+      .mockResolvedValueOnce(emptyWorkflows({ scheduler: { ...scheduler, dockToken: "paused:44" } }))
+      .mockResolvedValueOnce(emptyWorkflows());
+    renderWithTheme(<WorkflowDock />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "收起" }));
+    const event = "cn-workflow-dock-updated";
+    const subscription = vi.mocked(listen).mock.calls.find(([name]) => name === event);
+    expect(subscription).toBeDefined();
+    await act(async () => subscription![1]({ event, id: 1, payload: null }));
+    await act(async () => finish(emptyWorkflows()));
+    await user.click(screen.getByRole("button", { name: "收起" }));
+    expect(invoke).toHaveBeenLastCalledWith("dismiss_cn_workflow_dock_items", {
+      items: [{ kind: "scheduler", token: "paused:44" }],
+    });
+  });
+
+  it("does not count a hidden scheduler or a maintenance receipt awaiting verification", async () => {
+    vi.mocked(invoke).mockResolvedValue(emptyWorkflows({
+      scheduler,
+      bond: {
+        id: "b", phase: "cancelled", servant: "测试", level: 10, completedRuns: 1,
+        remainingRuns: 1, quote: null, message: "已取消梦火", route: null,
+      },
+      maintenance: {
+        id: "m", phase: "cancelled", message: "待核对", completedRuns: 1, remainingRuns: null, purchased: 0,
+        manaPrismsSpent: 0, purchaseLimit: 0, manaPrismLimit: 0, rotations: 0, dreamfiresUsed: 0,
+        dreamfireLimit: 0, needsVerification: true, canRetry: false,
+      },
+    }));
+    renderWithTheme(<WorkflowDock hideSchedulerCard />);
+    expect(await screen.findByText("待核对")).toBeVisible();
+    expect(screen.getAllByRole("button", { name: "收起" })).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "全部收起" })).toBeNull();
+  });
+
+  it("keeps the card and reports a failed write, then accepts a legacy null response", async () => {
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(emptyWorkflows({ scheduler: { phase: "paused", message: "已中断" } }))
+      .mockRejectedValueOnce(new Error("无法保存收起记录"))
+      .mockResolvedValueOnce(null);
+    renderWithTheme(<WorkflowDock />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "收起" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("无法保存收起记录");
+    expect(invoke).toHaveBeenLastCalledWith("dismiss_cn_workflow_dock_items", {
+      items: [{ kind: "scheduler", token: "paused:已中断" }],
+    });
+    await user.click(screen.getByRole("button", { name: "收起" }));
+    expect(screen.queryByText("已中断")).toBeNull();
+  });
 });

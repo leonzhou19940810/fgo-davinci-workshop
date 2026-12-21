@@ -38,7 +38,12 @@ def read_quest_items(frame, repeat):
     elif tea["state"] == "unknown" and "point" in pod:
         tea = _read_switch(frame, "teapot", area, tea_offset, True,
                            (pod["point"], "storm-pod", pod_offset))
-    return {"teapot": tea, "stormPod": pod, "stormPodIconVisible": pod.get("iconVisible", False) or "point" in pod}
+    return {
+        "teapot": tea,
+        "stormPod": pod,
+        "teapotIconVisible": tea.get("iconVisible", False) or "point" in tea,
+        "stormPodIconVisible": pod.get("iconVisible", False) or "point" in pod,
+    }
 
 
 def _exclude_occupied_slot(matches, frame, occupied, scale, origin, size):
