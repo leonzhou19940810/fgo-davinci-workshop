@@ -22,12 +22,49 @@ pub enum TeapotState {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuestItems {
+    pub frame_id: Option<u64>,
     pub teapot: TeapotState,
     pub storm_pod: TeapotState,
     #[serde(default)]
     pub teapot_icon_visible: bool,
     #[serde(default)]
     pub storm_pod_icon_visible: bool,
+}
+
+pub(crate) const STALE_CONFIRM: &str = "确认弹窗画面在点击前发生变化，已取消本次点击并暂停核对";
+
+/// Only the decoder's explicit same-dialog veto can authorize another check.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ConfirmFailure {
+    FrameUnstable,
+    Rejected(String),
+}
+
+impl std::fmt::Display for ConfirmFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::FrameUnstable => STALE_CONFIRM,
+            Self::Rejected(message) => message,
+        })
+    }
+}
+
+impl From<String> for ConfirmFailure {
+    fn from(message: String) -> Self {
+        Self::Rejected(message)
+    }
+}
+
+impl From<&str> for ConfirmFailure {
+    fn from(message: &str) -> Self {
+        Self::Rejected(message.to_owned())
+    }
+}
+
+impl From<super::CvError> for ConfirmFailure {
+    fn from(error: super::CvError) -> Self {
+        Self::Rejected(error.to_string())
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

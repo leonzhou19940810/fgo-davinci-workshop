@@ -38,6 +38,14 @@ impl PodEvidence {
         }
     }
 
+    pub(crate) fn verified_locked(self) -> bool {
+        self.state == PodUnlock::Locked
+            && matches!(
+                self.source,
+                Some(PodSource::ManualConfirmed | PodSource::TerminalHud)
+            )
+    }
+
     pub(crate) fn from_hud(hud: &TerminalHudReading) -> Option<Self> {
         if !hud.on_terminal {
             return None;
@@ -88,14 +96,38 @@ fn save(
 ) -> Result<DevicePodStatus, String> {
     let state = app.state::<Mutex<AdbDeviceSettings>>();
     let mut current = state.lock_or_recover();
+    save_evidence(
+        &mut current,
+        serial,
+        evidence,
+        manual,
+        |next| save_adb_device_settings(app, next),
+        || {
+            let _ = app.emit("storm-pod-status-changed", ());
+        },
+    )
+}
+
+fn save_evidence(
+    current: &mut AdbDeviceSettings,
+    serial: &str,
+    evidence: PodEvidence,
+    manual: bool,
+    persist: impl FnOnce(&AdbDeviceSettings) -> Result<(), String>,
+    notify: impl FnOnce(),
+) -> Result<DevicePodStatus, String> {
     if manual && current.selected_adb_serial.as_deref() != Some(serial) {
         return Err("设备已切换，请重新核对风暴罐状态".into());
     }
     let mut next = current.clone();
     if next.update_pod(serial, evidence) {
-        save_adb_device_settings(app, &next)?;
-        *current = next;
-        let _ = app.emit("storm-pod-status-changed", ());
+        let saved = persist(&next);
+        // A failed write cannot make an observed pod disappear for this session.
+        if saved.is_ok() || (!manual && evidence.state == PodUnlock::Unlocked) {
+            *current = next;
+            notify();
+        }
+        saved?;
     }
     Ok(DevicePodStatus {
         serial: serial.to_string(),
@@ -140,6 +172,64 @@ pub(crate) fn confirm_storm_pod_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_write_reports_the_error_but_revokes_and_notifies_a_live_unlock() {
+        let mut current = AdbDeviceSettings::default();
+        current.selected_adb_serial = Some("a".into());
+        let locked = PodEvidence::new(PodUnlock::Locked, PodSource::ManualConfirmed);
+        let live = PodEvidence::new(PodUnlock::Unlocked, PodSource::TeamConfirm);
+        current.update_pod("a", locked);
+        current.update_pod("b", locked);
+        let mut events = 0;
+        for (evidence, manual) in [(live, false), (locked, true)] {
+            let result = save_evidence(
+                &mut current,
+                "a",
+                evidence,
+                manual,
+                |next| {
+                    assert_eq!(next.pod_evidence("a"), evidence);
+                    Err("disk full".into())
+                },
+                || events += 1,
+            );
+            assert_eq!(result.err().as_deref(), Some("disk full"));
+            assert_eq!(current.pod_evidence("a"), live);
+            assert!(!current.pod_evidence("a").verified_locked());
+            assert!(current.pod_evidence("b").verified_locked());
+            assert_eq!(events, 1);
+        }
+    }
+
+    #[test]
+    fn only_manual_and_terminal_locks_are_verified_for_the_same_serial() {
+        let mut settings = AdbDeviceSettings::default();
+        for source in [PodSource::ManualConfirmed, PodSource::TerminalHud] {
+            settings.update_pod("a", PodEvidence::new(PodUnlock::Locked, source));
+            assert!(settings.pod_evidence("a").verified_locked());
+            assert!(!settings.pod_evidence("b").verified_locked());
+            for state in [PodUnlock::Unknown, PodUnlock::Unlocked] {
+                assert!(!PodEvidence::new(state, source).verified_locked());
+            }
+            settings.update_pod(
+                "a",
+                PodEvidence::new(PodUnlock::Unlocked, PodSource::TeamConfirm),
+            );
+            assert!(!settings.pod_evidence("a").verified_locked());
+        }
+        for source in [
+            None,
+            Some(PodSource::TeamConfirmNonRotating),
+            Some(PodSource::TeamConfirm),
+        ] {
+            assert!(!PodEvidence {
+                state: PodUnlock::Locked,
+                source
+            }
+            .verified_locked());
+        }
+    }
 
     #[test]
     fn device_facts_round_trip_and_positive_observations_revoke_locks() {

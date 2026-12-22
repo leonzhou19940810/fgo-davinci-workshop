@@ -373,7 +373,7 @@ impl io::DialogStream for Device {
         slider: Option<&str>,
         regions: &[NormRect],
         baseline: &[f64],
-    ) -> Reading<u64> {
+    ) -> Result<u64, ConfirmFailure> {
         // Simulate the decoder publishing while the final probe is in flight.
         loop {
             if after == 11 && matches!(self.change, Change::DecoderDied) {
@@ -1097,7 +1097,10 @@ fn apple_confirmation_rechecks_item_quantity_and_post_reservation_head() {
         assert_eq!(reserved, expected_reservation, "{change:?}");
         assert_eq!(committed, tapped, "{change:?}");
         if matches!(change, Change::LostReceipt) {
-            assert_eq!(result.unwrap_err(), "lost receipt");
+            assert_eq!(
+                result.unwrap_err(),
+                ConfirmFailure::Rejected("lost receipt".into())
+            );
         } else if tapped {
             assert!(result.unwrap().is_some());
         } else {
@@ -1106,7 +1109,10 @@ fn apple_confirmation_rechecks_item_quantity_and_post_reservation_head() {
             } else {
                 STALE_CONFIRM
             };
-            assert_eq!(result.unwrap_err(), expected);
+            assert_eq!(
+                result.unwrap_err(),
+                ConfirmFailure::Rejected(expected.into())
+            );
         }
         let trace = trace.lock().unwrap();
         assert_eq!(trace.taps.len(), usize::from(tapped));

@@ -1243,7 +1243,7 @@ mod story_mode_tests {
     use super::super::workflow::{new_story_list_saved, pause, refresh_counts, BattleOutcome};
     use super::super::{ChapterClearMode, ChapterClearStage, Saved};
     use crate::runner::RunConfig;
-    use crate::screen::{Point, Screen, StoryQuestListView, StoryQuestRow};
+    use crate::screen::{ConfirmFailure, Point, Screen, StoryQuestListView, StoryQuestRow};
 
     fn make_row(
         title: &str,
@@ -3426,7 +3426,10 @@ mod story_mode_tests {
             if profile_close {
                 assert!(cancelled_before_dispatch);
             }
-            assert_eq!(decision.unwrap_err(), "主线推进已停止");
+            assert_eq!(
+                decision.unwrap_err(),
+                ConfirmFailure::Rejected("主线推进已停止".into())
+            );
             assert_eq!(stop.join().unwrap().stage, ChapterClearStage::Stopped);
         });
         let restarted: Saved = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
@@ -3508,7 +3511,14 @@ mod story_mode_tests {
             assert_eq!(written.ap_recovery_usage.gold, 1);
             Err("late veto".into())
         });
-        assert_eq!(veto.unwrap_err(), "late veto");
+        assert_eq!(
+            veto.unwrap_err(),
+            ConfirmFailure::Rejected("late veto".into())
+        );
+        let jitter = state.reserve_story_apple_at(&file, &run.cancel, Gold, || {
+            Err(ConfirmFailure::FrameUnstable)
+        });
+        assert_eq!(jitter, Err(ConfirmFailure::FrameUnstable));
         let restored: Saved = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(restored.ap_recovery_usage.gold, 0);
         assert_eq!(restored.story_apple_count((42, 0, 1)), 0);
@@ -3651,6 +3661,7 @@ mod story_mode_tests {
             assert!(control
                 .reserve_story_apple_at(&file, &run.cancel, Gold, || Ok(()))
                 .unwrap_err()
+                .to_string()
                 .contains("上限"));
             assert!(!file.exists());
 

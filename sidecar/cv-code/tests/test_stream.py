@@ -9,6 +9,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import av
 import cv2
@@ -881,6 +882,7 @@ def test_confirmation_uses_live_head_after_probes_not_pinned_ocr(monkeypatch, ch
     assert cv._verify_confirmation(cmd) == {"ok": True, "frameId": 1}
     source._publish_frame(gold)
     calls = []
+    settled = Mock(return_value={"screen": "Unknown"})
 
     def detect(image, _):
         calls.append(True)
@@ -888,6 +890,9 @@ def test_confirmation_uses_live_head_after_probes_not_pinned_ocr(monkeypatch, ch
             monkeypatch.setattr(source, "is_decoder_alive", lambda: False)
         elif change == "churn" or len(calls) == 1:
             source._publish_frame(quartz if change == "quartz" else gold)
+            if change == "churn" and len(calls) == 3:
+                # The three publishing calls end before the veto-only check.
+                monkeypatch.setattr(cv, "_detect_screen", settled)
         return {"screen": "Battle" if change == "screen" else "Unknown"}
 
     monkeypatch.setattr(cv, "_detect_screen", detect)
@@ -896,6 +901,228 @@ def test_confirmation_uses_live_head_after_probes_not_pinned_ocr(monkeypatch, ch
     if change == "same":
         assert result["frameId"] == 3
     assert len(calls) == {"churn": 3, "same": 2}.get(change, 1)
+    if change == "churn":
+        settled.assert_called_once()
     assert cv._read_region_luma(cv._load_frame({})[0], region)["meanLuma"] == value
     if change == "dead":
         assert not cv._verify_confirmation(dict(cmd, afterFrameId=2))["ok"]
+
+
+def test_quest_items_reports_the_id_of_the_pixels_read_and_omits_it_for_files(monkeypatch):
+    source = ScrcpyStream("unused", serial="offline")
+    monkeypatch.setattr(cv, "stream", source)
+    monkeypatch.setattr(cv, "_frozen_snapshot", None)
+    monkeypatch.setattr(source, "is_decoder_alive", lambda: True)
+    first = np.full((12, 16, 3), 100, np.uint8)
+    second = first + 1
+    source._publish_frame(first)
+
+    def read(image, repeat):
+        if repeat:
+            source._publish_frame(second)
+        return {"value": int(image[0, 0, 0])}
+
+    monkeypatch.setattr(cv, "read_quest_items", read)
+    monkeypatch.setattr(cv, "_read_cached_image", lambda _: first)
+    run = lambda **cmd: cv._dispatch_command_inner("read_quest_items", cmd)
+    assert run() == run() == {"value": 100, "frameId": 1}
+    assert run(repeat=True) == {"value": 100, "frameId": 1}
+    assert run() == {"value": 101, "frameId": 2}
+    assert run(imagePath="original.png") == {"value": 100}
+
+
+def _cn_confirmation_reader(monkeypatch, width):
+    from pathlib import Path
+    from .cv_test_support import _load_cn_support_select_assets
+
+    _load_cn_support_select_assets()
+    monkeypatch.setattr(cv, "_current_server", "CN")
+    folder = Path(__file__).with_name("test_data") / "screenshots"
+
+    def read(name):
+        filename = "battle_scene_cn.png" if name == "battle" else f"ap_recovery_cn_{name}_dialog.png"
+        image = cv2.imread(str(folder / filename))
+        return cv2.resize(image, (width, width * 9 // 16), interpolation=cv2.INTER_AREA)
+
+    return read
+
+
+@pytest.mark.parametrize("width", [1920, 1280])
+def test_real_cn_confirmation_conflicts_never_allow_retry(monkeypatch, width):
+    read = _cn_confirmation_reader(monkeypatch, width)
+    for before, after, reason in [
+        ("silver", "bronze", "item_mismatch"),
+        ("silver", "battle", "screen_changed"),
+        ("gold", "saint_quartz", "item_mismatch"),
+    ]:
+        source = ScrcpyStream("unused", serial="offline")
+        monkeypatch.setattr(cv, "stream", source)
+        monkeypatch.setattr(source, "is_decoder_alive", lambda: True)
+        original = read(before)
+        detected = cv._detect_screen(original)
+        assert detected["screen"] == "APRecovery"
+        regions = ([dict(x=.26, y=.17, w=.065, h=.12)] if before == "silver" else [
+            dict(x=.39, y=.278, w=.22, h=.05),
+            dict(x=.447, y=.278, w=.019, h=.05),
+            dict(x=.493, y=.278, w=.112, h=.05),
+        ])
+        cmd = dict(afterFrameId=1, screen=detected["screen"],
+                   apSliderTemplate=detected.get("apSliderTemplate"), regions=regions,
+                   baseline=[cv._read_region_luma(original, r)["meanLuma"] for r in regions])
+        source._publish_frame(original)
+        source._publish_frame(original)
+        assert cv._verify_confirmation(cmd) == {"ok": True, "frameId": 2}
+        source._publish_frame(read(after))
+        assert cv._verify_confirmation(cmd) == {
+            "ok": False, "error": "stale confirmation", "reason": reason,
+        }, (width, before, after)
+
+
+@pytest.mark.parametrize("width", [1920, 1280])
+@pytest.mark.parametrize("before,after,keep_publishing,reason", [
+    ("gold", "saint_quartz", False, "item_mismatch"),
+    ("silver", "bronze", False, "item_mismatch"),
+    ("silver", "battle", False, "screen_changed"),
+    ("silver", "silver", True, "churn_unverified"),
+    ("silver", "silver", False, "frame_unstable"),
+])
+def test_cn_confirmation_switch_during_third_detection(
+        monkeypatch, width, before, after, keep_publishing, reason):
+    read = _cn_confirmation_reader(monkeypatch, width)
+    original, latest = read(before), read(after)
+    source = ScrcpyStream("unused", serial="offline")
+    monkeypatch.setattr(cv, "stream", source)
+    monkeypatch.setattr(source, "is_decoder_alive", lambda: True)
+    source._publish_frame(original)
+    source._publish_frame(original)
+    detect = cv._detect_screen
+    expected = detect(original)
+    assert expected["screen"] == "APRecovery"
+    region = (dict(x=.493, y=.278, w=.112, h=.05) if before == "gold"
+              else dict(x=.26, y=.17, w=.065, h=.12))
+    cmd = dict(afterFrameId=1, screen="APRecovery", apSliderTemplate=expected.get("apSliderTemplate"),
+               regions=[region], baseline=[cv._read_region_luma(original, region)["meanLuma"]])
+    heads = []
+
+    def detect_while_publishing(image, names):
+        heads.append(source.live_frame_id())
+        if len(heads) <= 3 or keep_publishing:
+            frame = original if len(heads) < 3 else latest
+            publisher.submit(source._publish_frame, frame).result(timeout=2)
+        return detect(image, names)
+
+    monkeypatch.setattr(cv, "_detect_screen", detect_while_publishing)
+    with ThreadPoolExecutor(max_workers=1) as publisher:
+        result = cv._verify_confirmation(cmd)
+    assert result == {"ok": False, "error": "stale confirmation", "reason": reason}
+    # Gold -> quartz is rejected by the fixed-name luma probe before detection.
+    assert heads == ([2, 3, 4] if before == "gold" else [2, 3, 4, 5])
+    assert source.live_frame_id() == (6 if keep_publishing else 5)
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("missing_meta", "stream_error"), ("old_snapshot", "stream_error"),
+    ("invalid_luma", "stream_error"), ("detect", "detect_error"),
+    ("replaced", "stream_error"), ("dead", "stream_error"), ("rollback", "stream_error"),
+])
+def test_confirmation_post_loop_fault_never_allows_retry(monkeypatch, fault, reason):
+    source = ScrcpyStream("unused", serial="offline")
+    monkeypatch.setattr(cv, "stream", source)
+    monkeypatch.setattr(source, "is_decoder_alive", lambda: True)
+    image = np.full((24, 32, 3), 110, np.uint8)
+    source._publish_frame(image)
+    source._publish_frame(image)
+
+    def detect(frame, names):
+        head = source.live_frame_id()
+        if head < 5:
+            source._publish_frame(image)
+            if head == 4 and fault in ("missing_meta", "old_snapshot"):
+                meta = None if fault == "missing_meta" else {"frameId": head}
+                monkeypatch.setattr(source, "get_latest_snapshot", lambda: (image, meta))
+            if head == 4 and fault == "invalid_luma":
+                monkeypatch.setattr(cv, "_read_region_luma", lambda *_: dict(ok=True, meanLuma=256))
+        elif fault == "detect":
+            return {"error": "failed to classify"}
+        elif fault == "replaced":
+            monkeypatch.setattr(cv, "stream", None)
+        elif fault == "dead":
+            monkeypatch.setattr(source, "is_decoder_alive", lambda: False)
+        elif fault == "rollback":
+            monkeypatch.setattr(source, "live_frame_id", lambda: head - 1)
+        return {"screen": "APRecovery"}
+
+    monkeypatch.setattr(cv, "_detect_screen", detect)
+    cmd = dict(afterFrameId=1, screen="APRecovery",
+               regions=[dict(x=0, y=0, w=1, h=1)], baseline=[110])
+    assert cv._verify_confirmation(cmd) == {
+        "ok": False, "error": "stale confirmation", "reason": reason,
+    }
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("jitter", "frame_unstable"), ("churn", "frame_unstable"),
+    ("screen", "screen_changed"), ("icon", "item_mismatch"),
+    ("detect", "detect_error"), ("dead", "stream_error"),
+    ("invalid", "stream_error"), ("missing", "stream_error"),
+])
+def test_confirmation_only_retries_same_dialog_instability(monkeypatch, change, reason):
+    source = ScrcpyStream("unused", serial="offline")
+    monkeypatch.setattr(cv, "stream", source)
+    monkeypatch.setattr(source, "is_decoder_alive", lambda: change != "dead")
+    image = np.full((24, 32, 3), 110, np.uint8)
+    source._publish_frame(image)
+    source._publish_frame(image)
+    calls = []
+    settled = Mock(return_value={"screen": "APRecovery", "apSliderTemplate": "silver"})
+
+    def detect(frame, names):
+        calls.append(True)
+        if change == "churn":
+            source._publish_frame(image)
+            if len(calls) == 3:
+                monkeypatch.setattr(cv, "_detect_screen", settled)
+        if change == "detect":
+            return {"error": "failed to classify"}
+        return {"screen": "Battle" if change == "screen" else "APRecovery",
+                "apSliderTemplate": "bronze" if change == "icon" else "silver"}
+
+    monkeypatch.setattr(cv, "_detect_screen", detect)
+    cmd = dict(afterFrameId=1, screen="APRecovery", apSliderTemplate="silver",
+               regions=[dict(x=0, y=0, w=1, h=1)], baseline=[110.25])
+    if change == "invalid":
+        cmd["baseline"] = [float("nan")]
+    elif change == "missing":
+        del cmd["afterFrameId"]
+    elif change != "churn":
+        cmd["baseline"] = [110.251]
+    assert cv._verify_confirmation(cmd) == {
+        "ok": False, "error": "stale confirmation", "reason": reason,
+    }
+    if change == "churn":
+        assert len(calls) == 3
+        settled.assert_called_once()
+    if reason == "frame_unstable":
+        cmd["baseline"] = [110.25]
+        monkeypatch.setattr(cv, "_detect_screen", lambda *_: dict(screen="APRecovery", apSliderTemplate="silver"))
+        assert cv._verify_confirmation(cmd)["ok"]
+
+
+def test_confirmation_luma_drift_cannot_mask_a_newer_foreground_conflict(monkeypatch):
+    source = ScrcpyStream("unused", serial="offline")
+    monkeypatch.setattr(cv, "stream", source)
+    monkeypatch.setattr(source, "is_decoder_alive", lambda: True)
+    image = np.full((24, 32, 3), 110, np.uint8)
+    source._publish_frame(image)
+    source._publish_frame(image)
+
+    def detect(frame, _):
+        if frame[0, 0, 0] == 110:
+            source._publish_frame(image + 1)
+            return {"screen": "APRecovery", "apSliderTemplate": "silver"}
+        return {"screen": "Battle"}
+
+    monkeypatch.setattr(cv, "_detect_screen", detect)
+    cmd = dict(afterFrameId=1, screen="APRecovery", apSliderTemplate="silver",
+               regions=[dict(x=0, y=0, w=1, h=1)], baseline=[109.0])
+    assert cv._verify_confirmation(cmd)["reason"] == "screen_changed"

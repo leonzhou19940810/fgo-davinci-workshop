@@ -3,12 +3,16 @@ use super::prebattle::StoryFormationFrame;
 use super::*;
 use crate::commands::automation::cn_nav::capture_original_frame_until;
 use crate::commands::settings::storm_pods::{self, PodEvidence, PodSource, PodUnlock};
+use crate::commands::settings::AdbDeviceSettings;
 use crate::screen::{NormRect, OcrFragment, QuestItems, TeapotState};
 use crate::sync_util::MutexExt;
 
 const ITEM_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const ROTATION: Duration = Duration::from_secs(8);
+const LOCKED_CONFIRM_WINDOW: Duration = ROTATION.saturating_add(Duration::from_secs(1));
 const FIXED_ABSENCE: Duration = Duration::from_secs(1);
+const MAX_LIVE_FRAME_GAP: Duration = Duration::from_secs(2);
+const MAX_REPEAT_FRAME_GAP: Duration = Duration::from_millis(600);
 const FRESH_WINDOW: Duration = Duration::from_millis(1200);
 const POLL: Duration = Duration::from_millis(140);
 const DIALOG_APPEAR_GRACE: Duration = Duration::from_secs(2);
@@ -134,6 +138,10 @@ impl ItemCheck {
         !self.seen_on && !self.tapped && self.uncertain_since.is_some()
     }
 
+    fn unseen(&self) -> bool {
+        !self.icon_seen && !self.seen_on && !self.tapped
+    }
+
     fn after_modal(&self) -> Self {
         Self {
             icon_seen: self.icon_seen || self.tapped,
@@ -144,11 +152,7 @@ impl ItemCheck {
 
     fn ready(&self, wanted: bool, absent_allowed: bool) -> bool {
         self.matched
-            || (!wanted
-                && !self.icon_seen
-                && !self.tapped
-                && absent_allowed
-                && self.uncertain_since.is_none())
+            || (!wanted && self.unseen() && absent_allowed && self.uncertain_since.is_none())
     }
 
     fn observe_rotating_absence(&mut self, now: Instant, other_confirmed: bool) {
@@ -169,13 +173,7 @@ impl ItemCheck {
         if absent {
             self.matched = false;
         }
-        if absent
-            && !wanted
-            && !self.icon_seen
-            && !self.seen_on
-            && !self.tapped
-            && self.uncertain_since.is_some()
-        {
+        if absent && !wanted && self.unseen() && self.uncertain_since.is_some() {
             let since = *self.fixed_absent_since.get_or_insert(now);
             if now.duration_since(since) >= FIXED_ABSENCE {
                 self.uncertain_since = None;
@@ -238,13 +236,70 @@ impl ItemSnapshot {
     }
 }
 
+struct FrameWindow {
+    start_at: Instant,
+    last_frame_id: Option<u64>,
+    last_new_frame_at: Instant,
+}
+
+impl FrameWindow {
+    fn new(frame_id: Option<u64>, now: Instant) -> Self {
+        Self {
+            start_at: now,
+            last_frame_id: frame_id,
+            last_new_frame_at: now,
+        }
+    }
+
+    fn elapsed(&mut self, frame_id: Option<u64>, now: Instant, max_gap: Duration) -> Duration {
+        match (self.last_frame_id, frame_id) {
+            (Some(last), Some(id)) if id <= last => return Duration::ZERO,
+            (Some(_), Some(_)) if now.duration_since(self.last_new_frame_at) <= max_gap => {
+                self.last_frame_id = frame_id;
+                self.last_new_frame_at = now;
+            }
+            // Static reads can corroborate an ordinary observation, but cannot
+            // extend a live window or bridge a gap in the decoder's output.
+            (None, None) => return now.duration_since(self.start_at),
+            (Some(_), None) => {}
+            _ => *self = Self::new(frame_id, now),
+        }
+        self.last_new_frame_at.duration_since(self.start_at)
+    }
+}
+
 #[derive(Default)]
 struct SingleTeapot {
-    off_since: Option<(Point, Instant)>,
-    absent_since: Option<Instant>,
+    matched_since: Option<(Point, bool, FrameWindow)>,
+    absent_since: Option<FrameWindow>,
+    locked_since: Option<FrameWindow>,
 }
 
 impl SingleTeapot {
+    // Observe in parallel with tea reconciliation. Even an empty tea slot
+    // takes a full rotation to confirm, and a late pod must still veto it.
+    fn verified_absence(
+        &mut self,
+        controls: &QuestItems,
+        eligible: bool,
+        repeat: bool,
+        now: Instant,
+    ) -> bool {
+        if !eligible || pod_visible(controls) || controls.frame_id.is_none() {
+            self.locked_since = None;
+            return false;
+        }
+        let (window, gap) = if repeat {
+            (FIXED_ABSENCE, MAX_REPEAT_FRAME_GAP)
+        } else {
+            (LOCKED_CONFIRM_WINDOW, MAX_LIVE_FRAME_GAP)
+        };
+        self.locked_since
+            .get_or_insert_with(|| FrameWindow::new(controls.frame_id, now))
+            .elapsed(controls.frame_id, now, gap)
+            >= window
+    }
+
     // Do not use the age of the page as the age of an observation. A fade,
     // an icon, or a switch transition starts a new window.
     fn confirmed_absence(&mut self, controls: &QuestItems, now: Instant) -> bool {
@@ -258,24 +313,34 @@ impl SingleTeapot {
             self.absent_since = None;
             return false;
         }
-        now.duration_since(*self.absent_since.get_or_insert(now)) >= ROTATION
+        self.absent_since
+            .get_or_insert_with(|| FrameWindow::new(controls.frame_id, now))
+            .elapsed(controls.frame_id, now, MAX_LIVE_FRAME_GAP)
+            >= ROTATION
     }
 
-    fn observe(&mut self, controls: &QuestItems, now: Instant) -> bool {
-        let TeapotState::Off { point } = controls.teapot else {
-            self.off_since = None;
-            return false;
+    fn observe(&mut self, controls: &QuestItems, wanted: bool, now: Instant) -> bool {
+        let point = match controls.teapot {
+            TeapotState::On { point } if wanted => point,
+            TeapotState::Off { point } if !wanted => point,
+            _ => {
+                self.matched_since = None;
+                return false;
+            }
         };
         if pod_visible(controls) {
-            self.off_since = None;
+            self.matched_since = None;
             return false;
         }
-        if let Some((anchor, since)) = self.off_since {
-            if (point.x - anchor.x).abs() < 0.008 && (point.y - anchor.y).abs() < 0.012 {
-                return now.duration_since(since) > 2 * ROTATION;
+        if let Some((anchor, on, watch)) = &mut self.matched_since {
+            if *on == wanted
+                && (point.x - anchor.x).abs() < 0.008
+                && (point.y - anchor.y).abs() < 0.012
+            {
+                return watch.elapsed(controls.frame_id, now, MAX_LIVE_FRAME_GAP) > 2 * ROTATION;
             }
         }
-        self.off_since = Some((point, now));
+        self.matched_since = Some((point, wanted, FrameWindow::new(controls.frame_id, now)));
         false
     }
 }
@@ -289,7 +354,7 @@ fn pod_visible(raw: &QuestItems) -> bool {
 }
 
 fn can_omit_pod(pod: &ItemCheck, wanted: bool, tea_ready: bool, proof: bool) -> bool {
-    !wanted && tea_ready && !pod.icon_seen && !pod.tapped && proof
+    !wanted && tea_ready && pod.unseen() && proof
 }
 
 fn allows_raw_story_item_recheck(config: &RunConfig, repeat: bool, wanted: [bool; 2]) -> bool {
@@ -322,6 +387,18 @@ fn failure_hint(pending: &str, requested: bool) -> String {
 }
 
 impl Runner {
+    fn pod_verified_locked(&mut self) -> bool {
+        let Some(host) = self.io.desktop() else {
+            return false;
+        };
+        let Some(serial) = host.adb.serial() else {
+            return false;
+        };
+        let settings = host.app.state::<Mutex<AdbDeviceSettings>>();
+        let settings = settings.lock_or_recover();
+        settings.pod_evidence(serial).verified_locked()
+    }
+
     fn record_pod(&mut self, evidence: PodEvidence) {
         if let Some(host) = self.io.desktop() {
             if let Some(serial) = host.adb.serial() {
@@ -485,6 +562,14 @@ impl Runner {
     }
 
     pub(super) fn sync_cn_quest_items(&mut self, repeat: bool) -> AutomationResult<bool> {
+        self.sync_cn_quest_items_with(repeat, Self::pod_verified_locked)
+    }
+
+    fn sync_cn_quest_items_with(
+        &mut self,
+        repeat: bool,
+        device_lock: fn(&mut Self) -> bool,
+    ) -> AutomationResult<bool> {
         let screen = if repeat {
             Screen::BattleResultContinue
         } else {
@@ -544,8 +629,11 @@ impl Runner {
             self.record_item_icons(&controls, &mut checks);
             let mut last = ItemSnapshot::from_controls(&controls);
             let now = self.clock.now();
-            let non_rotating = !repeat && tea.observe(&controls, now);
-            let pod_absent = !repeat && tea.confirmed_absence(&controls, now);
+            let verified_locked = !wanted[1] && checks[1].unseen() && device_lock(self);
+            let locked_absent = tea.verified_absence(&controls, verified_locked, repeat, now);
+            let non_rotating =
+                !repeat && !verified_locked && tea.observe(&controls, wanted[0], now);
+            let pod_absent = (repeat || tea.confirmed_absence(&controls, now)) && !verified_locked;
             // On TeamConfirm, tapping the rotating item button can open the translucent
             // `道具自动使用设定` modal while `战斗开始` still matches `Screen::TeamConfirm`,
             // darkening the bottom bar so `read_quest_items` sees `Unknown`. Probe the
@@ -643,10 +731,10 @@ impl Runner {
                 }
                 let stable =
                     now.duration_since(last_tap) >= if repeat { FIXED_ABSENCE } else { ROTATION };
-                let allow_absence = absent && stable && (repeat || i != 1 || pod_absent);
+                let allow_absence = absent && stable && (i != 1 || pod_absent);
                 ready[i] = !unknown && checks[i].ready(wanted[i], allow_absence);
             }
-            // A saved lock describes an older frame. Only this visit can prove absence.
+            ready[1] |= can_omit_pod(&checks[1], wanted[1], ready[0], locked_absent);
             if !ready[1] && can_omit_pod(&checks[1], wanted[1], ready[0], non_rotating) {
                 self.record_pod(PodEvidence::new(
                     PodUnlock::Locked,
@@ -675,7 +763,8 @@ impl Runner {
                                 raw.teapot, raw.storm_pod
                             ),
                         );
-                        let still_off = tea.observe(&raw, self.clock.now());
+                        let still_off =
+                            !verified_locked && tea.observe(&raw, false, self.clock.now());
                         ready[1] = self.clock.now() < deadline
                             && story_pod_verified(&raw, &checks[1], still_off);
                         self.record_item_icons(&raw, &mut checks);
@@ -721,6 +810,7 @@ impl Runner {
                     check.matched = false;
                 }
                 checks[i].tapped = true;
+                tea.locked_since = None;
                 tapped_any = true;
                 last_tap = now;
                 self.emit(
@@ -804,6 +894,7 @@ mod tests {
     fn timeout_reports_current_readings_and_elapsed_uncertainty_in_item_order() {
         let start = Instant::now();
         let controls = QuestItems {
+            frame_id: None,
             teapot: TeapotState::Absent,
             storm_pod: TeapotState::Unknown,
             teapot_icon_visible: false,
@@ -835,6 +926,7 @@ mod tests {
         wanted: bool,
     ) -> bool {
         let controls = QuestItems {
+            frame_id: None,
             teapot: TeapotState::Absent,
             storm_pod,
             teapot_icon_visible: false,
@@ -947,6 +1039,7 @@ mod tests {
         let mut pod = ItemCheck::default();
         pod.observe(TeapotState::Unknown, false, false, Instant::now());
         let raw = QuestItems {
+            frame_id: None,
             teapot: TeapotState::Off {
                 point: Point::new(0.65, 0.94),
             },
@@ -969,6 +1062,7 @@ mod tests {
         let mut checks: [ItemCheck; 2] = Default::default();
         let point = Point::new(0.69, 0.94);
         let frame = |storm_pod, storm_pod_icon_visible| QuestItems {
+            frame_id: None,
             teapot: Off { point },
             storm_pod,
             teapot_icon_visible: false,
@@ -1036,6 +1130,7 @@ mod tests {
         pod.observe_rotating_absence(now + ROTATION, false);
         assert!(!pod.ready(false, true)); // ordinary quest remains blocked
         let raw = |storm_pod| QuestItems {
+            frame_id: None,
             teapot: Absent,
             storm_pod,
             teapot_icon_visible: false,
@@ -1048,6 +1143,7 @@ mod tests {
         for teapot in [Unknown, On { point }] {
             assert!(!story_pod_verified(
                 &QuestItems {
+                    frame_id: None,
                     teapot,
                     teapot_icon_visible: false,
                     storm_pod_icon_visible: false,
@@ -1064,6 +1160,288 @@ mod tests {
         assert!(!story_pod_verified(&raw(Off { point }), &pod, false));
     }
 
+    fn item_runner(repeat: bool, tea: &'static str, pod: &'static str, dimmed: bool) -> Runner {
+        use serde_json::json;
+        let project =
+            crate::commands::projects::new_project("test".into(), false, Default::default());
+        let mut config = RunConfig::from_project(&project);
+        config.use_teapot = tea == "on";
+        config.use_storm_pod = false;
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let mut runner = Runner::cancel_on_detection(config, &run);
+        let screen = if repeat {
+            "BattleResultContinue"
+        } else {
+            "TeamConfirm"
+        };
+        let mut frame_id = 0;
+        let cv = SidecarClient::scripted(move |req| match req["cmd"].as_str().unwrap() {
+            "detect" => Ok(json!({"screen":screen})),
+            "read_quest_items" => {
+                assert_eq!(req["repeat"], repeat);
+                frame_id += 1;
+                Ok(json!({
+                    "frameId":frame_id,
+                    "teapot":{"state":tea,"point":{"x":0.69,"y":0.94}},
+                    "stormPod":{"state":pod}, "stormPodIconVisible":dimmed,
+                }))
+            }
+            "ocr_region" => Ok(json!({"fragments":[]})),
+            "release_ocr" => Ok(json!({"ok":true})),
+            cmd => panic!("unexpected command {cmd}"),
+        });
+        runner.io = io::RunnerIo::Scripted(Box::new(cv));
+        runner
+    }
+
+    #[test]
+    fn verified_lock_observes_a_full_window_even_with_no_tea_or_ambiguous_background() {
+        for repeat in [false, true] {
+            let window = Duration::from_secs(if repeat { 1 } else { 9 });
+            for tea in ["absent", "on", "off"] {
+                for pod in ["unknown", "absent"] {
+                    let mut r = item_runner(repeat, tea, pod, false);
+                    let start = r.clock.now();
+                    assert!(r.sync_cn_quest_items_with(repeat, |_| true).unwrap());
+                    let elapsed = r.clock.elapsed(start);
+                    assert!(
+                        (window..window + POLL).contains(&elapsed),
+                        "{repeat} {tea} {pod}: {elapsed:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn verified_lock_never_skips_a_requested_or_dimmed_pod_or_unresolved_tea() {
+        for repeat in [false, true] {
+            for (tea, dimmed, wanted) in [
+                ("absent", true, false),
+                ("off", false, true),
+                ("unknown", false, false),
+            ] {
+                let mut r = item_runner(repeat, tea, "unknown", dimmed);
+                r.config.use_storm_pod = wanted;
+                assert!(!r.sync_cn_quest_items_with(repeat, |_| true).unwrap());
+                assert!(matches!(
+                    *r.state.lock_or_recover(),
+                    RunnerState::Error { .. }
+                ));
+            }
+            let mut offline = item_runner(repeat, "absent", "unknown", false);
+            assert!(!offline.sync_cn_quest_items(repeat).unwrap());
+        }
+        let mut modal = item_runner(true, "off", "unknown", false);
+        assert!(!modal
+            .sync_cn_quest_items_dialog(Point::new(0.5, 0.8), [false; 2], &Default::default())
+            .unwrap());
+    }
+
+    #[test]
+    fn verified_absence_needs_new_ids_without_a_stall_or_missing_metadata() {
+        use TeapotState::*;
+        let start = Instant::now();
+        for repeat in [false, true] {
+            let (window, gap) = if repeat {
+                (FIXED_ABSENCE, MAX_REPEAT_FRAME_GAP)
+            } else {
+                (LOCKED_CONFIRM_WINDOW, MAX_LIVE_FRAME_GAP)
+            };
+            let mut items = QuestItems {
+                frame_id: None,
+                teapot: On {
+                    point: Point::new(0.69, 0.94),
+                },
+                storm_pod: Absent,
+                teapot_icon_visible: true,
+                storm_pod_icon_visible: false,
+            };
+            let mut tea = SingleTeapot::default();
+            assert!(!tea.verified_absence(&items, true, repeat, start));
+            assert!(!tea.verified_absence(&items, true, repeat, start + window));
+            for delay in [
+                gap + Duration::from_millis(1),
+                window + Duration::from_millis(100),
+            ] {
+                let mut tea = SingleTeapot::default();
+                for (id, elapsed) in [(1, Duration::ZERO), (2, delay), (1, delay + POLL)] {
+                    items.frame_id = Some(id);
+                    assert!(!tea.verified_absence(&items, true, repeat, start + elapsed));
+                }
+                let mut elapsed = delay + gap;
+                let mut id = 3;
+                while elapsed < delay + window {
+                    items.frame_id = Some(id);
+                    assert!(!tea.verified_absence(&items, true, repeat, start + elapsed));
+                    id += 1;
+                    elapsed += gap;
+                }
+                items.frame_id = None;
+                assert!(!tea.verified_absence(&items, true, repeat, start + delay + window));
+                items.frame_id = Some(id);
+                assert!(!tea.verified_absence(&items, true, repeat, start + delay + window + POLL));
+            }
+            items.frame_id = Some(1);
+            for elapsed in [Duration::ZERO, ROTATION, 3 * ROTATION] {
+                assert!(!tea.confirmed_absence(&items, start + elapsed));
+                assert!(!tea.observe(&items, true, start + elapsed));
+            }
+        }
+    }
+
+    #[test]
+    fn stalled_live_frame_never_skips_the_late_pod_tap_on_either_page() {
+        use serde_json::json;
+        struct PodTap(Arc<AtomicBool>);
+        impl TouchBackend for PodTap {
+            fn name(&self) -> &'static str {
+                "pod test"
+            }
+            fn tap(&mut self, x: u32, y: u32) -> Result<(), String> {
+                assert_eq!((x, y), Point::new(0.69, 0.94).to_physical(1920, 1080));
+                assert!(!self.0.swap(true, Ordering::SeqCst));
+                Ok(())
+            }
+            fn swipe(&mut self, _: (u32, u32), _: (u32, u32), _: u32) -> Result<(), String> {
+                unreachable!()
+            }
+            fn swipe_with_settle(
+                &mut self,
+                _: (u32, u32),
+                _: (u32, u32),
+                _: u32,
+                _: u32,
+            ) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+        for repeat in [false, true] {
+            let mut runner = item_runner(repeat, "off", "absent", false);
+            let tapped = Arc::new(AtomicBool::new(false));
+            runner.touch = click_firewall::ClickFirewall::new(
+                Box::new(PodTap(tapped.clone())),
+                (1920, 1080),
+                Server::Cn,
+                &runner.config,
+            );
+            let start = runner.clock.now();
+            let clock = runner.clock.clone();
+            let switch = tapped.clone();
+            let stall = Duration::from_millis(if repeat { 1260 } else { 9240 });
+            let screen = if repeat {
+                "BattleResultContinue"
+            } else {
+                "TeamConfirm"
+            };
+            let cv = SidecarClient::scripted(move |req| match req["cmd"].as_str().unwrap() {
+                "detect" => Ok(json!({"screen":screen})),
+                "read_quest_items" => {
+                    let (id, state) = if clock.elapsed(start) < stall {
+                        (1, "absent")
+                    } else if switch.load(Ordering::SeqCst) {
+                        (3, "off")
+                    } else {
+                        (2, "on")
+                    };
+                    Ok(json!({
+                        "frameId":id, "teapot":{"state":"off","point":{"x":0.65,"y":0.94}},
+                        "stormPod":{"state":state,"point":{"x":0.69,"y":0.94}}
+                    }))
+                }
+                "ocr_region" => Ok(json!({"fragments":[]})),
+                "release_ocr" => Ok(json!({"ok":true})),
+                cmd => panic!("unexpected command {cmd}"),
+            });
+            runner.io = io::RunnerIo::Scripted(Box::new(cv));
+            assert!(runner.sync_cn_quest_items_with(repeat, |_| true).unwrap());
+            assert!(tapped.load(Ordering::SeqCst));
+            assert!(runner.clock.elapsed(start) >= stall + POLL);
+        }
+    }
+
+    #[test]
+    fn lock_watch_restarts_on_revocation_and_cannot_override_live_evidence_or_a_request() {
+        use TeapotState::*;
+        let t = Instant::now();
+        for repeat in [false, true] {
+            let mut watch = SingleTeapot::default();
+            let mut items = QuestItems {
+                frame_id: None,
+                teapot: Absent,
+                storm_pod: Unknown,
+                teapot_icon_visible: false,
+                storm_pod_icon_visible: false,
+            };
+            let mut pod = ItemCheck::default();
+            let window = Duration::from_secs(if repeat { 1 } else { 9 });
+            let step = Duration::from_millis(500);
+            let steps = if repeat { 2 } else { 18 };
+            for i in 0..=steps {
+                items.frame_id = Some(u64::from(i) + 1);
+                assert_eq!(
+                    watch.verified_absence(&items, true, repeat, t + step * i),
+                    i == steps
+                );
+            }
+            assert!(!watch.verified_absence(&items, false, repeat, t + window + POLL));
+            let mut proof = false;
+            for i in 0..=steps {
+                items.frame_id = Some(u64::from(steps + i) + 2);
+                proof = watch.verified_absence(&items, true, repeat, t + 2 * ROTATION + step * i);
+                assert_eq!(proof, i == steps);
+            }
+            assert!(!can_omit_pod(&pod, true, true, proof));
+            assert!(!can_omit_pod(&pod, false, false, proof));
+            items.storm_pod_icon_visible = true;
+            assert_eq!(pod.observe_icon(&items).unwrap().state, PodUnlock::Unlocked);
+            assert!(!watch.verified_absence(&items, true, repeat, t + 5 * ROTATION));
+            items.storm_pod_icon_visible = false;
+            assert!(!watch.verified_absence(&items, true, repeat, t + 6 * ROTATION));
+            assert!(!can_omit_pod(&pod.after_modal(), false, true, proof));
+            for (seen_on, tapped) in [(true, false), (false, true)] {
+                let history = ItemCheck {
+                    seen_on,
+                    tapped,
+                    ..Default::default()
+                };
+                assert!(!can_omit_pod(&history, false, true, proof));
+            }
+        }
+    }
+
+    #[test]
+    fn non_rotating_tea_on_needs_a_matching_state_and_anchor_for_over_two_cycles() {
+        use TeapotState::*;
+        let start = Instant::now();
+        let point = Point::new(0.69, 0.94);
+        let mut tea = SingleTeapot::default();
+        let mut items = QuestItems {
+            frame_id: None,
+            teapot: On { point },
+            storm_pod: Unknown,
+            teapot_icon_visible: true,
+            storm_pod_icon_visible: false,
+        };
+        assert!(!tea.observe(&items, true, start));
+        assert!(!tea.observe(&items, true, start + 2 * ROTATION));
+        assert!(tea.observe(&items, true, start + 2 * ROTATION + POLL));
+        items.teapot = On {
+            point: Point::new(0.73, 0.94),
+        };
+        assert!(!tea.observe(&items, true, start + 3 * ROTATION));
+        assert!(!tea.observe(&items, false, start + 6 * ROTATION));
+        assert!(!tea.observe(&items, true, start + 7 * ROTATION));
+        items.teapot = Off { point };
+        assert!(!tea.observe(&items, true, start + 10 * ROTATION));
+
+        let mut r = item_runner(false, "on", "unknown", false);
+        let start = r.clock.now();
+        assert!(r.sync_cn_quest_items(false).unwrap());
+        let elapsed = r.clock.elapsed(start);
+        assert!(elapsed > 2 * ROTATION && elapsed <= 2 * ROTATION + POLL);
+    }
+
     #[test]
     fn old_lock_then_tea_off_then_rotating_pod_on_requires_an_explicit_off() {
         use TeapotState::*;
@@ -1076,6 +1454,7 @@ mod tests {
             let mut frame = |state, elapsed| {
                 let now = start + elapsed;
                 let items = QuestItems {
+                    frame_id: None,
                     teapot: Off { point },
                     storm_pod: state,
                     teapot_icon_visible: false,
@@ -1084,11 +1463,13 @@ mod tests {
                 if let Some(live) = pod.observe_icon(&items) {
                     evidence = live;
                 }
-                let quiet = tea.observe(&items, now);
+                let quiet = tea.observe(&items, false, now);
+                let locked = tea.verified_absence(&items, evidence.verified_locked(), false, now);
                 let absent = tea.confirmed_absence(&items, now);
                 let tap = pod.observe(items.storm_pod, false, false, now);
+                pod.tapped |= tap.is_some();
                 (
-                    pod.ready(false, absent) || can_omit_pod(&pod, false, true, quiet),
+                    pod.ready(false, absent) || can_omit_pod(&pod, false, true, quiet || locked),
                     evidence.state,
                     tap.is_some(),
                 )
@@ -1118,15 +1499,16 @@ mod tests {
         let point = Point::new(0.6906, 0.9417);
         let mut tea = SingleTeapot::default();
         let mut controls = QuestItems {
+            frame_id: None,
             teapot: Off { point },
             storm_pod: Unknown,
             teapot_icon_visible: false,
             storm_pod_icon_visible: false,
         };
         let start = Instant::now();
-        assert!(!tea.observe(&controls, start));
-        assert!(!tea.observe(&controls, start + 2 * ROTATION));
-        assert!(tea.observe(&controls, start + 2 * ROTATION + POLL));
+        assert!(!tea.observe(&controls, false, start));
+        assert!(!tea.observe(&controls, false, start + 2 * ROTATION));
+        assert!(tea.observe(&controls, false, start + 2 * ROTATION + POLL));
         let mut pod = ItemCheck::default();
         assert!(can_omit_pod(&pod, false, true, true));
         assert!(story_pod_verified(&controls, &pod, true));
@@ -1134,11 +1516,11 @@ mod tests {
         assert!(!can_omit_pod(&pod, false, false, true));
         assert!(!can_omit_pod(&pod, false, true, false));
         controls.teapot = Unknown;
-        assert!(!tea.observe(&controls, start + 3 * ROTATION));
+        assert!(!tea.observe(&controls, false, start + 3 * ROTATION));
         controls.teapot = Off { point };
-        assert!(!tea.observe(&controls, start + 4 * ROTATION));
+        assert!(!tea.observe(&controls, false, start + 4 * ROTATION));
         controls.storm_pod_icon_visible = true;
-        assert!(!tea.observe(&controls, start + 7 * ROTATION));
+        assert!(!tea.observe(&controls, false, start + 7 * ROTATION));
         assert!(!story_pod_verified(&controls, &pod, true));
         controls.storm_pod_icon_visible = false;
         controls.storm_pod = On { point };

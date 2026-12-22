@@ -3,7 +3,7 @@
 use super::*;
 
 use crate::touch::TouchTiming;
-use crate::screen::OcrFragment;
+use crate::screen::{ConfirmFailure, OcrFragment};
 
 mod network_retry;
 mod support_unavailable;
@@ -56,7 +56,7 @@ pub(super) struct ClickFirewall {
 
 pub(super) const BARE_DEFEAT: &str = "检测到战败画面，已暂停点击";
 
-const STALE_CONFIRM: &str = "确认弹窗画面在点击前发生变化，已取消本次点击并暂停核对";
+pub(super) use crate::screen::STALE_CONFIRM;
 
 // Sample the title, icon, quantity control and button independently. Also
 // isolate the digits in the actual OCR quote so a tiny change isn't averaged
@@ -349,6 +349,7 @@ impl ClickFirewall {
         intent: Intent,
     ) -> Result<Option<RecoverySpend>, String> {
         self.dispatch_checked(port, cancel, gesture, intent, |_, submit| submit())
+            .map_err(|err| err.to_string())
     }
 
     pub(super) fn dispatch_checked(
@@ -359,9 +360,9 @@ impl ClickFirewall {
         intent: Intent,
         before_spend: impl FnOnce(
             RecoverySpend,
-            &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String>,
-    ) -> Result<Option<RecoverySpend>, String> {
+            &mut dyn FnMut() -> Result<(), ConfirmFailure>,
+        ) -> Result<(), ConfirmFailure>,
+    ) -> Result<Option<RecoverySpend>, ConfirmFailure> {
         if cancel.load(Ordering::Acquire) {
             return Err("操作已取消".into());
         }
@@ -396,8 +397,7 @@ impl ClickFirewall {
                         regions = confirmation_regions(&body.fragments, point);
                         before = confirmation_luma(frame, &regions)?;
                         Ok(())
-                    })
-                    .map_err(|err| err.to_string())?
+                    })?
                     .filter(|id| *id > 0)
                     .ok_or(STALE_CONFIRM)?;
                 let spend = quote.ok_or(STALE_CONFIRM)?;
@@ -405,7 +405,10 @@ impl ClickFirewall {
                 let mut recheck = || {
                     verified = stream
                         .verify_confirmation(verified, screen, slider, &regions, &before)
-                        .map_err(|_| STALE_CONFIRM.to_owned())?;
+                        .map_err(|failure| match failure {
+                            ConfirmFailure::FrameUnstable => failure,
+                            ConfirmFailure::Rejected(_) => STALE_CONFIRM.into(),
+                        })?;
                     Ok(())
                 };
                 recheck()?;
@@ -437,10 +440,10 @@ impl ClickFirewall {
         spend: RecoverySpend,
         transaction: impl FnOnce(
             RecoverySpend,
-            &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String>,
-        mut recheck: impl FnMut() -> Result<(), String>,
-    ) -> Result<(), String> {
+            &mut dyn FnMut() -> Result<(), ConfirmFailure>,
+        ) -> Result<(), ConfirmFailure>,
+        mut recheck: impl FnMut() -> Result<(), ConfirmFailure>,
+    ) -> Result<(), ConfirmFailure> {
         let Gesture::Tap(point) = gesture else {
             return Err("未授权的回复确认手势".into());
         };
@@ -454,13 +457,13 @@ impl ClickFirewall {
             }
             recheck()?;
             runtime::input_if_active(cancel, || dispatched = true)
-                .ok_or_else(|| "操作已取消".to_owned())
+                .ok_or_else(|| "操作已取消".into())
         })?;
         if !dispatched {
             return Err("回复确认未发送".into());
         }
         // No journal lock spans the potentially blocking touch transport.
-        self.backend.tap(x, y)
+        self.backend.tap(x, y).map_err(ConfirmFailure::from)
     }
 
     /// Verification must run after the potentially slow OCR round trip.

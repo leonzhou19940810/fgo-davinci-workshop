@@ -168,7 +168,9 @@ function StormPodSetting() {
     ? [status.serial, podStates[status.state], status.source && podSources[status.source]].filter(Boolean).join(" · ")
     : "请先选择 ADB 设备";
   return (
-    <SettingsRow label={label} description={error || details}>
+    <SettingsRow label={label} description={error || (status
+      ? `${details}。在游戏中识别到风暴罐图标后，本设备的状态会自动改为「已解锁」。`
+      : details)}>
       {status && status.state !== "unknown" && (
         <Button size="1" variant="ghost" disabled={pending} onClick={() => void save(false)}>重置</Button>
       )}

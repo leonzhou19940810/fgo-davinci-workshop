@@ -182,7 +182,13 @@ impl SidecarClient {
         if let Some(error) = response["error"].as_str() {
             return Err(error.into());
         }
-        serde_json::from_value(response).map_err(|err| format!("出击道具状态无效：{err}").into())
+        let mut items: QuestItems =
+            serde_json::from_value(response).map_err(|err| format!("出击道具状态无效：{err}"))?;
+        // An original ADB image cannot advance the scrcpy observation window.
+        if image.is_some() {
+            items.frame_id = None;
+        }
+        Ok(items)
     }
 
     /// Read the N/9 stock beside the verified pod control, without changing it.

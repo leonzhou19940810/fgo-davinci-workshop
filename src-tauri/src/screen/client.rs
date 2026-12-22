@@ -9,6 +9,7 @@ use super::recovery::{
     is_fatal_transport_error, is_timeout_transport_error, CONSECUTIVE_TIMEOUT_UNHEALTHY_THRESHOLD,
 };
 use super::transport::SidecarTransport;
+use super::ConfirmFailure;
 use crate::commands::settings::{
     TouchControlMode, TouchControlSettings, TouchControlSettingsState,
 };
@@ -858,6 +859,21 @@ impl SidecarClient {
         ))
     }
 
+    #[cfg(test)]
+    pub(crate) fn scripted_stream(
+        reply: impl FnMut(&serde_json::Value) -> CvResult<serde_json::Value> + Send + Sync + 'static,
+    ) -> Self {
+        let mut cv = Self::scripted(reply);
+        cv.stream = Some(StreamSession {
+            size: (1920, 1080),
+            device: None,
+            control_mode: TouchControlMode::default(),
+            control: None,
+            last_frame_id: None,
+        });
+        cv
+    }
+
     pub(crate) fn verify_confirmation_head(
         &mut self,
         after: u64,
@@ -865,7 +881,7 @@ impl SidecarClient {
         slider: Option<&str>,
         regions: &[super::NormRect],
         baseline: &[f64],
-    ) -> CvResult<u64> {
+    ) -> Result<u64, ConfirmFailure> {
         if !self.is_healthy() || self.stream_frame_id() != Some(after) {
             return Err("回复确认视频会话已变化".into());
         }
@@ -877,6 +893,12 @@ impl SidecarClient {
             }),
         )?;
         let reply = self.send_recv(&req)?;
+        if reply["ok"] == false
+            && reply["error"] == "stale confirmation"
+            && reply["reason"] == "frame_unstable"
+        {
+            return Err(ConfirmFailure::FrameUnstable);
+        }
         let id = reply["frameId"]
             .as_u64()
             .filter(|id| *id >= after && reply["ok"] == true && reply.get("error").is_none())

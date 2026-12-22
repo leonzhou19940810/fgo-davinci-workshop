@@ -2,11 +2,14 @@
 
 use super::click_firewall::{Gesture, Intent};
 use super::*;
+use crate::screen::ConfirmFailure;
 use crate::sync_util::MutexExt;
 
 const AP_RECOVERY_CLOSE_POLL: Duration = Duration::from_millis(300);
 const AP_RECOVERY_CLOSE_TIMEOUT: Duration = Duration::from_secs(6);
 const AP_RECOVERY_SCROLL_SETTLE: Duration = Duration::from_millis(500);
+const CONFIRM_RETRIES: u8 = 2;
+const CONFIRM_RETRY_SETTLE: Duration = Duration::from_millis(400);
 pub(crate) const AP_RECOVERY_TAP_SETTLE: Duration = Duration::from_millis(500);
 
 pub(crate) fn ap_recovery_confirm_wait_duration(wait_ms: u32) -> Duration {
@@ -231,7 +234,7 @@ impl Runner {
             + ap_recovery_confirm_wait_duration(self.config.ap_recovery_confirm_wait_ms);
         while self.clock.now() < deadline {
             if self.is_cancelled() {
-                return Ok(ApRecoveryUseOutcome::Failed);
+                return Err("操作已取消".into());
             }
             self.clock.sleep(
                 deadline
@@ -240,46 +243,80 @@ impl Runner {
             );
         }
         if self.is_cancelled() {
-            return Ok(ApRecoveryUseOutcome::Failed);
+            return Err("操作已取消".into());
         }
+        let story = self
+            .config
+            .story_clear
+            .then(|| (self.app().clone(), self.cancel.clone()));
+        self.confirm_ap_recovery_item(item.item, |quote, submit| {
+            if let Some((app, cancel)) = &story {
+                crate::commands::automation::cn_chapter_clear::reserve_story_apple(
+                    app, cancel, quote.item, submit,
+                )
+            } else {
+                submit()
+            }
+        })
+    }
+
+    fn confirm_ap_recovery_item(
+        &mut self,
+        item: ApRecoveryItem,
+        mut authorize: impl FnMut(
+            RecoverySpend,
+            &mut dyn FnMut() -> Result<(), ConfirmFailure>,
+        ) -> Result<(), ConfirmFailure>,
+    ) -> AutomationResult<ApRecoveryUseOutcome> {
         let remaining = self
             .config
             .ap_recovery_limits
-            .get(item.item)
-            .map(|limit| limit.saturating_sub(self.ap_recovery_usage.get(item.item)));
-        let gesture = Gesture::Tap(ap_recovery_confirm_point(item.item));
-        let intent = Intent::ConfirmRecovery(item.item, remaining);
-        let spend = if self.config.story_clear {
+            .get(item)
+            .map(|limit| limit.saturating_sub(self.ap_recovery_usage.get(item)));
+        let mut retries = 0;
+        let spend = loop {
+            if self.is_cancelled() {
+                return Err("操作已取消".into());
+            }
             if self.resume_pending() {
                 return Err(checkpoint::UNPROVEN.into());
             }
-            let app = self.app().clone();
             let mut attempted = None;
             let result = self.touch.dispatch_checked(
                 self.io.port(),
                 &self.cancel,
-                gesture,
-                intent,
+                Gesture::Tap(ap_recovery_confirm_point(item)),
+                Intent::ConfirmRecovery(item, remaining),
                 |quote, submit| {
-                    crate::commands::automation::cn_chapter_clear::reserve_story_apple(
-                        &app,
-                        &self.cancel,
-                        quote.item,
-                        submit,
-                    )?;
+                    authorize(quote, submit)?;
+                    // Both paths commit here, before transport can lose its receipt.
                     attempted = Some(quote);
                     Ok(())
                 },
             );
-            if let Some(quote) = attempted {
+            if let Some(quote) = attempted.filter(|_| self.config.story_clear) {
                 self.config.story_apple_attempts += 1;
                 self.record_ap_recovery_usage(quote);
             }
-            result?
-        } else {
-            self.try_gesture(gesture, intent)?
-        }
-        .ok_or("未能核对回复道具确认信息")?;
+            if attempted.is_none()
+                && retries < CONFIRM_RETRIES
+                && matches!(&result, Err(ConfirmFailure::FrameUnstable))
+                && !self.is_cancelled()
+            {
+                retries += 1;
+                self.emit(
+                    "APRecovery",
+                    &format!(
+                        "确认弹窗仍在变化，稍候重新核对（第 {retries}/{CONFIRM_RETRIES} 次重试）…"
+                    ),
+                );
+                self.clock.sleep(CONFIRM_RETRY_SETTLE);
+                continue;
+            }
+            break result
+                .map_err(|failure| failure.to_string())?
+                .ok_or("未能核对回复道具确认信息")?;
+        };
         self.clock.sleep(AP_RECOVERY_TAP_SETTLE);
         self.wait_for_ap_recovery_to_close(spend)
     }
@@ -384,10 +421,19 @@ impl Runner {
     fn finish_story_ap_attempt(
         &mut self,
         result: AutomationResult<StoryApRecoveryOutcome>,
+        attempts_before: u8,
     ) -> AutomationResult<()> {
         use StoryApRecoveryOutcome::*;
         let outcome = match result {
             Ok(outcome) => outcome,
+            Err(error) if self.is_cancelled() => {
+                // Only a commit in this attempt counts. Earlier apples can
+                // already be on the ledger when a pre-submit stop arrives.
+                if self.config.story_apple_attempts == attempts_before {
+                    return Err(error);
+                }
+                UncertainOutcome
+            }
             Err(error) => {
                 self.progress.lock_or_recover().story_ap_recovery =
                     Some(FirewallOrRecognitionError(error.to_string()));
@@ -410,8 +456,9 @@ impl Runner {
 
     pub(crate) fn handle_ap_recovery(&mut self) -> AutomationResult<()> {
         if self.config.story_clear {
+            let attempts_before = self.config.story_apple_attempts;
             let result = self.story_ap_attempt();
-            return self.finish_story_ap_attempt(result);
+            return self.finish_story_ap_attempt(result, attempts_before);
         }
         if self.config.ap_recovery_items.is_empty() {
             self.emit("APRecovery", "行动力不足且未配置自动吃苹果，停止");
@@ -507,4 +554,449 @@ fn animated_apple_list_has_bounded_retries_and_preserves_recognition_errors() {
     })
     .unwrap_err();
     assert_eq!(error.to_string(), "OCR 读取失败");
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use super::*;
+    use crate::runner::clock::{Clock, VirtualClock};
+    use serde_json::json;
+
+    const GOLD: ApRecoveryItem = ApRecoveryItem::Gold;
+    const QUOTE: &str = "消耗1个黄金果实，回复行动力，是否执行？决定";
+    const ROW: Point = Point::new(0.3, 0.4);
+
+    #[derive(Default)]
+    struct Trace {
+        selections: usize,
+        attempts: usize,
+        verifications: usize,
+        taps: usize,
+        lost_receipt: bool,
+        cancel_on_tap: Option<Arc<AtomicBool>>,
+    }
+
+    const SILVER: ApRecoveryItem = ApRecoveryItem::Silver;
+    const SILVER_QUOTE: &str = "白银果实的消耗数：1个，是否执行消耗白银果实来回复行动力？决定";
+
+    struct Touch(Arc<Mutex<Trace>>, Point);
+
+    impl TouchBackend for Touch {
+        fn name(&self) -> &'static str {
+            "AP test"
+        }
+        fn tap(&mut self, x: u32, y: u32) -> Result<(), String> {
+            let mut trace = self.0.lock().unwrap();
+            if (x, y) == ROW.to_physical(1920, 1080) {
+                trace.selections += 1;
+                return Ok(());
+            }
+            assert_eq!((x, y), self.1.to_physical(1920, 1080));
+            trace.taps += 1;
+            if let Some(cancel) = &trace.cancel_on_tap {
+                cancel.store(true, Ordering::Release);
+            }
+            // Even an identical transport error must not replay a submitted tap.
+            if trace.lost_receipt {
+                return Err(click_firewall::STALE_CONFIRM.into());
+            }
+            Ok(())
+        }
+        fn swipe(&mut self, _: (u32, u32), _: (u32, u32), _: u32) -> Result<(), String> {
+            unreachable!()
+        }
+        fn swipe_with_settle(
+            &mut self,
+            _: (u32, u32),
+            _: (u32, u32),
+            _: u32,
+            _: u32,
+        ) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+
+    fn runner(
+        story: bool,
+        stale: usize,
+        late: bool,
+        text: &'static str,
+    ) -> (Runner, Arc<Mutex<Trace>>) {
+        scripted_runner(story, GOLD, stale, late, text, "frame_unstable")
+    }
+
+    fn scripted_runner(
+        story: bool,
+        item: ApRecoveryItem,
+        vetoes: usize,
+        late: bool,
+        text: &'static str,
+        reason: &'static str,
+    ) -> (Runner, Arc<Mutex<Trace>>) {
+        let project =
+            crate::commands::projects::new_project("test".into(), false, Default::default());
+        let mut config = RunConfig::from_project(&project);
+        config.ap_recovery_items = vec![item];
+        config.ap_recovery_confirm_wait_ms = 1000;
+        config.story_clear = story;
+        config.chapter_clear = story;
+        config.story_push_allow_apple_recovery = story;
+        let trace = Arc::new(Mutex::new(Trace::default()));
+        let log = trace.clone();
+        let icon = (item == SILVER).then_some(ap_recovery_template(item).template_key);
+        let cv = SidecarClient::scripted_stream(move |req| {
+            let mut trace = log.lock().unwrap();
+            let attempt = trace.attempts;
+            match req["cmd"].as_str().unwrap() {
+                "freeze_stream_frame" => {
+                    trace.attempts += 1;
+                    Ok(
+                        json!({"ok":true, "streamAlive":true, "frameId":trace.attempts * 10,
+                              "width":1920, "height":1080}),
+                    )
+                }
+                "clear_frozen_frame" | "stop_stream" => Ok(json!({"ok":true})),
+                "detect" if trace.taps == 1 => Ok(json!({"screen":"TeamConfirm"})),
+                "detect" if reason == "initial_screen" => Ok(json!({"screen":"Battle"})),
+                "detect" if reason == "initial_icon" => Ok(json!({
+                    "screen":"APRecovery", "apSliderTemplate":ap_recovery_template(ApRecoveryItem::Bronze).template_key
+                })),
+                "detect" => Ok(json!({"screen":"APRecovery", "apSliderTemplate":icon})),
+                "ocr_region" => {
+                    let text = if attempt == 0 {
+                        "行动力回复"
+                    } else {
+                        text
+                    };
+                    if text.is_empty() {
+                        return Err("OCR 读取失败".into());
+                    }
+                    Ok(
+                        json!({"fragments":[{"text":text, "region":req["region"], "ocrConfidence":0.99}]}),
+                    )
+                }
+                "read_region_luma" => Ok(json!({"ok":true,
+                    "meanLuma":if reason == "invalid_luma" { 256 } else { 110 }})),
+                "verify_confirmation" => {
+                    trace.verifications += 1;
+                    assert_eq!(req["screen"], "APRecovery");
+                    assert_eq!(req["apSliderTemplate"], json!(icon));
+                    let after = req["afterFrameId"].as_u64().unwrap();
+                    if attempt <= vetoes && after % 10 == u64::from(late) {
+                        return match reason {
+                            "decoder" => Err("decoder stopped".into()),
+                            "legacy" => Ok(json!({"ok":false, "error":"stale confirmation"})),
+                            _ => Ok(
+                                json!({"ok":false, "error":"stale confirmation", "reason":reason}),
+                            ),
+                        };
+                    }
+                    Ok(json!({"ok":true, "frameId":after + 1}))
+                }
+                cmd => panic!("unexpected command {cmd}"),
+            }
+        });
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let mut runner = Runner::offline(
+            config,
+            vec![],
+            &run,
+            Arc::new(VirtualClock::default()),
+            Box::new(cv),
+            Box::new(Touch(trace.clone(), ap_recovery_confirm_point(item))),
+        );
+        runner.touch.observe(Screen::APRecovery);
+        (runner, trace)
+    }
+
+    #[test]
+    fn transient_stale_confirmation_rechecks_without_reselecting_or_double_counting() {
+        for stale in 0..=2 {
+            let (mut r, trace) = runner(false, stale, false, QUOTE);
+            let start = r.clock.now();
+            let outcome = r
+                .tap_ap_recovery_item(ap_recovery_template(GOLD), ROW)
+                .unwrap();
+            let ApRecoveryUseOutcome::Confirmed(spend) = outcome else {
+                panic!("expected closure")
+            };
+            assert_eq!(r.ap_recovery_usage.gold, 0);
+            r.record_ap_recovery_usage(spend);
+            assert_eq!(r.ap_recovery_usage.gold, 1);
+            let trace = trace.lock().unwrap();
+            assert_eq!(
+                (trace.selections, trace.attempts, trace.taps),
+                (1, stale + 1, 1)
+            );
+            assert_eq!(
+                r.clock.elapsed(start),
+                Duration::from_millis(1500 + 400 * stale as u64)
+            );
+        }
+    }
+
+    #[test]
+    fn same_silver_slider_can_stabilize_on_the_third_check() {
+        let (mut r, trace) =
+            scripted_runner(false, SILVER, 2, false, SILVER_QUOTE, "frame_unstable");
+        let start = r.clock.now();
+        let result = r
+            .confirm_ap_recovery_item(SILVER, |_, submit| submit())
+            .unwrap();
+        assert_eq!(
+            result,
+            ApRecoveryUseOutcome::Confirmed(RecoverySpend {
+                item: SILVER,
+                quantity: 1,
+            })
+        );
+        assert_eq!(r.clock.elapsed(start), Duration::from_millis(1300));
+        let trace = trace.lock().unwrap();
+        assert_eq!((trace.attempts, trace.verifications, trace.taps), (3, 4, 1));
+    }
+
+    #[test]
+    fn confirmation_rejects_initial_conflicts_and_hard_decoder_vetoes_without_retry() {
+        for (item, reason) in [
+            (SILVER, "initial_screen"),
+            (SILVER, "initial_icon"),
+            (GOLD, "invalid_luma"),
+            (SILVER, "item_mismatch"),  // Silver to bronze
+            (SILVER, "screen_changed"), // Silver to battle
+            (GOLD, "item_mismatch"),    // Gold to Saint Quartz
+            (GOLD, "detect_error"),
+            (GOLD, "stream_error"),
+            (SILVER, "churn_unverified"),
+            (GOLD, "decoder"),
+            (GOLD, "legacy"),
+            (GOLD, "unknown_reason"),
+        ] {
+            let text = if item == SILVER { SILVER_QUOTE } else { QUOTE };
+            for late in [false, true] {
+                let (mut r, trace) = scripted_runner(true, item, 1, late, text, reason);
+                let start = r.clock.now();
+                let error = r
+                    .confirm_ap_recovery_item(item, |_, submit| submit())
+                    .unwrap_err();
+                assert_eq!(error.to_string(), click_firewall::STALE_CONFIRM, "{reason}");
+                assert_eq!(r.clock.elapsed(start), Duration::ZERO);
+                assert_eq!(
+                    (r.config.story_apple_attempts, r.ap_recovery_usage.apples()),
+                    (0, 0)
+                );
+                let trace = trace.lock().unwrap();
+                assert_eq!((trace.attempts, trace.taps), (1, 0), "{reason}");
+                let initial = matches!(reason, "initial_screen" | "initial_icon" | "invalid_luma");
+                assert_eq!(
+                    trace.verifications,
+                    if initial { 0 } else { 1 + usize::from(late) }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_stale_confirmation_stops_after_three_checks_without_a_tap() {
+        for story in [false, true] {
+            let (mut r, trace) = runner(story, 3, true, QUOTE);
+            let start = r.clock.now();
+            let error = r
+                .confirm_ap_recovery_item(GOLD, |_, submit| submit())
+                .unwrap_err();
+            assert_eq!(error.to_string(), click_firewall::STALE_CONFIRM);
+            assert_eq!(r.clock.elapsed(start), Duration::from_millis(800));
+            let trace = trace.lock().unwrap();
+            assert_eq!((trace.attempts, trace.taps), (3, 0));
+            assert_eq!(
+                (r.ap_recovery_usage.gold, r.config.story_apple_attempts),
+                (0, 0)
+            );
+        }
+    }
+
+    #[test]
+    fn unsafe_unreadable_or_over_budget_confirmation_never_retries() {
+        for text in [
+            "消耗1个圣晶石",
+            "令咒",
+            "是否续关",
+            "消耗1个白银果实，回复行动力，是否执行？决定",
+            "",
+            QUOTE,
+        ] {
+            let (mut r, trace) = runner(false, 0, false, text);
+            if text == QUOTE {
+                r.config.ap_recovery_limits.gold = Some(0);
+            }
+            let start = r.clock.now();
+            let error = r
+                .confirm_ap_recovery_item(GOLD, |_, _| panic!("unexpected submission"))
+                .unwrap_err();
+            assert_ne!(error.to_string(), click_firewall::STALE_CONFIRM);
+            assert_eq!(r.clock.elapsed(start), Duration::ZERO);
+            let trace = trace.lock().unwrap();
+            assert_eq!((trace.attempts, trace.taps), (1, 0));
+        }
+    }
+
+    #[test]
+    fn story_rechecks_before_reservation_or_after_clean_rollback_and_commits_once() {
+        for late in [false, true] {
+            let (mut r, trace) = runner(true, 2, late, QUOTE);
+            let mut reservations = 0;
+            let mut committed = 0;
+            let outcome = r
+                .confirm_ap_recovery_item(GOLD, |quote, submit| {
+                    assert_eq!((quote.item, quote.quantity), (GOLD, 1));
+                    reservations += 1;
+                    submit()?;
+                    committed += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                story_recovery_result(Some(outcome)),
+                StoryApRecoveryOutcome::ConsumedAndClosed
+            );
+            assert_eq!((reservations, committed), (if late { 3 } else { 1 }, 1));
+            assert_eq!(
+                (r.ap_recovery_usage.gold, r.config.story_apple_attempts),
+                (1, 1)
+            );
+            let trace = trace.lock().unwrap();
+            assert_eq!((trace.attempts, trace.taps), (3, 1));
+        }
+    }
+
+    #[test]
+    fn failed_rollback_or_lost_touch_receipt_never_retries() {
+        for story in [true, false] {
+            let (mut r, trace) = runner(story, 0, false, QUOTE);
+            trace.lock().unwrap().lost_receipt = true;
+            let error = r
+                .confirm_ap_recovery_item(GOLD, |_, submit| submit())
+                .unwrap_err();
+            assert_eq!(error.to_string(), click_firewall::STALE_CONFIRM);
+            let trace = trace.lock().unwrap();
+            assert_eq!((trace.attempts, trace.taps), (1, 1));
+            assert_eq!(r.config.story_apple_attempts, u8::from(story));
+            assert_eq!(r.ap_recovery_usage.gold, u32::from(story));
+        }
+        let (mut r, trace) = runner(true, 1, true, QUOTE);
+        let error = r
+            .confirm_ap_recovery_item(GOLD, |_, submit| {
+                submit().map_err(|err| format!("{err}；撤回失败，已保留本次额度占用").into())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("撤回失败"));
+        let trace = trace.lock().unwrap();
+        assert_eq!((trace.attempts, trace.taps), (1, 0));
+    }
+
+    #[test]
+    fn cancellation_after_dispatch_still_preserves_the_uncertain_story_charge() {
+        let (mut r, trace) = runner(true, 0, false, QUOTE);
+        let attempts_before = r.config.story_apple_attempts;
+        trace.lock().unwrap().cancel_on_tap = Some(r.cancel.clone());
+        let outcome = r
+            .confirm_ap_recovery_item(GOLD, |_, submit| submit())
+            .unwrap();
+        let result = story_recovery_result(Some(outcome));
+        assert_eq!(result, StoryApRecoveryOutcome::UncertainOutcome);
+        assert!(r
+            .finish_story_ap_attempt(Ok(result), attempts_before)
+            .is_err());
+        assert_eq!(
+            r.progress.lock().unwrap().story_ap_recovery,
+            Some(StoryApRecoveryOutcome::UncertainOutcome)
+        );
+        assert_eq!(r.ap_recovery_usage.gold, 1);
+        assert_eq!(trace.lock().unwrap().taps, 1);
+    }
+
+    #[test]
+    fn cancellation_with_lost_receipt_preserves_the_uncertain_story_charge() {
+        let (mut r, trace) = runner(true, 0, false, QUOTE);
+        let attempts_before = r.config.story_apple_attempts;
+        {
+            let mut trace = trace.lock().unwrap();
+            trace.cancel_on_tap = Some(r.cancel.clone());
+            trace.lost_receipt = true;
+        }
+        let result = r
+            .confirm_ap_recovery_item(GOLD, |_, submit| submit())
+            .map(|outcome| story_recovery_result(Some(outcome)));
+        let error = r
+            .finish_story_ap_attempt(result, attempts_before)
+            .unwrap_err();
+        let uncertain = StoryApRecoveryOutcome::UncertainOutcome;
+        assert_eq!(
+            r.progress.lock().unwrap().story_ap_recovery,
+            Some(uncertain.clone())
+        );
+        assert_eq!(error.to_string(), uncertain.pause_reason().unwrap());
+        assert_eq!(
+            (r.ap_recovery_usage.gold, r.config.story_apple_attempts),
+            (1, 1)
+        );
+        let trace = trace.lock().unwrap();
+        assert_eq!((trace.attempts, trace.taps), (1, 1));
+    }
+
+    #[test]
+    fn pre_submit_stop_does_not_mistake_an_earlier_story_apple_for_a_new_charge() {
+        let (mut r, trace) = runner(true, 0, false, QUOTE);
+        r.config.story_apple_attempts = 1;
+        r.cancel.store(true, Ordering::Release);
+        assert_eq!(
+            r.handle_ap_recovery().unwrap_err().to_string(),
+            "操作已取消"
+        );
+        assert_eq!(r.progress.lock().unwrap().story_ap_recovery, None);
+        assert_eq!(r.config.story_apple_attempts, 1);
+        assert_eq!(r.ap_recovery_usage.gold, 0);
+        assert_eq!(trace.lock().unwrap().taps, 0);
+    }
+
+    #[test]
+    fn cancellation_during_either_wait_does_not_report_an_uncertain_submission() {
+        struct StopDuringWait(VirtualClock, Arc<AtomicBool>);
+        impl Clock for StopDuringWait {
+            fn now(&self) -> Instant {
+                self.0.now()
+            }
+            fn sleep(&self, duration: Duration) {
+                assert!(matches!(duration.as_millis(), 50 | 400));
+                self.0.sleep(Duration::from_millis(50));
+                self.1.store(true, Ordering::Release);
+            }
+        }
+        for (story, initial) in [(false, false), (true, false), (true, true)] {
+            let (mut r, trace) = runner(story, 1, false, QUOTE);
+            let attempts_before = r.config.story_apple_attempts;
+            r.clock = Arc::new(StopDuringWait(VirtualClock::default(), r.cancel.clone()));
+            let start = r.clock.now();
+            let result = if initial {
+                r.tap_ap_recovery_item(ap_recovery_template(GOLD), ROW)
+            } else {
+                r.confirm_ap_recovery_item(GOLD, |_, _| panic!("unexpected submission"))
+            };
+            assert_eq!(result.as_ref().unwrap_err().to_string(), "操作已取消");
+            if story {
+                let attempt = result.map(|outcome| story_recovery_result(Some(outcome)));
+                assert!(r.finish_story_ap_attempt(attempt, attempts_before).is_err());
+                assert_eq!(r.progress.lock().unwrap().story_ap_recovery, None);
+            }
+            assert_eq!(r.clock.elapsed(start), Duration::from_millis(50));
+            assert_eq!(
+                (r.ap_recovery_usage.gold, r.config.story_apple_attempts),
+                (0, 0)
+            );
+            let trace = trace.lock().unwrap();
+            assert_eq!(
+                (trace.selections, trace.attempts, trace.taps),
+                (usize::from(initial), usize::from(!initial), 0)
+            );
+        }
+    }
 }

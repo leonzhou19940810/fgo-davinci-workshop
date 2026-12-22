@@ -1,7 +1,7 @@
 //! Observations consumed by the battle loop. A port reports pixels and CV
 //! readings only. It cannot decide that an action, turn or quest succeeded.
 use super::*;
-use crate::screen::{CvError, ElementMatch, OcrRegionResult};
+use crate::screen::{ConfirmFailure, CvError, ElementMatch, OcrRegionResult};
 
 pub(crate) type Reading<T> = Result<T, CvError>;
 
@@ -38,7 +38,7 @@ pub(crate) trait DialogStream: ObservationPort {
         slider: Option<&str>,
         regions: &[NormRect],
         baseline: &[f64],
-    ) -> Reading<u64>;
+    ) -> Result<u64, ConfirmFailure>;
 }
 
 pub(crate) trait ObservationPort: Send {
@@ -213,7 +213,7 @@ impl DialogStream for SidecarClient {
         slider: Option<&str>,
         regions: &[NormRect],
         baseline: &[f64],
-    ) -> Reading<u64> {
+    ) -> Result<u64, ConfirmFailure> {
         self.verify_confirmation_head(after, screen, slider, regions, baseline)
     }
 

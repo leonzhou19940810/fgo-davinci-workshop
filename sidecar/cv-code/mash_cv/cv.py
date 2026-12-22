@@ -1066,42 +1066,111 @@ def _freeze_stream_frame(cmd: dict) -> dict:
     return {"ok": True, "streamAlive": True, **meta}
 
 
+def _read_quest_items(cmd: dict) -> dict:
+    repeat = cmd.get("repeat") is True
+    if cmd.get("imagePath"):
+        return _with_frame(cmd, lambda img: read_quest_items(img, repeat))
+    if _frozen_snapshot is not None:
+        image, meta = _frozen_snapshot
+    elif stream is not None:
+        # Pixels and id must come from the same publication, even during CV.
+        image, meta, alive = stream.get_probe_snapshot(None, float(cmd.get("waitSeconds", 5.0)))
+        if not alive:
+            return {"error": "scrcpy decoder thread stopped (stream is dead)"}
+    else:
+        return {"error": "no frame available: stream not started and no imagePath provided"}
+    if image is None or meta is None:
+        return {"error": "no frame available yet from scrcpy stream"}
+    return {**read_quest_items(image, repeat), "frameId": int(meta["frameId"])}
+
+
+# The fixed gold and quartz cards have the same screen and no slider icon.
+# In the CN fixtures their foreground name patches differ by >20 luma at
+# both 720p and 1080p. A large change here vetoes even a retry. The actual
+# acceptance tolerance remains 0.25 for every region.
+_FIXED_COST_NAME = dict(x=0.493, y=0.278, w=0.112, h=0.05)
+
+
 def _verify_confirmation(cmd: dict) -> dict:
     # A pinned OCR image is not evidence that the decoder is still alive.
     # Never block publication while running template matching or luma probes.
+    def veto(reason):
+        return {"ok": False, "error": "stale confirmation", "reason": reason}
+
+    def valid_luma(value):
+        return type(value) in (int, float) and 0 <= value <= 255
+
+    def valid_region(region):
+        return (isinstance(region, dict)
+                and all(type(region.get(k)) in (int, float) and 0 <= region[k] <= 1
+                        for k in ("x", "y", "w", "h"))
+                and region["w"] > 0 and region["h"] > 0)
+
     source = stream
-    veto = {"ok": False, "error": "stale confirmation"}
-    after = cmd["afterFrameId"]
-    regions, baseline = cmd["regions"], cmd["baseline"]
-    expected = cmd["screen"]
-    if (source is None or after <= 0 or expected not in ("APRecovery", "Unknown")
-            or not regions or len(regions) != len(baseline)):
-        return veto
+    after = cmd.get("afterFrameId")
+    regions, baseline = cmd.get("regions"), cmd.get("baseline")
+    expected, slider = cmd.get("screen"), cmd.get("apSliderTemplate")
+    names = cmd.get("screenNames")
+    if (source is None or type(after) is not int or after <= 0
+            or expected not in ("APRecovery", "Unknown")
+            or (slider is not None and (not isinstance(slider, str) or not slider))
+            or (names is not None and (not isinstance(names, list)
+                                       or not all(isinstance(name, str) for name in names)))
+            or not isinstance(regions, list) or not regions
+            or not isinstance(baseline, list) or len(regions) != len(baseline)
+            or not all(valid_luma(value) for value in baseline)
+            or not all(valid_region(region) for region in regions)):
+        return veto("stream_error")
     head = source.live_frame_id()
-    if head is None or head < after:
-        return veto
+    if stream is not source or type(head) is not int or head < after:
+        return veto("stream_error")
     if head == after:
         return {"ok": True, "frameId": head}
-    for _ in range(3):
+    unstable = False
+
+    def inspect_latest(*, allow_click: bool) -> Optional[dict]:
+        nonlocal head, unstable
         image, meta = source.get_latest_snapshot()
-        if image is None or not meta or meta["frameId"] < head:
-            return veto
+        frame_id = meta.get("frameId") if isinstance(meta, dict) else None
+        if stream is not source or image is None or type(frame_id) is not int or frame_id < head:
+            return veto("stream_error")
         for region, original in zip(regions, baseline):
             reading = _read_region_luma(image, region)
-            if (not reading.get("ok") or not 0 <= original <= 255
-                    or not 0 <= reading["meanLuma"] <= 255
-                    or abs(reading["meanLuma"] - original) > 0.25):
-                return veto
-        detected = _detect_screen(image, cmd.get("screenNames"))
-        if (detected.get("error") or detected.get("screen") != expected
-                or detected.get("apSliderTemplate") != cmd.get("apSliderTemplate")):
-            return veto
+            if not reading.get("ok") or not valid_luma(reading.get("meanLuma")):
+                return veto("stream_error")
+            delta = abs(reading["meanLuma"] - original)
+            if slider is None and region == _FIXED_COST_NAME and delta > 10:
+                return veto("item_mismatch")
+            unstable |= delta > 0.25
+
+        # Luma alone never authorizes a retry. Check the same snapshot's
+        # foreground identity before classifying any drift as transient.
+        try:
+            detected = _detect_screen(image, names)
+        except TemplateLoadError as exc:
+            return {**exc.response, **veto("detect_error")}
+        if detected.get("error"):
+            return veto("detect_error")
+        if detected.get("screen") != expected:
+            return veto("screen_changed")
+        if detected.get("apSliderTemplate") != slider:
+            return veto("item_mismatch")
         head = source.live_frame_id()
-        if stream is not source or head is None or head < meta["frameId"]:
-            return veto
-        if head == meta["frameId"]:
-            return {"ok": True, "frameId": head}
-    return veto
+        if stream is not source or type(head) is not int or head < frame_id:
+            return veto("stream_error")
+        if head > frame_id:
+            return None
+        if unstable or not allow_click:
+            return veto("frame_unstable")
+        return {"ok": True, "frameId": head}
+
+    for _ in range(3):
+        result = inspect_latest(allow_click=True)
+        if result is not None:
+            return result
+    # The click is vetoed. Inspect one last publication only to decide
+    # whether a retry is safe on a verified, unchanged foreground.
+    return inspect_latest(allow_click=False) or veto("churn_unverified")
 
 
 def _load_frame(cmd: dict) -> tuple[Optional[np.ndarray], Optional[str]]:
@@ -1764,9 +1833,7 @@ def _dispatch_command_inner(action: Optional[str], cmd: dict) -> dict:
         "read_ember_stock": lambda c: _with_frame(
             c, lambda img: read_ember_stock(img, _ocr_region)
         ),
-        "read_quest_items": lambda c: _with_frame(
-            c, lambda img: read_quest_items(img, c.get("repeat") is True)
-        ),
+        "read_quest_items": _read_quest_items,
         "read_storm_stock": lambda c: _with_frame(
             c,
             lambda img: __import__(

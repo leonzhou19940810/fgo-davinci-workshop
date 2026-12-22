@@ -5,6 +5,7 @@ use crate::commands::quest_guide::{
     load_cn_chapter_clear_plan, load_cn_chapter_clear_queue_plans, load_cn_main_interlude_plan,
     QuestGuideCache,
 };
+use crate::screen::ConfirmFailure;
 use crate::storage::{read_json_or_default, write_json_atomic};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -424,8 +425,8 @@ pub(crate) fn reserve_story_apple(
     app: &crate::ProfileApp,
     run_cancel: &Arc<AtomicBool>,
     item: crate::runner::ApRecoveryItem,
-    submit: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+    submit: impl FnOnce() -> Result<(), ConfirmFailure>,
+) -> Result<(), ConfirmFailure> {
     let store = app.state::<ChapterClearWorkflowStore>();
     let mut control = store.0.lock_or_recover();
     control.reserve_story_apple_at(&path(app), run_cancel, item, submit)
@@ -437,8 +438,8 @@ impl Control {
         file: &std::path::Path,
         run_cancel: &Arc<AtomicBool>,
         item: crate::runner::ApRecoveryItem,
-        submit: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(), String> {
+        submit: impl FnOnce() -> Result<(), ConfirmFailure>,
+    ) -> Result<(), ConfirmFailure> {
         if !self.working
             || self.scheduler_binding.is_some()
             || self.cancel.load(Ordering::Acquire)
@@ -489,7 +490,7 @@ impl Control {
         if let Err(reason) = decision {
             if let Err(error) = write_json_atomic(file, &self.current, "撤回主线苹果预扣") {
                 self.current = Some(saved);
-                return Err(format!("{reason}；{error}，已保留本次额度占用"));
+                return Err(format!("{reason}；{error}，已保留本次额度占用").into());
             }
             return Err(reason);
         }
