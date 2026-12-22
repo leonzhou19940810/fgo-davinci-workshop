@@ -478,10 +478,24 @@ impl Runner {
             if let GuardedPoll::Stop(message) = self.observe_regular_reentry(screen)? {
                 return Ok(message);
             }
+            // AP recovery can expose the old Continue dialog again. Keep it
+            // accounted until setup, actionable battle or a new settlement.
+            // Rank-up retains its retry on every departure from Continue.
             if screen != Screen::BattleResultContinue
-                && (screen != Screen::Unknown || self.rank_up_quest_active())
+                && (self.rank_up_quest_active()
+                    || is_battle_result_screen(screen)
+                    || matches!(
+                        screen,
+                        Screen::SupportSelect
+                            | Screen::TeamConfirm
+                            | Screen::TeamChange
+                            | Screen::OwnedGrandCePopup
+                            | Screen::Attack
+                            | Screen::RankUpQuest
+                    ))
             {
                 self.battle_result_continue_handled = false;
+                self.battle_result_continue_waiting_since = None;
             }
             if screen != Screen::BattleResultLoot {
                 self.battle_result_loot_handled = false;
@@ -946,6 +960,325 @@ fn apply_interlude_settlement_step(
             *unknown_since = None;
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod continue_tests {
+    use super::*;
+    use serde_json::json;
+    use ApRecoveryItem::{Bronze, Copper, Gold};
+    use Screen::*;
+
+    #[derive(Clone, Default)]
+    struct Taps(Arc<Mutex<Vec<(u32, u32)>>>);
+
+    impl TouchBackend for Taps {
+        fn name(&self) -> &'static str {
+            "continue test"
+        }
+        fn tap(&mut self, x: u32, y: u32) -> Result<(), String> {
+            self.0.lock_or_recover().push((x, y));
+            Ok(())
+        }
+        fn swipe(&mut self, from: (u32, u32), to: (u32, u32), _: u32) -> Result<(), String> {
+            assert_eq!(from, AP_RECOVERY_SCROLL_FROM.to_physical(1920, 1080));
+            assert_eq!(to, AP_RECOVERY_SCROLL_TO.to_physical(1920, 1080));
+            Ok(())
+        }
+        fn swipe_with_settle(
+            &mut self,
+            _: (u32, u32),
+            _: (u32, u32),
+            _: u32,
+            _: u32,
+        ) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+
+    fn replay(item: Option<ApRecoveryItem>, next: &[Screen]) {
+        let repeat = !next.is_empty();
+        let mut screens = vec![BattleResultContinue];
+        let mut expected = vec![];
+        if repeat {
+            screens.push(BattleResultContinue); // item sync
+            expected.push(BATTLE_RESULT_CONTINUE_REPEAT);
+        }
+        let refills = match item {
+            Some(Gold) => 1,
+            Some(Bronze | Copper) => 2,
+            None => 0,
+            _ => unreachable!(),
+        };
+        if let Some(apple) = item {
+            if apple == Gold {
+                screens.push(Battle); // #86: no actionable Attack button
+            }
+            for _ in 0..refills {
+                screens.push(APRecovery);
+                if apple != Gold {
+                    screens.extend([APRecovery, APRecovery]); // swipe guard, still open
+                }
+                // The close wait consumes the first read. Copper also exercises
+                // a pending receipt through an unclassified transition frame.
+                if apple == Copper {
+                    screens.extend([Unknown, Unknown]);
+                } else {
+                    screens.push(BattleResultContinue);
+                }
+                screens.extend([BattleResultContinue; 2]);
+                expected.extend([Point::new(0.3, 0.4), ap_recovery_confirm_point(apple)]);
+            }
+        }
+        screens.extend_from_slice(next);
+        if next.contains(&SupportSelect) {
+            expected.push(Point::new(0.50, 0.35));
+        }
+        if next.contains(&Battle) {
+            expected.push(ATTACK_BUTTON);
+        }
+        if next.contains(&BattleResultExp) {
+            expected.push(BATTLE_RESULT_EXP_NEXT);
+        }
+        expected.push(BATTLE_RESULT_CONTINUE_STOP);
+        let (r, _) = run_script(item, repeat, screens, expected);
+        assert_eq!(*r.state.lock_or_recover(), RunnerState::Finished);
+        assert_eq!(r.battle_result_continue_waiting_since, None);
+        assert_eq!(r.completed_mission_runs, if repeat { 2 } else { 1 });
+        if let Some(apple) = item {
+            assert_eq!(r.ap_recovery_usage.get(apple), refills);
+        }
+    }
+
+    // Drive the production loop, including the CN resource firewall and the
+    // separate reads made by item sync, AP close and opening HUD confirmation.
+    fn run_script(
+        item: Option<ApRecoveryItem>,
+        repeat: bool,
+        screens: Vec<Screen>,
+        expected: Vec<Point>,
+    ) -> (Runner, Vec<Instant>) {
+        let project =
+            crate::commands::projects::new_project("repeat".into(), false, Default::default());
+        let mut config = RunConfig::from_project(&project);
+        config.repeat_mission = repeat;
+        config.max_mission_runs = (repeat && item != Some(Gold)).then_some(2);
+        config.ap_recovery_items = item.into_iter().collect();
+        config.noble_phantasm_detection_mode =
+            crate::commands::settings::NoblePhantasmDetectionMode::Card;
+        let run = BattleRunHandle::new(
+            uuid::Uuid::nil(),
+            RunnerState::Starting,
+            config.max_mission_runs,
+        );
+        let mut r = Runner::cancel_on_detection(config, &run);
+        let taps = Taps::default();
+        r.touch = click_firewall::ClickFirewall::new(
+            Box::new(taps.clone()),
+            (1920, 1080),
+            Server::Cn,
+            &r.config,
+        );
+        let clock = r.clock.clone();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let times = reads.clone();
+        let progress = run.progress.clone();
+        let stop = run.stop_after_current.clone();
+        let mut screens = screens.into_iter();
+        let mut screen = Unknown;
+        let mut flash = item == Some(Gold);
+        let mut frozen = false;
+        let mut attempt = 0;
+        let mut checked_items = false;
+        let cv = SidecarClient::scripted_stream(move |req| match req["cmd"].as_str().unwrap() {
+            "detect" if frozen => {
+                let slider = item
+                    .filter(|&i| i != Gold)
+                    .map(|i| ap_recovery_template(i).template_key);
+                Ok(json!({"screen":"APRecovery","apSliderTemplate":slider}))
+            }
+            "detect" => {
+                screen = screens.next().expect("unexpected extra screen read");
+                times.lock_or_recover().push(clock.now());
+                if matches!(screen, APRecovery | SupportSelect | Battle) {
+                    assert!(checked_items, "missing initial CN repeat check");
+                }
+                if screen == SupportSelect {
+                    assert_eq!(progress.lock_or_recover().completed_runs, 1);
+                    if item == Some(Gold) {
+                        assert_eq!(attempt, 2, "one stale confirmation, then success");
+                        stop.store(true, Ordering::Release);
+                    }
+                }
+                Ok(json!({"screen":screen.to_string()}))
+            }
+            "read_quest_items" => {
+                assert_eq!(req["repeat"], true);
+                assert!(
+                    !checked_items,
+                    "rechecked items on the fading Continue dialog"
+                );
+                checked_items = true;
+                Ok(json!({"frameId":1,
+                    "teapot":{"state":"off","point":{"x":0.61,"y":0.65}},
+                    "stormPod":{"state":"off","point":{"x":0.39,"y":0.65}}}))
+            }
+            "find_element_by_name" => {
+                assert_eq!(req["element"], ATTACK_BUTTON_ELEMENT);
+                let actionable = !flash;
+                flash = false;
+                Ok(json!({"found":actionable}))
+            }
+            "read_battle_scene" => Ok(json!({"scene":1,"total":1})),
+            "find_element" if screen == APRecovery => Ok(json!({"found":true,"x":0.3,"y":0.4})),
+            "freeze_stream_frame" => {
+                frozen = true;
+                attempt += 1;
+                Ok(
+                    json!({"ok":true,"streamAlive":true,"frameId":attempt*10,"width":1920,"height":1080}),
+                )
+            }
+            "clear_frozen_frame" => {
+                frozen = false;
+                Ok(json!({"ok":true}))
+            }
+            "ocr_region" if screen == APRecovery => {
+                let text = match (frozen, item) {
+                    (false, _) => "行动力回复",
+                    (_, Some(Gold)) => "消耗1个黄金果实，回复行动力，是否执行？决定",
+                    (_, Some(Bronze)) => {
+                        "青铜果实的消耗数：1个，是否执行消耗青铜果实来回复行动力？决定"
+                    }
+                    (_, Some(Copper)) => {
+                        "赤铜果实的消耗数：1个，是否执行消耗赤铜果实来回复行动力？决定"
+                    }
+                    _ => unreachable!(),
+                };
+                Ok(json!({"fragments":[{"text":text,"region":req["region"],"ocrConfidence":0.99}]}))
+            }
+            "ocr_region" => Ok(json!({"fragments":[]})),
+            "read_region_luma" => Ok(json!({"ok":true,"meanLuma":110})),
+            "verify_confirmation" if item == Some(Gold) && attempt == 1 => {
+                Ok(json!({"ok":false,"error":"stale confirmation","reason":"frame_unstable"}))
+            }
+            "verify_confirmation" => {
+                Ok(json!({"ok":true,"frameId":req["afterFrameId"].as_u64().unwrap()+1}))
+            }
+            "stop_stream" => Ok(json!({"ok":true})),
+            cmd => panic!("unexpected command {cmd} on {screen:?}"),
+        });
+        r.io = io::RunnerIo::Scripted(Box::new(cv));
+        r.run_loop(&mut SupportSearchTrace::default()).unwrap();
+        assert_eq!(
+            *taps.0.lock_or_recover(),
+            expected
+                .into_iter()
+                .map(|p| p.to_physical(1920, 1080))
+                .collect::<Vec<_>>()
+        );
+        let times = reads.lock_or_recover().clone();
+        (r, times)
+    }
+
+    fn assert_continue_timeout(r: &Runner, first_repeat: Instant) {
+        assert!(
+            matches!(&*r.state.lock_or_recover(), RunnerState::Error { message }
+            if message.contains("等待结算页切换") && message.contains("核对当前游戏画面后重试"))
+        );
+        let elapsed = r.clock.elapsed(first_repeat);
+        let timeout = Duration::from_secs(10);
+        assert!(
+            (timeout..timeout + ACTION_DELAY + ACTIVE_SCREEN_POLL_INTERVAL).contains(&elapsed),
+            "Continue wait lasted {elapsed:?}"
+        );
+        assert_eq!(r.completed_mission_runs, 1);
+        assert!(r.battle_result_continue_handled);
+    }
+
+    #[test]
+    fn stale_recovery_list_does_not_restart_the_continue_timeout() {
+        let mut screens = vec![BattleResultContinue; 2]; // result and CN item sync
+        let first_repeat = screens.len();
+        screens.extend([BattleResultContinue; 2]);
+        // The list disappears at the firewall's live check before scrolling.
+        screens.extend([APRecovery, BattleResultContinue]);
+        screens.extend([BattleResultContinue; 64]); // finite so a missing timeout fails the test
+        let (r, reads) = run_script(
+            Some(Bronze),
+            true,
+            screens,
+            vec![BATTLE_RESULT_CONTINUE_REPEAT],
+        );
+        assert_eq!(r.ap_recovery_usage.get(Bronze), 0);
+        assert_continue_timeout(&r, reads[first_repeat]);
+    }
+
+    #[test]
+    fn stalled_continue_after_refill_gets_a_fresh_timeout() {
+        for apple in [Gold, Copper] {
+            let mut screens = vec![BattleResultContinue; 2]; // result and CN item sync
+            screens.extend([BattleResultContinue; 2]); // start waiting before AP opens
+            screens.push(APRecovery);
+            if apple == Copper {
+                screens.extend([APRecovery, APRecovery, Unknown, Unknown]); // swipe and pending receipt
+            } else {
+                screens.push(BattleResultContinue); // confirmed close
+            }
+            let first_repeat = screens.len();
+            screens.extend([BattleResultContinue; 64]);
+            let expected = vec![
+                BATTLE_RESULT_CONTINUE_REPEAT,
+                Point::new(0.3, 0.4),
+                ap_recovery_confirm_point(apple),
+            ];
+            let (r, reads) = run_script(Some(apple), true, screens, expected);
+            assert_eq!(r.ap_recovery_usage.get(apple), 1);
+            assert_continue_timeout(&r, reads[first_repeat]);
+        }
+    }
+
+    #[test]
+    fn fading_continue_frames_allow_support_and_the_next_settlement() {
+        replay(
+            None,
+            &[
+                BattleResultContinue,
+                BattleResultContinue,
+                SupportSelect,
+                SupportSelect,
+                BattleResultContinue,
+            ],
+        );
+    }
+
+    #[test]
+    fn repeated_continue_after_apple_waits_for_support_then_settles_the_next_battle() {
+        for apple in [Gold, Bronze, Copper] {
+            replay(
+                Some(apple),
+                &[
+                    SupportSelect,
+                    SupportSelect,
+                    Battle,
+                    Battle,
+                    BattleResultExp,
+                    BattleResultContinue,
+                    BattleResultContinue,
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn support_or_actionable_battle_independently_allows_a_new_continue() {
+        replay(None, &[SupportSelect, SupportSelect, BattleResultContinue]);
+        replay(None, &[Battle, Battle, BattleResultContinue]);
+        replay(
+            None,
+            &[BattleResultExp, BattleResultContinue, BattleResultContinue],
+        );
+        replay(None, &[]); // repeat disabled
     }
 }
 

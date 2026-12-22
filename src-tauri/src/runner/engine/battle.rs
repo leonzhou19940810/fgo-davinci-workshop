@@ -370,6 +370,10 @@ impl Runner {
         if self.is_cancelled() {
             return Ok(());
         }
+        // A Battle background behind Continue/AP recovery is not a new turn.
+        // Only release the prior settlement after the actionable HUD checks.
+        self.battle_result_continue_handled = false;
+        self.battle_result_continue_waiting_since = None;
         self.battle.inactive_since = None;
         let tick = tick_scene_state(
             self.battle.last_screen_scene,

@@ -170,6 +170,19 @@ impl Runner {
         }
 
         if self.battle_result_continue_handled {
+            if !self.rank_up_quest_active() {
+                let since = *self
+                    .battle_result_continue_waiting_since
+                    .get_or_insert(self.clock.now());
+                if self.clock.elapsed(since) >= BATTLE_RESULT_TAP_TIMEOUT {
+                    self.fail_action(
+                        "BattleResultContinue",
+                        "等待结算页切换",
+                        "结算页长时间未切换，请核对当前游戏画面后重试".into(),
+                    );
+                    return Ok(());
+                }
+            }
             self.emit("BattleResultContinue", "等待结算页切换…");
             self.clock.sleep(ACTION_DELAY);
             return Ok(());
@@ -225,6 +238,7 @@ impl Runner {
     fn reset_for_next_mission(&mut self) {
         // Run-level AP usage, drop counters and maintenance ownership survive.
         // Keep Continue's own tap latch until we actually leave that dialog.
+        self.battle_result_continue_waiting_since = None;
         self.last_attack_plan = None;
         self.battle_result_loot_handled = false;
         self.battle_result_bond_handled = false;

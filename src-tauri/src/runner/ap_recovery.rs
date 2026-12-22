@@ -487,9 +487,11 @@ impl Runner {
 
         match self.recover_from_visible_list().recoverable()? {
             Ok(Some(ApRecoveryUseOutcome::Confirmed(spend))) => {
+                self.battle_result_continue_waiting_since = None;
                 self.record_ap_recovery_usage(spend)
             }
             Ok(Some(ApRecoveryUseOutcome::Pending(spend))) => {
+                self.battle_result_continue_waiting_since = None;
                 self.pending_ap_recovery_item = Some(spend)
             }
             Ok(Some(ApRecoveryUseOutcome::Failed)) => {}

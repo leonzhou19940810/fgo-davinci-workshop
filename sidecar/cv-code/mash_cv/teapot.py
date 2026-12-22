@@ -34,10 +34,10 @@ def read_quest_items(frame, repeat):
     # weak match. Never replace a positive ON/OFF reading of either item.
     if pod["state"] == "unknown" and "point" in tea:
         pod = _read_switch(frame, "storm-pod", area, pod_offset, True,
-                           (tea["point"], "teapot", tea_offset))
+                           (tea["point"], "teapot", tea_offset), mask_help=not repeat)
     elif tea["state"] == "unknown" and "point" in pod:
         tea = _read_switch(frame, "teapot", area, tea_offset, True,
-                           (pod["point"], "storm-pod", pod_offset))
+                           (pod["point"], "storm-pod", pod_offset), mask_help=not repeat)
     return {
         "teapot": tea,
         "stormPod": pod,
@@ -46,7 +46,7 @@ def read_quest_items(frame, repeat):
     }
 
 
-def _exclude_occupied_slot(matches, frame, occupied, scale, origin, size):
+def _exclude_occupied_slot(matches, frame, occupied, scale, origin, size, *, mask_help=False):
     point, name, offset = occupied
     x = round(point["x"] * frame.shape[1])
     y = round(point["y"] * frame.shape[0])
@@ -62,9 +62,17 @@ def _exclude_occupied_slot(matches, frame, occupied, scale, origin, size):
     x1 = max(left+w, x+radius) - origin[0]
     y1 = max(top+h, y+radius) - origin[1]
     matches[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = -1
+    if mask_help:
+        # Only TeamConfirm has a (?) beside the rotating slot. These offsets
+        # already describe candidate top-lefts relative to the confirmed icon.
+        u, v = left - origin[0], top - origin[1]
+        x0, x1 = u - round(140 * scale), u - round(75 * scale)
+        # The lower rim also peaks near (-138, +51), extending to +56.
+        y0, y1 = v - round(10 * scale), v + round(56 * scale)
+        matches[max(0, y0):max(0, y1+1), max(0, x0):max(0, x1+1)] = -1
 
 
-def _read_switch(frame, name, area, offset, check_text, occupied=None):
+def _read_switch(frame, name, area, offset, check_text, occupied=None, *, mask_help=False):
     height, width = frame.shape[:2]
     x0, y0, x1, y1 = [round(n * s) for n, s in zip(area, (width, height, width, height))]
     gray = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
@@ -77,7 +85,7 @@ def _read_switch(frame, name, area, offset, check_text, occupied=None):
     template = cv2.resize(icon, size, interpolation=cv2.INTER_AREA)
     matches = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)
     if occupied and matches.max() < 0.83:
-        _exclude_occupied_slot(matches, frame, occupied, scale, (x0, y0), size)
+        _exclude_occupied_slot(matches, frame, occupied, scale, (x0, y0), size, mask_help=mask_help)
     _, score, _, (left, top) = cv2.minMaxLoc(matches)
     if score < 0.62:
         return {"state": "absent"}

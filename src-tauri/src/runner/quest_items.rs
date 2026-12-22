@@ -11,7 +11,8 @@ const ITEM_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const ROTATION: Duration = Duration::from_secs(8);
 const LOCKED_CONFIRM_WINDOW: Duration = ROTATION.saturating_add(Duration::from_secs(1));
 const FIXED_ABSENCE: Duration = Duration::from_secs(1);
-const MAX_LIVE_FRAME_GAP: Duration = Duration::from_secs(2);
+// Allow slow live reads without ever bridging half a rotation.
+const MAX_LIVE_FRAME_GAP: Duration = Duration::from_millis(3500);
 const MAX_REPEAT_FRAME_GAP: Duration = Duration::from_millis(600);
 const FRESH_WINDOW: Duration = Duration::from_millis(1200);
 const POLL: Duration = Duration::from_millis(140);
@@ -562,13 +563,18 @@ impl Runner {
     }
 
     pub(super) fn sync_cn_quest_items(&mut self, repeat: bool) -> AutomationResult<bool> {
-        self.sync_cn_quest_items_with(repeat, Self::pod_verified_locked)
+        self.sync_cn_quest_items_with(
+            repeat,
+            Self::pod_verified_locked,
+            Self::read_special_story_items,
+        )
     }
 
     fn sync_cn_quest_items_with(
         &mut self,
         repeat: bool,
-        device_lock: fn(&mut Self) -> bool,
+        device_lock: impl Fn(&mut Self) -> bool,
+        mut read_raw: impl FnMut(&mut Self, Instant) -> AutomationResult<Option<QuestItems>>,
     ) -> AutomationResult<bool> {
         let screen = if repeat {
             Screen::BattleResultContinue
@@ -651,7 +657,13 @@ impl Runner {
             };
             let any_unknown = matches!(controls.teapot, TeapotState::Unknown)
                 || matches!(controls.storm_pod, TeapotState::Unknown);
-            let unknown_elapsed = if any_unknown {
+            let confirmed = |state: &TeapotState| {
+                matches!(state, TeapotState::On { .. } | TeapotState::Off { .. })
+            };
+            let any_confirmed = confirmed(&controls.teapot) || confirmed(&controls.storm_pod);
+            // Both modals darken the whole bar. A readable switch rules out
+            // that signal, but a real tap still needs its own dialog probe.
+            let unknown_elapsed = if any_unknown && !any_confirmed {
                 let since = *unknown_since.get_or_insert(now);
                 now.duration_since(since)
             } else {
@@ -660,7 +672,7 @@ impl Runner {
             };
             let should_probe_dialog = (tapped_any
                 && now.duration_since(last_tap) >= Duration::from_millis(220))
-                || (any_unknown && unknown_elapsed >= DIALOG_PROBE_UNKNOWN_SETTLE);
+                || unknown_elapsed >= DIALOG_PROBE_UNKNOWN_SETTLE;
             if !repeat
                 && should_probe_dialog
                 && now.duration_since(last_dialog_probe) >= Duration::from_millis(600)
@@ -704,8 +716,6 @@ impl Runner {
                 }
             }
             if !repeat {
-                let confirmed = |state: &TeapotState| matches!(state,
-                    TeapotState::On { .. } | TeapotState::Off { .. });
                 if matches!(controls.storm_pod, TeapotState::Absent) {
                     checks[1].observe_rotating_absence(now, confirmed(&controls.teapot));
                 }
@@ -743,6 +753,8 @@ impl Runner {
                 ready[1] = true;
             }
             if raw_story_recheck
+                // Do not interrupt a live verified-lock window with an ADB capture.
+                && tea.locked_since.is_none()
                 && !tapped_any
                 && ready == [true, false]
                 && checks[1].can_recheck_raw()
@@ -753,7 +765,7 @@ impl Runner {
                 last_raw_probe = now;
                 probed_dialog_ocr = true;
                 let deadline = start + ITEM_CHECK_TIMEOUT;
-                match self.read_special_story_items(deadline).recoverable()? {
+                match read_raw(self, deadline).recoverable()? {
                     Ok(Some(raw)) => {
                         last = ItemSnapshot::from_controls(&raw);
                         self.emit_debug(
@@ -1202,7 +1214,13 @@ mod tests {
                 for pod in ["unknown", "absent"] {
                     let mut r = item_runner(repeat, tea, pod, false);
                     let start = r.clock.now();
-                    assert!(r.sync_cn_quest_items_with(repeat, |_| true).unwrap());
+                    assert!(r
+                        .sync_cn_quest_items_with(
+                            repeat,
+                            |_| true,
+                            Runner::read_special_story_items
+                        )
+                        .unwrap());
                     let elapsed = r.clock.elapsed(start);
                     assert!(
                         (window..window + POLL).contains(&elapsed),
@@ -1223,7 +1241,9 @@ mod tests {
             ] {
                 let mut r = item_runner(repeat, tea, "unknown", dimmed);
                 r.config.use_storm_pod = wanted;
-                assert!(!r.sync_cn_quest_items_with(repeat, |_| true).unwrap());
+                assert!(!r
+                    .sync_cn_quest_items_with(repeat, |_| true, Runner::read_special_story_items)
+                    .unwrap());
                 assert!(matches!(
                     *r.state.lock_or_recover(),
                     RunnerState::Error { .. }
@@ -1291,36 +1311,215 @@ mod tests {
     }
 
     #[test]
-    fn stalled_live_frame_never_skips_the_late_pod_tap_on_either_page() {
+    fn readable_story_tea_does_not_starve_live_pod_observation() {
         use serde_json::json;
-        struct PodTap(Arc<AtomicBool>);
-        impl TouchBackend for PodTap {
-            fn name(&self) -> &'static str {
-                "pod test"
-            }
-            fn tap(&mut self, x: u32, y: u32) -> Result<(), String> {
-                assert_eq!((x, y), Point::new(0.69, 0.94).to_physical(1920, 1080));
-                assert!(!self.0.swap(true, Ordering::SeqCst));
-                Ok(())
-            }
-            fn swipe(&mut self, _: (u32, u32), _: (u32, u32), _: u32) -> Result<(), String> {
-                unreachable!()
-            }
-            fn swipe_with_settle(
-                &mut self,
-                _: (u32, u32),
-                _: (u32, u32),
-                _: u32,
-                _: u32,
-            ) -> Result<(), String> {
-                unreachable!()
+        use std::sync::atomic::AtomicUsize;
+
+        for locked in [true, false] {
+            let mut r = item_runner(false, "off", "unknown", false);
+            r.config.chapter_clear = true;
+            r.config.story_clear = true;
+            let start = r.clock.now();
+            let clock = r.clock.clone();
+            let probes = Arc::new(AtomicUsize::new(0));
+            let ocr = probes.clone();
+            let mut id = 0;
+            let cv = SidecarClient::scripted(move |req| match req["cmd"].as_str().unwrap() {
+                "detect" => Ok(json!({"screen":"TeamConfirm"})),
+                "read_quest_items" => {
+                    id += 1;
+                    Ok(json!({
+                        "frameId":id, "teapot":{"state":"off","point":{"x":0.69,"y":0.94}},
+                        "stormPod":{"state":"unknown"}, "stormPodIconVisible":false
+                    }))
+                }
+                "ocr_region" => {
+                    ocr.fetch_add(1, Ordering::SeqCst);
+                    clock.sleep(Duration::from_millis(1200));
+                    Ok(json!({"fragments":[]}))
+                }
+                "release_ocr" => Ok(json!({"ok":true})),
+                cmd => panic!("unexpected command {cmd}"),
+            });
+            r.io = io::RunnerIo::Scripted(Box::new(cv));
+            let mut raw_reads = vec![];
+            let ready = r
+                .sync_cn_quest_items_with(
+                    false,
+                    |_| locked,
+                    |runner, _| {
+                        raw_reads.push(runner.clock.elapsed(start));
+                        runner.clock.sleep(Duration::from_millis(2100));
+                        Ok(None)
+                    },
+                )
+                .unwrap();
+            assert_eq!(probes.load(Ordering::SeqCst), 0);
+            assert!(ready);
+            let elapsed = r.clock.elapsed(start);
+            if locked {
+                assert!(raw_reads.is_empty());
+                assert!((LOCKED_CONFIRM_WINDOW..LOCKED_CONFIRM_WINDOW + POLL).contains(&elapsed));
+            } else {
+                assert_eq!(raw_reads.len(), 1);
+                assert!((ROTATION..ROTATION + POLL).contains(&raw_reads[0]));
+                assert!(elapsed > 2 * ROTATION && elapsed <= 2 * ROTATION + POLL);
             }
         }
+    }
+
+    #[test]
+    fn team_confirm_tolerates_slow_new_frames_but_never_bridges_a_stall() {
+        let start = Instant::now();
+        for (step_ms, frozen) in [(3500, false), (3501, false), (1000, true)] {
+            let mut tea = SingleTeapot::default();
+            for i in 0..=9 {
+                let items = QuestItems {
+                    frame_id: Some(if frozen { 1 } else { i + 1 }),
+                    teapot: TeapotState::Off {
+                        point: Point::new(0.69, 0.94),
+                    },
+                    storm_pod: TeapotState::Unknown,
+                    teapot_icon_visible: true,
+                    storm_pod_icon_visible: false,
+                };
+                let elapsed = Duration::from_millis(i * step_ms);
+                let now = start + elapsed;
+                assert_eq!(
+                    tea.verified_absence(&items, true, false, now),
+                    step_ms == 3500 && elapsed >= LOCKED_CONFIRM_WINDOW
+                );
+                assert_eq!(
+                    tea.observe(&items, false, now),
+                    step_ms == 3500 && elapsed > 2 * ROTATION
+                );
+            }
+        }
+    }
+
+    struct ExpectedTap(Point, Arc<AtomicBool>);
+    impl TouchBackend for ExpectedTap {
+        fn name(&self) -> &'static str {
+            "item test"
+        }
+        fn tap(&mut self, x: u32, y: u32) -> Result<(), String> {
+            assert_eq!((x, y), self.0.to_physical(1920, 1080));
+            assert!(!self.1.swap(true, Ordering::SeqCst));
+            Ok(())
+        }
+        fn swipe(&mut self, _: (u32, u32), _: (u32, u32), _: u32) -> Result<(), String> {
+            unreachable!()
+        }
+        fn swipe_with_settle(
+            &mut self,
+            _: (u32, u32),
+            _: (u32, u32),
+            _: u32,
+            _: u32,
+        ) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn darkened_team_bar_still_checks_and_closes_item_settings() {
+        use serde_json::json;
+        let mut r = item_runner(false, "unknown", "unknown", false);
+        r.config.story_clear = true;
+        let closed = Arc::new(AtomicBool::new(false));
+        r.touch = click_firewall::ClickFirewall::new(
+            Box::new(ExpectedTap(Point::new(0.5, 0.78), closed.clone())),
+            (1920, 1080),
+            Server::Cn,
+            &r.config,
+        );
+        r.touch.observe(Screen::TeamConfirm);
+        let tapped = closed.clone();
+        let cv = SidecarClient::scripted(move |req| match req["cmd"].as_str().unwrap() {
+            "detect" => Ok(json!({"screen":"TeamConfirm"})),
+            "read_quest_items" if req["repeat"] == true => Ok(json!({
+                "teapot":{"state":"off","point":{"x":0.61,"y":0.65}},
+                "stormPod":{"state":"off","point":{"x":0.39,"y":0.65}}
+            })),
+            "read_quest_items" => Ok(json!({
+                "teapot":{"state":"unknown"}, "stormPod":{"state":"unknown"}
+            })),
+            "ocr_region" if !tapped.load(Ordering::SeqCst) => {
+                let text = if req["region"]["y"] == ITEM_DIALOG_TITLE_AREA.y {
+                    "道具自动使用设定"
+                } else if req["region"]["y"] == ITEM_DIALOG_CLOSE_AREA.y {
+                    "关闭"
+                } else {
+                    return Ok(json!({"fragments":[]}));
+                };
+                Ok(json!({"fragments":[{"text":text,"ocrConfidence":0.99,
+                    "region":{"x":0.46,"y":0.74,"w":0.08,"h":0.08}}]}))
+            }
+            "ocr_region" => Ok(json!({"fragments":[]})),
+            "release_ocr" => Ok(json!({"ok":true})),
+            cmd => panic!("unexpected command {cmd}"),
+        });
+        r.io = io::RunnerIo::Scripted(Box::new(cv));
+        assert!(r.sync_cn_quest_items(false).unwrap());
+        assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn tapping_a_readable_switch_still_probes_for_settings() {
+        use serde_json::json;
+        let mut r = item_runner(false, "off", "on", false);
+        let tapped = Arc::new(AtomicBool::new(false));
+        r.touch = click_firewall::ClickFirewall::new(
+            Box::new(ExpectedTap(Point::new(0.69, 0.94), tapped.clone())),
+            (1920, 1080),
+            Server::Cn,
+            &r.config,
+        );
+        r.touch.observe(Screen::TeamConfirm);
+        let clock = r.clock.clone();
+        let start = clock.now();
+        let probed = Arc::new(AtomicBool::new(false));
+        let title = probed.clone();
+        let cv = SidecarClient::scripted(move |req| match req["cmd"].as_str().unwrap() {
+            "detect" => Ok(json!({"screen":"TeamConfirm"})),
+            "read_quest_items" => {
+                let elapsed = clock.elapsed(start);
+                let (tea, pod) = if elapsed < POLL || elapsed >= ROTATION {
+                    ("off", "absent")
+                } else if elapsed < Duration::from_secs(1) {
+                    ("absent", "on")
+                } else {
+                    ("absent", "off")
+                };
+                Ok(json!({
+                    "teapot":{"state":tea,"point":{"x":0.69,"y":0.94}},
+                    "stormPod":{"state":pod,"point":{"x":0.69,"y":0.94}}
+                }))
+            }
+            "ocr_region" => {
+                if req["region"]["y"] == ITEM_DIALOG_TITLE_AREA.y {
+                    assert!(tapped.load(Ordering::SeqCst));
+                    assert!(clock.elapsed(start) >= POLL + Duration::from_millis(220));
+                    title.store(true, Ordering::SeqCst);
+                }
+                Ok(json!({"fragments":[]}))
+            }
+            "release_ocr" => Ok(json!({"ok":true})),
+            cmd => panic!("unexpected command {cmd}"),
+        });
+        r.io = io::RunnerIo::Scripted(Box::new(cv));
+        assert!(r.sync_cn_quest_items(false).unwrap());
+        assert!(probed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stalled_live_frame_never_skips_the_late_pod_tap_on_either_page() {
+        use serde_json::json;
         for repeat in [false, true] {
             let mut runner = item_runner(repeat, "off", "absent", false);
             let tapped = Arc::new(AtomicBool::new(false));
             runner.touch = click_firewall::ClickFirewall::new(
-                Box::new(PodTap(tapped.clone())),
+                Box::new(ExpectedTap(Point::new(0.69, 0.94), tapped.clone())),
                 (1920, 1080),
                 Server::Cn,
                 &runner.config,
@@ -1354,7 +1553,9 @@ mod tests {
                 cmd => panic!("unexpected command {cmd}"),
             });
             runner.io = io::RunnerIo::Scripted(Box::new(cv));
-            assert!(runner.sync_cn_quest_items_with(repeat, |_| true).unwrap());
+            assert!(runner
+                .sync_cn_quest_items_with(repeat, |_| true, Runner::read_special_story_items)
+                .unwrap());
             assert!(tapped.load(Ordering::SeqCst));
             assert!(runner.clock.elapsed(start) >= stall + POLL);
         }

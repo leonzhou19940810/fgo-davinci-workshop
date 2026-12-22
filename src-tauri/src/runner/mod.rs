@@ -246,6 +246,8 @@ pub struct Runner {
     battle_result_loot_handled: bool,
     friend_request: FriendRequestProgress,
     battle_result_continue_handled: bool,
+    /// Starts on the first repeated Continue frame, after any AP refill.
+    battle_result_continue_waiting_since: Option<Instant>,
     story_info_modal_dismissals: u32,
     story_auto_formation_steps: u32,
     /// Pluggable touch-injection backend (see `touch::TouchBackend`).
@@ -405,6 +407,7 @@ impl Runner {
             battle_result_loot_handled: false,
             friend_request: FriendRequestProgress::default(),
             battle_result_continue_handled: false,
+            battle_result_continue_waiting_since: None,
             story_info_modal_dismissals: 0,
             story_auto_formation_steps: 0,
             team_verification,
