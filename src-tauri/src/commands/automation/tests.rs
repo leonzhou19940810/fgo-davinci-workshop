@@ -74,6 +74,70 @@ fn scrcpy_stream_start_user_message_recommends_adb_reset_for_offline_device() {
 }
 
 #[test]
+fn effective_recognition_settings_skip_team_verification_only_when_opted_in() {
+    for skip in [false, true] {
+        let global = RecognitionSettings {
+            skip_team_verification: skip,
+            ..Default::default()
+        };
+        for value in [None, Some(false), Some(true)] {
+            let project = ProjectRecognitionSettings {
+                skip_team_verification: value,
+                ..Default::default()
+            };
+            let effective = effective_recognition_settings(global, Some(project));
+            assert_eq!(effective.skip_team_verification, value.unwrap_or(skip));
+            assert!(!effective.verify_skill_activation);
+        }
+    }
+}
+
+#[test]
+fn battle_team_verification_honors_opt_in_and_preserves_inherited_chapter_skip() {
+    let project = crate::commands::projects::new_project("test".into(), false, Default::default());
+    for inherited in [false, true] {
+        let mut config = RunConfig::from_project(&project);
+        config.chapter_clear = inherited;
+        config.skip_team_verification = inherited;
+        for preference in [true, false] {
+            let settings = RecognitionSettings {
+                skip_team_verification: preference,
+                ..Default::default()
+            };
+            battle::apply_team_verification_setting(&mut config, &settings);
+            assert_eq!(config.skip_static_team_verification, preference);
+            assert_eq!(config.skip_team_verification, inherited);
+        }
+    }
+}
+
+#[test]
+fn battle_setting_skips_static_verification_for_owned_grand_teams_too() {
+    let mut project =
+        crate::commands::projects::new_project("test".into(), false, Default::default());
+    let settings = RecognitionSettings {
+        skip_team_verification: true,
+        ..Default::default()
+    };
+    for (normal, bond, extra) in [
+        (Some(1), None, None),
+        (None, Some(2), None),
+        (None, None, Some(3)),
+    ] {
+        let slot = &mut project.slots[0];
+        slot.servant_id = Some(1);
+        slot.owned_grand_mode = true;
+        slot.craft_essence_id = normal;
+        slot.owned_grand_bond_craft_essence_id = bond;
+        slot.owned_grand_craft_essence_id = extra;
+        let mut config = RunConfig::from_project(&project);
+        battle::apply_team_verification_setting(&mut config, &settings);
+        assert!(config.skip_static_team_verification);
+        assert!(!config.skip_team_verification);
+    }
+}
+
+#[test]
 fn effective_recognition_settings_inherit_global_skill_activation_verification() {
     let global = RecognitionSettings {
         verify_skill_activation: true,

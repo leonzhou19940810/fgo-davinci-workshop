@@ -1,6 +1,7 @@
 import { convertFileSrc } from "../../tauri";
 import { useState, useMemo, useRef, useCallback } from "react";
 import {
+  Button,
   Checkbox,
   Dialog,
   Flex,
@@ -9,7 +10,7 @@ import {
   Text,
   TextField,
 } from "@radix-ui/themes";
-import { MagnifyingGlassIcon } from "@radix-ui/react-icons";
+import { CheckIcon, MagnifyingGlassIcon } from "@radix-ui/react-icons";
 import type {
   CraftEssence,
   CraftEssenceCategory,
@@ -30,6 +31,11 @@ interface CraftEssenceSelectDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSelect: (ce: CraftEssence) => void;
+  multiSelect?: {
+    grand: boolean;
+    existingCount: number;
+    onSelectMultiple: (selected: CraftEssence[], mlbRequired?: boolean) => void;
+  };
   craftEssences: CraftEssence[];
   mlbRequired?: boolean;
   onMlbRequiredChange?: (required: boolean) => void;
@@ -44,6 +50,7 @@ interface CraftEssenceSelectDialogProps {
 const ROW_HEIGHT = 40;
 const OVERSCAN = 4;
 const VIEWPORT_H = 420;
+const MAX_SUPPORT_CES = 10;
 const RARITY_FILTER_OPTIONS = [null, 5, 4, 3, 2, 1] as const;
 
 const CATEGORY_FILTER_OPTIONS: {
@@ -115,6 +122,7 @@ function OpenCraftEssenceSelectDialog({
   open,
   onOpenChange,
   onSelect,
+  multiSelect,
   craftEssences: fallbackCatalog,
   mlbRequired,
   onMlbRequiredChange,
@@ -135,6 +143,15 @@ function OpenCraftEssenceSelectDialog({
   const [activeIndex, setActiveIndex] = useState(0);
   const [scrollTop, setScrollTop] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
+  // null keeps single-click selection. An empty array starts a new batch.
+  const [pendingCes, setPendingCes] = useState<CraftEssence[] | null>(null);
+  const [pendingMlbRequired, setPendingMlbRequired] = useState<boolean | null>(null);
+  const existingCount = multiSelect?.existingCount ?? 0;
+  const canSelectMultiple = multiSelect && !grandBondOnly && existingCount < MAX_SUPPORT_CES;
+  const selectedCes = canSelectMultiple ? pendingCes : null;
+  const selectedIds = useMemo(() => new Set(selectedCes?.map(ce => ce.id)), [selectedCes]);
+  const totalCount = existingCount + selectedIds.size;
+  const matchRule = multiSelect?.grand ? "命中任意一张即匹配，1/3 号位自动互换" : "命中任意一张即匹配";
 
   const filtered = useMemo(() => {
     const byId = new Map(craftEssences.map((ce) => [ce.id, ce]));
@@ -154,6 +171,10 @@ function OpenCraftEssenceSelectDialog({
     );
   }, [craftEssences, recommendedIds, grandBondOnly, search, categoryFilter, rarityFilter, onlyOwned, ownedCeIds]);
   const disabledIdSet = useMemo(() => new Set(disabledIds), [disabledIds]);
+  const isDisabled = useCallback(
+    (id: number) => disabledIdSet.has(id) || (totalCount >= MAX_SUPPORT_CES && !selectedIds.has(id)),
+    [disabledIdSet, totalCount, selectedIds]
+  );
 
   // Clamp at read-time rather than via a setState-in-effect (which the
   // lint rule rejects). The stored `activeIndex` may briefly exceed the
@@ -182,30 +203,12 @@ function OpenCraftEssenceSelectDialog({
     }
   }, []);
 
-  const handleSelect = useCallback(
-    (ce: CraftEssence) => {
-      if (disabledIdSet.has(ce.id)) return;
-      onSelect(ce);
-      onOpenChange(false);
-      setSearch("");
-      setOnlyOwned(false);
-      setCategoryFilter("recommended");
-      setRarityFilter(null);
-      setActiveIndex(0);
-      resetScroll();
-    },
-    [
-      disabledIdSet,
-      onSelect,
-      onOpenChange,
-      resetScroll,
-    ]
-  );
-
   const handleOpenChange = useCallback(
     (nextOpen: boolean) => {
       onOpenChange(nextOpen);
       if (!nextOpen) {
+        setPendingCes(null);
+        setPendingMlbRequired(null);
         setSearch("");
         setOnlyOwned(false);
         setCategoryFilter("recommended");
@@ -215,6 +218,21 @@ function OpenCraftEssenceSelectDialog({
       }
     },
     [onOpenChange, resetScroll]
+  );
+
+  const handleSelect = useCallback(
+    (ce: CraftEssence) => {
+      if (isDisabled(ce.id)) return;
+      if (selectedCes) {
+        setPendingCes(selectedIds.has(ce.id)
+          ? selectedCes.filter(item => item.id !== ce.id)
+          : [...selectedCes, ce]);
+        return;
+      }
+      onSelect(ce);
+      handleOpenChange(false);
+    },
+    [isDisabled, selectedCes, selectedIds, onSelect, handleOpenChange]
   );
 
   const ensureVisible = useCallback((index: number) => {
@@ -265,7 +283,7 @@ function OpenCraftEssenceSelectDialog({
 
   return (
     <Dialog.Root open={open} onOpenChange={handleOpenChange}>
-      <Dialog.Content maxWidth="560px" className="servant-dialog">
+      <Dialog.Content maxWidth={canSelectMultiple ? "680px" : "560px"} className="servant-dialog">
         <Dialog.Title size="4">选择礼装</Dialog.Title>
 
         <TextField.Root
@@ -339,7 +357,7 @@ function OpenCraftEssenceSelectDialog({
           </div>
         </Flex>}
 
-        {(onMlbRequiredChange || (ownedCeIds && ownedCeIds.size > 0)) && (
+        {(onMlbRequiredChange || canSelectMultiple || (ownedCeIds && ownedCeIds.size > 0)) && (
           <Flex gap="3" align="center" wrap="wrap" mt="3">
             {ownedCeIds && ownedCeIds.size > 0 && (
               <label className="ce-select-option">
@@ -357,12 +375,28 @@ function OpenCraftEssenceSelectDialog({
             {onMlbRequiredChange && (
               <label className="ce-select-option">
                 <Checkbox
-                  checked={mlbRequired ?? true}
-                  onCheckedChange={(checked) =>
-                    onMlbRequiredChange(checked === true)
-                  }
+                  checked={selectedCes !== null && pendingMlbRequired !== null
+                    ? pendingMlbRequired
+                    : (mlbRequired ?? true)}
+                  onCheckedChange={(checked) => {
+                    if (selectedCes !== null) setPendingMlbRequired(checked === true);
+                    else onMlbRequiredChange(checked === true);
+                  }}
                 />
                 <Text size="2">满破礼装</Text>
+              </label>
+            )}
+            {canSelectMultiple && (
+              <label className="ce-select-option">
+                <Checkbox
+                  checked={selectedCes !== null}
+                  onCheckedChange={(checked) => {
+                    setPendingCes(checked === true ? [] : null);
+                    // An untouched batch follows the latest single-select save.
+                    setPendingMlbRequired(null);
+                  }}
+                />
+                <Text size="2">多选礼装（最多 {MAX_SUPPORT_CES} 张）</Text>
               </label>
             )}
             {onGrandBondCeModeChange && (
@@ -387,6 +421,13 @@ function OpenCraftEssenceSelectDialog({
             )}
           </Flex>
         )}
+        {canSelectMultiple && (
+          <Text size="1" color="gray" mt="1" as="p">
+            {selectedCes
+              ? `点击列表可连选多张备选礼装（${matchRule}），选完点下方确认`
+              : `勾选「多选礼装」可一次连选多张备选（${matchRule}）；单选后也可点击礼装或悬停 + 追加`}
+          </Text>
+        )}
 
         {error && <Text as="p" size="2" color="red">加载礼装推荐失败：{error}</Text>}
 
@@ -409,17 +450,21 @@ function OpenCraftEssenceSelectDialog({
               }}
               role="listbox"
               aria-label="礼装列表"
+              aria-multiselectable={selectedCes ? true : undefined}
             >
               {visible.map((ce, i) => {
                 const index = startIndex + i;
                 const cardSrc = ceCardSrcById[ce.id];
+                const checked = selectedIds.has(ce.id);
+                const disabled = isDisabled(ce.id);
                 return (
                   <button
                     key={ce.id}
+                    type="button"
                     role="option"
-                    aria-selected={index === safeActiveIndex}
-                    aria-disabled={disabledIdSet.has(ce.id)}
-                    disabled={disabledIdSet.has(ce.id)}
+                    aria-selected={selectedCes ? checked : index === safeActiveIndex}
+                    aria-disabled={disabled}
+                    disabled={disabled}
                     className={`servant-option ${index === safeActiveIndex ? "focused" : ""}`}
                     style={{
                       position: "absolute",
@@ -432,6 +477,11 @@ function OpenCraftEssenceSelectDialog({
                     onMouseEnter={() => setActiveIndex(index)}
                   >
                     <div className="ce-option-content">
+                      {selectedCes && (
+                        <span className="ce-option-check" aria-hidden="true">
+                          {checked && <CheckIcon />}
+                        </span>
+                      )}
                       <div className="ce-option-text">
                         <Flex align="center" gap="3">
                           <Text size="1" color="gray" style={{ minWidth: "3em" }}>
@@ -470,6 +520,29 @@ function OpenCraftEssenceSelectDialog({
             </div>
           )}
         </div>
+        {multiSelect && selectedCes && (
+          <Flex mt="3" align="center" justify="between" gap="3">
+            <Text size="2" color="gray" aria-live="polite">已选 {totalCount}/{MAX_SUPPORT_CES} 张</Text>
+            <Flex gap="2">
+              <Dialog.Close>
+                <Button type="button" color="gray" variant="soft">取消</Button>
+              </Dialog.Close>
+              <Button
+                type="button"
+                disabled={selectedCes.length === 0}
+                onClick={() => {
+                  multiSelect.onSelectMultiple(
+                    selectedCes,
+                    pendingMlbRequired ?? undefined,
+                  );
+                  handleOpenChange(false);
+                }}
+              >
+                确认选择
+              </Button>
+            </Flex>
+          </Flex>
+        )}
       </Dialog.Content>
     </Dialog.Root>
   );

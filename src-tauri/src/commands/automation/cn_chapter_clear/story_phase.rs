@@ -1375,6 +1375,35 @@ impl Saved {
     }
 }
 
+fn story_battle_message(
+    title: &str,
+    config: &RunConfig,
+    restricted: bool,
+    is_special: bool,
+    assigned_team: Option<&str>,
+) -> String {
+    if config.story_support_only {
+        return format!(
+            "「{title}」进入仅限助战剧情战斗，自动编队并按宝具优先打完后继续跳过战后剧情"
+        );
+    }
+    let entry = match assigned_team {
+        Some(team) if is_special => format!("特殊关卡「{title}」使用自选队伍「{team}」"),
+        Some(team) => format!("「{title}」使用自选队伍「{team}」"),
+        None => format!("「{title}」进入战斗"),
+    };
+    let strategy = if config.story_universal_auto {
+        "使用主线通用自动打法（忽略队伍指令）"
+    } else {
+        "按已配置队伍流程出击（未配/超时自动兜底）"
+    };
+    if restricted {
+        format!("{entry}，带有编成限制，{strategy}。遇到仅限助战或特殊编成时自动切换")
+    } else {
+        format!("{entry}，{strategy}，打完本场后继续跳过战后剧情")
+    }
+}
+
 #[cfg(test)]
 pub(super) async fn drive_story_list(port: &mut impl StoryPort) -> Result<(), String> {
     drive_story_list_with_confirmation(port, None).await
@@ -1786,22 +1815,16 @@ pub(super) async fn drive_story_list_with_confirmation(
                             saved.attempt_id = Some(attempt.clone());
                             saved.workflow.stage = ChapterClearStage::Battling;
                             let support_only = row.support_only || direct_battle;
-                            saved.workflow.message = if support_only {
-                                format!(
-                                    "「{label}」进入仅限助战剧情战斗，自动编队并按宝具优先打完后继续跳过战后剧情"
-                                )
-                            } else if row.restricted {
-                                format!(
-                                    "「{label}」带有编成限制，优先按已配置队伍与助战出击（若为固定剧情助战或特殊编成将自动切换）"
-                                )
-                            } else {
-                                format!(
-                                    "「{label}」进入战斗，按已配置队伍打完本场后继续跳过战后剧情"
-                                )
-                            };
-                            saved.workflow.quests[idx].message = "本阶段战斗中".into();
                             let mut config =
                                 saved.story_battle_config(saved.config.clone(), support_only, &mut route);
+                            saved.workflow.message = story_battle_message(
+                                &label,
+                                &config,
+                                row.restricted,
+                                saved.workflow.quests[idx].special_quest,
+                                None,
+                            );
+                            saved.workflow.quests[idx].message = "本阶段战斗中".into();
                             config.skip_team_verification = !push && saved.skip_team_verification;
                             config.story_free_prebattle_support = allow_verified_free_support;
                             port.save(saved)?;
@@ -2349,28 +2372,21 @@ pub(super) async fn drive_story_chapter_with_confirmation(
                             Some(pid) => port.resolve_project_config(pid)?,
                             None => saved.config.clone(),
                         };
-                        base_config.story_universal_auto = saved.config.story_universal_auto;
-                        let assigned_label = saved.workflow.quests[idx].assigned_team_name.clone();
-                        saved.workflow.message = if support_only {
-                            format!(
-                                "「{target_title}」进入仅限助战剧情战斗，自动编队并按宝具优先打完后继续跳过战后剧情"
-                            )
-                        } else if active_row.restricted {
-                            format!(
-                                "「{target_title}」带有编成限制，优先按已配置队伍与助战出击（若为固定剧情助战或特殊编成将自动切换）"
-                            )
-                        } else if let Some(ref team_name) = assigned_label {
-                            format!(
-                                "特殊关卡「{target_title}」使用自选队伍「{team_name}」出击，打完本场后继续跳过战后剧情"
-                            )
-                        } else {
-                            format!(
-                                "「{target_title}」进入战斗，按已配置队伍打完本场后继续跳过战后剧情"
-                            )
-                        };
-                        saved.workflow.quests[idx].message = "本阶段战斗中".into();
+                        base_config.story_universal_auto =
+                            override_pid.is_none() && saved.config.story_universal_auto;
                         let mut config =
                             saved.story_battle_config(base_config, support_only, &mut route);
+                        let assigned_label = override_pid
+                            .as_ref()
+                            .and(saved.workflow.quests[idx].assigned_team_name.as_deref());
+                        saved.workflow.message = story_battle_message(
+                            &target_title,
+                            &config,
+                            active_row.restricted,
+                            saved.workflow.quests[idx].special_quest,
+                            assigned_label,
+                        );
+                        saved.workflow.quests[idx].message = "本阶段战斗中".into();
                         config.skip_team_verification = !push && saved.skip_team_verification;
                         config.story_free_prebattle_support = allow_verified_free_support;
                         port.save(saved)?;

@@ -7,6 +7,7 @@ import { invoke } from "../../tauri";
 import type { NoblePhantasmDetectionMode, RecognitionSettings } from "../../types/recognition";
 import {
   normalizeRecognitionSettings,
+  SKIP_TEAM_VERIFICATION_DESCRIPTION,
   UNKNOWN_SCREEN_TIMEOUT_COUNT_DEFAULT,
   UNKNOWN_SCREEN_TIMEOUT_COUNT_MAX,
   UNKNOWN_SCREEN_TIMEOUT_COUNT_MIN,
@@ -19,6 +20,7 @@ export function SettingsAdvancedPage({ active }: { active: boolean }) {
   const [mode, setMode] = useState<NoblePhantasmDetectionMode>("card");
   const [preAttackModeDialogOpen, setPreAttackModeDialogOpen] = useState(false);
   const [verifySkillActivation, setVerifySkillActivation] = useState(false);
+  const [skipTeamVerification, setSkipTeamVerification] = useState(false);
   const [supportFullListOcrFallback, setSupportFullListOcrFallback] = useState(false);
   const [apRecoveryConfirmWaitMs, setApRecoveryConfirmWaitMs] = useState<number | null>(null);
   const [apRecoveryConfirmWaitDraft, setApRecoveryConfirmWaitDraft] = useState("");
@@ -37,6 +39,7 @@ export function SettingsAdvancedPage({ active }: { active: boolean }) {
   const applySettings = useCallback((settings: RecognitionSettings) => {
     setMode(settings.noblePhantasmDetectionMode);
     setVerifySkillActivation(settings.verifySkillActivation);
+    setSkipTeamVerification(settings.skipTeamVerification);
     setSupportFullListOcrFallback(settings.supportFullListOcrFallback);
     setApRecoveryConfirmWaitMs(settings.apRecoveryConfirmWaitMs);
     setApRecoveryConfirmWaitDraft(String(settings.apRecoveryConfirmWaitMs));
@@ -226,6 +229,23 @@ export function SettingsAdvancedPage({ active }: { active: boolean }) {
     }
   }, [applySettings]);
 
+  const saveSkipTeamVerification = useCallback(async (value: boolean) => {
+    setSaving(true);
+    setError(null);
+    setSavedMessage(null);
+    try {
+      const settings = normalizeRecognitionSettings(
+        await invoke<RecognitionSettings>("set_skip_team_verification", { value })
+      );
+      applySettings(settings);
+      setSavedMessage("已保存");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  }, [applySettings]);
+
   const saveSupportFullListOcrFallback = useCallback(async (value: boolean) => {
     setSaving(true);
     setError(null);
@@ -278,6 +298,10 @@ export function SettingsAdvancedPage({ active }: { active: boolean }) {
         <SettingsRow label="技能使用确认" description="开启后会确认技能使用成功，失败会进行重试">
           <DiamondSwitch checked={verifySkillActivation} onCheckedChange={(value) => void saveVerifySkillActivation(value)}
             disabled={saving} aria-label="技能使用确认" />
+        </SettingsRow>
+        <SettingsRow label="跳过出击前编队核对" description={SKIP_TEAM_VERIFICATION_DESCRIPTION}>
+          <DiamondSwitch checked={skipTeamVerification} onCheckedChange={(value) => void saveSkipTeamVerification(value)}
+            disabled={saving} aria-label="跳过出击前编队核对" />
         </SettingsRow>
         <SettingsRow label="使用全列表 OCR" description="助战识别失败时从锚点识别回退到全列表 OCR 识别">
           <DiamondSwitch checked={supportFullListOcrFallback} onCheckedChange={(value) => void saveSupportFullListOcrFallback(value)}

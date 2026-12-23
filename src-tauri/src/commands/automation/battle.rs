@@ -10,6 +10,13 @@ pub(super) fn resolve_effective_verify_skill_activation(
     chapter_clear || settings.verify_skill_activation
 }
 
+pub(super) fn apply_team_verification_setting(
+    config: &mut RunConfig,
+    recognition_settings: &RecognitionSettings,
+) {
+    config.skip_static_team_verification = recognition_settings.skip_team_verification;
+}
+
 pub(super) enum RunInstallation {
     Started,
     Stopped(Arc<BattleRunHandle>),
@@ -200,6 +207,7 @@ pub(super) fn start_battle_transaction(
     config.auto_capture_bond_level_up = recognition_settings.auto_capture_bond_level_up;
     config.verify_skill_activation =
         resolve_effective_verify_skill_activation(config.chapter_clear, &recognition_settings);
+    apply_team_verification_setting(&mut config, &recognition_settings);
     config.enable_extra_class_filter = recognition_settings.enable_extra_class_filter;
     if !config.story_support_only && config.support_class_filter.is_none() {
         config.support_class_filter = project.support_class_filter.clone();
@@ -395,16 +403,28 @@ pub(super) fn start_battle_transaction(
                     "",
                     &format!("正在前往「{}」并核对入场费用…", quest.title),
                 );
-                let result = cn_activity_start::enter(
-                    &app,
-                    quest,
-                    config.storm_pod_restock.as_ref().is_some_and(|s| s.enabled),
-                    &mut sidecar,
-                    &adb_dev,
-                    cn_activity_start::EntrySession::Battle(input_size),
-                    &cancel,
-                )
-                .and_then(|entry| {
+                let result: Result<cn_activity_start::EntryResult, String> = (|| {
+                    // A submitted ingress may only observe arrival, never navigate the map.
+                    if quest.kind == "raid" && !cn_activity::has_pending_ingress(&app)? {
+                        let zero_spend = config.scheduler_zero_spend;
+                        let allow_ap_dismiss = !zero_spend && !config.ap_recovery_items.is_empty();
+                        cn_activity::locate_raid_in_battle_session(
+                            &app, &quest, &mut sidecar, &adb_dev, &cancel,
+                            allow_ap_dismiss, zero_spend,
+                        )?;
+                    }
+                    let entry = cn_activity_start::enter(
+                        &app,
+                        quest,
+                        config.storm_pod_restock.as_ref().is_some_and(|s| s.enabled),
+                        &mut sidecar,
+                        &adb_dev,
+                        cn_activity_start::EntrySession::Battle {
+                            input_size,
+                            allow_ap_recovery_handoff: !config.scheduler_zero_spend,
+                        },
+                        &cancel,
+                    )?;
                     let route = cn_activity_start::consume_route(&app, &entry)?;
                     if route.is_raid() {
                         config.use_storm_pod = false;
@@ -412,19 +432,19 @@ pub(super) fn start_battle_transaction(
                     config.activity_quest = None; // The verified route now owns all continuations.
                     cn_battle_maintenance::bind_initial_route(&app, &config, route.clone())?;
                     bond_route = Some(route);
-                    Ok(entry.needs_restock())
-                });
+                    Ok(entry)
+                })();
                 match result {
-                    Ok(true) => {
+                    Ok(cn_activity_start::EntryResult::Restock(_)) => {
                         entry_handoff = true;
                         *run.state.lock_or_recover() = RunnerState::Finished;
                         return; // Drops Battle lease before existing replenishment continuation.
                     }
-                    Ok(false) => {
+                    Ok(cn_activity_start::EntryResult::Arrived(arrival)) => {
                         // Activity navigation may have recovered the sidecar or fallen back to ADB
                         // after a dead stream. Re-verify/restore the live stream and battle CV
                         // settings before entering Runner::run without discarding the already-
-                        // verified SupportSelect arrival if stream recovery fails.
+                        // verified activity route if stream recovery fails.
                         let stream_ok = sidecar.is_healthy()
                             && sidecar
                                 .stream_matches_device(adb_dev.serial(), adb_dev.display_id())
@@ -434,7 +454,7 @@ pub(super) fn start_battle_transaction(
                                 fail_automation_start(
                                     &app,
                                     &run.state,
-                                    "已到达助战页，但缺少 scrcpy-server.jar 无法恢复战斗视频流".into(),
+                                    format!("{}。缺少 scrcpy-server.jar，无法恢复战斗视频流", arrival.message),
                                 );
                                 return;
                             };
@@ -445,7 +465,7 @@ pub(super) fn start_battle_transaction(
                                         fail_automation_start(
                                             &app,
                                             &run.state,
-                                            format!("已到达助战页，但战斗 CV 进程恢复失败: {err}"),
+                                            format!("{}。战斗 CV 进程恢复失败: {err}", arrival.message),
                                         );
                                         return;
                                     }
@@ -490,19 +510,14 @@ pub(super) fn start_battle_transaction(
                                         fail_automation_start(
                                             &app,
                                             &run.state,
-                                            format!("已到达所选关卡助战页，但恢复战斗视频流失败: {err}"),
+                                            format!("{}。恢复战斗视频流失败: {err}", arrival.message),
                                         );
                                     }
                                     return;
                                 }
                             }
                         }
-                        emit_automation_status(
-                            &app,
-                            &run.state,
-                            "",
-                            "已到达所选关卡助战页，开始战斗流程",
-                        );
+                        emit_automation_status(&app, &run.state, "", &arrival.message);
                     }
                     Err(error) => {
                         cn_battle_maintenance::discard_unentered_activity_start(&app, &config);

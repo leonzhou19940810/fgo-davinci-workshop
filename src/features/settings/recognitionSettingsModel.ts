@@ -13,6 +13,8 @@ export const UNKNOWN_SCREEN_TIMEOUT_COUNT_MAX = 1_000;
 export const UNKNOWN_SCREEN_TIMEOUT_COUNT_UNLIMITED = 9_999;
 
 export const SUPPORT_THRESHOLD_STEP = 0.01;
+export const SKIP_TEAM_VERIFICATION_DESCRIPTION =
+  "开启后在队伍确认页跳过从者/礼装/御主礼装立绘核对以加快进图并避免加载超时（请自行确认游戏内编队正确；不跳过冠位礼装、特殊剧情编成与道具核对）。";
 
 export type ThresholdKey =
   | "supportCeThreshold"
@@ -89,6 +91,7 @@ export const DEFAULT_RECOGNITION_SETTINGS: RecognitionSettings = {
   stopOnBondMaxLevel: false,
   autoCaptureBondLevelUp: false,
   verifySkillActivation: false,
+  skipTeamVerification: false,
   enableExtraClassFilter: true,
   supportFullListOcrFallback: false,
   unknownScreenTimeoutCount: UNKNOWN_SCREEN_TIMEOUT_COUNT_DEFAULT,
@@ -144,6 +147,7 @@ export function normalizeRecognitionSettings(
     stopOnBondMaxLevel,
     autoCaptureBondLevelUp: settings.autoCaptureBondLevelUp === true,
     verifySkillActivation: settings.verifySkillActivation === true,
+    skipTeamVerification: settings.skipTeamVerification === true,
     enableExtraClassFilter: settings.enableExtraClassFilter !== false,
     supportFullListOcrFallback: settings.supportFullListOcrFallback === true,
     unknownScreenTimeoutCount: normalizeTimeoutCount(settings.unknownScreenTimeoutCount),

@@ -4565,6 +4565,195 @@ fn bundled_chapter_maps() -> Vec<ChapterMap> {
     serde_json::from_value(data["maps"].take()).unwrap()
 }
 
+fn final_chapter_header() -> [OcrFragment; 2] {
+    [
+        OcrFragment {
+            region: NormRect {
+                x: 0.507,
+                y: 0.,
+                w: 0.490,
+                h: 0.069,
+            },
+            ..fragment("人理诈称天球马里斯·迦勒底亚斯")
+        },
+        OcrFragment {
+            region: NormRect {
+                x: 0.861,
+                y: 0.072,
+                w: 0.132,
+                h: 0.040,
+            },
+            ..fragment("Lostbelt No.0")
+        },
+    ]
+}
+
+#[test]
+fn raid_final_chapter_header_identifies_the_map_without_spot_evidence() {
+    use super::readings::ChapterCatalog;
+    use super::runtime::other_chapter_visible;
+    let maps = bundled_chapter_maps();
+    let map = maps
+        .iter()
+        .find(|m| m.spots.iter().any(|s| s.id == 40712))
+        .unwrap();
+    assert_eq!((map.war.as_str(), map.long_name.as_str()), ("终章", "终章"));
+    let catalog = ChapterCatalog::new(&maps, map);
+    let header = final_chapter_header();
+    for rows in [&header[..], &header[..1], &header[1..]] {
+        assert!(chapter_matches(rows, &map.war, &map.long_name));
+        assert!(!other_chapter_visible(rows, map, &catalog));
+        assert!(verify_map_after_pan(
+            map,
+            &catalog.competitors,
+            || Ok((rows.to_vec(), vec![fragment("返回")], None)),
+            || panic!("clear final chapter header should suffice"),
+        )
+        .unwrap()
+        .is_none());
+    }
+    for i in 1..=7 {
+        let other = format!("Lostbelt No.{i}");
+        assert!(!chapter_matches(&[fragment(&other)], "终章", "终章"));
+    }
+    assert!(!chapter_matches(&[fragment("终局特异点")], "终章", "终章"));
+    assert!(!chapter_matches(
+        &[fragment("活动关卡 终章")],
+        "终章",
+        "终章"
+    ));
+    assert!(!chapter_matches(&header, "终局特异点", "终局特异点"));
+    assert!(!chapter_matches(&header, "活动终章", "活动终章"));
+}
+
+#[test]
+fn raid_terminal_to_map_relocates_hud_plaques_before_targeting_each_lostbelt() {
+    use super::runtime::raid_spot_target;
+    use crate::commands::automation::cn_activity::{raid_list, RaidList};
+    let maps = bundled_chapter_maps();
+    let map = maps
+        .iter()
+        .find(|m| m.spots.iter().any(|s| s.id == 40712))
+        .unwrap();
+    let mut route = ChapterRoute::default();
+    let terminal = observation("终端", "通知", &["第2部 终章"], true);
+    assert!(matches!(
+        route.next(&terminal, map, &[]),
+        Ok(RouteAction::Tap(_))
+    ));
+    assert!(matches!(
+        route.next(&terminal, map, &[]),
+        Ok(RouteAction::Wait)
+    ));
+    let mut outer = observation("", "返回", &[], false);
+    outer.header = final_chapter_header().to_vec();
+    assert!(matches!(
+        route.next(&outer, map, &[]),
+        Ok(RouteAction::Arrived)
+    ));
+
+    for id in 40712..=40719 {
+        let spot = map.spots.iter().find(|s| s.id == id).unwrap();
+        let quest = spot.quests.iter().find(|q| q.kind == "raid").unwrap();
+        let target = raid_spot_target(map, quest.id, &quest.name).unwrap();
+        assert_eq!(target.id, id);
+        let names = std::slice::from_ref(&target.name);
+        let mut planner = PanPlanner::new(map);
+        let mut plan = |x, y| {
+            let rows = [map_part(&spot.name, x, y)];
+            assert_eq!(raid_list(&rows, &quest.name, 40), RaidList::Outside);
+            planner.next_safe(
+                &rows,
+                map,
+                &target.name,
+                names,
+                (target.x, target.y),
+                "missing",
+            )
+        };
+        assert!(matches!(plan(0.385, 0.799), Ok(PanAction::Drag(_, _))));
+        assert!(matches!(plan(0.35, 0.67), Ok(PanAction::Found(p)) if !is_map_hud_zone(p)));
+    }
+}
+
+#[test]
+fn raid_final_chapter_listing_reads_only_the_requested_lostbelt() {
+    let maps = bundled_chapter_maps();
+    let map = maps
+        .iter()
+        .find(|m| m.spots.iter().any(|s| s.id == 40712))
+        .unwrap();
+    let header = final_chapter_header();
+    let buttons = [map_part("关闭", 0.058, 0.025)];
+    let target = ["Lostbelt-No.1".into()];
+    let action = |plaque| {
+        ListingRoute::default()
+            .next(
+                &header,
+                &buttons,
+                &[map_part(plaque, 0.2, 0.66)],
+                &[],
+                map,
+                &target,
+            )
+            .unwrap()
+    };
+    assert!(matches!(action("Lostbelt-No.1"), ListingAction::Read));
+    assert!(
+        matches!(action("Lostbelt-No.2"), ListingAction::Close(point)
+        if Some(point) == unique_label(&buttons, "关闭"))
+    );
+}
+
+#[test]
+fn raid_final_chapter_banner_accepts_the_live_labels_only_for_the_final_chapter() {
+    for text in [
+        "终章",
+        "第2部 终章",
+        "人理诈称天球",
+        "马里斯·迦勒底亚斯",
+        "人理诈称天球马里斯·迦勒底亚斯",
+        "Lostbelt No.0",
+    ] {
+        assert!(
+            banner_match(&[fragment(text)], "终章", "终章").is_some(),
+            "{text}"
+        );
+    }
+    for text in ["终局特异点", "Lostbelt No.1", "活动关卡 终章"] {
+        assert!(
+            banner_match(&[fragment(text)], "终章", "终章").is_none(),
+            "{text}"
+        );
+    }
+    assert!(banner_match(&[fragment("人理诈称天球")], "活动终章", "活动终章").is_none());
+}
+
+#[test]
+fn final_chapter_banner_offsets_a_lone_lostbelt_header_into_the_card() {
+    let header = map_part("Lostbelt No.0", 0.60, 0.30);
+    let hit = banner_match(&[header], "终章", "终章").unwrap();
+    assert_eq!(hit.header_y, Some(0.32));
+    assert_eq!(hit.top_body_y, None);
+    assert_eq!(hit.bot_body_y, None);
+    assert_eq!(hit.tap, Point::new(0.64, 0.32 + 0.050));
+}
+
+#[test]
+fn final_chapter_banner_prefers_the_chinese_body_below_the_lostbelt_header() {
+    for title in ["人理诈称天球", "马里斯·迦勒底亚斯", "终章"] {
+        let rows = [
+            map_part("Lostbelt No.0", 0.60, 0.30),
+            map_part(title, 0.70, 0.39),
+        ];
+        let hit = banner_match(&rows, "终章", "终章").unwrap();
+        assert_eq!(hit.header_y, Some(0.32), "{title}");
+        assert_eq!(hit.top_body_y, Some(0.39 + 0.02));
+        assert_eq!(hit.bot_body_y, hit.top_body_y);
+        assert_eq!(hit.tap, Point::new(0.74, 0.39 + 0.02), "{title}");
+    }
+}
+
 #[test]
 fn raid_navigation_ends_at_verified_spot_even_when_only_decisive_battle_remains() {
     use super::runtime::{raid_spot_target, verify_open_listing};

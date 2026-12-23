@@ -8,6 +8,35 @@ function deferred() {
 }
 
 describe("pending project writes", () => {
+  it("waits for queued edits and continues after an earlier failure without blocking other projects", async () => {
+    const writes = new PendingProjectWrites();
+    const first = deferred();
+    const second = deferred();
+    const started: string[] = [];
+    const failed = writes.enqueue("p1", "formation", async () => {
+      started.push("first");
+      await first.promise;
+      throw new Error("disk error");
+    });
+    const queued = writes.enqueue("p1", "project", async () => {
+      started.push("second");
+      await second.promise;
+    });
+    let finished = false;
+    const barrier = writes.wait("p1").finally(() => { finished = true; });
+    await writes.enqueue("p2", "project", async () => { started.push("other"); });
+    expect(started).toEqual(["first", "other"]);
+    first.resolve();
+    await expect(failed).rejects.toThrow("disk error");
+    expect(started).toEqual(["first", "other", "second"]);
+    expect(finished).toBe(false);
+    second.resolve();
+    await queued;
+    await expect(barrier).rejects.toThrow("保存失败");
+    await writes.enqueue("p1", "formation", async () => {});
+    await expect(writes.wait("p1")).resolves.toBeUndefined();
+  });
+
   it("waits for every write in a formation batch and ignores unrelated projects", async () => {
     const writes = new PendingProjectWrites();
     const project = deferred();

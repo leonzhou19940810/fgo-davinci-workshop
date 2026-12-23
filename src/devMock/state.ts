@@ -104,6 +104,7 @@ function createDevMockState() {
   const stopOnBondLevelUp = false;
   const stopOnBondMaxLevel = false;
   const verifySkillActivation = false;
+  const skipTeamVerification = false;
   const enableExtraClassFilter = true;
   const supportFullListOcrFallback = false;
   const apRecoveryConfirmWaitMs = 1000;
@@ -195,6 +196,7 @@ function createDevMockState() {
     stopOnBondLevelUp: stopOnBondLevelUp as boolean,
     stopOnBondMaxLevel: stopOnBondMaxLevel as boolean,
     verifySkillActivation: verifySkillActivation as boolean,
+    skipTeamVerification: skipTeamVerification as boolean,
     enableExtraClassFilter: enableExtraClassFilter as boolean,
     supportFullListOcrFallback: supportFullListOcrFallback as boolean,
     apRecoveryConfirmWaitMs: apRecoveryConfirmWaitMs as number,

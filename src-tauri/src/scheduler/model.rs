@@ -137,7 +137,7 @@ impl Default for TaskConfig {
 impl TaskConfig {
     pub(crate) fn story_push() -> Self {
         Self {
-            story_universal_auto: true,
+            story_universal_auto: false,
             pause_on_special_quests: Some(true),
             ..Self::default()
         }

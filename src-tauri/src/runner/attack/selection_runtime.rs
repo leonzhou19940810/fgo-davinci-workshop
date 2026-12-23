@@ -342,9 +342,13 @@ impl Runner {
         Ok(())
     }
 
-    fn read_noble_phantasms_for_retry(
+    pub(in crate::runner) fn read_noble_phantasms_for_retry(
         &mut self,
     ) -> AutomationResult<Option<Vec<NoblePhantasmMatch>>> {
+        if !self.current_attack_requires_np_recognition() {
+            self.battle.pre_attack_nps = None;
+            return Ok(Some(Vec::new()));
+        }
         Ok(match self.config.noble_phantasm_detection_mode {
             NoblePhantasmDetectionMode::Card => self.read_np_cards("重试时识别宝具卡")?,
             NoblePhantasmDetectionMode::Gauge => {
@@ -404,8 +408,8 @@ impl Runner {
     }
 
     /// Recover a chain whose three issued taps left the game on the Attack
-    /// screen. The command-card hand is reused after returning to Battle, but
-    /// NP readiness is re-read because the original result may be stale.
+    /// screen. Reuse the command-card hand after returning to Battle and
+    /// refresh NP readiness only when the current turn requires it.
     pub(crate) fn recover_stuck_attack_selection(&mut self) -> AutomationResult<()> {
         let Some(plan) = self.last_attack_plan.clone() else {
             self.emit_warn("Attack", "选卡未完成，但没有可复用的选卡记录");
@@ -460,7 +464,7 @@ impl Runner {
             );
             return Ok(());
         }
-        self.emit("Attack", "指令卡画面已稳定，已重新识别宝具状态并重试选卡");
+        self.emit("Attack", "指令卡画面已稳定，重试选卡");
         self.tap_picks("Attack", &retry_picks, &plan.cards, &plan.party_ids)?;
         if !self.battle.awaiting_attack_resolution() {
             return Ok(());

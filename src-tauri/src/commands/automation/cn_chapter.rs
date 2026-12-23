@@ -166,9 +166,26 @@ pub(super) async fn locate_cn_raid_spot(
     quest: &crate::commands::quest_guide::ActivityQuest,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
-    let global = app.global().clone();
-    let cache = tauri::Manager::state::<QuestGuideCache>(&global);
-    runtime::locate_raid_spot(app, cache, quest, cancel).await
+    let spot = runtime::RaidSpot::load(&app, quest).await?;
+    super::cn_enhancement_entry::with_cn_menu_linked(
+        app.clone(),
+        cancel,
+        move |cv, frame, device, op| spot.open(&app, cv, frame, device, op),
+    )
+    .await
+}
+
+pub(super) fn locate_cn_raid_spot_in_session(
+    app: &crate::ProfileApp,
+    quest: &crate::commands::quest_guide::ActivityQuest,
+    cv: &mut crate::screen::SidecarClient,
+    frame: &std::path::Path,
+    device: &crate::adb::Adb,
+    cancel: &crate::device_operation::OperationCancellation,
+) -> Result<(), String> {
+    cancel.check()?;
+    let spot = tauri::async_runtime::block_on(runtime::RaidSpot::load(app, quest))?;
+    spot.open(app, cv, frame, device, cancel)
 }
 
 pub(crate) async fn locate_cn_story_chapter_quest(

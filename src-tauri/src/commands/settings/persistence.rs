@@ -133,6 +133,7 @@ pub(crate) fn load_recognition_settings(root: &Path) -> Result<RecognitionSettin
         stop_on_bond_max_level: settings.stop_on_bond_max_level,
         auto_capture_bond_level_up: settings.auto_capture_bond_level_up,
         verify_skill_activation: settings.verify_skill_activation,
+        skip_team_verification: settings.skip_team_verification,
         enable_extra_class_filter: settings.enable_extra_class_filter,
         support_full_list_ocr_fallback: settings.support_full_list_ocr_fallback,
         unknown_screen_timeout_count: normalize_unknown_screen_timeout_count(

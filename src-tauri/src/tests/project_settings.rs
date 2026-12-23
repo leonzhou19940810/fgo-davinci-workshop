@@ -251,6 +251,7 @@ fn project_recognition_settings_round_trip_as_camel_case() {
             "supportCeFullGateThreshold": 0.56,
             "supportMlbIconThreshold": 0.77,
             "supportBondIconThreshold": 0.78,
+            "skipTeamVerification": false,
         },
     });
     let project: Project = serde_json::from_value(json).unwrap();
@@ -259,8 +260,10 @@ fn project_recognition_settings_round_trip_as_camel_case() {
     assert_eq!(settings.support_ce_full_gate_threshold, Some(0.56));
     assert_eq!(settings.support_mlb_icon_threshold, Some(0.77));
     assert_eq!(settings.support_bond_icon_threshold, Some(0.78));
+    assert_eq!(settings.skip_team_verification, Some(false));
 
     let serialized = serde_json::to_value(&project).unwrap();
+    assert_eq!(serialized["recognitionSettings"]["skipTeamVerification"], false);
     assert_eq!(
         serialized["recognitionSettings"]["supportCeThreshold"],
         serde_json::json!(0.66)
@@ -286,8 +289,12 @@ fn project_recognition_settings_allows_partial_overrides() {
     assert_eq!(settings.support_ce_full_gate_threshold, None);
     assert_eq!(settings.support_mlb_icon_threshold, None);
     assert_eq!(settings.support_bond_icon_threshold, None);
+    assert_eq!(settings.skip_team_verification, None);
 
     let serialized = serde_json::to_value(&project).unwrap();
+    assert!(serialized["recognitionSettings"]
+        .get("skipTeamVerification")
+        .is_none());
     assert_eq!(
         serialized["recognitionSettings"]["supportCeThreshold"],
         serde_json::json!(0.66)
@@ -356,6 +363,7 @@ fn effective_recognition_settings_inherit_global_without_project_override() {
         stop_on_bond_max_level: false,
         auto_capture_bond_level_up: true,
         verify_skill_activation: true,
+        skip_team_verification: true,
         enable_extra_class_filter: false,
         support_full_list_ocr_fallback: true,
         unknown_screen_timeout_count: 120,
@@ -373,6 +381,7 @@ fn effective_recognition_settings_inherit_global_without_project_override() {
     assert!(!effective.stop_on_bond_max_level);
     assert!(effective.auto_capture_bond_level_up);
     assert!(effective.verify_skill_activation);
+    assert!(effective.skip_team_verification);
     assert!(!effective.enable_extra_class_filter);
     assert!(effective.support_full_list_ocr_fallback);
     assert_eq!(effective.unknown_screen_timeout_count, 120);
@@ -395,6 +404,7 @@ fn effective_recognition_settings_use_project_override() {
         stop_on_bond_max_level: true,
         auto_capture_bond_level_up: true,
         verify_skill_activation: true,
+        skip_team_verification: true,
         enable_extra_class_filter: false,
         support_full_list_ocr_fallback: true,
         unknown_screen_timeout_count: 120,
@@ -407,6 +417,7 @@ fn effective_recognition_settings_use_project_override() {
         support_mlb_icon_threshold: Some(0.77),
         support_bond_icon_threshold: None,
         verify_skill_activation: Some(false),
+        skip_team_verification: Some(false),
         enable_extra_class_filter: Some(true),
         ..ProjectRecognitionSettings::default()
     };
@@ -421,6 +432,7 @@ fn effective_recognition_settings_use_project_override() {
     assert!(effective.stop_on_bond_max_level);
     assert!(effective.auto_capture_bond_level_up);
     assert!(!effective.verify_skill_activation);
+    assert!(!effective.skip_team_verification);
     assert!(effective.enable_extra_class_filter);
     assert!(effective.support_full_list_ocr_fallback);
     assert_eq!(effective.unknown_screen_timeout_count, 120);

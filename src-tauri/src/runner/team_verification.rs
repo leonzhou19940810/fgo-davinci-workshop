@@ -344,6 +344,10 @@ fn mystic_code_check_failure(
 impl Runner {
     /// Only applies to static loadout checks. Forced formation evidence still affects strategy.
     pub(super) fn team_check_skipped(&self) -> bool {
+        self.config.skip_static_team_verification || self.manual_team_check_skipped()
+    }
+
+    pub(super) fn manual_team_check_skipped(&self) -> bool {
         self.config.skip_team_verification || self.team_verification.lock_or_recover().is_skipped()
     }
 

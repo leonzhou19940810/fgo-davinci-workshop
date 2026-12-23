@@ -25,6 +25,7 @@ const SETTINGS: RecognitionSettings = {
   stopOnBondMaxLevel: false,
   autoCaptureBondLevelUp: false,
   verifySkillActivation: false,
+  skipTeamVerification: false,
   enableExtraClassFilter: true,
   supportFullListOcrFallback: false,
   unknownScreenTimeoutCount: 100,

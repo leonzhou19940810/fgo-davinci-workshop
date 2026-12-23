@@ -188,7 +188,7 @@ describe("App active project restore", () => {
     const original = vi.mocked(invoke).getMockImplementation()!;
     vi.mocked(invoke).mockImplementation(async (cmd, args) => {
       if (cmd === "get_cn_scheduler_snapshot") return {
-        tasks: [{ kind: "storyPush", config: { storyUniversalAuto: true, pauseOnSpecialQuests: true } }],
+        tasks: [{ kind: "storyPush", config: { storyUniversalAuto: false, pauseOnSpecialQuests: true } }],
       };
       if (cmd === "list_cn_main_story_chapters") return {
         updated: 1, dataPack: null, chapters: [{ id: 108, name: "终局特异点", era: "part1", routeMode: "singleMap",
@@ -219,6 +219,7 @@ describe("App active project restore", () => {
     await user.click(push);
     await user.click(await chapter());
     await user.click(await screen.findByRole("option", { name: "终局特异点" }));
+    expect(await auto()).not.toBeChecked();
     await user.click(await auto());
     await user.click(await pause());
     await user.click(await screen.findByRole("combobox", { name: "起始节次" }));
@@ -227,14 +228,14 @@ describe("App active project restore", () => {
     await user.click(screen.getByRole("option", { name: "到本关暂停选队" }));
     await switchTo("第一套", "第二套");
     expect(await chapter()).toHaveTextContent("当前地图快速续推");
-    expect(await auto()).toBeChecked();
+    expect(await auto()).not.toBeChecked();
     await user.click(await screen.findByRole("button", { name: /开始主线推进/ }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_cn_main_story_push_workflow",
       expect.objectContaining({ config: expect.objectContaining({ projectId: "project-2" }),
-        chapterId: 0, startFromQuestId: null, questTeamOverrides: {}, storyUniversalAuto: true })));
+        chapterId: 0, startFromQuestId: null, questTeamOverrides: {}, storyUniversalAuto: false })));
     await switchTo("第二套", "第一套");
     expect(await chapter()).toHaveTextContent("终局特异点");
-    expect(await auto()).not.toBeChecked();
+    expect(await auto()).toBeChecked();
     expect(await pause()).not.toBeChecked();
     expect(await screen.findByRole("combobox", { name: "起始节次" })).toHaveTextContent("第2节 交锋");
     expect(await screen.findByRole("combobox", { name: "第2节 交锋 队伍" })).toHaveTextContent("到本关暂停选队");
@@ -242,7 +243,7 @@ describe("App active project restore", () => {
     await act(async () => profileChanged({ event: "profile-changed", id: 1, payload: null }));
     await user.click(push);
     expect(await chapter()).toHaveTextContent("当前地图快速续推");
-    expect(await auto()).toBeChecked();
+    expect(await auto()).not.toBeChecked();
   });
 
   it.each([false, true])("starts from the current map with the explicit apple option %s", async (allowAppleRecovery) => {
@@ -250,7 +251,7 @@ describe("App active project restore", () => {
     const original = vi.mocked(invoke).getMockImplementation()!;
     vi.mocked(invoke).mockImplementation(async (cmd, args) => {
       if (cmd === "get_cn_scheduler_snapshot" && args && "defaultsOnly" in args && args.defaultsOnly) {
-        return { tasks: [{ kind: "storyPush", config: { storyUniversalAuto: true, pauseOnSpecialQuests: true } }] };
+        return { tasks: [{ kind: "storyPush", config: { storyUniversalAuto: false, pauseOnSpecialQuests: true } }] };
       }
       return original(cmd, args);
     });
@@ -266,7 +267,7 @@ describe("App active project restore", () => {
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_cn_main_story_push_workflow", {
       config: expect.objectContaining({ projectId: "project-1" }),
       chapterId: 0, startFromQuestId: null, questTeamOverrides: {}, allowAppleRecovery,
-      storyUniversalAuto: true, pauseOnSpecialQuests: true,
+      storyUniversalAuto: false, pauseOnSpecialQuests: true,
     }));
   });
 

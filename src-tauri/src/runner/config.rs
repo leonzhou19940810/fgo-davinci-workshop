@@ -272,10 +272,13 @@ pub struct RunConfig {
     pub(crate) scheduler_zero_spend: bool,
     #[serde(skip)]
     pub rank_up_quest: Option<RankUpQuestWorkflowConfig>,
-    /// Inherited by battles in the same chapter-clear workflow. Omit the
+    /// Manual skip inherited by battles in the same chapter-clear workflow. Omit the
     /// default to keep existing skill checkpoint digests unchanged.
     #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
     pub skip_team_verification: bool,
+    /// Effective recognition preference. Owned Grand CE checks remain active.
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_static_team_verification: bool,
     /// Internal one-battle chapter workflow; cannot be enabled by incoming IPC.
     #[serde(skip)]
     pub(crate) chapter_clear: bool,
@@ -528,6 +531,7 @@ impl RunConfig {
             scheduler_zero_spend: false,
             rank_up_quest: None,
             skip_team_verification: false,
+            skip_static_team_verification: false,
             chapter_clear: false,
             story_clear: false,
             story_push_allow_apple_recovery: false,

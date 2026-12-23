@@ -275,7 +275,7 @@ describe("ContentGrid", () => {
       />
     );
 
-    expect(screen.getByText("宝具 2")).toBeInTheDocument();
+    expect(screen.getByText("宝具 ≥2")).toBeInTheDocument();
     expect(screen.getByLabelText("持有技能 1 至少 10 级")).toBeInTheDocument();
     expect(screen.getByLabelText("追加技能 2 至少 10 级")).toBeInTheDocument();
     expect(
@@ -478,7 +478,7 @@ describe("ContentGrid", () => {
       />
     );
 
-    expect(screen.getByLabelText("宝具至少 5 级")).toBeInTheDocument();
+    expect(screen.getByLabelText("宝具至少 5 级")).toHaveTextContent(/^宝具 5$/);
     expect(screen.queryByLabelText("持有技能 1 任意等级")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("持有技能 2 任意等级")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("持有技能 3 任意等级")).not.toBeInTheDocument();
@@ -557,8 +557,11 @@ describe("ContentGrid", () => {
       />
     );
 
+    expect(screen.getByLabelText("宝具至少 3 级")).toHaveTextContent(/^宝具 ≥3$/);
     await user.click(screen.getByLabelText("编辑助战筛选设置"));
-    await user.click(screen.getByRole("button", { name: "宝具等级" }));
+    const npButton = screen.getByRole("button", { name: "宝具等级" });
+    expect(npButton).toHaveTextContent(/^≥ 3$/);
+    await user.click(npButton);
     const npPicker = await screen.findByRole("radiogroup", {
       name: "宝具等级选择",
     });

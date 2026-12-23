@@ -188,6 +188,25 @@ impl Runner {
         Ok(self.recoverable_probe(reading)?.ok().filter(|m| m.found))
     }
 
+    fn over_configured_turn_message(&self, scene: &str) -> String {
+        let strategy = if self.config.story_auto_battle() {
+            if self.config.story_support_only {
+                "继续按仅限助战通用打法出击"
+            } else {
+                "继续按主线通用自动打法出击"
+            }
+        } else if self.story_overtime_offset().is_some() {
+            "超出配置，切换剧情兜底自动打法（自动开技能 + 宝具优先）"
+        } else {
+            "超出配置，沿用最后 Turn 的攻击配置"
+        };
+        format!(
+            "Battle {} Turn {} {strategy} (画面场景: {scene})",
+            self.battle.current_scene_index + 1,
+            self.battle.current_turn_index + 1,
+        )
+    }
+
     pub(in crate::runner) fn handle_battle(&mut self) -> AutomationResult<()> {
         self.check_attack_retry_time()?;
         match attack_screen_wait_gate(
@@ -298,8 +317,15 @@ impl Runner {
             }
         };
         let now = self.clock.now();
-        let requires_initial_scene =
-            !self.advanced_mode && !self.scenes.is_empty() && !self.config.story_auto_battle();
+        let requires_initial_scene = !self.advanced_mode
+            && !self.scenes.is_empty()
+            && !self.config.story_auto_battle()
+            && (!self.config.story_clear
+                || self
+                    .scenes
+                    .iter()
+                    .flat_map(|scene| &scene.turns)
+                    .any(super::story::has_story_command));
         match self
             .battle
             .initial_hud_read_gate(requires_initial_scene, screen_scene, now)
@@ -430,15 +456,7 @@ impl Runner {
                     None => "?".into(),
                 };
                 if over_configured_turns {
-                    self.emit(
-                        "Battle",
-                        &format!(
-                            "Battle {} Turn {} 超出配置，沿用最后 Turn 的攻击配置 (画面场景: {})",
-                            self.battle.current_scene_index + 1,
-                            self.battle.current_turn_index + 1,
-                            scene_str,
-                        ),
-                    );
+                    self.emit("Battle", &self.over_configured_turn_message(&scene_str));
                 } else if self.battle.executed_turn_key != Some(turn_key) {
                     self.emit(
                         "Battle",
@@ -577,6 +595,7 @@ mod skill_recovery_tests {
 
     struct Camera {
         frames: VecDeque<&'static str>,
+        scene_reads: VecDeque<Option<(u32, u32)>>,
         clock: Arc<dyn clock::Clock>,
         sample_id: u64,
     }
@@ -596,7 +615,7 @@ mod skill_recovery_tests {
             })
         }
         fn scene(&mut self) -> Reading<Option<(u32, u32)>> {
-            Ok(Some((1, 1)))
+            Ok(self.scene_reads.pop_front().unwrap_or(Some((1, 1))))
         }
         fn ocr(&mut self, _: NormRect) -> Reading<OcrRegionResult> {
             // Independent live resource check by ClickFirewall.
@@ -725,6 +744,14 @@ mod skill_recovery_tests {
     const CLOSE: Point = Point::new(0.50, 0.78);
 
     fn runner(story: bool, frames: Vec<&'static str>) -> (Runner, Taps) {
+        runner_with_hud(story, frames, VecDeque::new())
+    }
+
+    fn runner_with_hud(
+        story: bool,
+        frames: Vec<&'static str>,
+        scene_reads: VecDeque<Option<(u32, u32)>>,
+    ) -> (Runner, Taps) {
         let project =
             crate::commands::projects::new_project("test".into(), false, Default::default());
         let mut config = RunConfig::from_project(&project);
@@ -742,6 +769,7 @@ mod skill_recovery_tests {
             clock.clone(),
             Box::new(Camera {
                 frames: frames.into(),
+                scene_reads,
                 clock,
                 sample_id: 0,
             }),
@@ -754,6 +782,131 @@ mod skill_recovery_tests {
     fn near(tap: (u32, u32), point: Point) -> bool {
         let (x, y) = point.to_physical(1920, 1080);
         tap.0.abs_diff(x) <= 12 && tap.1.abs_diff(y) <= 12
+    }
+
+    #[test]
+    fn blank_story_team_starts_overtime_on_turn_one_without_initial_hud() {
+        let (mut r, taps) = runner_with_hud(false, vec![HUD; 11], [None].into());
+        r.config.story_clear = true;
+        assert!(!r.config.story_universal_auto);
+        r.scenes = crate::commands::projects::load_test_editor_waves();
+        r.scenes.truncate(2); // Only the legacy and editor-generated blank waves.
+        r.handle_battle().unwrap();
+        assert_eq!(r.story_overtime_offset(), Some(0));
+        assert_eq!(r.battle.story_auto_skill_turn_key, Some((0, 0)));
+        let taps = taps.lock_or_recover();
+        assert!(near(taps[0], SERVANT_SKILLS[0][0]));
+        assert!(near(*taps.last().unwrap(), ATTACK_BUTTON));
+    }
+
+    #[test]
+    fn story_command_in_later_wave_requires_hud_and_preserves_the_scripted_turns() {
+        let (mut r, taps) =
+            runner_with_hud(false, vec![], [None, Some((3, 3)), Some((3, 3))].into());
+        r.config.story_clear = true;
+        r.config.servant_selections = vec![ServantSlotConfig {
+            member_id: None,
+            slot_index: 0,
+            servant_id: 123,
+        }];
+        r.scenes = crate::commands::projects::load_test_editor_waves();
+        r.handle_battle().unwrap();
+        assert!(taps.lock_or_recover().is_empty());
+
+        // Wave 3 begins with an intentional plain attack, then one skill on turn 2.
+        r.handle_battle().unwrap();
+        assert_eq!(r.battle.executed_turn_key, Some((2, 0)));
+        r.transition_battle_flow(BattleFlowEvent::AttackScreenDetected);
+        r.transition_battle_flow(BattleFlowEvent::AttackCardsSubmitted { at: r.clock.now() });
+        r.handle_battle().unwrap();
+        assert_eq!(r.battle.executed_turn_key, Some((2, 1)));
+        assert_eq!(r.battle.story_auto_skill_turn_key, None);
+        let taps = taps.lock_or_recover();
+        let expected = [ATTACK_BUTTON, SERVANT_SKILLS[0][0], ATTACK_BUTTON];
+        assert_eq!(taps.len(), expected.len());
+        assert!(taps
+            .iter()
+            .zip(expected)
+            .all(|(&tap, point)| near(tap, point)));
+    }
+
+    #[test]
+    fn story_auto_second_turn_logs_the_continuing_strategy() {
+        let (mut r, _) = runner(true, vec![]);
+        r.scenes = r.config.story_auto_scenes().unwrap();
+        r.battle.current_turn_index = 1;
+        assert!(normal_turn_for_current_state(&r.scenes, 0, 1).is_some_and(|(_, over)| over));
+        assert_eq!(
+            r.over_configured_turn_message("1/3"),
+            "Battle 1 Turn 2 继续按主线通用自动打法出击 (画面场景: 1/3)"
+        );
+        r.enable_story_support_only_mode();
+        assert_eq!(
+            r.over_configured_turn_message("1/3"),
+            "Battle 1 Turn 2 继续按仅限助战通用打法出击 (画面场景: 1/3)"
+        );
+    }
+
+    #[test]
+    fn overtime_log_distinguishes_story_fallback_from_normal_repeated_priority() {
+        let (mut r, _) = runner(false, vec![]);
+        r.scenes = crate::commands::projects::load_test_editor_waves();
+        r.battle.current_scene_index = 2;
+        r.battle.current_turn_index = 2;
+        assert_eq!(
+            r.over_configured_turn_message("3/3"),
+            "Battle 3 Turn 3 超出配置，沿用最后 Turn 的攻击配置 (画面场景: 3/3)"
+        );
+        r.config.story_clear = true;
+        assert_eq!(
+            r.over_configured_turn_message("3/3"),
+            "Battle 3 Turn 3 超出配置，切换剧情兜底自动打法（自动开技能 + 宝具优先） (画面场景: 3/3)"
+        );
+    }
+
+    #[test]
+    fn stuck_plain_story_turn_resubmits_cards_without_pre_attack_gauge() {
+        use crate::commands::settings::NoblePhantasmDetectionMode::GaugeBeforeAttack;
+        use serde_json::json;
+
+        let (mut r, taps) = runner(false, vec![]);
+        r.config.story_clear = true;
+        r.config.noble_phantasm_detection_mode = GaugeBeforeAttack;
+        r.scenes = crate::commands::projects::load_test_editor_waves();
+        r.battle.current_scene_index = 2; // Intentional plain attack before the skill on turn 2.
+        let mut screens = ["Attack", "Attack", "Battle", "Battle"].into_iter();
+        r.io = io::RunnerIo::Scripted(Box::new(SidecarClient::scripted(move |req| {
+            match req["cmd"].as_str().unwrap() {
+                "ocr_region" => Ok(json!({"fragments": []})),
+                "probe_battle_ready" => {
+                    Ok(json!({"ok": true, "attackFound": true, "menuFound": true}))
+                }
+                "detect" => Ok(json!({"screen": screens.next().unwrap()})),
+                cmd => panic!("unexpected request {cmd}"),
+            }
+        })));
+        r.touch.observe(Screen::Attack);
+        r.transition_battle_flow(BattleFlowEvent::AttackScreenDetected);
+        let picks = [0, 1, 2].map(|slot| Pick::Card {
+            slot,
+            point: Point::new(0.1 + f64::from(slot) * 0.2, 0.7),
+            servant_id: None,
+            suit: Some("a".into()),
+            from_priority: None,
+        });
+        r.tap_picks("Attack", &picks, &[], &[None; 3]).unwrap();
+        r.clock.sleep(ATTACK_SUBMISSION_STUCK_TIMEOUT);
+        assert!(r.battle.pre_attack_nps.is_none());
+        r.recover_stuck_attack_selection().unwrap();
+        assert_eq!(*r.state.lock_or_recover(), RunnerState::Running);
+        assert!(r.battle.awaiting_attack_resolution());
+        let taps = taps.lock_or_recover();
+        assert_eq!(taps.len(), 8);
+        assert!(near(taps[3], ATTACK_SCREEN_RETURN));
+        assert!(near(taps[4], ATTACK_BUTTON));
+        for (tap, pick) in taps[5..].iter().zip(picks) {
+            assert!(matches!(pick, Pick::Card { point, .. } if near(*tap, point)));
+        }
     }
 
     #[test]

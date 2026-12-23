@@ -115,6 +115,7 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "set_stop_on_bond_level_up":
     case "set_stop_on_bond_max_level":
     case "set_verify_skill_activation":
+    case "set_skip_team_verification":
     case "set_enable_extra_class_filter":
     case "set_ap_recovery_confirm_wait_ms":
     case "set_support_full_list_ocr_fallback":

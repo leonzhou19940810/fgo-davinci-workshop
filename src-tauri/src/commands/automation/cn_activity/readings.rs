@@ -1,6 +1,8 @@
 //! Activity-page OCR, identity and cost readings.
 
 use super::*;
+use regex::Regex;
+use std::sync::LazyLock;
 
 pub(super) fn area(x: f64, y: f64, w: f64, h: f64) -> NormRect {
     NormRect { x, y, w, h }
@@ -497,54 +499,132 @@ pub(crate) enum RaidList {
     Outside,
 }
 
-pub(crate) fn raid_obscured(rows: &[OcrFragment]) -> bool {
-    use crate::commands::automation::cn_nav::{arbitrate_cn_modal_from_unified, CnModalDecision};
-    !matches!(
-        arbitrate_cn_modal_from_unified(None, rows),
-        CnModalDecision::None
-    ) || crate::runner::contains_ap_recovery_prompt(rows)
-        || crate::runner::contains_defeat_revive_prompt(rows)
-        || rows.iter().any(|r| {
-            let text = canonical(&r.text);
-            let center = r.region.x + r.region.w / 2.;
-            let top_close = text == "关闭" && r.region.x < 0.16 && r.region.y < 0.12;
-            !top_close
-                && ([
-                    "确认",
-                    "确定",
-                    "取消",
-                    "关闭",
-                    "重试",
-                    "决定",
-                    "任务开始",
-                    "是",
-                    "否",
-                    "返回标题",
-                    "OK",
-                    "提示",
-                    "注意",
-                    "公告",
-                    "未知弹窗",
-                ]
-                .contains(&text.as_str())
-                    || [
-                        "圣晶石",
-                        "令咒",
-                        "复活",
-                        "续关",
-                        "撤退",
-                        "是否",
-                        "回复AP",
-                        "AP回复",
-                        "通信错误",
-                    ]
-                    .iter()
-                    .any(|s| text.contains(s))
-                    || ((0.32..0.58).contains(&center)
-                        && (0.65..0.84).contains(&r.region.y)
-                        && r.region.x < 0.47
-                        && !text.is_empty()))
+// Keep punctuation: slashes distinguish counters from levels, and both
+// kinds of star are meaningful in the CN difficulty column.
+fn raid_compact_text(text: &str) -> String {
+    crate::commands::automation::cn_nav::normalize_cjk_ocr_variants(text)
+        .chars()
+        .map(crate::commands::automation::cn_nav::fold_full_width)
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+
+fn raid_ap_prompt(rows: &[OcrFragment]) -> bool {
+    static MASTER_AP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:行动力[0-9]+(?:/[0-9]+)*|",
+            r"(?:完全回复剩余|距离下一次回复剩余)(?:[0-9]+:?[0-9]{2}(?::?[0-9]{2})?)?)$"
+        ))
+        .unwrap()
+    });
+    // Only the full-screen AP check joins these two unrelated HUD lines.
+    // Modal arbitration, revive checks and button vetoes see the original frame.
+    let candidates: Vec<_> = rows
+        .iter()
+        .filter(|r| {
+            !(r.region.x < 0.36
+                && r.region.y >= 0.88
+                && MASTER_AP.is_match(&raid_compact_text(&r.text)))
         })
+        .cloned()
+        .collect();
+    crate::runner::contains_ap_recovery_prompt(&candidates)
+}
+
+fn raid_unknown_button(row: &OcrFragment) -> bool {
+    static WEEKLY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            // PP-OCRv6 can merge the two stacked lines of the blue 周常任务 HUD
+            // pill (e.g. 完常任务7I7, 完常任77, 完常任7IT7, 完里常任务77) and
+            // read the thin yellow slash in 2/7 as 1, I, l, T or |.
+            r"^(?:(?:周|完里?|同)?(?:常任务?|任务)(?:完成)?[0-9/lIT|]*|",
+            r"完成[0-9/lIT|]{1,6}|已?全部完成|",
+            r"剩余[0-9]+(?:日|天|小时|时|分))$"
+        ))
+        .unwrap()
+    });
+    static PLAQUE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?i)Lostbelt-?(?:No\.?[1-7]|NO_?No\.?)$").unwrap());
+    let b = row.region;
+    let center = b.x + b.w / 2.;
+    let button = (0.32..0.58).contains(&center) && (0.65..0.84).contains(&b.y) && b.x < 0.47;
+    // A panned plaque can overlap the badge. Neither exception authorizes a tap.
+    let badge = (0.36..0.47).contains(&b.x) && (0.72..=0.86).contains(&b.y);
+    if !button && !badge {
+        return false;
+    }
+    let text = raid_compact_text(&row.text);
+    !((button || badge) && PLAQUE.is_match(&text) || badge && WEEKLY.is_match(&text))
+}
+
+pub(crate) fn raid_obscured(rows: &[OcrFragment]) -> bool {
+    raid_obscured_reason(rows).is_some()
+}
+
+pub(super) fn raid_obscured_reason(rows: &[OcrFragment]) -> Option<String> {
+    use crate::commands::automation::cn_nav::{arbitrate_cn_modal_from_unified, CnModalDecision};
+    match arbitrate_cn_modal_from_unified(None, rows) {
+        CnModalDecision::None => {}
+        CnModalDecision::PauseDanger { kind, .. } => return Some(format!("modal({kind:?})")),
+        _ => return Some("modal".into()),
+    }
+    if raid_ap_prompt(rows) {
+        return Some("ap_recovery".into());
+    }
+    if crate::runner::contains_defeat_revive_prompt(rows) {
+        return Some("defeat_revive".into());
+    }
+    rows.iter().find_map(|r| {
+        let text = canonical(&r.text);
+        if text.is_empty() || (text == "关闭" && r.region.x < 0.16 && r.region.y < 0.12) {
+            return None;
+        }
+        let reason = if [
+            "确认",
+            "确定",
+            "取消",
+            "关闭",
+            "重试",
+            "决定",
+            "任务开始",
+            "是",
+            "否",
+            "返回标题",
+            "OK",
+            "提示",
+            "注意",
+            "公告",
+            "未知弹窗",
+        ]
+        .contains(&text.as_str())
+        {
+            "button"
+        } else if [
+            "果实",
+            "圣晶石",
+            "令咒",
+            "复活",
+            "续关",
+            "撤退",
+            "是否",
+            "回复AP",
+            "AP回复",
+            "通信错误",
+        ]
+        .iter()
+        .any(|s| text.contains(s))
+        {
+            "warning"
+        } else if raid_unknown_button(r) {
+            "unknown_button"
+        } else {
+            return None;
+        };
+        Some(format!(
+            "{reason}({text:.16}@{:.3},{:.3})",
+            r.region.x, r.region.y
+        ))
+    })
 }
 
 pub(crate) fn raid_map_chrome(rows: &[OcrFragment]) -> (bool, bool) {
@@ -566,12 +646,7 @@ fn raid_ap(rows: &[OcrFragment], y: f64, next: f64) -> Option<u32> {
         {
             return None;
         }
-        let text: String = r
-            .text
-            .chars()
-            .map(crate::commands::automation::cn_nav::fold_full_width)
-            .filter(|c| !c.is_whitespace())
-            .collect();
+        let text = raid_compact_text(&r.text);
         let amount = text.strip_prefix("AP")?;
         Some(
             (r.ocr_confidence >= 0.88 && amount.bytes().all(|c| c.is_ascii_digit()))
@@ -589,47 +664,56 @@ enum PairEvidence {
     Conflict,
 }
 
-/// Either vertical direction fits a pair. A missing level or star can be
-/// re-read on a confirmed map. A contradictory level invalidates the frame.
+/// A pair can appear in either direction. Only trust the titles if all
+/// observations fit their order and at least one rules out the reverse.
 fn raid_pair_evidence(
     rows: &[OcrFragment],
     siblings: &[(f64, usize)],
     boundaries: &[f64],
 ) -> PairEvidence {
+    // PP-OCRv6 may split off 推荐 and join the neighboring column label.
+    static LEVEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:推荐)?(?:等级|(?i:lv)\.?)([0-9]+)([★*]*)(?:倾向|倾问|职阶)?$").unwrap()
+    });
     let levels = [(100, 0), (100, 1), (100, 2), (100, 3), (110, 3), (120, 3)];
-    let mut evidence = PairEvidence::Missing;
-    for (i, &(top, rank)) in siblings.iter().enumerate() {
+    let mut claimed_fits = true;
+    let mut swapped_fits = true;
+    for (&(top, rank), &(_, swapped_rank)) in siblings.iter().zip(siblings.iter().rev()) {
         let bottom = boundaries
             .iter()
             .copied()
             .filter(|y| *y > top)
             .fold(top + 0.18, f64::min);
-        let (lv, stars) = levels[rank];
         for row in rows.iter().filter(|r| {
             (0.47..0.96).contains(&r.region.x)
                 && (top..bottom).contains(&r.region.y)
                 && r.ocr_confidence >= 0.85
         }) {
-            let name = canonical(&row.text).to_ascii_lowercase();
-            let Some(value) = ["推荐等级", "推荐lv", "lv"]
-                .iter()
-                .find_map(|s| name.strip_prefix(s))
-            else {
+            let text = raid_compact_text(&row.text);
+            let Some(parts) = LEVEL.captures(&text) else {
                 continue;
             };
-            let Ok(read_lv) = value.parse::<u32>() else {
+            let Ok(read_lv) = parts[1].parse::<u32>() else {
                 continue;
             };
-            let read_stars = row.text.matches('★').count();
-            if read_lv != lv || (read_stars > 0 && read_stars != stars) {
-                return PairEvidence::Conflict;
-            }
-            if lv != levels[siblings[1 - i].1].0 || read_stars > 0 {
-                evidence = PairEvidence::Verified;
-            }
+            let star_count = parts[2].chars().count();
+            let solid_stars = parts[2].matches('★').count();
+            let has_ascii_star = parts[2].contains('*');
+            // A count containing '*' is a lower bound since OCR can drop stars.
+            let fits = |(lv, stars): (u32, usize)| {
+                read_lv == lv
+                    && star_count <= stars
+                    && (has_ascii_star || solid_stars == 0 || solid_stars == stars)
+            };
+            claimed_fits &= fits(levels[rank]);
+            swapped_fits &= fits(levels[swapped_rank]);
         }
     }
-    evidence
+    match (claimed_fits, swapped_fits) {
+        (false, _) => PairEvidence::Conflict,
+        (true, false) => PairEvidence::Verified,
+        (true, true) => PairEvidence::Missing,
+    }
 }
 
 pub(crate) fn raid_list(rows: &[OcrFragment], title: &str, expected_ap: u32) -> RaidList {
@@ -860,15 +944,59 @@ pub(super) fn needs_top_ocr(
     !has_cost && !has_challenge && !has_target
 }
 
-pub(in crate::commands::automation) fn read(
+fn ap_recovery_close_area() -> NormRect {
+    area(0.35, 0.78, 0.30, 0.16)
+}
+
+pub(super) fn ap_recovery_close_point(rows: &[OcrFragment]) -> Option<Point> {
+    let bounds = ap_recovery_close_area();
+    let r = rows.iter().find(|row| row.text.trim() == "关闭")?.region;
+    // unique() checks the top left; require the entire text box inside the crop.
+    let fits = r.w > 0.
+        && r.h > 0.
+        && r.x + r.w <= bounds.x + bounds.w
+        && r.y + r.h <= bounds.y + bounds.h;
+    // Observed on 1440p captures where the crop clips a background banner
+    // below and to the right of 关闭. Ignore only that low-confidence corner
+    // fragment regardless of resolution; never ignore another button.
+    let labels = rows.iter().filter(|row| {
+        let b = row.region;
+        let corner = b.y >= r.y + r.h && b.x >= r.x + r.w;
+        !(corner && row.ocr_confidence < 0.85 && row.text.trim() == "CA")
+    });
+    if !fits || labels.count() != 1 {
+        return None;
+    }
+    unique(rows, "关闭", bounds)
+}
+
+pub(super) const RAID_AP_PAUSED: &str = "出现 AP 恢复弹窗，已暂停柱子战定位";
+
+/// A popup cannot expose a quest row or a navigation button behind it.
+pub(super) enum ActivityReading {
+    Page(View),
+    ApRecovery(Option<Point>),
+}
+
+impl ActivityReading {
+    pub(super) fn into_page(self) -> Result<View, String> {
+        match self {
+            Self::Page(view) => Ok(view),
+            Self::ApRecovery(_) => Err(RAID_AP_PAUSED.into()),
+        }
+    }
+}
+
+pub(super) fn read(
     cv: &mut SidecarClient,
     frame: Option<&Path>,
     target: Option<&ActivityQuest>,
-) -> Result<View, String> {
+    inspect_ap_close: bool,
+) -> Result<ActivityReading, String> {
     let target_title = target.map(|q| q.title.as_str());
     let detected_screen = cv.detect(frame)?;
     if detected_screen == Screen::SupportSelect {
-        return Ok(View {
+        return Ok(ActivityReading::Page(View {
             rows: Vec::new(),
             support: true,
             terminal: false,
@@ -877,11 +1005,17 @@ pub(in crate::commands::automation) fn read(
             leave: None,
             down: None,
             up: None,
-        });
+        }));
     }
     let raid = target.is_some_and(|q| q.kind == "raid");
     if raid && detected_screen == Screen::APRecovery {
-        return Err("出现 AP 恢复弹窗，已暂停柱子战定位".into());
+        let close = if inspect_ap_close {
+            let rows = cv.ocr_region(frame, ap_recovery_close_area())?.fragments;
+            ap_recovery_close_point(&rows)
+        } else {
+            None
+        };
+        return Ok(ActivityReading::ApRecovery(close));
     }
     let team_confirm_screen = detected_screen == Screen::TeamConfirm;
     let probe = |cv: &mut SidecarClient, screen, key| {
@@ -941,7 +1075,7 @@ pub(in crate::commands::automation) fn read(
     } else {
         None
     };
-    Ok(View {
+    Ok(ActivityReading::Page(View {
         rows,
         support: false,
         terminal,
@@ -950,5 +1084,5 @@ pub(in crate::commands::automation) fn read(
         leave,
         down,
         up,
-    })
+    }))
 }

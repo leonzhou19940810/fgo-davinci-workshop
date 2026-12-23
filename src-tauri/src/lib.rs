@@ -451,6 +451,7 @@ pub fn run() {
             commands::settings::set_auto_capture_bond_level_up,
             commands::settings::open_bond_level_up_screenshot_folder,
             commands::settings::set_verify_skill_activation,
+            commands::settings::set_skip_team_verification,
             commands::settings::set_enable_extra_class_filter,
             commands::settings::set_support_full_list_ocr_fallback,
             commands::settings::set_auto_friend_request,

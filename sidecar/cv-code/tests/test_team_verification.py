@@ -77,6 +77,22 @@ def test_class_and_bonus_overlays_do_not_change_identity(recorded):
     assert verify_team_slots(img, [target(0, paths[0])])["issues"] == []
 
 
+@pytest.mark.parametrize("size", [(1920, 1080), (2560, 1440)])
+def test_fixed_costume_badge_keeps_face_and_slot_checks(recorded, tmp_path, size):
+    # Reuse the public fixture as a stand-in for Mash. The CN “灵衣固定”
+    # badge covers the lower right of the portrait, not the face on the left.
+    img, paths, _ = recorded
+    costume = tmp_path / "narrow_servant_800190.png"
+    costume.write_bytes(paths[0].read_bytes())
+    img = cv2.resize(img, size, interpolation=cv2.INTER_AREA)
+    w, h = size
+    x, cw = round(.030 * w), round(.147 * w)
+    img[round(.414 * h):round(.503 * h), x + round(.60 * cw):x + round(.94 * cw)] = 255
+    result = verify_team_slots(img, [target(0, costume), target(1, costume)])
+    assert [issue["slotIndex"] for issue in result["issues"]] == [1]
+    assert result["checks"][0]["score"] > .90
+
+
 def test_constant_artwork_is_rejected(recorded, tmp_path):
     img, _paths, _ce = recorded
     flat = tmp_path / "flat.png"

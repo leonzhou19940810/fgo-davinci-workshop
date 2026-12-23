@@ -1,5 +1,7 @@
 use super::*;
 use crate::runner::team_verification::TeamCheckTarget;
+use crate::sync_util::MutexExt;
+use serde_json::json;
 
 fn member(slot_index: u32) -> OwnedGrandCheckTarget {
     OwnedGrandCheckTarget {
@@ -23,6 +25,132 @@ fn observation(observed: GrandCeArtwork, matched_id: Option<u32>) -> GrandCeObse
         observed,
         matched_id,
     }
+}
+
+fn grand_runner(configure: impl FnOnce(&mut RunConfig)) -> Runner {
+    let project = crate::commands::projects::new_project("test".into(), false, Default::default());
+    let mut config = RunConfig::from_project(&project);
+    configure(&mut config);
+    config.mystic_code_id = Some(1);
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+    let mut runner = Runner::cancel_on_detection(config, &run);
+    let target = member(0);
+    runner
+        .team_check_targets
+        .formation
+        .push(target.servant.clone());
+    runner.team_check_targets.owned_grand.push(target);
+    runner
+}
+
+struct GrandCeTap(Arc<AtomicBool>);
+
+impl TouchBackend for GrandCeTap {
+    fn name(&self) -> &'static str {
+        "grand CE test"
+    }
+
+    fn tap(&mut self, x: u32, y: u32) -> Result<(), String> {
+        assert_eq!(
+            (x, y),
+            Point::new(slot_x_position(0), CE_STRIP_Y).to_physical(1920, 1080)
+        );
+        assert!(!self.0.swap(true, Ordering::SeqCst));
+        Ok(())
+    }
+
+    fn swipe(&mut self, _: (u32, u32), _: (u32, u32), _: u32) -> Result<(), String> {
+        unreachable!()
+    }
+
+    fn swipe_with_settle(
+        &mut self,
+        _: (u32, u32),
+        _: (u32, u32),
+        _: u32,
+        _: u32,
+    ) -> Result<(), String> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn static_skip_still_opens_the_owned_grand_popup_and_reports_wrong_ce() {
+    let mut runner = grand_runner(|config| config.skip_static_team_verification = true);
+    assert!(!runner.manual_team_check_skipped());
+    let mut result = runner.check_team(Path::new("unused"));
+    assert!(result.issues.is_empty());
+    let tapped = Arc::new(AtomicBool::new(false));
+    runner.touch = click_firewall::ClickFirewall::new(
+        Box::new(GrandCeTap(tapped.clone())),
+        (1920, 1080),
+        Server::Cn,
+        &runner.config,
+    );
+    runner.touch.observe(Screen::TeamConfirm);
+    let cv = SidecarClient::scripted(move |req| match req["cmd"].as_str().unwrap() {
+        "get_frame" => Ok(json!({"ok": true, "pngB64": "AA=="})),
+        "detect" => Ok(json!({"screen": "TeamConfirm"})),
+        "verify_team_slots" => {
+            assert_eq!(req["targets"][0]["slotIndex"], 0);
+            assert!(!tapped.load(Ordering::SeqCst));
+            Ok(json!({"issues": []}))
+        }
+        "ocr_region" => Ok(json!({"fragments": []})),
+        "recognize_owned_grand_ce" if req["slots"].is_array() => {
+            assert!(tapped.load(Ordering::SeqCst));
+            assert_eq!(req["slots"][0]["id"], 2052);
+            Ok(json!({"popupPresent": true, "slots": [
+                {"templateAvailable": true, "observed": "differentArtwork"},
+                {"templateAvailable": true, "observed": "empty"},
+                {"templateAvailable": true, "observed": "matchedArtwork", "matchedId": 910}
+            ]}))
+        }
+        "recognize_owned_grand_ce" => Ok(json!({"popupPresent": false})),
+        cmd => panic!("unexpected command {cmd}"),
+    });
+    runner.io = io::RunnerIo::Scripted(Box::new(cv));
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(runner.check_owned_grand_ces(&mut result, dir.path()), None);
+    assert_eq!(result.issues.len(), 1);
+    assert_eq!(result.issues[0].grand_ce_slot, Some(GrandCeSlot::Normal));
+    assert!(result.issues[0].reason.starts_with("已确认不符"));
+}
+
+#[test]
+fn fresh_chapter_battle_inherits_manual_skip_for_owned_grand_checks() {
+    for static_skip in [false, true] {
+        let mut runner = grand_runner(|config| {
+            config.chapter_clear = true;
+            config.skip_team_verification = true;
+            config.skip_static_team_verification = static_skip;
+        });
+        assert!(!runner.team_verification.lock_or_recover().is_skipped());
+        let mut result = runner.check_team(Path::new("unused"));
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(runner.check_owned_grand_ces(&mut result, dir.path()), None);
+        assert!(result.issues.is_empty());
+        assert!(!runner.is_cancelled());
+    }
+}
+
+#[test]
+fn skipped_static_check_cannot_authorize_a_grand_tap_for_the_wrong_servant() {
+    let mut runner = grand_runner(|config| config.skip_static_team_verification = true);
+    let mut result = runner.check_team(Path::new("unused"));
+    let cv = SidecarClient::scripted(|req| match req["cmd"].as_str().unwrap() {
+        "get_frame" => Ok(json!({"ok": true, "pngB64": "AA=="})),
+        "detect" => Ok(json!({"screen": "TeamConfirm"})),
+        "verify_team_slots" => Ok(json!({"issues": [{
+            "slotIndex": 0, "kind": "servant", "expectedName": "预期从者", "reason": "从者不符"
+        }]})),
+        cmd => panic!("unexpected command {cmd}"),
+    });
+    runner.io = io::RunnerIo::Scripted(Box::new(cv));
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(runner.check_owned_grand_ces(&mut result, dir.path()), None);
+    assert_eq!(result.issues.len(), 1);
+    assert_eq!(result.issues[0].kind, TeamCheckKind::Servant);
 }
 
 #[test]

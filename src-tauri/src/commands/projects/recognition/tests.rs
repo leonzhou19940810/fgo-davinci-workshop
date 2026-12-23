@@ -7,6 +7,7 @@ fn threshold_updates_preserve_other_projects_fields_and_latest_persisted_edits()
     let mut a = new_project("A".into(), false, GrandClass::default());
     a.recognition_settings = Some(ProjectRecognitionSettings {
         verify_skill_activation: Some(false),
+        skip_team_verification: Some(true),
         stop_on_five_star_ce_drop: Some(true),
         five_star_ce_drop_target_count: Some(3),
         ..Default::default()
@@ -32,6 +33,7 @@ fn threshold_updates_preserve_other_projects_fields_and_latest_persisted_edits()
     assert_eq!(settings.support_ce_threshold, Some(0.66));
     assert_eq!(settings.support_mlb_icon_threshold, Some(0.77));
     assert_eq!(settings.verify_skill_activation, Some(false));
+    assert_eq!(settings.skip_team_verification, Some(true));
     assert_eq!(settings.five_star_ce_drop_target_count, Some(3));
     assert_eq!(
         serde_json::to_value(&read_projects_from_path(&path).unwrap()[1]).unwrap(),
@@ -89,6 +91,7 @@ fn invalid_threshold_does_not_modify_stored_project_and_reset_preserves_false_ov
     project.recognition_settings = Some(ProjectRecognitionSettings {
         support_ce_threshold: Some(0.67),
         verify_skill_activation: Some(false),
+        skip_team_verification: Some(false),
         ..Default::default()
     });
     write_projects_to_path(&path, &[project.clone()]).unwrap();
@@ -107,6 +110,10 @@ fn invalid_threshold_does_not_modify_stored_project_and_reset_preserves_false_ov
         save_threshold_to_path(&path, &project.id, ThresholdKey::SupportCeThreshold, None).unwrap();
     assert_eq!(
         saved.recognition_settings.unwrap().verify_skill_activation,
+        Some(false)
+    );
+    assert_eq!(
+        saved.recognition_settings.unwrap().skip_team_verification,
         Some(false)
     );
     assert_eq!(

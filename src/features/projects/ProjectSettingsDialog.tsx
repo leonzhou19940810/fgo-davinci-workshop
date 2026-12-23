@@ -5,6 +5,7 @@ import { invoke } from "../../tauri";
 import {
   DEFAULT_RECOGNITION_SETTINGS,
   normalizeRecognitionSettings,
+  SKIP_TEAM_VERIFICATION_DESCRIPTION,
   type ThresholdKey,
 } from "../settings/recognitionSettingsModel";
 import { projectThresholdScope } from "../settings/recognitionThresholdQueue";
@@ -97,6 +98,36 @@ export function ProjectSettingsDialog({
         delete recognitionSettings.verifySkillActivation;
       } else {
         recognitionSettings.verifySkillActivation = value === "enabled";
+      }
+      await onUpdateProject({
+        ...project,
+        recognitionSettings: hasRecognitionOverrides(recognitionSettings)
+          ? recognitionSettings
+          : null,
+      });
+    },
+    [onUpdateProject, project]
+  );
+
+  const skipTeamVerificationOverride = project?.recognitionSettings?.skipTeamVerification;
+  const skipTeamVerificationValue =
+    skipTeamVerificationOverride == null
+      ? "inherit"
+      : skipTeamVerificationOverride
+        ? "enabled"
+        : "disabled";
+  const inheritedSkipTeamVerificationLabel = globalSettings.skipTeamVerification
+    ? "开启跳过"
+    : "保留核对";
+
+  const saveSkipTeamVerificationOverride = useCallback(
+    async (value: string) => {
+      if (!project) return;
+      const recognitionSettings = { ...(project.recognitionSettings ?? {}) };
+      if (value === "inherit") {
+        delete recognitionSettings.skipTeamVerification;
+      } else {
+        recognitionSettings.skipTeamVerification = value === "enabled";
       }
       await onUpdateProject({
         ...project,
@@ -266,6 +297,19 @@ export function ProjectSettingsDialog({
                             <Select.Item value="inherit">继承全局（{inheritedVerifySkillActivationLabel}）</Select.Item>
                             <Select.Item value="enabled">开启</Select.Item>
                             <Select.Item value="disabled">关闭</Select.Item>
+                          </Select.Content>
+                        </Select.Root>
+                      </SettingsRow>
+                      <SettingsRow label="跳过出击前编队核对"
+                        description={SKIP_TEAM_VERIFICATION_DESCRIPTION}
+                        help={<Text size="1" color="gray">全局当前：{inheritedSkipTeamVerificationLabel}</Text>}>
+                        <Select.Root value={skipTeamVerificationValue}
+                          onValueChange={(value) => void saveSkipTeamVerificationOverride(value)}>
+                          <Select.Trigger aria-label="队伍跳过出击前编队核对" className="recognition-mode-select" />
+                          <Select.Content position="popper" className="settings-select-menu">
+                            <Select.Item value="inherit">跟随全局</Select.Item>
+                            <Select.Item value="enabled">开启跳过</Select.Item>
+                            <Select.Item value="disabled">保留核对</Select.Item>
                           </Select.Content>
                         </Select.Root>
                       </SettingsRow>

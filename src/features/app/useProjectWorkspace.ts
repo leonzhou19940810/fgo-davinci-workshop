@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { invoke, listen } from "../../tauri";
 import {
   normalizeBattleStartPanel,
@@ -13,12 +13,13 @@ import type {
   OwnedGrandSlotChange,
   Project,
   ProjectCatalog,
+  ProjectSlot,
 } from "../../types/project";
 import type { Servant } from "../../types/servant";
 import { relocateGrandCardStrategySlots, relocateGrandServants } from "../advanced/grandRuleSlots";
-import { PendingProjectWrites } from "../projects/pendingProjectWrites";
+import { PendingProjectWrites, type OperationKeys } from "../projects/pendingProjectWrites";
 import type { ThresholdKey } from "../settings/recognitionSettingsModel";
-import type { SlotItem } from "../team/ContentGrid";
+import type { DeleteSlotServant, SlotItem } from "../team/ContentGrid";
 import {
   derivePartyLineup,
   derivePartyMembers,
@@ -28,12 +29,23 @@ import {
 } from "../team/partyServants";
 import { createInitialProjectSlots } from "../team/projectSlots";
 
+// Preserve the value callbacks used outside the grid; the grid can submit
+// an edit without first materializing a potentially stale snapshot.
+function useGridWriter<T, R>(
+  replace: (next: T) => R,
+  edit: (keys: OperationKeys, change: (latest: T) => T) => void,
+  onDeleteSlotServant?: DeleteSlotServant,
+) {
+  return useMemo(() => Object.assign((next: T) => replace(next), { edit, onDeleteSlotServant }),
+    [replace, edit, onDeleteSlotServant]);
+}
+
 export function useProjectWorkspace({
   activeProjectId,
   activeProjectIdRef,
   craftEssences,
   projectRefreshIdRef,
-  projectWrites,
+  projectWrites: projectWritesRef,
   projects,
   servants,
   setActiveProjectId,
@@ -131,42 +143,79 @@ export function useProjectWorkspace({
     [projects, activeProjectId]
   );
 
-  // Persist a project mutation through the backend and refresh local state.
-  // The team-builder support slot and party slots both flow through this.
-  const handleUpdateProject = useCallback((next: Project) =>
-    projectWrites.current.track(next.id, "project", async () => {
-      const saved = await invoke<Project>("update_project", { project: next });
-      setProjects((prev) => prev.map((p) => (p.id === saved.id ? saved : p)));
-    }), [projectWrites, setProjects]);
+  // A queued edit can run before React renders the preceding IPC response.
+  // Keep the acknowledged baseline in sync with project loads and saves.
+  const latestProjects = useRef(projects);
+  useLayoutEffect(() => { latestProjects.current = projects; }, [projects]);
+
+  const publishProject = useCallback((saved: Project) => {
+    const replace = (list: Project[]) => list.map(p => p.id === saved.id ? saved : p);
+    latestProjects.current = replace(latestProjects.current);
+    setProjects(replace);
+  }, [setProjects]);
+
+  const enqueueProject = useCallback((
+    id: string, keys: OperationKeys, action: (latest: Project) => Promise<void>,
+  ) => projectWritesRef.current.enqueue(id, keys, async () => {
+    const latest = latestProjects.current.find(project => project.id === id);
+    if (latest) await action(latest);
+  }), [projectWritesRef]);
+
+  const saveProject = useCallback(async (project: Project) => {
+    publishProject(await invoke<Project>("update_project", { project }));
+  }, [publishProject]);
+
+  const projectWriter = useMemo(() => {
+    // Existing callers send a complete snapshot. Reapply just their changed
+    // fields when another save has already advanced the project.
+    const replace = (next: Project) => {
+      const base = projects.find(project => project.id === next.id);
+      return enqueueProject(next.id, "project", latest => {
+        if (!base || latest === base) return saveProject(next);
+        const changed = Object.entries(next).filter(([key, value]) => value !== base[key as keyof Project]);
+        return saveProject({ ...latest, ...Object.fromEntries(changed) });
+      });
+    };
+    const edit = (keys: OperationKeys, change: (latest: Project) => Project) => {
+      if (activeProjectId == null) return;
+      return enqueueProject(activeProjectId, keys, latest => saveProject(change(latest)));
+    };
+    return { replace, edit };
+  }, [activeProjectId, enqueueProject, projects, saveProject]);
+
+  const handleUpdateProject = useGridWriter(projectWriter.replace, projectWriter.edit);
 
   const handleClearSupportServant = useCallback((projectId: string) =>
-    projectWrites.current.track(projectId, "project", async () => {
-      const saved = await invoke<Project>("clear_support_servant", { projectId });
-      setProjects((prev) => prev.map((p) => p.id === saved.id ? saved : p));
-    }), [projectWrites, setProjects]);
+    enqueueProject(projectId, "support:servant", async () => {
+      publishProject(await invoke<Project>("clear_support_servant", { projectId }));
+    }), [enqueueProject, publishProject]);
+
+  const handleDeleteSlotServant = useCallback((projectId: string, slotId: string) =>
+    enqueueProject(projectId, `slot:${slotId}:delete`, async () => {
+      const { project } = await invoke<{ project: Project }>("delete_slot_servant", { projectId, slotId });
+      publishProject(project);
+    }), [enqueueProject, publishProject]);
 
   const handleSaveProjectThreshold = useCallback((projectId: string, key: ThresholdKey, value: number | null) =>
-    projectWrites.current.track(projectId, `threshold:${key}`, async () => {
-      const saved = await invoke<Project>("set_project_recognition_threshold", { projectId, key, value });
-      setProjects((prev) => prev.map((project) => project.id === saved.id ? saved : project));
-    }), [projectWrites, setProjects]);
+    enqueueProject(projectId, `threshold:${key}`, async () => {
+      publishProject(await invoke<Project>("set_project_recognition_threshold", { projectId, key, value }));
+    }), [enqueueProject, publishProject]);
 
   const handleUpdateOwnedGrandSlot = useCallback((
     projectId: string, slotId: string, servantId: number, change: OwnedGrandSlotChange,
-  ) => projectWrites.current.track(projectId, `owned-grand:${slotId}:${change.type}`, async () => {
-    const saved = await invoke<Project>("update_owned_grand_slot", {
+  ) => enqueueProject(projectId, `owned-grand:${slotId}:${change.type}`, async () => {
+    publishProject(await invoke<Project>("update_owned_grand_slot", {
       projectId, slotId, servantId, change,
-    });
-    setProjects((prev) => prev.map((project) => project.id === saved.id ? saved : project));
-  }), [projectWrites, setProjects]);
+    }));
+  }), [enqueueProject, publishProject]);
 
   // Derive the SlotItem array shown by ContentGrid from the active project.
   // The backend owns slot order + servant ids; here we just rehydrate the
   // referenced Servant objects so the UI can render names/classes/rarity.
   // When no project is active we fall back to the empty default layout so
   // the grid still renders (selections are no-ops in that case).
-  const slots = useMemo<SlotItem[]>(() => {
-    const raw = activeProject?.slots ?? createInitialProjectSlots();
+  const slotsForProject = useCallback((project: Project | null): SlotItem[] => {
+    const raw = project?.slots ?? createInitialProjectSlots();
     return raw.map((s) => {
       const craftEssenceIds = Array.from(
         new Set(
@@ -192,65 +241,66 @@ export function useProjectWorkspace({
             : null,
         craftEssence: slotCraftEssences[0] ?? null,
         craftEssences: slotCraftEssences,
+        craftEssenceIds,
         craftEssenceMultiSelect: s.craftEssenceMultiSelect ?? false,
         craftEssenceMlbRequired: s.craftEssenceMlbRequired ?? true,
       };
     });
-  }, [activeProject, servants, craftEssences]);
+  }, [servants, craftEssences]);
+  const slots = useMemo(() => slotsForProject(activeProject), [activeProject, slotsForProject]);
 
-  // Persist any slot mutation (drag-reorder or selection from the dialog)
-  // back onto the project. ContentGrid still receives a synchronous-looking
-  // setter so its DnD/select code stays unchanged.
-  const handleSlotsChange = useCallback(
-    (next: SlotItem[]) => {
-      if (!activeProject) return;
-      const projectSlots = next.map((s) => {
-        const craftEssenceIds = Array.from(
-          new Set(
-            (s.craftEssences?.length
-              ? s.craftEssences.map((ce) => ce.id)
-              : s.craftEssence
-                ? [s.craftEssence.id]
-                : []
-            ).slice(0, 10)
+  // Read the formation only when its turn comes. The project save and scene
+  // relocation belong to the same queued operation, with no nested enqueue.
+  const slotWriter = useMemo(() => {
+    const edit = (keys: OperationKeys, change: (current: SlotItem[]) => SlotItem[]) => {
+      if (activeProjectId == null) return;
+      return enqueueProject(activeProjectId, keys, async latest => {
+        const current = slotsForProject(latest);
+        const next = change(current);
+        const projectSlots = next.map((s) => {
+          const original = latest.slots.find(slot => slot.id === s.id);
+          const previous = current.find(slot => slot.id === s.id);
+          if (original && previous === s) return original;
+          const updated: ProjectSlot = original ? { ...original } : { id: s.id, type: s.type, servantId: null };
+          if (s.servant !== previous?.servant) {
+            updated.servantId = s.servant?.id ?? null;
+            updated.servantVariantKey = s.servant?.variantKey ?? null;
+          }
+          // Only a list edit supplies a new ID array. Neither the filtered
+          // catalog nor an MLB-only edit should rewrite even legacy ID fields.
+          if (s.craftEssenceIds && s.craftEssenceIds !== previous?.craftEssenceIds) {
+            updated.craftEssenceId = s.craftEssenceIds[0] ?? null;
+            updated.craftEssenceIds = s.craftEssenceIds;
+            updated.craftEssenceMultiSelect = s.type === "support" && s.craftEssenceIds.length > 1;
+          }
+          if (s.craftEssenceMlbRequired !== previous?.craftEssenceMlbRequired) {
+            updated.craftEssenceMlbRequired = s.craftEssenceMlbRequired;
+          }
+          return updated;
+        });
+        const grandCardStrategy = latest.grandCardStrategy
+          ? relocateGrandCardStrategySlots(
+            latest.grandCardStrategy,
+            next,
+            latest.supportServantId
           )
-        );
-        return {
-          id: s.id,
-          type: s.type,
-          servantId: s.servant?.id ?? null,
-          servantVariantKey: s.servant?.variantKey ?? null,
-          craftEssenceId: craftEssenceIds[0] ?? null,
-          craftEssenceIds,
-          craftEssenceMultiSelect:
-            s.type === "support" && (s.craftEssenceMultiSelect ?? false),
-          craftEssenceMlbRequired: s.craftEssenceMlbRequired ?? true,
-        };
-      });
-      const grandCardStrategy = activeProject.grandCardStrategy
-        ? relocateGrandCardStrategySlots(
-          activeProject.grandCardStrategy,
+          : latest.grandCardStrategy;
+        const grandServants = relocateGrandServants(
+          latest.grandServants,
           next,
-          activeProject.supportServantId
-        )
-        : activeProject.grandCardStrategy;
-      const grandServants = relocateGrandServants(
-        activeProject.grandServants,
-        next,
-        activeProject.supportServantId
-      );
-      const previousPartyMembers = derivePartyMembers(slots, activeProject, servants);
-      const nextPartyMembers = derivePartyMembers(
-        next, { ...activeProject, slots: projectSlots }, servants
-      );
-      void projectWrites.current.track(activeProject.id, "formation", async () => {
+          latest.supportServantId
+        );
+        const previousPartyMembers = derivePartyMembers(current, latest, servants);
+        const nextPartyMembers = derivePartyMembers(
+          next, { ...latest, slots: projectSlots }, servants
+        );
         const results = await Promise.allSettled([
-          handleUpdateProject({ ...activeProject, slots: projectSlots, grandCardStrategy, grandServants }),
-          invoke<AdvancedBattleScene[]>("load_advanced_battle_scenes", { projectId: activeProject.id })
+          saveProject({ ...latest, slots: projectSlots, grandCardStrategy, grandServants }),
+          invoke<AdvancedBattleScene[]>("load_advanced_battle_scenes", { projectId: latest.id })
             .then((scenes) => {
               if (scenes.length === 0) return;
               return invoke("save_advanced_battle_scenes", {
-                projectId: activeProject.id,
+                projectId: latest.id,
                 scenes: scenes.map((scene) => {
                   const relocated = relocateAdvancedBattleSceneMembers(scene, previousPartyMembers, nextPartyMembers);
                   return {
@@ -258,18 +308,18 @@ export function useProjectWorkspace({
                     turns: relocated.turns?.map(turn => ({
                       ...turn,
                       grandCardStrategy: relocateGrandCardStrategySlots(
-                        turn.grandCardStrategy, next, activeProject.supportServantId
+                        turn.grandCardStrategy, next, latest.supportServantId
                       ),
                     })),
                   };
                 }),
               });
             }),
-          invoke<BattleScene[]>("load_battle_scenes", { projectId: activeProject.id })
+          invoke<BattleScene[]>("load_battle_scenes", { projectId: latest.id })
             .then((scenes) => {
               if (scenes.length === 0) return;
               return invoke("save_battle_scenes", {
-                projectId: activeProject.id,
+                projectId: latest.id,
                 scenes: scenes.map((scene) => relocateBattleSceneMembers(scene, previousPartyMembers, nextPartyMembers)),
               });
             }),
@@ -277,9 +327,12 @@ export function useProjectWorkspace({
         const failed = results.find((result) => result.status === "rejected");
         if (failed?.status === "rejected") throw failed.reason;
       }).catch(console.error);
-    },
-    [activeProject, handleUpdateProject, projectWrites, servants, slots]
-  );
+    };
+    const replace = (next: SlotItem[]) => edit("formation", () => next);
+    return { replace, edit };
+  }, [activeProjectId, enqueueProject, saveProject, servants, slotsForProject]);
+
+  const handleSlotsChange = useGridWriter(slotWriter.replace, slotWriter.edit, handleDeleteSlotServant);
 
   const partyServants = useMemo(
     () => derivePartyServants(slots, activeProject, servants),
@@ -421,6 +474,7 @@ export function useProjectWorkspace({
     handleCreateProjectGroup,
     handleDeleteProject,
     handleDeleteProjectGroup,
+    handleDeleteSlotServant,
     handleDuplicateProject,
     handleMoveProjectToGroup,
     handleProjectSelect,

@@ -106,7 +106,7 @@ function summarizeTaskConfig(task: ScheduledTaskEntry, projectNames: Map<string,
     const config = task.config;
     if (!config.projectId) parts.push("未绑定队伍");
     parts.push(config.chapterId ? config.chapterLabel || `主线章节 #${config.chapterId}` : "未选择主线章节");
-    parts.push(config.storyUniversalAuto ? "通用自动打法开启" : "通用自动打法关闭");
+    parts.push(config.storyUniversalAuto ? "强制通用自动打法（忽略队伍流程）" : "按队伍流程出击");
     parts.push(config.pauseOnSpecialQuests ? "高难暂停开启" : "高难暂停关闭");
     parts.push(`预留 ${config.apReserve} AP`);
   } else if (task.kind === "zeroApChapterClear") {

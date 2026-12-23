@@ -56,6 +56,8 @@ pub struct RecognitionSettings {
     pub auto_capture_bond_level_up: bool,
     #[serde(default)]
     pub verify_skill_activation: bool,
+    #[serde(default)]
+    pub skip_team_verification: bool,
     #[serde(default = "default_true")]
     pub enable_extra_class_filter: bool,
     /// When anchor-row support OCR cannot find the target, retry with the
@@ -82,6 +84,7 @@ impl Default for RecognitionSettings {
             stop_on_bond_max_level: false,
             auto_capture_bond_level_up: false,
             verify_skill_activation: false,
+            skip_team_verification: false,
             enable_extra_class_filter: true,
             support_full_list_ocr_fallback: false,
             unknown_screen_timeout_count: UNKNOWN_SCREEN_TIMEOUT_COUNT_DEFAULT,

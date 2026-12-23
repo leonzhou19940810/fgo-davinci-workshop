@@ -92,6 +92,7 @@ fn recognition_settings_default_disables_bond_auto_stop() {
     assert!(!settings.stop_on_bond_max_level);
     assert!(!settings.auto_capture_bond_level_up);
     assert!(!settings.verify_skill_activation);
+    assert!(!settings.skip_team_verification);
     assert!(settings.enable_extra_class_filter);
     assert!(!settings.support_full_list_ocr_fallback);
     assert_eq!(
@@ -115,12 +116,34 @@ fn recognition_settings_deserializes_legacy_json_with_bond_auto_stop_defaults() 
     assert!(!settings.stop_on_bond_max_level);
     assert!(!settings.auto_capture_bond_level_up);
     assert!(!settings.verify_skill_activation);
+    assert!(!settings.skip_team_verification);
     assert!(settings.enable_extra_class_filter);
     assert!(!settings.support_full_list_ocr_fallback);
     assert_eq!(
         settings.unknown_screen_timeout_count,
         UNKNOWN_SCREEN_TIMEOUT_COUNT_DEFAULT
     );
+}
+
+#[test]
+fn recognition_settings_loads_explicit_team_verification_preference() {
+    let root = tempfile::tempdir().unwrap();
+    for skip in [true, false] {
+        let settings = RecognitionSettings {
+            skip_team_verification: skip,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(settings).unwrap();
+        assert_eq!(json["skipTeamVerification"], skip);
+        std::fs::write(
+            root.path().join("recognition_settings.json"),
+            serde_json::to_vec(&json).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_recognition_settings(root.path()).unwrap();
+        assert_eq!(loaded.skip_team_verification, skip);
+        assert!(!loaded.verify_skill_activation);
+    }
 }
 
 #[test]

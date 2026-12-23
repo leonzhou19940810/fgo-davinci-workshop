@@ -1478,7 +1478,7 @@ fn p25_migration_priority_and_waiting_leave_p40_and_p50_runnable() {
     );
     let mut task = state.tasks[2].clone();
     assert_eq!(task.id, "main_story_push");
-    assert!(!task.enabled && task.config.story_universal_auto);
+    assert!(!task.enabled && !task.config.story_universal_auto);
     assert_eq!(task.config.pause_on_special_quests, Some(true));
     state.select_device(Some("A".into()), 1);
     task.enabled = true;
@@ -1564,6 +1564,7 @@ fn p25_waiting_workflow_identity_and_defer_are_independent_of_p40_and_breakers()
     task.active_workflow_id = Some("bound".into());
     task.config.project_id = Some("team".into());
     task.config.chapter_id = Some(108);
+    task.config.story_universal_auto = true;
     task.consecutive_failures = 2;
     let view = |workflow| crate::commands::automation::cn_chapter_clear::ScheduledView {
         workflow,
@@ -1653,26 +1654,41 @@ fn p25_on_device_b_requires_a_new_hud_even_for_run_now_or_an_aba_switch() {
 #[test]
 fn p25_normalizes_only_missing_special_pause_and_preserves_explicit_opt_out() {
     let mut state = SchedulerState::default();
-    assert!(state.tasks[2].config.story_universal_auto);
+    assert!(!state.tasks[2].config.story_universal_auto);
     assert_eq!(state.tasks[2].config.pause_on_special_quests, Some(true));
-    state.tasks[2].config.story_universal_auto = false;
     state.tasks[2].config.pause_on_special_quests = Some(false);
-    let mut loaded: SchedulerState =
-        serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
-    loaded.normalize();
-    loaded.normalize();
-    assert!(!loaded.tasks[2].config.story_universal_auto);
-    assert_eq!(loaded.tasks[2].config.pause_on_special_quests, Some(false));
-    let mut legacy = serde_json::to_value(&loaded).unwrap();
+    for universal in [false, true] {
+        state.tasks[2].config.story_universal_auto = universal;
+        let mut raw = serde_json::to_value(&state).unwrap();
+        assert_eq!(raw["tasks"][2]["config"]["storyUniversalAuto"], universal);
+        let mut loaded: SchedulerState = serde_json::from_value(raw.clone()).unwrap();
+        loaded.normalize();
+        loaded.normalize();
+        assert_eq!(loaded.tasks[2].config.story_universal_auto, universal);
+        assert_eq!(loaded.tasks[2].config.pause_on_special_quests, Some(false));
+
+        raw["tasks"][2]["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pauseOnSpecialQuests");
+        let mut migrated: SchedulerState = serde_json::from_value(raw).unwrap();
+        migrated.normalize();
+        assert_eq!(migrated.tasks[2].config.pause_on_special_quests, Some(true));
+        assert_eq!(migrated.tasks[2].config.story_universal_auto, universal);
+        assert_eq!(migrated.tasks[4].config.pause_on_special_quests, None);
+    }
+    let mut legacy = serde_json::to_value(state).unwrap();
     legacy["tasks"][2]["config"]
         .as_object_mut()
         .unwrap()
-        .remove("pauseOnSpecialQuests");
+        .remove("storyUniversalAuto");
     let mut migrated: SchedulerState = serde_json::from_value(legacy).unwrap();
     migrated.normalize();
-    assert_eq!(migrated.tasks[2].config.pause_on_special_quests, Some(true));
     assert!(!migrated.tasks[2].config.story_universal_auto);
-    assert_eq!(migrated.tasks[4].config.pause_on_special_quests, None);
+    assert_eq!(
+        migrated.tasks[2].config.pause_on_special_quests,
+        Some(false)
+    );
 }
 
 #[test]

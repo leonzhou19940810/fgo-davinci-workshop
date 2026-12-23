@@ -11,6 +11,7 @@ export interface RecognitionSettings {
   stopOnBondMaxLevel: boolean;
   autoCaptureBondLevelUp: boolean;
   verifySkillActivation: boolean;
+  skipTeamVerification: boolean;
   enableExtraClassFilter: boolean;
   supportFullListOcrFallback: boolean;
   unknownScreenTimeoutCount: number;
@@ -26,6 +27,7 @@ export interface ProjectRecognitionSettings {
   supportMlbIconThreshold?: number;
   supportBondIconThreshold?: number;
   verifySkillActivation?: boolean;
+  skipTeamVerification?: boolean;
   enableExtraClassFilter?: boolean;
   stopOnFiveStarCeDrop?: boolean;
   fiveStarCeDropTargetCount?: number;

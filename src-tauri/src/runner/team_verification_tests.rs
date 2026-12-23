@@ -447,6 +447,57 @@ fn team_verification_skip_is_internal_but_part_of_the_checkpoint_digest() {
 }
 
 #[test]
+fn static_team_verification_skip_is_internal_and_omitted_by_default() {
+    let mut config = RunConfig::from_project(&project());
+    let original = serde_json::to_value(&config).unwrap();
+    assert!(!config.skip_static_team_verification);
+    assert!(original.get("skipStaticTeamVerification").is_none());
+    config.skip_static_team_verification = true;
+    let internal = serde_json::to_value(&config).unwrap();
+    assert_eq!(internal["skipStaticTeamVerification"], true);
+    assert!(internal.get("skipTeamVerification").is_none());
+    let incoming: RunConfig = serde_json::from_value(internal).unwrap();
+    assert!(!incoming.skip_static_team_verification);
+    assert_eq!(serde_json::to_value(incoming).unwrap(), original);
+}
+
+#[test]
+fn runtime_skip_waives_owned_grand_checks_without_a_frame_or_tap() {
+    let mut project = project();
+    project.slots[0].servant_id = Some(1);
+    project.slots[0].owned_grand_mode = true;
+    project.slots[0].craft_essence_id = Some(1);
+    for static_skip in [false, true] {
+        let run = BattleRunHandle::new(uuid::Uuid::new_v4(), RunnerState::Paused, Some(1));
+        let mut config = RunConfig::from_project(&project);
+        config.skip_static_team_verification = static_skip;
+        let mut runner = Runner::cancel_on_detection(config, &run);
+        runner.team_check_targets =
+            build_team_check_targets(&project, None, None, Server::Cn).unwrap();
+        assert_eq!(runner.team_check_targets.owned_grand.len(), 1);
+        let report = run.team_verification.lock_or_recover().block(vec![issue()]);
+        run.team_verification
+            .lock_or_recover()
+            .resolve(
+                &report.run_id,
+                report.check_id,
+                TeamVerificationDecision::Skip,
+            )
+            .unwrap();
+        assert!(matches!(
+            runner.take_team_verification_decision(),
+            Some(TeamVerificationDecision::Skip)
+        ));
+        assert!(!runner.config.skip_team_verification);
+        let mut result = runner.check_team(Path::new("unused"));
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(runner.check_owned_grand_ces(&mut result, dir.path()), None);
+        assert!(result.issues.is_empty());
+        assert!(!runner.is_cancelled());
+    }
+}
+
+#[test]
 fn new_runner_honors_inherited_skip_without_marking_a_new_decision() {
     let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Starting, Some(1));
     let mut config = RunConfig::from_project(&project());

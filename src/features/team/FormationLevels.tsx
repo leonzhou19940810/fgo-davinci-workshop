@@ -28,7 +28,11 @@ export function FormationLevels({support = false, level, np, skills = [null, nul
     <button type="button" className="formation-levels support-requirement-summary" aria-label="编辑助战筛选设置" onClick={onOpen}>
       {showStats && <span className="formation-levels-stats">
         {level != null && <span className="support-requirement-chip score servant-level" aria-label={`从者至少 ${level} 级`}>Lv.{level}</span>}
-        {np != null && <span className="support-requirement-chip np" aria-label={`宝具至少 ${np} 级`}>宝具 {np}</span>}
+        {np != null && (
+          <span className="support-requirement-chip np" aria-label={`宝具至少 ${np} 级`}>
+            {np >= 5 ? "宝具 5" : `宝具 ≥${np}`}
+          </span>
+        )}
       </span>}
       {showScores && <span className="formation-levels-scores support-requirement-score-row">
         {starMapScore != null && <span className="support-requirement-chip score" aria-label={`星图至少 ${starMapScore}`}>星图 {starMapScore}</span>}

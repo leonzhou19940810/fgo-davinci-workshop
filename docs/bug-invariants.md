@@ -46,6 +46,8 @@
 | 全角 ASCII 等价，希腊难度不近似匹配。重复、错序、弹窗和错价时不提交 | `chapter_full_width_ascii_preserves_greek_tier_identity`、`raid_all_six_tiers_in_both_orders_require_exact_unique_same_row_ap`、`raid_confusables_duplicates_and_nonmonotone_siblings_retry_without_input`、`raid_preflight_bypasses_map_only_for_verified_list_and_never_resubmits`、`raid_entry_cost_rejects_stale_targets_and_preserves_grand_discounts` |
 | 随包终章 48 关可按开放时间选择，历史空标题不可按 ID 绑定 | `bundled_final_raid_excludes_empty_historical_titles_from_picker_and_lookup`、`bundled_data_pack_verifies_offline_and_tampered_user_pack_falls_back` |
 | 仅目标树击退可停用任务，地点导航允许决断战替代原行。仅两档可见时，点击需独立等级或星数证据 | `raid_foreign_defeat_relocates_instead_of_stopping_target_tree`、`raid_navigation_ends_at_verified_spot_even_when_only_decisive_battle_remains`、`raid_two_visible_tiers_require_distinguishing_level_or_stars_and_reject_swap` |
+| 国服柱子战的体力倒计时和周常浮标须同时匹配位置与文案。真实弹窗和未知按钮仍阻止选关 | `raid_cn_ocr_alpha_with_master_ap_and_weekly_hud_enters_only_the_verified_row`、`raid_cn_ocr_delta_gamma_beta_allows_scrolling_for_alpha_and_selecting_beta`、`raid_cn_ocr_hud_exceptions_require_both_the_text_and_the_region`、`raid_cn_ocr_hud_exceptions_never_hide_modal_or_unknown_button_text` |
+| 双行难度须符合全部读数并排除互换。含 `*` 的两星读数也可能来自三星，两种顺序均成立时只重读 | `raid_cn_ocr_split_levels_verify_beta_alpha_but_reject_swapped_titles`、`raid_cn_ocr_noisy_stars_only_distinguish_equal_levels_with_an_exact_count`、`raid_cn_ocr_delta_gamma_three_stars_verify_only_the_matching_order`、`raid_cn_ocr_delta_gamma_ambiguous_two_stars_only_allow_rereading_in_either_order` |
 | 双行缺等级或同级缺星时，两帧地图双控件可记账。封顶正常结束，继续时只重读直到证据充分 | `raid_pair_without_levels_finishes_at_cap_with_no_map_input`、`raid_pair_same_level_without_stars_finishes_at_cap_with_no_map_input`、`raid_pair_needs_both_anchors_to_count_and_new_evidence_to_reenter`、`raid_pair_missing_evidence_times_out_without_input_or_depletion` |
 | 最终地图 OCR 期间请求本轮后停止，点击和滚动均不发送 | `raid_stop_after_current_during_final_map_ocr_vetoes_tap_and_scroll` |
 | 绑定读取中禁止无令牌启动，读回预览后可带原令牌重试或手动取消关联 | `BattlePage.test.tsx` 中的 `blocks unbound start while reloading the zero-pod raid preview after failed preflight`、`waits for the initial route read and permits a manual start (has route=%s)` |
@@ -58,7 +60,10 @@
 | 击退不进决断战，通知用户并仅停对应 P20，读不清不可判击退 | `raid_decisive_or_exhausted_list_finishes_and_signals_notification`、`raid_depletion_notifies_even_when_maintenance_or_stop_would_suppress_completion`、`raid_depletion_pauses_only_the_bound_p20_and_ocr_failures_remain_retryable`、`raid_confirmed_map_without_readable_list_counts_once_but_never_assumes_depletion` |
 | 圣晶石最后，限额优先，跨页手势只在回复页授权。冠位混搭允许明确职阶，旧配置不自动切术阶 | `ap_recovery_order_visits_only_needed_pages_and_always_leaves_quartz_last`、`ap_recovery_reverse_swipe_requires_exact_gesture_intent_and_screen`、`ap_recovery_order_defaults_for_legacy_projects_and_run_payloads`、`unrestricted_teatime_support_defaults_to_caster_and_honors_explicit_overrides` |
 
-## 回复、选卡、地点列表与模拟器授权回归
+## 回复、选卡、助战筛选、地点列表与模拟器授权回归
+
+- P4　`stuck_plain_story_turn_resubmits_cards_without_pre_attack_gauge`、`plain_turn_retry_skips_np_reads_and_clears_stale_gauges` 验证无需宝具的回合卡住后可重新出卡，且清空旧宝具条。含宝具指令和剧情兜底回合仍要求识别。攻击前宝具条缺失须报错，剧情兜底优先选已就绪的宝具，见 `configured_np_turn_retry_fails_without_pre_attack_gauge`、`story_overtime_retry_requires_pre_attack_gauge_and_prioritizes_ready_np`。
+- 助战筛选的宝具等级是下限。1 至 4 级在设置按钮和队伍卡片上都显示 ≥，最高等级显示「5」和「宝具 5」。由 `SupportSettingsDialog.test.tsx` 和 `ContentGrid.test.tsx` 覆盖。
 
 - P1 / P6　`test_cn_apple_slider_over_battle_requires_the_same_foreground_item`、`apple_slider_real_cn_frames_reject_battle_quartz_and_other_fruit_at_both_sizes`、`apple_slider_detection_preserves_item_identity_and_rejects_missing_screen` 覆盖国服 1080p 和 720p 滑条图标、前景控件、费用核对及切换到战斗、圣晶石或错误道具时的否决。
 - P2　`real_main_interlude_screen_with_empty_header_is_recognized_and_routes_dubai_and_tunguska`、`prebattle_return_scans_the_second_page_and_requires_confirmed_close` 区分归档横幅和助战、编队返回的多页地点。
@@ -90,7 +95,9 @@
 | --- | --- | --- |
 | P1 目录与入场 | 只排开放的主线节点，前置节优先。311 只展示。旧列表与主线物语始终锁定 0 AP。自然体按目录原价封顶，当前地图上限 40 AP。道具价格始终优先拒绝。 | `bundled_story_catalog_matches_approved_eras_and_open_dependency_order`、`legacy_story_journals_cannot_opt_into_paid_taps_even_with_stale_flags`、`prop_story_push_live_ap_never_exceeds_catalog_or_quick_map_cap` |
 | P1、P3 等待与暂停 | 进场前复核实测价格、进度与预留。恢复框只可点唯一识别的关闭或取消，绝不确认恢复或续关。自然体不足记录等待，败北与高难不得由调度器代为确认。只有已验证的 0 AP 自由关原场次可授权撤退。 | `story_push_rechecks_live_price_and_only_recognizes_safe_recovery_exits`、`story_push_ap_recovery_waits_without_spending_and_defeat_never_resumes`、`story_push_catalog_guards_boss_cost_and_reserve_before_tap`、`retreat_requires_matching_persisted_free_zero_ap_and_battle_pause_even_with_a_stale_true_flag` |
-| P4 战斗 | 通用自动打法保留队伍、助战筛选及编队核对，局内自动开技能并优先宝具，随后红、蓝、绿。固定助战独立处理。 | `story_universal_auto_keeps_team_and_support_and_uses_np_first_every_turn`、`support_only_story_config_clears_support_and_party_constraints` |
+| P4 战斗 | 默认按队伍流程出击。剧情整队空白时无需等待首次 HUD，1T 起兜底。任意面有指令时先确认场次并保留该面全部配置回合。强制通用打法保留队伍、助战筛选及编队核对，每回合尝试技能并优先宝具，随后红、蓝、绿。仅限助战独立处理。 | `blank_story_team_starts_overtime_on_turn_one_without_initial_hud`、`story_command_in_later_wave_requires_hud_and_preserves_the_scripted_turns`、`story_universal_auto_keeps_team_and_support_and_uses_np_first_every_turn`、`support_only_story_config_clears_support_and_party_constraints` |
+| P4 主线打法选择 | 新建 P25 默认关闭强制通用打法，旧档保留显式开关。开发模拟的默认快照与 P25 编辑互相独立。指定章节的节次专队始终按自身流程执行，后续普通节次沿用原开关。快速续推暂停换队替换默认队伍并沿用开关，开启提示区分两种换队行为。 | `p25_normalizes_only_missing_special_pause_and_preserves_explicit_opt_out`、`story_push_uses_the_override_script_then_restores_the_default_battle_mode`、`ChapterClearPanel.test.tsx`、`SchedulerPage.test.tsx` |
+| P4 战斗日志 | 普通关暂停换队显示自选队伍名，只有高难或特殊关卡带「特殊关卡」前缀。编成受限时也说明实际打法。剧情超时提示自动兜底，普通战斗超时提示沿用最后回合配置。 | `ordinary_story_quest_resumed_with_an_override_is_not_labeled_special`、`quick_story_push_reports_the_effective_mode_with_formation_restrictions`、`overtime_log_distinguishes_story_fallback_from_normal_repeated_priority` |
 | P8 调度与存档 | 旧排程按优先级补入默认关闭的 P25。回体延后不累计失败，P40 和 P50 仍可运行。恢复时核对模式、工作流、队伍与章节。 | `p25_migration_priority_and_waiting_leave_p40_and_p50_runnable`、`p25_waiting_workflow_identity_and_defer_are_independent_of_p40_and_breakers`、`p40_can_borrow_the_slot_without_losing_waiting_story_identity` |
 
 ## Property-Based Test Suites (28 Generative Properties)

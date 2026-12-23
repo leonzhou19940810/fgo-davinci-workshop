@@ -283,6 +283,7 @@ pub(super) const CONFIRM_AREA: NormRect = NormRect {
 };
 
 pub(super) use runtime::has_pending_ingress;
+pub(super) use runtime::locate_raid_in_battle_session;
 pub(super) use runtime::travel_in_battle_session;
 pub(super) use runtime::VerifiedConfirm;
 

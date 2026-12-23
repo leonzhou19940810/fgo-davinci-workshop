@@ -34,6 +34,9 @@ export function MainStoryFields({
 }) {
   const { catalog, chapter, plan, catalogError, planError } = story;
   const scheduled = dialogContainer !== undefined;
+  const autoWarning = !scheduled && draft.chapterId === 0
+    ? "已开启：将忽略当前队伍的 3T 指令，每回合自动开可用技能并宝具优先（快速续推暂停换队会替换默认队伍并沿用此开关）"
+    : "已开启：将忽略默认队伍的 3T 指令，每回合自动开可用技能并宝具优先（特殊关卡自选队伍仍按该队伍流程出击）";
   const manual = chapter?.routeMode === "manualOnly";
   const apples = AP_RECOVERY_OPTIONS.filter(({ value }) =>
     value !== "rainbow" && team?.apRecoveryItems?.includes(value)).map(({ label }) => label);
@@ -109,10 +112,14 @@ export function MainStoryFields({
           <Flex as="span" align="center" gap="2">
             <Toggle checked={draft.storyUniversalAuto === true} disabled={disabled}
               onCheckedChange={value => onOptionChange("storyUniversalAuto", value === true)} />
-            主线通用自动打法（自动开技能 + 宝具优先）
+            强制主线通用自动打法（忽略队伍流程，自动开技能 + 宝具优先）
           </Flex>
         </Text>
-        {!scheduled && <Text size="1" color="gray">保留当前队伍与助战筛选，无需手写 3T 指令</Text>}
+        <Text size="1" color={draft.storyUniversalAuto ? "amber" : "gray"}>
+          {draft.storyUniversalAuto
+            ? autoWarning
+            : "关闭时优先按当前队伍战斗流程出击；未配置指令或超时回合会自动开技能并宝具优先兜底"}
+        </Text>
         <Text as="label" size="2">
           <Flex as="span" align="center" gap="2">
             <Toggle checked={draft.pauseOnSpecialQuests !== false} disabled={disabled}

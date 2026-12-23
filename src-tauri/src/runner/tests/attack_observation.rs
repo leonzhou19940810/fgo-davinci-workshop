@@ -278,6 +278,83 @@ fn unavailable_np_replacements_skip_planned_cards_and_prefer_actionable_cards() 
 }
 
 #[test]
+fn plain_turn_retry_skips_np_reads_and_clears_stale_gauges() {
+    use crate::commands::settings::NoblePhantasmDetectionMode::{Card, Gauge, GaugeBeforeAttack};
+    for mode in [GaugeBeforeAttack, Gauge, Card] {
+        let mut runner = story_gauge_retry_runner(0);
+        runner.config.noble_phantasm_detection_mode = mode;
+        assert!(!runner.is_story_clear_overtime_turn());
+        for cached in [None, Some(vec![np_slot(0, true)])] {
+            runner.battle.pre_attack_nps = cached;
+            let nps = runner.read_noble_phantasms_for_retry().unwrap().unwrap();
+            assert!(nps.is_empty());
+            assert!(runner.battle.pre_attack_nps.is_none());
+            assert_eq!(*runner.state.lock().unwrap(), RunnerState::Running);
+        }
+    }
+}
+
+fn story_gauge_retry_runner(turn: usize) -> Runner {
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+    let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+    config.story_clear = true;
+    config.noble_phantasm_detection_mode =
+        crate::commands::settings::NoblePhantasmDetectionMode::GaugeBeforeAttack;
+    let mut runner = Runner::cancel_on_detection(config, &run);
+    let np = AttackCard {
+        id: "np3".into(),
+        card: Some("servant_3_np".into()),
+        member_id: None,
+        servant_id: None,
+        is_support: false,
+    };
+    runner.scenes = vec![normal_scene(
+        "wave",
+        vec![
+            normal_turn(vec![], vec![]),
+            normal_turn(vec![], vec![np]),
+            normal_turn(vec![], vec![]),
+        ],
+    )];
+    runner.battle.current_turn_index = turn;
+    runner
+}
+
+fn assert_retry_requires_pre_attack_gauge(runner: &mut Runner) {
+    runner.battle.pre_attack_nps = None;
+    assert!(runner.read_noble_phantasms_for_retry().unwrap().is_none());
+    assert!(matches!(
+        &*runner.state.lock().unwrap(),
+        RunnerState::Error { message } if message.contains("重试时读取攻击前宝具条")
+    ));
+}
+
+#[test]
+fn configured_np_turn_retry_fails_without_pre_attack_gauge() {
+    let mut runner = story_gauge_retry_runner(1);
+    assert!(!runner.is_story_clear_overtime_turn());
+    assert_retry_requires_pre_attack_gauge(&mut runner);
+}
+
+#[test]
+fn story_overtime_retry_requires_pre_attack_gauge_and_prioritizes_ready_np() {
+    let mut runner = story_gauge_retry_runner(3);
+    assert!(runner.is_story_clear_overtime_turn());
+    runner.battle.pre_attack_nps =
+        Some(vec![np_slot(0, true), np_slot(1, false), np_slot(2, false)]);
+    let nps = runner.read_noble_phantasms_for_retry().unwrap().unwrap();
+    let cards = (0..5)
+        .map(|slot| command_card(slot, None, Some("a"), None))
+        .collect::<Vec<_>>();
+    let mut stale = Vec::new();
+    fill_remaining(&mut stale, &cards, &mut HashSet::new(), false);
+    let picks = runner.retry_attack_picks(&stale, &cards, &[None; 3], &nps);
+    assert_eq!(pick_labels(&picks), ["NP0", "C0", "C1"]);
+    assert_eq!(*runner.state.lock().unwrap(), RunnerState::Running);
+    assert_retry_requires_pre_attack_gauge(&mut runner);
+}
+
+#[test]
 fn stuck_normal_attack_reselects_newly_ready_np_from_current_turn() {
     let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
     let config = serde_json::from_value(minimal_run_config_json()).unwrap();

@@ -102,7 +102,7 @@ fn cn_skill_notice(fragments: &[OcrFragment]) -> SkillNotice {
 // A fresh editor wave and a normalized legacy empty wave both have turns.
 // Ignore generated IDs and empty card slots, but retain the whole timeline
 // (including intentional plain attacks) as soon as any turn is configured.
-fn has_story_command(turn: &crate::BattleTurn) -> bool {
+pub(super) fn has_story_command(turn: &crate::BattleTurn) -> bool {
     !turn.preparation_actions.is_empty()
         || !turn.servant_actions.is_empty()
         || !turn.equipment_actions.is_empty()

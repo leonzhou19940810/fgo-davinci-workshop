@@ -1300,6 +1300,7 @@ mod story_mode_tests {
         inject_locate_error: Option<String>,
         after_phase_override: Option<Vec<StoryQuestRow>>,
         last_battle_config: Option<RunConfig>,
+        last_battle_message: String,
         chapter_header: String,
         point_gate_text: String,
         map_action: Option<crate::screen::StoryMapAction>,
@@ -1356,6 +1357,7 @@ mod story_mode_tests {
                 inject_locate_error: None,
                 after_phase_override: None,
                 last_battle_config: None,
+                last_battle_message: String::new(),
                 chapter_header: String::new(),
                 point_gate_text: String::new(),
                 map_action: None,
@@ -1704,6 +1706,7 @@ mod story_mode_tests {
                 .push(config.story_free_prebattle_support);
             let recovery_only = config.story_recovery_only;
             self.last_battle_config = Some(config);
+            self.last_battle_message = self.saved.workflow.message.clone();
             self.battle_calls += 1;
             Ok(BattleOutcome {
                 story_ap_recovery: if self.recovery_error.is_some() {
@@ -2340,6 +2343,7 @@ mod story_mode_tests {
         skip_first_check: bool,
         skipped_checks: Vec<bool>,
         battle_project_ids: Vec<String>,
+        battle_modes: Vec<(bool, String)>,
         override_configs: std::collections::BTreeMap<String, RunConfig>,
         taps: u32,
         ap: u32,
@@ -2453,6 +2457,7 @@ mod story_mode_tests {
                 skip_first_check: false,
                 skipped_checks: Vec::new(),
                 battle_project_ids: Vec::new(),
+                battle_modes: Vec::new(),
                 override_configs: std::collections::BTreeMap::new(),
                 taps: 0,
                 ap: 140,
@@ -2645,6 +2650,10 @@ mod story_mode_tests {
             assert!(config.auto_dreamfire.is_none() && config.bond_rotation.is_none());
             self.skipped_checks.push(config.skip_team_verification);
             self.battle_project_ids.push(config.project_id.clone());
+            self.battle_modes.push((
+                config.story_universal_auto,
+                self.saved.workflow.message.clone(),
+            ));
             self.battle_calls += 1;
             Ok(BattleOutcome {
                 ap_recovery_usage: Default::default(),
@@ -4382,6 +4391,115 @@ mod story_mode_tests {
         .err()
         .unwrap();
         assert!(err.contains("不支持全自动跨地点寻路"));
+    }
+
+    #[tokio::test]
+    async fn story_push_uses_the_override_script_then_restores_the_default_battle_mode() {
+        let boss = crate::commands::projects::new_project("专队".into(), false, Default::default());
+        for universal in [true, false] {
+            let mut sim = StoryChapterSim::new_with_overrides(
+                [
+                    (
+                        94071003,
+                        vec![make_row("第2节 大碰撞", Some(0), 1, 2, false, false)],
+                    ),
+                    (
+                        94071004,
+                        vec![make_row("第3节 追求永恒者", Some(0), 0, 1, false, false)],
+                    ),
+                ]
+                .into(),
+                vec![true, true],
+                Some(94071003),
+                [(94071003, boss.id.clone())].into(),
+                &[(boss.id.clone(), boss.name.clone())].into(),
+            );
+            sim.override_configs
+                .insert(boss.id.clone(), RunConfig::from_project(&boss));
+            let default_id = sim.saved.config.project_id.clone();
+            sim.saved.config.story_universal_auto = universal;
+            sim.saved.enable_story_push(Some(false), None);
+            super::super::story_phase::drive_story_chapter(&mut sim)
+                .await
+                .unwrap();
+            assert_eq!(sim.battle_project_ids, [boss.id.clone(), default_id]);
+            let (boss_auto, boss_message) = &sim.battle_modes[0];
+            assert!(!boss_auto);
+            assert!(boss_message.starts_with("特殊关卡「第2节 大碰撞」使用自选队伍「专队」"));
+            assert!(boss_message.contains("专队") && boss_message.contains("流程"));
+            assert!(!boss_message.contains("忽略队伍指令"));
+            let (default_auto, message) = &sim.battle_modes[1];
+            assert_eq!(*default_auto, universal);
+            assert_eq!(
+                message.contains("主线通用自动打法（忽略队伍指令）"),
+                universal
+            );
+            assert_eq!(message.contains("按已配置队伍流程出击"), !universal);
+            assert_eq!(message.contains("自动兜底"), !universal);
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_story_quest_resumed_with_an_override_is_not_labeled_special() {
+        let team =
+            crate::commands::projects::new_project("替补队".into(), false, Default::default());
+        let mut sim = StoryChapterSim::new(
+            [(
+                94071004,
+                vec![make_row("第3节 追求永恒者", Some(0), 0, 1, false, false)],
+            )]
+            .into(),
+            vec![true],
+            Some(94071004),
+        );
+        sim.saved.config.story_universal_auto = true;
+        sim.saved.enable_story_push(Some(true), None);
+        // A manual resume can bind a team to the current ordinary section, too.
+        let quest = &mut sim.saved.workflow.quests[2];
+        quest.special_quest = false;
+        quest.assigned_team_name = Some(team.name.clone());
+        sim.saved
+            .quest_team_overrides
+            .insert(quest.quest_id, team.id.clone());
+        sim.override_configs
+            .insert(team.id.clone(), RunConfig::from_project(&team));
+        super::super::story_phase::drive_story_chapter(&mut sim)
+            .await
+            .unwrap();
+        assert_eq!(sim.battle_project_ids, [team.id]);
+        let (auto, message) = &sim.battle_modes[0];
+        assert!(!auto);
+        assert!(message.starts_with("「第3节 追求永恒者」使用自选队伍「替补队」"));
+        assert!(message.contains("按已配置队伍流程出击"));
+    }
+
+    #[tokio::test]
+    async fn quick_story_push_reports_the_effective_mode_with_formation_restrictions() {
+        for universal in [true, false] {
+            let mut sim = StorySim::new(
+                vec![make_row("第1节 序幕", Some(0), 0, 1, false, true)],
+                vec![true],
+            );
+            sim.saved.workflow.chapter_id = 0;
+            sim.chapter_header = "终局特异点".into();
+            sim.saved.config.story_universal_auto = universal;
+            sim.saved.enable_story_push(Some(false), None);
+            drive_story_list(&mut sim).await.unwrap();
+            assert_eq!(
+                sim.last_battle_config.unwrap().story_universal_auto,
+                universal
+            );
+            assert!(sim.last_battle_message.contains("编成限制"));
+            assert_eq!(
+                sim.last_battle_message
+                    .contains("主线通用自动打法（忽略队伍指令）"),
+                universal
+            );
+            assert_eq!(
+                sim.last_battle_message.contains("按已配置队伍流程出击"),
+                !universal
+            );
+        }
     }
 
     #[tokio::test]

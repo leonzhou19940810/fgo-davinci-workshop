@@ -1044,41 +1044,65 @@ pub(super) fn raid_spot_target<'a>(
     Ok(spot)
 }
 
-pub(super) async fn locate_raid_spot(
-    app: crate::ProfileApp,
-    cache: tauri::State<'_, QuestGuideCache>,
-    quest: &crate::commands::quest_guide::ActivityQuest,
-    cancel: Option<Arc<AtomicBool>>,
-) -> Result<(), String> {
-    let map = chapter_map_for(app.clone(), cache.clone(), quest.quest_id, true).await?;
-    let catalog = cache
-        .with_chapter_maps(|maps| ChapterCatalog::new(maps, &map))
-        .await?;
-    let spot = raid_spot_target(&map, quest.quest_id, &quest.title)?;
-    let name = spot.name.clone();
-    let names: Vec<_> = std::iter::once(name.clone())
-        .chain(spot.aliases.iter().cloned())
-        .collect();
-    let target = (spot.x, spot.y);
-    with_cn_menu_linked(app.clone(), cancel, move |cv, frame, device, cancel| {
+pub(super) struct RaidSpot {
+    map: ChapterMap,
+    catalog: ChapterCatalog,
+    name: String,
+    names: Vec<String>,
+    target: (f64, f64),
+}
+
+impl RaidSpot {
+    pub(super) async fn load(
+        app: &crate::ProfileApp,
+        quest: &crate::commands::quest_guide::ActivityQuest,
+    ) -> Result<Self, String> {
+        let cache = tauri::Manager::state::<QuestGuideCache>(app.global());
+        let map = chapter_map_for(app.clone(), cache.clone(), quest.quest_id, true).await?;
+        let catalog = cache
+            .with_chapter_maps(|maps| ChapterCatalog::new(maps, &map))
+            .await?;
+        let spot = raid_spot_target(&map, quest.quest_id, &quest.title)?;
+        Ok(Self {
+            name: spot.name.clone(),
+            names: std::iter::once(&spot.name)
+                .chain(&spot.aliases)
+                .cloned()
+                .collect(),
+            target: (spot.x, spot.y),
+            map,
+            catalog,
+        })
+    }
+
+    pub(super) fn open(
+        &self,
+        app: &crate::ProfileApp,
+        cv: &mut SidecarClient,
+        frame: &Path,
+        device: &adb::Adb,
+        cancel: &OperationCancellation,
+    ) -> Result<(), String> {
         open_chapter_spot_listing(
-            &app,
+            app,
             cv,
             frame,
             device,
             cancel,
-            &map,
-            &catalog,
-            &name,
-            &names,
-            target,
-            format!("当前地图无法继续定位，请将「{name}」移至画面中央或核对开放进度"),
+            &self.map,
+            &self.catalog,
+            &self.name,
+            &self.names,
+            self.target,
+            format!(
+                "当前地图无法继续定位，请将「{}」移至画面中央或核对开放进度",
+                self.name
+            ),
             false,
         )
         .map(|_| ())
         .map_err(NavError::into_message)
-    })
-    .await
+    }
 }
 
 pub(super) async fn chapter_quest(

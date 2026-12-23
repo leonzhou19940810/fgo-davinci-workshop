@@ -349,7 +349,7 @@ pub(crate) fn bind_initial_route(
         s.summary.message = if route.awaiting_entry {
             "已核对目标关卡，准备补充入场所需风暴罐"
         } else {
-            "已到达目标关卡助战，继续战斗"
+            "已绑定目标关卡，继续战斗流程"
         }
         .into();
         s.per_run_pods = required_pods(config, Some(&route));

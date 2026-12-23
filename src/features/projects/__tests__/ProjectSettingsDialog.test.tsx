@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Theme } from "@radix-ui/themes";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -214,6 +215,47 @@ describe("ProjectSettingsDialog", () => {
         },
       });
     });
+  });
+
+  it.each(["light", "dark"] as const)("overrides global skip and restores inheritance without losing other settings in %s", async (appearance) => {
+    vi.mocked(invoke).mockResolvedValue({ ...DEFAULT_RECOGNITION_SETTINGS, skipTeamVerification: true });
+    const user = userEvent.setup();
+    const onSave = vi.fn();
+    const project = makeProject({ recognitionSettings: { verifySkillActivation: false } });
+    renderWithTheme(
+      <Theme appearance={appearance}>
+        <StatefulSettings initialProject={project} onSave={onSave} />
+      </Theme>
+    );
+    await user.click(screen.getByRole("button", { name: "高级设置" }));
+    const trigger = screen.getByRole("combobox", { name: "队伍跳过出击前编队核对" });
+    expect(trigger).toHaveTextContent("跟随全局");
+    expect(await screen.findByText("全局当前：开启跳过")).toBeInTheDocument();
+    for (const [name, override] of [
+      ["保留核对", { skipTeamVerification: false }],
+      ["开启跳过", { skipTeamVerification: true }],
+      ["跟随全局", {}],
+    ] as const) {
+      await user.click(trigger);
+      await user.click(await screen.findByRole("option", { name }));
+      expect(onSave).toHaveBeenLastCalledWith({
+        ...project,
+        recognitionSettings: { verifySkillActivation: false, ...override },
+      });
+      expect(trigger).toHaveTextContent(name);
+    }
+  });
+
+  it("clears the project settings when the last team verification override is removed", async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn();
+    const project = makeProject({ recognitionSettings: { skipTeamVerification: true } });
+    renderWithTheme(<StatefulSettings initialProject={project} onSave={onSave} />);
+    await user.click(screen.getByRole("button", { name: "高级设置" }));
+    expect(await screen.findByText("全局当前：保留核对")).toBeInTheDocument();
+    await user.click(screen.getByRole("combobox", { name: "队伍跳过出击前编队核对" }));
+    await user.click(await screen.findByRole("option", { name: "跟随全局" }));
+    expect(onSave).toHaveBeenCalledWith({ ...project, recognitionSettings: null });
   });
 
   it("saves the project auto skill target recognition override", async () => {

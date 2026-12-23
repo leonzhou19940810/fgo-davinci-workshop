@@ -304,6 +304,7 @@ vi.mock("@tauri-apps/api/core", () => ({
           stopOnBondLevelUp: false,
           stopOnBondMaxLevel: false,
           verifySkillActivation: false,
+          skipTeamVerification: false,
           enableExtraClassFilter: true,
           supportFullListOcrFallback: false,
         };
@@ -320,6 +321,7 @@ vi.mock("@tauri-apps/api/core", () => ({
           stopOnBondLevelUp: false,
           stopOnBondMaxLevel: false,
           verifySkillActivation: false,
+          skipTeamVerification: false,
           enableExtraClassFilter: true,
           supportFullListOcrFallback: false,
         };
@@ -330,6 +332,7 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "set_stop_on_bond_level_up":
       case "set_stop_on_bond_max_level":
       case "set_verify_skill_activation":
+      case "set_skip_team_verification":
       case "set_enable_extra_class_filter":
       case "set_support_full_list_ocr_fallback":
         return {
@@ -348,6 +351,8 @@ vi.mock("@tauri-apps/api/core", () => ({
             cmd === "set_stop_on_bond_max_level" ? Boolean(args?.value) : false,
           verifySkillActivation:
             cmd === "set_verify_skill_activation" ? Boolean(args?.value) : false,
+          skipTeamVerification:
+            cmd === "set_skip_team_verification" ? Boolean(args?.value) : false,
           enableExtraClassFilter:
             cmd === "set_enable_extra_class_filter" ? Boolean(args?.value) : true,
           supportFullListOcrFallback:

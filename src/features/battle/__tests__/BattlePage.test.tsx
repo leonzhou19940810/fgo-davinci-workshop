@@ -25,6 +25,32 @@ import { PROJECT } from "./helpers/BattlePageFixtures";
 
 describe("BattlePage", () => {
 
+  it("shows the AP recovery status from checked items regardless of apple priority", async () => {
+    const user = userEvent.setup();
+    mockProjectCommands();
+    renderBattlePage(PROJECT, [], null, "CN");
+
+    const warning = "未勾选苹果（体力不足将停止）";
+    expect(await screen.findByText(warning)).toHaveAttribute("data-accent-color", "amber");
+    const smallFirst = screen.getByRole("radio", { name: /小苹果优先/ });
+    expect(smallFirst).toBeDisabled();
+
+    const gold = screen.getByRole("checkbox", { name: /黄金果实/ });
+    await user.click(gold);
+    expect(await screen.findByText("已勾选 1 项")).toHaveAttribute("data-accent-color", "gray");
+    expect(screen.queryByText(warning)).not.toBeInTheDocument();
+    expect(smallFirst).toBeEnabled();
+
+    await user.click(smallFirst);
+    expect(smallFirst).toBeChecked();
+    expect(screen.getByText("已勾选 1 项")).toHaveAttribute("data-accent-color", "gray");
+
+    await user.click(gold);
+    expect(await screen.findByText(warning)).toBeVisible();
+    expect(screen.queryByText("已勾选 1 项")).not.toBeInTheDocument();
+    expect(smallFirst).toBeDisabled();
+  });
+
   it("explains AP recovery limits from the heading help icon", async () => {
     const user = userEvent.setup();
     mockProjectCommands();
@@ -233,4 +259,138 @@ it("shows five independent snapshot balances without treating unknown as zero or
   expect(recovery).toBeEnabled();
   await userEvent.click(recovery);
   expect(recovery).toBeChecked();
+});
+
+it("disables AP order when no apples are checked and one-click selects all 4 apples without Saint Quartz", async () => {
+  const user = userEvent.setup();
+  mockProjectCommands();
+  renderBattlePage({ ...PROJECT, apRecoveryItems: [] });
+
+  expect(await screen.findByText("未勾选苹果（体力不足将停止）")).toBeVisible();
+  expect(screen.getByText("勾选苹果后可设置使用顺序")).toBeVisible();
+  expect(screen.getByRole("radio", { name: /大苹果优先/ })).toBeDisabled();
+  expect(screen.getByRole("radio", { name: /小苹果优先/ })).toBeDisabled();
+
+  await user.click(screen.getByRole("button", { name: "一键勾选全部苹果（不含圣晶石）" }));
+
+  await waitFor(() => {
+    expect(invoke).toHaveBeenCalledWith("update_project", {
+      project: expect.objectContaining({
+        apRecoveryItems: ["gold", "silver", "bronze", "copper"],
+      }),
+    });
+  });
+  expect(screen.getByText("已勾选 4 项")).toBeVisible();
+  expect(screen.getByRole("radio", { name: /小苹果优先/ })).toBeEnabled();
+  expect(screen.getByRole("checkbox", { name: /圣晶石/ })).not.toBeChecked();
+
+  await user.click(screen.getByRole("button", { name: "清空苹果" }));
+  await waitFor(() => {
+    expect(invoke).toHaveBeenCalledWith("update_project", {
+      project: expect.objectContaining({
+        apRecoveryItems: [],
+      }),
+    });
+  });
+  expect(screen.getByText("未勾选苹果（体力不足将停止）")).toBeVisible();
+});
+
+it("keeps cleared apples across rapid repeat-mode change before update_project resolves", async () => {
+  const user = userEvent.setup();
+  const pendingUpdates: Array<{ project: Project; resolve: () => void }> = [];
+  const startedConfigs: unknown[] = [];
+  vi.mocked(invoke).mockImplementation((cmd, args) => {
+    if (cmd === "update_project") {
+      const project = (args as { project: Project }).project;
+      return new Promise<Project>((resolve) => {
+        pendingUpdates.push({ project, resolve: () => resolve(project) });
+      });
+    }
+    if (cmd === "start_automation") {
+      startedConfigs.push((args as { config: unknown }).config);
+      return Promise.resolve(null);
+    }
+    return Promise.resolve(null);
+  });
+
+  renderBattlePage({
+    ...PROJECT,
+    repeatMission: false,
+    repeatMode: "single",
+    apRecoveryItems: ["gold", "silver", "bronze", "copper"],
+  });
+
+  await user.click(await screen.findByRole("button", { name: "清空苹果" }));
+  await user.click(screen.getByRole("radio", { name: /无限/ }));
+
+  expect(pendingUpdates.length).toBeGreaterThanOrEqual(2);
+  for (const update of pendingUpdates) {
+    expect(update.project.apRecoveryItems).toEqual([]);
+  }
+  expect(pendingUpdates[pendingUpdates.length - 1].project.repeatMode).toBe("infinite");
+
+  for (const update of pendingUpdates) {
+    update.resolve();
+  }
+
+  expect(await screen.findByText("未勾选苹果（体力不足将停止）")).toBeVisible();
+  expect(screen.getByRole("checkbox", { name: /黄金果实/ })).not.toBeChecked();
+
+  await user.click(screen.getByRole("button", { name: "开始任务" }));
+  await waitFor(() => expect(startedConfigs).toHaveLength(1));
+  expect(startedConfigs[0]).toMatchObject({
+    repeatMission: true,
+    apRecoveryItems: [],
+  });
+});
+
+it("keeps unchecked Saint Quartz across rapid select-all-apples and priority switch before update_project resolves", async () => {
+  const user = userEvent.setup();
+  const pendingUpdates: Array<{ project: Project; resolve: () => void }> = [];
+  const startedConfigs: unknown[] = [];
+  vi.mocked(invoke).mockImplementation((cmd, args) => {
+    if (cmd === "update_project") {
+      const project = (args as { project: Project }).project;
+      return new Promise<Project>((resolve) => {
+        pendingUpdates.push({ project, resolve: () => resolve(project) });
+      });
+    }
+    if (cmd === "start_automation") {
+      startedConfigs.push((args as { config: unknown }).config);
+      return Promise.resolve(null);
+    }
+    return Promise.resolve(null);
+  });
+
+  renderBattlePage({
+    ...PROJECT,
+    apRecoveryItems: ["rainbow"],
+    apRecoveryOrder: "largeFirst",
+  });
+
+  await user.click(await screen.findByRole("checkbox", { name: /圣晶石/ }));
+  await user.click(screen.getByRole("button", { name: "一键勾选全部苹果（不含圣晶石）" }));
+  await user.click(screen.getByRole("radio", { name: /小苹果优先/ }));
+
+  expect(pendingUpdates).toHaveLength(3);
+  expect(pendingUpdates[0].project.apRecoveryItems).toEqual([]);
+  expect(pendingUpdates[1].project.apRecoveryItems).toEqual(["gold", "silver", "bronze", "copper"]);
+  expect(pendingUpdates[2].project.apRecoveryItems).toEqual(["gold", "silver", "bronze", "copper"]);
+  expect(pendingUpdates[2].project.apRecoveryOrder).toBe("smallFirst");
+
+  for (const update of pendingUpdates) {
+    update.resolve();
+  }
+
+  expect(await screen.findByText("已勾选 4 项")).toBeVisible();
+  expect(screen.getByRole("checkbox", { name: /圣晶石/ })).not.toBeChecked();
+  expect(screen.getByRole("radio", { name: /小苹果优先/ })).toBeChecked();
+
+  await user.click(screen.getByRole("button", { name: "开始任务" }));
+  expect(screen.queryByRole("button", { name: "确认开始" })).not.toBeInTheDocument();
+  await waitFor(() => expect(startedConfigs).toHaveLength(1));
+  expect(startedConfigs[0]).toMatchObject({
+    apRecoveryItems: ["gold", "silver", "bronze", "copper"],
+    apRecoveryOrder: "smallFirst",
+  });
 });

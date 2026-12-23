@@ -18,6 +18,46 @@ ROOT = Path(__file__).resolve().parents[3]
 DATA = Path(__file__).parent / "test_data/cn_activity"
 
 
+@pytest.mark.parametrize("width", [1920, 2560])
+@pytest.mark.parametrize("recheck,accepted", [
+    ([("AP40", .99), ("AP 40", .97)], True),
+    ([("AP40", .99), ("AP 40", .87)], False),
+    ([("AP40", .99), ("AP 20", .99)], False),
+    ([("AP20", .99), ("AP20", .99)], False),
+    ([("AP40", .99)], False),
+])
+def test_raid_cost_only_rescores_two_matching_reads(width, recheck, accepted):
+    # Measured 1080p replay after a clear, with the 上次执行 flag visible.
+    title = dict(text="大蛇·冻土追忆战α", ocrConfidence=.999,
+                 region=dict(x=.606, y=.243, w=.139, h=.036))
+    cost = dict(text="AP 40", ocrConfidence=.869,
+                region=dict(x=.611, y=.344, w=.050, h=.040))
+    image = np.zeros((width * 9 // 16, width, 3), np.uint8)
+
+    def verify(crops):
+        assert len(crops) == 2 and crops[0].shape[1] < crops[1].shape[1]
+        return recheck, None
+
+    result = complete_titles(image, {"fragments": [title, cost]},
+                             target_title="大蛇·冻土 追忆战α", recognize_batch=verify)
+    assert result["fragments"][1]["text"] == "AP 40"
+    assert result["fragments"][1]["ocrConfidence"] == (.97 if accepted else .869)
+
+
+@pytest.mark.parametrize("target,text,score,y", [
+    ("大蛇·冻土追忆战β", "AP 40", .86, .344),
+    ("大蛇·冻土追忆战α", "AP 40", .98, .344),
+    ("大蛇·冻土追忆战α", "AP 4?", .86, .344),
+    ("大蛇·冻土追忆战α", "AP 40", .86, .647),
+])
+def test_raid_cost_ignores_other_targets_clear_or_unrelated_readings(target, text, score, y):
+    rows = [dict(text="大蛇·冻土追忆战α", ocrConfidence=.999,
+                 region=dict(x=.606, y=.243, w=.139, h=.036)),
+            dict(text=text, ocrConfidence=score, region=dict(x=.611, y=y, w=.05, h=.04))]
+    complete_titles(np.zeros((1080, 1920, 3), np.uint8), {"fragments": rows},
+                    target_title=target, recognize_batch=lambda _: pytest.fail("unexpected reread"))
+
+
 @pytest.mark.parametrize("width", [1280, 1920, 2560])
 def test_real_grand_carousel_arrows_only_match_selector(width):
     assets = ROOT / "src-tauri/resources/servers/cn"

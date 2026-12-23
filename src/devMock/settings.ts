@@ -21,6 +21,7 @@ export function recognitionSettings() {
     stopOnBondLevelUp: devState.stopOnBondLevelUp,
     stopOnBondMaxLevel: devState.stopOnBondMaxLevel,
     verifySkillActivation: devState.verifySkillActivation,
+    skipTeamVerification: devState.skipTeamVerification,
     enableExtraClassFilter: devState.enableExtraClassFilter,
     supportFullListOcrFallback: devState.supportFullListOcrFallback,
     apRecoveryConfirmWaitMs: devState.apRecoveryConfirmWaitMs,
@@ -197,6 +198,9 @@ export async function invokeSettingsMock<T>(cmd: string, args: InvokeArgs): Prom
       return recognitionSettings() as T;
     case "set_verify_skill_activation":
       devState.verifySkillActivation = Boolean(args.value);
+      return recognitionSettings() as T;
+    case "set_skip_team_verification":
+      devState.skipTeamVerification = Boolean(args.value);
       return recognitionSettings() as T;
     case "set_enable_extra_class_filter":
       devState.enableExtraClassFilter = Boolean(args.value);

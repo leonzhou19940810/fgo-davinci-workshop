@@ -285,6 +285,34 @@
   filter: none;
 }
 
+.battle-page .battle-recovery-actions {
+  width: min(100%, 27rem);
+  margin-inline-start: auto;
+}
+
+.battle-page .battle-recovery-quick-action {
+  width: min(100%, 18em);
+  min-height: var(--space-5);
+  height: auto;
+  white-space: normal;
+}
+
+.battle-page .battle-recovery-order {
+  margin-top: 0.75rem;
+}
+
+.battle-page .battle-recovery-order-control {
+  width: 100%;
+  height: auto;
+  min-height: 2rem;
+  white-space: normal;
+}
+
+.battle-page .battle-recovery-order-hint {
+  margin-top: 0.35rem;
+  color: var(--gray-11);
+}
+
 .battle-page .battle-recovery-card > .rt-Text {
   font-size: 11px;
   font-weight: 700;
@@ -326,7 +354,7 @@
   min-width: 0;
   height: 19.5px;
   padding: 0 0 3px;
-  color: var(--gray-6);
+  color: var(--gray-11);
   font-size: 10px;
   line-height: 15px;
   font-weight: 700;
@@ -399,6 +427,11 @@
 }
 
 @media (max-width: 600px) {
+  .battle-page .battle-recovery-actions {
+    flex-direction: column;
+    align-items: flex-end;
+  }
+
   .battle-page .battle-repeat-cards {
     grid-template-columns: 1fr;
     gap: 12px;

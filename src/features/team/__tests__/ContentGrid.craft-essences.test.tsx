@@ -1,6 +1,7 @@
 import { describe,expect,it,vi } from "vitest";
 
-import { fireEvent,screen,waitFor,within } from "@testing-library/react";
+import { act,fireEvent,screen,waitFor,within } from "@testing-library/react";
+import { Theme } from "@radix-ui/themes";
 
 import userEvent from "@testing-library/user-event";
 
@@ -32,7 +33,16 @@ import { MASH } from "./helpers/ContentGridFixtures";
 
 import { ALTRIA_CASTER } from "./helpers/ContentGridFixtures";
 
+const multiLabel = "多选礼装（最多 10 张）";
+const supportHint = "勾选「多选礼装」可一次连选多张备选（命中任意一张即匹配）；单选后也可点击礼装或悬停 + 追加";
+const grandHint = "勾选「多选礼装」可一次连选多张备选（命中任意一张即匹配，1/3 号位自动互换）；单选后也可点击礼装或悬停 + 追加";
 
+function expectSingleOnly(dialog: HTMLElement) {
+  const picker = within(dialog);
+  expect(picker.queryByRole("checkbox", { name: /多选礼装/ })).toBeNull();
+  expect(picker.queryByText(/命中任意一张即匹配/)).toBeNull();
+  expect(picker.queryByRole("button", { name: "确认选择" })).toBeNull();
+}
 
 vi.mock("../useCraftEssencePickerData", () => ({
   useCraftEssencePickerData: vi.fn((catalog: CraftEssence[], grandBondOnly: boolean, servantId: number | null) => ({
@@ -69,14 +79,15 @@ describe("ContentGrid", () => {
   });
 
 
-  it("opens the CE picker dialog when an empty CE plate is clicked", async () => {
+  it("explains alternatives on the empty support plate and still commits a single click", async () => {
     const user = userEvent.setup();
+    const onSlotsChange = vi.fn();
     renderWithTheme(
       <ContentGrid
         servants={SERVANTS}
         craftEssences={CES}
         slots={buildSlots()}
-        onSlotsChange={vi.fn()}
+        onSlotsChange={onSlotsChange}
         activeProject={PROJECT}
         onUpdateActiveProject={vi.fn()}
       />
@@ -89,10 +100,108 @@ describe("ContentGrid", () => {
     await user.click(placeholder);
 
     const dialog = await screen.findByRole("dialog");
-    expect(dialog).toBeInTheDocument();
-    expect(within(dialog).getByText("选择礼装")).toBeInTheDocument();
+    expect(within(dialog).getByRole("checkbox", { name: multiLabel })).not.toBeChecked();
+    expect(within(dialog).getByText(supportHint)).toBeVisible();
+    await user.click(within(dialog).getByRole("option", { name: "#1 Kaleidoscope" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(onSlotsChange).toHaveBeenCalledTimes(1);
+    expect(onSlotsChange.mock.calls[0][0][2]).toMatchObject({
+      craftEssence: CES[0], craftEssences: [CES[0]], craftEssenceMultiSelect: false,
+    });
   });
 
+  it.each(["light", "dark"] as const)("selects support alternatives after clearing the plate in %s mode", async appearance => {
+    const user = userEvent.setup();
+    const onSlotsChange = vi.fn();
+    const slots = buildSlots();
+    slots[2] = { ...slots[2], craftEssence: CES[0], craftEssences: CES, craftEssenceMultiSelect: true };
+    const grid = (items: SlotItem[]) => (
+      <ContentGrid servants={SERVANTS} craftEssences={CES} slots={items}
+        onSlotsChange={onSlotsChange} activeProject={PROJECT} onUpdateActiveProject={vi.fn()} />
+    );
+    const { rerender } = renderWithTheme(grid(slots), {
+      wrapper: ({ children }) => <Theme appearance={appearance}>{children}</Theme>,
+    });
+    await user.click(screen.getByLabelText("清除全部礼装"));
+    await user.click(screen.getByRole("button", { name: "删除全部" }));
+    rerender(grid(onSlotsChange.mock.calls[0][0]));
+    onSlotsChange.mockClear();
+    await user.click(screen.getByLabelText("选择礼装"));
+    const picker = within(screen.getByRole("dialog", { name: "选择礼装" }));
+    expect(picker.getByText(supportHint)).toBeVisible();
+    await user.click(picker.getByRole("checkbox", { name: multiLabel }));
+    expect(picker.getByText("点击列表可连选多张备选礼装（命中任意一张即匹配），选完点下方确认")).toBeVisible();
+    expect(picker.getByRole("listbox")).toHaveAttribute("aria-multiselectable", "true");
+    const confirm = picker.getByRole("button", { name: "确认选择" });
+    expect(confirm).toBeDisabled();
+    const [first, second] = picker.getAllByRole("option");
+    expect(first).toHaveAttribute("aria-selected", "false");
+    await user.click(second);
+    expect(second).toHaveAttribute("aria-selected", "true");
+    expect(second.querySelector("svg")).toBeVisible();
+    await user.keyboard("{Enter}");
+    expect(second).toHaveAttribute("aria-selected", "false");
+    expect(confirm).toBeDisabled();
+    await user.keyboard("{Enter}");
+    await user.click(first);
+    expect(picker.getByText("已选 2/10 张")).toBeVisible();
+    expect(onSlotsChange).not.toHaveBeenCalled();
+    await user.click(confirm);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(onSlotsChange).toHaveBeenCalledTimes(1);
+    expect(onSlotsChange.mock.calls[0][0][2]).toMatchObject({
+      craftEssence: CES[1], craftEssences: [CES[1], CES[0]], craftEssenceMultiSelect: true,
+    });
+  });
+
+  it.each([1, 3])("saves alternatives in cleared Grand support position %i without changing other positions", async position => {
+    const user = userEvent.setup();
+    const onUpdateActiveProject = vi.fn();
+    const onSlotsChange = vi.fn();
+    const grid = (project: Project) => <ContentGrid servants={SERVANTS} craftEssences={CES}
+      slots={buildSlots()} onSlotsChange={onSlotsChange} activeProject={project}
+      onUpdateActiveProject={onUpdateActiveProject} />;
+    const { rerender } = renderWithTheme(grid({
+      ...PROJECT, supportGrandMode: true, supportGrandCraftEssenceIds: [1, 2, 1],
+      supportGrandCraftEssenceIdLists: [[1], [2], [1]],
+    }));
+    await user.click(screen.getByLabelText(`清除冠位礼装 ${position}`));
+    rerender(grid(onUpdateActiveProject.mock.calls[0][0]));
+    onUpdateActiveProject.mockClear();
+    await user.click(screen.getByLabelText(`选择冠位礼装 ${position}`));
+    const picker = within(screen.getByRole("dialog", { name: "选择礼装" }));
+    expect(picker.getByText(grandHint)).toBeVisible();
+    const toggle = picker.getByRole("checkbox", { name: multiLabel });
+    expect(toggle).not.toBeChecked();
+    await user.click(toggle);
+    expect(picker.getByText("点击列表可连选多张备选礼装（命中任意一张即匹配，1/3 号位自动互换），选完点下方确认")).toBeVisible();
+    await user.click(picker.getByText("Black Grail"));
+    await user.click(picker.getByText("Kaleidoscope"));
+    expect(onUpdateActiveProject).not.toHaveBeenCalled();
+    await user.click(picker.getByRole("button", { name: "确认选择" }));
+    expect(onSlotsChange).not.toHaveBeenCalled();
+    expect(onUpdateActiveProject).toHaveBeenCalledTimes(1);
+    expect(onUpdateActiveProject.mock.calls[0][0]).toMatchObject({
+      supportGrandCraftEssenceIds: position === 1 ? [2, 2, 1] : [1, 2, 2],
+      supportGrandCraftEssenceIdLists: position === 1 ? [[2, 1], [2], [1]] : [[1], [2], [2, 1]],
+    });
+  });
+
+  it.each([true, false])("keeps all owned CE positions single-select (Grand=%s)", async grand => {
+    const user = userEvent.setup();
+    const slots = buildSlots();
+    slots[0] = { ...slots[0], servant: MASH };
+    const { container } = renderWithTheme(<ContentGrid servants={SERVANTS} craftEssences={CES}
+      slots={slots} onSlotsChange={vi.fn()} onUpdateActiveProject={vi.fn()}
+      activeProject={{ ...PROJECT, slots: PROJECT.slots.map((slot, i) =>
+        i === 0 ? { ...slot, servantId: MASH.id, ownedGrandMode: grand } : slot) }} />);
+    const owned = within(container.querySelector<HTMLElement>(".slot-card")!);
+    for (const label of grand ? ["选择普通礼装", "选择羁绊礼装", "选择冠位礼装"] : ["选择礼装"]) {
+      await user.click(owned.getByLabelText(label));
+      expectSingleOnly(screen.getByRole("dialog", { name: "选择礼装" }));
+      await user.keyboard("{Escape}");
+    }
+  });
 
   it("falls back to the CE name in the scrim when the card art is missing", () => {
     // The setup mock returns null for `get_craft_essence_card_path`,
@@ -187,7 +296,7 @@ describe("ContentGrid", () => {
   });
 
 
-  it("adds another support CE from the external plus button without a multi-select toggle", async () => {
+  it("keeps single-click append as the default on the external plus button", async () => {
     const user = userEvent.setup();
     const onSlotsChange = vi.fn();
     const slots = buildSlots();
@@ -205,7 +314,8 @@ describe("ContentGrid", () => {
 
     await user.click(screen.getByLabelText("新增礼装"));
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).queryByText("多选礼装")).not.toBeInTheDocument();
+    expect(within(dialog).getByRole("checkbox", { name: multiLabel })).not.toBeChecked();
+    expect(within(dialog).getByText(supportHint)).toBeVisible();
     expect(
       within(dialog).getByRole("option", { name: "#1 Kaleidoscope" })
     ).toBeDisabled();
@@ -220,6 +330,371 @@ describe("ContentGrid", () => {
     });
   });
 
+
+  it.each(["plus", "manager"])("counts existing support CEs and caps additions at ten via %s", async entry => {
+    const user = userEvent.setup();
+    const catalog = Array.from({ length: 11 }, (_, index) => ({
+      ...CES[0], id: index + 1, name: `CE ${index + 1}`,
+    }));
+    const existing = catalog.slice(0, entry === "plus" ? 8 : 9);
+    const slots = buildSlots();
+    slots[2] = { ...slots[2], craftEssence: existing[0], craftEssences: existing, craftEssenceMultiSelect: true };
+    const onSlotsChange = vi.fn();
+    renderWithTheme(<ContentGrid servants={SERVANTS} craftEssences={catalog} slots={slots}
+      onSlotsChange={onSlotsChange} activeProject={PROJECT} onUpdateActiveProject={vi.fn()} />);
+    if (entry === "plus") {
+      await user.click(screen.getByLabelText("新增礼装"));
+    } else {
+      await user.click(screen.getByLabelText("礼装：CE 1等 9 张"));
+      await user.click(screen.getByRole("button", { name: "添加礼装" }));
+    }
+    const picker = within(screen.getByRole("dialog", { name: "选择礼装" }));
+    await user.click(picker.getByRole("checkbox", { name: multiLabel }));
+    expect(picker.getByText(`已选 ${existing.length}/10 张`)).toBeVisible();
+    expect(picker.getByRole("button", { name: "确认选择" })).toBeDisabled();
+    const option = (id: number) => picker.getByRole("option", { name: `#${id} CE ${id}` });
+    expect(option(1)).toBeDisabled();
+    if (entry === "plus") await user.click(option(9));
+    await user.click(option(10));
+    expect(picker.getByText("已选 10/10 张")).toBeVisible();
+    expect(option(11)).toBeDisabled();
+    expect(option(10)).toBeEnabled();
+    const search = picker.getByRole("textbox");
+    await user.type(search, "CE 11{Enter}");
+    expect(option(11)).toHaveAttribute("aria-selected", "false");
+    await user.clear(search);
+    await user.click(option(10));
+    expect(option(11)).toBeEnabled();
+    await user.click(option(11));
+    expect(onSlotsChange).not.toHaveBeenCalled();
+    await user.click(picker.getByRole("button", { name: "确认选择" }));
+    expect(screen.queryByRole("dialog", { name: "选择礼装" })).toBeNull();
+    expect(onSlotsChange).toHaveBeenCalledTimes(1);
+    expect(onSlotsChange.mock.calls[0][0][2]).toMatchObject({
+      craftEssence: catalog[0], craftEssences: [...catalog.slice(0, 9), catalog[10]], craftEssenceMultiSelect: true,
+    });
+  });
+
+  it("appends Grand support alternatives across searches with Enter and preserves the first CE", async () => {
+    const user = userEvent.setup();
+    const onUpdateActiveProject = vi.fn();
+    renderWithTheme(<ContentGrid servants={SERVANTS} slots={buildSlots()} onSlotsChange={vi.fn()}
+      craftEssences={[...CES, { ...CES[0], id: 3, name: "Third" }]}
+      activeProject={{ ...PROJECT, supportGrandMode: true, supportGrandCraftEssenceIds: [null, 2, 1] }}
+      onUpdateActiveProject={onUpdateActiveProject} />);
+    await user.click(screen.getByLabelText("新增冠位礼装 3"));
+    const picker = within(screen.getByRole("dialog", { name: "选择礼装" }));
+    expect(picker.getByText(grandHint)).toBeVisible();
+    await user.click(picker.getByRole("checkbox", { name: multiLabel }));
+    const search = picker.getByRole("textbox");
+    await user.click(search);
+    await user.keyboard("{Enter}");
+    expect(picker.getByText("已选 1/10 张")).toBeVisible();
+    await user.keyboard("{ArrowDown}{Enter}");
+    expect(picker.getByText("已选 2/10 张")).toBeVisible();
+    await user.keyboard("{Enter}");
+    expect(picker.getByText("已选 1/10 张")).toBeVisible();
+    await user.keyboard("{Enter}Third{Enter}");
+    expect(picker.getByText("已选 3/10 张")).toBeVisible();
+    expect(onUpdateActiveProject).not.toHaveBeenCalled();
+    await user.click(picker.getByRole("button", { name: "确认选择" }));
+    expect(onUpdateActiveProject).toHaveBeenCalledTimes(1);
+    expect(onUpdateActiveProject.mock.calls[0][0]).toMatchObject({
+      supportGrandCraftEssenceIds: [null, 2, 1],
+      supportGrandCraftEssenceIdLists: [[], [2], [1, 2, 3]],
+    });
+  });
+
+  it("drops unsaved alternatives on cancel, Escape and switching back to single selection", async () => {
+    const user = userEvent.setup();
+    const onSlotsChange = vi.fn();
+    renderWithTheme(<ContentGrid servants={SERVANTS} slots={buildSlots()} craftEssences={CES}
+      onSlotsChange={onSlotsChange} activeProject={PROJECT} onUpdateActiveProject={vi.fn()} />);
+    for (const close of ["cancel", "escape", "uncheck"]) {
+      await user.click(screen.getByLabelText("选择礼装"));
+      const toggle = screen.getByRole("checkbox", { name: multiLabel });
+      expect(toggle).not.toBeChecked();
+      await user.click(toggle);
+      expect(screen.getByText("已选 0/10 张")).toBeVisible();
+      await user.click(screen.getByText("Black Grail"));
+      expect(onSlotsChange).not.toHaveBeenCalled();
+      if (close === "cancel") await user.click(screen.getByRole("button", { name: "取消" }));
+      if (close === "escape") await user.keyboard("{Escape}");
+      if (close === "uncheck") {
+        await user.click(toggle);
+        expect(screen.getByText(supportHint)).toBeVisible();
+        expect(screen.queryByRole("button", { name: "确认选择" })).toBeNull();
+        await user.click(toggle);
+        expect(screen.getByText("已选 0/10 张")).toBeVisible();
+        await user.click(toggle);
+        await user.click(screen.getByText("Kaleidoscope"));
+      }
+      expect(screen.queryByRole("dialog")).toBeNull();
+    }
+    expect(onSlotsChange).toHaveBeenCalledTimes(1);
+    expect(onSlotsChange.mock.calls[0][0][2].craftEssences).toEqual([CES[0]]);
+  });
+
+  describe("pending support CE changes", () => {
+    function setup(grand: boolean, initial: Partial<Project> = {}) {
+      const user = userEvent.setup();
+      let finish!: () => void;
+      const first = new Promise<void>(resolve => { finish = resolve; });
+      const save = vi.fn().mockReturnValueOnce(first);
+      const slots = buildSlots();
+      const project: Project = { ...PROJECT, supportGrandMode: grand, ...initial };
+      const grid = (activeProject: Project) => <ContentGrid servants={SERVANTS} slots={slots}
+        craftEssences={[...CES, { ...CES[0], id: 3, name: "Third" }]} activeProject={activeProject}
+        onSlotsChange={grand ? vi.fn() : save} onUpdateActiveProject={grand ? save : vi.fn()} />;
+      const { rerender } = renderWithTheme(grid(project));
+      return {
+        user, save, finish: () => act(async () => { finish(); await first; }),
+        switchProject: () => rerender(grid({ ...project, id: "other" })),
+      };
+    }
+
+    describe.each([false, true])("raw support IDs (grand=%s)", grand => {
+      const plate = grand ? "冠位礼装 3" : "礼装";
+      function withIds(ids: number[]) {
+        const initial: Partial<Project> = grand ? {
+          supportGrandCraftEssenceIds: [null, null, ids[0]],
+          supportGrandCraftEssenceIdLists: [[], [], ids],
+        } : {
+          slots: PROJECT.slots.map(slot => slot.type === "support" ? {
+            ...slot, craftEssenceId: ids[0], craftEssenceIds: ids, craftEssenceMultiSelect: true,
+          } : slot),
+        };
+        const grid = setup(grand, initial);
+        const savedIds = (index: number) => {
+          const saved = grid.save.mock.calls[index][0];
+          return grand ? saved.supportGrandCraftEssenceIdLists[2] : saved[2].craftEssenceIds;
+        };
+        return { ...grid, savedIds };
+      }
+
+      it("queues removals by ID and retains an unlisted alternative", async () => {
+        const { user, save, savedIds, finish } = withIds([1, 2262, 2, 3]);
+        await user.click(screen.getByLabelText(`${plate}：Kaleidoscope等 4 张`));
+        expect(screen.getByText("#2262")).toBeVisible();
+        await user.click(screen.getByLabelText("删除礼装 Kaleidoscope"));
+        await user.click(screen.getByLabelText("删除礼装 Black Grail"));
+        expect(save).toHaveBeenCalledTimes(1);
+        expect(savedIds(0)).toEqual([2262, 2, 3]);
+        await finish();
+        await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+        expect(savedIds(1)).toEqual([2262, 3]);
+      });
+
+      it("replaces only the requested ID and allows clearing the whole list", async () => {
+        const { user, save, savedIds, finish } = withIds([1, 2262]);
+        await user.click(screen.getByLabelText(`${plate}：Kaleidoscope等 2 张`));
+        await user.click(screen.getByLabelText("更改礼装 Kaleidoscope"));
+        await user.click(screen.getByText("Black Grail"));
+        expect(savedIds(0)).toEqual([2, 2262]);
+        await user.click(screen.getByRole("button", { name: "完成" }));
+        await user.click(screen.getByLabelText(grand ? "清除冠位礼装 3" : "清除全部礼装"));
+        await user.click(screen.getByRole("button", { name: "删除全部" }));
+        await finish();
+        await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+        expect(savedIds(1)).toEqual([]);
+        const last = save.mock.calls[1][0];
+        expect(grand ? last.supportGrandCraftEssenceIds[2] : last[2].craftEssence).toBeNull();
+      });
+
+      it("includes unlisted IDs in the picker limit and disabled options", async () => {
+        const ids = [1, 2262, 11, 12, 13, 14, 15, 16, 17];
+        const { user, savedIds, finish } = withIds(ids);
+        await user.click(screen.getByLabelText(`新增${plate}`));
+        await user.click(screen.getByRole("checkbox", { name: multiLabel }));
+        expect(screen.getByText("已选 9/10 张")).toBeVisible();
+        expect(screen.getByRole("option", { name: "#1 Kaleidoscope" })).toBeDisabled();
+        await user.click(screen.getByText("Black Grail"));
+        expect(screen.getByText("已选 10/10 张")).toBeVisible();
+        expect(screen.getByRole("option", { name: "#3 Third" })).toBeDisabled();
+        await user.click(screen.getByRole("button", { name: "确认选择" }));
+        await finish();
+        expect(savedIds(0)).toEqual([...ids, 2]);
+      });
+    });
+
+    it.each(["选择礼装", "选择冠位礼装 1", "选择冠位礼装 3"])("queues confirmation before the MLB save returns via %s", async entry => {
+      const { user, save, finish } = setup(entry !== "选择礼装");
+      await user.click(screen.getByLabelText(entry));
+      await user.click(screen.getByRole("checkbox", { name: "满破礼装" }));
+      await user.click(screen.getByRole("checkbox", { name: multiLabel }));
+      await user.click(screen.getByText("Black Grail"));
+      await user.click(screen.getByText("Kaleidoscope"));
+      await user.click(screen.getByRole("button", { name: "确认选择" }));
+      expect(save).toHaveBeenCalledTimes(1);
+      await finish();
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+      const saved = save.mock.calls[1][0];
+      if (entry === "选择礼装") {
+        expect(saved[2]).toMatchObject({ craftEssences: [CES[1], CES[0]], craftEssenceMlbRequired: false });
+      } else {
+        const index = entry === "选择冠位礼装 1" ? 0 : 2;
+        expect(saved.supportGrandCraftEssenceIdLists[index]).toEqual([2, 1]);
+        expect(saved.supportGrandCraftEssenceMlbRequired[index]).toBe(false);
+      }
+    });
+
+    it("merges grand positions without waiting for a props refresh", async () => {
+      const { user, save, finish } = setup(true);
+      await user.click(screen.getByLabelText("选择冠位礼装 1"));
+      await user.click(screen.getByRole("checkbox", { name: multiLabel }));
+      await user.click(screen.getByRole("checkbox", { name: "满破礼装" }));
+      await user.click(screen.getByText("Kaleidoscope"));
+      await user.click(screen.getByText("Black Grail"));
+      await user.click(screen.getByRole("button", { name: "确认选择" }));
+      await user.click(screen.getByLabelText("选择冠位礼装 3"));
+      await user.click(screen.getByRole("checkbox", { name: multiLabel }));
+      await user.click(screen.getByText("Third"));
+      await user.click(screen.getByRole("button", { name: "确认选择" }));
+      expect(save).toHaveBeenCalledTimes(1);
+      await finish();
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+      expect(save.mock.calls[1][0]).toMatchObject({
+        supportGrandCraftEssenceIds: [1, null, 3],
+        supportGrandCraftEssenceIdLists: [[1, 2], [], [3]],
+        supportGrandCraftEssenceMlbRequired: [false, true, true],
+      });
+    });
+
+    it("discards an open draft on project change and accepts edits independently", async () => {
+      const { user, save, finish, switchProject } = setup(true);
+      await user.click(screen.getByLabelText("选择冠位礼装 1"));
+      await user.click(screen.getByRole("checkbox", { name: "满破礼装" }));
+      await user.click(screen.getByRole("checkbox", { name: multiLabel }));
+      await user.click(screen.getByText("Black Grail"));
+      switchProject();
+      expect(screen.queryByRole("dialog")).toBeNull();
+      await user.click(screen.getByLabelText("选择冠位礼装 3"));
+      await user.click(screen.getByText("Third"));
+      await finish();
+      expect(save).toHaveBeenCalledTimes(2);
+      expect(save.mock.calls[1][0]).toMatchObject({
+        id: "other", supportGrandCraftEssenceIdLists: [[], [], [3]],
+        supportGrandCraftEssenceMlbRequired: [true, true, true],
+      });
+    });
+
+    it("appends to the latest list when the same slot is edited twice before refresh", async () => {
+      const { user, save, finish } = setup(true, { supportGrandCraftEssenceIds: [1, null, null] });
+      for (const name of ["Black Grail", "Third"]) {
+        await user.click(screen.getByLabelText("新增冠位礼装 1"));
+        await user.click(screen.getByRole("checkbox", { name: multiLabel }));
+        await user.click(screen.getByText(name));
+        await user.click(screen.getByRole("button", { name: "确认选择" }));
+      }
+      expect(save).toHaveBeenCalledTimes(1);
+      await finish();
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+      expect(save.mock.calls[1][0].supportGrandCraftEssenceIdLists).toEqual([[1, 2, 3], [], []]);
+    });
+  });
+
+  describe.each([
+    { entry: "选择礼装", grandPosition: null, initialMlb: true },
+    { entry: "选择冠位礼装 1", grandPosition: 1, initialMlb: true },
+    { entry: "新增冠位礼装 3", grandPosition: 3, initialMlb: false },
+  ])("MLB draft via $entry", ({ entry, grandPosition, initialMlb }) => {
+    const grand = grandPosition !== null;
+    const expectedGrandMlb = grandPosition === 1 ? [false, false, false] : [true, false, true];
+
+    function setup() {
+      const user = userEvent.setup();
+      const onSlotsChange = vi.fn();
+      const onUpdateActiveProject = vi.fn();
+      const project: Project = {
+        ...PROJECT,
+        supportGrandMode: grand,
+        supportGrandCraftEssenceIds: [null, 2, 3],
+        supportGrandCraftEssenceIdLists: [[], [2], [3]],
+        supportGrandCraftEssenceMlbRequired: [true, false, false],
+      };
+      renderWithTheme(<ContentGrid servants={SERVANTS} slots={buildSlots()} activeProject={project}
+        craftEssences={[...CES, { ...CES[0], id: 3, name: "Third" }]}
+        onSlotsChange={onSlotsChange} onUpdateActiveProject={onUpdateActiveProject} />);
+      const open = async () => {
+        await user.click(screen.getByLabelText(entry));
+        const picker = within(screen.getByRole("dialog", { name: "选择礼装" }));
+        const mlb = picker.getByRole("checkbox", { name: "满破礼装" });
+        expect(mlb).toHaveAttribute("aria-checked", String(initialMlb));
+        return { picker, mlb, toggle: picker.getByRole("checkbox", { name: multiLabel }) };
+      };
+      const editBatch = async () => {
+        const { picker, mlb, toggle } = await open();
+        await user.click(toggle);
+        expect(mlb).toHaveAttribute("aria-checked", String(initialMlb));
+        await user.click(picker.getByText("Black Grail"));
+        await user.click(mlb);
+        expect(onSlotsChange).not.toHaveBeenCalled();
+        expect(onUpdateActiveProject).not.toHaveBeenCalled();
+        expect(mlb).toHaveAttribute("aria-checked", String(!initialMlb));
+        return { picker, mlb, toggle };
+      };
+      return { user, open, editBatch, onSlotsChange, onUpdateActiveProject };
+    }
+
+    it.each(["cancel", "Escape", "uncheck"])("discards the MLB change without saving on %s", async exit => {
+      const { user, open, editBatch, onSlotsChange, onUpdateActiveProject } = setup();
+      const { picker, mlb, toggle } = await editBatch();
+      if (exit === "uncheck") {
+        await user.click(toggle);
+        expect(mlb).toHaveAttribute("aria-checked", String(initialMlb));
+        await user.click(toggle);
+        expect(mlb).toHaveAttribute("aria-checked", String(initialMlb));
+        expect(picker.getByRole("button", { name: "确认选择" })).toBeDisabled();
+      } else {
+        if (exit === "cancel") await user.click(picker.getByRole("button", { name: "取消" }));
+        else await user.keyboard("{Escape}");
+        expect(screen.queryByRole("dialog")).toBeNull();
+        expect((await open()).toggle).not.toBeChecked();
+      }
+      expect(onSlotsChange).not.toHaveBeenCalled();
+      expect(onUpdateActiveProject).not.toHaveBeenCalled();
+    });
+
+    it("submits one combined CE and MLB update even when saving is delayed", async () => {
+      const { user, editBatch, onSlotsChange, onUpdateActiveProject } = setup();
+      let finishSave!: () => void;
+      const pendingSave = new Promise<void>(resolve => { finishSave = resolve; });
+      const save = grand ? onUpdateActiveProject : onSlotsChange;
+      save.mockReturnValue(pendingSave);
+      const { picker } = await editBatch();
+      await user.click(picker.getByText("Kaleidoscope"));
+      await user.click(picker.getByRole("button", { name: "确认选择" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(save).toHaveBeenCalledTimes(1);
+      if (grand) {
+        expect(onUpdateActiveProject.mock.calls[0][0]).toMatchObject({
+          supportGrandCraftEssenceIds: grandPosition === 1 ? [2, 2, 3] : [null, 2, 3],
+          supportGrandCraftEssenceIdLists: grandPosition === 1 ? [[2, 1], [2], [3]] : [[], [2], [3, 2, 1]],
+          supportGrandCraftEssenceMlbRequired: expectedGrandMlb,
+        });
+      } else {
+        expect(onSlotsChange.mock.calls[0][0][2]).toMatchObject({
+          craftEssence: CES[1], craftEssences: [CES[1], CES[0]],
+          craftEssenceMultiSelect: true, craftEssenceMlbRequired: false,
+        });
+      }
+      finishSave();
+      await pendingSave;
+      expect(onSlotsChange).toHaveBeenCalledTimes(grand ? 0 : 1);
+      expect(onUpdateActiveProject).toHaveBeenCalledTimes(grand ? 1 : 0);
+    });
+
+    it("still saves MLB immediately in single-select mode", async () => {
+      const { user, open, onSlotsChange, onUpdateActiveProject } = setup();
+      const { mlb } = await open();
+      await user.click(mlb);
+      if (grand) {
+        expect(onUpdateActiveProject.mock.calls[0][0].supportGrandCraftEssenceMlbRequired).toEqual(expectedGrandMlb);
+      } else {
+        expect(onSlotsChange.mock.calls[0][0][2].craftEssenceMlbRequired).toBe(false);
+      }
+    });
+  });
 
   it("opens the management page from a configured CE and supports delete and replace", async () => {
     const user = userEvent.setup();
@@ -262,6 +737,7 @@ describe("ContentGrid", () => {
       within(manageDialog).getByRole("button", { name: "更改礼装 Black Grail" })
     );
     const picker = await screen.findByRole("dialog", { name: "选择礼装" });
+    expectSingleOnly(picker);
     await user.click(within(picker).getByText("Imaginary Element"));
     const replaceCall = onSlotsChange.mock.calls[onSlotsChange.mock.calls.length - 1];
     const replaced = replaceCall[0] as SlotItem[];
@@ -398,7 +874,7 @@ describe("ContentGrid", () => {
     await user.click(ce);
     const manageDialog = await screen.findByRole("dialog", { name: "管理礼装" });
     await user.click(within(manageDialog).getByRole("button", { name: "更改礼装 Kaleidoscope" }));
-    expect(await screen.findByRole("dialog", { name: "选择礼装" })).toBeVisible();
+    expectSingleOnly(await screen.findByRole("dialog", { name: "选择礼装" }));
   });
 
 
@@ -428,6 +904,7 @@ describe("ContentGrid", () => {
     await user.click(screen.getByLabelText("选择冠位礼装 2"));
     expect(useCraftEssencePickerData).toHaveBeenCalledWith(CES, true, ALTRIA_CASTER.id);
     const dialog = await screen.findByRole("dialog");
+    expectSingleOnly(dialog);
     expect(within(dialog).getAllByRole("option")).toHaveLength(1);
     await user.click(within(dialog).getByText("Black Grail"));
     expect(onUpdateActiveProject).toHaveBeenCalledWith(
@@ -437,9 +914,10 @@ describe("ContentGrid", () => {
     );
 
     await user.click(screen.getByRole("button", { name: "清除冠位礼装 1" }));
-    expect(onUpdateActiveProject).toHaveBeenCalledWith(
+    expect(onUpdateActiveProject).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        supportGrandCraftEssenceIds: [null, null, 2],
+        supportGrandCraftEssenceIds: [null, 2, 2],
+        supportGrandCraftEssenceIdLists: [[], [2], [2]],
       })
     );
   });
@@ -586,7 +1064,7 @@ describe("ContentGrid", () => {
     await user.click(npButton);
     await user.click(await screen.findByRole("radio", { name: "4" }));
     await user.click(screen.getByRole("button", { name: "取消等级选择" }));
-    expect(npButton).toHaveTextContent("3");
+    expect(npButton).toHaveTextContent(/^≥ 3$/);
 
     const skillButton = screen.getByRole("button", { name: "持有技能 1" });
     await user.click(skillButton);

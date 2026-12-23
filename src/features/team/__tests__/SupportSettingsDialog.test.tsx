@@ -1,9 +1,10 @@
 import { useState } from "react";
-import { screen } from "@testing-library/react";
+import { Theme } from "@radix-ui/themes";
+import { screen, type RenderOptions } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { renderWithTheme } from "../../../test/renderWithTheme";
-import { SupportSettingsDialog } from "../SupportSettingsDialog";
+import { SupportRequirementSummary, SupportSettingsDialog } from "../SupportSettingsDialog";
 import type { Project } from "../../../types/project";
 
 const PROJECT: Project = {
@@ -19,7 +20,7 @@ const PROJECT: Project = {
   supportAppendSkillLevelMins: [null, 10, null, null, null],
 };
 
-function mount(project = PROJECT) {
+function mount(project = PROJECT, options?: RenderOptions) {
   const onConfirm = vi.fn();
   const onCraftEssenceOpen = vi.fn();
   function Harness() {
@@ -31,11 +32,36 @@ function mount(project = PROJECT) {
         onCraftEssenceOpen={onCraftEssenceOpen} onOpenChange={setOpen} onConfirm={onConfirm} />}
     </>;
   }
-  renderWithTheme(<Harness />);
+  renderWithTheme(<Harness />, options);
   return { onConfirm, onCraftEssenceOpen, user: userEvent.setup() };
 }
 
 describe("SupportSettingsDialog", () => {
+  describe.each(["light", "dark"] as const)("NP filter in %s mode", appearance => {
+    const options: RenderOptions = {
+      wrapper: ({ children }) => <Theme appearance={appearance}>{children}</Theme>,
+    };
+    it.each([
+      [null, "任意", "宝具 -"],
+      [1, "≥ 1", "宝具 ≥1"],
+      [3, "≥ 3", "宝具 ≥3"],
+      [4, "≥ 4", "宝具 ≥4"],
+      [5, "5", "宝具 5"],
+    ] as const)("shows and preserves NP minimum %s", async (level, button, chip) => {
+      renderWithTheme(
+        <SupportRequirementSummary grandMode={false} servantLevel={null} starMapScore={null}
+          grandStarMapScore={null} npLevel={level} skillLevels={[5, null, null]}
+          appendSkillLevels={[null, null, null, null, null]} onOpen={vi.fn()} />,
+        options
+      );
+      expect(screen.getByText(chip)).toBeVisible();
+      const { user, onConfirm } = mount({ ...PROJECT, supportNoblePhantasmLevelMin: level }, options);
+      expect(screen.getByRole("button", { name: "宝具等级" }).textContent).toBe(button);
+      await user.click(screen.getByRole("button", { name: "应用并关闭" }));
+      expect(onConfirm).toHaveBeenCalledWith(expect.objectContaining({ npLevel: level }));
+    });
+  });
+
   it("names unpinned support as any servant", () => {
     mount();
     expect(screen.getByText("从者不限")).toBeVisible();

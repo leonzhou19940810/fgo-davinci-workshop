@@ -270,6 +270,17 @@ pub(crate) fn set_verify_skill_activation(
 }
 
 #[tauri::command]
+pub(crate) fn set_skip_team_verification(
+    app: crate::ProfileApp,
+    state: crate::ProfileState<Mutex<RecognitionSettings>>,
+    value: bool,
+) -> Result<RecognitionSettings, String> {
+    update_recognition_settings(&app, state.inner(), |settings| {
+        settings.skip_team_verification = value;
+    })
+}
+
+#[tauri::command]
 pub(crate) fn set_enable_extra_class_filter(
     app: crate::ProfileApp,
     state: crate::ProfileState<Mutex<RecognitionSettings>>,

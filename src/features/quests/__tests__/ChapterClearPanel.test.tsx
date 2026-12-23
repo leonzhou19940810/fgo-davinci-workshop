@@ -103,7 +103,7 @@ beforeEach(() => {
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === "list_cn_free_chapters") return structuredClone(catalog);
     if (command === "get_cn_scheduler_snapshot") return {
-      tasks: [{ kind: "storyPush", config: { storyUniversalAuto: true, pauseOnSpecialQuests: true } }],
+      tasks: [{ kind: "storyPush", config: { storyUniversalAuto: false, pauseOnSpecialQuests: true } }],
     };
     if (command === "list_cn_main_story_chapters") return structuredClone(mainStory);
     if (command === "get_cn_main_story_plan") return structuredClone(storyPlan);
@@ -1032,6 +1032,33 @@ it("separates the three modes and only permits manual progression for LB7", asyn
   expect(start.startStoryPush).not.toHaveBeenCalled();
 });
 
+it.each(["light", "dark"] as const)("explains the default team flow and warns when it is overridden in %s mode", async appearance => {
+  const user = userEvent.setup();
+  renderWithTheme(<ChapterClearPanel start={starter()} />, {
+    wrapper: ({ children }) => <Theme appearance={appearance}>{children}</Theme>,
+  });
+  await waitFor(() => expect(screen.getByRole("button", { name: /开始主线推进/ })).toBeEnabled());
+  const auto = screen.getByRole("checkbox", { name: "强制主线通用自动打法（忽略队伍流程，自动开技能 + 宝具优先）" });
+  const fallback = "关闭时优先按当前队伍战斗流程出击；未配置指令或超时回合会自动开技能并宝具优先兜底";
+  const quickWarning = "已开启：将忽略当前队伍的 3T 指令，每回合自动开可用技能并宝具优先（快速续推暂停换队会替换默认队伍并沿用此开关）";
+  const warning = "已开启：将忽略默认队伍的 3T 指令，每回合自动开可用技能并宝具优先（特殊关卡自选队伍仍按该队伍流程出击）";
+  expect(auto).not.toBeChecked();
+  expect(screen.getByText(fallback)).toHaveAttribute("data-accent-color", "gray");
+  expect(screen.queryByText(warning)).toBeNull();
+  await user.click(auto);
+  expect(screen.getByText(quickWarning)).toHaveAttribute("data-accent-color", "amber");
+  expect(screen.queryByText(warning)).toBeNull();
+  await user.click(screen.getByRole("combobox", { name: "主线章节" }));
+  await user.click(screen.getByRole("option", { name: "终局特异点" }));
+  expect(screen.queryByText(quickWarning)).toBeNull();
+  expect(screen.getByText(warning)).toBeVisible();
+  expect(screen.getByText(warning)).toHaveAttribute("data-accent-color", "amber");
+  expect(screen.queryByText(fallback)).toBeNull();
+  await user.click(auto);
+  expect(screen.getByText(fallback)).toBeVisible();
+  expect(screen.queryByText(warning)).toBeNull();
+});
+
 it("uses the catalog's special flags, selected start, team and pause overrides only for the chosen story", async () => {
   const user = userEvent.setup(), start = starter();
   const original = vi.mocked(invoke).getMockImplementation()!;
@@ -1044,10 +1071,9 @@ it("uses the catalog's special flags, selected start, team and pause overrides o
   expect(invoke).toHaveBeenCalledWith("get_cn_main_story_plan", { chapterId: 108 });
   expect(screen.getByText("3 节 · 预计总 AP 42 · 高难 2 节")).toBeVisible();
   expect(screen.getByText("请核对魔神柱专队")).toBeVisible();
-  expect(screen.getByText("保留当前队伍与助战筛选，无需手写 3T 指令")).toBeVisible();
-  const auto = screen.getByRole("checkbox", { name: "主线通用自动打法（自动开技能 + 宝具优先）" });
+  const auto = screen.getByRole("checkbox", { name: /主线通用自动打法/ });
   const pause = screen.getByRole("checkbox", { name: "高难 / 特殊战进入前暂停" });
-  expect(auto).toBeChecked();
+  expect(auto).not.toBeChecked();
   expect(pause).toBeChecked();
   await user.click(auto);
   await user.click(pause);
@@ -1064,7 +1090,7 @@ it("uses the catalog's special flags, selected start, team and pause overrides o
   await user.click(screen.getByRole("button", { name: /开始主线推进/ }));
   expect(start.startStoryPush).toHaveBeenCalledExactlyOnceWith({
     chapterId: 108, startFromQuestId: 10802, questTeamOverrides: { 10802: "boss", 10803: "__pause__" },
-    storyUniversalAuto: false, pauseOnSpecialQuests: false,
+    storyUniversalAuto: true, pauseOnSpecialQuests: false,
   });
   expect(await screen.findByText("核对主线进度")).toBeVisible();
   expect(screen.getAllByText("待推进")).toHaveLength(3);
@@ -1077,18 +1103,22 @@ it("reloads the profile defaults and drops the previous chapter draft while moun
   renderWithTheme(<ChapterClearPanel start={starter()} />);
   await user.click(screen.getByRole("combobox", { name: "主线章节" }));
   await user.click(await screen.findByRole("option", { name: "终局特异点" }));
-  expect(screen.getByRole("checkbox", { name: /主线通用自动打法/ })).toBeChecked();
+  expect(screen.getByRole("checkbox", { name: /主线通用自动打法/ })).not.toBeChecked();
   vi.mocked(invoke).mockImplementation(async (cmd, args) => cmd === "get_cn_scheduler_snapshot"
-    ? { tasks: [{ kind: "storyPush", config: { storyUniversalAuto: false, pauseOnSpecialQuests: false } }] }
+    ? { tasks: [{ kind: "storyPush", config: { storyUniversalAuto: true, pauseOnSpecialQuests: false } }] }
     : original(cmd, args));
   await act(async () => listeners.get("profile-changed")?.());
   expect(screen.getByRole("combobox", { name: "主线章节" })).toHaveTextContent("当前地图快速续推");
-  expect(screen.getByRole("checkbox", { name: /主线通用自动打法/ })).not.toBeChecked();
+  expect(screen.getByRole("checkbox", { name: /主线通用自动打法/ })).toBeChecked();
   expect(screen.getByRole("checkbox", { name: "高难 / 特殊战进入前暂停" })).not.toBeChecked();
 });
 
 it("keeps manual commands after editing the team and returning to story push", async () => {
   const user = userEvent.setup(), start = starter();
+  const original = vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => cmd === "get_cn_scheduler_snapshot"
+    ? { tasks: [{ kind: "storyPush", config: { storyUniversalAuto: true, pauseOnSpecialQuests: true } }] }
+    : original(cmd, args));
   function RoundTrip() {
     const [draft, setDraft] = useState<MainStoryPushOptions>();
     const [editing, setEditing] = useState(false);
@@ -1138,7 +1168,7 @@ it("clears the old starting section and overrides when switching to a quick push
   expect(screen.queryByRole("combobox", { name: "起始节次" })).toBeNull();
   await user.click(screen.getByRole("button", { name: /开始主线推进/ }));
   expect(start.startStoryPush).toHaveBeenCalledExactlyOnceWith({
-    chapterId: 0, startFromQuestId: null, questTeamOverrides: {}, storyUniversalAuto: true, pauseOnSpecialQuests: true,
+    chapterId: 0, startFromQuestId: null, questTeamOverrides: {}, storyUniversalAuto: false, pauseOnSpecialQuests: true,
   });
 });
 

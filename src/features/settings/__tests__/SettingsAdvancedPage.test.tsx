@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Theme } from "@radix-ui/themes";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
@@ -21,6 +22,7 @@ const SETTINGS: RecognitionSettings = {
   stopOnBondMaxLevel: false,
   autoCaptureBondLevelUp: false,
   verifySkillActivation: false,
+  skipTeamVerification: false,
   enableExtraClassFilter: true,
   supportFullListOcrFallback: false,
   unknownScreenTimeoutCount: 100,
@@ -36,6 +38,43 @@ function EscapeSettingsHarness() {
 }
 
 describe("SettingsAdvancedPage", () => {
+  it.each(["light", "dark"] as const)("keeps artwork verification on by default and saves both switch values in %s", async (appearance) => {
+    const user = userEvent.setup();
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "get_recognition_settings") return { verifySkillActivation: true };
+      if (command === "set_skip_team_verification") {
+        return { ...SETTINGS, verifySkillActivation: true, skipTeamVerification: args?.value };
+      }
+      return null;
+    });
+    renderWithTheme(<Theme appearance={appearance}><SettingsAdvancedPage active /></Theme>);
+    const skill = screen.getByRole("switch", { name: "技能使用确认" });
+    await waitFor(() => expect(skill).toBeChecked());
+    const toggle = screen.getByRole("switch", { name: "跳过出击前编队核对" });
+    expect(toggle).not.toBeChecked();
+    expect(screen.getByText(/不跳过冠位礼装、特殊剧情编成与道具核对/)).toBeInTheDocument();
+    for (const value of [true, false]) {
+      await user.click(toggle);
+      expect(invoke).toHaveBeenCalledWith("set_skip_team_verification", { value });
+      await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", String(value)));
+      expect(skill).toBeChecked();
+    }
+  });
+
+  it("shows the saved team verification preference after a failed update", async () => {
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_recognition_settings") return { ...SETTINGS, skipTeamVerification: true };
+      throw new Error("写入失败");
+    });
+    renderWithTheme(<SettingsAdvancedPage active />);
+    const toggle = screen.getByRole("switch", { name: "跳过出击前编队核对" });
+    await waitFor(() => expect(toggle).toBeChecked());
+    await userEvent.setup().click(toggle);
+    expect(await screen.findByText(/写入失败/)).toBeInTheDocument();
+    expect(toggle).toBeChecked();
+    expect(toggle).toBeEnabled();
+  });
+
   it("saves the recovery delay while typing and retains it after Escape closes settings", async () => {
     let waitMs = 1000;
     vi.mocked(invoke).mockImplementation(async (command, args) => {

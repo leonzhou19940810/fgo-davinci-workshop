@@ -4,6 +4,7 @@ import {
 } from "@radix-ui/react-icons";
 import {
   AlertDialog,
+  Badge,
   Box,
   Button,
   CheckboxCards,
@@ -43,7 +44,7 @@ import { BattleMaintenanceSettings } from "./BattleMaintenanceSettings";
 import { StormPodPopover } from "./StormPodPopover";
 import { AP_RECOVERY_OPTIONS, EMPTY_AP_RECOVERY_ITEMS, UNLIMITED_AP_RECOVERY_LIMITS } from "./battleRecoveryOptions";
 import type { BattleProjectDraft } from "./battleRunDraft";
-import { projectDraftFromProject } from "./battleRunDraft";
+import { applyDraftToProject, projectDraftFromProject } from "./battleRunDraft";
 import { buildProjectRunConfig } from "./projectRunConfig";
 import { resourceQuantity, useAccountResourceCounts } from "./useAccountResourceCounts";
 
@@ -141,6 +142,21 @@ export function BattlePage({
     if (!running) startingRef.current = false;
   }, [running]);
   const draftRef = useRef<BattleProjectDraft | null>(null);
+  useEffect(() => {
+    if (draftRef.current && draftRef.current.projectId !== activeProjectId) {
+      draftRef.current = null;
+    }
+  }, [activeProjectId]);
+  const handleProjectSelect = useCallback(
+    (id: string) => {
+      if (id !== activeProjectId) {
+        draftRef.current = null;
+        setDraft(null);
+      }
+      onProjectSelect(id);
+    },
+    [activeProjectId, onProjectSelect]
+  );
   // A new attempt or project needs its own read, even when returning to the same team.
   const routeRequest = useMemo(() => (
     server === "CN" && !running && !starting ? { projectId: activeProjectId } : null
@@ -217,7 +233,11 @@ export function BattlePage({
   const updateSelectedProject = useCallback(
     (updater: (project: Project) => Project) => {
       if (!selectedProject || (activityStateRef.current?.projectId === selectedProject.id && activityStateRef.current.busy)) return;
-      const nextProject = updater(selectedProject);
+      const baseProject =
+        draftRef.current?.projectId === selectedProject.id
+          ? applyDraftToProject(selectedProject, draftRef.current)
+          : selectedProject;
+      const nextProject = updater(baseProject);
       const nextDraft = projectDraftFromProject(nextProject);
       draftRef.current = nextDraft;
       setDraft(nextDraft);
@@ -275,12 +295,16 @@ export function BattlePage({
   const handleStart = useCallback(() => {
     if (!selectedProject || controlsBusy || activityBlocked || routeBlocked || savingMaintenance) return;
     if (!validateGrandServants()) return;
-    if (apRecoveryItems.includes("rainbow")) {
+    const latestDraft =
+      draftRef.current?.projectId === selectedProject.id
+        ? draftRef.current
+        : projectDraftFromProject(selectedProject);
+    if (latestDraft.apRecoveryItems.includes("rainbow")) {
       setRainbowConfirmOpen(true);
       return;
     }
     startAutomation();
-  }, [activityBlocked, apRecoveryItems, controlsBusy, routeBlocked, savingMaintenance, selectedProject, startAutomation, validateGrandServants]);
+  }, [activityBlocked, controlsBusy, routeBlocked, savingMaintenance, selectedProject, startAutomation, validateGrandServants]);
 
   const handleStop = useCallback(() => {
     invoke("stop_automation")
@@ -308,7 +332,7 @@ export function BattlePage({
           ...project,
           repeatMission: true,
           repeatMode: "count",
-          repeatCount: repeatCount ?? 1,
+          repeatCount: projectDraftFromProject(project).repeatCount ?? 1,
         }));
         return;
       }
@@ -319,7 +343,7 @@ export function BattlePage({
         repeatCount: null,
       }));
     },
-    [repeatCount, running, selectedProject, updateSelectedProject]
+    [running, selectedProject, updateSelectedProject]
   );
 
   const setRepeatCountValue = useCallback(
@@ -338,9 +362,18 @@ export function BattlePage({
 
   const handleRepeatCountStep = useCallback(
     (delta: number) => {
-      setRepeatCountValue((repeatCount ?? 1) + delta);
+      if (!selectedProject || running) return;
+      updateSelectedProject((project) => {
+        const currentCount = projectDraftFromProject(project).repeatCount ?? 1;
+        return {
+          ...project,
+          repeatMission: true,
+          repeatMode: "count",
+          repeatCount: Math.max(1, Math.floor(currentCount + delta)),
+        };
+      });
     },
-    [repeatCount, setRepeatCountValue]
+    [running, selectedProject, updateSelectedProject]
   );
 
   const handleRepeatCountInput = useCallback(
@@ -359,21 +392,32 @@ export function BattlePage({
       ...project,
       repeatMission: true,
       repeatMode: "count",
-      repeatCount: repeatCount ?? 1,
+      repeatCount: projectDraftFromProject(project).repeatCount ?? 1,
     }));
-  }, [repeatCount, running, selectedProject, updateSelectedProject]);
+  }, [running, selectedProject, updateSelectedProject]);
 
   const setApRecoveryItems = useCallback(
-    (items: BattleApRecoveryItem[]) => {
-      updateSelectedProject((project) => ({
-        ...project,
-        apRecoveryItems: AP_RECOVERY_OPTIONS.map((option) => option.value).filter((value) =>
-          items.includes(value)
-        ),
-        apRecoveryLimits,
-      }));
+    (
+      itemsOrUpdater:
+        | BattleApRecoveryItem[]
+        | ((current: BattleApRecoveryItem[]) => BattleApRecoveryItem[])
+    ) => {
+      updateSelectedProject((project) => {
+        const current = projectDraftFromProject(project);
+        const nextItems =
+          typeof itemsOrUpdater === "function"
+            ? itemsOrUpdater(current.apRecoveryItems)
+            : itemsOrUpdater;
+        return {
+          ...project,
+          apRecoveryItems: AP_RECOVERY_OPTIONS.map((option) => option.value).filter((value) =>
+            nextItems.includes(value)
+          ),
+          apRecoveryLimits: current.apRecoveryLimits,
+        };
+      });
     },
-    [apRecoveryLimits, updateSelectedProject]
+    [updateSelectedProject]
   );
 
   const setApRecoveryLimit = useCallback(
@@ -383,16 +427,19 @@ export function BattlePage({
         limit == null
           ? null
           : Math.min(MAX_AP_RECOVERY_LIMIT, Math.max(1, Math.floor(limit)));
-      updateSelectedProject((project) => ({
-        ...project,
-        apRecoveryItems,
-        apRecoveryLimits: {
-          ...apRecoveryLimits,
-          [item]: normalized,
-        },
-      }));
+      updateSelectedProject((project) => {
+        const current = projectDraftFromProject(project);
+        return {
+          ...project,
+          apRecoveryItems: current.apRecoveryItems,
+          apRecoveryLimits: {
+            ...current.apRecoveryLimits,
+            [item]: normalized,
+          },
+        };
+      });
     },
-    [apRecoveryItems, apRecoveryLimits, running, selectedProject, updateSelectedProject]
+    [running, selectedProject, updateSelectedProject]
   );
 
   const displayedRepeatCount = repeatCount ?? 1;
@@ -413,7 +460,7 @@ export function BattlePage({
           grandClassDefinitions={grandClassDefinitions}
           activeProjectId={activeProjectId}
           disabled={controlsBusy}
-          onProjectSelect={onProjectSelect}
+          onProjectSelect={handleProjectSelect}
           onCreateProject={onCreateProject}
           onRenameProject={onRenameProject}
           onDuplicateProject={onDuplicateProject}
@@ -527,131 +574,177 @@ export function BattlePage({
         </Box>
 
         <Box className="battle-panel">
-          <SectionHeading
-            rail
-            stacked
-            english="AP RECOVERY"
-            accessory={
-              <HelpTooltip
-                ariaLabel="行动力恢复说明"
-                content={AP_RECOVERY_HELP_TEXT}
-              />
-            }
-          >
-            行动力恢复
-          </SectionHeading>
-          <SegmentedControl.Root
-            size="1"
-            aria-label="苹果使用顺序"
-            style={{ width: "100%", height: "auto", minHeight: "2rem", whiteSpace: "normal" }}
-            value={activeDraft?.apRecoveryOrder ?? "largeFirst"}
-            disabled={controlsBusy || !selectedProject}
-            onValueChange={(value) => {
-              if (value === "largeFirst" || value === "smallFirst") {
-                updateSelectedProject(project => ({ ...project, apRecoveryOrder: value }));
-              }
-            }}
-          >
-            <SegmentedControl.Item value="largeFirst">大苹果优先<wbr />（金→银→青铜→赤铜）</SegmentedControl.Item>
-            <SegmentedControl.Item value="smallFirst">小苹果优先<wbr />（赤铜→青铜→银→金）</SegmentedControl.Item>
-          </SegmentedControl.Root>
-          <AccountResourceSnapshot {...resources} />
-          <CheckboxCards.Root
-            value={apRecoveryItems}
-            className="battle-recovery-cards"
-            disabled={controlsBusy || !selectedProject}
-            onValueChange={(items) => setApRecoveryItems(items as BattleApRecoveryItem[])}
-          >
-            {AP_RECOVERY_OPTIONS.map((option) => {
-              const checked = apRecoveryItems.includes(option.value);
-              const limit = apRecoveryLimits[option.value];
-              return (
-                <div
-                  className={`battle-recovery-option ${checked ? "is-selected" : ""} ${checked && limit != null ? "is-limited" : ""
-                    }`}
-                  key={option.value}
+          {(() => {
+            const allAppleItems: BattleApRecoveryItem[] = ["gold", "silver", "bronze", "copper"];
+            const allApplesSelected = allAppleItems.every((item) => apRecoveryItems.includes(item));
+            const toggleAllApples = () => {
+              setApRecoveryItems((current) => {
+                const keepRainbow = current.includes("rainbow");
+                const currentAllSelected = allAppleItems.every((item) => current.includes(item));
+                if (currentAllSelected) {
+                  return keepRainbow ? ["rainbow"] : [];
+                }
+                return keepRainbow ? [...allAppleItems, "rainbow"] : [...allAppleItems];
+              });
+            };
+            return (
+              <>
+                <SectionHeading
+                  rail
+                  stacked
+                  english="AP RECOVERY"
+                  accessory={
+                    <HelpTooltip
+                      ariaLabel="行动力恢复说明"
+                      content={AP_RECOVERY_HELP_TEXT}
+                    />
+                  }
                 >
-                  <CheckboxCards.Item
-                    value={option.value}
-                    className="battle-recovery-card"
-                    aria-label={`${option.label} ${option.recoveryLabel}`}
-                  >
-                    <img src={option.imageSrc} alt="" className="battle-recovery-image" />
-                    <Text size="3" weight="bold">{option.label}</Text>
-                    <Text size="2" weight="bold" className="battle-recovery-amount">
-                      {option.recoveryLabel}
-                    </Text>
-                    <Text size="1" className="battle-recovery-balance" aria-label={`${option.label}余量`}>余量 {resourceQuantity(resources.snapshot?.status === "available" ? resources.snapshot.counts[option.balanceKey] : null)}</Text>
-                  </CheckboxCards.Item>
-                  {checked && (
-                    <div className="battle-recovery-limit" aria-label={`${option.label}使用限制`}>
-                      <div className="battle-recovery-limit-modes">
-                        <button
-                          type="button"
-                          className={`battle-recovery-infinity ${limit == null ? "is-active" : ""}`}
-                          disabled={controlsBusy || !selectedProject}
-                          aria-pressed={limit == null}
-                          aria-label={limit == null ? `${option.label}无限使用` : `${option.label}当前限量使用，点击改为无限`}
-                          onClick={() => { if (limit != null) setApRecoveryLimit(option.value, null); }}
-                        >∞ 无限</button>
-                        <button
-                          type="button"
-                          className={`battle-recovery-infinity ${limit != null ? "is-active" : ""}`}
-                          disabled={controlsBusy || !selectedProject}
-                          aria-pressed={limit != null}
-                          aria-label={limit == null ? `${option.label}当前无限使用，点击设置数量` : `${option.label}数量使用`}
-                          onClick={() => { if (limit == null) setApRecoveryLimit(option.value, 1); }}
-                        >数量</button>
-                      </div>
-                      {limit != null && (
-                        <div className="battle-recovery-counter">
-                          <Button
-                            color="indigo"
-                            disabled={controlsBusy || !selectedProject || limit <= 1}
-                            aria-label={`减少${option.label}使用数量`}
-                            onClick={() => setApRecoveryLimit(option.value, limit - 1)}
-                          >
-                            <MinusIcon width={15} height={15} />
-                          </Button>
-                          <TextField.Root
-                            className="battle-recovery-counter-value"
-                            type="number"
-                            min="1"
-                            max={String(MAX_AP_RECOVERY_LIMIT)}
-                            step="1"
-                            variant="soft"
-                            radius="none"
-                            inputMode="numeric"
-                            aria-label={`${option.label}使用数量`}
-                            value={limit}
-                            disabled={controlsBusy || !selectedProject}
-                            onChange={(event) => {
-                              const parsed = Number(event.target.value);
-                              if (Number.isInteger(parsed) && parsed > 0) {
-                                setApRecoveryLimit(option.value, parsed);
-                              }
-                            }}
-                          />
-                          <Button
-                            color="indigo"
-                            disabled={
-                              controlsBusy ||
-                              !selectedProject ||
-                              limit >= MAX_AP_RECOVERY_LIMIT
-                            }
-                            aria-label={`增加${option.label}使用数量`}
-                            onClick={() => setApRecoveryLimit(option.value, limit + 1)}
-                          >
-                            <PlusIcon width={15} height={15} />
-                          </Button>
-                        </div>
+                  行动力恢复
+                </SectionHeading>
+                <Flex align="center" justify="between" wrap="wrap" gap="2">
+                  <AccountResourceSnapshot {...resources} />
+                  {selectedProject && (
+                    <Flex align="center" justify="end" wrap="wrap" gap="2" className="battle-recovery-actions">
+                      {apRecoveryItems.length === 0 ? (
+                        <Badge size="1" radius="full" color="amber" variant="soft">未勾选苹果（体力不足将停止）</Badge>
+                      ) : (
+                        <Badge size="1" radius="full" color="gray" variant="soft">已勾选 {apRecoveryItems.length} 项</Badge>
                       )}
-                    </div>
+                      <Button
+                        type="button"
+                        size="1"
+                        variant={allApplesSelected ? "outline" : "solid"}
+                        className="battle-recovery-quick-action"
+                        disabled={controlsBusy || !selectedProject}
+                        onClick={toggleAllApples}
+                      >
+                        {allApplesSelected ? "清空苹果" : "一键勾选全部苹果（不含圣晶石）"}
+                      </Button>
+                    </Flex>
+                  )}
+                </Flex>
+                <CheckboxCards.Root
+                  value={apRecoveryItems}
+                  className="battle-recovery-cards"
+                  disabled={controlsBusy || !selectedProject}
+                  onValueChange={(items) => setApRecoveryItems(items as BattleApRecoveryItem[])}
+                >
+                  {AP_RECOVERY_OPTIONS.map((option) => {
+                    const checked = apRecoveryItems.includes(option.value);
+                    const limit = apRecoveryLimits[option.value];
+                    return (
+                      <div
+                        className={`battle-recovery-option ${checked ? "is-selected" : ""} ${checked && limit != null ? "is-limited" : ""
+                          }`}
+                        key={option.value}
+                      >
+                        <CheckboxCards.Item
+                          value={option.value}
+                          className="battle-recovery-card"
+                          aria-label={`${option.label} ${option.recoveryLabel}`}
+                        >
+                          <img src={option.imageSrc} alt="" className="battle-recovery-image" />
+                          <Text size="3" weight="bold">{option.label}</Text>
+                          <Text size="2" weight="bold" className="battle-recovery-amount">
+                            {option.recoveryLabel}
+                          </Text>
+                          <Text size="1" className="battle-recovery-balance" aria-label={`${option.label}余量`}>余量 {resourceQuantity(resources.snapshot?.status === "available" ? resources.snapshot.counts[option.balanceKey] : null)}</Text>
+                        </CheckboxCards.Item>
+                        {checked && (
+                          <div className="battle-recovery-limit" aria-label={`${option.label}使用限制`}>
+                            <div className="battle-recovery-limit-modes">
+                              <button
+                                type="button"
+                                className={`battle-recovery-infinity ${limit == null ? "is-active" : ""}`}
+                                disabled={controlsBusy || !selectedProject}
+                                aria-pressed={limit == null}
+                                aria-label={limit == null ? `${option.label}无限使用` : `${option.label}当前限量使用，点击改为无限`}
+                                onClick={() => { if (limit != null) setApRecoveryLimit(option.value, null); }}
+                              >∞ 无限</button>
+                              <button
+                                type="button"
+                                className={`battle-recovery-infinity ${limit != null ? "is-active" : ""}`}
+                                disabled={controlsBusy || !selectedProject}
+                                aria-pressed={limit != null}
+                                aria-label={limit == null ? `${option.label}当前无限使用，点击设置数量` : `${option.label}数量使用`}
+                                onClick={() => { if (limit == null) setApRecoveryLimit(option.value, 1); }}
+                              >数量</button>
+                            </div>
+                            {limit != null && (
+                              <div className="battle-recovery-counter">
+                                <Button
+                                  color="indigo"
+                                  disabled={controlsBusy || !selectedProject || limit <= 1}
+                                  aria-label={`减少${option.label}使用数量`}
+                                  onClick={() => setApRecoveryLimit(option.value, limit - 1)}
+                                >
+                                  <MinusIcon width={15} height={15} />
+                                </Button>
+                                <TextField.Root
+                                  className="battle-recovery-counter-value"
+                                  type="number"
+                                  min="1"
+                                  max={String(MAX_AP_RECOVERY_LIMIT)}
+                                  step="1"
+                                  variant="soft"
+                                  radius="none"
+                                  inputMode="numeric"
+                                  aria-label={`${option.label}使用数量`}
+                                  value={limit}
+                                  disabled={controlsBusy || !selectedProject}
+                                  onChange={(event) => {
+                                    const parsed = Number(event.target.value);
+                                    if (Number.isInteger(parsed) && parsed > 0) {
+                                      setApRecoveryLimit(option.value, parsed);
+                                    }
+                                  }}
+                                />
+                                <Button
+                                  color="indigo"
+                                  disabled={
+                                    controlsBusy ||
+                                    !selectedProject ||
+                                    limit >= MAX_AP_RECOVERY_LIMIT
+                                  }
+                                  aria-label={`增加${option.label}使用数量`}
+                                  onClick={() => setApRecoveryLimit(option.value, limit + 1)}
+                                >
+                                  <PlusIcon width={15} height={15} />
+                                </Button>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </CheckboxCards.Root>
+                <div className="battle-recovery-order">
+                  <SegmentedControl.Root
+                    size="1"
+                    aria-label="苹果使用顺序"
+                    className="battle-recovery-order-control"
+                    value={activeDraft?.apRecoveryOrder ?? "largeFirst"}
+                    disabled={controlsBusy || !selectedProject || apRecoveryItems.length === 0}
+                    onValueChange={(value) => {
+                      if (value === "largeFirst" || value === "smallFirst") {
+                        updateSelectedProject(project => ({ ...project, apRecoveryOrder: value }));
+                      }
+                    }}
+                  >
+                    <SegmentedControl.Item value="largeFirst">大苹果优先<wbr />（金→银→青铜→赤铜）</SegmentedControl.Item>
+                    <SegmentedControl.Item value="smallFirst">小苹果优先<wbr />（赤铜→青铜→银→金）</SegmentedControl.Item>
+                  </SegmentedControl.Root>
+                  {selectedProject && apRecoveryItems.length === 0 && (
+                    <Text size="1" color="gray" as="div" className="battle-recovery-order-hint">
+                      勾选苹果后可设置使用顺序
+                    </Text>
                   )}
                 </div>
-              );
-            })}
-          </CheckboxCards.Root>
+              </>
+            );
+          })()}
         </Box>
         {server === "CN" && selectedProject && <BattleMaintenanceSettings
           key={`maintenance-${selectedProject.id}`}

@@ -22,6 +22,123 @@ pub(super) fn raid_preflight(view: &View, quest: &ActivityQuest) -> Result<RaidL
     Ok(raid_list(&view.rows, &quest.title, quest.ap))
 }
 
+fn log_activity_error(app: &crate::ProfileApp, quest: &ActivityQuest, view: &View, err: &str) {
+    let raid_reason = if quest.kind == "raid" {
+        let reason = raid_obscured_reason(&view.rows);
+        format!(" raid_reason={}", reason.as_deref().unwrap_or("none"))
+    } else {
+        String::new()
+    };
+    crate::operation_log::emit_debug(
+        app,
+        crate::operation_log::DebugSource::App,
+        format!(
+            "[cn-activity] quest={} error={err} (terminal={} grand={} grand_list={} leave={} rows={}{raid_reason})",
+            quest.quest_id,
+            view.terminal,
+            view.grand,
+            grand_difficulty_list(&view.rows),
+            view.leave.is_some(),
+            view.rows.len(),
+        ),
+    );
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RaidApPolicy {
+    Pause,
+    NoItems,
+    Dismiss,
+}
+
+impl RaidApPolicy {
+    pub(super) fn for_battle(allow_ap_dismiss: bool, zero_spend: bool) -> Self {
+        if zero_spend {
+            Self::Pause
+        } else if allow_ap_dismiss {
+            Self::Dismiss
+        } else {
+            Self::NoItems
+        }
+    }
+
+    fn can_dismiss(self, taps: u8) -> bool {
+        matches!(self, Self::Dismiss) && taps < 2
+    }
+
+    pub(super) fn close_point(self, close: Option<Point>, taps: u8) -> Result<Point, String> {
+        match self {
+            Self::Pause => Err(RAID_AP_PAUSED.into()),
+            Self::NoItems => Err("当前游戏停在「行动力回复」弹窗，且当前队伍未勾选任何回复道具；请在「运行设置 → 行动力恢复」下方勾选苹果，或关闭弹窗后重试".into()),
+            Self::Dismiss => close
+                .filter(|_| self.can_dismiss(taps))
+                .ok_or_else(|| "出现 AP 恢复弹窗且未能自动关闭，请手动关闭后重试".into()),
+        }
+    }
+}
+
+fn raid_list_open(
+    app: &crate::ProfileApp,
+    quest: &ActivityQuest,
+    cv: &mut SidecarClient,
+    frame: &Path,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    ap_policy: RaidApPolicy,
+) -> Result<bool, String> {
+    let unverified = "无法核实柱子战列表或弹窗，请检查当前画面";
+    let mut need_fresh = false;
+    let mut ap_close_taps = 0;
+    let mut retries_left = 7;
+    while retries_left > 0 {
+        let (size, reading) = super::super::cn_nav::observe_with_recovery(
+            app,
+            cv,
+            device,
+            cancel,
+            frame,
+            need_fresh,
+            |cv, frame, size| {
+                let inspect_close = ap_policy.can_dismiss(ap_close_taps);
+                Ok((size, read(cv, Some(frame), Some(quest), inspect_close)?))
+            },
+        )?;
+        need_fresh = true;
+        let view = match reading {
+            ActivityReading::Page(view) => view,
+            ActivityReading::ApRecovery(close) => {
+                // The original quest is unknown. Dismiss only, then start
+                // verification on a newer frame without creating a receipt.
+                let point = ap_policy.close_point(close, ap_close_taps)?;
+                tap(cv, device, size, cancel, point)?;
+                ap_close_taps += 1;
+                cancel.wait(Duration::from_millis(700));
+                continue;
+            }
+        };
+        retries_left -= 1;
+        match raid_preflight(&view, quest)? {
+            RaidList::Target(_) | RaidList::Siblings(_) => return Ok(true),
+            RaidList::NeedsTierEvidence | RaidList::Unreadable => {
+                cancel.wait(Duration::from_millis(200));
+            }
+            RaidList::Outside => {
+                let Some(point) = view.leave else {
+                    return Ok(false);
+                };
+                tap(cv, device, size, cancel, point)?;
+                cancel.wait(Duration::from_millis(700));
+            }
+            RaidList::WrongAp => return Err("柱子战 AP 与目标不一致，未点击关卡".into()),
+            RaidList::Defeated => return Err(RAID_DEPLETED.into()),
+        }
+        if retries_left == 0 {
+            log_activity_error(app, quest, &view, unverified);
+        }
+    }
+    Err(unverified.into())
+}
+
 pub(super) async fn locate_raid(
     app: crate::ProfileApp,
     quest: &ActivityQuest,
@@ -33,36 +150,15 @@ pub(super) async fn locate_raid(
         app.clone(),
         external_cancel.clone(),
         move |cv, frame, device, cancel| {
-            let mut need_fresh = false;
-            for _ in 0..7 {
-                let (size, view) = super::super::cn_nav::observe_with_recovery(
-                    &app_for_loop,
-                    cv,
-                    device,
-                    cancel,
-                    frame,
-                    need_fresh,
-                    |cv, frame, size| Ok((size, read(cv, Some(frame), Some(&target))?)),
-                )?;
-                match raid_preflight(&view, &target)? {
-                    RaidList::Target(_) | RaidList::Siblings(_) => return Ok(true),
-                    RaidList::NeedsTierEvidence | RaidList::Unreadable => {
-                        need_fresh = true;
-                        cancel.wait(Duration::from_millis(200));
-                        continue;
-                    }
-                    RaidList::Outside => {}
-                    RaidList::WrongAp => return Err("柱子战 AP 与目标不一致，未点击关卡".into()),
-                    RaidList::Defeated => return Err(RAID_DEPLETED.into()),
-                }
-                let Some(point) = view.leave else {
-                    return Ok(false);
-                };
-                tap(cv, device, size, cancel, point)?;
-                need_fresh = true;
-                cancel.wait(Duration::from_millis(700));
-            }
-            Err("无法核实柱子战列表或弹窗，请检查当前画面".into())
+            raid_list_open(
+                &app_for_loop,
+                &target,
+                cv,
+                frame,
+                device,
+                cancel,
+                RaidApPolicy::Pause,
+            )
         },
     )
     .await?;
@@ -70,6 +166,35 @@ pub(super) async fn locate_raid(
         super::super::cn_chapter::locate_cn_raid_spot(app, quest, external_cancel).await?;
     }
     Ok(())
+}
+
+pub(in crate::commands::automation) fn locate_raid_in_battle_session(
+    app: &crate::ProfileApp,
+    quest: &ActivityQuest,
+    cv: &mut SidecarClient,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    allow_ap_dismiss: bool,
+    zero_spend: bool,
+) -> Result<(), String> {
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let frame = temp.path().join("raid.png");
+    let ap_policy = RaidApPolicy::for_battle(allow_ap_dismiss, zero_spend);
+    if raid_list_open(app, quest, cv, &frame, device, cancel, ap_policy)? {
+        return Ok(());
+    }
+    // A frozen scrcpy observation can be memory-only. Chapter navigation
+    // reads the PNG header for input sizing before its first observation.
+    super::super::cn_nav::observe_file_with_recovery(
+        app,
+        cv,
+        device,
+        cancel,
+        &frame,
+        false,
+        |_, _, _| Ok(()),
+    )?;
+    super::super::cn_chapter::locate_cn_raid_spot_in_session(app, quest, cv, &frame, device, cancel)
 }
 
 pub(in crate::commands::automation) fn has_pending_ingress(
@@ -125,11 +250,94 @@ pub(super) fn needs_fresh_frame(need_fresh_frame: bool, route: &RouteState) -> b
         || route.grand_arrow_waits > 0
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SentScreenOutcome {
+    ArrivedSupport,
+    HandoffApRecovery,
+    FailInsufficientAp { clear_receipt: bool },
+    Wait,
+}
+
+pub(super) fn classify_sent_screen(
+    screen: Screen,
+    allow_ap_recovery_handoff: bool,
+    sent: Sent,
+    storm_pods: u32,
+) -> SentScreenOutcome {
+    match screen {
+        Screen::SupportSelect => SentScreenOutcome::ArrivedSupport,
+        Screen::APRecovery if allow_ap_recovery_handoff => SentScreenOutcome::HandoffApRecovery,
+        Screen::APRecovery => SentScreenOutcome::FailInsufficientAp {
+            clear_receipt: sent == Sent::Row && storm_pods == 0,
+        },
+        _ => SentScreenOutcome::Wait,
+    }
+}
+
+pub(super) fn resolve_sent_screen(
+    outcome: SentScreenOutcome,
+    quest: &ActivityQuest,
+    receipt_path: &Path,
+    remember_route: impl FnOnce(&ActivityQuest) -> Result<(), String>,
+) -> Result<Option<ActivityPreview>, String> {
+    let message = match outcome {
+        SentScreenOutcome::ArrivedSupport => format!("已到达「{}」助战页", quest.title),
+        SentScreenOutcome::HandoffApRecovery => format!(
+            "已点选「{}」，检测到 AP 回复弹窗，交由战斗流程按设置处理",
+            quest.title
+        ),
+        SentScreenOutcome::FailInsufficientAp { clear_receipt } => {
+            if clear_receipt {
+                write_json_atomic(receipt_path, &Option::<Receipt>::None, "活动入场回执")?;
+            }
+            return Err("当前行动力不足（游戏已弹出「行动力回复」窗口），尚未进入助战页；请先补充体力后重试".into());
+        }
+        SentScreenOutcome::Wait => return Ok(None),
+    };
+    remember_route(quest)?;
+    write_json_atomic(receipt_path, &Option::<Receipt>::None, "活动入场回执")?;
+    Ok(Some(ActivityPreview {
+        message,
+        ..preview(quest, false)
+    }))
+}
+
+/// Scheduler and standalone menu commands have no battle runner to take over AP recovery.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn drive_travel(
+    app: &crate::ProfileApp,
+    quest: ActivityQuest,
+    enter: bool,
+    receipt_path: &Path,
+    prior: Option<Receipt>,
+    cv: &mut SidecarClient,
+    frame: Option<&Path>,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    stream_input_size: Option<(u32, u32)>,
+    fast_confirm: Option<VerifiedConfirm>,
+) -> Result<ActivityPreview, String> {
+    drive_travel_with_handoff(
+        app,
+        quest,
+        enter,
+        receipt_path,
+        prior,
+        cv,
+        frame,
+        device,
+        cancel,
+        stream_input_size,
+        fast_confirm,
+        false,
+    )
+}
+
 /// The command and the battle starter use the very same navigation loop. The
 /// starter supplies its already-owned Battle session rather than acquiring a
 /// conflicting NavigateMenus lease between selection and battle.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn drive_travel(
+fn drive_travel_with_handoff(
     app: &crate::ProfileApp,
     mut quest: ActivityQuest,
     enter: bool,
@@ -141,6 +349,7 @@ pub(super) fn drive_travel(
     cancel: &OperationCancellation,
     stream_input_size: Option<(u32, u32)>,
     fast_confirm: Option<VerifiedConfirm>,
+    allow_ap_recovery_handoff: bool,
 ) -> Result<ActivityPreview, String> {
     let _temp_dir = if frame.is_none() {
         Some(tempfile::tempdir().map_err(|e| e.to_string())?)
@@ -227,26 +436,23 @@ pub(super) fn drive_travel(
     }
     for _ in 0..100 {
         cancel.check()?;
-        if route.sent.is_some() {
-            let arrived = super::super::cn_nav::observe_with_recovery(
+        if let Some(sent) = route.sent {
+            let screen = super::super::cn_nav::observe_with_recovery(
                 app,
                 cv,
                 device,
                 cancel,
                 frame_path,
                 need_fresh_frame,
-                |cv, path, _| {
-                    Ok(cv.detect(Some(path)).map_err(|e| e.to_string())? == Screen::SupportSelect)
-                },
+                |cv, path, _| cv.detect(Some(path)).map_err(|e| e.to_string()),
             )?;
             need_fresh_frame = true;
-            if arrived {
-                super::super::cn_bond_workflow::remember_activity_route(app, &quest)?;
-                write_json_atomic(receipt_path, &Option::<Receipt>::None, "活动入场回执")?;
-                return Ok(ActivityPreview {
-                    message: format!("已到达「{}」助战页", quest.title),
-                    ..preview(&quest, false)
-                });
+            let outcome =
+                classify_sent_screen(screen, allow_ap_recovery_handoff, sent, quest.storm_pods);
+            if let Some(arrival) = resolve_sent_screen(outcome, &quest, receipt_path, |target| {
+                super::super::cn_bond_workflow::remember_activity_route(app, target)
+            })? {
+                return Ok(arrival);
             }
             let deadline =
                 sent_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(15));
@@ -269,29 +475,15 @@ pub(super) fn drive_travel(
             cancel,
             frame_path,
             require_newer,
-            |cv, path, size| Ok((size, read(cv, Some(path), Some(&quest))?)),
+            |cv, path, size| {
+                let reading = read(cv, Some(path), Some(&quest), false)?;
+                Ok((size, reading.into_page()?))
+            },
         )?;
         need_fresh_frame = quest.kind == "raid";
-        let action = match route.next(&view, &quest, enter) {
-            Ok(action) => action,
-            Err(err) => {
-                crate::operation_log::emit_debug(
-                    app,
-                    crate::operation_log::DebugSource::App,
-                    format!(
-                        "[cn-activity] quest={} error={} (terminal={} grand={} grand_list={} leave={} rows={})",
-                        quest.quest_id,
-                        err,
-                        view.terminal,
-                        view.grand,
-                        grand_difficulty_list(&view.rows),
-                        view.leave.is_some(),
-                        view.rows.len(),
-                    ),
-                );
-                return Err(err);
-            }
-        };
+        let action = route
+            .next(&view, &quest, enter)
+            .inspect_err(|err| log_activity_error(app, &quest, &view, err))?;
         if !matches!(action, Action::Wait) || route.unrecognized == 1 || route.cost_read_retries > 0
         {
             let summary = match &action {
@@ -326,7 +518,7 @@ pub(super) fn drive_travel(
                 quoted.ap = p.ap;
                 quoted.storm_pods = p.storm_pods;
                 // A battle-session recheck is internal. Keep the user's
-                // preview token until we actually arrive on SupportSelect.
+                // preview token until support arrival or an AP recovery handoff.
                 if stream_input_size.is_none() || quoted.kind != "raid" || quoted.storm_pods != 0 {
                     super::super::cn_bond_workflow::remember_activity_preview(app, &quoted)?;
                 }
@@ -394,9 +586,10 @@ pub(in crate::commands::automation) fn travel_in_battle_session(
     input_size: (u32, u32),
     cancel: &OperationCancellation,
     fast_confirm: Option<VerifiedConfirm>,
+    allow_ap_recovery_handoff: bool,
 ) -> Result<ActivityPreview, String> {
     let (path, _lock, prior) = open_entry(app)?;
-    drive_travel(
+    drive_travel_with_handoff(
         app,
         quest,
         enter,
@@ -408,6 +601,7 @@ pub(in crate::commands::automation) fn travel_in_battle_session(
         cancel,
         Some(input_size),
         fast_confirm,
+        allow_ap_recovery_handoff,
     )
 }
 

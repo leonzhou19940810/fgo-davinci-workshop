@@ -226,6 +226,8 @@ pub(crate) fn effective_recognition_settings(
 ) -> RecognitionSettings {
     let project_verify_skill_activation =
         project.and_then(|settings| settings.verify_skill_activation);
+    let project_skip_team_verification =
+        project.and_then(|settings| settings.skip_team_verification);
     let project_enable_extra_class_filter =
         project.and_then(|settings| settings.enable_extra_class_filter);
     RecognitionSettings {
@@ -247,6 +249,8 @@ pub(crate) fn effective_recognition_settings(
         auto_capture_bond_level_up: global.auto_capture_bond_level_up,
         verify_skill_activation: project_verify_skill_activation
             .unwrap_or(global.verify_skill_activation),
+        skip_team_verification: project_skip_team_verification
+            .unwrap_or(global.skip_team_verification),
         enable_extra_class_filter: project_enable_extra_class_filter
             .unwrap_or(global.enable_extra_class_filter),
         support_full_list_ocr_fallback: global.support_full_list_ocr_fallback,

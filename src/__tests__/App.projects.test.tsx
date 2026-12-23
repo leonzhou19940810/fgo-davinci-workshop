@@ -1,5 +1,5 @@
 
-import { act,screen } from "@testing-library/react";
+import { act,fireEvent,screen,waitFor,within } from "@testing-library/react";
 
 import userEvent from "@testing-library/user-event";
 
@@ -15,6 +15,7 @@ import App from "../App";
 import { renderWithTheme } from "../test/renderWithTheme";
 
 import { createInitialProjectSlots } from "../features/team/projectSlots";
+import { MASH } from "../features/team/__tests__/helpers/ContentGridFixtures";
 
 import type { Project } from "../types/project";
 
@@ -56,6 +57,297 @@ describe("App active project restore", () => {
     expect(screen.getByRole("button", { name: "第二套" })).toBeVisible();
   });
 
+  describe("delayed support CE writes", () => {
+    const catalog = ["礼装甲", "礼装乙", "礼装丙"].map((name, i) => ({
+      id: i + 1, name, rarity: 5, category: "normal",
+    }));
+
+    async function setup(grand: boolean, options: { ids?: number[]; failFirst?: boolean; withServant?: boolean } = {}) {
+      const { ids = [], failFirst = false, withServant = false } = options;
+      const initial: Project[] = projects.map(project => ({
+        ...project, supportGrandMode: grand,
+        slots: project.slots.map(slot => {
+          if (withServant && slot.id === "slot-0") return {
+            ...slot, servantId: MASH.id, servantVariantKey: MASH.variantKey,
+          };
+          return slot.type === "support" && !grand ? {
+            ...slot, craftEssenceId: ids[0] ?? null, craftEssenceIds: ids, craftEssenceMultiSelect: ids.length > 1,
+          } : slot;
+        }),
+        supportGrandCraftEssenceIds: [grand ? ids[0] ?? null : null, null, null],
+        supportGrandCraftEssenceIdLists: [grand ? ids : [], [], []],
+        supportGrandCraftEssenceMlbRequired: [true, false, true],
+      }));
+      installAppMock(initial[0].id, { projectList: initial });
+      const original = vi.mocked(invoke).getMockImplementation()!;
+      const writes: Project[] = [];
+      const persisted = new Map(initial.map(project => [project.id, project]));
+      let release!: () => void;
+      const first = new Promise<void>(resolve => { release = resolve; });
+      vi.mocked(invoke).mockImplementation((async (cmd, args) => {
+        if (cmd === "get_servants" && withServant) return [MASH];
+        if (cmd === "create_formation_share") return { code: "TUFTSA==", characters: 8, copied: true };
+        if (cmd === "delete_slot_servant") {
+          const { projectId, slotId } = args as { projectId: string; slotId: string };
+          const current = persisted.get(projectId)!;
+          const project = { ...current, slots: current.slots.map(slot =>
+            slot.id === slotId ? { ...slot, servantId: null, servantVariantKey: null } : slot
+          ) };
+          persisted.set(projectId, project);
+          return { project };
+        }
+        if (cmd === "get_craft_essences") return catalog;
+        if (cmd === "get_craft_essence_picker_data") return {
+          craftEssences: catalog, recommendedIds: [1, 2, 3], bonusDetails: {},
+        };
+        if (cmd === "load_advanced_battle_scenes" || cmd === "load_battle_scenes") return [];
+        if (cmd !== "update_project") return original(cmd, args);
+        const project = (args as { project: Project }).project;
+        writes.push(project);
+        if (writes.length === 1) {
+          await first;
+          if (failFirst) throw new Error("满破保存失败");
+        }
+        // The backend can normalize fields unknown to the queued edit.
+        const saved = writes[0] === project ? { ...project, mysticCodeId: 99 } : project;
+        persisted.set(project.id, saved);
+        return saved;
+      }) as typeof invoke);
+      const user = userEvent.setup();
+      const view = renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+      await screen.findByText("第一套");
+      await openFormation(user);
+      const open = async (label: string) => {
+        const support = within(view.container.querySelector<HTMLElement>(".slot-card.is-support")!);
+        await user.click(await support.findByLabelText(label));
+        const dialog = within(await screen.findByRole("dialog", { name: "选择礼装" }));
+        await dialog.findByText("礼装甲");
+        return {
+          mlb: dialog.getByRole("checkbox", { name: "满破礼装" }),
+          multi: dialog.getByRole("checkbox", { name: /多选礼装/ }),
+          confirm: async (...names: string[]) => {
+            for (const name of names) await user.click(dialog.getByText(name));
+            await user.click(dialog.getByRole("button", { name: "确认选择" }));
+          },
+        };
+      };
+      const share = async () => {
+        await user.click(screen.getByRole("button", { name: "队伍操作" }));
+        await user.click(await screen.findByRole("menuitem", { name: "分享编队" }));
+      };
+      return { user, open, writes, persisted, share, finishFirst: () => act(async () => { release(); await first; }) };
+    }
+
+    describe.each([false, true])("queued support changes (grand=%s)", grand => {
+      const add = grand ? "新增冠位礼装 1" : "新增礼装";
+      const idsOf = (saved: Project) => grand
+        ? saved.supportGrandCraftEssenceIdLists?.[0]
+        : saved.slots.find(slot => slot.type === "support")?.craftEssenceIds;
+      const mlbOf = (saved: Project) => grand
+        ? saved.supportGrandCraftEssenceMlbRequired?.[0]
+        : saved.slots.find(slot => slot.type === "support")?.craftEssenceMlbRequired;
+
+      it("removes two IDs before the first response without restoring the first", async () => {
+        const { user, writes, persisted, finishFirst } = await setup(grand, { ids: [1, 2, 3] });
+        await user.click(await screen.findByLabelText(grand ? "冠位礼装 1：礼装甲等 3 张" : "礼装：礼装甲等 3 张"));
+        await user.click(await screen.findByLabelText("删除礼装 礼装甲"));
+        await user.click(screen.getByLabelText("删除礼装 礼装乙"));
+        expect(writes.map(idsOf)).toEqual([[2, 3]]);
+        await finishFirst();
+        await waitFor(() => expect(writes).toHaveLength(2));
+        expect(idsOf(persisted.get("project-1")!)).toEqual([3]);
+      });
+
+      it("preserves uncatalogued IDs across an MLB-only change and a queued append", async () => {
+        const { user, open, writes, persisted, finishFirst } = await setup(grand, { ids: [1, 2262] });
+        const picker = await open(add);
+        await user.click(picker.mlb);
+        await user.click(picker.multi);
+        await picker.confirm("礼装乙", "礼装丙");
+        expect(writes.map(idsOf)).toEqual([[1, 2262]]);
+        await finishFirst();
+        await waitFor(() => expect(writes).toHaveLength(2));
+        const saved = persisted.get("project-1")!;
+        expect(idsOf(saved)).toEqual([1, 2262, 2, 3]);
+        expect(mlbOf(saved)).toBe(false);
+      });
+
+      it("blocks sharing after an MLB failure until a combined list and MLB retry succeeds", async () => {
+        const { user, open, writes, persisted, share, finishFirst } = await setup(grand, { failFirst: true });
+        const picker = await open(grand ? "选择冠位礼装 1" : "选择礼装");
+        await user.click(picker.mlb);
+        await user.click(picker.multi);
+        await picker.confirm("礼装甲", "礼装乙");
+        expect(writes).toHaveLength(1);
+        await finishFirst();
+        await waitFor(() => expect(writes).toHaveLength(2));
+        expect(idsOf(persisted.get("project-1")!)).toEqual([1, 2]);
+        expect(mlbOf(persisted.get("project-1")!)).toBe(true);
+        await share();
+        expect(await screen.findByText(/编队尚有保存失败的修改/)).toBeVisible();
+        expect(invoke).not.toHaveBeenCalledWith("create_formation_share", expect.anything());
+        const retry = await open(add);
+        await user.click(retry.multi);
+        await user.click(retry.mlb);
+        await retry.confirm("礼装丙");
+        await share();
+        expect(await screen.findByRole("textbox", { name: "可手动复制的分享码" })).toHaveValue("TUFTSA==");
+        expect(writes).toHaveLength(3);
+        expect(idsOf(persisted.get("project-1")!)).toEqual([1, 2, 3]);
+        expect(mlbOf(persisted.get("project-1")!)).toBe(false);
+      });
+    });
+
+    it("keeps a failed combined edit's MLB error after retrying its list and saving another position's MLB", async () => {
+      const { user, open, writes, persisted, share, finishFirst } = await setup(true, { failFirst: true });
+      const first = await open("选择冠位礼装 1");
+      await user.click(first.multi);
+      await user.click(first.mlb);
+      await first.confirm("礼装甲");
+      const retry = await open("选择冠位礼装 1");
+      await user.click(retry.multi);
+      await retry.confirm("礼装乙");
+      const third = await open("选择冠位礼装 3");
+      await user.click(third.multi);
+      await user.click(third.mlb);
+      await third.confirm("礼装丙");
+      expect(writes).toHaveLength(1);
+      await finishFirst();
+      await waitFor(() => expect(writes).toHaveLength(3));
+      expect(persisted.get("project-1")).toMatchObject({
+        supportGrandCraftEssenceIdLists: [[2], [], [3]],
+        supportGrandCraftEssenceMlbRequired: [true, false, false],
+      });
+      await share();
+      expect(await screen.findByText(/编队尚有保存失败的修改/)).toBeVisible();
+      expect(invoke).not.toHaveBeenCalledWith("create_formation_share", expect.anything());
+      const repair = await open("新增冠位礼装 1");
+      await user.click(repair.mlb);
+      await user.keyboard("{Escape}");
+      await share();
+      expect(await screen.findByRole("textbox", { name: "可手动复制的分享码" })).toHaveValue("TUFTSA==");
+      expect(persisted.get("project-1")?.supportGrandCraftEssenceMlbRequired).toEqual([false, false, false]);
+    });
+
+    it("deletes an owned servant after both pending CE saves without writing back a snapshot", async () => {
+      const { user, open, persisted, finishFirst } = await setup(false, { withServant: true });
+      const picker = await open("选择礼装");
+      await user.click(picker.mlb);
+      await user.click(picker.multi);
+      await picker.confirm("礼装甲", "礼装乙");
+      fireEvent.contextMenu(await screen.findByText("玛修"));
+      await user.click(await screen.findByRole("menuitem", { name: "删除" }));
+      await user.click(await screen.findByRole("button", { name: "确认" }));
+      const mutations = () => vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)
+        .filter(cmd => cmd === "update_project" || cmd === "delete_slot_servant");
+      expect(mutations()).toEqual(["update_project"]);
+      await finishFirst();
+      await waitFor(() => expect(screen.queryByText("玛修")).toBeNull());
+      expect(mutations()).toEqual(["update_project", "update_project", "delete_slot_servant"]);
+      const saved = persisted.get("project-1")!;
+      expect(saved.slots[0].servantId).toBeNull();
+      expect(saved.slots[2]).toMatchObject({ craftEssenceIds: [1, 2], craftEssenceMlbRequired: false });
+    });
+
+    it.each(["选择礼装", "选择冠位礼装 1", "选择冠位礼装 3"])("keeps an in-flight single MLB change when switching to multi via %s", async entry => {
+      const { user, open, writes, persisted, finishFirst } = await setup(entry !== "选择礼装");
+      const { mlb, multi, confirm } = await open(entry);
+      await user.click(mlb);
+      expect(writes).toHaveLength(1);
+      await user.click(multi);
+      await finishFirst();
+      await waitFor(() => expect(mlb).not.toBeChecked());
+      await confirm("礼装甲", "礼装乙");
+      await waitFor(() => expect(writes).toHaveLength(2));
+      const saved = persisted.get("project-1")!;
+      expect(saved.mysticCodeId).toBe(99);
+      if (entry === "选择礼装") {
+        expect(saved.slots.find(slot => slot.type === "support")).toMatchObject({
+          craftEssenceId: 1, craftEssenceIds: [1, 2], craftEssenceMlbRequired: false,
+        });
+      } else {
+        const index = entry === "选择冠位礼装 1" ? 0 : 2;
+        expect(saved.supportGrandCraftEssenceIdLists?.[index]).toEqual([1, 2]);
+        expect(saved.supportGrandCraftEssenceMlbRequired?.[index]).toBe(false);
+      }
+    });
+
+    it("serializes two grand positions and merges the second with the backend response", async () => {
+      const { user, open, writes, persisted, finishFirst } = await setup(true);
+      const first = await open("选择冠位礼装 1");
+      await user.click(first.multi);
+      await user.click(first.mlb);
+      await first.confirm("礼装甲", "礼装乙");
+      const third = await open("选择冠位礼装 3");
+      await user.click(third.multi);
+      await third.confirm("礼装丙");
+      expect(writes).toHaveLength(1);
+      await finishFirst();
+      await waitFor(() => expect(writes).toHaveLength(2));
+      expect(persisted.get("project-1")).toMatchObject({
+        mysticCodeId: 99, supportGrandCraftEssenceIds: [1, null, 3],
+        supportGrandCraftEssenceIdLists: [[1, 2], [], [3]],
+        supportGrandCraftEssenceMlbRequired: [false, false, true],
+      });
+    });
+
+    it("retains the ordinary support MLB change when confirmation precedes the first reply", async () => {
+      const { user, open, writes, persisted, finishFirst } = await setup(false);
+      const { mlb, multi, confirm } = await open("选择礼装");
+      await user.click(mlb);
+      await user.click(multi);
+      await confirm("礼装甲", "礼装乙");
+      expect(writes).toHaveLength(1);
+      await finishFirst();
+      await waitFor(() => expect(writes).toHaveLength(2));
+      const saved = persisted.get("project-1")!;
+      expect(saved.mysticCodeId).toBe(99);
+      expect(saved.slots.find(slot => slot.type === "support")).toMatchObject({
+        craftEssenceIds: [1, 2], craftEssenceMlbRequired: false,
+      });
+    });
+
+    it("issues no project write across repeated cancel, Escape and exit from multi-select", async () => {
+      const { user, open, writes } = await setup(true);
+      for (const exit of ["cancel", "Escape", "uncheck"]) {
+        const { mlb, multi } = await open("选择冠位礼装 1");
+        expect(multi).not.toBeChecked();
+        expect(mlb).toBeChecked();
+        await user.click(multi);
+        await user.click(screen.getByText("礼装乙"));
+        await user.click(mlb);
+        if (exit === "uncheck") {
+          await user.click(multi);
+          expect(mlb).toBeChecked();
+        }
+        if (exit === "cancel") await user.click(screen.getByRole("button", { name: "取消" }));
+        else await user.keyboard("{Escape}");
+        expect(screen.queryByRole("dialog", { name: "选择礼装" })).toBeNull();
+        expect(writes).toHaveLength(0);
+      }
+    });
+
+    it("keeps another project writable while the first project is saving", async () => {
+      const { user, open, writes, persisted, finishFirst } = await setup(true);
+      const first = await open("选择冠位礼装 1");
+      await user.click(first.multi);
+      await user.click(first.mlb);
+      await first.confirm("礼装甲", "礼装乙");
+      await user.click(screen.getByRole("button", { name: "第一套" }));
+      await user.click(screen.getByRole("button", { name: /^普通 第二套/ }));
+      const other = await open("选择冠位礼装 3");
+      await user.click(other.multi);
+      await other.confirm("礼装丙");
+      expect(writes.map(project => project.id)).toEqual(["project-1", "project-2"]);
+      await finishFirst();
+      expect(persisted.get("project-1")?.supportGrandCraftEssenceIdLists).toEqual([[1, 2], [], []]);
+      expect(persisted.get("project-2")).toMatchObject({
+        supportGrandCraftEssenceIdLists: [[], [], [3]],
+        supportGrandCraftEssenceMlbRequired: [true, false, true],
+      });
+      expect(screen.getByRole("button", { name: "第二套" })).toBeVisible();
+    });
+  });
 
   it("blocks command navigation when no project is available", async () => {
     installAppMock(null, { projectList: [] });

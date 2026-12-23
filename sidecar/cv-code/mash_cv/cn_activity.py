@@ -478,6 +478,37 @@ def _v_tier_from_strokes(image, row, recognize):
     return None
 
 
+def _recheck_raid_cost(image, rows, target, recognize):
+    """Re-read a weak whole-frame AP label, never infer an amount from the quest."""
+    titles = [r for r in rows if _canonical(r["text"]) == target
+              and .47 <= r["region"]["x"] < .96]
+    if len(titles) != 1 or not titles[0]["ocrConfidence"] >= .85:
+        return
+    title = titles[0]["region"]
+    costs = [r for r in rows if r["text"].strip().startswith("AP")
+             and .47 <= r["region"]["x"] < .94
+             and title["y"] < r["region"]["y"] < title["y"] + .18]
+    if len(costs) != 1 or not .80 <= costs[0]["ocrConfidence"] < .88:
+        return
+    cost = costs[0]
+    text = cost["text"].replace(" ", "")
+    if not re.fullmatch(r"AP[1-9][0-9]*", text):
+        return
+    r = cost["region"]
+    h, w = image.shape[:2]
+    crops = []
+    for margin in (.10, .20):
+        pad = margin * r["h"] * h
+        x1, x2 = round(r["x"] * w - 2 * pad), round((r["x"] + r["w"]) * w + 2 * pad)
+        y1, y2 = round(r["y"] * h - pad), round((r["y"] + r["h"]) * h + pad)
+        if not (0 <= x1 < x2 <= w and 0 <= y1 < y2 <= h):
+            return
+        crops.append(image[y1:y2, x1:x2])
+    readings, _ = recognize(crops)
+    if len(readings) == 2 and all(t.replace(" ", "") == text and s >= .88 for t, s in readings):
+        cost["ocrConfidence"] = float(min(s for _, s in readings))
+
+
 def complete_titles(image, result, read_ocr=None, target_title=None, recognize_batch=None):
     h, w = image.shape[:2]
     target_norm = (
@@ -499,6 +530,8 @@ def complete_titles(image, result, read_ocr=None, target_title=None, recognize_b
     target_canonical = _canonical(target_norm) if target_norm else None
     verified_target = False
     rows = result.get("fragments", [])
+    if recognize_batch is not None and target_canonical and re.search(r"追忆战[αβγδεζ]$", target_canonical):
+        _recheck_raid_cost(image, rows, target_canonical, recognize_batch)
     remove_indices = set()
     for row_index, row in enumerate(rows):
         if row_index in remove_indices:

@@ -52,7 +52,7 @@ const SUPPORT_CLASS_FILTER_OPTIONS = [
 ] as const;
 
 function supportLevelLabel(level: number | null | undefined) {
-  return level == null ? "任意" : String(level);
+  return level == null ? "任意" : level >= 5 ? "5" : `≥ ${level}`;
 }
 
 function supportLevelPickerTitle(kind: SupportLevelKind | undefined) {
@@ -130,7 +130,7 @@ function renderNpChip(npLevel: number | null | undefined) {
       className={`support-requirement-chip np${isUnset ? " unset" : ""}`}
       aria-label={isUnset ? "宝具任意等级" : `宝具至少 ${npLevel} 级`}
     >
-      {isUnset ? "宝具 -" : `宝具 ${npLevel}`}
+      {isUnset ? "宝具 -" : npLevel >= 5 ? "宝具 5" : `宝具 ≥${npLevel}`}
     </span>
   );
 }

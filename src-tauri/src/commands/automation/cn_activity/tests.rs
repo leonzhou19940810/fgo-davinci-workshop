@@ -1,4 +1,190 @@
 use super::*;
+
+#[test]
+fn raid_ap_recovery_close_requires_only_the_verified_bottom_button() {
+    let button = |text| raid_fragment(text, 1., 0.466, 0.815, 0.066, 0.081);
+    let close = ap_recovery_close_point(&[button("关闭")]).unwrap();
+    assert!((close.x - 0.499).abs() < 1e-6);
+    assert!((close.y - 0.8555).abs() < 1e-6);
+    // PP-OCRv6 also reads a clipped background label in the lower-right
+    // corner of ap_recovery_cn_enabled_row.png (2560 × 1440).
+    let corner = |text| raid_fragment(text, 0.75616, 0.61758, 0.91111, 0.03203, 0.02778);
+    let large = raid_fragment("关闭", 0.99994, 0.46719, 0.81667, 0.06367, 0.07917);
+    assert!(ap_recovery_close_point(&[large, corner("CA")]).is_some());
+    for rows in [
+        vec![],
+        vec![raid_fragment("关闭", 1., 0.058, 0.025, 0.052, 0.062)],
+        vec![raid_fragment("关闭", 1., 0.64, 0.815, 0.066, 0.081)],
+        vec![raid_fragment("关闭", 0.84, 0.466, 0.815, 0.066, 0.081)],
+        vec![button("关闭"), button("关闭")],
+        vec![button("兑换青铜树苗")],
+        vec![button("决定")],
+        vec![button("关闭并使用")],
+        vec![button("关闭"), button("决定")],
+        vec![button("关闭"), corner("使用")],
+        vec![button("关闭"), corner("OK")],
+        vec![button("关闭"), corner("关闭")],
+        vec![
+            button("关闭"),
+            raid_fragment("CA", 0.75, 0.48, 0.85, 0.03, 0.03),
+        ],
+        vec![
+            button("关闭"),
+            raid_fragment("使用", 0.8, 0.56, 0.815, 0.06, 0.08),
+        ],
+    ] {
+        assert_eq!(ap_recovery_close_point(&rows), None, "{rows:?}");
+    }
+}
+
+#[test]
+fn raid_preexisting_ap_recovery_only_allows_two_verified_battle_closes() {
+    let close = Point::new(0.499, 0.8555);
+    let configured = RaidApPolicy::for_battle(true, false);
+    let manual = "出现 AP 恢复弹窗且未能自动关闭，请手动关闭后重试";
+    for taps in 0..2 {
+        assert_eq!(configured.close_point(Some(close), taps), Ok(close));
+        assert_eq!(configured.close_point(None, taps).unwrap_err(), manual);
+    }
+    assert_eq!(configured.close_point(Some(close), 2).unwrap_err(), manual);
+
+    let pause = "出现 AP 恢复弹窗，已暂停柱子战定位";
+    for point in [Some(close), None] {
+        assert_eq!(
+            RaidApPolicy::for_battle(false, false).close_point(point, 0).unwrap_err(),
+            "当前游戏停在「行动力回复」弹窗，且当前队伍未勾选任何回复道具；请在「运行设置 → 行动力恢复」下方勾选苹果，或关闭弹窗后重试"
+        );
+        for policy in [
+            RaidApPolicy::Pause,
+            RaidApPolicy::for_battle(false, true),
+            RaidApPolicy::for_battle(true, true),
+        ] {
+            assert_eq!(policy.close_point(point, 0).unwrap_err(), pause);
+        }
+        // Travel must reject the popup before any underlying row can reach preflight.
+        let reading = ActivityReading::ApRecovery(point);
+        assert_eq!(reading.into_page().err().as_deref(), Some(pause));
+    }
+}
+
+#[test]
+fn sent_screen_classifies_support_ap_recovery_and_wait_for_every_receipt() {
+    use SentScreenOutcome::*;
+
+    for (sent, pods, clear_receipt) in [
+        (Sent::Row, 0, true),
+        (Sent::Row, 1, false),
+        (Sent::Confirmation, 0, false),
+        (Sent::Confirmation, 1, false),
+    ] {
+        for allow_handoff in [false, true] {
+            let classify = |screen| classify_sent_screen(screen, allow_handoff, sent, pods);
+            assert_eq!(classify(Screen::SupportSelect), ArrivedSupport);
+            assert_eq!(
+                classify(Screen::APRecovery),
+                if allow_handoff {
+                    HandoffApRecovery
+                } else {
+                    FailInsufficientAp { clear_receipt }
+                },
+                "sent={sent:?} pods={pods} allow_handoff={allow_handoff}"
+            );
+            assert_eq!(classify(Screen::Unknown), Wait);
+            assert_eq!(classify(Screen::TeamConfirm), Wait);
+        }
+    }
+}
+
+#[test]
+fn sent_ap_recovery_only_releases_safe_receipts_and_binds_a_handoff_before_clearing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("activity-entry.json");
+    let pending = || read_json_or_default::<Option<Receipt>>(&path, "test").unwrap();
+    for (sent, pods, handoff, keep) in [
+        (Sent::Row, 0, false, false),
+        (Sent::Row, 1, false, true),
+        (Sent::Confirmation, 0, false, true),
+        (Sent::Confirmation, 1, false, true),
+        (Sent::Row, 0, true, false),
+        (Sent::Confirmation, 1, true, false),
+    ] {
+        let mut q = quest(if sent == Sent::Row { "raid" } else { "grand" });
+        q.storm_pods = pods;
+        let receipt = Receipt {
+            quest_id: q.quest_id,
+            serial: "device".into(),
+            sent,
+            ap: Some(q.ap),
+            storm_pods: Some(pods),
+        };
+        write_json_atomic(&path, &Some(receipt), "test").unwrap();
+        let outcome = classify_sent_screen(Screen::APRecovery, handoff, sent, pods);
+        let mut remembered = false;
+        let result = resolve_sent_screen(outcome, &q, &path, |target| {
+            assert_eq!(pending().unwrap().quest_id, target.quest_id);
+            remembered = true;
+            Ok(())
+        });
+        assert_eq!(remembered, handoff);
+        assert_eq!(pending().is_some(), keep);
+        if handoff {
+            let arrived = result.unwrap().unwrap();
+            assert!(!arrived.confirmation_required);
+            assert_eq!((arrived.quest_id, arrived.storm_pods), (q.quest_id, pods));
+            assert_eq!(
+                arrived.message,
+                format!(
+                    "已点选「{}」，检测到 AP 回复弹窗，交由战斗流程按设置处理",
+                    q.title
+                )
+            );
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                "当前行动力不足（游戏已弹出「行动力回复」窗口），尚未进入助战页；请先补充体力后重试"
+            );
+        }
+    }
+}
+
+#[test]
+fn sent_receipt_survives_unknown_and_route_save_failure_until_support_is_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("activity-entry.json");
+    let q = quest("grand");
+    let receipt = Receipt {
+        quest_id: q.quest_id,
+        serial: "device".into(),
+        sent: Sent::Confirmation,
+        ap: Some(q.ap),
+        storm_pods: Some(q.storm_pods),
+    };
+    write_json_atomic(&path, &Some(receipt), "test").unwrap();
+    let pending = || read_json_or_default::<Option<Receipt>>(&path, "test").unwrap();
+    let outcome = |screen| classify_sent_screen(screen, true, Sent::Confirmation, q.storm_pods);
+
+    let waiting = resolve_sent_screen(outcome(Screen::Unknown), &q, &path, |_| {
+        panic!("unknown screen cannot bind a route")
+    });
+    assert!(waiting.unwrap().is_none());
+    assert!(pending().is_some());
+    let failed = resolve_sent_screen(outcome(Screen::APRecovery), &q, &path, |_| {
+        Err("路线保存失败".into())
+    });
+    assert_eq!(failed.unwrap_err(), "路线保存失败");
+    assert!(pending().is_some());
+
+    let arrival = resolve_sent_screen(outcome(Screen::SupportSelect), &q, &path, |target| {
+        assert_eq!(pending().unwrap().quest_id, target.quest_id);
+        Ok(())
+    })
+    .unwrap()
+    .unwrap();
+    assert!(!arrival.confirmation_required);
+    assert_eq!(arrival.message, format!("已到达「{}」助战页", q.title));
+    assert!(pending().is_none());
+}
+
 #[test]
 fn recovery_clears_only_a_pending_ingress_receipt() {
     let dir = tempfile::tempdir().unwrap();
@@ -2166,6 +2352,436 @@ fn raid_confusables_duplicates_and_nonmonotone_siblings_retry_without_input() {
         raid_list(&rows, "Ｍ光谱追忆战α", 40),
         RaidList::Target(_)
     ));
+}
+
+fn raid_fragment(text: &str, confidence: f64, x: f64, y: f64, w: f64, h: f64) -> OcrFragment {
+    OcrFragment {
+        text: text.into(),
+        region: area(x, y, w, h),
+        ocr_confidence: confidence,
+    }
+}
+
+const FROZEN_ALPHA: &str = "大蛇·冻土 追忆战α";
+const FROZEN_BETA: &str = "大蛇·冻土 追忆战β";
+
+// CN Lostbelt-No.1, 1920x1080, PP-OCRv6 at 2x with activity title completion.
+fn frozen_alpha_frame() -> Vec<OcrFragment> {
+    vec![
+        raid_fragment("关闭", 1., 0.058, 0.025, 0.052, 0.062),
+        raid_fragment("推荐", 1., 0.882, 0.224, 0.032, 0.032),
+        raid_fragment("大蛇·冻土追忆战α", 1., 0.606, 0.243, 0.139, 0.036),
+        raid_fragment("等级120**倾向", 0.899, 0.864, 0.246, 0.095, 0.043),
+        raid_fragment("编制需符合要求", 1., 0.496, 0.367, 0.101, 0.033),
+        raid_fragment("AP 40", 0.958, 0.611, 0.344, 0.051, 0.040),
+        raid_fragment("-完成-", 0.809, 0.511, 0.396, 0.078, 0.047),
+        raid_fragment("完里常任务77", 0.698, 0.380, 0.771, 0.074, 0.071),
+        raid_fragment("剩余4日", 0.986, 0.386, 0.825, 0.065, 0.032),
+        raid_fragment("等级187/190", 0.998, 0.164, 0.846, 0.131, 0.051),
+        raid_fragment("菜单", 0.997, 0.895, 0.875, 0.063, 0.061),
+        raid_fragment("行动力72/1500/9", 0.995, 0.137, 0.915, 0.166, 0.042),
+        raid_fragment("完全回复剩余06:27:30", 0.998, 0.145, 0.958, 0.157, 0.039),
+        // Additional left-map counters to exercise the list boundary.
+        raid_fragment("剩余12345体", 0.99, 0.102, 0.262, 0.128, 0.034),
+        raid_fragment("剩余0体", 0.99, 0.216, 0.531, 0.088, 0.034),
+    ]
+}
+
+#[test]
+fn raid_after_clear_still_requires_verified_cost_on_the_target_row() {
+    let mut rows = frozen_alpha_frame();
+    rows.push(raid_fragment("上次执行", 0.999, 0.482, 0.224, 0.059, 0.049));
+    // Same 1080p replay before and after the sidecar's two local reads.
+    rows[5] = raid_fragment("AP 40", 0.86906, 0.611, 0.344, 0.05, 0.04);
+    assert_eq!(raid_list(&rows, FROZEN_ALPHA, 40), RaidList::Unreadable);
+    rows[5].ocr_confidence = 0.9995;
+    assert!(matches!(
+        raid_list(&rows, FROZEN_ALPHA, 40),
+        RaidList::Target(_)
+    ));
+    rows[5].text = "AP 20".into();
+    assert_eq!(raid_list(&rows, FROZEN_ALPHA, 40), RaidList::WrongAp);
+}
+
+#[test]
+fn raid_live_1706_weekly_slash_read_as_one_keeps_the_frozen_alpha_target() {
+    // Relevant lines from live_1706.png. Reuse the 1080p layout for boxes
+    // without reported coordinates, keeping the exact PP-OCRv6 counter box.
+    let rows = [
+        raid_fragment("关闭", 1., 0.058, 0.025, 0.052, 0.062),
+        raid_fragment("大蛇·冻土追忆战α", 1., 0.606, 0.243, 0.139, 0.036),
+        raid_fragment("等级120★*★倾向", 0.899, 0.864, 0.246, 0.095, 0.043),
+        raid_fragment("AP 40", 0.958, 0.611, 0.344, 0.051, 0.040),
+        raid_fragment("Lostbelt-No.1", 0.99, 0.20, 0.66, 0.13, 0.04),
+        raid_fragment("周常任务", 0.99, 0.380, 0.771, 0.074, 0.032),
+        raid_fragment("完成217", 0.885, 0.385, 0.799, 0.064, 0.033),
+        raid_fragment("剩余4日", 0.986, 0.386, 0.825, 0.065, 0.032),
+        raid_fragment("菜单", 0.997, 0.895, 0.875, 0.063, 0.061),
+        raid_fragment("行动力156/1500/9", 0.995, 0.137, 0.915, 0.166, 0.042),
+    ];
+    assert!(!raid_obscured(&rows));
+    assert_eq!(
+        raid_list(&rows, FROZEN_ALPHA, 40),
+        RaidList::Target(Point::new(0.606 + 0.139 / 2., 0.243 + 0.036 / 2.))
+    );
+}
+
+#[test]
+fn raid_cn_ocr_alpha_with_master_ap_and_weekly_hud_enters_only_the_verified_row() {
+    use crate::commands::automation::cn_nav::{arbitrate_cn_modal_from_unified, CnModalDecision};
+    let rows = frozen_alpha_frame();
+    assert!(matches!(
+        arbitrate_cn_modal_from_unified(None, &rows),
+        CnModalDecision::None
+    ));
+    assert!(!raid_obscured(&rows));
+    let point = Point::new(0.606 + 0.139 / 2., 0.243 + 0.036 / 2.);
+    assert_eq!(raid_list(&rows, FROZEN_ALPHA, 40), RaidList::Target(point));
+    let mut v = view("loading");
+    v.rows = rows;
+    let q = ActivityQuest {
+        title: FROZEN_ALPHA.into(),
+        storm_pods: 0,
+        ..quest("raid")
+    };
+    assert!(matches!(
+        RouteState::default().next(&v, &q, true),
+        Ok(Action::EnterRow(p)) if p == point
+    ));
+}
+
+#[test]
+fn raid_cn_ocr_delta_gamma_beta_allows_scrolling_for_alpha_and_selecting_beta() {
+    use crate::commands::automation::cn_nav::{arbitrate_cn_modal_from_unified, CnModalDecision};
+    // The second capture supplied positions and scores. Reuse matching box sizes from frame 1.
+    let rows = vec![
+        raid_fragment("大蛇·冻土追忆战δ", 0.999, 0.606, 0.261, 0.139, 0.036),
+        raid_fragment("等级100*★倾向", 0.883, 0.864, 0.263, 0.095, 0.043),
+        raid_fragment("AP 40", 0.927, 0.612, 0.361, 0.051, 0.040),
+        raid_fragment("大蛇·冻土追忆战γ", 0.999, 0.607, 0.522, 0.139, 0.036),
+        raid_fragment("等级100**★倾问", 0.857, 0.864, 0.522, 0.095, 0.043),
+        raid_fragment("AP 40", 0.941, 0.611, 0.619, 0.051, 0.040),
+        raid_fragment("完里常任务77", 0.697, 0.380, 0.771, 0.074, 0.071),
+        raid_fragment("大蛇·冻土追忆战β", 1., 0.606, 0.781, 0.139, 0.036),
+        raid_fragment("等级110***倾问", 0.890, 0.864, 0.782, 0.095, 0.043),
+        raid_fragment("剩余4日", 0.994, 0.387, 0.825, 0.065, 0.032),
+        raid_fragment("AP 40", 0.946, 0.611, 0.881, 0.051, 0.040),
+        raid_fragment("行动力72/1500/9", 0.965, 0.136, 0.914, 0.166, 0.042),
+        raid_fragment("距离下一次回复剩余02:20", 0.999, 0.145, 0.960, 0.157, 0.039),
+    ];
+    assert!(matches!(
+        arbitrate_cn_modal_from_unified(None, &rows),
+        CnModalDecision::None
+    ));
+    assert!(!raid_obscured(&rows));
+    assert!(matches!(
+        raid_list(&rows, FROZEN_ALPHA, 40),
+        RaidList::Siblings(_)
+    ));
+    assert_eq!(
+        raid_list(&rows, FROZEN_BETA, 40),
+        RaidList::Target(Point::new(0.606 + 0.139 / 2., 0.781 + 0.036 / 2.))
+    );
+    let mut v = view("loading");
+    v.rows = rows;
+    let q = ActivityQuest {
+        title: FROZEN_ALPHA.into(),
+        storm_pods: 0,
+        ..quest("raid")
+    };
+    assert!(matches!(
+        RouteState::default().next(&v, &q, true),
+        Ok(Action::Scroll(_))
+    ));
+}
+
+#[test]
+fn raid_cn_ocr_split_levels_verify_beta_alpha_but_reject_swapped_titles() {
+    let mut rows = vec![
+        raid_fragment("大蛇·冻土追忆战β", 1., 0.606, 0.261, 0.139, 0.036),
+        raid_fragment("等级110***倾问", 0.890, 0.864, 0.262, 0.095, 0.043),
+        raid_fragment("AP 40", 0.946, 0.611, 0.361, 0.051, 0.040),
+        raid_fragment("推荐", 1., 0.882, 0.503, 0.032, 0.032),
+        raid_fragment("大蛇·冻土追忆战α", 1., 0.606, 0.522, 0.139, 0.036),
+        raid_fragment("等级120**倾向", 0.899, 0.864, 0.525, 0.095, 0.043),
+        raid_fragment("AP 40", 0.958, 0.611, 0.623, 0.051, 0.040),
+    ];
+    for title in [FROZEN_ALPHA, FROZEN_BETA] {
+        assert!(matches!(raid_list(&rows, title, 40), RaidList::Target(_)));
+    }
+    rows[0].text = FROZEN_ALPHA.into();
+    rows[4].text = FROZEN_BETA.into();
+    assert_eq!(raid_list(&rows, FROZEN_ALPHA, 40), RaidList::Unreadable);
+}
+
+#[test]
+fn raid_cn_ocr_noisy_stars_only_distinguish_equal_levels_with_an_exact_count() {
+    let read = |order: &str, label: &str| {
+        let mut rows = raid_rows(order);
+        rows.push(raid_fragment(label, 0.857, 0.864, 0.152, 0.095, 0.043));
+        raid_list(&rows, &rows[2].text, 40)
+    };
+    for (order, label) in [
+        ("αβ", "等级120**倾向"),
+        ("δγ", "等级100★★倾向"),
+        ("γδ", "等级100**★倾问"),
+        ("γδ", "推薦等級１００＊＊＊职阶"),
+    ] {
+        assert!(matches!(read(order, label), RaidList::Target(_)), "{label}");
+    }
+    assert_eq!(read("δγ", "等级100*★倾向"), RaidList::NeedsTierEvidence);
+    for label in [
+        "等级100**倾向",
+        "等级187/190",
+        "等级100***其他",
+        "等级100***倾问2",
+    ] {
+        assert_eq!(read("γδ", label), RaidList::NeedsTierEvidence, "{label}");
+    }
+    for label in ["等级110**倾问", "等级100****", "等级100★★倾向"] {
+        assert_eq!(read("γδ", label), RaidList::Unreadable, "{label}");
+    }
+}
+
+fn raid_delta_gamma_rows(order: &str, lower_level: &str) -> Vec<OcrFragment> {
+    let mut rows = raid_rows(order);
+    rows.push(raid_fragment(
+        "等级100*★倾向",
+        0.883,
+        0.864,
+        0.152,
+        0.095,
+        0.043,
+    ));
+    rows.push(raid_fragment(
+        lower_level,
+        0.857,
+        0.864,
+        0.272,
+        0.095,
+        0.043,
+    ));
+    rows
+}
+
+#[test]
+fn raid_cn_ocr_delta_gamma_three_stars_verify_only_the_matching_order() {
+    let mut claimed = raid_delta_gamma_rows("δγ", "等级100**★倾问");
+    let swapped = raid_delta_gamma_rows("γδ", "等级100**★倾问");
+    for title in ["Ｍ光谱追忆战δ", "Ｍ光谱追忆战γ"] {
+        assert!(matches!(
+            raid_list(&claimed, title, 40),
+            RaidList::Target(_)
+        ));
+        assert_eq!(raid_list(&swapped, title, 40), RaidList::Unreadable);
+    }
+    // Even after ruling out the swap, every reading must fit the claimed order.
+    claimed.push(raid_fragment("等级100★★", 0.99, 0.864, 0.274, 0.095, 0.043));
+    assert_eq!(
+        raid_list(&claimed, "Ｍ光谱追忆战δ", 40),
+        RaidList::Unreadable
+    );
+}
+
+#[test]
+fn raid_cn_ocr_delta_gamma_ambiguous_two_stars_only_allow_rereading_in_either_order() {
+    for order in ["δγ", "γδ"] {
+        let mut v = view("loading");
+        v.rows = raid_delta_gamma_rows(order, "等级100*★倾问");
+        for title in ["Ｍ光谱追忆战δ", "Ｍ光谱追忆战γ"] {
+            let q = ActivityQuest {
+                title: title.into(),
+                storm_pods: 0,
+                ..quest("raid")
+            };
+            assert_eq!(raid_list(&v.rows, title, 40), RaidList::NeedsTierEvidence);
+            for enter in [false, true] {
+                let mut route = RouteState::default();
+                for _ in 0..2 {
+                    assert!(matches!(route.next(&v, &q, enter), Ok(Action::Wait)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn raid_cn_ocr_hud_exceptions_require_both_the_text_and_the_region() {
+    for text in [
+        "周常任务",
+        "完里常任务77",
+        "完常任务7I7",
+        "完常任77",
+        "完常任IT7",
+        "完常任7IT7",
+        "完成 2/7",
+        "周常任务 完成 2/7",
+        "剩余4小时",
+        "完成217",
+        "完成2l7",
+        "完成2|7",
+        "完成27",
+        "已全部完成",
+        "全部完成",
+    ] {
+        let badge = |x, y| raid_fragment(text, 1., x, y, 0.074, 0.04);
+        assert!(!raid_obscured(&[badge(0.36, 0.72)]), "{text}");
+        assert!(!raid_obscured(&[badge(0.38, 0.77)]), "{text}");
+        assert!(!raid_obscured(&[badge(0.469, 0.86)]), "{text}");
+        assert!(raid_obscured(&[badge(0.35, 0.77)]), "{text}");
+        assert!(raid_obscured(&[badge(0.38, 0.71)]), "{text}");
+    }
+    let counter = |x, y| {
+        [
+            raid_fragment("行动力72/1500/9", 0.995, x, y, 0.166, 0.042),
+            raid_fragment("完全回复剩余06:27:30", 0.998, x, y, 0.157, 0.039),
+        ]
+    };
+    assert!(!raid_obscured(&counter(0.359, 0.88)));
+    assert!(raid_obscured(&counter(0.36, 0.88)));
+    assert!(raid_obscured(&counter(0.137, 0.879)));
+}
+
+#[test]
+fn raid_countdown_missing_colons_is_ignored_only_in_the_master_hud() {
+    for text in [
+        "完全回复剩余062730",
+        "完全回复剩余06:2730",
+        "完全回复剩余0627:30",
+        "距离下一次回复剩余0220",
+    ] {
+        // Keep an independent AP cue outside the HUD so filtering the
+        // ordinary AP counter alone cannot make this test pass.
+        let rows = |x, y| {
+            [
+                raid_fragment("行动力", 1., 0.3, 0.4, 0.12, 0.04),
+                raid_fragment(text, 1., x, y, 0.157, 0.039),
+            ]
+        };
+        assert!(!raid_obscured(&rows(0.145, 0.958)), "{text}");
+        assert!(raid_obscured(&rows(0.36, 0.958)), "{text}");
+        assert!(raid_obscured(&rows(0.145, 0.879)), "{text}");
+    }
+}
+
+#[test]
+fn raid_outer_map_plaques_allow_navigation_but_never_authorize_a_row_tap() {
+    for (x, y) in [(0.29, 0.67), (0.385, 0.799), (0.385, 0.85)] {
+        let plaque = |text: &str| raid_fragment(text, 0.99, x, y, 0.13, 0.04);
+        for name in (1..=7)
+            .map(|i| format!("Lostbelt-No.{i}"))
+            .chain([
+                "Lostbelt-NO_No.".into(),
+                "Lostbelt No.1".into(),
+                "Lostbelt-No1".into(),
+                "lostbeltnono".into(),
+            ])
+        {
+            let rows = [plaque(&name)];
+            assert!(!raid_obscured(&rows), "{name}");
+            assert_eq!(raid_list(&rows, FROZEN_ALPHA, 40), RaidList::Outside);
+        }
+        for text in [
+            "未知按钮",
+            "Lostbelt-No.8",
+            "Lostbelt-No.10",
+            "Lostbelt-No.1使用",
+        ] {
+            let rows = [plaque(text)];
+            assert!(raid_obscured(&rows), "{text}");
+            assert_eq!(raid_list(&rows, FROZEN_ALPHA, 40), RaidList::Unreadable);
+        }
+        let modal = [
+            plaque("Lostbelt-No.1"),
+            raid_fragment("使用圣晶石", 0.99, 0.4, 0.4, 0.2, 0.04),
+        ];
+        assert!(raid_obscured(&modal));
+        assert_eq!(raid_list(&modal, FROZEN_ALPHA, 40), RaidList::Unreadable);
+    }
+}
+
+#[test]
+fn raid_cn_ocr_hud_exceptions_never_hide_modal_or_unknown_button_text() {
+    for text in [
+        "前往商店",
+        "确认",
+        "关闭",
+        "取消",
+        "重试",
+        "使用",
+        "未知按钮",
+        "完成2X7",
+        "完成217使用",
+        "好的",
+        "确定",
+        "使用圣晶石",
+        "行动力回复",
+        "是否续关",
+        "复活",
+        "未知文字",
+        "周常任务确认",
+        "剩余4日前往商店",
+    ] {
+        for y in [0.771, 0.825, 0.86] {
+            let mut rows = frozen_alpha_frame();
+            rows.push(raid_fragment(text, 1., 0.380, y, 0.074, 0.04));
+            assert_eq!(
+                raid_list(&rows, FROZEN_ALPHA, 40),
+                RaidList::Unreadable,
+                "{text} at {y}"
+            );
+        }
+    }
+    for text in [
+        "果实",
+        "黄金果实",
+        "使用圣晶石",
+        "行动力回复",
+        "行动力72/150回复",
+    ] {
+        let mut rows = frozen_alpha_frame();
+        rows.push(raid_fragment(text, 1., 0.137, 0.915, 0.166, 0.042));
+        assert_eq!(
+            raid_list(&rows, FROZEN_ALPHA, 40),
+            RaidList::Unreadable,
+            "{text}"
+        );
+    }
+    let mut rows = frozen_alpha_frame();
+    rows.push(raid_fragment("行动力", 1., 0.30, 0.40, 0.12, 0.04));
+    rows.push(raid_fragment("回复", 1., 0.30, 0.47, 0.12, 0.04));
+    assert_eq!(raid_list(&rows, FROZEN_ALPHA, 40), RaidList::Unreadable);
+}
+
+#[test]
+fn raid_obscured_reason_reports_the_same_veto_as_the_click_guard() {
+    let clear = frozen_alpha_frame();
+    assert_eq!(raid_obscured_reason(&clear), None);
+    assert!(!raid_obscured(&clear));
+    for text in [
+        "完成217",
+        "Lostbelt-No.1",
+        "未知按钮",
+        "确认",
+        "重试",
+        "行动力回复",
+        "使用圣晶石",
+        "是否续关",
+        "通信错误",
+    ] {
+        let mut rows = clear.clone();
+        rows.push(raid_fragment(text, 0.99, 0.385, 0.799, 0.064, 0.033));
+        let reason = raid_obscured_reason(&rows);
+        assert_eq!(reason.is_some(), raid_obscured(&rows), "{text}");
+        assert_eq!(
+            reason.is_none(),
+            matches!(text, "完成217" | "Lostbelt-No.1")
+        );
+        if text == "未知按钮" {
+            let detail = reason.unwrap();
+            assert!(detail.contains(text) && detail.contains("0.385") && detail.contains("0.799"));
+        }
+    }
 }
 
 #[test]

@@ -41,9 +41,12 @@ def _artwork_score(img: np.ndarray, path: str, slot: int, kind: str) -> float:
         size = (card_width, max(1, round(raw.shape[0] * card_width / raw.shape[1])))
         scaled = cv2.resize(raw, size, interpolation=cv2.INTER_AREA)
         th = scaled.shape[0]
+        # Mash's fixed costume has a “灵衣固定” badge starting at 60% of
+        # card width. Keep her face to the left of it, at the usual threshold.
+        right = .58 if Path(path).stem == "narrow_servant_800190" else .85
         template = scaled[
             round(.16 * th):round(.43 * th),
-            round(.2 * card_width):round(.85 * card_width),
+            round(.2 * card_width):round(right * card_width),
         ]
         top, bottom = SERVANT_REGION_Y, SERVANT_REGION_BOTTOM
     else:

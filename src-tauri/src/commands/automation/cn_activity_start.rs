@@ -156,7 +156,10 @@ fn drive(
 }
 
 pub(super) enum EntrySession<'a> {
-    Battle((u32, u32)),
+    Battle {
+        input_size: (u32, u32),
+        allow_ap_recovery_handoff: bool,
+    },
     Scheduler(cn_activity::ScheduledEntry<'a>),
 }
 
@@ -193,15 +196,19 @@ pub(super) fn enter(
                 None
             };
             let preview = match &mut self.session {
-                EntrySession::Battle(size) => cn_activity::travel_in_battle_session(
+                EntrySession::Battle {
+                    input_size,
+                    allow_ap_recovery_handoff,
+                } => cn_activity::travel_in_battle_session(
                     self.app,
                     quest.clone(),
                     enter,
                     self.cv,
                     self.device,
-                    *size,
+                    *input_size,
                     self.cancel,
                     fast_confirm,
+                    *allow_ap_recovery_handoff,
                 ),
                 EntrySession::Scheduler(session) => session.travel(
                     self.app,
@@ -406,6 +413,40 @@ mod tests {
         ));
         assert_eq!(resumed.calls, [(false, 40, 0)]);
         assert_eq!(resumed.resources, (0, 0));
+    }
+
+    #[test]
+    fn raid_ap_recovery_handoff_arrives_without_resubmitting_the_row() {
+        let q = ActivityQuest {
+            title: "大蛇·冻土 追忆战α".into(),
+            kind: "raid".into(),
+            storm_pods: 0,
+            ..quest()
+        };
+        let message = format!(
+            "已点选「{}」，检测到 AP 回复弹窗，交由战斗流程按设置处理",
+            q.title
+        );
+        let handoff = ActivityPreview {
+            title: q.title.clone(),
+            message: message.clone(),
+            ..quote(40, 0, false)
+        };
+        let preview = ActivityPreview {
+            title: q.title.clone(),
+            ..quote(40, 0, true)
+        };
+        let mut fresh = sim(vec![Ok(preview), Ok(handoff.clone())], None);
+        let mut resumed = sim(vec![Ok(handoff)], None);
+        for game in [&mut fresh, &mut resumed] {
+            let EntryResult::Arrived(arrival) = drive(game, q.clone(), false).unwrap() else {
+                panic!("AP recovery must pass control to the battle runner");
+            };
+            assert!(!arrival.confirmation_required);
+            assert_eq!(arrival.message, message);
+        }
+        assert_eq!(fresh.calls, [(false, 40, 0), (true, 40, 0)]);
+        assert_eq!(resumed.calls, [(false, 40, 0)]);
     }
 
     #[test]

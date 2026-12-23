@@ -180,6 +180,14 @@ impl Runner {
         Ok(true)
     }
 
+    fn story_overtime_attack_message(&self) -> &'static str {
+        if self.config.story_universal_auto {
+            "主线通用自动打法：全员可用宝具优先，随后按红>蓝>绿出卡"
+        } else {
+            "剧情长线兜底：全员可用宝具优先，随后按红>蓝>绿出卡"
+        }
+    }
+
     pub(crate) fn handle_attack(&mut self) -> AutomationResult<()> {
         if !battle_step!(
             self,
@@ -266,10 +274,7 @@ impl Runner {
         };
         if self.is_story_clear_overtime_turn() {
             let fallback = story_generic_attack_priority("story_overtime");
-            self.emit(
-                "Attack",
-                "剧情长线兜底：全员可用宝具优先，随后按红>蓝>绿出卡",
-            );
+            self.emit("Attack", self.story_overtime_attack_message());
             self.pick_and_tap_attack_cards(
                 &cards,
                 &nps,
@@ -508,4 +513,27 @@ impl Runner {
             self.advanced_party_ids_after_control(scene, executed_control_count)
         }
     }
+}
+
+#[test]
+fn story_attack_on_turn_two_reports_universal_auto_or_script_fallback() {
+    let project = crate::commands::projects::new_project("test".into(), false, Default::default());
+    let mut config = RunConfig::from_project(&project);
+    config.story_clear = true;
+    config.story_universal_auto = true;
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+    let mut runner = Runner::cancel_on_detection(config, &run);
+    runner.scenes = runner.config.story_auto_scenes().unwrap();
+    assert!(!runner.is_story_clear_overtime_turn());
+    runner.battle.current_turn_index = 1;
+    assert!(runner.is_story_clear_overtime_turn());
+    assert_eq!(
+        runner.story_overtime_attack_message(),
+        "主线通用自动打法：全员可用宝具优先，随后按红>蓝>绿出卡"
+    );
+    runner.config.story_universal_auto = false;
+    assert_eq!(
+        runner.story_overtime_attack_message(),
+        "剧情长线兜底：全员可用宝具优先，随后按红>蓝>绿出卡"
+    );
 }

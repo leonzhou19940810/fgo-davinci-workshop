@@ -294,8 +294,27 @@ fn subtitle_for<'a>(war: &str, full: &'a str) -> &'a str {
 }
 
 pub(super) const ARCHIVE_MAIN_INTERLUDE: &str = "main-interlude";
+const FINAL_CHAPTER_HEADER: &str = "Lostbelt No.0";
+
+fn is_final_chapter(war: &str, full: &str) -> bool {
+    war.trim() == "终章" || full.trim() == "终章"
+}
+
+// Event quest titles can also end in 终章. The short label needs a full match.
+fn final_chapter_short_title(value: &str) -> bool {
+    matches!(value, "终章" | "第2部终章")
+}
 
 fn chapter_aliases(war: &str, full: &str) -> &'static [&'static str] {
+    if is_final_chapter(war, full) {
+        return &[
+            "人理诈称天球",
+            "马里斯迦勒底亚斯",
+            "人理诈称天球马里斯迦勒底亚斯",
+            FINAL_CHAPTER_HEADER,
+            "终章",
+        ];
+    }
     const SCRAMBLE: &[&str] = &["凹型虚数怪理", "幻想海沟", "虚数大海战", "幻想急航"];
     if SCRAMBLE
         .iter()
@@ -369,13 +388,20 @@ pub(super) fn chapter_matches(rows: &[OcrFragment], war: &str, full: &str) -> bo
     let matches = |label: &str| {
         label.chars().count() >= 4 && !generic_prefix(label) && contains_whole_token(&header, label)
     };
+    let matches_key = |key: &str| {
+        if key == "终章" {
+            final_chapter_short_title(&header)
+        } else {
+            contains_whole_token(&header, key)
+        }
+    };
     matches(&suffix)
         || matches(&place)
         || distinctive_segments(subtitle).any(|label| contains_whole_token(&header, &label))
-        || distinctive_war_key(war).is_some_and(|w| contains_whole_token(&header, &w))
+        || distinctive_war_key(war).is_some_and(|w| matches_key(&w))
         || chapter_aliases(war, full)
             .iter()
-            .any(|alias| contains_whole_token(&header, &canonical(alias)))
+            .any(|alias| matches_key(&canonical(alias)))
 }
 
 /// Identify Lostbelt No.7 (纳维·米克特兰), which is a 9-layer 3D vertical pit
@@ -849,6 +875,9 @@ pub(super) enum BannerClearVerdict {
 
 pub(super) fn banner_match(rows: &[OcrFragment], war: &str, full: &str) -> Option<BannerHit> {
     let suffix = chapter_suffix(war, full);
+    let final_chapter = is_final_chapter(war, full);
+    let short_final_title = suffix == "终章" && final_chapter;
+    let final_header = final_chapter.then(|| canonical(FINAL_CHAPTER_HEADER));
     let subtitle = subtitle_for(war, full);
     let war_key = distinctive_war_key(war);
     let exclusions: Vec<String> = chapter_exclusions(war, full)
@@ -887,11 +916,14 @@ pub(super) fn banner_match(rows: &[OcrFragment], war: &str, full: &str) -> Optio
             if excluded_ys.iter().any(|ey| (ey - cy).abs() <= 0.12) {
                 return None;
             }
-            let body_match = (!suffix.is_empty()
-                && suffix.chars().count() >= 2
-                && value.ends_with(&suffix))
-                || labels.contains(&value);
-            let war_match = war_key.as_ref().is_some_and(|w| value == *w);
+            let suffix_match = if short_final_title {
+                final_chapter_short_title(&value)
+            } else {
+                suffix.chars().count() >= 2 && value.ends_with(&suffix)
+            };
+            let header_alias = final_header.as_ref() == Some(&value);
+            let body_match = !header_alias && (suffix_match || labels.contains(&value));
+            let war_match = header_alias || war_key.as_ref().is_some_and(|w| value == *w);
             (body_match || war_match).then_some((row, war_match && !body_match))
         })
         .collect();

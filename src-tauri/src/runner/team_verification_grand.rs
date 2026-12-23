@@ -168,16 +168,18 @@ impl Runner {
         result: &mut TeamCheckResult,
         directory: &Path,
     ) -> Option<u32> {
-        if self.team_check_skipped() {
+        if self.manual_team_check_skipped() {
             return None;
         }
         let members = self.team_check_targets.owned_grand.clone();
         let image_path = directory.join("grand-ce.png");
-        let mut checked_any = false;
+        // The first tap normally relies on check_team for the member's identity.
+        // If that check was skipped, verify just the target before opening its popup.
+        let mut reverify_before_tap = self.config.skip_static_team_verification;
         check_grand_members(&members, &mut result.issues, |member, issues| {
             let outcome =
-                self.check_one_grand_member(member, &image_path, issues, checked_any);
-            checked_any = true;
+                self.check_one_grand_member(member, &image_path, issues, reverify_before_tap);
+            reverify_before_tap = true;
             outcome
         })
     }

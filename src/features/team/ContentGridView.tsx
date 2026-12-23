@@ -23,6 +23,7 @@ export function ContentGridView({
   ceDialogOpen,
   ceManageOpen,
   ceManageTarget,
+  ceMultiSelect,
   cePickerDisabledIds,
   ceServantId,
   clearAllCeConfirmOpen,
@@ -131,6 +132,7 @@ export function ContentGridView({
           }
         }}
         onSelect={handleCeSelect}
+        multiSelect={ceMultiSelect}
         craftEssences={craftEssences}
         grandBondOnly={showSupportGrandBondOption || showOwnedGrandBondOption}
         servantId={ceServantId}
@@ -158,7 +160,7 @@ export function ContentGridView({
           if (!ceManageTarget) return;
           updateTargetCraftEssences(
             ceManageTarget,
-            managedCraftEssences.filter((item) => item.id !== ce.id)
+            ids => ids.filter(id => id !== ce.id)
           );
         }}
         onReplace={(ce) => {

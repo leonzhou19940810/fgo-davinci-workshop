@@ -12,7 +12,7 @@ const devActivityQuests = [
 ];
 
 const devNow = Math.floor(Date.now() / 1000);
-const devSchedulerState: SchedulerState = {
+const devSchedulerDefaults: SchedulerState = {
   stateRevision: 0,
   phase: "sleeping",
   activeTaskId: null,
@@ -82,7 +82,7 @@ const devSchedulerState: SchedulerState = {
       enabled: false,
       priority: 25,
       resumePolicy: "restart",
-      config: { apCost: 40, apReserve: 0, minApToStart: 40, minStormPods: 1, maxRunsPerCycle: 3, intervalMinutes: 15, storyUniversalAuto: true, pauseOnSpecialQuests: true },
+      config: { apCost: 40, apReserve: 0, minApToStart: 40, minStormPods: 1, maxRunsPerCycle: 3, intervalMinutes: 15, storyUniversalAuto: false, pauseOnSpecialQuests: true },
       status: "idle",
       lastMessage: "请先配置队伍与主线章节后启用",
       consecutiveFailures: 0,
@@ -147,6 +147,7 @@ const devSchedulerState: SchedulerState = {
   ],
   serial: "127.0.0.1:5555",
 };
+const devSchedulerState = clone(devSchedulerDefaults);
 
 export function createMockWorkflowDock() {
   const dismissed = new Map<DismissWorkflowDockItem["kind"], string>();
@@ -415,7 +416,7 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
       return "测试消息已发送（开发模拟）" as T;
     }
     case "get_cn_scheduler_snapshot":
-      return clone(devSchedulerState) as T;
+      return clone(args?.defaultsOnly === true ? devSchedulerDefaults : devSchedulerState) as T;
     case "start_cn_scheduler":
       setSchedulerPhase("running");
       devSchedulerState.message = "调度器已启动，正在评估队列与终端体力";
