@@ -17,7 +17,7 @@ function mount(project: Project = PROJECT, save = vi.fn(async (next: Project) =>
   function Harness() {
     const [current, setCurrent] = useState(project);
     return <><ActivityQuestSettings key={current.id} project={current} disabled={false} onStateChange={state}
-      onUpdate={async next => { setCurrent(await save(next)); }} />
+      onUpdate={async (_id, _keys, edit) => { setCurrent(await save({ ...current, ...edit(current) })); }} />
       <button onClick={() => setCurrent({ id: "b", name: "乙", slots: [] })}>切换队伍</button></>;
   }
   renderWithTheme(<Harness />);

@@ -262,6 +262,10 @@ pub struct RunConfig {
     pub bond_rotation: Option<crate::BondRotationSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_dreamfire: Option<crate::models::AutoDreamfireSettings>,
+    /// Only the manual desktop battle page may opt in. Capture data is
+    /// resolved from the saved local project and never passed as a run flag.
+    #[serde(default)]
+    pub(crate) inventory_enhance: bool,
     #[serde(default)]
     pub use_teapot: bool,
     #[serde(default)]
@@ -526,6 +530,7 @@ impl RunConfig {
             storm_pod_restock: project.storm_pod_restock.clone(),
             bond_rotation: project.bond_rotation.clone(),
             auto_dreamfire: project.auto_dreamfire.clone(),
+            inventory_enhance: false,
             maintenance_id: None,
             project_id: project.id.clone(),
             scheduler_zero_spend: false,

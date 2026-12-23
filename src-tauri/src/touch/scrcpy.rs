@@ -43,6 +43,19 @@ impl TouchBackend for ScrcpyTouchBackend {
         TouchTiming::Streamed
     }
 
+    fn supports_continuous_hold(&self) -> bool {
+        true
+    }
+
+    fn hold_start(&mut self, x: u32, y: u32, max_ms: u32) -> Result<(), String> {
+        let (x, y) = project((x, y), self.screen_size, self.control.size)?;
+        self.control.hold_start(x, y, max_ms)
+    }
+
+    fn hold_end(&mut self) -> Result<(), String> {
+        self.control.hold_end()
+    }
+
     fn tap(&mut self, x: u32, y: u32) -> Result<(), String> {
         self.gesture((x, y), (x, y), 0, 40)
     }
@@ -66,6 +79,20 @@ impl TouchBackend for ScrcpyTouchBackend {
     }
 }
 
+fn project(point: (u32, u32), screen: (u32, u32), video: (u32, u32)) -> Result<(u32, u32), String> {
+    if screen.0 == 0 || screen.1 == 0 || video.0 == 0 || video.1 == 0 {
+        return Err("scrcpy gesture requires nonzero dimensions".into());
+    }
+    let scale = |value: u32, source: u32, target: u32| {
+        ((u64::from(value.min(source - 1)) * u64::from(target) / u64::from(source)) as u32)
+            .min(target - 1)
+    };
+    Ok((
+        scale(point.0, screen.0, video.0),
+        scale(point.1, screen.1, video.1),
+    ))
+}
+
 fn gesture_events(
     from: (u32, u32),
     to: (u32, u32),
@@ -86,21 +113,8 @@ fn gesture_events(
         .and_then(|duration| duration.checked_add(press_ms))
         .filter(|duration| *duration <= 60_000)
         .ok_or_else(|| "scrcpy gesture exceeds 60 seconds".to_string())?;
-    if screen.0 == 0 || screen.1 == 0 || video.0 == 0 || video.1 == 0 {
-        return Err("scrcpy gesture requires nonzero dimensions".into());
-    }
-    let project = |point: (u32, u32)| -> (u32, u32) {
-        let scale = |value: u32, source: u32, target: u32| {
-            ((u64::from(value.min(source - 1)) * u64::from(target) / u64::from(source)) as u32)
-                .min(target - 1)
-        };
-        (
-            scale(point.0, screen.0, video.0),
-            scale(point.1, screen.1, video.1),
-        )
-    };
-    let from = project(from);
-    let to = project(to);
+    let from = project(from, screen, video)?;
+    let to = project(to, screen, video)?;
     let event = |action, point: (u32, u32), at_ms| ScrcpyTouchEvent {
         action,
         x: point.0,

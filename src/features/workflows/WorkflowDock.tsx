@@ -471,9 +471,24 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                 {(maintenance.dreamfireLimit > 0 || maintenance.dreamfiresUsed > 0) &&
                   ` · 已自动喂梦火 ${maintenance.dreamfiresUsed}/${maintenance.dreamfireLimit} 次`}
               </Text>
+              {(maintenance.enhanceTriggers ?? 0) > 0 && <Text as="p" size="1" color="gray" mt="1" mb="0">
+                满仓强化 {maintenance.enhanceTriggers} 次 · 已核对 {maintenance.enhancedBatches ?? 0} 批 · 种火 {maintenance.enhancedCards ?? 0} 张 · QP {(maintenance.enhancedQp ?? 0).toLocaleString("zh-CN")}
+              </Text>}
+              {maintenance.pendingEnhancement && <Text as="p" size="1" color="amber" mt="1" mb="0">
+                本批结果未确认，请核对游戏中的从者等级和素材。结束任务不会再次投喂。
+              </Text>}
             </Box>
             <Flex gap="2" wrap="wrap" className="workflow-dock-actions">
-              {maintenance.canRetry && (
+              {maintenance.pendingEnhancement && (
+                <Button size="2" variant="soft" color="amber" disabled={busyKey === "maintenance"}
+                  onClick={() => void runAction("maintenance", async () => {
+                    await invoke("acknowledge_cn_inventory_batch", { id: maintenance.id });
+                    await refresh();
+                  })}>
+                  我已核对强化结果，结束本次任务
+                </Button>
+              )}
+              {maintenance.canRetry && !maintenance.pendingEnhancement && (
                 <Button
                   size="2"
                   disabled={busyKey === "maintenance"}
@@ -496,7 +511,7 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                   {exportingKeys.maintenance === maintenance.id ? "导出中…" : "导出脱敏诊断包"}
                 </Button>
               )}
-              {canDismiss("maintenance") ? (
+              {maintenance.pendingEnhancement ? null : canDismiss("maintenance") ? (
                 <Button size="2" variant="ghost" color="gray" onClick={() => void dismiss("maintenance")}>收起</Button>
               ) : (
                 <Button

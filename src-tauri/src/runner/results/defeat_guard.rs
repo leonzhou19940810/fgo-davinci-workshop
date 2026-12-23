@@ -325,6 +325,7 @@ impl Runner {
     ) -> AutomationResult<GuardedPoll> {
         match self.try_tap_at(point) {
             Ok(()) => Ok(GuardedPoll::Proceed),
+            Err(err) if err == click_firewall::AP_VETO => Ok(self.guard_ap_prompt()),
             // Dispatch observed the first hit after the pre-check. Re-read
             // the same area and never reuse the vetoed tap.
             Err(err) if err == click_firewall::BARE_DEFEAT => {
@@ -384,10 +385,12 @@ impl Runner {
                 }
             }
             if ap {
+                if !contains_defeat_revive_prompt(rows) {
+                    return Ok(self.guard_ap_prompt());
+                }
                 self.progress.lock_or_recover().ap_recovery_seen = true;
-                break "检测到 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石";
             }
-            if !revive {
+            if !ap && !revive {
                 let bare = contains_defeat_revive_prompt(rows);
                 let safe_tip = bare
                     && has_strategy_tip_header(rows)

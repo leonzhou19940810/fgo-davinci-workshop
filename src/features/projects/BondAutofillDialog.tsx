@@ -1,3 +1,4 @@
+import type { ProjectCommand } from "./projectSaveQueue";
 import { useEffect, useState } from "react";
 import { Badge, Button, Callout, Dialog, Flex, Spinner, Text } from "@radix-ui/themes";
 import { ReloadIcon } from "@radix-ui/react-icons";
@@ -16,7 +17,7 @@ export interface AutofillContext {
   servants: Servant[];
   craftEssences: CraftEssence[];
   openCapture: () => void;
-  applied: (project: Project) => void;
+  command: ProjectCommand;
 }
 
 interface Props extends AutofillContext {
@@ -32,7 +33,7 @@ const initialAnswers = () => ({
   rewardTiers: {} as Record<string, boolean>,
 });
 
-export function BondAutofillDialog({ project, server, assetRevision, servants, craftEssences, openCapture, applied, close, beforeRead }: Props) {
+export function BondAutofillDialog({ project, server, assetRevision, servants, craftEssences, openCapture, command, close, beforeRead }: Props) {
   const [sources, setSources] = useState<AutofillSource[]>([]);
   const [capture, setCapture] = useState("");
   const [answers, setAnswers] = useState(initialAnswers);
@@ -81,8 +82,8 @@ export function BondAutofillDialog({ project, server, assetRevision, servants, c
     setApplying(true);
     try {
       await beforeRead?.(project.id);
-      const saved = await invoke<Project>("apply_team_autofill", { previewId: preview.previewId });
-      applied(saved);
+      await command(project.id, "formation", () =>
+        invoke<Project>("apply_team_autofill", { previewId: preview.previewId }));
       close();
     } catch (e) {
       setError(String(e));

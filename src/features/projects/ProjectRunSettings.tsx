@@ -1,3 +1,4 @@
+import type { ProjectPatch } from "./projectSaveQueue";
 import { useState } from "react";
 import { Button, Flex, Select, Text, TextField } from "@radix-ui/themes";
 import { MinusIcon, PlusIcon } from "@radix-ui/react-icons";
@@ -8,7 +9,7 @@ import type { ProjectRecognitionSettings, SupportClassFilterMode } from "../../t
 
 interface ProjectRunSettingsProps {
   project: Project | null;
-  onUpdateProject: (project: Project) => Promise<void>;
+  onUpdateProject: ProjectPatch;
 }
 
 export function ProjectRunSettings({ project, onUpdateProject }: ProjectRunSettingsProps) {
@@ -23,10 +24,9 @@ export function ProjectRunSettings({ project, onUpdateProject }: ProjectRunSetti
     setSaving(true);
     setError(null);
     try {
-      await onUpdateProject({
-        ...project,
-        recognitionSettings: { ...project.recognitionSettings, ...patch },
-      });
+      await onUpdateProject(project.id, Object.keys(patch).map(key => "recognition:" + key), latest => ({
+        recognitionSettings: { ...latest.recognitionSettings, ...patch },
+      }));
     } catch (err) {
       setError(String(err));
     } finally {

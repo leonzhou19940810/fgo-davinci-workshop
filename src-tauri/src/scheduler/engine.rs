@@ -85,6 +85,9 @@ pub(crate) enum TaskOutcome {
         wake_at: i64,
         reason: String,
     },
+    InventoryFull {
+        reason: String,
+    },
     ReselectActivity {
         quest_id: u32,
         reason: String,
@@ -482,7 +485,25 @@ pub(crate) fn apply_task_outcome(
             state.tasks[idx].status = TaskStatus::Waiting;
             state.tasks[idx].last_message = reason.clone();
             state.message = format!("「{title}」挂起：{reason}");
-            state.push_log(now_ts, "info", Some(task_id), format!("「{title}」{reason}"));
+            state.push_log(
+                now_ts,
+                "info",
+                Some(task_id),
+                format!("「{title}」{reason}"),
+            );
+        }
+        TaskOutcome::InventoryFull { reason } => {
+            // The unhandled modal remains on screen. Do not give another
+            // scheduled action the device, and invalidate the pre-battle HUD.
+            state.hud = None;
+            state.tasks[idx].status = TaskStatus::Waiting;
+            state.tasks[idx].next_run_at = Some(now_ts.saturating_add(3600));
+            state.tasks[idx].last_message = reason.clone();
+            state.set_phase(SchedulerPhase::Paused);
+            state.next_wake_at = None;
+            state.message =
+                format!("「{title}」{reason}。排程未使用种火或 QP，清理后请返回终端再恢复");
+            state.push_log(now_ts, "warn", Some(task_id), state.message.clone());
         }
         TaskOutcome::ReselectActivity { quest_id, reason } => {
             let task = &mut state.tasks[idx];

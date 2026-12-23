@@ -247,6 +247,7 @@ pub fn run() {
             commands::automation::get_cn_battle_maintenance,
             commands::automation::retry_cn_battle_maintenance,
             commands::automation::cancel_cn_battle_maintenance,
+            commands::automation::acknowledge_cn_inventory_batch,
             commands::automation::prepare_cn_activity_quest,
             commands::automation::enter_cn_activity_quest,
             commands::automation::prepare_cn_bond_workflow,

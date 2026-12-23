@@ -37,7 +37,7 @@ function StatefulSettings({ initialProject, onSave }: {
   const [project, setProject] = useState(initialProject);
   return <ProjectSettingsDialog onSaveThreshold={saveThreshold}
     open project={project} onOpenChange={vi.fn()}
-    onUpdateProject={async (next) => { await onSave(next); setProject(next); }}
+    onUpdateProject={async (_id, _keys, edit) => { const next = { ...project, ...edit(project) }; await onSave(next); setProject(next); }}
   />;
 }
 
@@ -106,7 +106,7 @@ describe("ProjectSettingsDialog", () => {
         open
         project={project}
         onOpenChange={vi.fn()}
-        onUpdateProject={onUpdateProject}
+        onUpdateProject={async (_id, _keys, edit) => onUpdateProject({ ...project, ...edit(project) })}
       />
     );
 
@@ -166,7 +166,7 @@ describe("ProjectSettingsDialog", () => {
         open
         project={project}
         onOpenChange={vi.fn()}
-        onUpdateProject={onUpdateProject}
+        onUpdateProject={async (_id, _keys, edit) => onUpdateProject({ ...project, ...edit(project) })}
       />
     );
 
@@ -193,7 +193,7 @@ describe("ProjectSettingsDialog", () => {
         open
         project={project}
         onOpenChange={vi.fn()}
-        onUpdateProject={onUpdateProject}
+        onUpdateProject={async (_id, _keys, edit) => onUpdateProject({ ...project, ...edit(project) })}
       />
     );
 
@@ -267,7 +267,7 @@ describe("ProjectSettingsDialog", () => {
         open
         project={project}
         onOpenChange={vi.fn()}
-        onUpdateProject={onUpdateProject}
+        onUpdateProject={async (_id, _keys, edit) => onUpdateProject({ ...project, ...edit(project) })}
       />
     );
 
@@ -298,7 +298,7 @@ describe("ProjectSettingsDialog", () => {
         open
         project={project}
         onOpenChange={vi.fn()}
-        onUpdateProject={onUpdateProject}
+        onUpdateProject={async (_id, _keys, edit) => onUpdateProject({ ...project, ...edit(project) })}
       />
     );
 
@@ -326,7 +326,7 @@ describe("ProjectSettingsDialog", () => {
         open
         project={project}
         onOpenChange={vi.fn()}
-        onUpdateProject={onUpdateProject}
+        onUpdateProject={async (_id, _keys, edit) => onUpdateProject({ ...project, ...edit(project) })}
       />
     );
 

@@ -8,15 +8,109 @@ use super::{
 };
 use crate::commands::automation::cn_battle_maintenance as maintenance;
 use crate::commands::automation::cn_enhancement_entry::{
-    open_cn_bond_limit_linked, with_cn_menu_linked,
+    bond_selector_text, list_page_signature, open_cn_bond_limit_linked, with_cn_menu_linked,
+    BondPage,
 };
-use crate::commands::automation::{
-    cn_activity, cn_chapter, cn_daily, cn_ember_workflow, input_size_for_taps,
-};
+use crate::commands::automation::{cn_activity, cn_chapter, cn_daily, cn_ember_workflow, cn_nav};
 use crate::runner::RunConfig;
 use crate::screen::{Point, Screen};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+enum ScanPhase {
+    #[default]
+    SeekTop,
+    Audit,
+    Return,
+}
+
+#[derive(Default)]
+struct BondScan {
+    phase: ScanPhase,
+    previous: Option<BondPage>,
+    stationary: u8,
+    offset: i32,
+    candidate: Option<(f64, i32)>,
+    seen_thumb: bool,
+}
+
+impl BondScan {
+    // A missed swipe in the middle of a long list is not an endpoint.
+    // When there is no rail (short list), verify stasis twice.
+    fn arrive(&mut self, page: BondPage) -> Result<bool, String> {
+        let down = self.phase == ScanPhase::Audit;
+        self.seen_thumb |= page.has_thumb();
+        let Some(prior) = self.previous.replace(page) else {
+            return Ok(false);
+        };
+        let current = self.previous.as_ref().unwrap();
+        let movement = if down {
+            prior.advance(current)?
+        } else {
+            current.advance(&prior)?
+        };
+        if movement != 0 {
+            self.stationary = 0;
+            self.offset += if down {
+                movement as i32
+            } else {
+                -(movement as i32)
+            };
+            return Ok(false);
+        }
+        self.stationary += 1;
+        if !current.at_edge(down) {
+            if self.stationary < 2 {
+                return Ok(false);
+            }
+            if self.seen_thumb {
+                return Err("梦火列表未到边界且滑动未生效，请核对画面后重试".into());
+            }
+        }
+        self.stationary = 0;
+        if self.phase == ScanPhase::SeekTop {
+            self.phase = ScanPhase::Audit;
+            self.offset = 0;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn observe(&mut self, hits: &[Point], at_edge: bool) -> Result<Option<Point>, String> {
+        if hits.len() > 1 {
+            return Err("同一画面有多个相同从者，请核对梦火对象".into());
+        }
+        if let Some(&point) = hits.first() {
+            let y = self.offset + (point.y * 540.).round() as i32;
+            if let Some((x, prior)) = self.candidate {
+                // Even the smallest grid has ~100 px column/row pitch. The
+                // margin allows subpixel resize drift over a whole return trip.
+                let tolerance = if self.phase == ScanPhase::Return {
+                    32
+                } else {
+                    8
+                };
+                if (x - point.x).abs() > 0.02 || y.abs_diff(prior) > tolerance {
+                    return Err(
+                        "列表中有多个相同从者或顺序已变化，请在游戏中点选后重新读取预览".into(),
+                    );
+                }
+                if self.phase == ScanPhase::Return {
+                    return Ok(Some(point));
+                }
+            }
+            self.candidate = Some((point.x, y));
+        }
+        if at_edge && self.phase == ScanPhase::Audit && self.candidate.is_some() {
+            if let Some(&point) = hits.first() {
+                return Ok(Some(point));
+            }
+            self.phase = ScanPhase::Return;
+        }
+        Ok(None)
+    }
+}
 
 impl NativeBondGame {
     fn check_return(&self) -> Result<(), String> {
@@ -85,72 +179,45 @@ impl BondGame for NativeBondGame {
             self.cancel.clone(),
             move |cv, frame, device, cancel| {
                 if let Some(target) = target {
-                    use crate::commands::automation::cn_enhancement_entry::{
-                        list_page_signature, same_list_page, CandidateTrack, PageSignature,
-                    };
-                    let mut previous = PageSignature::default();
-                    let mut phase = 0;
-                    let mut track = CandidateTrack::default();
+                    let mut scan = BondScan::default();
                     let mut selected = false;
                     for _ in 0..1600 {
                         refresh(cv, frame, device, cancel)?;
                         if !cv
                             .find_element_by_name(Some(frame), "Enhancement", "bondSelect")?
                             .found
+                            && !bond_selector_text(cv, frame)?
                         {
                             return Err("梦火从者列表已变化，请重新读取预览".into());
                         }
-                        let signature = list_page_signature(frame)?;
-                        if same_list_page(&signature, &previous) {
-                            if phase == 0 {
-                                phase = 1;
-                                previous = PageSignature::default();
-                                continue;
-                            }
-                            if phase == 1 && track.count == 1 {
-                                phase = 2;
-                                previous = PageSignature::default();
-                                continue;
-                            }
-                            break;
-                        }
-                        let found = cv.find_cn_bond_servants(frame, &target.face_template_paths)?;
-                        let mut points = Vec::new();
-                        for hit in found.matches.iter().filter(|m| m.found && m.score >= 0.90) {
-                            if !points.iter().any(|p: &Point| {
-                                (p.x - hit.x).abs() < 0.01 && (p.y - hit.y).abs() < 0.01
-                            }) {
-                                points.push(Point::new(hit.x, hit.y));
-                            }
-                        }
-                        if points.len() > 1 {
-                            return Err("同一画面有多个相同从者，请核对梦火对象".into());
-                        }
-                        if phase == 1 {
-                            track.observe(&points).map_err(|_| {
-                                "列表中有多个相同从者，请在游戏中点选梦火对象后重新读取预览"
-                                    .to_string()
-                            })?;
-                        }
-                        if phase == 2 {
-                            if let Some(point) = points.first() {
-                                tap(device, frame, cancel, *point)?;
+                        let edge = scan.arrive(list_page_signature(frame)?)?;
+                        if scan.phase != ScanPhase::SeekTop {
+                            let found =
+                                cv.find_cn_bond_servants(frame, &target.face_template_paths)?;
+                            let points: Vec<_> = found
+                                .matches
+                                .iter()
+                                .filter(|m| m.found && m.score >= 0.90)
+                                .map(|m| Point::new(m.x, m.y))
+                                .collect();
+                            let returning = scan.phase == ScanPhase::Return;
+                            if let Some(point) = scan.observe(&points, edge)? {
+                                tap(device, frame, cancel, point)?;
                                 selected = true;
                                 break;
                             }
+                            if edge && (returning || scan.candidate.is_none()) {
+                                break;
+                            }
                         }
-                        previous = signature;
-                        let bytes = std::fs::read(frame).map_err(|e| e.to_string())?;
-                        let size = png::Decoder::new(bytes.as_slice())
-                            .read_info()
-                            .map_err(|e| e.to_string())?
-                            .info()
-                            .size();
-                        let (w, h) = input_size_for_taps(device.screen_size(), size);
+                        let (w, h) = cn_nav::input_size_for_frame(device, frame)?;
                         cancel.check()?;
-                        let top = Point::new(0.45, 0.42).to_physical(w, h);
-                        let bottom = Point::new(0.45, 0.56).to_physical(w, h);
-                        let (from, to) = if phase == 1 {
+                        // 227 px on a 540 px viewport leaves 173 px overlap.
+                        // Hold before lift to avoid inertial flings, then get a
+                        // fresh frame. No second 450 ms sleep or blind scroll.
+                        let top = Point::new(0.45, 0.36).to_physical(w, h);
+                        let bottom = Point::new(0.45, 0.78).to_physical(w, h);
+                        let (from, to) = if scan.phase == ScanPhase::Audit {
                             (bottom, top)
                         } else {
                             (top, bottom)
@@ -161,10 +228,10 @@ impl BondGame for NativeBondGame {
                             (w, h),
                             from,
                             to,
-                            450,
+                            300,
                             240,
                         )?;
-                        cancel.wait(Duration::from_millis(450));
+                        cancel.wait(Duration::from_millis(160));
                     }
                     if !selected {
                         return Err(format!(
@@ -472,5 +539,81 @@ impl BondGame for NativeBondGame {
                 .ok_or("返回关卡绑定已变化")
                 .map(Some)?,
         )
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn cannot_select_until_the_last_page_and_return_must_relocate_the_same_card() {
+        let p = Point::new(0.52, 0.54);
+        let mut scan = BondScan {
+            phase: ScanPhase::Audit,
+            ..Default::default()
+        };
+        assert_eq!(scan.observe(&[p], false).unwrap(), None);
+        scan.offset = 227;
+        assert_eq!(scan.observe(&[], true).unwrap(), None);
+        assert!(scan.phase == ScanPhase::Return);
+        scan.offset = 0;
+        assert_eq!(scan.observe(&[p], false).unwrap(), Some(p));
+        assert!(scan.observe(&[Point::new(0.52, 0.74)], false).is_err());
+        assert!(scan.observe(&[p, p], true).is_err());
+    }
+
+    #[test]
+    fn overlapping_card_is_one_but_same_column_second_copy_can_also_move_up() {
+        let mut scan = BondScan {
+            phase: ScanPhase::Audit,
+            ..Default::default()
+        };
+        let point = |y: f64| Point::new(0.52, y / 540.);
+        scan.observe(&[point(449.)], false).unwrap();
+        scan.offset = 227;
+        assert_eq!(scan.observe(&[point(222.)], false).unwrap(), None);
+        assert_eq!(
+            scan.observe(&[point(222.)], true).unwrap(),
+            Some(point(222.))
+        );
+        // At the same x a different copy one 7-column row lower can still
+        // move upwards from 449 to 328 across one large page turn.
+        assert!(scan.observe(&[point(328.)], true).is_err());
+    }
+
+    #[test]
+    fn measured_overlap_blinking_and_stalled_mid_list_do_not_end_the_audit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("page.png");
+        let page = |offset: usize, thumb: usize, blink: bool| {
+            let mut rgb = vec![0u8; 960 * 540 * 3];
+            for y in 140..530 {
+                for x in (63..730).step_by(16) {
+                    let pos = (y + offset) * 960 + x;
+                    let value = ((pos * 7919 ^ (pos >> 5) * 3571) % 241) as u8;
+                    let p = (y * 960 + x) * 3;
+                    rgb[p..p + 3].fill(if blink && y < 151 { 255 } else { value });
+                }
+            }
+            for y in thumb..thumb + 26 {
+                rgb[(y * 960 + 755) * 3..(y * 960 + 764) * 3].fill(250);
+            }
+            let mut enc = png::Encoder::new(std::fs::File::create(&path).unwrap(), 960, 540);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&rgb).unwrap();
+            list_page_signature(&path).unwrap()
+        };
+        let mut scan = BondScan::default();
+        assert!(!scan.arrive(page(0, 156, false)).unwrap());
+        assert!(!scan.arrive(page(0, 155, true)).unwrap());
+        assert!(scan.phase == ScanPhase::Audit);
+        assert!(!scan.arrive(page(227, 240, false)).unwrap());
+        assert_eq!(scan.offset, 227);
+        assert!(!scan.arrive(page(227, 240, true)).unwrap());
+        assert!(scan.arrive(page(227, 240, false)).is_err());
+        assert!(page(0, 156, false).advance(&page(312, 320, false)).is_err());
+        assert!(page(227, 490, false).at_edge(true));
     }
 }

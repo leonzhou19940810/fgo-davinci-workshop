@@ -6,6 +6,7 @@
 mod client;
 mod error;
 mod input;
+mod ocr_stats;
 mod operations;
 mod protocol;
 mod recognition_diagnostics;

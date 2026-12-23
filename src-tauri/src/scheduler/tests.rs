@@ -1884,3 +1884,24 @@ fn repeated_safety_breaks_have_distinct_tokens_even_for_the_same_reason() {
     assert_eq!(first.message, second.message);
     assert_ne!(first.dock_token, second.dock_token);
 }
+
+#[test]
+fn inventory_full_defers_scheduled_farming_and_pauses_without_charging_failures() {
+    let mut state = SchedulerState {
+        tasks: vec![pod_task(Some(0))],
+        ..Default::default()
+    };
+    state.policy.webhook_url = Some("https://example.org/test".into());
+    let reason = format!("{}。请手动核对", crate::runner::inventory_full::PAUSED);
+    let result = super::runtime::activity_stop(700, reason);
+    assert!(matches!(result, TaskOutcome::InventoryFull { .. }));
+    apply_task_outcome(&mut state, "storm_pod_clear", result, 100);
+    assert_eq!(state.phase, SchedulerPhase::Paused);
+    assert_eq!(state.tasks[0].next_run_at, Some(3700));
+    assert_eq!(state.consecutive_global_failures, 0);
+    assert!(state.tasks[0].enabled);
+    assert!(state.hud.is_none());
+    let (_, message) = super::runtime::exit_alert(&state, false).unwrap();
+    assert!(message.contains("仓库已满") && message.contains("未自动强化"));
+    assert!(super::runtime::exit_alert(&state, true).is_none());
+}

@@ -82,6 +82,7 @@ pub(super) fn start_battle_transaction(
         .state::<DeviceOperationCoordinator>()
         .reserve(DeviceOperation::Automation(AutomationKind::Battle))?;
 
+    let manual_desktop = matches!(start, BattleStart::Desktop(_)) && completion.is_none();
     let started_by_mcp = matches!(start, BattleStart::Mcp { .. });
     let mut chapter_owner = None;
     let (mut config, mut project, scenes, advanced_scenes) = match start {
@@ -143,6 +144,7 @@ pub(super) fn start_battle_transaction(
             )
         }
     };
+    config.inventory_enhance &= manual_desktop && !config.scheduler_zero_spend;
     let maintenance_resume = config.maintenance_id.is_some();
     let server = *app.state::<Mutex<Server>>().lock_or_recover();
     let mut selected_activity =
@@ -422,6 +424,8 @@ pub(super) fn start_battle_transaction(
                         cn_activity_start::EntrySession::Battle {
                             input_size,
                             allow_ap_recovery_handoff: !config.scheduler_zero_spend,
+                            allow_inventory_enhance: config.inventory_enhance && config.maintenance_id.is_some()
+                                && !config.scheduler_zero_spend,
                         },
                         &cancel,
                     )?;
@@ -430,12 +434,12 @@ pub(super) fn start_battle_transaction(
                         config.use_storm_pod = false;
                     }
                     config.activity_quest = None; // The verified route now owns all continuations.
-                    cn_battle_maintenance::bind_initial_route(&app, &config, route.clone())?;
+                    cn_battle_maintenance::bind_initial_route(&app, &config, route.clone(),entry.inventory_full())?;
                     bond_route = Some(route);
                     Ok(entry)
                 })();
                 match result {
-                    Ok(cn_activity_start::EntryResult::Restock(_)) => {
+                    Ok(cn_activity_start::EntryResult::Restock(_) | cn_activity_start::EntryResult::InventoryFull(_)) => {
                         entry_handoff = true;
                         *run.state.lock_or_recover() = RunnerState::Finished;
                         return; // Drops Battle lease before existing replenishment continuation.

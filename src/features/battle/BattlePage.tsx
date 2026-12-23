@@ -43,8 +43,8 @@ import { ActivityQuestSettings, type ActivitySelectionState } from "./ActivityQu
 import { BattleMaintenanceSettings } from "./BattleMaintenanceSettings";
 import { StormPodPopover } from "./StormPodPopover";
 import { AP_RECOVERY_OPTIONS, EMPTY_AP_RECOVERY_ITEMS, UNLIMITED_AP_RECOVERY_LIMITS } from "./battleRecoveryOptions";
-import type { BattleProjectDraft } from "./battleRunDraft";
-import { applyDraftToProject, projectDraftFromProject } from "./battleRunDraft";
+import type { ProjectChange, ProjectCommand, ProjectPatch } from "../projects/projectSaveQueue";
+import { projectDraftFromProject } from "./battleRunDraft";
 import { buildProjectRunConfig } from "./projectRunConfig";
 import { resourceQuantity, useAccountResourceCounts } from "./useAccountResourceCounts";
 
@@ -78,8 +78,9 @@ interface BattlePageProps {
   onOpenProjectSettings: () => void;
   beforeShare?: (projectId: string) => Promise<void>;
   onFormationImported?: (project: Project) => void;
-  onUpdateProject: (project: Project) => Promise<void>;
-  onProjectSaved?: (project: Project) => void;
+  onUpdateProject: ProjectPatch;
+  onCommand: ProjectCommand;
+  waitForProject: (id: string) => Promise<Project>;
   onBack: () => void;
   onOpenHome?: () => void;
   onAutomationStart?: (maxRuns: number | null) => void;
@@ -109,7 +110,8 @@ export function BattlePage({
   beforeShare,
   onFormationImported,
   onUpdateProject,
-  onProjectSaved,
+  onCommand,
+  waitForProject,
   onBack,
   onOpenHome,
   onAutomationStart,
@@ -123,7 +125,6 @@ export function BattlePage({
   const [stopAfterCurrentRun, setStopAfterCurrentRun] = useState<number | null>(null);
   const activeRunStartedAt = battleRunStatus?.startedAtMs;
   const stopAfterCurrentRequested = running && stopAfterCurrentRun === activeRunStartedAt;
-  const [draft, setDraft] = useState<BattleProjectDraft | null>(null);
   const [startError, setStartError] = useState<{ message: string; editGrand?: boolean } | null>(null);
   const [savingMaintenance, setSavingMaintenance] = useState(false);
   const [savingStormPod, setSavingStormPod] = useState(false);
@@ -141,22 +142,11 @@ export function BattlePage({
   useEffect(() => {
     if (!running) startingRef.current = false;
   }, [running]);
-  const draftRef = useRef<BattleProjectDraft | null>(null);
+  const startEpoch = useRef(0);
   useEffect(() => {
-    if (draftRef.current && draftRef.current.projectId !== activeProjectId) {
-      draftRef.current = null;
-    }
-  }, [activeProjectId]);
-  const handleProjectSelect = useCallback(
-    (id: string) => {
-      if (id !== activeProjectId) {
-        draftRef.current = null;
-        setDraft(null);
-      }
-      onProjectSelect(id);
-    },
-    [activeProjectId, onProjectSelect]
-  );
+    setRainbowConfirmOpen(false);
+    return () => { startEpoch.current += 1; };
+  }, [activeProjectId, server]);
   // A new attempt or project needs its own read, even when returning to the same team.
   const routeRequest = useMemo(() => (
     server === "CN" && !running && !starting ? { projectId: activeProjectId } : null
@@ -194,117 +184,96 @@ export function BattlePage({
   const controlsBusy = running || starting || Boolean(activeActivityState?.busy) || savingStormPod;
 
   const selectedProject = projects.find((project) => project.id === activeProjectId) ?? null;
-  const projectDraft = useMemo(
+  const activeDraft = useMemo(
     () => (selectedProject ? projectDraftFromProject(selectedProject) : null),
     [selectedProject]
   );
-  const activeDraft =
-    selectedProject && draft?.projectId === selectedProject.id
-      ? draft
-      : projectDraft;
   const repeatMode = activeDraft?.repeatMode ?? "single";
   const repeatCount = activeDraft?.repeatCount ?? null;
   const apRecoveryItems = activeDraft?.apRecoveryItems ?? EMPTY_AP_RECOVERY_ITEMS;
   const apRecoveryLimits =
     activeDraft?.apRecoveryLimits ?? UNLIMITED_AP_RECOVERY_LIMITS;
 
-  const saveProject = useCallback(
-    (nextProject: Project) => {
-      savingRunConfigRef.current += 1;
-      setSavingRunConfig(true);
-      onUpdateProject(nextProject).catch(console.error).finally(() => {
-        savingRunConfigRef.current -= 1;
-        setSavingRunConfig(savingRunConfigRef.current > 0);
-      });
-    },
-    [onUpdateProject]
-  );
+  const updateSelectedProject = useCallback((key: string, edit: ProjectChange) => {
+    if (!selectedProject || (activityStateRef.current?.projectId === selectedProject.id && activityStateRef.current.busy)) return;
+    savingRunConfigRef.current += 1;
+    setSavingRunConfig(true);
+    void onUpdateProject(selectedProject.id, key, edit).catch(error => {
+      setStartError({ message: "队伍设置保存失败，请重新编辑后再试。" + String(error) });
+    }).finally(() => {
+      savingRunConfigRef.current -= 1;
+      setSavingRunConfig(savingRunConfigRef.current > 0);
+    });
+  }, [onUpdateProject, selectedProject]);
 
-  const validateGrandServants = useCallback(() => {
-    if (selectedProject?.advancedMode !== true) return true;
-    const definition = grandClassDefinition(grandClassDefinitions, selectedProject.grandClass);
-    if (!definition || !grandServantsAreValid(selectedProject.grandServants ?? [], definition)) {
+  const validateGrandServants = useCallback((project: Project) => {
+    if (project.advancedMode !== true) return true;
+    const definition = grandClassDefinition(grandClassDefinitions, project.grandClass);
+    if (!definition || !grandServantsAreValid(project.grandServants ?? [], definition)) {
       setStartError({ message: definition?.validationMessage ?? "无法读取冠位职阶定义", editGrand: Boolean(definition) });
       return false;
     }
     return true;
-  }, [grandClassDefinitions, selectedProject]);
+  }, [grandClassDefinitions]);
 
-  const updateSelectedProject = useCallback(
-    (updater: (project: Project) => Project) => {
-      if (!selectedProject || (activityStateRef.current?.projectId === selectedProject.id && activityStateRef.current.busy)) return;
-      const baseProject =
-        draftRef.current?.projectId === selectedProject.id
-          ? applyDraftToProject(selectedProject, draftRef.current)
-          : selectedProject;
-      const nextProject = updater(baseProject);
-      const nextDraft = projectDraftFromProject(nextProject);
-      draftRef.current = nextDraft;
-      setDraft(nextDraft);
-      saveProject(nextProject);
-    },
-    [saveProject, selectedProject]
-  );
-
-  const startAutomation = useCallback(() => {
+  const startAutomation = useCallback(async (confirmedRainbow = false) => {
     const activity = activityStateRef.current;
     if (!selectedProject || running || startingRef.current || routeBlocked || savingMaintenance || savingStormPod
       || (server === "CN" && (activity?.projectId === selectedProject.id ? activity.blocked : selectedProject.activityQuest != null))) return;
-    if (!validateGrandServants()) return;
+    const epoch = startEpoch.current;
     startingRef.current = true;
     setStarting(true);
-    const latestDraft =
-      draftRef.current?.projectId === selectedProject.id
-        ? draftRef.current
-        : projectDraftFromProject(selectedProject);
-    const maxMissionRuns =
-      latestDraft.repeatMode === "count" ? latestDraft.repeatCount : null;
-    setRouteSnapshot(null);
-    onAutomationStart?.(maxMissionRuns);
-
-    const config = buildProjectRunConfig(selectedProject, {
-      repeatMission: latestDraft.repeatMode === "infinite",
-      maxMissionRuns,
-      apRecoveryItems: latestDraft.apRecoveryItems,
-      apRecoveryOrder: latestDraft.apRecoveryOrder,
-      apRecoveryLimits: latestDraft.apRecoveryLimits,
-    });
-
-    invoke("start_automation", { config, ...(selectedRoute ? { routeToken: selectedRoute.token } : {}) }).then(() => { setStarting(false); }).catch((err) => {
-      startingRef.current = false;
-      setStarting(false);
+    let launched = false;
+    try {
+      const latest = await waitForProject(selectedProject.id);
+      if (startEpoch.current !== epoch || !validateGrandServants(latest)) return;
+      if (server === "CN" && JSON.stringify(latest.activityQuest ?? null) !== JSON.stringify(selectedProject.activityQuest ?? null)) {
+        setStartError({ message: "活动选择已经更新，请核对关卡后再开始。" });
+        return;
+      }
+      const latestDraft = projectDraftFromProject(latest);
+      if (latestDraft.apRecoveryItems.includes("rainbow") && (!confirmedRainbow ||
+        !apRecoveryItems.includes("rainbow") || latestDraft.apRecoveryLimits.rainbow !== apRecoveryLimits.rainbow)) {
+        setRainbowConfirmOpen(true);
+        return;
+      }
+      const maxMissionRuns = latestDraft.repeatMode === "count" ? latestDraft.repeatCount : null;
+      const config = buildProjectRunConfig(latest, {
+        inventoryEnhance: server === "CN" && latest.inventoryEnhance?.enabled === true,
+        repeatMission: latestDraft.repeatMode === "infinite",
+        maxMissionRuns,
+        apRecoveryItems: latestDraft.apRecoveryItems,
+        apRecoveryOrder: latestDraft.apRecoveryOrder,
+        apRecoveryLimits: latestDraft.apRecoveryLimits,
+      });
+      setRouteSnapshot(null);
+      launched = true;
+      onAutomationStart?.(maxMissionRuns);
+      await invoke("start_automation", { config, ...(selectedRoute ? { routeToken: selectedRoute.token } : {}) });
+    } catch (err) {
       setRouteSnapshot(null);
       setStartError({ message: String(err) });
-      onLogEntry?.(`启动失败: ${String(err)}`);
-      onAutomationStartFailed?.();
-    });
+      onLogEntry?.("启动失败: " + String(err));
+      if (launched) onAutomationStartFailed?.();
+      launched = false;
+    } finally {
+      if (!launched) startingRef.current = false;
+      setStarting(false);
+    }
   }, [
-    onAutomationStart,
-    onAutomationStartFailed,
-    onLogEntry,
-    selectedProject,
-    selectedRoute,
-    routeBlocked,
-    running,
-    savingMaintenance,
-    savingStormPod,
-    server,
-    validateGrandServants,
+    apRecoveryItems, apRecoveryLimits, onAutomationStart, onAutomationStartFailed,
+    onLogEntry, selectedProject, selectedRoute, routeBlocked, running, savingMaintenance,
+    savingStormPod, server, validateGrandServants, waitForProject,
   ]);
 
   const handleStart = useCallback(() => {
     if (!selectedProject || controlsBusy || activityBlocked || routeBlocked || savingMaintenance) return;
-    if (!validateGrandServants()) return;
-    const latestDraft =
-      draftRef.current?.projectId === selectedProject.id
-        ? draftRef.current
-        : projectDraftFromProject(selectedProject);
-    if (latestDraft.apRecoveryItems.includes("rainbow")) {
+    if (apRecoveryItems.includes("rainbow")) {
       setRainbowConfirmOpen(true);
       return;
     }
-    startAutomation();
-  }, [activityBlocked, controlsBusy, routeBlocked, savingMaintenance, selectedProject, startAutomation, validateGrandServants]);
+    void startAutomation();
+  }, [activityBlocked, apRecoveryItems, controlsBusy, routeBlocked, savingMaintenance, selectedProject, startAutomation]);
 
   const handleStop = useCallback(() => {
     invoke("stop_automation")
@@ -328,16 +297,14 @@ export function BattlePage({
     (nextMode: BattleRepeatMode) => {
       if (!selectedProject || running) return;
       if (nextMode === "count") {
-        updateSelectedProject((project) => ({
-          ...project,
+        updateSelectedProject("repeat", (project) => ({
           repeatMission: true,
           repeatMode: "count",
           repeatCount: projectDraftFromProject(project).repeatCount ?? 1,
         }));
         return;
       }
-      updateSelectedProject((project) => ({
-        ...project,
+      updateSelectedProject("repeat", () => ({
         repeatMission: nextMode !== "single",
         repeatMode: nextMode,
         repeatCount: null,
@@ -350,8 +317,7 @@ export function BattlePage({
     (nextCount: number) => {
       if (!selectedProject || running) return;
       const normalized = Math.max(1, Math.floor(nextCount));
-      updateSelectedProject((project) => ({
-        ...project,
+      updateSelectedProject("repeat", () => ({
         repeatMission: true,
         repeatMode: "count",
         repeatCount: normalized,
@@ -363,10 +329,9 @@ export function BattlePage({
   const handleRepeatCountStep = useCallback(
     (delta: number) => {
       if (!selectedProject || running) return;
-      updateSelectedProject((project) => {
+      updateSelectedProject("repeat", (project) => {
         const currentCount = projectDraftFromProject(project).repeatCount ?? 1;
         return {
-          ...project,
           repeatMission: true,
           repeatMode: "count",
           repeatCount: Math.max(1, Math.floor(currentCount + delta)),
@@ -386,34 +351,22 @@ export function BattlePage({
     [setRepeatCountValue]
   );
 
-  const enableRepeatCount = useCallback(() => {
-    if (!selectedProject || running) return;
-    updateSelectedProject((project) => ({
-      ...project,
-      repeatMission: true,
-      repeatMode: "count",
-      repeatCount: projectDraftFromProject(project).repeatCount ?? 1,
-    }));
-  }, [running, selectedProject, updateSelectedProject]);
-
   const setApRecoveryItems = useCallback(
     (
       itemsOrUpdater:
         | BattleApRecoveryItem[]
         | ((current: BattleApRecoveryItem[]) => BattleApRecoveryItem[])
     ) => {
-      updateSelectedProject((project) => {
+      updateSelectedProject("apRecoveryItems", (project) => {
         const current = projectDraftFromProject(project);
         const nextItems =
           typeof itemsOrUpdater === "function"
             ? itemsOrUpdater(current.apRecoveryItems)
             : itemsOrUpdater;
         return {
-          ...project,
           apRecoveryItems: AP_RECOVERY_OPTIONS.map((option) => option.value).filter((value) =>
             nextItems.includes(value)
           ),
-          apRecoveryLimits: current.apRecoveryLimits,
         };
       });
     },
@@ -427,11 +380,9 @@ export function BattlePage({
         limit == null
           ? null
           : Math.min(MAX_AP_RECOVERY_LIMIT, Math.max(1, Math.floor(limit)));
-      updateSelectedProject((project) => {
+      updateSelectedProject("apRecoveryLimits:" + item, (project) => {
         const current = projectDraftFromProject(project);
         return {
-          ...project,
-          apRecoveryItems: current.apRecoveryItems,
           apRecoveryLimits: {
             ...current.apRecoveryLimits,
             [item]: normalized,
@@ -460,7 +411,7 @@ export function BattlePage({
           grandClassDefinitions={grandClassDefinitions}
           activeProjectId={activeProjectId}
           disabled={controlsBusy}
-          onProjectSelect={handleProjectSelect}
+          onProjectSelect={onProjectSelect}
           onCreateProject={onCreateProject}
           onRenameProject={onRenameProject}
           onDuplicateProject={onDuplicateProject}
@@ -518,7 +469,6 @@ export function BattlePage({
                 title: "设置次数",
                 description: "按指定次数执行任务",
                 className: "battle-repeat-card-count",
-                onSelect: enableRepeatCount,
                 accessory: (
                   <div className="battle-repeat-counter" aria-label="重复次数">
                     <Button
@@ -729,7 +679,7 @@ export function BattlePage({
                     disabled={controlsBusy || !selectedProject || apRecoveryItems.length === 0}
                     onValueChange={(value) => {
                       if (value === "largeFirst" || value === "smallFirst") {
-                        updateSelectedProject(project => ({ ...project, apRecoveryOrder: value }));
+                        updateSelectedProject("apRecoveryOrder", () => ({ apRecoveryOrder: value }));
                       }
                     }}
                   >
@@ -751,7 +701,7 @@ export function BattlePage({
           project={selectedProject}
           disabled={controlsBusy || savingRunConfig}
           onUpdate={onUpdateProject}
-          onProjectSaved={onProjectSaved}
+          onCommand={onCommand}
           onSavingChange={setSavingMaintenance}
         />}
       </Flex>
@@ -816,7 +766,7 @@ export function BattlePage({
                 disabled={routeBlocked}
                 onClick={() => {
                   setRainbowConfirmOpen(false);
-                  startAutomation();
+                  void startAutomation(true);
                 }}
               >
                 确认开始

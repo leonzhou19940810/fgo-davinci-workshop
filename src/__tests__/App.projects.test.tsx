@@ -204,7 +204,8 @@ describe("App active project restore", () => {
       await user.click(first.multi);
       await user.click(first.mlb);
       await first.confirm("礼装甲");
-      const retry = await open("选择冠位礼装 1");
+      // Pending selections are now visible before the backend replies.
+      const retry = await open("新增冠位礼装 1");
       await user.click(retry.multi);
       await retry.confirm("礼装乙");
       const third = await open("选择冠位礼装 3");

@@ -318,7 +318,7 @@ impl Runner {
             BATTLE_RESULT_TAP_INTERVAL,
             BATTLE_RESULT_TAP_TIMEOUT,
         )? {
-            if !self.is_cancelled() {
+            if !self.input_interrupted() {
                 self.fail_action(
                     "BattleMaintenance",
                     "退出结算",
@@ -365,9 +365,14 @@ impl Runner {
             } else {
                 Screen::TeamConfirm
             };
-            if self.sidecar().detect(None)? != expected {
+            let screen = self.sidecar().detect(None)?;
+            if screen != expected {
                 if !repeat {
                     self.release_support_ocr()?;
+                }
+                if screen == Screen::APRecovery {
+                    self.guard_ap_prompt();
+                    return Ok(true);
                 }
                 self.fail_action(
                     "BattleMaintenance",
@@ -444,7 +449,7 @@ impl Runner {
                 BATTLE_RESULT_TAP_TIMEOUT,
             )?
         {
-            if !self.is_cancelled() {
+            if !self.input_interrupted() {
                 self.fail_action(
                     "BattleMaintenance",
                     "退出结算后补给",

@@ -1,5 +1,6 @@
+import { ProjectSaveQueue } from "../../../projects/projectSaveQueue";
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect,useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { vi } from "vitest";
 import { renderWithTheme } from "../../../../test/renderWithTheme";
 import { EMPTY_AP_RECOVERY_USAGE,type BattleRunStatus } from "../../../../types/battleRunStatus";
@@ -129,12 +130,13 @@ export function renderBattlePage(
         setRunStatus((status) => status && { ...status, phase, endedAtMs: Date.now() });
       };
     }, []);
-    const [projects, setProjects] = useState<Project[]>([initialProject, ...extraProjects]);
+    const [queue] = useState(() => {
+      const queue = new ProjectSaveQueue(project => invoke<Project>("update_project", { project }));
+      queue.refresh([initialProject, ...extraProjects]);
+      return queue;
+    });
+    const projects = useSyncExternalStore(queue.subscribe, queue.snapshot);
     const [activeProjectId, setActiveProjectId] = useState<string | null>(initialProject.id);
-    const handleUpdateProject = async (project: Project) => {
-      const saved = await invoke<Project>("update_project", { project });
-      setProjects((prev) => prev.map((item) => (item.id === saved.id ? saved : item)));
-    };
 
     return (
       <BattlePage
@@ -160,7 +162,9 @@ export function renderBattlePage(
         onReorderProjectGroups={callbacks.onReorderProjectGroups}
         onReorderProjectsInGroup={callbacks.onReorderProjectsInGroup}
         onOpenProjectSettings={callbacks.onOpenProjectSettings}
-        onUpdateProject={handleUpdateProject}
+        onUpdateProject={queue.patch}
+        onCommand={queue.command}
+        waitForProject={id => queue.wait(id)}
         onBack={callbacks.onBack}
         onAutomationStart={(maxRuns) => {
           callbacks.onAutomationStart(maxRuns);

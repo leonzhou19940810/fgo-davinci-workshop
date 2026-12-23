@@ -459,6 +459,7 @@ fn normalize_project_migrates_legacy_repeat_flag_to_infinite_mode() {
         storm_pod_restock: None,
         bond_rotation: None,
         auto_dreamfire: None,
+        inventory_enhance: None,
         support_grand_mode: false,
         support_grand_craft_essence_ids: default_support_grand_craft_essence_ids(),
         support_grand_craft_essence_id_lists: default_support_grand_craft_essence_id_lists(),

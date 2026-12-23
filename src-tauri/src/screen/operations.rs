@@ -634,6 +634,30 @@ impl SidecarClient {
         })
     }
 
+    /// Only the ordinary input guard can select the compact detector.
+    pub(crate) fn compact_dialog(&mut self, region: NormRect) -> Result<OcrRegionResult, CvError> {
+        let req = request(
+            SidecarCommand::OcrRegion,
+            serde_json::json!({
+                "region": region, "compactDialog": true, "inputEpoch": self.input_epoch,
+            }),
+        )?;
+        let reply = self.send_recv_with_timeout(&req, RECOVERABLE_OCR_COMMAND_TIMEOUT)?;
+        if let Some(err) = reply.get("error").and_then(|v| v.as_str()) {
+            return Err(CvError::Other(err.to_owned()));
+        }
+        serde_json::from_value(reply).map_err(|e| format!("invalid dialog OCR: {e}").into())
+    }
+
+    pub(crate) fn recycle_ocr_if_due(&mut self) -> Result<(), CvError> {
+        let req = request(SidecarCommand::RecycleOcrIfDue, serde_json::json!({}))?;
+        let reply = self.send_recv_with_timeout(&req, RECOVERABLE_OCR_COMMAND_TIMEOUT)?;
+        if reply["ok"] != true {
+            return Err(CvError::Other("OCR 预热未完成".into()));
+        }
+        Ok(())
+    }
+
     /// Run OCR inside the given normalized region and return raw
     /// fragments plus a joined text blob.
     pub fn ocr_region(

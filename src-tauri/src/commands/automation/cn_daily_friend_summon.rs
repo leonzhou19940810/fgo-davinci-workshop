@@ -127,13 +127,7 @@ const OTHER_BANNER: &[&str] = &[
     "消耗呼符",
 ];
 const INTERRUPT: &[&str] = &["购买", "苹果", "令咒", "维护", "通信错误"];
-const FULL: &[&str] = &[
-    "持有数已达上限",
-    "超过持有上限",
-    "持有上限",
-    "灵基保管室",
-    "仓库已满",
-];
+use crate::runner::inventory_full::FULL;
 const RESULT_ANCHORS: &[&str] = &[
     "持有从者",
     "所持概念礼装",

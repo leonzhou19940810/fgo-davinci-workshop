@@ -44,6 +44,10 @@ pub(crate) struct ActivityReturn {
 }
 
 impl BondRoute {
+    pub(super) fn belongs_to_device(&self, serial: &str) -> bool {
+        !serial.is_empty() && self.serial == serial
+    }
+
     pub(super) fn zero_pod_raid_preview(&self) -> bool {
         self.awaiting_entry
             && self

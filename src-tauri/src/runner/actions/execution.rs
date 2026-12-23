@@ -365,6 +365,9 @@ impl Runner {
                                 self.fail_skill_execution(&action_label, "Order Change 执行失败")
                             );
                         }
+                        if !self.skip_after_confirmed_skill() {
+                            return Ok(self.fail_skill_execution(&action_label, "换人加速失败"));
+                        }
                         if !self.finish_skill_animation(&action_label)? {
                             return Ok(false);
                         }

@@ -28,9 +28,12 @@ fn client_without_process() -> SidecarClient {
         touch_settings: TouchControlSettingsState::default().0,
         server: crate::Server::Cn,
         frozen_path: None,
+        request_deadline: None,
         stream: None,
         healthy: true,
         consecutive_timeouts: 0,
+        input_epoch: 0,
+        ocr_stats: None,
         idle_token: Arc::new(AtomicU64::new(0)),
         last_activity_ms: Arc::new(AtomicU64::new(monotonic_now_ms())),
         hibernation_watcher_id: Arc::new(AtomicU64::new(0)),
@@ -42,6 +45,25 @@ fn client_without_process() -> SidecarClient {
         recognition_context: serde_json::json!({}),
         recognition_device: serde_json::json!({}),
     }
+}
+
+#[test]
+fn observation_deadline_blocks_expired_rpc_and_is_scoped_to_its_caller() {
+    let mut client = SidecarClient::scripted(|req| {
+        assert_eq!(req["cmd"], "detect");
+        Ok(json!({"screen":"BattleResultLoot"}))
+    });
+    client.with_request_deadline(Instant::now(), |client| {
+        client.with_request_deadline(Instant::now() + Duration::from_secs(60), |client| {
+            let error = client.send_recv(&json!({"cmd":"expired"})).unwrap_err();
+            assert!(error.to_string().contains("超时"));
+        });
+    });
+    assert!(client.is_healthy());
+    assert_eq!(
+        client.detect(None).unwrap(),
+        crate::screen::Screen::BattleResultLoot
+    );
 }
 
 #[test]

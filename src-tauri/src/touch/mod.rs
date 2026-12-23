@@ -33,6 +33,18 @@ pub trait TouchBackend: Send {
         TouchTiming::CommandBased
     }
 
+    fn supports_continuous_hold(&self) -> bool {
+        false
+    }
+
+    fn hold_start(&mut self, _x: u32, _y: u32, _max_ms: u32) -> Result<(), String> {
+        Err("continuous hold unsupported".into())
+    }
+
+    fn hold_end(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Single tap at device pixel `(x, y)`. Backends may emit
     /// multiple ADB / protocol commands under the hood but observers
     /// should see one DOWN-UP touch cycle.
@@ -154,6 +166,19 @@ impl HumanizedTouch {
 impl TouchBackend for HumanizedTouch {
     fn timing(&self) -> TouchTiming {
         self.inner.timing()
+    }
+
+    fn supports_continuous_hold(&self) -> bool {
+        self.inner.supports_continuous_hold()
+    }
+
+    fn hold_start(&mut self, x: u32, y: u32, max_ms: u32) -> Result<(), String> {
+        let (x, y) = self.jittered((x, y), jitter_offset());
+        self.inner.hold_start(x, y, max_ms)
+    }
+
+    fn hold_end(&mut self) -> Result<(), String> {
+        self.inner.hold_end()
     }
 
     fn tap(&mut self, x: u32, y: u32) -> Result<(), String> {

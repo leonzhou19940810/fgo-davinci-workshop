@@ -1,3 +1,7 @@
+import { captureError } from "./inventoryEnhanceTarget";
+import { InventoryEnhanceSettings } from "./InventoryEnhanceSettings";
+import type { EmberTarget } from "../../types/emberWorkflow";
+import type { ProjectPatch, ProjectCommand, ProjectChange, OperationKeys } from "../projects/projectSaveQueue";
 import { useEffect, useState } from "react";
 import { Box, Button, Checkbox, Flex, Select, Switch, Text, TextField } from "@radix-ui/themes";
 import { ArrowDownIcon, ArrowUpIcon, Cross2Icon } from "@radix-ui/react-icons";
@@ -6,11 +10,11 @@ import { SectionHeading } from "../../components/common/SectionHeading";
 import type { AutoDreamfireSettings, Project } from "../../types/project";
 import type { BattleMaintenanceSettings as Settings } from "../../types/battleMaintenance";
 
-export function BattleMaintenanceSettings({ project, disabled, onUpdate, onProjectSaved, onSavingChange }: {
+export function BattleMaintenanceSettings({ project, disabled, onUpdate, onCommand, onSavingChange }: {
   project: Project;
   disabled: boolean;
-  onUpdate: (project: Project) => Promise<void>;
-  onProjectSaved?: (project: Project) => void;
+  onUpdate: ProjectPatch;
+  onCommand: ProjectCommand;
   onSavingChange?: (saving: boolean) => void;
 }) {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -28,12 +32,10 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onProje
     return () => { live = false; };
   }, [project.id]);
   const blocked = disabled || saving;
-  async function save(update: () => Promise<Partial<Project>>) {
+  async function save(keys: OperationKeys, edit: ProjectChange) {
     setSaving(true); onSavingChange?.(true); setError(""); setNotice("");
     try {
-      const changes = await update();
-      if (!Object.keys(changes).length) return;
-      await onUpdate({ ...project, ...changes });
+      await onUpdate(project.id, keys, edit);
       setSettings(await invoke<Settings>("get_battle_maintenance_settings", { projectId: project.id }));
     } catch (e) { setError(String(e)); }
     finally { setSaving(false); onSavingChange?.(false); }
@@ -44,14 +46,31 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onProje
   ) {
     setSaving(true); onSavingChange?.(true); setError(""); setNotice("");
     try {
-      const saved = await invoke<Project>("apply_suggested_bond_rotation_candidates", {
-        projectId: project.id, slotId, ...intent,
-      });
-      onProjectSaved?.(saved);
+      const saved = await onCommand(project.id, "bondRotation:" + slotId, () =>
+        invoke<Project>("apply_suggested_bond_rotation_candidates", {
+          projectId: project.id, slotId, ...intent,
+        }));
       if ("strategy" in intent) {
         const count = saved.bondRotation?.slots.find(s => s.slotId === slotId)?.candidates.length ?? 0;
         setNotice("推荐后共 " + count + " 名候补。");
       }
+      setSettings(await invoke<Settings>("get_battle_maintenance_settings", { projectId: project.id }));
+    } catch (e) { setError(String(e)); }
+    finally { setSaving(false); onSavingChange?.(false); }
+  }
+  const inventory = project.inventoryEnhance ?? settings?.inventoryEnhance;
+  async function captureTarget() {
+    if (blocked || !inventory || inventory.targets.length >= 5) return;
+    setSaving(true); onSavingChange?.(true); setError(""); setNotice("");
+    try {
+      const target = await invoke<EmberTarget>("capture_cn_ember_target");
+      const error = captureError(inventory.targets, target);
+      if (error) throw new Error(error);
+      await onUpdate(project.id, "inventoryEnhance:targets", latest => {
+        const current = latest.inventoryEnhance ?? inventory;
+        if (captureError(current.targets, target)) return {};
+        return { inventoryEnhance: { ...current, targets: [...current.targets, target] } };
+      });
       setSettings(await invoke<Settings>("get_battle_maintenance_settings", { projectId: project.id }));
     } catch (e) { setError(String(e)); }
     finally { setSaving(false); onSavingChange?.(false); }
@@ -61,10 +80,13 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onProje
   const replacements = policy?.replacements ?? [];
   function toggleFixed(field: "fixedSlotIds" | "fixedCeSlotIds", slotId: string, checked: boolean) {
     if (!settings) return;
-    const ids = settings.rotation[field] ?? [];
-    void save(async () => ({ bondRotation: { ...settings.rotation,
-      [field]: checked ? [...ids, slotId] : ids.filter(id => id !== slotId),
-    } }));
+    void save("bondRotation:" + field + ":" + slotId, latest => {
+      const rotation = latest.bondRotation ?? settings.rotation;
+      const ids = rotation[field] ?? [];
+      return { bondRotation: { ...rotation,
+        [field]: checked ? [...new Set([...ids, slotId])] : ids.filter(id => id !== slotId),
+      } };
+    });
   }
   const owned = settings?.rotationOptions.slots.filter(slot =>
     slot.servantId != null && slot.servantId > 1 &&
@@ -72,12 +94,16 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onProje
   ) ?? [];
   function updatePolicy(change: Partial<AutoDreamfireSettings>) {
     if (!policy) return;
-    const whitelistServantIds = (change.whitelistServantIds ?? policy.whitelistServantIds)
-      .filter(id => owned.some(slot => slot.servantId === id));
-    void save(async () => ({ autoDreamfire: { ...policy, ...change, whitelistServantIds } }));
+    void save(Object.keys(change).map(key => "autoDreamfire:" + key), latest => {
+      const current = latest.autoDreamfire ?? policy;
+      const whitelistServantIds = (change.whitelistServantIds ?? current.whitelistServantIds)
+        .filter(id => owned.some(slot => slot.servantId === id && latest.slots.some(s =>
+          s.id === slot.slotId && s.type === "servant" && s.servantId === id)));
+      return { autoDreamfire: { ...current, ...change, whitelistServantIds } };
+    });
   }
   function changeTarget(targetBondLevel: number | null) {
-    if (settings) void save(async () => ({ bondRotation: { ...settings.rotation, targetBondLevel } }));
+    if (settings) void save("bondRotation:targetBondLevel", latest => ({ bondRotation: { ...(latest.bondRotation ?? settings.rotation), targetBondLevel } }));
   }
   function quota(field: "maxPerServant" | "maxPerTask" | "minLanternsReserve" | "minQpReserve",
     label: string, min: number, max: number) {
@@ -106,7 +132,7 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onProje
     {!settings ? <Text size="2" color="gray">{error ? "设置未加载，请切换队伍后重试。" : "读取续刷设置…"}</Text> : <Flex direction="column" gap="4">
       <Box>
         <Text as="label" size="2"><Flex align="center" gap="2"><Switch checked={settings.rotation.enabled} disabled={blocked}
-          onCheckedChange={enabled => void save(async () => ({ bondRotation: { ...settings.rotation, enabled } }))} />满羁绊时换用候补</Flex></Text>
+          onCheckedChange={enabled => void save("bondRotation:enabled", latest => ({ bondRotation: { ...(latest.bondRotation ?? settings.rotation), enabled } }))} />满羁绊时换用候补</Flex></Text>
         {settings.rotation.enabled && <Flex direction="column" gap="3" mt="3">
           <Flex align="center" gap="2" wrap="wrap">
             <Text size="2">换人时机</Text>
@@ -131,7 +157,7 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onProje
           </Flex>
           <Text as="label" size="2"><Flex align="center" gap="2">
             <Switch checked={settings.rotation.autoFill ?? false} disabled={blocked}
-              onCheckedChange={autoFill => void save(async () => ({ bondRotation: { ...settings.rotation, autoFill } }))} />
+              onCheckedChange={autoFill => void save("bondRotation:autoFill", latest => ({ bondRotation: { ...(latest.bondRotation ?? settings.rotation), autoFill } }))} />
             非固定位按自动补全换人
           </Flex></Text>
           {settings.rotation.autoFill ? <>
@@ -227,6 +253,12 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onProje
           </Flex>
         </Flex>}
       </Box>}
+      {inventory && <InventoryEnhanceSettings policy={inventory} disabled={blocked} onError={setError}
+        onCapture={() => void captureTarget()}
+        onChange={(key, edit) => void save("inventoryEnhance:" + key, latest => {
+          const current = latest.inventoryEnhance ?? inventory;
+          return { inventoryEnhance: { ...current, ...edit(current) } };
+        })} />}
       {saving && <Text size="1" color="gray" role="status">保存设置…</Text>}
     </Flex>}
   </Box>;

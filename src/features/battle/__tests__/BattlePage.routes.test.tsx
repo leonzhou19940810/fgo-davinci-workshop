@@ -155,7 +155,7 @@ describe("saved activity start", () => {
     expect(await screen.findByText(/本次使用队伍选关/)).toBeInTheDocument();
     const start = screen.getByRole("button", { name: "开始任务" });
     await waitFor(() => expect(start).toBeEnabled());
-    act(() => { fireEvent.click(start); fireEvent.click(start); });
+    await act(async () => { fireEvent.click(start); fireEvent.click(start); });
     const calls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "start_automation");
     expect(calls).toHaveLength(1);
     expect(calls[0][1]).toEqual({ config: expect.objectContaining({ activityQuest: target, projectId: PROJECT.id }) });

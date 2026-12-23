@@ -81,14 +81,18 @@ pub(super) fn resolve(
 pub(super) enum EntryResult {
     Arrived(ActivityPreview),
     Restock(ActivityPreview),
+    InventoryFull(ActivityPreview),
 }
 impl EntryResult {
+    pub(super) fn inventory_full(&self) -> bool {
+        matches!(self, Self::InventoryFull(_))
+    }
     pub(super) fn needs_restock(&self) -> bool {
         matches!(self, Self::Restock(_))
     }
     pub(super) fn quote(&self) -> &ActivityPreview {
         match self {
-            Self::Arrived(q) | Self::Restock(q) => q,
+            Self::Arrived(q) | Self::Restock(q) | Self::InventoryFull(q) => q,
         }
     }
 }
@@ -126,6 +130,9 @@ fn drive(
     let quote = game.travel(&quest, false)?;
     check_quote(&quest, &quote)?;
     game.check()?;
+    if quote.servant_box_full {
+        return Ok(EntryResult::InventoryFull(quote));
+    }
     // Only a matching persisted ingress receipt can yield Arrived at this stage.
     if !quote.confirmation_required {
         return Ok(EntryResult::Arrived(quote));
@@ -148,6 +155,10 @@ fn drive(
     game.check()?;
     let arrived = game.travel(&actual, true)?;
     check_quote(&actual, &arrived)?;
+    if arrived.servant_box_full {
+        game.check()?;
+        return Ok(EntryResult::InventoryFull(arrived));
+    }
     if arrived.confirmation_required {
         return Err("尚未核对到所选关卡助战页，未启动战斗".into());
     }
@@ -159,6 +170,7 @@ pub(super) enum EntrySession<'a> {
     Battle {
         input_size: (u32, u32),
         allow_ap_recovery_handoff: bool,
+        allow_inventory_enhance: bool,
     },
     Scheduler(cn_activity::ScheduledEntry<'a>),
 }
@@ -199,6 +211,7 @@ pub(super) fn enter(
                 EntrySession::Battle {
                     input_size,
                     allow_ap_recovery_handoff,
+                    allow_inventory_enhance,
                 } => cn_activity::travel_in_battle_session(
                     self.app,
                     quest.clone(),
@@ -209,6 +222,7 @@ pub(super) fn enter(
                     self.cancel,
                     fast_confirm,
                     *allow_ap_recovery_handoff,
+                    *allow_inventory_enhance,
                 ),
                 EntrySession::Scheduler(session) => session.travel(
                     self.app,
@@ -270,7 +284,7 @@ pub(super) fn consume_route(
                 && r.activity
                     .as_ref()
                     .is_some_and(|a| a.storm_pods == q.storm_pods)
-                && r.awaiting_entry == result.needs_restock()
+                && r.awaiting_entry == (result.needs_restock() || result.inventory_full())
         })
         .ok_or("活动导航返回位置未能绑定，已停止")?;
     cn_bond_workflow::take_route(app, Some(&route.token))?.ok_or("活动导航返回位置已变化".into())
@@ -302,6 +316,7 @@ mod tests {
             storm_pods: pods,
             confirmation_required: confirm,
             message: String::new(),
+            servant_box_full: false,
             held_storm_pods: None,
             confirm_point: None,
         }
@@ -326,7 +341,7 @@ mod tests {
         fn travel(&mut self, q: &ActivityQuest, enter: bool) -> Result<ActivityPreview, String> {
             self.calls.push((enter, q.ap, q.storm_pods));
             let result = self.quotes.pop_front().expect("unexpected navigation");
-            if enter && result.is_ok() {
+            if enter && result.as_ref().is_ok_and(|r| !r.servant_box_full) {
                 self.resources.0 += q.ap;
                 self.resources.1 += q.storm_pods;
             }
@@ -346,6 +361,20 @@ mod tests {
             resources: (0, 0),
         }
     }
+    #[test]
+    fn full_before_entry_does_not_report_arrival_charge_or_repeat_the_ingress() {
+        let mut full = quote(40, 0, false);
+        full.servant_box_full = true;
+        let mut first = sim(vec![Ok(quote(40, 0, true)), Ok(full.clone())], None);
+        let mut recovery = sim(vec![Ok(full)], None);
+        for (game, count) in [(&mut first, 2), (&mut recovery, 1)] {
+            let result = drive(game, quest(), true).unwrap();
+            assert!(result.inventory_full() && !result.needs_restock());
+            assert_eq!(game.calls.len(), count);
+            assert_eq!(game.resources, (0, 0));
+        }
+    }
+
     #[test]
     fn zero_pod_raid_preview_uses_verified_ingress_once_without_restock() {
         let project =

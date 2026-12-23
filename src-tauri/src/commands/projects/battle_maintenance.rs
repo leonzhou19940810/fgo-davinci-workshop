@@ -7,6 +7,7 @@ pub(crate) struct BattleMaintenanceSettings {
     restock: StormPodRestockSettings,
     rotation: BondRotationSettings,
     auto_dreamfire: crate::models::AutoDreamfireSettings,
+    inventory_enhance: crate::models::InventoryEnhanceSettings,
     rotation_options: RotationOptions,
     recommendation_base_bond: u32,
 }
@@ -40,6 +41,7 @@ pub(crate) fn get_battle_maintenance_settings(
         restock,
         rotation,
         auto_dreamfire: project.auto_dreamfire.clone().unwrap_or_default(),
+        inventory_enhance: project.inventory_enhance.clone().unwrap_or_default(),
         rotation_options: rotation_options(&app, &project)?,
         // Use the selected quest when known, otherwise compare at the
         // ordinary Part 2 free-quest rate used by the Wave 2 calculator.
@@ -49,6 +51,33 @@ pub(crate) fn get_battle_maintenance_settings(
             .and_then(|q| crate::bond_team_autofill::bond_tables::quest_bond(q.quest_id))
             .unwrap_or(855),
     })
+}
+
+/// Replace just the identity we verified. Never restore a stale snapshot over
+/// an edited authorization, re-ordered queue or a new target.
+pub(crate) fn renew_inventory_target(
+    app: &crate::ProfileApp,
+    project_id: &str,
+    index: usize,
+    previous: &crate::models::EmberTarget,
+    next: &crate::models::EmberTarget,
+) -> Result<(), String> {
+    let _guard = app.state::<ProjectStoreLock>().inner().lock()?;
+    let mut projects = read_projects(app)?;
+    let saved = projects
+        .iter_mut()
+        .find(|p| p.id == project_id)
+        .and_then(|p| p.inventory_enhance.as_mut())
+        .filter(|p| p.enabled)
+        .and_then(|p| p.targets.get_mut(index))
+        .ok_or("满仓强化配置已变化，请检查目标队列")?;
+    if saved != previous {
+        return Err("满仓强化目标已更新，请重新记录该从者".into());
+    }
+    *saved = next.clone();
+    write_projects(app, &projects)?;
+    let _ = app.emit("external-projects-updated", ());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -65,6 +94,18 @@ mod tests {
         assert!(!restock.enabled && !rotation.enabled);
         let policy = project.auto_dreamfire.clone().unwrap_or_default();
         assert!(!policy.enabled && policy.whitelist_servant_ids.is_empty());
+        let inventory = project.inventory_enhance.clone().unwrap_or_default();
+        assert!(
+            !inventory.enabled && !inventory.preserve_five_star && inventory.targets.is_empty()
+        );
+        assert_eq!(
+            (
+                inventory.max_batches,
+                inventory.max_triggers,
+                inventory.min_qp_reserve
+            ),
+            (5, 10, 5_000_000)
+        );
         assert_eq!((policy.max_per_servant, policy.max_per_task), (1, 1));
         assert_eq!(
             (policy.min_lanterns_reserve, policy.min_qp_reserve),

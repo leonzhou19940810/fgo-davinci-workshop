@@ -321,6 +321,7 @@ impl Runner {
                 }
                 self.support_scroll_count = 0;
                 self.support_refresh_count += 1;
+                self.support_scroll_end_progress = SupportScrollEndProgress::default();
                 self.support_level_progress = SupportLevelPanelProgress::default();
                 // Refresh occasionally snaps the class filter back to "all";
                 // re-tap the class tab on the next poll to be safe.
@@ -369,8 +370,20 @@ impl Runner {
                         },
                     ),
                 );
+                let wait_all = tab == SUPPORT_TAB_ALL && self.cn_fixed_support_enabled();
+                if wait_all
+                    && matches!(self.support_class_search.all_tab, AllTabState::Ready { .. })
+                {
+                    self.support_class_search.tab_done = true;
+                    return Ok(false);
+                }
                 if !self.tap_at("SupportSelect", tab) {
                     return Ok(true);
+                }
+                if wait_all {
+                    self.begin_all_tab_wait(AllTabPurpose::MatchPin)?;
+                } else {
+                    self.support_class_search.all_tab = AllTabState::Inactive;
                 }
                 self.support_class_search.tab_done = true;
                 support_phase!(
@@ -392,6 +405,7 @@ impl Runner {
                     return Ok(true);
                 }
                 self.support_extra_class_filter_configured = true;
+                self.support_class_search.all_tab = AllTabState::Inactive;
                 self.support_class_search.tab_done = true;
                 support_phase!(
                     "support.class_filter_wait",
@@ -618,6 +632,7 @@ impl Runner {
                 }
                 self.support_scroll_count = 0;
                 self.support_refresh_count += 1;
+                self.support_scroll_end_progress = SupportScrollEndProgress::default();
                 self.support_class_search = SupportClassSearchProgress::default();
                 if !self.confirm_support_refresh_dialog_if_needed()? {
                     return Ok(());
@@ -756,17 +771,17 @@ mod fixed_support_runtime_tests {
         }})
     }
 
-    fn support_response(cmd: &str) -> Value {
-        match cmd {
+    fn support_response(req: &Value) -> Value {
+        match req["cmd"].as_str().unwrap() {
             "freeze_stream_frame" => {
-                json!({"ok":true,"streamAlive":true,"width":1920,"height":1080,"frameId":1})
+                json!({"ok":true,"streamAlive":true,"width":1920,"height":1080,"frameId":req["afterFrameId"].as_u64().unwrap_or(0)+1})
             }
-            "clear_frozen_frame" | "release_ocr" => json!({"ok":true}),
+            "clear_frozen_frame" | "release_ocr" | "stop_stream" => json!({"ok":true}),
             "detect" => json!({"screen":"SupportSelect","score":1.0}),
             "find_element_by_name" => json!({"found":false}),
             "ocr_region" => json!({"fragments":[]}),
             "find_supports" => support_list(false),
-            _ => panic!("unexpected request {cmd}"),
+            _ => panic!("unexpected request {req}"),
         }
     }
 
@@ -776,9 +791,22 @@ mod fixed_support_runtime_tests {
             let (mut r, taps) = filtered_search(ce_only);
             let observed = taps.clone();
             let mut matched_on_all = false;
-            let cv = SidecarClient::scripted(move |req| {
+            let cv = SidecarClient::scripted_stream(move |req| {
                 let all = observed.0.lock().unwrap().len() == 2;
                 Ok(match req["cmd"].as_str().unwrap() {
+                    "freeze_stream_frame" if all => {
+                        // The post-tap head is 2. Both the pin stage and the
+                        // subsequent guest check can use static frame 3.
+                        let id = if req["waitSeconds"] == 0.0 {
+                            assert_eq!(req["requireNewer"], false);
+                            2
+                        } else {
+                            assert_eq!(req["afterFrameId"], 2);
+                            assert_eq!(req["requireNewer"], true);
+                            3
+                        };
+                        json!({"ok":true,"streamAlive":true,"width":1920,"height":1080,"frameId":id})
+                    }
                     "find_supports" if all => {
                         if !ce_only && req["matchAnyServant"] == false {
                             assert_eq!(req["expectedName"], "阿尔托莉雅");
@@ -798,7 +826,7 @@ mod fixed_support_runtime_tests {
                         json!({"fragments":[{"text":"NPC","ocrConfidence":0.99,
                             "region":{"x":0.2,"y":0.28,"w":0.1,"h":0.04}}]})
                     }
-                    cmd => support_response(cmd),
+                    _ => support_response(req),
                 })
             });
             r.io = io::RunnerIo::Scripted(Box::new(cv));
@@ -824,6 +852,299 @@ mod fixed_support_runtime_tests {
             for (&(a, b), point) in taps.iter().zip(expected) {
                 let (x, y) = point.to_physical(1920, 1080);
                 assert!(a.abs_diff(x) <= 12 && b.abs_diff(y) <= 12);
+            }
+        }
+    }
+
+    #[test]
+    fn cn_story_guest_replay_rechecks_all_after_refresh_even_with_saved_grand_filters() {
+        for (refreshes, grand, mixed) in [
+            (0, false, false),
+            (1, true, false),
+            (99, true, false),
+            (1, false, true),
+        ] {
+            let (mut r, taps) = filtered_search(false);
+            r.config.support_grand_mode = grand;
+            r.support_refresh_count = refreshes;
+            r.support_meta.as_mut().unwrap().class_name = "caster".into();
+            let observed = taps.clone();
+            let cv = SidecarClient::scripted_stream(move |req| {
+                Ok(match req["cmd"].as_str().unwrap() {
+                    "ocr_region" if req["region"]["x"] == 0.06 => {
+                        let mut rows: Vec<Value> = serde_json::from_str(include_str!(
+                            "../../../tests/fixtures/cn_guest_support.json"
+                        ))
+                        .unwrap();
+                        assert_eq!(req["minScore"], 0.0);
+                        if mixed && !observed.0.lock().unwrap().is_empty() {
+                            for word in ["最后", "登录"] {
+                                rows.push(json!({"text":word,"ocrConfidence":0.40,
+                                    "region":{"x":0.70,"y":0.58,"w":0.08,"h":0.04}}));
+                            }
+                        }
+                        json!({"fragments": rows})
+                    }
+                    "find_supports" => {
+                        assert_eq!(req["matchAnyServant"], true);
+                        support_list(false)
+                    }
+                    _ => support_response(req),
+                })
+            });
+            r.io = io::RunnerIo::Scripted(Box::new(cv));
+            r.handle_support_select().unwrap();
+            assert_eq!(r.support_refresh_count, refreshes);
+            assert_eq!(r.config.support_grand_mode, grand);
+            assert_eq!(r.support_selected, !mixed);
+            assert!(!r.config.story_support_only);
+            let calls = taps.0.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            let second = if mixed {
+                SUPPORT_TAB_CASTER
+            } else {
+                Point::new(0.45, 0.3703)
+            };
+            for (&(a, b), point) in calls.iter().zip([SUPPORT_TAB_ALL, second]) {
+                let (x, y) = point.to_physical(1920, 1080);
+                assert!(a.abs_diff(x) <= 12 && b.abs_diff(y) <= 12);
+            }
+        }
+    }
+
+    #[test]
+    fn long_guest_list_reaches_the_last_frame_before_selecting_and_vetoes_hidden_players() {
+        for mixed in [false, true] {
+            let (mut r, taps) = filtered_search(false);
+            let observed = taps.clone();
+            let cv = SidecarClient::scripted_stream(move |req| {
+                let swipes = *observed.1.lock().unwrap();
+                let cmd = req["cmd"].as_str().unwrap();
+                Ok(match cmd {
+                    "ocr_region" if req["region"]["x"] == 0.06 => {
+                        let mut rows: Vec<Value> = serde_json::from_str(include_str!(
+                            "../../../tests/fixtures/cn_guest_support.json"
+                        ))
+                        .unwrap();
+                        if swipes != 0 {
+                            rows[2]["text"] = json!("Passionlip");
+                            rows[8]["text"] = json!("第三位客将");
+                            for row in &mut rows {
+                                row["region"]["y"] =
+                                    json!(row["region"]["y"].as_f64().unwrap() + 0.13);
+                            }
+                            if mixed {
+                                rows.push(json!({"text":"非好友","ocrConfidence":0.92,
+                                    "region":{"x":0.7,"y":0.6,"w":0.09,"h":0.02}}));
+                            }
+                        }
+                        json!({"fragments":rows})
+                    }
+                    "find_element_by_name" => {
+                        let (found, y) = match req["element"].as_str().unwrap() {
+                            SUPPORT_SCROLL_THUMB_START_ELEMENT => {
+                                (true, if swipes == 0 { 0.23 } else { 0.38 })
+                            }
+                            SUPPORT_SCROLL_THUMB_END_ELEMENT => {
+                                (true, if swipes == 0 { 0.79 } else { 0.95 })
+                            }
+                            "support_scroll_start" => (swipes == 0, 0.23),
+                            SUPPORT_SCROLL_END_ELEMENT => (swipes > 0, 0.95),
+                            _ => (false, 0.0),
+                        };
+                        json!({"found":found,"x":0.96,"y":y})
+                    }
+                    _ => support_response(req),
+                })
+            });
+            r.io = io::RunnerIo::Scripted(Box::new(cv));
+            assert_eq!(r.try_initial_fixed_support().unwrap(), !mixed);
+            assert_eq!(r.support_selected, !mixed);
+            assert_eq!(*taps.1.lock().unwrap(), 1);
+            assert_eq!(taps.0.lock().unwrap().len(), if mixed { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn all_requires_a_new_frame_even_when_the_decoder_reports_stale_success() {
+        for stale_success in [false, true] {
+            let (mut r, taps) = filtered_search(false);
+            let observed = taps.clone();
+            let mut initial = true;
+            let cv = SidecarClient::scripted_stream(move |req| {
+                let after_tap = !observed.0.lock().unwrap().is_empty();
+                Ok(match req["cmd"].as_str().unwrap() {
+                    "freeze_stream_frame" if after_tap && req["waitSeconds"] == 0.0 => {
+                        assert_eq!(req["requireNewer"], false);
+                        json!({"ok":true,"streamAlive":true,"width":1920,"height":1080,"frameId":42})
+                    }
+                    "freeze_stream_frame" if after_tap => {
+                        assert_eq!(req["afterFrameId"], 42);
+                        assert_eq!(req["requireNewer"], true);
+                        if stale_success {
+                            json!({"ok":true,"streamAlive":true,"width":1920,"height":1080,"frameId":42})
+                        } else {
+                            json!({"ok":false,"streamAlive":true,"error":"no newer frame available yet"})
+                        }
+                    }
+                    "freeze_stream_frame" => {
+                        assert!(initial);
+                        initial = false;
+                        json!({"ok":true,"streamAlive":true,"width":1920,"height":1080,"frameId":41})
+                    }
+                    "ocr_region" if req["region"]["x"] == 0.06 => {
+                        assert!(!after_tap, "stale frame must never reach the selector");
+                        assert_eq!(req["minScore"], 0.0);
+                        let rows: Value = serde_json::from_str(include_str!(
+                            "../../../tests/fixtures/cn_guest_support.json"
+                        ))
+                        .unwrap();
+                        json!({"fragments":rows})
+                    }
+                    _ => support_response(req),
+                })
+            });
+            r.io = io::RunnerIo::Scripted(Box::new(cv));
+            r.handle_support_select().unwrap();
+            assert!(!r.support_selected);
+            assert_eq!(taps.0.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn new_all_frame_with_faint_player_evidence_cannot_use_the_old_guest_badge() {
+        for words in [vec!["最后登录"], vec!["好", "友"], vec!["助战编队", "确认"]] {
+            let (mut r, taps) = filtered_search(false);
+            let mut id = 0;
+            let cv = SidecarClient::scripted_stream(move |req| {
+                Ok(match req["cmd"].as_str().unwrap() {
+                    "freeze_stream_frame" => {
+                        if id == 13 {
+                            assert_eq!(req["waitSeconds"], 0.0);
+                            assert_eq!(req["requireNewer"], false);
+                        } else if id == 26 {
+                            assert_eq!(req["afterFrameId"], 26);
+                            assert_eq!(req["requireNewer"], true);
+                        }
+                        id += 13;
+                        json!({"ok":true,"streamAlive":true,"width":1920,"height":1080,"frameId":id})
+                    }
+                    "ocr_region" if req["region"]["x"] == 0.06 => {
+                        assert_eq!(req["minScore"], 0.0);
+                        let mut rows: Vec<Value> = serde_json::from_str(include_str!(
+                            "../../../tests/fixtures/cn_guest_support.json"
+                        ))
+                        .unwrap();
+                        if id == 39 {
+                            rows.extend(words.iter().map(|word| {
+                                json!({"text":word,"ocrConfidence":0.40,
+                                "region":{"x":0.70,"y":0.58,"w":0.08,"h":0.04}})
+                            }));
+                        }
+                        json!({"fragments":rows})
+                    }
+                    _ => support_response(req),
+                })
+            });
+            r.io = io::RunnerIo::Scripted(Box::new(cv));
+            assert!(!r.try_initial_fixed_support().unwrap());
+            assert!(!r.support_selected);
+            assert_eq!(r.sidecar().stream_frame_id(), Some(39));
+            assert_eq!(taps.0.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn all_wait_survives_polls_when_decoder_advances_during_ocr() {
+        for outcome in ["mixed", "pure", "stalled", "sample-retry"] {
+            let (mut r, taps) = filtered_search(false);
+            let observed = taps.clone();
+            let mut head = 1;
+            let mut failed_sample = false;
+            let mut waits = 0;
+            let cv = SidecarClient::scripted_stream(move |req| {
+                Ok(match req["cmd"].as_str().unwrap() {
+                    "freeze_stream_frame" => {
+                        let clicked = !observed.0.lock().unwrap().is_empty();
+                        let saved = |id: u64| {
+                            json!({"ok":true,"streamAlive":true,
+                            "width":1920,"height":1080,"frameId":id})
+                        };
+                        if !clicked {
+                            assert_eq!(head, 1);
+                            saved(head)
+                        } else if req["waitSeconds"] == 0.0 {
+                            assert_eq!(head, 2);
+                            assert_eq!(waits, 0, "do not rebase while polling");
+                            assert_eq!(req["requireNewer"], false);
+                            if outcome == "sample-retry" && !failed_sample {
+                                failed_sample = true;
+                                json!({"ok":false,"streamAlive":true,"error":"no newer frame available yet"})
+                            } else {
+                                saved(head)
+                            }
+                        } else {
+                            assert_eq!(req["afterFrameId"], 2);
+                            assert_eq!(req["requireNewer"], true);
+                            waits += 1;
+                            if waits + usize::from(failed_sample) <= 2 || outcome == "stalled" {
+                                json!({"ok":false,"streamAlive":true,"error":"no newer frame available yet"})
+                            } else {
+                                head = 3;
+                                saved(head)
+                            }
+                        }
+                    }
+                    "ocr_region" if req["region"]["x"] == 0.06 => {
+                        let mut rows: Vec<Value> = serde_json::from_str(include_str!(
+                            "../../../tests/fixtures/cn_guest_support.json"
+                        ))
+                        .unwrap();
+                        if head == 1 {
+                            // The decoder already has another filtered frame before the ALL tap.
+                            head = 2;
+                        } else {
+                            assert_eq!(head, 3, "never inspect the pre-tap frame");
+                            if matches!(outcome, "mixed" | "sample-retry") {
+                                rows.push(json!({"text":"好友","ocrConfidence":0.40,
+                                    "region":{"x":0.70,"y":0.58,"w":0.08,"h":0.04}}));
+                            }
+                        }
+                        json!({"fragments":rows})
+                    }
+                    _ => support_response(req),
+                })
+            });
+            r.io = io::RunnerIo::Scripted(Box::new(cv));
+            for _ in 0..2 {
+                r.handle_support_select().unwrap();
+                assert_eq!(taps.0.lock().unwrap().len(), 1);
+                assert!(!r.support_selected);
+                r.clock.sleep(Duration::from_millis(100));
+            }
+            if outcome == "stalled" {
+                r.clock.sleep(SUPPORT_SELECT_TRANSITION_TIMEOUT);
+            }
+            r.handle_support_select().unwrap();
+            assert_eq!(r.support_selected, outcome == "pure");
+            assert_eq!(
+                matches!(*r.state.lock().unwrap(), RunnerState::Error { .. }),
+                outcome == "stalled"
+            );
+            let taps = taps.0.lock().unwrap();
+            let near = |&(x, y): &(u32, u32), point: Point| {
+                let (a, b) = point.to_physical(1920, 1080);
+                a.abs_diff(x) <= 12 && b.abs_diff(y) <= 12
+            };
+            assert!(near(&taps[0], SUPPORT_TAB_ALL));
+            assert_eq!(taps.iter().filter(|t| near(t, SUPPORT_TAB_ALL)).count(), 1);
+            match outcome {
+                "stalled" => assert_eq!(taps.len(), 1),
+                "mixed" | "sample-retry" => {
+                    assert_eq!(taps.len(), 2);
+                    assert!(near(&taps[1], SUPPORT_TAB_BERSERKER));
+                }
+                _ => assert_eq!(taps.len(), 2),
             }
         }
     }
@@ -856,7 +1177,7 @@ mod fixed_support_runtime_tests {
                             "errorCode":"template_load_failed","error":"broken template",
                             "templateKey":"support","templatePath":"support.png"
                         }),
-                        cmd => support_response(cmd),
+                        _ => support_response(req),
                     })
                 });
                 r.io = io::RunnerIo::Scripted(Box::new(cv));
@@ -883,6 +1204,9 @@ mod fixed_support_runtime_tests {
         for (story, interlude) in [(true, false), (false, true)] {
             for mode in [Some(CorrespondingClass), None] {
                 let (mut r, taps) = search(story, interlude, false);
+                r.io = io::RunnerIo::Scripted(Box::new(SidecarClient::scripted_stream(|req| {
+                    Ok(support_response(req))
+                })));
                 for cycle in 0..2 {
                     r.support_refresh_count = cycle;
                     r.support_class_search = SupportClassSearchProgress::default();
@@ -910,10 +1234,10 @@ mod fixed_support_runtime_tests {
     }
 
     #[test]
-    fn normal_farming_grand_and_non_cn_skip_discovery_and_extra_tab() {
+    fn farming_and_non_cn_skip_discovery_and_extra_tab() {
         for (server, story, grand) in [
             (Server::Cn, false, false),
-            (Server::Cn, true, true),
+            (Server::Cn, false, true),
             (Server::Jp, true, false),
             (Server::Tw, true, false),
         ] {

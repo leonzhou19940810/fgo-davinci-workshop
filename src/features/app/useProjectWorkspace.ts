@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { invoke, listen } from "../../tauri";
 import {
   normalizeBattleStartPanel,
@@ -17,9 +17,9 @@ import type {
 } from "../../types/project";
 import type { Servant } from "../../types/servant";
 import { relocateGrandCardStrategySlots, relocateGrandServants } from "../advanced/grandRuleSlots";
-import { PendingProjectWrites, type OperationKeys } from "../projects/pendingProjectWrites";
+import type { ProjectSaveQueue, OperationKeys } from "../projects/projectSaveQueue";
 import type { ThresholdKey } from "../settings/recognitionSettingsModel";
-import type { DeleteSlotServant, SlotItem } from "../team/ContentGrid";
+import type { SlotItem } from "../team/ContentGrid";
 import {
   derivePartyLineup,
   derivePartyMembers,
@@ -29,30 +29,18 @@ import {
 } from "../team/partyServants";
 import { createInitialProjectSlots } from "../team/projectSlots";
 
-// Preserve the value callbacks used outside the grid; the grid can submit
-// an edit without first materializing a potentially stale snapshot.
-function useGridWriter<T, R>(
-  replace: (next: T) => R,
-  edit: (keys: OperationKeys, change: (latest: T) => T) => void,
-  onDeleteSlotServant?: DeleteSlotServant,
-) {
-  return useMemo(() => Object.assign((next: T) => replace(next), { edit, onDeleteSlotServant }),
-    [replace, edit, onDeleteSlotServant]);
-}
-
 export function useProjectWorkspace({
   activeProjectId,
   activeProjectIdRef,
   craftEssences,
   projectRefreshIdRef,
-  projectWrites: projectWritesRef,
+  projectWrites,
   projects,
   servants,
   setActiveProjectId,
   setBattleStartPanel,
   setGrandClassDefinitions,
   setProjectCatalog,
-  setProjects,
   setSkillEditorLayout,
   startupReady
 }: {
@@ -60,14 +48,13 @@ export function useProjectWorkspace({
   activeProjectIdRef: React.MutableRefObject<string | null>;
   craftEssences: CraftEssence[];
   projectRefreshIdRef: React.MutableRefObject<number>;
-  projectWrites: React.MutableRefObject<PendingProjectWrites>;
+  projectWrites: ProjectSaveQueue;
   projects: Project[];
   servants: Servant[];
   setActiveProjectId: React.Dispatch<React.SetStateAction<string | null>>;
   setBattleStartPanel: React.Dispatch<React.SetStateAction<BattleStartPanel>>;
   setGrandClassDefinitions: React.Dispatch<React.SetStateAction<GrandClassDefinition[]>>;
   setProjectCatalog: React.Dispatch<React.SetStateAction<ProjectCatalog>>;
-  setProjects: React.Dispatch<React.SetStateAction<Project[]>>;
   setSkillEditorLayout: React.Dispatch<React.SetStateAction<SkillEditorLayout>>;
   startupReady: boolean;
 }) {
@@ -86,14 +73,16 @@ export function useProjectWorkspace({
 
   const refreshProjects = useCallback(async () => {
     const refreshId = ++projectRefreshIdRef.current;
-    const [list, catalog, savedActiveProjectId, definitions] = await Promise.all([
+    const since = projectWrites.checkpoint();
+    const [loaded, catalog, savedActiveProjectId, definitions] = await Promise.all([
       invoke<Project[]>("list_projects"),
       invoke<ProjectCatalog>("get_project_catalog"),
       invoke<string | null>("get_active_project_id"),
       invoke<GrandClassDefinition[]>("get_grand_class_definitions"),
     ]);
     if (refreshId !== projectRefreshIdRef.current) return;
-    setProjects(list);
+    projectWrites.refresh(loaded, since);
+    const list = projectWrites.snapshot();
     setProjectCatalog(
       catalog ?? {
         schemaVersion: 1,
@@ -111,7 +100,7 @@ export function useProjectWorkspace({
     if (nextId !== savedActiveProjectId) {
       persistActiveProjectId(nextId);
     }
-  }, [activeProjectIdRef, persistActiveProjectId, projectRefreshIdRef, setActiveProjectId, setGrandClassDefinitions, setProjectCatalog, setProjects]);
+  }, [activeProjectIdRef, persistActiveProjectId, projectRefreshIdRef, setActiveProjectId, setGrandClassDefinitions, setProjectCatalog, projectWrites]);
 
   // Load the project list at startup so the team-builder can read/write
   // `supportServantId` directly off the active project. The active project id
@@ -143,71 +132,31 @@ export function useProjectWorkspace({
     [projects, activeProjectId]
   );
 
-  // A queued edit can run before React renders the preceding IPC response.
-  // Keep the acknowledged baseline in sync with project loads and saves.
-  const latestProjects = useRef(projects);
-  useLayoutEffect(() => { latestProjects.current = projects; }, [projects]);
+  const handleUpdateProject = projectWrites.patch;
 
-  const publishProject = useCallback((saved: Project) => {
-    const replace = (list: Project[]) => list.map(p => p.id === saved.id ? saved : p);
-    latestProjects.current = replace(latestProjects.current);
-    setProjects(replace);
-  }, [setProjects]);
+  const handleClearSupportServant = useCallback(async (projectId: string) => {
+    await projectWrites.command(projectId, "support:servant", () =>
+      invoke<Project>("clear_support_servant", { projectId }));
+  }, [projectWrites]);
 
-  const enqueueProject = useCallback((
-    id: string, keys: OperationKeys, action: (latest: Project) => Promise<void>,
-  ) => projectWritesRef.current.enqueue(id, keys, async () => {
-    const latest = latestProjects.current.find(project => project.id === id);
-    if (latest) await action(latest);
-  }), [projectWritesRef]);
-
-  const saveProject = useCallback(async (project: Project) => {
-    publishProject(await invoke<Project>("update_project", { project }));
-  }, [publishProject]);
-
-  const projectWriter = useMemo(() => {
-    // Existing callers send a complete snapshot. Reapply just their changed
-    // fields when another save has already advanced the project.
-    const replace = (next: Project) => {
-      const base = projects.find(project => project.id === next.id);
-      return enqueueProject(next.id, "project", latest => {
-        if (!base || latest === base) return saveProject(next);
-        const changed = Object.entries(next).filter(([key, value]) => value !== base[key as keyof Project]);
-        return saveProject({ ...latest, ...Object.fromEntries(changed) });
-      });
-    };
-    const edit = (keys: OperationKeys, change: (latest: Project) => Project) => {
-      if (activeProjectId == null) return;
-      return enqueueProject(activeProjectId, keys, latest => saveProject(change(latest)));
-    };
-    return { replace, edit };
-  }, [activeProjectId, enqueueProject, projects, saveProject]);
-
-  const handleUpdateProject = useGridWriter(projectWriter.replace, projectWriter.edit);
-
-  const handleClearSupportServant = useCallback((projectId: string) =>
-    enqueueProject(projectId, "support:servant", async () => {
-      publishProject(await invoke<Project>("clear_support_servant", { projectId }));
-    }), [enqueueProject, publishProject]);
-
-  const handleDeleteSlotServant = useCallback((projectId: string, slotId: string) =>
-    enqueueProject(projectId, `slot:${slotId}:delete`, async () => {
+  const handleDeleteSlotServant = useCallback(async (projectId: string, slotId: string) => {
+    await projectWrites.command(projectId, `slot:${slotId}:delete`, async () => {
       const { project } = await invoke<{ project: Project }>("delete_slot_servant", { projectId, slotId });
-      publishProject(project);
-    }), [enqueueProject, publishProject]);
+      return project;
+    });
+  }, [projectWrites]);
 
-  const handleSaveProjectThreshold = useCallback((projectId: string, key: ThresholdKey, value: number | null) =>
-    enqueueProject(projectId, `threshold:${key}`, async () => {
-      publishProject(await invoke<Project>("set_project_recognition_threshold", { projectId, key, value }));
-    }), [enqueueProject, publishProject]);
+  const handleSaveProjectThreshold = useCallback(async (projectId: string, key: ThresholdKey, value: number | null) => {
+    await projectWrites.command(projectId, `threshold:${key}`, () =>
+      invoke<Project>("set_project_recognition_threshold", { projectId, key, value }));
+  }, [projectWrites]);
 
-  const handleUpdateOwnedGrandSlot = useCallback((
+  const handleUpdateOwnedGrandSlot = useCallback(async (
     projectId: string, slotId: string, servantId: number, change: OwnedGrandSlotChange,
-  ) => enqueueProject(projectId, `owned-grand:${slotId}:${change.type}`, async () => {
-    publishProject(await invoke<Project>("update_owned_grand_slot", {
-      projectId, slotId, servantId, change,
-    }));
-  }), [enqueueProject, publishProject]);
+  ) => {
+    await projectWrites.command(projectId, `owned-grand:${slotId}:${change.type}`, () =>
+      invoke<Project>("update_owned_grand_slot", { projectId, slotId, servantId, change }));
+  }, [projectWrites]);
 
   // Derive the SlotItem array shown by ContentGrid from the active project.
   // The backend owns slot order + servant ids; here we just rehydrate the
@@ -251,88 +200,86 @@ export function useProjectWorkspace({
 
   // Read the formation only when its turn comes. The project save and scene
   // relocation belong to the same queued operation, with no nested enqueue.
-  const slotWriter = useMemo(() => {
-    const edit = (keys: OperationKeys, change: (current: SlotItem[]) => SlotItem[]) => {
-      if (activeProjectId == null) return;
-      return enqueueProject(activeProjectId, keys, async latest => {
-        const current = slotsForProject(latest);
-        const next = change(current);
-        const projectSlots = next.map((s) => {
-          const original = latest.slots.find(slot => slot.id === s.id);
-          const previous = current.find(slot => slot.id === s.id);
-          if (original && previous === s) return original;
-          const updated: ProjectSlot = original ? { ...original } : { id: s.id, type: s.type, servantId: null };
-          if (s.servant !== previous?.servant) {
-            updated.servantId = s.servant?.id ?? null;
-            updated.servantVariantKey = s.servant?.variantKey ?? null;
-          }
-          // Only a list edit supplies a new ID array. Neither the filtered
-          // catalog nor an MLB-only edit should rewrite even legacy ID fields.
-          if (s.craftEssenceIds && s.craftEssenceIds !== previous?.craftEssenceIds) {
-            updated.craftEssenceId = s.craftEssenceIds[0] ?? null;
-            updated.craftEssenceIds = s.craftEssenceIds;
-            updated.craftEssenceMultiSelect = s.type === "support" && s.craftEssenceIds.length > 1;
-          }
-          if (s.craftEssenceMlbRequired !== previous?.craftEssenceMlbRequired) {
-            updated.craftEssenceMlbRequired = s.craftEssenceMlbRequired;
-          }
-          return updated;
-        });
-        const grandCardStrategy = latest.grandCardStrategy
-          ? relocateGrandCardStrategySlots(
-            latest.grandCardStrategy,
-            next,
-            latest.supportServantId
-          )
-          : latest.grandCardStrategy;
-        const grandServants = relocateGrandServants(
-          latest.grandServants,
+  const handleSlotsChange = useCallback((keys: OperationKeys, change: (current: SlotItem[]) => SlotItem[]) => {
+    if (activeProjectId == null) return;
+    void projectWrites.formation(activeProjectId, keys, latest => {
+      const current = slotsForProject(latest);
+      const next = change(current);
+      const projectSlots = next.map((s) => {
+        const original = latest.slots.find(slot => slot.id === s.id);
+        const previous = current.find(slot => slot.id === s.id);
+        if (original && previous === s) return original;
+        const updated: ProjectSlot = original ? { ...original } : { id: s.id, type: s.type, servantId: null };
+        if (s.servant !== previous?.servant) {
+          updated.servantId = s.servant?.id ?? null;
+          updated.servantVariantKey = s.servant?.variantKey ?? null;
+        }
+        // Only a list edit supplies a new ID array. Neither the filtered
+        // catalog nor an MLB-only edit should rewrite even legacy ID fields.
+        if (s.craftEssenceIds && s.craftEssenceIds !== previous?.craftEssenceIds) {
+          updated.craftEssenceId = s.craftEssenceIds[0] ?? null;
+          updated.craftEssenceIds = s.craftEssenceIds;
+          updated.craftEssenceMultiSelect = s.type === "support" && s.craftEssenceIds.length > 1;
+        }
+        if (s.craftEssenceMlbRequired !== previous?.craftEssenceMlbRequired) {
+          updated.craftEssenceMlbRequired = s.craftEssenceMlbRequired;
+        }
+        return updated;
+      });
+      const grandCardStrategy = latest.grandCardStrategy
+        ? relocateGrandCardStrategySlots(
+          latest.grandCardStrategy,
           next,
           latest.supportServantId
-        );
-        const previousPartyMembers = derivePartyMembers(current, latest, servants);
-        const nextPartyMembers = derivePartyMembers(
-          next, { ...latest, slots: projectSlots }, servants
-        );
-        const results = await Promise.allSettled([
-          saveProject({ ...latest, slots: projectSlots, grandCardStrategy, grandServants }),
-          invoke<AdvancedBattleScene[]>("load_advanced_battle_scenes", { projectId: latest.id })
-            .then((scenes) => {
-              if (scenes.length === 0) return;
-              return invoke("save_advanced_battle_scenes", {
-                projectId: latest.id,
-                scenes: scenes.map((scene) => {
-                  const relocated = relocateAdvancedBattleSceneMembers(scene, previousPartyMembers, nextPartyMembers);
-                  return {
-                    ...relocated,
-                    turns: relocated.turns?.map(turn => ({
-                      ...turn,
-                      grandCardStrategy: relocateGrandCardStrategySlots(
-                        turn.grandCardStrategy, next, latest.supportServantId
-                      ),
-                    })),
-                  };
-                }),
-              });
-            }),
-          invoke<BattleScene[]>("load_battle_scenes", { projectId: latest.id })
-            .then((scenes) => {
-              if (scenes.length === 0) return;
-              return invoke("save_battle_scenes", {
-                projectId: latest.id,
-                scenes: scenes.map((scene) => relocateBattleSceneMembers(scene, previousPartyMembers, nextPartyMembers)),
-              });
-            }),
-        ]);
-        const failed = results.find((result) => result.status === "rejected");
-        if (failed?.status === "rejected") throw failed.reason;
-      }).catch(console.error);
-    };
-    const replace = (next: SlotItem[]) => edit("formation", () => next);
-    return { replace, edit };
-  }, [activeProjectId, enqueueProject, saveProject, servants, slotsForProject]);
-
-  const handleSlotsChange = useGridWriter(slotWriter.replace, slotWriter.edit, handleDeleteSlotServant);
+        )
+        : latest.grandCardStrategy;
+      const grandServants = relocateGrandServants(
+        latest.grandServants,
+        next,
+        latest.supportServantId
+      );
+      const previousPartyMembers = derivePartyMembers(current, latest, servants);
+      const nextPartyMembers = derivePartyMembers(
+        next, { ...latest, slots: projectSlots }, servants
+      );
+      return {
+        fields: { slots: projectSlots, grandCardStrategy, grandServants },
+        relocate: async () => {
+          const results = await Promise.allSettled([
+            invoke<AdvancedBattleScene[]>("load_advanced_battle_scenes", { projectId: latest.id })
+              .then((scenes) => {
+                if (scenes.length === 0) return;
+                return invoke("save_advanced_battle_scenes", {
+                  projectId: latest.id,
+                  scenes: scenes.map((scene) => {
+                    const relocated = relocateAdvancedBattleSceneMembers(scene, previousPartyMembers, nextPartyMembers);
+                    return {
+                      ...relocated,
+                      turns: relocated.turns?.map(turn => ({
+                        ...turn,
+                        grandCardStrategy: relocateGrandCardStrategySlots(
+                          turn.grandCardStrategy, next, latest.supportServantId
+                        ),
+                      })),
+                    };
+                  }),
+                });
+              }),
+            invoke<BattleScene[]>("load_battle_scenes", { projectId: latest.id })
+              .then((scenes) => {
+                if (scenes.length === 0) return;
+                return invoke("save_battle_scenes", {
+                  projectId: latest.id,
+                  scenes: scenes.map((scene) => relocateBattleSceneMembers(scene, previousPartyMembers, nextPartyMembers)),
+                });
+              }),
+          ]);
+          const failed = results.find((result) => result.status === "rejected");
+          if (failed?.status === "rejected") throw failed.reason;
+        },
+      };
+    }).catch(console.error);
+  }, [activeProjectId, projectWrites, servants, slotsForProject]);
 
   const partyServants = useMemo(
     () => derivePartyServants(slots, activeProject, servants),
@@ -381,49 +328,43 @@ export function useProjectWorkspace({
   ) => {
     invoke<Project>("create_project", { name, advancedMode, grandClass, groupId })
       .then((p) => {
-        setProjects((prev) => [...prev, p]);
+        projectWrites.add(p);
         handleProjectSelect(p.id);
         void refreshProjectCatalog();
       })
       .catch(console.error);
-  }, [handleProjectSelect, refreshProjectCatalog, setProjects]);
+  }, [handleProjectSelect, refreshProjectCatalog, projectWrites]);
 
   const handleRenameProject = useCallback(
     (id: string, name: string) => {
       const project = projects.find((p) => p.id === id);
       if (!project) return;
-      void handleUpdateProject({ ...project, name });
+      void handleUpdateProject(id, "name", () => ({ name })).catch(console.error);
     },
     [handleUpdateProject, projects]
   );
 
   const handleDuplicateProject = useCallback((id: string, name: string) => {
-    invoke<Project>("duplicate_project", { sourceId: id, name })
+    projectWrites.wait(id).then(() => invoke<Project>("duplicate_project", { sourceId: id, name }))
       .then((p) => {
-        setProjects((prev) => [...prev, p]);
+        projectWrites.add(p);
         handleProjectSelect(p.id);
         void refreshProjectCatalog();
       })
       .catch(console.error);
-  }, [handleProjectSelect, refreshProjectCatalog, setProjects]);
+  }, [handleProjectSelect, refreshProjectCatalog, projectWrites]);
 
   const handleDeleteProject = useCallback(
     (id: string) => {
-      invoke("delete_project", { id })
+      projectWrites.drain(id).then(() => invoke("delete_project", { id }))
         .then(() => {
-          setProjects((prev) => {
-            const next = prev.filter((p) => p.id !== id);
-            if (activeProjectId === id) {
-              const nextActiveProjectId = next.length > 0 ? next[0].id : null;
-              handleProjectSelect(nextActiveProjectId);
-            }
-            return next;
-          });
+          projectWrites.remove(id);
+          if (activeProjectIdRef.current === id) handleProjectSelect(projectWrites.snapshot()[0]?.id ?? null);
           void refreshProjectCatalog();
         })
         .catch(console.error);
     },
-    [activeProjectId, handleProjectSelect, refreshProjectCatalog, setProjects]
+    [activeProjectIdRef, handleProjectSelect, refreshProjectCatalog, projectWrites]
   );
 
   const handleCreateProjectGroup = useCallback(async (name: string) => {

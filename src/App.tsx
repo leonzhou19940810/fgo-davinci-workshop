@@ -1,6 +1,6 @@
 import { Box, Flex, Spinner, Text } from "@radix-ui/themes";
 import type { UpdateCheckPreferences } from "./types/applicationUpdate";
-import { Suspense, useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
 import teapotIcon from "./assets/teapot.png";
 import { LazyPageErrorBoundary } from "./components/common/LazyPageErrorBoundary";
 import { retryableLazy } from "./utils/retryableLazy";
@@ -27,7 +27,7 @@ import { WorkshopTopNav } from "./features/navigation/WorkshopTopNav";
 import type { WorkshopCompanionSettings } from "./features/settings/SettingsBasicPage";
 import { ProjectBar } from "./features/projects/ProjectBar";
 import { ProjectSettingsDialog } from "./features/projects/ProjectSettingsDialog";
-import { PendingProjectWrites } from "./features/projects/pendingProjectWrites";
+import { ProjectSaveQueue } from "./features/projects/projectSaveQueue";
 import { WorkflowDock } from "./features/workflows/WorkflowDock";
 import { SelfCheckDialog } from "./features/settings/SelfCheckDialog";
 import type { SettingsSection } from "./features/settings/SettingsPage";
@@ -100,11 +100,17 @@ function App({
   onMysticCodeGenderChange = () => { },
   startupReady = true
 }: AppProps & WorkshopCompanionSettings) {
-  const projectWrites = useRef(new PendingProjectWrites());
-  const beforeFormationShare = useCallback(async (projectId: string) => {
+  const [projectWrites] = useState(() => new ProjectSaveQueue(
+    project => invoke<Project>("update_project", { project }),
+  ));
+  const projects = useSyncExternalStore(projectWrites.subscribe, projectWrites.snapshot);
+  const waitForProject = useCallback(async (projectId: string) => {
     await waitForThresholdWrites(projectThresholdScope(projectId));
-    await projectWrites.current.wait(projectId);
-  }, []);
+    return projectWrites.wait(projectId);
+  }, [projectWrites]);
+  const beforeFormationShare = useCallback(async (projectId: string) => {
+    await waitForProject(projectId);
+  }, [waitForProject]);
   const [commandBusy, setCommandBusy] = useState(false);
   const [taskBusy, setTaskBusy] = useState(false);
   const {
@@ -159,7 +165,6 @@ function App({
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const activeProjectIdRef = useRef<string | null>(null);
   const projectRefreshIdRef = useRef(0);
-  const [projects, setProjects] = useState<Project[]>([]);
   const [projectCatalog, setProjectCatalog] = useState<ProjectCatalog>({
     schemaVersion: 1,
     groups: [],
@@ -299,6 +304,7 @@ function App({
     handleCreateProjectGroup,
     handleDeleteProject,
     handleDeleteProjectGroup,
+    handleDeleteSlotServant,
     handleDuplicateProject,
     handleMoveProjectToGroup,
     handleProjectSelect,
@@ -328,7 +334,6 @@ function App({
     setBattleStartPanel,
     setGrandClassDefinitions,
     setProjectCatalog,
-    setProjects,
     setSkillEditorLayout,
     startupReady,
   });
@@ -364,12 +369,12 @@ function App({
   }, [handleProjectSelect, refreshProjects]);
 
   const handleFormationImported = useCallback((project: Project) => {
-    setProjects((previous) => [...previous.filter((item) => item.id !== project.id), project]);
+    projectWrites.add(project);
     handleProjectSelect(project.id);
     setSettingsOpen(false);
     setView("team");
     void refreshProjectCatalog().catch(console.error);
-  }, [handleProjectSelect, refreshProjectCatalog]);
+  }, [handleProjectSelect, projectWrites, refreshProjectCatalog]);
 
   const handleOpenDebug = useCallback(() => {
     if (!featureToggles.cvDebug || isNavigationLocked()) return;
@@ -460,7 +465,7 @@ function App({
       ) {
         return;
       }
-      void handleUpdateProject({ ...activeProject, mysticCodeId: id });
+      void handleUpdateProject(activeProject.id, "mysticCodeId", () => ({ mysticCodeId: id })).catch(console.error);
     },
     [activeProject, handleUpdateProject],
   );
@@ -583,7 +588,7 @@ function App({
               <ChaldeaSyncPage
                 initialCalculator={openCalculator}
                 activeProjectId={activeProjectId}
-                onProjectSaved={saved => setProjects(current => current.map(p => p.id === saved.id ? saved : p))}
+                onCommand={projectWrites.command}
                 onBack={() => {
                   void refreshAccountSnapshot();
                   handleOpenHome();
@@ -707,8 +712,9 @@ function App({
                 {...sharedProjectBarProps}
                 server={server ?? "JP"}
                 servants={servants}
+                waitForProject={waitForProject}
                 onUpdateProject={handleUpdateProject}
-                onProjectSaved={saved => setProjects(current => current.map(p => p.id === saved.id ? saved : p))}
+                onCommand={projectWrites.command}
                 onBack={handleGotoCommand}
                 onAutomationStart={handleBattleAutomationStart}
                 onAutomationStartFailed={handleBattleAutomationStartFailed}
@@ -793,7 +799,7 @@ function App({
                       servants,
                       craftEssences,
                       openCapture: handleOpenPacketCapture,
-                      applied: (saved) => setProjects((current) => current.map((p) => p.id === saved.id ? saved : p)),
+                      command: projectWrites.command,
                     } : undefined}
                     headerStyle
                     disabled={view === "command" && commandBusy}
@@ -844,7 +850,7 @@ function App({
                       turnAttackModesEnabled={featureToggles.turnAttackModes}
                       onGrandServantsChange={(grandServants) => {
                         if (!activeProject) return;
-                        return handleUpdateProject({ ...activeProject, grandServants });
+                        return handleUpdateProject(activeProject.id, "grandServants", () => ({ grandServants }));
                       }}
                     />
                     <Flex justify="between" align="center" className="page-footer">
@@ -869,6 +875,7 @@ function App({
                           craftEssences={craftEssences}
                           slots={slots}
                           onSlotsChange={handleSlotsChange}
+                          onDeleteSlotServant={handleDeleteSlotServant}
                           activeProject={activeProject}
                           grandClassDefinitions={grandClassDefinitions}
                           onUpdateActiveProject={handleUpdateProject}
@@ -898,7 +905,7 @@ function App({
                           aria-checked={activeProject?.useTeapot ?? false}
                           disabled={!activeProject || isBattleRunActive(battleRunStatus)}
                           title="出击时同步游戏中的茶壶开关"
-                          onClick={() => { if (activeProject) void handleUpdateProject({ ...activeProject, useTeapot: !activeProject.useTeapot }); }}
+                          onClick={() => { if (activeProject) void handleUpdateProject(activeProject.id, "useTeapot", latest => ({ useTeapot: !latest.useTeapot })).catch(console.error); }}
                         >
                           <span className="formation-teapot-caption">出击时自动使用</span>
                           <span className="formation-teapot-row"><img src={teapotIcon} alt="" width="28" height="28" /><span>茶壶</span>

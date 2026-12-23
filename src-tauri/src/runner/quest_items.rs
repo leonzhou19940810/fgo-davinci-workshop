@@ -387,7 +387,86 @@ fn failure_hint(pending: &str, requested: bool) -> String {
     }
 }
 
+/// Explicit evidence only: no mixing absence timers, inferred locks or
+/// guessed switch positions across the read-only CE overlay.
+#[derive(Clone, Copy)]
+pub(super) struct RotatingItem {
+    frame: u64,
+    at: Instant,
+    index: usize,
+    point: crate::screen::Point,
+}
+
+impl RotatingItem {
+    fn read(items: &QuestItems, wanted: [bool; 2], at: Instant) -> Option<Self> {
+        let frame = items.frame_id.filter(|id| *id > 0)?;
+        let (index, state) = match (&items.teapot, &items.storm_pod) {
+            (tea, TeapotState::Absent) if !items.storm_pod_icon_visible => (0, tea),
+            (TeapotState::Absent, pod) if !items.teapot_icon_visible => (1, pod),
+            _ => return None,
+        };
+        let point = match state {
+            TeapotState::On { point } if wanted[index] => *point,
+            TeapotState::Off { point } if !wanted[index] => *point,
+            _ => return None,
+        };
+        Some(Self {
+            frame,
+            at,
+            index,
+            point,
+        })
+    }
+
+    fn complements(self, other: Self) -> bool {
+        other.frame > self.frame
+            && other.index != self.index
+            && other.at.saturating_duration_since(self.at) <= MAX_LIVE_FRAME_GAP
+            && (other.point.x - self.point.x).abs() < 0.008
+            && (other.point.y - self.point.y).abs() < 0.012
+    }
+}
+
 impl Runner {
+    pub(super) fn read_rotating_item(&mut self) -> Option<RotatingItem> {
+        if self.is_cancelled() {
+            return None;
+        }
+        let controls = self
+            .sidecar()
+            .read_live_snapshot(|cv| {
+                if cv.detect(None)? != Screen::TeamConfirm {
+                    return Ok(None);
+                }
+                cv.read_quest_items(None, false).map(Some)
+            })
+            .ok()??;
+        RotatingItem::read(
+            &controls,
+            [self.config.use_teapot, self.config.use_storm_pod],
+            self.clock.now(),
+        )
+    }
+
+    pub(super) fn verify_rotating_pair(&mut self, first: Option<RotatingItem>) -> bool {
+        let Some(first) = first else { return false };
+        if self.clock.elapsed(first.at) > MAX_LIVE_FRAME_GAP {
+            return false;
+        }
+        if !self
+            .read_rotating_item()
+            .is_some_and(|item| first.complements(item))
+        {
+            return false;
+        }
+        self.record_visible_pod();
+        self.emit_debug(
+            "TeamConfirm",
+            "[prebattle] 已在冠位礼装核对前后的实时编队帧分别确认两项开关",
+        );
+        true
+    }
+
     fn pod_verified_locked(&mut self) -> bool {
         let Some(host) = self.io.desktop() else {
             return false;
@@ -524,7 +603,13 @@ impl Runner {
                 let close_deadline = self.clock.now() + DIALOG_CLOSE_TIMEOUT;
                 while !self.is_cancelled() && self.clock.now() < close_deadline {
                     self.clock.sleep(POLL);
-                    if self.sidecar().detect(None)? == Screen::TeamConfirm
+                    let screen = self.sidecar().detect(None)?;
+                    if screen == Screen::APRecovery {
+                        self.release_support_ocr()?;
+                        self.guard_ap_prompt();
+                        return Ok(false);
+                    }
+                    if screen == Screen::TeamConfirm
                         && self.probe_cn_quest_items_dialog()?.is_none()
                     {
                         self.release_support_ocr()?;
@@ -603,6 +688,13 @@ impl Runner {
         while !self.is_cancelled() {
             let detected = self.sidecar().detect(None)?;
             if detected != screen {
+                if detected == Screen::APRecovery {
+                    if probed_dialog_ocr {
+                        self.release_support_ocr()?;
+                    }
+                    self.guard_ap_prompt();
+                    return Ok(false);
+                }
                 tea = SingleTeapot::default();
                 if self.config.story_clear
                     && !repeat
@@ -691,7 +783,7 @@ impl Runner {
                 last_story_modal_probe = now;
                 let prev_auto_steps = self.story_auto_formation_steps;
                 if self.try_dismiss_story_info_modal(None)? {
-                    if matches!(*self.state.lock_or_recover(), RunnerState::Error { .. }) {
+                    if self.input_interrupted() {
                         return Ok(false);
                     }
                     if self.story_auto_formation_steps > prev_auto_steps {
@@ -864,6 +956,45 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotating_pair_needs_two_distinct_explicit_matching_switches_in_one_live_window() {
+        let t = Instant::now();
+        let point = crate::screen::Point { x: 0.71, y: 0.94 };
+        let read = |frame_id, teapot, storm_pod| {
+            RotatingItem::read(
+                &QuestItems {
+                    frame_id,
+                    teapot,
+                    storm_pod,
+                    teapot_icon_visible: false,
+                    storm_pod_icon_visible: false,
+                },
+                [true, false],
+                t,
+            )
+        };
+        let tea = || TeapotState::On { point };
+        let pod = || TeapotState::Off { point };
+        let a = read(Some(1), tea(), TeapotState::Absent).unwrap();
+        let b = read(Some(2), TeapotState::Absent, pod()).unwrap();
+        assert!(a.complements(b));
+        assert!(!a.complements(RotatingItem { frame: 1, ..b }));
+        assert!(!a.complements(RotatingItem { index: 0, ..b }));
+        assert!(!a.complements(RotatingItem {
+            at: t + Duration::from_secs(4),
+            ..b
+        }));
+        assert!(!a.complements(RotatingItem {
+            point: crate::screen::Point { x: 0.5, ..point },
+            ..b
+        }));
+        assert!(read(None, tea(), TeapotState::Absent).is_none());
+        assert!(read(Some(2), TeapotState::Absent, tea()).is_none());
+        assert!(read(Some(2), TeapotState::Unknown, pod()).is_none());
+        assert!(read(Some(2), tea(), pod()).is_none());
+        assert!(read(Some(2), TeapotState::Absent, TeapotState::Absent).is_none());
+    }
 
     #[test]
     fn repeat_visible_unknown_teapot_cannot_be_omitted_or_unlock_a_pod() {

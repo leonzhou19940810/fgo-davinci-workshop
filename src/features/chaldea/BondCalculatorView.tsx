@@ -1,3 +1,4 @@
+import type { ProjectCommand } from "../projects/projectSaveQueue";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Badge, Button, Flex, Select, Switch, Text, TextField } from "@radix-ui/themes";
 import { MagnifyingGlassIcon, PlusIcon } from "@radix-ui/react-icons";
@@ -8,7 +9,7 @@ import type { BondBonuses, BondCalculationResult, BondOptions, BondRequest, Bond
 
 export interface CalculatorProps {
   activeProjectId?: string | null;
-  onProjectSaved?: (project: Project) => void;
+  onCommand?: ProjectCommand;
 }
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
@@ -47,7 +48,7 @@ function Projection({ rows }: { rows: BondRow[] }) {
   </table></div>;
 }
 
-function Candidates({ projectId, baseBond, bonuses, onProjectSaved }: CalculatorProps & {
+function Candidates({ projectId, baseBond, bonuses, onCommand }: CalculatorProps & {
   projectId: string | null; baseBond: number; bonuses: BondBonuses;
 }) {
   const [settings, setSettings] = useState<BattleMaintenanceSettings | null>(null);
@@ -87,15 +88,15 @@ function Candidates({ projectId, baseBond, bonuses, onProjectSaved }: Calculator
   }, [recommendation]);
 
   async function save() {
-    if (!rows || !projectId || !slotId) return;
+    if (!rows || !projectId || !slotId || !onCommand) return;
     setSaving(true);
     setError("");
     setMessage("");
     try {
-      const saved = await invoke<Project>("apply_suggested_bond_rotation_candidates", {
-        ...recommendation, limit: Number(count),
-      });
-      onProjectSaved?.(saved);
+      const saved = await onCommand(projectId, "bondRotation:" + slotId, () =>
+        invoke<Project>("apply_suggested_bond_rotation_candidates", {
+          ...recommendation, limit: Number(count),
+        }));
       setMessage("候补名单已更新，自动轮换" + (saved.bondRotation?.enabled ? "已开启" : "未开启") + "。");
     } catch (e) { setError(String(e)); }
     finally { setSaving(false); }
@@ -125,7 +126,7 @@ function Candidates({ projectId, baseBond, bonuses, onProjectSaved }: Calculator
         </Select.Content>
       </Select.Root>
       <Text size="2">合并后最多保留</Text><TextField.Root style={{ width: 68 }} type="number" min="1" aria-label="推荐人数" value={count} onChange={e => setCount(e.target.value)} />
-      <Button variant="soft" loading={saving} disabled={!slotId || !rows?.length || !Number.isInteger(Number(count)) || Number(count) < 1} onClick={() => void save()}><PlusIcon />加入候补</Button>
+      <Button variant="soft" loading={saving} disabled={!onCommand || !slotId || !rows?.length || !Number.isInteger(Number(count)) || Number(count) < 1} onClick={() => void save()}><PlusIcon />加入候补</Button>
       {settings && !slotId && <Text size="1" color="gray">当前没有可轮换的位置</Text>}
     </Flex>}
     {!projectId && <Text as="p" size="1" color="gray">按后排试算，选择队伍后可写入轮换槽位。</Text>}
@@ -142,7 +143,7 @@ function Candidates({ projectId, baseBond, bonuses, onProjectSaved }: Calculator
   </section>;
 }
 
-export function BondCalculatorView({ activeProjectId, onProjectSaved }: CalculatorProps) {
+export function BondCalculatorView({ activeProjectId, onCommand }: CalculatorProps) {
   const [options, setOptions] = useState<BondOptions | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState(activeProjectId ?? "");
@@ -275,7 +276,7 @@ export function BondCalculatorView({ activeProjectId, onProjectSaved }: Calculat
       {plan.warnings.map(note => <Text key={note} size="1" color="amber">{note}</Text>)}
       {plan.rows.length ? <Projection rows={plan.rows} /> : <Text color="gray" size="2">队伍还没有上阵的自有从者。</Text>}
       <Text color="gray" size="1">满绊时单场数值为解锁后预计收益，超过上限的场次需先解锁。资料不全时按已知等级起点试算。</Text>
-      {plan.hasSnapshot && <Candidates key={projectId} projectId={projectId || null} baseBond={Number(base)} bonuses={bonuses} onProjectSaved={onProjectSaved} />}
+      {plan.hasSnapshot && <Candidates key={projectId} projectId={projectId || null} baseBond={Number(base)} bonuses={bonuses} onCommand={onCommand} />}
     </>}
   </section>;
 }

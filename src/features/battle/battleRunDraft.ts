@@ -64,18 +64,3 @@ export function projectDraftFromProject(project: Project): BattleProjectDraft {
     apRecoveryLimits: projectApRecoveryLimits(project),
   };
 }
-
-export function applyDraftToProject(
-  project: Project,
-  draft: BattleProjectDraft
-): Project {
-  return {
-    ...project,
-    repeatMission: draft.repeatMode !== "single",
-    repeatMode: draft.repeatMode,
-    repeatCount: draft.repeatCount,
-    apRecoveryItems: draft.apRecoveryItems,
-    apRecoveryOrder: draft.apRecoveryOrder,
-    apRecoveryLimits: draft.apRecoveryLimits,
-  };
-}

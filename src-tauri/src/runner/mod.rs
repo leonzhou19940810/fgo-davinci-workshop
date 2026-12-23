@@ -245,7 +245,10 @@ pub struct Runner {
     battle_result_bond_handled: bool,
     battle_result_loot_handled: bool,
     friend_request: FriendRequestProgress,
+    /// Settlement can be recorded before AP interrupts the Continue tap.
+    battle_result_continue_accounted: bool,
     battle_result_continue_handled: bool,
+    inventory_check: Option<inventory_full::Probe>,
     /// Starts on the first repeated Continue frame, after any AP refill.
     battle_result_continue_waiting_since: Option<Instant>,
     story_info_modal_dismissals: u32,
@@ -406,7 +409,9 @@ impl Runner {
             battle_result_bond_handled: false,
             battle_result_loot_handled: false,
             friend_request: FriendRequestProgress::default(),
+            battle_result_continue_accounted: false,
             battle_result_continue_handled: false,
+            inventory_check: None,
             battle_result_continue_waiting_since: None,
             story_info_modal_dismissals: 0,
             story_auto_formation_steps: 0,

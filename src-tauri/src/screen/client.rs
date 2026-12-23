@@ -101,9 +101,12 @@ pub struct SidecarClient {
     touch_settings: Arc<Mutex<TouchControlSettings>>,
     server: crate::Server,
     frozen_path: Option<PathBuf>,
+    request_deadline: Option<Instant>,
     stream: Option<StreamSession>,
     healthy: bool,
     consecutive_timeouts: u32,
+    pub(super) input_epoch: u64,
+    ocr_stats: Option<super::ocr_stats::OcrStats>,
     idle_token: Arc<AtomicU64>,
     last_activity_ms: Arc<AtomicU64>,
     hibernation_watcher_id: Arc<AtomicU64>,
@@ -272,9 +275,12 @@ impl SidecarClient {
             touch_settings: app.state::<TouchControlSettingsState>().0.clone(),
             server,
             frozen_path: None,
+            request_deadline: None,
             stream: None,
             healthy: true,
             consecutive_timeouts: 0,
+            input_epoch: 0,
+            ocr_stats: None,
             idle_token: Arc::new(AtomicU64::new(0)),
             last_activity_ms: Arc::new(AtomicU64::new(monotonic_now_ms())),
             hibernation_watcher_id: Arc::new(AtomicU64::new(0)),
@@ -523,6 +529,25 @@ impl SidecarClient {
         std::borrow::Cow::Borrowed(request)
     }
 
+    /// Bound every exchange in one observation, including nested template
+    /// probes. Never leak a workflow deadline into the shared client cache.
+    pub(crate) fn with_request_deadline<T>(
+        &mut self,
+        end: Instant,
+        observe: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        struct ScopedDeadline<'a>(&'a mut SidecarClient, Option<Instant>);
+        impl Drop for ScopedDeadline<'_> {
+            fn drop(&mut self) {
+                self.0.request_deadline = self.1;
+            }
+        }
+        let previous = self.request_deadline;
+        self.request_deadline = Some(previous.map_or(end, |outer| outer.min(end)));
+        let guard = ScopedDeadline(self, previous);
+        observe(guard.0)
+    }
+
     /// Like `send_recv` but with a caller-specified timeout. Used by commands
     /// that can legitimately take longer than 10s (sidecar cold boot, scrcpy
     /// handshake).
@@ -537,6 +562,15 @@ impl SidecarClient {
     ) -> Result<serde_json::Value, CvError> {
         self.touch_activity();
         let request = self.observation_request(request);
+        let timeout = if let Some(end) = self.request_deadline {
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("识别已超时".into());
+            }
+            timeout.min(remaining)
+        } else {
+            timeout
+        };
         let response = match self.exchange(&request, timeout) {
             Ok(resp) => {
                 self.consecutive_timeouts = 0;
@@ -548,7 +582,23 @@ impl SidecarClient {
             }
         };
         self.check_response(&response)?;
+        if let Some(stats) = &mut self.ocr_stats {
+            stats.record(&response);
+        }
         Ok(response)
+    }
+
+    pub(crate) fn invalidate_dialog_read(&mut self) {
+        self.input_epoch = self.input_epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn begin_battle_ocr_stats(&mut self) {
+        self.ocr_stats = Some(Default::default());
+        self.invalidate_dialog_read();
+    }
+
+    pub(crate) fn take_battle_ocr_stats(&mut self) -> Option<String> {
+        self.ocr_stats.take()?.summary()
     }
 
     fn exchange(
@@ -918,6 +968,16 @@ impl SidecarClient {
             .as_ref()
             .and_then(|s| s.last_frame_id)
             .filter(|_| require_newer);
+        self.freeze_frame_after(path, wait, after, require_newer)
+    }
+
+    fn freeze_frame_after(
+        &mut self,
+        path: Option<&Path>,
+        wait: f64,
+        after: Option<u64>,
+        require_newer: bool,
+    ) -> Result<StreamFrameSaveOutcome, CvError> {
         let req = request(
             SidecarCommand::FreezeStreamFrame,
             serde_json::json!({
@@ -975,10 +1035,41 @@ impl SidecarClient {
         &mut self,
         read: impl FnOnce(&mut Self) -> Result<T, CvError>,
     ) -> Result<T, CvError> {
+        self.read_live_snapshot_after(None, read)
+    }
+
+    pub(crate) fn read_live_snapshot_after<T>(
+        &mut self,
+        after: Option<u64>,
+        read: impl FnOnce(&mut Self) -> Result<T, CvError>,
+    ) -> Result<T, CvError> {
+        self.read_snapshot_with_wait(after, 0.45, read)
+    }
+
+    /// Sample the decoder head immediately after input, without waiting
+    /// for another frame or running OCR on the baseline.
+    pub(crate) fn sample_live_frame_id(&mut self) -> CvResult<u64> {
+        self.read_snapshot_with_wait(None, 0., |cv| {
+            cv.stream_frame_id()
+                .ok_or_else(|| "视频流帧号不可用".into())
+        })
+    }
+
+    fn read_snapshot_with_wait<T>(
+        &mut self,
+        after: Option<u64>,
+        wait: f64,
+        read: impl FnOnce(&mut Self) -> CvResult<T>,
+    ) -> CvResult<T> {
         if !self.is_healthy() {
             return Err("识别进程不可用，无法读取快照".into());
         }
-        match self.freeze_stream_frame(None, 0.45, false)? {
+        // Keep the post-input baseline across polls. Detection or a pin
+        // lookup may already have seen the first usable, now static frame.
+        if after.is_some_and(|id| self.stream_frame_id().is_none_or(|last| last < id)) {
+            return Err("助战视频流已变化".into());
+        }
+        match self.freeze_frame_after(None, wait, after, after.is_some())? {
             StreamFrameSaveOutcome::Saved { .. } => {
                 // Drop still clears the frame on error. Preserve the original
                 // typed failure even if cleanup also poisons the client.

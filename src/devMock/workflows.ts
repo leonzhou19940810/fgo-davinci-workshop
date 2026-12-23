@@ -484,12 +484,16 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
     case "get_cn_ember_workflow":
       return null as T;
     case "retry_cn_battle_maintenance":
+    case "acknowledge_cn_inventory_batch":
     case "cancel_cn_battle_maintenance":
       throw new Error("请在桌面版使用自动续刷");
     case "get_battle_maintenance_settings": {
       const project = devState.projects.find(p => p.id === args.projectId);
       if (!project) throw new Error("队伍不存在");
       return {
+        inventoryEnhance: project.inventoryEnhance ?? {
+          enabled: false, targets: [], preserveFiveStar: false, maxBatches: 5, maxTriggers: 10, minQpReserve: 5_000_000,
+        },
         restock: project.stormPodRestock ?? { enabled: false, maxPurchases: 9, maxManaPrisms: 90 },
         rotation: project.bondRotation ?? { enabled: false, slots: [] },
         autoDreamfire: project.autoDreamfire ?? {

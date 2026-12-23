@@ -171,7 +171,6 @@ impl Runner {
                         );
                         return Ok(true);
                     }
-                    self.story_info_modal_dismissals += 1;
                     self.emit(
                         "StoryClear",
                         "检测到剧情关编成限制/提示弹窗，自动点击「关闭」继续",
@@ -179,6 +178,7 @@ impl Runner {
                     if !self.tap_at("StoryClear", point) {
                         return Ok(true);
                     }
+                    self.story_info_modal_dismissals += 1;
                     self.release_support_ocr()?;
                     self.clock.sleep(ACTION_DELAY);
                     return Ok(true);
@@ -197,8 +197,6 @@ impl Runner {
                     if let Some(point) =
                         story_auto_formation_confirm_button(&title, &auto_res.fragments)
                     {
-                        self.story_auto_formation_steps += 1;
-                        self.enable_story_support_only_mode();
                         self.emit(
                             "StoryClear",
                             "检测到特殊关卡「自动编成执行确认」，自动编队并切换通用宝具优先打法",
@@ -206,6 +204,8 @@ impl Runner {
                         if !self.tap_at("StoryClear", point) {
                             return Ok(true);
                         }
+                        self.story_auto_formation_steps += 1;
+                        self.enable_story_support_only_mode();
                         self.release_support_ocr()?;
                         self.clock.sleep(Duration::from_millis(900));
                         return Ok(true);
@@ -234,8 +234,6 @@ impl Runner {
                             &hdr_res.fragments,
                             &apply_res.fragments,
                         ) {
-                            self.story_auto_formation_steps += 1;
-                            self.enable_story_support_only_mode();
                             self.emit(
                                 "StoryClear",
                                 "检测到特殊编成「队伍编制」预览，自动点击「决定」确认出击编队",
@@ -243,6 +241,8 @@ impl Runner {
                             if !self.tap_at("StoryClear", point) {
                                 return Ok(true);
                             }
+                            self.story_auto_formation_steps += 1;
+                            self.enable_story_support_only_mode();
                             self.release_support_ocr()?;
                             self.clock.sleep(Duration::from_millis(900));
                             return Ok(true);
@@ -321,6 +321,76 @@ impl Runner {
         Err("无法确认技能不可用提示已关闭，已保留现场".into())
     }
 
+    fn wait_for_story_auto_skill(&mut self, servant: bool) -> AutomationResult<bool> {
+        let result = self.wait_for_story_auto_skill_loop(servant);
+        let release = self.touch.release_hold();
+        let ready = result?;
+        release?;
+        Ok(ready)
+    }
+
+    fn wait_for_story_auto_skill_loop(&mut self, servant: bool) -> AutomationResult<bool> {
+        let start = self.clock.now();
+        let mut last_skip = start;
+        let continuous = self.touch.supports_continuous_hold();
+        let mut hold_started_at = None;
+        while self.clock.elapsed(start) < Duration::from_secs(6) {
+            if self.is_cancelled() {
+                return Ok(false);
+            }
+            let hidden = if continuous {
+                match self.observations().battle_ready().recoverable()? {
+                    Ok((true, true)) => break,
+                    Ok((attack, menu)) => !attack && !menu,
+                    Err(_) => {
+                        self.touch.release_hold()?;
+                        hold_started_at = None;
+                        self.clock.sleep(SKILL_POLL_INTERVAL);
+                        continue;
+                    }
+                }
+            } else {
+                if self.battle_element(ATTACK_BUTTON_ELEMENT)?.is_some() {
+                    break;
+                }
+                true
+            };
+            if self.is_cancelled() {
+                return Ok(false);
+            }
+            if servant {
+                if let Some(close) = self.battle_element(SKILL_TARGET_CLOSE_BUTTON_ELEMENT)? {
+                    self.touch.release_hold()?;
+                    hold_started_at = None;
+                    if !self.tap_at("Battle", Point::new(close.x, close.y)) {
+                        return Ok(false);
+                    }
+                    self.clock.sleep(Duration::from_millis(350));
+                    continue;
+                }
+            }
+            if continuous {
+                if !self.poll_skill_animation_hold(&mut hold_started_at, hidden)? {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if self.clock.elapsed(last_skip) >= Duration::from_millis(900) {
+                let reason = if servant {
+                    "自动技能动画跳过"
+                } else {
+                    "自动御主技能动画跳过"
+                };
+                if !self.tap_skip_animation_button(reason) {
+                    return Ok(false);
+                }
+                last_skip = self.clock.now();
+            }
+            self.clock.sleep(Duration::from_millis(250));
+        }
+        Ok(!self.is_cancelled())
+    }
+
     pub(super) fn auto_cast_story_support_only_skills(&mut self) -> AutomationResult<()> {
         self.emit("Battle", "剧情战斗自动施放可用从者技能");
         for slot in 1..=3usize {
@@ -368,33 +438,8 @@ impl Runner {
                 if self.try_dismiss_skill_notice()? {
                     continue;
                 }
-                // Wait briefly for skill animation to finish and Attack button to return.
-                let wait_start = self.clock.now();
-                let mut last_skip = self.clock.now();
-                while self.clock.elapsed(wait_start) < Duration::from_secs(6) {
-                    if self.is_cancelled() {
-                        return Ok(());
-                    }
-                    let attack_back = self.battle_element(ATTACK_BUTTON_ELEMENT)?.is_some();
-                    if attack_back {
-                        break;
-                    }
-                    if let Some(close_btn) =
-                        self.battle_element(SKILL_TARGET_CLOSE_BUTTON_ELEMENT)?
-                    {
-                        if !self.tap_at("Battle", Point::new(close_btn.x, close_btn.y)) {
-                            return Ok(());
-                        }
-                        self.clock.sleep(Duration::from_millis(350));
-                        continue;
-                    }
-                    if self.clock.elapsed(last_skip) >= Duration::from_millis(900) {
-                        if !self.tap_skip_animation_button("自动技能动画跳过") {
-                            return Ok(());
-                        }
-                        last_skip = self.clock.now();
-                    }
-                    self.clock.sleep(Duration::from_millis(250));
+                if !self.wait_for_story_auto_skill(true)? {
+                    return Ok(());
                 }
             }
         }
@@ -460,22 +505,8 @@ impl Runner {
                 cast_triggered = true;
             }
             if cast_triggered {
-                let wait_start = self.clock.now();
-                let mut last_skip = self.clock.now();
-                while self.clock.elapsed(wait_start) < Duration::from_secs(6) {
-                    if self.is_cancelled() {
-                        return Ok(());
-                    }
-                    if self.battle_element(ATTACK_BUTTON_ELEMENT)?.is_some() {
-                        break;
-                    }
-                    if self.clock.elapsed(last_skip) >= Duration::from_millis(900) {
-                        if !self.tap_skip_animation_button("自动御主技能动画跳过") {
-                            return Ok(());
-                        }
-                        last_skip = self.clock.now();
-                    }
-                    self.clock.sleep(Duration::from_millis(250));
+                if !self.wait_for_story_auto_skill(false)? {
+                    return Ok(());
                 }
             } else {
                 // Skill was on cooldown or absent; close the Master Skill drawer cleanly.
@@ -511,8 +542,6 @@ impl Runner {
             .recoverable()?
         {
             if confirm.found {
-                self.battle.story_in_run_skip_stalls = 0;
-                self.battle.story_in_run_choice_taps = 0;
                 if let Ok(yes) = self
                     .observations()
                     .element("InterludeStory", "skip_yes")
@@ -520,7 +549,10 @@ impl Runner {
                 {
                     if yes.found {
                         self.emit("StoryClear", "确认跳过战斗前/中段剧情");
-                        let _ = self.tap_at("StoryClear", Point::new(yes.x, yes.y));
+                        if self.tap_at("StoryClear", Point::new(yes.x, yes.y)) {
+                            self.battle.story_in_run_skip_stalls = 0;
+                            self.battle.story_in_run_choice_taps = 0;
+                        }
                         self.clock.sleep(ACTION_DELAY);
                         return Ok(false);
                     }
@@ -557,22 +589,29 @@ impl Runner {
                             .recoverable()?
                             .map(|r| r.fragments)
                             .unwrap_or_default();
+                        if contains_ap_recovery_prompt(&ocr_frags)
+                            && !contains_defeat_revive_prompt(&ocr_frags)
+                        {
+                            return Ok(self.guard_ap_prompt() == GuardedPoll::Stop(None));
+                        }
                         match classify_in_run_story_skip_yes_prompt(
                             &ocr_frags,
                             self.config.story_free_prebattle_support,
                         ) {
                             InRunStoryYesPrompt::SkipCutscene => {
-                                self.battle.story_in_run_skip_stalls = 0;
-                                self.battle.story_in_run_choice_taps = 0;
                                 self.emit("StoryClear", "确认跳过战斗前/中段剧情");
-                                let _ = self.tap_at("StoryClear", Point::new(yes.x, yes.y));
+                                if self.tap_at("StoryClear", Point::new(yes.x, yes.y)) {
+                                    self.battle.story_in_run_skip_stalls = 0;
+                                    self.battle.story_in_run_choice_taps = 0;
+                                }
                                 self.clock.sleep(ACTION_DELAY);
                             }
                             InRunStoryYesPrompt::ZeroCostSupportConfirm => {
-                                self.battle.story_in_run_skip_stalls = 0;
-                                self.battle.story_in_run_choice_taps = 0;
                                 self.emit("StoryClear", "确认战前无消耗支援/援护选项");
-                                let _ = self.tap_at("StoryClear", Point::new(yes.x, yes.y));
+                                if self.tap_at("StoryClear", Point::new(yes.x, yes.y)) {
+                                    self.battle.story_in_run_skip_stalls = 0;
+                                    self.battle.story_in_run_choice_taps = 0;
+                                }
                                 self.clock.sleep(ACTION_DELAY);
                             }
                             InRunStoryYesPrompt::Blocked => {
@@ -591,17 +630,19 @@ impl Runner {
                     }
                     let option = STORY_CHOICE_POINTS[self.battle.story_in_run_choice_taps as usize
                         % STORY_CHOICE_POINTS.len()];
-                    self.battle.story_in_run_choice_taps += 1;
-                    self.battle.story_in_run_skip_stalls = 0;
                     self.emit("StoryClear", "检测到战前剧情分支选项，自动选择后继续跳过");
-                    let _ = self.tap_at("StoryClear", option);
+                    if self.tap_at("StoryClear", option) {
+                        self.battle.story_in_run_choice_taps += 1;
+                        self.battle.story_in_run_skip_stalls = 0;
+                    }
                     self.clock.sleep(ACTION_DELAY);
                     return Ok(false);
                 }
-                self.battle.story_in_run_skip_stalls =
-                    self.battle.story_in_run_skip_stalls.saturating_add(1);
                 self.emit("StoryClear", "跳过战斗前/中段剧情");
-                let _ = self.tap_at("StoryClear", Point::new(skip.x, skip.y));
+                if self.tap_at("StoryClear", Point::new(skip.x, skip.y)) {
+                    self.battle.story_in_run_skip_stalls =
+                        self.battle.story_in_run_skip_stalls.saturating_add(1);
+                }
                 self.clock.sleep(ACTION_DELAY);
                 return Ok(false);
             }
@@ -671,6 +712,12 @@ impl Runner {
         else {
             return Ok(false);
         };
+        if contains_ap_recovery_prompt(&body.fragments)
+            && !contains_defeat_revive_prompt(&body.fragments)
+        {
+            self.guard_ap_prompt();
+            return Ok(true);
+        }
         if !is_cn_dialogue_body_clear_to_advance(&body.fragments, terminal_menu.found) {
             return Ok(false);
         }
@@ -682,9 +729,10 @@ impl Runner {
             );
             return Ok(true);
         }
-        self.battle.story_in_run_dialogue_taps += 1;
         self.emit("StoryClear", "推进无跳过按钮的剧情对话");
-        let _ = self.tap_at("StoryClear", STORY_DIALOGUE_ADVANCE);
+        if self.tap_at("StoryClear", STORY_DIALOGUE_ADVANCE) {
+            self.battle.story_in_run_dialogue_taps += 1;
+        }
         self.clock.sleep(ACTION_DELAY);
         Ok(true)
     }
@@ -725,12 +773,17 @@ impl Runner {
             .collect();
         match classify_cn_story_modal(&ocr.fragments, &ocr.fragments, &button_frags) {
             CnStoryModalVerdict::DangerousPrompt => {
-                let message = if contains_ap_recovery_prompt(&ocr.fragments) {
-                    "检测到 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石"
+                if contains_ap_recovery_prompt(&ocr.fragments)
+                    && !contains_defeat_revive_prompt(&ocr.fragments)
+                {
+                    self.guard_ap_prompt();
                 } else {
-                    "检测到战斗败北或续关提示，已安全暂停，绝不消耗圣晶石或令咒"
-                };
-                self.fail_action("StoryClear", "战前支援请求检查", message.into());
+                    self.fail_action(
+                        "StoryClear",
+                        "战前支援请求检查",
+                        "检测到战斗败北或续关提示，已安全暂停，绝不消耗圣晶石或令咒".into(),
+                    );
+                }
                 return Ok(true);
             }
             CnStoryModalVerdict::SafeStrategyTipClose(_)
@@ -777,12 +830,13 @@ impl Runner {
         let Some(point) = decision.point() else {
             return Ok(false);
         };
-        self.battle.story_in_run_support_modal_taps += 1;
-        self.battle
-            .story_in_run_support_modal_state
-            .record_decision(&decision);
         self.emit("StoryClear", decision.message());
-        let _ = self.tap_at("StoryClear", point);
+        if self.tap_at("StoryClear", point) {
+            self.battle.story_in_run_support_modal_taps += 1;
+            self.battle
+                .story_in_run_support_modal_state
+                .record_decision(&decision);
+        }
         self.clock.sleep(ACTION_DELAY);
         Ok(true)
     }

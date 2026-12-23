@@ -2927,3 +2927,83 @@ fn raid_preflight_bypasses_map_only_for_verified_list_and_never_resubmits() {
     v.rows[1].text = "是否复活".into();
     assert_eq!(raid_preflight(&v, &q).unwrap(), RaidList::Unreadable);
 }
+
+#[test]
+fn raid_cn_weekly_split_and_merged_badges_need_a_matching_countdown() {
+    // Observed on the 1080p CN live stream after a clear. The blue 5/7
+    // counter may be split or read twice with overlapping boxes.
+    let split = raid_fragment("完成", 0.992, 0.386, 0.800, 0.0375, 0.031);
+    let footer = raid_fragment("剩余4日", 0.984, 0.387, 0.825, 0.064, 0.032);
+    let bare = || {
+        let mut rows = frozen_alpha_frame();
+        rows.retain(|r| !(0.36..0.47).contains(&r.region.x));
+        rows
+    };
+    let mut cases = vec![
+        vec![split.clone()],
+        vec![raid_fragment(
+            "一周常任务",
+            0.939,
+            0.394,
+            0.778,
+            0.056,
+            0.036,
+        )],
+    ];
+    for merged in [
+        "完眼常任务7",
+        "完眼常任7",
+        "完常任行",
+        "完眼常任行7",
+        "完常任行7",
+    ] {
+        cases.push(vec![
+            raid_fragment(merged, 0.689, 0.391, 0.769, 0.064, 0.071),
+            split.clone(),
+        ]);
+    }
+    for mut badge in cases {
+        let mut rows = bare();
+        rows.append(&mut badge);
+        assert_eq!(raid_list(&rows, FROZEN_ALPHA, 40), RaidList::Unreadable);
+        rows.push(footer.clone());
+        assert!(
+            matches!(raid_list(&rows, FROZEN_ALPHA, 40), RaidList::Target(_)),
+            "{:?}",
+            raid_obscured_reason(&rows)
+        );
+        for veto in [
+            "使用",
+            "完成任务并确认",
+            "确认",
+            "关闭",
+            "圣晶石",
+            "复活",
+            "未知按钮",
+        ] {
+            let mut overlay = rows.clone();
+            overlay.push(raid_fragment(veto, 0.92, 0.387, 0.800, 0.029, 0.031));
+            assert_eq!(raid_list(&overlay, FROZEN_ALPHA, 40), RaidList::Unreadable);
+        }
+    }
+    for candidate in [
+        raid_fragment("完成", 1., 0.340, 0.800, 0.03, 0.03),
+        raid_fragment("完成", 1., 0.386, 0.740, 0.03, 0.03),
+        raid_fragment("完成", 1., 0.386, 0.800, 0.10, 0.04),
+        raid_fragment("完眼常任行7", 0.61, 0.391, 0.769, 0.064, 0.025),
+        raid_fragment("完眼常任行7确认", 0.61, 0.391, 0.769, 0.064, 0.071),
+    ] {
+        let mut rows = bare();
+        rows.extend([candidate, footer.clone()]);
+        assert_eq!(raid_list(&rows, FROZEN_ALPHA, 40), RaidList::Unreadable);
+    }
+    for bad_footer in [
+        raid_fragment("剩余4日", 0.5, 0.387, 0.825, 0.064, 0.032),
+        raid_fragment("剩余4日", 0.99, 0.44, 0.825, 0.064, 0.032),
+        raid_fragment("剩余4日", 0.99, 0.387, 0.735, 0.064, 0.032),
+    ] {
+        let mut rows = bare();
+        rows.extend([split.clone(), bad_footer]);
+        assert_eq!(raid_list(&rows, FROZEN_ALPHA, 40), RaidList::Unreadable);
+    }
+}

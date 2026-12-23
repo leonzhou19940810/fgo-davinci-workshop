@@ -255,6 +255,75 @@ class TestDetectScreen:
             assert result["screen"] == "Unknown", (frame.shape, result)
 
     @pytest.mark.parametrize("width", [1920, 1280])
+    def test_cn_ap_foreground_beats_stronger_background(self, width):
+        from mash_cv import cv, template_matching
+
+        _load_cn_support_select_assets()
+        cv._set_server("CN")
+        folder = Path(__file__).parent / "test_data/screenshots"
+        height = width * 9 // 16
+
+        def read(name):
+            image = cv2.imread(str(folder / name))
+            assert image is not None
+            return cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+
+        for name in ("ap_recovery_cn_new_item_label.png", "ap_recovery_cn_gold_dialog.png",
+                     "ap_recovery_cn_silver_dialog.png"):
+            foreground = read(name)
+            expected = cv._detect_screen(foreground, ["APRecovery"])
+            assert expected["screen"] == "APRecovery"
+            for base, capture in (("Battle", "battle_scene_cn.png"),
+                                  ("TeamConfirm", "team_confirm_cn_olga.png"),
+                                  ("Attack", "battle_speed_1_cn.png"),
+                                  ("SupportSelect", "support_select.png"),
+                                  ("BattleResultContinue", None)):
+                # Reproduce simultaneous matches without changing the real AP
+                # title, slider controls, foreground icon or lower button.
+                image = foreground.copy()
+                detect = cv.config["screens"][base]["detect"]
+                if capture:
+                    background = read(capture)
+                    for probe in detect.get("requiredTemplates") or detect.get("templateOptions") or [detect]:
+                        r = probe["region"]
+                        y, x = int(r["y"] * height), int(r["x"] * width)
+                        area = np.s_[y:y+int(r["h"]*height), x:x+int(r["w"]*width)]
+                        image[area] = background[area]
+                else:
+                    # The bundled Continue capture is JP. Use the CN text at
+                    # the left of its search area, clear of the slider button.
+                    key = detect["template"]
+                    label = template_matching._scale_static_template_for_image(
+                        cv._get_template(key), image, key)
+                    if label.ndim == 2:
+                        label = cv2.cvtColor(label, cv2.COLOR_GRAY2BGR)
+                    y, x = int(0.77 * height), int(0.58 * width)
+                    image[y:y+label.shape[0], x:x+label.shape[1]] = label
+                underlying = cv._detect_screen(image, [base])
+                assert underlying["screen"] == base, (name, base, underlying)
+                if base in ("Battle", "BattleResultContinue") and "apSliderTemplate" not in expected:
+                    assert underlying["score"] > expected["score"]
+                result = cv._detect_screen(image)
+                assert result["screen"] == "APRecovery", (name, base, result)
+                assert result.get("apSliderTemplate") == expected.get("apSliderTemplate")
+
+    def test_cn_ap_rejects_normal_battle_cards_results_and_team_frames(self):
+        from mash_cv import cv
+
+        _load_cn_support_select_assets()
+        cv._set_server("CN")
+        folder = Path(__file__).parent / "test_data/screenshots"
+        paths = [*folder.glob("battle*.png"), *folder.glob("battle*.jpg"),
+                 *folder.glob("team_confirm*.png"), folder / "team/cn_confirm_battle_start.png",
+                 *folder.glob("interlude*/battle-ready.jpg"), *folder.glob("interlude*/result*.jpg"),
+                 folder / "support_select.png"]
+        for path in paths:
+            image = cv2.imread(str(path))
+            assert image is not None, path
+            for frame in (image, cv2.resize(image, (1280, 720), interpolation=cv2.INTER_AREA)):
+                assert cv._detect_screen(frame, ["APRecovery"])["screen"] == "Unknown", path
+
+    @pytest.mark.parametrize("width", [1920, 1280])
     @pytest.mark.parametrize("fruit,icon", [
         ("silver", "items/item_apple_silver"),
         ("bronze", "items/item_apple_bronzed_cobalt"),

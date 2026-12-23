@@ -11,7 +11,9 @@ use crate::sync_util::MutexExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod enhance;
 mod purchase;
+pub(crate) use enhance::*;
 mod runtime;
 #[cfg(test)]
 mod tests;
@@ -27,6 +29,7 @@ use runtime::{
 pub(crate) enum MaintenancePhase {
     Running,
     RestockPending,
+    EnhancePending,
     Submitted,
     Returning,
     Paused,
@@ -53,6 +56,16 @@ pub(crate) struct BattleMaintenanceSummary {
     pub dreamfires_used: u32,
     #[serde(default)]
     pub dreamfire_limit: u32,
+    #[serde(default)]
+    pub enhanced_batches: u32,
+    #[serde(default)]
+    pub enhanced_cards: u64,
+    #[serde(default)]
+    pub enhanced_qp: u64,
+    #[serde(default)]
+    pub enhance_triggers: u32,
+    #[serde(default)]
+    pub pending_enhancement: bool,
     pub needs_verification: bool,
     #[serde(default)]
     pub can_retry: bool,
@@ -72,6 +85,10 @@ struct MaintenanceTask {
     #[serde(default)]
     restock_requested: bool,
     purchase: Option<PurchaseQuote>,
+    #[serde(default)]
+    last_enhance_at: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_digest_batch: Option<enhance::PendingBatch>,
     #[serde(default)]
     rotation_record: Option<serde_json::Value>,
     // Original servant by slot, until a verified formation replaces them.
@@ -125,7 +142,8 @@ fn selected_serial(app: &crate::ProfileApp) -> Result<String, String> {
         .ok_or("未选择 ADB 设备".into())
 }
 pub(crate) fn enabled(config: &RunConfig) -> bool {
-    config.storm_pod_restock.as_ref().is_some_and(|s| s.enabled)
+    config.inventory_enhance
+        || config.storm_pod_restock.as_ref().is_some_and(|s| s.enabled)
         || config.bond_rotation.as_ref().is_some_and(|s| s.enabled)
         || config.auto_dreamfire.as_ref().is_some_and(|s| s.enabled)
 }
@@ -145,6 +163,10 @@ pub(super) fn prepare_run(
         || config.interlude.is_some()
     {
         config.auto_dreamfire = None;
+        config.inventory_enhance = false;
+    }
+    if config.scheduler_zero_spend || route.as_ref().is_some_and(|r| r.ember) {
+        config.inventory_enhance = false;
     }
     if let Some(policy) = config.auto_dreamfire.as_mut().filter(|p| p.enabled) {
         policy.validate_limits()?;
@@ -169,6 +191,13 @@ pub(super) fn prepare_run(
         return Err("自动补购、羁绊轮换和自动梦火使用国服页面".into());
     }
     let serial = selected_serial(app)?;
+    if config.inventory_enhance && config.maintenance_id.is_none() {
+        project
+            .inventory_enhance
+            .as_ref()
+            .ok_or("满仓自动强化未配置")?
+            .validate_for(&serial)?;
+    }
     let awaiting_entry = preview_entry(config, route.as_ref())?;
     if let Some(id) = config.maintenance_id.clone() {
         return locked(app, |state| {
@@ -177,6 +206,9 @@ pub(super) fn prepare_run(
                 || state.config.project_id != config.project_id
             {
                 return Err("续刷任务、队伍或设备已变化".into());
+            }
+            if state.pending_digest_batch.is_some() {
+                return Err("上次满仓强化结果待核对，不会重复提交".into());
             }
             if state.pending_auto_dreamfire_workflow_id.is_some() {
                 return Err("请先在梦火卡片核对上次结果".into());
@@ -192,6 +224,7 @@ pub(super) fn prepare_run(
             }
             *project = state.project.clone();
             config.auto_dreamfire = state.config.auto_dreamfire.clone();
+            config.inventory_enhance &= state.config.inventory_enhance;
             apply_formation(config, project);
             state.restock_requested = awaiting_entry;
             state.segment_base = state.summary.completed_runs;
@@ -213,6 +246,7 @@ pub(super) fn prepare_run(
             || matches!(
                 s.summary.phase,
                 MaintenancePhase::RestockPending
+                    | MaintenancePhase::EnhancePending
                     | MaintenancePhase::Submitted
                     | MaintenancePhase::Returning
                     | MaintenancePhase::Paused
@@ -247,6 +281,11 @@ pub(super) fn prepare_run(
             rotation_advice: Default::default(),
             dreamfires_used: 0,
             dreamfire_limit: policy.map_or(0, |s| s.max_per_task),
+            enhanced_batches: 0,
+            enhanced_cards: 0,
+            enhanced_qp: 0,
+            enhance_triggers: 0,
+            pending_enhancement: false,
             needs_verification: false,
             can_retry: false,
         },
@@ -259,6 +298,8 @@ pub(super) fn prepare_run(
         restock_requested: awaiting_entry,
         route,
         purchase: None,
+        last_enhance_at: None,
+        pending_digest_batch: None,
         rotation_record: None,
         pending_successors: BTreeMap::new(),
         dreamfire_usage_by_servant: BTreeMap::new(),
@@ -290,6 +331,8 @@ fn discard_unentered_activity(task: &mut MaintenanceTask, pending_ingress: bool)
         || task.summary.purchased != 0
         || task.summary.mana_prisms_spent != 0
         || task.summary.rotations != 0
+        || task.summary.enhance_triggers != 0
+        || task.pending_digest_batch.is_some()
         || task.summary.dreamfires_used != 0
         || task.pending_auto_dreamfire_workflow_id.is_some()
         || task.config.activity_quest.is_none()
@@ -332,13 +375,33 @@ pub(crate) fn bind_initial_route(
     app: &crate::ProfileApp,
     config: &RunConfig,
     route: BondRoute,
+    inventory_full: bool,
 ) -> Result<(), String> {
     let Some(id) = config.maintenance_id.as_deref() else {
+        if inventory_full {
+            return Err("没有获授权的满仓强化任务".into());
+        }
         return Ok(());
     };
     locked(app, |s| {
         if s.summary.id != id {
             return Err("补给任务已变化".into());
+        }
+        if inventory_full {
+            if !route.awaiting_entry
+                || !route.belongs_to_device(&s.serial)
+                || s.serial != selected_serial(app)?
+                || !s.config.inventory_enhance
+                || s.config.scheduler_zero_spend
+                || s.summary.phase != MaintenancePhase::Running
+                || s.config.project_id != config.project_id
+            {
+                return Err("入场状态或授权已变化，未开始满仓强化".into());
+            }
+            s.per_run_pods = required_pods(config, Some(&route));
+            s.route = Some(route);
+            s.config = config.clone();
+            return enhance::stage_and_save(app, s);
         }
         s.restock_requested = route.awaiting_entry;
         s.summary.phase = if route.awaiting_entry {
@@ -746,8 +809,21 @@ fn request_gap(
 pub(crate) fn get_cn_battle_maintenance(
     app: crate::ProfileApp,
 ) -> Result<Option<BattleMaintenanceSummary>, String> {
-    Ok(read(&app)?.map(|s| {
+    Ok(read(&app)?.map(|mut s| {
+        let active = app
+            .state::<Mutex<RunnerHandle>>()
+            .lock_or_recover()
+            .current
+            .maintenance_active
+            .load(Ordering::Acquire);
         let can_retry = retry_available(&app, &s);
+        if !active && s.summary.phase == MaintenancePhase::EnhancePending {
+            s.summary.phase = MaintenancePhase::Paused;
+            s.summary.message =
+                "满仓强化流程中断，未重新投喂，请检查当前强化页后结束本次任务".into();
+        }
+        s.summary.pending_enhancement =
+            !active && s.pending_digest_batch.is_some() && s.summary.needs_verification;
         BattleMaintenanceSummary {
             can_retry,
             ..s.summary
@@ -921,7 +997,10 @@ pub(crate) fn cancel_cn_battle_maintenance(
         }
         s.summary.phase = if s.purchase.is_some() {
             MaintenancePhase::Submitted
-        } else if s.rotation_record.is_some() || s.pending_auto_dreamfire_workflow_id.is_some() {
+        } else if s.pending_digest_batch.is_some()
+            || s.rotation_record.is_some()
+            || s.pending_auto_dreamfire_workflow_id.is_some()
+        {
             MaintenancePhase::Paused
         } else {
             MaintenancePhase::Cancelled

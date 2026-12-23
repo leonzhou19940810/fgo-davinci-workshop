@@ -29,6 +29,9 @@ pub(crate) struct BattleState {
     /// Submission/last skip time while waiting for attack animations. Cleared
     /// as soon as Battle becomes actionable or another page is recognized.
     attack_animation_skip_at: Option<Instant>,
+    /// Shared by loading, direct support entry and the opening banner.
+    pub(crate) raid_intro_skip_at: Option<Instant>,
+    pub(crate) expect_direct_battle_after_support: bool,
     /// Which battle-scene config index we're executing (0-based into the
     /// `scenes` vec). One config block = one battle scene as labeled in
     /// the HUD's `BATTLE m/n`.
@@ -108,6 +111,8 @@ impl BattleState {
             speed_check: None,
             flow: BattleFlowState::PreBattle,
             attack_animation_skip_at: None,
+            raid_intro_skip_at: None,
+            expect_direct_battle_after_support: false,
             current_scene_index: 0,
             current_turn_index: 0,
             last_screen_scene: None,
@@ -473,6 +478,11 @@ pub(crate) struct BattleLoadWait {
 }
 
 impl BattleLoadWait {
+    pub(crate) fn raid_intro_ready(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started_at.max(self.last_tap_at))
+            >= Duration::from_millis(1500)
+    }
+
     pub(crate) fn new(at: Instant) -> Self {
         Self {
             started_at: at,

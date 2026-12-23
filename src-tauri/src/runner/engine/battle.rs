@@ -1,5 +1,7 @@
 use super::*;
 
+const RAID_INTRO_SKIP_INTERVAL: Duration = Duration::from_millis(450);
+
 #[derive(Default)]
 pub(super) struct NetworkRetry {
     attempts: u8,
@@ -15,6 +17,58 @@ impl NetworkRetry {
 
 impl Runner {
     // -- battle screen handlers ----------------------------------------------
+
+    pub(super) fn try_raid_intro_skip_tap(
+        &mut self,
+        screen_label: &str,
+        reason: &str,
+    ) -> AutomationResult<bool> {
+        if self.is_cancelled()
+            || self
+                .battle
+                .raid_intro_skip_at
+                .is_some_and(|at| self.clock.elapsed(at) < RAID_INTRO_SKIP_INTERVAL)
+        {
+            return Ok(false);
+        }
+        // After the first support pick, TeamConfirm may render during OCR.
+        // The loading gate and a confirmed repeat have no pending team page.
+        let recheck_support_transition =
+            screen_label == "Unknown" && !self.battle.expect_direct_battle_after_support;
+        let tapped = if recheck_support_transition {
+            if self.resume_pending() {
+                return Err(checkpoint::UNPROVEN.into());
+            }
+            self.touch
+                .retry_tap_if(
+                    self.io.port(),
+                    &self.cancel,
+                    SKIP_ANIMATION_BUTTON,
+                    |port| Ok(port.screen().recoverable()?.ok() == Some(Screen::Unknown)),
+                )
+                .recoverable()?
+                .map_err(|err| err.to_string())
+        } else {
+            self.try_tap_at(SKIP_ANIMATION_BUTTON).map(|()| true)
+        };
+        match tapped {
+            Ok(true) => {
+                self.battle.raid_intro_skip_at = Some(self.clock.now());
+                self.emit_local_debug(screen_label, reason);
+                return Ok(true);
+            }
+            Ok(false) => {}
+            Err(_) if self.is_cancelled() => {}
+            Err(err) if err == click_firewall::AP_VETO => {
+                self.guard_ap_prompt();
+            }
+            Err(err) if err.contains("未能核对资源弹窗") => {
+                self.emit_local_debug(screen_label, &format!("{reason}，等待重新识别：{err}"));
+            }
+            Err(err) => self.fail_action(screen_label, "点击", err),
+        }
+        Ok(false)
+    }
 
     pub(in crate::runner) fn transition_battle_flow(
         &mut self,
@@ -110,12 +164,13 @@ impl Runner {
     }
 
     /// Consume transient screen observations after a successful start tap.
-    /// Keep the normal screen router from treating them as fresh setup pages.
+    /// A delay means the load gate consumed this poll. Its timeout always
+    /// uses the start timestamp, independent of this polling interval.
     pub(super) fn handle_battle_load_screen(
         &mut self,
         screen: Screen,
         retry: &mut NetworkRetry,
-    ) -> AutomationResult<bool> {
+    ) -> AutomationResult<Option<Duration>> {
         let observation = self.battle.battle_load_observation(
             screen,
             self.clock.now(),
@@ -133,22 +188,31 @@ impl Runner {
                     if screen != Screen::Unknown {
                         *retry = NetworkRetry::default();
                     }
-                    false
+                    None
                 }
                 BattleLoadGate::Waiting => {
-                    if matches!(observation, BattleFlowEvent::BattleLoadObserved { elapsed, .. }
-                        if elapsed >= Duration::from_secs(3))
+                    let raid_intro = screen == Screen::Unknown
+                        && self.bound_cn_raid()
+                        && matches!(self.battle.flow, BattleFlowState::AwaitingBattleLoad { wait, .. }
+                            if wait.raid_intro_ready(self.clock.now()));
+                    if (raid_intro
+                        || matches!(observation, BattleFlowEvent::BattleLoadObserved { elapsed, .. }
+                        if elapsed >= Duration::from_secs(3)))
                         && self.handle_network_retry(screen, retry)?
                             != click_firewall::NetworkRetryAction::NoMatch
                     {
-                        return Ok(true);
+                        return Ok(Some(POLL_INTERVAL));
+                    }
+                    if raid_intro && !retry.cooling_down(self.clock.now()) {
+                        self.try_raid_intro_skip_tap("TeamConfirm", "柱子战黑屏/过场跳过")?;
+                        return Ok(Some(ACTIVE_SCREEN_POLL_INTERVAL));
                     }
                     self.emit("TeamConfirm", "等待进入战斗页面…");
-                    true
+                    Some(POLL_INTERVAL)
                 }
                 BattleLoadGate::RetryStart { attempt } => {
                     battle_step!(self, "battle.start_retry", self.retry_quest_start(attempt))?;
-                    true
+                    Some(POLL_INTERVAL)
                 }
                 gate @ (BattleLoadGate::TimedOut | BattleLoadGate::StartRetriesExhausted) => {
                     let message = if gate == BattleLoadGate::TimedOut {
@@ -161,7 +225,7 @@ impl Runner {
                     });
                     self.emit("TeamConfirm", &format!("{message}，已停止"));
                     self.save_recognition_failure(message);
-                    true
+                    Some(POLL_INTERVAL)
                 }
             },
         )
@@ -233,8 +297,7 @@ impl Runner {
         }
 
         // Check if the attack button is present (our turn to act)
-        let raid_opening = self.server == Server::Cn
-            && self.bond_route.as_ref().is_some_and(|r| r.is_raid())
+        let raid_opening = self.bound_cn_raid()
             && needs_opening_confirmation(
                 &self.battle,
                 None,
@@ -290,8 +353,17 @@ impl Runner {
                 return Ok(());
             }
             self.emit("Battle", "等待战斗动作…");
+            if raid_opening
+                && self
+                    .battle
+                    .inactive_since
+                    .is_some_and(|since| self.clock.elapsed(since) >= RAID_INTRO_SKIP_INTERVAL)
+            {
+                self.try_raid_intro_skip_tap("Battle", "柱子战开场动画跳过")?;
+            }
             return Ok(());
         }
+        self.battle.raid_intro_skip_at = None;
         if !raid_opening {
             self.battle.inactive_since = None;
         }
@@ -398,6 +470,7 @@ impl Runner {
         }
         // A Battle background behind Continue/AP recovery is not a new turn.
         // Only release the prior settlement after the actionable HUD checks.
+        self.battle_result_continue_accounted = false;
         self.battle_result_continue_handled = false;
         self.battle_result_continue_waiting_since = None;
         self.battle.inactive_since = None;
@@ -515,24 +588,20 @@ impl Runner {
                     _ => "enemy_1",
                 };
                 self.select_enemy_target(Some(rotated))?;
-                self.battle.story_overtime_target_turn_key = Some(turn_key);
-                if self.is_cancelled()
-                    || matches!(*self.state.lock_or_recover(), RunnerState::Error { .. })
-                {
+                if self.input_interrupted() {
                     return Ok(());
                 }
+                self.battle.story_overtime_target_turn_key = Some(turn_key);
             }
             let should_cast = self
                 .config
                 .story_cast_on_turn(self.battle.current_turn_index, overtime_offset);
             if should_cast && self.battle.story_auto_skill_turn_key != Some(turn_key) {
                 self.auto_cast_story_support_only_skills()?;
-                self.battle.story_auto_skill_turn_key = Some(turn_key);
-                if self.is_cancelled()
-                    || matches!(*self.state.lock_or_recover(), RunnerState::Error { .. })
-                {
+                if self.input_interrupted() {
                     return Ok(());
                 }
+                self.battle.story_auto_skill_turn_key = Some(turn_key);
             }
         }
 
@@ -571,6 +640,9 @@ impl Runner {
             )
             .map(str::to_owned);
             self.select_enemy_target(target.as_deref())?;
+            if self.input_interrupted() {
+                return Ok(());
+            }
         }
 
         if self.resume_pending() {

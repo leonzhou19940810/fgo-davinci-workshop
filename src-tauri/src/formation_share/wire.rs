@@ -167,6 +167,7 @@ pub(super) fn portable_entry(input: &Value) -> Result<Value, String> {
         "stormPodRestock",
         "bondRotation",
         "autoDreamfire",
+        "inventoryEnhance",
         "ownedGrand",
         "apRecoveryItems",
         "apRecoveryLimits",
@@ -441,9 +442,12 @@ mod tests {
     #[test]
     fn auto_dreamfire_is_never_portable_or_accepted_from_the_wire() {
         let entry = json!({"project":{"name":"测试","slots":[],
-            "autoDreamfire":{"enabled":true,"whitelistServantIds":[7]}}});
+            "autoDreamfire":{"enabled":true,"whitelistServantIds":[7]},
+            "inventoryEnhance":{"enabled":true,"targets":[{"serial":"private"}]}}});
         let clean = portable_entry(&entry).unwrap();
         assert!(clean["project"].get("autoDreamfire").is_none());
+        assert!(clean["project"].get("inventoryEnhance").is_none());
+        assert!(unpack(json!({"p":{"n":"测试","inventoryEnhance":{"enabled":true}}})).is_err());
         assert!(unpack(json!({"p":{"n":"测试","autoDreamfire":{"enabled":true}}})).is_err());
     }
 

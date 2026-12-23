@@ -45,6 +45,7 @@ function projectApRecoveryLimits(project: Project): BattleApRecoveryLimits {
 }
 
 export interface ProjectRunConfigOptions {
+  inventoryEnhance?: boolean;
   storyUniversalAuto?: boolean;
   repeatMission?: boolean;
   maxMissionRuns?: number | null;
@@ -84,6 +85,7 @@ export function buildProjectRunConfig(
 
   return {
     projectId: project.id,
+    ...(options.inventoryEnhance && project.inventoryEnhance?.enabled ? { inventoryEnhance: true } : {}),
     ...(options.storyUniversalAuto == null ? {} : { storyUniversalAuto: options.storyUniversalAuto }),
     activityQuest: project.activityQuest ?? null,
     useTeapot: project.useTeapot ?? false,

@@ -1,3 +1,4 @@
+import type { ProjectPatch, ProjectChange } from "./projectSaveQueue";
 import { useCallback, useEffect, useState } from "react";
 import { Box, Button, Dialog, Flex, Heading, IconButton, Select, Text } from "@radix-ui/themes";
 import { Cross1Icon } from "@radix-ui/react-icons";
@@ -22,7 +23,7 @@ interface ProjectSettingsDialogProps {
   open: boolean;
   project: Project | null;
   onOpenChange: (open: boolean) => void;
-  onUpdateProject: (project: Project) => Promise<void>;
+  onUpdateProject: ProjectPatch;
   onSaveThreshold: (projectId: string, key: ThresholdKey, value: number | null) => Promise<void>;
 }
 
@@ -90,24 +91,20 @@ export function ProjectSettingsDialog({
     ? "开启"
     : "关闭";
 
-  const saveVerifySkillActivationOverride = useCallback(
-    async (value: string) => {
-      if (!project) return;
-      const recognitionSettings = { ...(project.recognitionSettings ?? {}) };
-      if (value === "inherit") {
-        delete recognitionSettings.verifySkillActivation;
-      } else {
-        recognitionSettings.verifySkillActivation = value === "enabled";
-      }
-      await onUpdateProject({
-        ...project,
-        recognitionSettings: hasRecognitionOverrides(recognitionSettings)
-          ? recognitionSettings
-          : null,
-      });
-    },
-    [onUpdateProject, project]
-  );
+  function saveField(key: string, edit: ProjectChange) {
+    if (!project) return;
+    setSettingsError(null);
+    return onUpdateProject(project.id, key, edit).catch(error => setSettingsError("保存失败，" + String(error)));
+  }
+
+  function saveOverride(key: "verifySkillActivation" | "skipTeamVerification", value: string) {
+    return saveField("recognition:" + key, latest => {
+      const recognitionSettings = { ...latest.recognitionSettings };
+      if (value === "inherit") delete recognitionSettings[key];
+      else recognitionSettings[key] = value === "enabled";
+      return { recognitionSettings: hasRecognitionOverrides(recognitionSettings) ? recognitionSettings : null };
+    });
+  }
 
   const skipTeamVerificationOverride = project?.recognitionSettings?.skipTeamVerification;
   const skipTeamVerificationValue =
@@ -120,25 +117,6 @@ export function ProjectSettingsDialog({
     ? "开启跳过"
     : "保留核对";
 
-  const saveSkipTeamVerificationOverride = useCallback(
-    async (value: string) => {
-      if (!project) return;
-      const recognitionSettings = { ...(project.recognitionSettings ?? {}) };
-      if (value === "inherit") {
-        delete recognitionSettings.skipTeamVerification;
-      } else {
-        recognitionSettings.skipTeamVerification = value === "enabled";
-      }
-      await onUpdateProject({
-        ...project,
-        recognitionSettings: hasRecognitionOverrides(recognitionSettings)
-          ? recognitionSettings
-          : null,
-      });
-    },
-    [onUpdateProject, project]
-  );
-
   const autoSkillTargetRecognitionValue = project?.disableAutoSkillTargetRecognition
     ? "disabled"
     : "enabled";
@@ -147,41 +125,12 @@ export function ProjectSettingsDialog({
   const extraClassFilterEnabled =
     extraClassFilterOverride ?? globalSettings.enableExtraClassFilter;
 
-  const saveAutoSkillTargetRecognition = useCallback(
-    async (value: string) => {
-      if (!project) return;
-      await onUpdateProject({
-        ...project,
-        disableAutoSkillTargetRecognition: value === "disabled",
-      });
-    },
-    [onUpdateProject, project]
-  );
-
-  const saveExtraClassFilter = useCallback(
-    async (enabled: boolean) => {
-      if (!project) return;
-      await onUpdateProject({
-        ...project,
-        recognitionSettings: {
-          ...(project.recognitionSettings ?? {}),
-          enableExtraClassFilter: enabled,
-        },
-      });
-    },
-    [onUpdateProject, project]
-  );
-
-  const savePreferHigherCriticalChance = useCallback(
-    async (enabled: boolean) => {
-      if (!project) return;
-      await onUpdateProject({
-        ...project,
-        preferHigherCriticalChance: enabled,
-      });
-    },
-    [onUpdateProject, project]
-  );
+  const saveAutoSkillTargetRecognition = (value: string) => saveField("disableAutoSkillTargetRecognition",
+    () => ({ disableAutoSkillTargetRecognition: value === "disabled" }));
+  const saveExtraClassFilter = (enabled: boolean) => saveField("recognition:enableExtraClassFilter",
+    latest => ({ recognitionSettings: { ...latest.recognitionSettings, enableExtraClassFilter: enabled } }));
+  const savePreferHigherCriticalChance = (enabled: boolean) => saveField("preferHigherCriticalChance",
+    () => ({ preferHigherCriticalChance: enabled }));
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -291,7 +240,7 @@ export function ProjectSettingsDialog({
                         description="开启后会确认技能使用成功，失败会进行重试"
                         help={<Text size="1" color="gray">全局当前：{inheritedVerifySkillActivationLabel}</Text>}>
                         <Select.Root value={verifySkillActivationValue}
-                          onValueChange={(value) => void saveVerifySkillActivationOverride(value)}>
+                          onValueChange={(value) => void saveOverride("verifySkillActivation", value)}>
                           <Select.Trigger aria-label="队伍技能使用确认" className="recognition-mode-select" />
                           <Select.Content position="popper" className="settings-select-menu">
                             <Select.Item value="inherit">继承全局（{inheritedVerifySkillActivationLabel}）</Select.Item>
@@ -304,7 +253,7 @@ export function ProjectSettingsDialog({
                         description={SKIP_TEAM_VERIFICATION_DESCRIPTION}
                         help={<Text size="1" color="gray">全局当前：{inheritedSkipTeamVerificationLabel}</Text>}>
                         <Select.Root value={skipTeamVerificationValue}
-                          onValueChange={(value) => void saveSkipTeamVerificationOverride(value)}>
+                          onValueChange={(value) => void saveOverride("skipTeamVerification", value)}>
                           <Select.Trigger aria-label="队伍跳过出击前编队核对" className="recognition-mode-select" />
                           <Select.Content position="popper" className="settings-select-menu">
                             <Select.Item value="inherit">跟随全局</Select.Item>
@@ -337,7 +286,7 @@ export function ProjectSettingsDialog({
                     saveThreshold={saveThreshold}
                   />
                 )}
-                {settingsError && <Text as="div" size="1" color="red" mt="2">{settingsError}</Text>}
+                {settingsError && <Text role="alert" as="div" size="1" color="red" mt="2">{settingsError}</Text>}
               </Box>
             </Box>
           </Flex>

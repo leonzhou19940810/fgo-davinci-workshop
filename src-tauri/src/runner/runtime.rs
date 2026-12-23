@@ -16,6 +16,24 @@ pub(super) fn input_if_active<T>(cancel: &AtomicBool, touch: impl FnOnce() -> T)
 }
 
 impl Runner {
+    // Conditional taps (speed, skill retries, raid and result checks) return
+    // errors through `?` instead of send_gesture's boolean. Unwind the whole
+    // action first so a veto cannot look like an already satisfied retry.
+    pub(super) fn input_step<T>(
+        &mut self,
+        step: impl FnOnce(&mut Self) -> AutomationResult<T>,
+        on_veto: impl FnOnce(GuardedPoll) -> T,
+    ) -> AutomationResult<T> {
+        match step(self) {
+            Err(crate::automation_error::AutomationError::Message(message))
+                if message == click_firewall::AP_VETO =>
+            {
+                Ok(on_veto(self.guard_ap_prompt()))
+            }
+            other => other,
+        }
+    }
+
     // -- helpers -------------------------------------------------------------
 
     pub(crate) fn transition_lifecycle(
@@ -155,6 +173,17 @@ impl Runner {
         self.cancel.load(Ordering::Relaxed)
     }
 
+    /// A rejected gesture must not be followed by a fallback tap or a
+    /// secondary failure that overwrites the original stop reason.
+    pub(super) fn input_interrupted(&self) -> bool {
+        self.is_cancelled()
+            || self.touch.ap_rechecks != 0
+            || matches!(
+                *self.state.lock_or_recover(),
+                RunnerState::Finished | RunnerState::Error { .. }
+            )
+    }
+
     pub(crate) fn should_stop_after_current(&self) -> bool {
         self.stop_after_current.load(Ordering::Relaxed)
     }
@@ -198,8 +227,15 @@ impl Runner {
         gesture: Gesture,
         intent: Intent,
     ) -> bool {
+        if self.input_interrupted() {
+            return false;
+        }
         match self.try_gesture(gesture, intent) {
             Ok(_) => true,
+            Err(err) if intent == Intent::Ordinary && err == click_firewall::AP_VETO => {
+                self.guard_ap_prompt();
+                false
+            }
             Err(err) => {
                 self.fail_action(screen, action, err);
                 false
@@ -571,9 +607,56 @@ impl Runner {
         timeout: Duration,
         accelerate_skill: bool,
     ) -> AutomationResult<bool> {
+        let result = self.wait_for_attack_button_loop(screen, timeout, accelerate_skill);
+        let release = self.touch.release_hold();
+        let ready = result?;
+        release?;
+        Ok(ready)
+    }
+
+    /// One successful observation per tick. Keep a contact through partial
+    /// HUD recovery, but only begin a new segment with both controls hidden.
+    pub(super) fn poll_skill_animation_hold(
+        &mut self,
+        started_at: &mut Option<Instant>,
+        hidden: bool,
+    ) -> AutomationResult<bool> {
+        if started_at.is_none() && hidden {
+            if !self.start_skip_animation_hold(
+                "技能动画持续长按加速",
+                SKILL_CONTINUOUS_HOLD_WATCHDOG_MS,
+            ) {
+                return Ok(false);
+            }
+            *started_at = Some(self.clock.now());
+        }
+        let mut delay = SKILL_HOLD_POLL_INTERVAL;
+        if let Some(at) = *started_at {
+            let remaining = Duration::from_millis(SKILL_CONTINUOUS_HOLD_SEGMENT_MS)
+                .saturating_sub(self.clock.elapsed(at));
+            if remaining.is_zero() {
+                self.touch.release_hold()?;
+                *started_at = None;
+                // Re-read the HUD before requesting another firewall check.
+                return Ok(true);
+            }
+            delay = delay.min(remaining);
+        }
+        battle_step!(self, "battle.poll_wait", self.clock.sleep(delay));
+        Ok(true)
+    }
+
+    fn wait_for_attack_button_loop(
+        &mut self,
+        screen: &str,
+        timeout: Duration,
+        accelerate_skill: bool,
+    ) -> AutomationResult<bool> {
         #[cfg(dev)]
         let _span = battle_span!(self, "battle.actionable_wait").entered();
         let start = self.clock.now();
+        let continuous = accelerate_skill && self.touch.supports_continuous_hold();
+        let mut hold_started_at = self.touch.is_holding().then_some(start);
         let mut last_skip_tap = start;
         let mut tick: u32 = 0;
         let mut last_visibility: Option<(bool, bool)> = None;
@@ -586,6 +669,10 @@ impl Runner {
             let (attack_visible, menu_visible) = ready.unwrap_or((false, false));
             if self.is_cancelled() {
                 return Ok(false);
+            }
+            if !observed && hold_started_at.is_some() {
+                self.touch.release_hold()?;
+                hold_started_at = None;
             }
             let visibility = (attack_visible, menu_visible);
             if last_visibility != Some(visibility) {
@@ -609,6 +696,15 @@ impl Runner {
                 );
                 self.emit_warn(screen, "等待攻击按钮超时");
                 return Ok(false);
+            }
+            if continuous && observed {
+                if !self.poll_skill_animation_hold(
+                    &mut hold_started_at,
+                    !attack_visible && !menu_visible,
+                )? {
+                    return Ok(false);
+                }
+                continue;
             }
             let mut held_to_accelerate = false;
             if observed && !attack_visible && !menu_visible {

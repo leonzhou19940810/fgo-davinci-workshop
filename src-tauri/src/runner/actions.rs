@@ -305,7 +305,7 @@ impl Runner {
     }
 
     fn fail_skill_execution(&self, action_label: &str, reason: &str) -> bool {
-        if self.is_cancelled() {
+        if self.input_interrupted() {
             return false;
         }
         let message = format!("{action_label} 执行失败: {reason}");
@@ -518,6 +518,12 @@ impl Runner {
     /// animation; on command-based ADB fallback, keeps a single tap + short
     /// settle sleep.
     pub(crate) fn skip_after_confirmed_skill(&mut self) -> bool {
+        if self.touch.supports_continuous_hold() {
+            return self.start_skip_animation_hold(
+                "技能生效后持续长按加速",
+                SKILL_CONTINUOUS_HOLD_WATCHDOG_MS,
+            );
+        }
         match skill_animation_skip_gesture(self.touch.timing()) {
             SkillSkipGesture::HoldMs(hold_ms) => battle_step!(
                 self,
@@ -614,6 +620,21 @@ impl Runner {
     pub(super) fn hold_skip_animation_button(&mut self, reason: &str, hold_ms: u32) -> bool {
         self.emit_local_debug("Battle", &format!("长按战斗跳过区 ({hold_ms}ms): {reason}"));
         self.press_at("Battle", SKIP_ANIMATION_BUTTON, hold_ms)
+    }
+
+    pub(super) fn start_skip_animation_hold(&mut self, reason: &str, max_ms: u32) -> bool {
+        use super::click_firewall::{Gesture, Intent};
+        self.emit_local_debug("Battle", reason);
+        battle_step!(
+            self,
+            "battle.skip_animation",
+            self.send_gesture(
+                "Battle",
+                "按压",
+                Gesture::HoldStart(SKIP_ANIMATION_BUTTON, max_ms),
+                Intent::Ordinary
+            )
+        )
     }
 
     fn capture_skill_use_probe_frame(&self, snapshot: &Path) -> AutomationResult<PathBuf> {

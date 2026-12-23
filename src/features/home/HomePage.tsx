@@ -550,7 +550,7 @@ function WorkshopCompanion({ workflows, battle, connected, hasTeam }: {
     || scheduler?.phase === "paused" || scheduler?.phase === "circuitBroken"
     || ember?.stage.startsWith("awaiting") || ember?.stage === "interrupted"
     || bond?.phase === "awaitingApproval" || bond?.phase === "submitted" || bond?.phase === "opened"
-    || maintenance?.canRetry || maintenance?.needsVerification || maintenance?.phase === "paused" || maintenance?.phase === "restockPending";
+    || maintenance?.canRetry || maintenance?.needsVerification || maintenance?.phase === "paused" || maintenance?.phase === "restockPending" || maintenance?.phase === "enhancePending";
   const running = isBattleRunActive(battle) || phases.some(s => s === "starting" || s === "running" || s === "stopping")
     || !!chapterClear
     || scheduler?.phase === "running" || scheduler?.phase === "sleeping"

@@ -68,6 +68,26 @@ pub(super) async fn continue_farming(
     return_from_farming(port, completed).await?;
     drive_batches(port, false).await.map(|_| ())
 }
+pub(in crate::commands::automation) fn verified_readback(
+    previous: &EmberTarget,
+    mut next: EmberTarget,
+) -> Result<EmberTarget, String> {
+    if next.portrait.len() != previous.portrait.len()
+        || next
+            .portrait
+            .iter()
+            .zip(&previous.portrait)
+            .map(|(a, b)| u32::from(a.abs_diff(*b)))
+            .sum::<u32>()
+            > 360 * 4
+    {
+        return Err("强化后的从者卡面已变化".into());
+    }
+    next.portrait = previous.portrait.clone();
+    validate_readback(previous, &next)?;
+    Ok(next)
+}
+
 fn validate_readback(previous: &EmberTarget, next: &EmberTarget) -> Result<(), String> {
     if previous.servant != next.servant
         || previous.serial != next.serial
@@ -105,22 +125,8 @@ async fn commit_one_batch(
         w.stage = EmberStage::ReadingResult;
         w.message = "本批已完成，正在核对实际等级和经验".into();
         port.save(EmberStage::Applying, w.clone())?;
-        let mut next = port.readback(w.target.clone(), w.goal).await?;
-        // The adapter already checks image similarity. Keep the stable portrait
-        // fingerprint while renewing the level-dependent list thumbnail/stats.
-        if next.portrait.len() != w.target.portrait.len()
-            || next
-                .portrait
-                .iter()
-                .zip(&w.target.portrait)
-                .map(|(a, b)| u32::from(a.abs_diff(*b)))
-                .sum::<u32>()
-                > 360 * 4
-        {
-            return Err("强化后的从者卡面已变化".into());
-        }
-        next.portrait = w.target.portrait.clone();
-        validate_readback(&w.target, &next)?;
+        let next = port.readback(w.target.clone(), w.goal).await?;
+        let next = verified_readback(&w.target, next)?;
         w.target = next;
         w.stage = EmberStage::PreparingBatch;
         port.save(EmberStage::ReadingResult, w)

@@ -2,6 +2,7 @@ use super::*;
 use crate::runner::click_firewall::{ClickFirewall, Gesture, Intent};
 use crate::runner::io::{ObservationPort, Reading, SkillSample};
 use crate::screen::{CvError, ElementMatch, OcrFragment, OcrRegionResult};
+use crate::sync_util::MutexExt;
 use std::sync::atomic::AtomicUsize;
 
 struct Counter(Arc<AtomicUsize>);
@@ -368,6 +369,14 @@ fn animation_runner(
     let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
     config.chapter_clear = true;
     config.story_clear = story;
+    animation_runner_with_config(screen, frames, config)
+}
+
+fn animation_runner_with_config(
+    screen: Screen,
+    frames: Vec<&'static str>,
+    config: RunConfig,
+) -> (Runner, Arc<AtomicUsize>) {
     let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
     let calls = Arc::new(AtomicUsize::new(0));
     let mut runner = Runner::offline(
@@ -945,6 +954,182 @@ fn scheduler_blocks_runtime_spells_and_resource_taps_even_if_recovery_items_are_
 }
 
 #[test]
+fn ap_veto_requires_an_available_apple_and_never_authorizes_a_regular_tap() {
+    use ApRecoveryItem::{Gold, Rainbow};
+    for mode in [
+        "normal",
+        "none",
+        "scheduled",
+        "chapter",
+        "exhausted",
+        "quartz",
+        "story",
+        "story-off",
+        "story-limit",
+        "story-scheduled",
+        "story-quartz",
+        "revive",
+    ] {
+        for entry in [
+            Screen::Battle,
+            Screen::TeamConfirm,
+            Screen::BattleResultContinue,
+            Screen::SupportSelect,
+            Screen::APRecovery,
+        ] {
+            // The cached AP screen vetoes before OCR. Mixed prompts are
+            // tested where the live dialog check is actually reached.
+            if mode == "revive" && entry == Screen::APRecovery {
+                continue;
+            }
+            let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+            config.ap_recovery_items = match mode {
+                "none" => vec![],
+                "quartz" | "story-quartz" => vec![Rainbow],
+                _ => vec![Gold],
+            };
+            config.scheduler_zero_spend = mode.ends_with("scheduled");
+            config.story_clear = mode.starts_with("story");
+            config.chapter_clear = mode == "chapter" || config.story_clear;
+            config.story_push_allow_apple_recovery = config.story_clear && mode != "story-off";
+            if mode == "story-limit" {
+                config.story_apple_attempts = STORY_APPLE_ATTEMPT_LIMIT;
+            }
+            config.ap_recovery_limits.gold = Some(1);
+            let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let words = if mode == "revive" {
+                "行动力回复|使用圣晶石续关"
+            } else {
+                "行动力回复"
+            };
+            let mut runner = Runner::offline(
+                config,
+                vec![],
+                &run,
+                Arc::new(clock::VirtualClock::default()),
+                Box::new(Words(words)),
+                Box::new(Counter(calls.clone())),
+            );
+            runner.ap_recovery_usage.gold = u32::from(mode == "exhausted");
+            runner.touch.observe(entry);
+            assert!(!runner.tap_at("test", Point::new(0.9, 0.93)));
+            if matches!(mode, "normal" | "story") {
+                assert_eq!(*run.state.lock_or_recover(), RunnerState::Running);
+                assert_eq!(runner.touch.ap_rechecks, 1);
+            } else {
+                assert!(
+                    matches!(*run.state.lock_or_recover(), RunnerState::Error { .. }),
+                    "{entry:?} {mode}"
+                );
+                assert_eq!(runner.touch.ap_rechecks, 0);
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            assert!(!runner.battle_result_continue_handled);
+            assert!(matches!(runner.battle.flow, BattleFlowState::PreBattle));
+        }
+    }
+}
+
+#[test]
+fn ap_veto_is_bounded_across_flickering_backgrounds_and_resets_on_clear_or_ap() {
+    let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+    config.ap_recovery_items = vec![ApRecoveryItem::Gold];
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runner = Runner::offline(
+        config,
+        vec![],
+        &run,
+        Arc::new(clock::VirtualClock::default()),
+        Box::new(Words("行动力回复")),
+        Box::new(Counter(calls.clone())),
+    );
+    for destination in [Screen::APRecovery, Screen::TeamConfirm] {
+        runner.touch.observe(Screen::Battle);
+        runner.io = io::RunnerIo::Offline(Box::new(Words("行动力回复")));
+        assert!(!runner.tap_at("Battle", SKIP_ANIMATION_BUTTON));
+        for screen in [
+            Screen::Battle,
+            Screen::TeamConfirm,
+            Screen::Unknown,
+            Screen::BattleResultContinue,
+        ] {
+            assert_eq!(
+                runner.recheck_ap_prompt(screen).unwrap(),
+                GuardedPoll::Reobserve
+            );
+        }
+        runner.io = io::RunnerIo::Offline(Box::new(Words("")));
+        assert_eq!(
+            runner.recheck_ap_prompt(destination).unwrap(),
+            GuardedPoll::Proceed
+        );
+        assert_eq!(runner.touch.ap_rechecks, 0);
+    }
+    runner.io = io::RunnerIo::Offline(Box::new(Words("行动力回复")));
+    assert!(!runner.tap_at("Battle", SKIP_ANIMATION_BUTTON));
+    for _ in 0..5 {
+        assert_eq!(
+            runner.recheck_ap_prompt(Screen::Battle).unwrap(),
+            GuardedPoll::Reobserve
+        );
+    }
+    assert_eq!(
+        runner.recheck_ap_prompt(Screen::Unknown).unwrap(),
+        GuardedPoll::Stop(None)
+    );
+    assert!(
+        matches!(&*run.state.lock_or_recover(), RunnerState::Error { message } if message.contains("无法确认回复页面"))
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn story_ap_discovered_by_defeat_or_support_guard_uses_the_same_authorization() {
+    for (enabled, scheduled, attempts, allowed) in [
+        (true, false, 0, true),
+        (false, false, 0, false),
+        (true, true, 0, false),
+        (true, false, STORY_APPLE_ATTEMPT_LIMIT, false),
+    ] {
+        for support in [false, true] {
+            let mut config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+            config.chapter_clear = true;
+            config.story_clear = true;
+            config.ap_recovery_items = vec![ApRecoveryItem::Gold];
+            config.story_push_allow_apple_recovery = enabled;
+            config.story_apple_attempts = attempts;
+            config.scheduler_zero_spend = scheduled;
+            let (mut r, taps) =
+                animation_runner_with_config(Screen::Unknown, vec!["行动力回复"], config);
+            if support {
+                assert!(r.handle_story_clear_prebattle_support_modal().unwrap());
+                assert_eq!(r.battle.story_in_run_support_modal_taps, 0);
+            } else {
+                let decision = r
+                    .skip_attack_animation_if_due(Screen::Unknown, false)
+                    .unwrap();
+                assert_eq!(
+                    decision,
+                    if allowed {
+                        GuardedPoll::Reobserve
+                    } else {
+                        GuardedPoll::Stop(None)
+                    }
+                );
+            }
+            assert_eq!(
+                matches!(*r.state.lock_or_recover(), RunnerState::Running),
+                allowed
+            );
+            assert_eq!(r.config.story_apple_attempts, attempts);
+            assert_eq!(taps.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+#[test]
 fn firewall_covers_taps_holds_swipes_and_drags_before_the_transport() {
     let p = Point::new(0.66, 0.78);
     let a = Point::new(0.04, 0.46);
@@ -1055,6 +1240,40 @@ fn recovery_guard() -> (ClickFirewall, Arc<AtomicUsize>) {
     );
     firewall.observe(Screen::APRecovery);
     (firewall, count)
+}
+
+#[test]
+fn ap_confirmation_overlay_never_accepts_list_selection_or_scroll() {
+    let (mut firewall, calls) = recovery_guard();
+    let cancel = AtomicBool::new(false);
+    for text in [
+        GOLD_DIALOG,
+        SILVER_DIALOG,
+        BRONZE_DIALOG,
+        COPPER_DIALOG,
+        QUARTZ_DIALOG,
+    ] {
+        for (gesture, item) in [
+            (
+                Gesture::Tap(Point::new(0.3, 0.4)),
+                Some(ApRecoveryItem::Gold),
+            ),
+            (
+                Gesture::Swipe(AP_RECOVERY_SCROLL_FROM, AP_RECOVERY_SCROLL_TO, 350, None),
+                None,
+            ),
+            (
+                Gesture::Swipe(AP_RECOVERY_SCROLL_TO, AP_RECOVERY_SCROLL_FROM, 350, None),
+                None,
+            ),
+        ] {
+            let mut frame = LiveWords(text, Box::new(|| Ok(Screen::APRecovery)));
+            assert!(firewall
+                .dispatch(&mut frame, &cancel, gesture, Intent::Recovery(item))
+                .is_err());
+        }
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -1480,4 +1699,40 @@ fn speed_budget_survives_unknown_and_late_double_arrow_vetoes_the_retry() {
         });
         assert!(runner.battle.speed_check.is_none());
     }
+}
+
+#[test]
+fn only_ordinary_dispatch_uses_compact_ocr_and_every_input_changes_the_epoch() {
+    let (mut firewall, calls) = guard(false);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let mut cv = crate::screen::SidecarClient::scripted(move |req| {
+        assert_eq!(req["cmd"], "ocr_region");
+        assert_eq!(
+            req["region"],
+            serde_json::json!(click_firewall::DIALOG_AREA)
+        );
+        let epoch = req.get("inputEpoch").and_then(|v| v.as_u64());
+        assert_eq!(req["compactDialog"] == true, epoch.is_some());
+        log.lock().unwrap().push(epoch);
+        Ok(serde_json::json!({"fragments": []}))
+    });
+    firewall.observe(Screen::Battle);
+    for intent in [
+        Intent::Ordinary,
+        Intent::Ordinary,
+        Intent::Spell,
+        Intent::Ordinary,
+    ] {
+        firewall
+            .dispatch(
+                &mut cv,
+                &AtomicBool::new(false),
+                Gesture::Tap(Point::new(0.5, 0.5)),
+                intent,
+            )
+            .unwrap();
+    }
+    assert_eq!(*seen.lock().unwrap(), [Some(0), Some(1), None, Some(3)]);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
 }

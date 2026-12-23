@@ -51,7 +51,9 @@ impl Runner {
 
     pub(super) fn run_with_terminal_status(mut self, emit: impl FnMut(&Self, &str, &str)) {
         let mut support_trace = SupportSearchTrace::default();
+        self.start_ocr_metrics();
         let result = self.run_loop(&mut support_trace);
+        self.report_ocr_metrics();
         self.finish_run(result, &mut support_trace, emit);
     }
 
@@ -202,6 +204,14 @@ impl Runner {
                 }
             };
 
+            match self.recheck_ap_prompt(screen)? {
+                GuardedPoll::Stop(message) => return Ok(message),
+                GuardedPoll::Reobserve => {
+                    self.clock.sleep(POLL_INTERVAL);
+                    continue;
+                }
+                GuardedPoll::Proceed => {}
+            }
             let effective_post_result = screens.previous(last_detected_screen);
             let screen =
                 screens.observe(screen, single_chapter, self.clock.now(), settlement_budget)?;
@@ -237,11 +247,34 @@ impl Runner {
             if screen == Screen::Battle {
                 support_dismissals = 0;
             }
+            if matches!(
+                screen,
+                Screen::TeamConfirm | Screen::Battle | Screen::Attack
+            ) {
+                self.battle.expect_direct_battle_after_support = false;
+            }
+            if !matches!(screen, Screen::Unknown | Screen::Battle) {
+                self.battle.raid_intro_skip_at = None;
+            }
             self.resolve_pending_ap_recovery(screen);
+
+            // A sent repeat or raid click may open a capacity warning over
+            // the previous page. Resolve it before any fallback can tap.
+            match self.input_step(|r| r.poll_inventory_check(screen), |guard| guard)? {
+                GuardedPoll::Proceed => {}
+                GuardedPoll::Stop(message) => return Ok(message),
+                GuardedPoll::Reobserve => {
+                    self.clock.sleep(ACTION_DELAY);
+                    continue;
+                }
+            }
 
             // Own the entire Unknown interval, including the wait after a single
             // submission. No popup, animation or network fallback may tap the map.
-            match self.poll_raid_return(&mut raid_return, screen)? {
+            match self.input_step(
+                |r| r.poll_raid_return(&mut raid_return, screen),
+                |guard| guard,
+            )? {
                 GuardedPoll::Proceed => {}
                 GuardedPoll::Stop(message) => return Ok(message),
                 GuardedPoll::Reobserve => {
@@ -258,7 +291,10 @@ impl Runner {
             if screen == Screen::Unknown && network_retry.cooling_down(self.clock.now()) {
                 // Even during cooldown an Unknown breaks consecutive
                 // TeamConfirm observations in the load gate.
-                if !self.handle_battle_load_screen(screen, &mut network_retry)? {
+                if self
+                    .handle_battle_load_screen(screen, &mut network_retry)?
+                    .is_none()
+                {
                     observe_unknown(&mut unknown_count, &mut unknown_since, self.clock.now());
                 } else if matches!(*self.state.lock_or_recover(), RunnerState::Error { .. }) {
                     return Ok(None);
@@ -326,7 +362,9 @@ impl Runner {
                 if paused || matches!(*self.state.lock_or_recover(), RunnerState::Error { .. }) {
                     return Ok(None);
                 }
-                self.battle.resume_after_team_verification(self.clock.now());
+                if self.touch.ap_rechecks == 0 {
+                    self.battle.resume_after_team_verification(self.clock.now());
+                }
                 unknown_count = 0;
                 battle_step!(
                     self,
@@ -354,7 +392,9 @@ impl Runner {
                         {
                             return Ok(None);
                         }
-                        self.battle.resume_after_team_verification(self.clock.now());
+                        if self.touch.ap_rechecks == 0 {
+                            self.battle.resume_after_team_verification(self.clock.now());
+                        }
                         unknown_count = 0;
                         story_dialogue_unknown_probes = 0;
                         battle_step!(
@@ -437,8 +477,10 @@ impl Runner {
                 return Ok(None);
             }
 
-            if self.handle_battle_load_screen(screen, &mut network_retry)? {
-                if matches!(*self.state.lock_or_recover(), RunnerState::Error { .. }) {
+            if let Some(delay) = self.handle_battle_load_screen(screen, &mut network_retry)? {
+                if self.is_cancelled()
+                    || matches!(*self.state.lock_or_recover(), RunnerState::Error { .. })
+                {
                     return Ok(None);
                 }
                 unknown_count = 0;
@@ -446,7 +488,7 @@ impl Runner {
                 battle_step!(
                     self,
                     "battle.poll_wait",
-                    support_trace.wait_for_poll(self.clock.as_ref(), POLL_INTERVAL)
+                    support_trace.wait_for_poll(self.clock.as_ref(), delay)
                 );
                 continue;
             }
@@ -494,6 +536,7 @@ impl Runner {
                             | Screen::RankUpQuest
                     ))
             {
+                self.battle_result_continue_accounted = false;
                 self.battle_result_continue_handled = false;
                 self.battle_result_continue_waiting_since = None;
             }
@@ -505,6 +548,7 @@ impl Runner {
                 self.battle_result_bond_handled = false;
             }
 
+            let mut raid_support_intro = false;
             match screen {
                 Screen::RankUpQuest => {
                     unknown_count = 0;
@@ -565,7 +609,7 @@ impl Runner {
                     #[cfg(dev)]
                     self.battle_trace
                         .begin(self.completed_mission_runs.saturating_add(1), "resumed");
-                    self.handle_battle()?;
+                    self.input_step(Self::handle_battle, |_| ())?;
                 }
                 Screen::Attack => match self.classify_post_result_rank_up_attack() {
                     PostResultAttackDecision::IgnoreAndProbeCompletion => {
@@ -613,7 +657,7 @@ impl Runner {
                                 ATTACK_SUBMISSION_STUCK_TIMEOUT,
                             ) {
                                 AttackSubmissionWaitGate::TimedOut => {
-                                    self.recover_stuck_attack_selection()?;
+                                    self.input_step(Self::recover_stuck_attack_selection, |_| ())?;
                                 }
                                 AttackSubmissionWaitGate::Waiting
                                 | AttackSubmissionWaitGate::NotWaiting => {
@@ -622,7 +666,7 @@ impl Runner {
                             }
                         } else {
                             self.transition_battle_flow(BattleFlowEvent::AttackScreenDetected);
-                            self.handle_attack()?;
+                            self.input_step(Self::handle_attack, |_| ())?;
                         }
                     }
                 },
@@ -630,19 +674,19 @@ impl Runner {
                     unknown_count = 0;
                     last_detected_screen = screen;
                     self.transition_battle_flow(BattleFlowEvent::BattleResultObserved);
-                    self.handle_battle_result_bond()?;
+                    self.input_step(Self::handle_battle_result_bond, |_| ())?;
                 }
                 Screen::BattleResultExp => {
                     unknown_count = 0;
                     last_detected_screen = screen;
                     self.transition_battle_flow(BattleFlowEvent::BattleResultObserved);
-                    self.handle_battle_result_exp()?;
+                    self.input_step(Self::handle_battle_result_exp, |_| ())?;
                 }
                 Screen::BattleResultLoot => {
                     unknown_count = 0;
                     last_detected_screen = screen;
                     self.transition_battle_flow(BattleFlowEvent::BattleResultObserved);
-                    self.handle_battle_result_loot()?;
+                    self.input_step(Self::handle_battle_result_loot, |_| ())?;
                 }
                 Screen::BattleResultFriendRequest => {
                     unknown_count = 0;
@@ -865,7 +909,7 @@ impl Runner {
                             );
                             continue;
                         }
-                        RankUpCompletionStep::HandledFallback => {
+                        RankUpCompletionStep::Reobserve | RankUpCompletionStep::HandledFallback => {
                             battle_step!(
                                 self,
                                 "battle.poll_wait",
@@ -902,6 +946,29 @@ impl Runner {
                         "Unknown",
                         &unknown_screen_wait_message(self.server, seconds, timeout),
                     );
+                    if screen == Screen::Unknown
+                        && unknown_count >= 2
+                        && self.support_selected
+                        && self.bound_cn_raid()
+                        && !network_retry.cooling_down(self.clock.now())
+                        && !self.battle.settlement_pending
+                        && self.inventory_check.is_none()
+                    {
+                        let grace_ms = if self.battle.expect_direct_battle_after_support {
+                            1500
+                        } else {
+                            2500
+                        };
+                        raid_support_intro = self.support_selected_at.is_some_and(|at| {
+                            self.clock.elapsed(at) >= Duration::from_millis(grace_ms)
+                        });
+                        if raid_support_intro {
+                            self.try_raid_intro_skip_tap(
+                                "Unknown",
+                                "柱子战连刷黑屏/过场跳过",
+                            )?;
+                        }
+                    }
                     if self.interlude.is_none()
                         && !self.rank_up_quest_active()
                         && !self.config.chapter_clear
@@ -925,12 +992,14 @@ impl Runner {
                 return Ok(None);
             }
 
-            let poll_delay =
-                if screen != Screen::Unknown || is_battle_result_screen(last_detected_screen) {
-                    ACTIVE_SCREEN_POLL_INTERVAL
-                } else {
-                    POLL_INTERVAL
-                };
+            let poll_delay = if raid_support_intro
+                || screen != Screen::Unknown
+                || is_battle_result_screen(last_detected_screen)
+            {
+                ACTIVE_SCREEN_POLL_INTERVAL
+            } else {
+                POLL_INTERVAL
+            };
             battle_step!(
                 self,
                 "battle.poll_wait",
@@ -994,6 +1063,714 @@ mod continue_tests {
             _: u32,
         ) -> Result<(), String> {
             unreachable!()
+        }
+    }
+
+    fn bind_test_raid(r: &mut Runner) {
+        r.set_bond_route(Some(
+            serde_json::from_value(json!({
+                "questId":701,"ap":40,"title":"测试","token":"bound","ember":false,
+                "serial":"sim","enteredAt":1,"activity":{"stormPods":0,"kind":"raid"}
+            }))
+            .unwrap(),
+        ));
+    }
+
+    // Run the production router with a virtual clock. Record only ordinary
+    // firewall checks during the intro, separate from network/support scans.
+    fn intro_replay(
+        entry: Screen,
+        raid: bool,
+        dialog: &'static str,
+    ) -> (Runner, Vec<(u32, u32)>, Vec<Duration>) {
+        let project =
+            crate::commands::projects::new_project("intro".into(), false, Default::default());
+        let mut config = RunConfig::from_project(&project);
+        config.max_mission_runs = Some(2);
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Starting, Some(2));
+        let mut r = Runner::cancel_on_detection(config, &run);
+        let taps = Taps::default();
+        r.touch = click_firewall::ClickFirewall::new(
+            Box::new(taps.clone()),
+            (1920, 1080),
+            Server::Cn,
+            &r.config,
+        );
+        if raid {
+            bind_test_raid(&mut r);
+        }
+        let clock = r.clock.clone();
+        let mut start = clock.now();
+        let mut setup = match entry {
+            TeamConfirm => {
+                r.transition_battle_flow(BattleFlowEvent::QuestStartTapped {
+                    source: BattleLoadSource::TeamConfirm,
+                    at: start,
+                });
+                vec![]
+            }
+            BattleResultContinue => vec![
+                BattleResultContinue,
+                BattleResultContinue,
+                SupportSelect,
+                SupportSelect,
+            ],
+            SupportSelect => vec![SupportSelect, SupportSelect],
+            Battle => vec![],
+            _ => unreachable!(),
+        }
+        .into_iter();
+        let checks = Arc::new(Mutex::new(Vec::new()));
+        let times = checks.clone();
+        let mut current = Unknown;
+        let mut frozen = false;
+        let mut team_rendered_at = None;
+        let cancel = run.cancel.clone();
+        let cv = SidecarClient::scripted_stream(move |req| match req["cmd"].as_str().unwrap() {
+            "detect" if frozen => Ok(json!({"screen":"Unknown"})),
+            "detect" => {
+                if let Some(at) = team_rendered_at {
+                    // The firewall's immediate recheck sees TeamConfirm. End
+                    // the replay only on the next main-loop poll.
+                    if clock.now() > at {
+                        cancel.store(true, Ordering::Release);
+                    }
+                    return Ok(json!({"screen":"TeamConfirm"}));
+                }
+                current = setup
+                    .next()
+                    .unwrap_or(if entry == Battle { Battle } else { Unknown });
+                if current == SupportSelect {
+                    start = clock.now();
+                } else if clock.elapsed(start) >= Duration::from_millis(3600) {
+                    cancel.store(true, Ordering::Release);
+                }
+                Ok(json!({"screen":current.to_string()}))
+            }
+            "read_quest_items" => Ok(json!({"frameId":1,
+                "teapot":{"state":"off","point":{"x":0.61,"y":0.65}},
+                "stormPod":{"state":"off","point":{"x":0.39,"y":0.65}}})),
+            "probe_battle_ready" => Ok(json!({"ok":true,"attackFound":true,"menuFound":false})),
+            "find_element_by_name" => Ok(json!({"found":false})),
+            "freeze_stream_frame" if req["requireNewer"] == true => {
+                Ok(json!({"ok":false,"streamAlive":true,"error":"no newer frame available yet"}))
+            }
+            "freeze_stream_frame" => {
+                frozen = true;
+                Ok(json!({"ok":true,"streamAlive":true,"frameId":1,"width":1920,"height":1080}))
+            }
+            "clear_frozen_frame" => {
+                frozen = false;
+                Ok(json!({"ok":true}))
+            }
+            "read_region_luma" => Ok(json!({"ok":true,"meanLuma":110})),
+            "ocr_region" if frozen && dialog == "network" => Ok(json!({"fragments":[
+                {"text":"网络连接失败","region":{"x":0.4,"y":0.3,"w":0.2,"h":0.04},"ocrConfidence":1.0},
+                {"text":"重试","region":{"x":0.6,"y":0.7,"w":0.1,"h":0.04},"ocrConfidence":1.0}
+            ]})),
+            "ocr_region" if req["compactDialog"] == true && matches!(current, Battle | Unknown) => {
+                times.lock_or_recover().push(clock.elapsed(start));
+                match dialog {
+                    "error" => return Ok(json!({"error":"OCR unavailable"})),
+                    "cancel" => cancel.store(true, Ordering::Release),
+                    "late-team" => team_rendered_at = Some(clock.now()),
+                    _ => {}
+                }
+                Ok(
+                    json!({"fragments":[{"text":dialog,"region":req["region"],"ocrConfidence":1.0}]}),
+                )
+            }
+            "ocr_region" => Ok(json!({"fragments":[]})),
+            "stop_stream" => Ok(json!({"ok":true})),
+            other => panic!("unexpected intro request {other}"),
+        });
+        r.io = io::RunnerIo::Scripted(Box::new(cv));
+        r.run_loop(&mut SupportSearchTrace::default()).unwrap();
+        let events = taps.0.lock_or_recover().clone();
+        let times = checks.lock_or_recover().clone();
+        (r, events, times)
+    }
+
+    #[test]
+    fn raid_intro_skips_loading_direct_repeat_and_banner_only_after_grace() {
+        for (entry, grace, setup) in [
+            (TeamConfirm, 1500, 0),
+            (BattleResultContinue, 1500, 2),
+            (SupportSelect, 2500, 1),
+            (Battle, 450, 0),
+        ] {
+            let (_, taps, checks) = intro_replay(entry, true, "");
+            let grace = Duration::from_millis(grace);
+            assert!(
+                (grace..grace + POLL_INTERVAL).contains(&checks[0]),
+                "{entry:?} {checks:?}"
+            );
+            assert!(checks.len() >= 2);
+            assert!(checks
+                .windows(2)
+                .all(|t| t[1] - t[0] == 3 * ACTIVE_SCREEN_POLL_INTERVAL));
+            assert_eq!(
+                taps[setup..],
+                vec![SKIP_ANIMATION_BUTTON.to_physical(1920, 1080); checks.len()]
+            );
+            let (_, taps, checks) = intro_replay(entry, false, "");
+            assert!(checks.is_empty() && taps.len() == setup, "{entry:?}");
+        }
+    }
+
+    #[test]
+    fn raid_intro_abandons_first_support_skip_if_team_confirm_renders_during_ocr() {
+        let (r, taps, checks) = intro_replay(SupportSelect, true, "late-team");
+        assert_eq!(checks.len(), 1);
+        assert!(checks[0] >= Duration::from_millis(2500));
+        assert_eq!(taps, [Point::new(0.50, 0.35).to_physical(1920, 1080)]);
+        assert!(r.battle.raid_intro_skip_at.is_none());
+        assert!(!matches!(
+            *r.state.lock_or_recover(),
+            RunnerState::Error { .. }
+        ));
+    }
+
+    #[test]
+    fn raid_intro_prioritizes_network_retry_and_suppresses_skips_during_cooldown() {
+        for (entry, setup) in [(TeamConfirm, 0), (BattleResultContinue, 2)] {
+            let (_, taps, checks) = intro_replay(entry, true, "network");
+            assert_eq!(
+                taps[setup..],
+                [Point::new(0.65, 0.72).to_physical(1920, 1080)]
+            );
+            assert!(checks.is_empty());
+        }
+    }
+
+    #[test]
+    fn raid_intro_start_retry_delays_skips_without_renewing_the_load_deadline() {
+        let project =
+            crate::commands::projects::new_project("load".into(), false, Default::default());
+        let mut config = RunConfig::from_project(&project);
+        config.unknown_screen_timeout_count = 1;
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let taps = Taps::default();
+        let cv = SidecarClient::scripted(|req| {
+            assert_eq!(req["cmd"], "ocr_region");
+            assert_eq!(req["compactDialog"], true);
+            Ok(json!({"fragments":[]}))
+        });
+        let mut r = Runner::offline(
+            config,
+            vec![],
+            &run,
+            Arc::new(clock::VirtualClock::default()),
+            Box::new(cv),
+            Box::new(taps.clone()),
+        );
+        bind_test_raid(&mut r);
+        r.touch.observe(Unknown);
+        let mut retry = battle::NetworkRetry::default();
+        let start = r.clock.now();
+        for delay in [0, 3500] {
+            r.clock.sleep(Duration::from_millis(delay));
+            r.transition_battle_flow(BattleFlowEvent::QuestStartTapped {
+                source: BattleLoadSource::TeamConfirm,
+                at: r.clock.now(),
+            });
+        }
+        r.clock.sleep(Duration::from_millis(1499));
+        assert_eq!(
+            r.handle_battle_load_screen(Unknown, &mut retry).unwrap(),
+            Some(POLL_INTERVAL)
+        );
+        assert!(taps.0.lock_or_recover().is_empty());
+        r.clock.sleep(Duration::from_millis(1));
+        while r.clock.elapsed(start) < Duration::from_secs(90) {
+            assert_eq!(
+                r.handle_battle_load_screen(Unknown, &mut retry).unwrap(),
+                Some(ACTIVE_SCREEN_POLL_INTERVAL)
+            );
+            r.clock.sleep(ACTIVE_SCREEN_POLL_INTERVAL);
+        }
+        let n = taps.0.lock_or_recover().len();
+        assert!(n > 1);
+        r.handle_battle_load_screen(Unknown, &mut retry).unwrap();
+        assert!(
+            matches!(&*r.state.lock_or_recover(), RunnerState::Error { message } if message.contains("等待进入战斗超时"))
+        );
+        assert_eq!(taps.0.lock_or_recover().len(), n);
+    }
+
+    #[test]
+    fn raid_intro_defers_ocr_misses_but_stops_on_unauthorized_ap_revive_or_cancellation() {
+        for dialog in ["行动力回复", "error", "cancel", "消耗圣晶石续关", "战败"] {
+            let (r, taps, checks) = intro_replay(TeamConfirm, true, dialog);
+            assert!(taps.is_empty(), "{dialog}");
+            let fatal = matches!(dialog, "行动力回复" | "消耗圣晶石续关" | "战败");
+            assert_eq!(
+                matches!(*r.state.lock_or_recover(), RunnerState::Error { .. }),
+                fatal
+            );
+            assert_eq!(checks.len() == 1, fatal || dialog == "cancel");
+        }
+        let (r, taps, _) = intro_replay(Battle, true, "行动力回复");
+        assert!(taps.is_empty() && matches!(*r.state.lock_or_recover(), RunnerState::Error { .. }));
+    }
+
+    #[test]
+    fn settled_continue_cannot_start_ap_recovery_without_another_run() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Stop {
+            RepeatDisabled,
+            Capped,
+            Requested,
+            AfterVeto,
+            DuringListRead,
+        }
+        for stop in [
+            Stop::RepeatDisabled,
+            Stop::Capped,
+            Stop::Requested,
+            Stop::AfterVeto,
+            Stop::DuringListRead,
+        ] {
+            let project =
+                crate::commands::projects::new_project("AP".into(), false, Default::default());
+            let mut config = RunConfig::from_project(&project);
+            config.ap_recovery_items = vec![Gold];
+            config.repeat_mission = stop != Stop::RepeatDisabled;
+            config.max_mission_runs = match stop {
+                Stop::RepeatDisabled => None,
+                Stop::Capped => Some(1),
+                _ => Some(2),
+            };
+            let run = BattleRunHandle::new(
+                uuid::Uuid::nil(),
+                RunnerState::Starting,
+                config.max_mission_runs,
+            );
+            let mut r = Runner::cancel_on_detection(config, &run);
+            let taps = Taps::default();
+            r.touch = click_firewall::ClickFirewall::new(
+                Box::new(taps.clone()),
+                (1920, 1080),
+                Server::Cn,
+                &r.config,
+            );
+            let flag = run.stop_after_current.clone();
+            flag.store(stop == Stop::Requested, Ordering::Release);
+            let progress = run.progress.clone();
+            let mut vetoed = false;
+            let cv = SidecarClient::scripted_stream(move |req| {
+                match req["cmd"].as_str().unwrap() {
+                    "detect" if !vetoed => Ok(json!({"screen":"BattleResultContinue"})),
+                    "read_quest_items" => Ok(json!({"frameId":1,
+                    "teapot":{"state":"off","point":{"x":0.61,"y":0.65}},
+                    "stormPod":{"state":"off","point":{"x":0.39,"y":0.65}}})),
+                    "ocr_region" => {
+                        assert!(!vetoed, "{stop:?}: unexpected recovery input");
+                        assert_eq!(progress.lock_or_recover().completed_runs, 1);
+                        vetoed = true;
+                        Ok(
+                            json!({"fragments":[{"text":"行动力回复","region":req["region"],"ocrConfidence":0.99}]}),
+                        )
+                    }
+                    "detect" => {
+                        assert!(
+                            matches!(stop, Stop::AfterVeto | Stop::DuringListRead),
+                            "{stop:?}: no repeat due at the veto"
+                        );
+                        if stop == Stop::AfterVeto {
+                            flag.store(true, Ordering::Release);
+                        }
+                        Ok(json!({"screen":"APRecovery"}))
+                    }
+                    "find_element" if stop == Stop::DuringListRead => {
+                        flag.store(true, Ordering::Release);
+                        Ok(json!({"found":true,"x":0.3,"y":0.4}))
+                    }
+                    "stop_stream" => Ok(json!({"ok":true})),
+                    cmd => panic!("{stop:?}: unexpected {cmd}"),
+                }
+            });
+            r.io = io::RunnerIo::Scripted(Box::new(cv));
+            r.run_loop(&mut SupportSearchTrace::default()).unwrap();
+            assert_eq!(
+                *run.state.lock_or_recover(),
+                RunnerState::Finished,
+                "{stop:?}"
+            );
+            assert!(taps.0.lock_or_recover().is_empty(), "{stop:?}");
+            assert_eq!(r.completed_mission_runs, 1);
+            assert!(!r.battle_result_continue_handled);
+            assert_eq!(r.touch.ap_rechecks, 0);
+            assert_eq!(r.ap_recovery_usage.gold, 0);
+            assert!(r.pending_ap_recovery_item.is_none());
+        }
+    }
+
+    #[test]
+    fn rank_up_departure_is_bounded_when_ap_closes_back_to_the_list() {
+        for (show_ap, reach_support) in [(true, false), (false, false), (true, true)] {
+            let project = crate::commands::projects::new_project(
+                "强化任务".into(),
+                false,
+                Default::default(),
+            );
+            let mut config = RunConfig::from_project(&project);
+            config.rank_up_quest = Some(RankUpQuestWorkflowConfig::all());
+            config.ap_recovery_items = vec![Gold];
+            let budget = unknown_screen_budget(config.unknown_screen_timeout_count, false, false);
+            let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Starting, None);
+            let mut r = Runner::cancel_on_detection(config, &run);
+            let taps = Taps::default();
+            r.touch = click_firewall::ClickFirewall::new(
+                Box::new(taps.clone()),
+                (1920, 1080),
+                Server::Cn,
+                &r.config,
+            );
+            let log = taps.clone();
+            let clock = r.clock.clone();
+            let cancel = run.cancel.clone();
+            let mut reads = 0;
+            let mut list_reads = 0;
+            let mut returned = None;
+            let mut at_support = false;
+            let cv =
+                SidecarClient::scripted_stream(move |req| match req["cmd"].as_str().unwrap() {
+                    "detect" => {
+                        reads += 1;
+                        let screen = if reads <= 2 {
+                            RankUpQuest
+                        } else if reads == 3 && show_ap {
+                            APRecovery
+                        } else {
+                            assert_eq!(log.0.lock_or_recover().len(), 1);
+                            let since = *returned.get_or_insert(clock.now());
+                            let elapsed = clock.elapsed(since);
+                            assert!(
+                                elapsed < budget + Duration::from_secs(2),
+                                "stuck waiting for support"
+                            );
+                            if reach_support && elapsed >= budget / 2 {
+                                if at_support {
+                                    cancel.store(true, Ordering::Release);
+                                }
+                                at_support = true;
+                                SupportSelect
+                            } else {
+                                RankUpQuest
+                            }
+                        };
+                        Ok(json!({"screen":screen.to_string()}))
+                    }
+                    "find_element_by_name" => Ok(json!({"found":true})),
+                    "find_rank_up_quest_rows" => {
+                        list_reads += 1;
+                        assert!(
+                            list_reads <= 2,
+                            "must not reselect the quest after departure"
+                        );
+                        Ok(json!({"rows":[{
+                            "candidateId":"one","region":{"x":0.4,"y":0.3,"w":0.5,"h":0.2},
+                            "costAnchor":{"x":0.4,"y":0.3,"w":0.1,"h":0.1,"score":0.99},
+                            "signatureRegions":[],"actionable":true,"anchorScore":0.99,
+                            "meanLuma":180.0,"meanSaturation":120.0,"meanValue":200.0
+                        }]}))
+                    }
+                    "ocr_region" => Ok(json!({"fragments":[]})),
+                    // The AP popup disappears while the runner waits for its labels.
+                    "find_element" if show_ap => Ok(json!({"found":false})),
+                    "stop_stream" => Ok(json!({"ok":true})),
+                    cmd => panic!("unexpected {cmd}"),
+                });
+            r.io = io::RunnerIo::Scripted(Box::new(cv));
+            let start = r.clock.now();
+            r.run_loop(&mut SupportSearchTrace::default()).unwrap();
+            assert_eq!(
+                *taps.0.lock_or_recover(),
+                vec![Point::new(0.69, 0.4).to_physical(1920, 1080)]
+            );
+            assert_eq!(r.ap_recovery_usage.gold, 0);
+            assert_eq!(r.completed_mission_runs, 0);
+            if reach_support {
+                assert_eq!(
+                    r.rank_up_quest.as_ref().unwrap().phase,
+                    RankUpQuestPhase::InQuest
+                );
+                assert_eq!(*run.state.lock_or_recover(), RunnerState::Running);
+            } else {
+                assert!(r.clock.elapsed(start) >= budget);
+                assert!(
+                    matches!(&*run.state.lock_or_recover(), RunnerState::Error { message }
+                    if message.contains("强化任务") && message.contains("助战") && message.contains("核对"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_item_label_cannot_authorize_a_tap_after_leaving_ap() {
+        let project =
+            crate::commands::projects::new_project("AP".into(), false, Default::default());
+        let mut config = RunConfig::from_project(&project);
+        config.ap_recovery_items = vec![Gold];
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let mut r = Runner::cancel_on_detection(config, &run);
+        let taps = Taps::default();
+        r.touch = click_firewall::ClickFirewall::new(
+            Box::new(taps.clone()),
+            (1920, 1080),
+            Server::Cn,
+            &r.config,
+        );
+        r.touch.observe(APRecovery);
+        let mut probes = 0;
+        let cv = SidecarClient::scripted_stream(move |req| match req["cmd"].as_str().unwrap() {
+            "find_element" => {
+                probes += 1;
+                assert!(probes <= 3, "must not search for an item on the next page");
+                Ok(json!({"found":probes == 3,"x":0.3,"y":0.4}))
+            }
+            "detect" => {
+                assert_eq!(probes, 3);
+                Ok(json!({"screen":"TeamConfirm"}))
+            }
+            "stop_stream" => Ok(json!({"ok":true})),
+            cmd => panic!("unexpected {cmd}"),
+        });
+        r.io = io::RunnerIo::Scripted(Box::new(cv));
+        r.handle_ap_recovery().unwrap();
+        assert!(taps.0.lock_or_recover().is_empty());
+        assert_eq!(*r.state.lock_or_recover(), RunnerState::Running);
+        assert_eq!(r.ap_recovery_usage.gold, 0);
+    }
+
+    #[test]
+    fn persistent_ap_veto_or_hidden_list_stops_without_any_input() {
+        for screen in [Battle, APRecovery] {
+            let project =
+                crate::commands::projects::new_project("AP".into(), false, Default::default());
+            let mut config = RunConfig::from_project(&project);
+            config.ap_recovery_items = vec![Gold];
+            let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Starting, Some(1));
+            let mut r = Runner::cancel_on_detection(config, &run);
+            let taps = Taps::default();
+            r.touch = click_firewall::ClickFirewall::new(
+                Box::new(taps.clone()),
+                (1920, 1080),
+                Server::Cn,
+                &r.config,
+            );
+            if screen == Battle {
+                r.transition_battle_flow(BattleFlowEvent::AttackScreenDetected);
+                r.transition_battle_flow(BattleFlowEvent::AttackCardsSubmitted {
+                    at: r.clock.now(),
+                });
+                r.clock.sleep(Duration::from_secs(1));
+            }
+            let mut detections = 0;
+            let cv = SidecarClient::scripted_stream(move |req| {
+                match req["cmd"].as_str().unwrap() {
+                    "detect" => {
+                        detections += 1;
+                        assert!(detections <= 10, "did not stop on {screen:?}");
+                        Ok(json!({"screen":screen.to_string()}))
+                    }
+                    "find_element" | "find_element_by_name" => Ok(json!({"found":false})),
+                    "ocr_region" => Ok(
+                        json!({"fragments":[{"text":"行动力回复","region":req["region"],"ocrConfidence":0.99}]}),
+                    ),
+                    "stop_stream" => Ok(json!({"ok":true})),
+                    cmd => panic!("unexpected {cmd} on {screen:?}"),
+                }
+            });
+            r.io = io::RunnerIo::Scripted(Box::new(cv));
+            r.run_loop(&mut SupportSearchTrace::default()).unwrap();
+            let reason = if screen == Battle {
+                "无法确认回复页面"
+            } else {
+                "回复列表"
+            };
+            assert!(
+                matches!(&*r.state.lock_or_recover(), RunnerState::Error { message } if message.contains(reason))
+            );
+            assert!(taps.0.lock_or_recover().is_empty());
+            assert_eq!(r.ap_recovery_usage.gold, 0);
+        }
+    }
+
+    #[test]
+    fn ap_race_discards_ordinary_input_then_refills_once_and_resumes_farming() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Race {
+            Repeat,
+            DirectSetup,
+            ItemCheck,
+            Start,
+            RaidIntro,
+            Animation,
+            Speed,
+        }
+        for race in [
+            Race::Repeat,
+            Race::DirectSetup,
+            Race::ItemCheck,
+            Race::Start,
+            Race::RaidIntro,
+            Race::Animation,
+            Race::Speed,
+        ] {
+            let project =
+                crate::commands::projects::new_project("AP".into(), false, Default::default());
+            let mut config = RunConfig::from_project(&project);
+            config.ap_recovery_items = vec![Gold];
+            config.repeat_mission = true;
+            config.max_mission_runs = Some(2);
+            let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Starting, Some(2));
+            let mut r = Runner::cancel_on_detection(config, &run);
+            let taps = Taps::default();
+            r.touch = click_firewall::ClickFirewall::new(
+                Box::new(taps.clone()),
+                (1920, 1080),
+                Server::Cn,
+                &r.config,
+            );
+            let base = match race {
+                Race::Repeat | Race::DirectSetup | Race::ItemCheck => {
+                    r.team_changed = true;
+                    BattleResultContinue
+                }
+                Race::Start => TeamConfirm,
+                Race::Speed => Attack,
+                Race::RaidIntro => {
+                    bind_test_raid(&mut r);
+                    Battle
+                }
+                Race::Animation => {
+                    r.transition_battle_flow(BattleFlowEvent::AttackScreenDetected);
+                    r.transition_battle_flow(BattleFlowEvent::AttackCardsSubmitted {
+                        at: r.clock.now(),
+                    });
+                    r.clock.sleep(Duration::from_secs(1));
+                    Battle
+                }
+            };
+            let returns_to_continue = base == BattleResultContinue && race != Race::DirectSetup;
+            let log = taps.clone();
+            let cancel = run.cancel.clone();
+            let mut frozen = false;
+            let mut interrupted = false;
+            let mut checks = 0;
+            let mut reads = 0;
+            let mut screen = base;
+            let cv = SidecarClient::scripted_stream(move |req| {
+                match req["cmd"].as_str().unwrap() {
+                    "detect" => {
+                        reads += 1;
+                        assert!(reads < 24, "{race:?}: stalled on {screen:?}");
+                        let count = log.0.lock_or_recover().len();
+                        if race == Race::ItemCheck && reads == 2 {
+                            interrupted = true;
+                        }
+                        if interrupted {
+                            screen = match count {
+                                0 | 1 => APRecovery,
+                                2 if returns_to_continue => BattleResultContinue,
+                                _ => SupportSelect,
+                            };
+                            if count == 3 + usize::from(returns_to_continue) {
+                                cancel.store(true, Ordering::Release);
+                            }
+                        }
+                        Ok(json!({"screen":screen.to_string()}))
+                    }
+                    "get_frame" => Ok(
+                        json!({"ok":true,"streamAlive":true,"written":true,"width":1920,"height":1080}),
+                    ),
+                    "read_quest_items" => Ok(json!({"frameId":reads,
+                    "teapot":{"state":"off","point":{"x":0.61,"y":0.65}},
+                    "stormPod":{"state":"off","point":{"x":0.39,"y":0.65}}})),
+                    "find_element_by_name" => {
+                        Ok(json!({"found":req["element"] == ATTACK_SCREEN_SPEED_1_ELEMENT}))
+                    }
+                    "probe_battle_ready" => {
+                        Ok(json!({"ok":true,"attackFound":true,"menuFound":false}))
+                    }
+                    "find_element" if screen == APRecovery => {
+                        Ok(json!({"found":true,"x":0.3,"y":0.4}))
+                    }
+                    "freeze_stream_frame" => {
+                        frozen = true;
+                        Ok(
+                            json!({"ok":true,"streamAlive":true,"frameId":10,"width":1920,"height":1080}),
+                        )
+                    }
+                    "clear_frozen_frame" => {
+                        frozen = false;
+                        Ok(json!({"ok":true}))
+                    }
+                    "ocr_region" => {
+                        let text = if !interrupted {
+                            assert_eq!(req["compactDialog"], true);
+                            assert_eq!(screen, base);
+                            assert!(log.0.lock_or_recover().is_empty());
+                            interrupted = true;
+                            "行动力回复"
+                        } else if screen == APRecovery && frozen {
+                            "圣晶石 1,400个持有 消耗1个黄金果实 回复行动力100% 是否执行？取消 決定"
+                        } else if screen == APRecovery {
+                            assert!(
+                                log.0.lock_or_recover().is_empty(),
+                                "ordinary tap leaked on {race:?}"
+                            );
+                            "行动力回复"
+                        } else {
+                            assert_eq!(
+                                checks, 2,
+                                "{race:?}: resumed before both confirmation checks"
+                            );
+                            ""
+                        };
+                        Ok(
+                            json!({"fragments":[{"text":text,"region":req["region"],"ocrConfidence":0.99}]}),
+                        )
+                    }
+                    "read_region_luma" => Ok(json!({"ok":true,"meanLuma":110})),
+                    "verify_confirmation" => {
+                        assert_eq!(req["screen"], "APRecovery");
+                        assert!(req["apSliderTemplate"].is_null());
+                        checks += 1;
+                        Ok(json!({"ok":true,"frameId":req["afterFrameId"].as_u64().unwrap()+1}))
+                    }
+                    "stop_stream" => Ok(json!({"ok":true})),
+                    cmd => panic!("{race:?}: unexpected {cmd} on {screen:?}"),
+                }
+            });
+            r.io = io::RunnerIo::Scripted(Box::new(cv));
+            r.run_loop(&mut SupportSearchTrace::default()).unwrap();
+            let mut expected = vec![Point::new(0.3, 0.4), AP_RECOVERY_CONFIRM_UPPER];
+            assert!(!r.team_changed);
+            if returns_to_continue {
+                expected.push(BATTLE_RESULT_CONTINUE_REPEAT);
+            }
+            expected.push(Point::new(0.50, 0.35));
+            assert_eq!(
+                *taps.0.lock_or_recover(),
+                expected
+                    .into_iter()
+                    .map(|p| p.to_physical(1920, 1080))
+                    .collect::<Vec<_>>(),
+                "{race:?}"
+            );
+            assert_eq!(
+                r.completed_mission_runs,
+                u32::from(base == BattleResultContinue)
+            );
+            assert_eq!(
+                (r.ap_recovery_usage.gold, r.ap_recovery_usage.rainbow),
+                (1, 0)
+            );
+            assert_eq!(r.touch.ap_rechecks, 0);
+            assert_eq!(*r.state.lock_or_recover(), RunnerState::Running);
         }
     }
 
@@ -1314,5 +2091,269 @@ mod interlude_settlement_budget_tests {
         ));
         assert_eq!(unknown_count, 0);
         assert_eq!(unknown_since, None);
+    }
+}
+
+#[cfg(test)]
+mod continuous_hold_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[derive(Clone, Default)]
+    struct Log {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        fail_next_up: Arc<AtomicBool>,
+    }
+
+    impl Log {
+        fn push(&self, event: &'static str) {
+            self.events.lock_or_recover().push(event);
+        }
+        fn events(&self) -> Vec<&'static str> {
+            self.events.lock_or_recover().clone()
+        }
+    }
+
+    impl TouchBackend for Log {
+        fn name(&self) -> &'static str {
+            "continuous test"
+        }
+        fn supports_continuous_hold(&self) -> bool {
+            true
+        }
+        fn hold_start(&mut self, x: u32, y: u32, max_ms: u32) -> Result<(), String> {
+            assert_eq!((x, y), SKIP_ANIMATION_BUTTON.to_physical(1920, 1080));
+            assert_eq!(max_ms, 3500);
+            self.push("down");
+            Ok(())
+        }
+        fn hold_end(&mut self) -> Result<(), String> {
+            self.push("up");
+            if self.fail_next_up.swap(false, Ordering::AcqRel) {
+                return Err("test UP failed".into());
+            }
+            Ok(())
+        }
+        fn tap(&mut self, _: u32, _: u32) -> Result<(), String> {
+            self.push("tap");
+            Ok(())
+        }
+        fn swipe(&mut self, _: (u32, u32), _: (u32, u32), _: u32) -> Result<(), String> {
+            unreachable!()
+        }
+        fn swipe_with_settle(
+            &mut self,
+            _: (u32, u32),
+            _: (u32, u32),
+            _: u32,
+            _: u32,
+        ) -> Result<(), String> {
+            panic!("continuous contact must not use 420ms bursts")
+        }
+    }
+
+    fn simulation(probes: Vec<&'static str>, dialogs: Vec<&'static str>) -> (Runner, Log) {
+        let project =
+            crate::commands::projects::new_project("hold".into(), false, Default::default());
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let cancel = run.cancel.clone();
+        let log = Log::default();
+        let checks = log.clone();
+        let mut probes = probes.into_iter();
+        let mut dialogs = dialogs.into_iter();
+        let mut spell_open = true;
+        let mut late_target = false;
+        let cv = SidecarClient::scripted(move |req| match req["cmd"].as_str().unwrap() {
+            "ocr_region" if req["compactDialog"] == true => {
+                checks.push("ocr");
+                let text = dialogs.next().unwrap_or("");
+                Ok(json!({"fragments":[{"text":text,"region":req["region"],"ocrConfidence":1.0}]}))
+            }
+            "ocr_region" => Ok(json!({"fragments":[]})),
+            "find_element_by_name" => {
+                let found = match req["element"].as_str().unwrap() {
+                    COMMAND_SPELL_CLOSE_BUTTON_ELEMENT => std::mem::take(&mut spell_open),
+                    SKILL_TARGET_CLOSE_BUTTON_ELEMENT => std::mem::take(&mut late_target),
+                    ATTACK_BUTTON_ELEMENT | ORDER_CHANGE_CLOSE_BUTTON_ELEMENT => false,
+                    other => panic!("unexpected element {other}"),
+                };
+                Ok(json!({"found":found,"x":0.5,"y":0.7}))
+            }
+            "probe_battle_ready" => {
+                let step = probes.next().unwrap_or("hidden");
+                match step {
+                    "cancel" => cancel.store(true, Ordering::Release),
+                    "miss" => return Ok(json!({"error":"transient CV failure"})),
+                    "fatal" => {
+                        return Ok(json!({"errorCode":"template_load_failed",
+                        "error":"bad template","templateKey":"attack","templatePath":"attack.png"}))
+                    }
+                    "late-target" => late_target = true,
+                    _ => {}
+                }
+                Ok(
+                    json!({"ok":true,"attackFound":matches!(step, "ready" | "partial"),
+                    "menuFound":step == "ready"}),
+                )
+            }
+            cmd => panic!("unexpected hold request {cmd}"),
+        });
+        let mut r = Runner::offline(
+            RunConfig::from_project(&project),
+            vec![],
+            &run,
+            Arc::new(clock::VirtualClock::default()),
+            Box::new(cv),
+            Box::new(log.clone()),
+        );
+        r.touch.observe(Screen::Battle);
+        (r, log)
+    }
+
+    #[test]
+    fn confirmed_skill_inherits_one_guarded_hold_until_both_controls_return() {
+        let (mut r, log) = simulation(vec!["hidden", "partial", "hidden", "ready"], vec![]);
+        let start = r.clock.now();
+        assert!(r.skip_after_confirmed_skill());
+        assert!(r.touch.is_holding());
+        assert_eq!(
+            r.wait_for_skill_animation_finish("Battle", SKILL_WAIT_TIMEOUT)
+                .unwrap(),
+            SkillWait::Ready
+        );
+        assert_eq!(r.clock.elapsed(start), Duration::from_millis(180));
+        assert_eq!(log.events(), ["ocr", "down", "up"]);
+        assert!(!r.touch.is_holding());
+    }
+
+    #[test]
+    fn long_skill_rechecks_hud_and_firewall_before_renewal() {
+        for danger in ["", "消耗圣晶石续关"] {
+            let mut probes = vec!["hidden"; 44];
+            probes.push("ready");
+            let (mut r, log) = simulation(probes, vec!["", danger]);
+            let start = r.clock.now();
+            let _ = r
+                .wait_for_skill_animation_finish("Battle", SKILL_WAIT_TIMEOUT)
+                .unwrap();
+            if danger.is_empty() {
+                assert_eq!(log.events(), ["ocr", "down", "up", "ocr", "down", "up"]);
+                assert_eq!(r.clock.elapsed(start), Duration::from_millis(2560));
+            } else {
+                assert_eq!(log.events(), ["ocr", "down", "up", "ocr"]);
+                assert_eq!(r.clock.elapsed(start), Duration::from_millis(2500));
+                assert!(matches!(
+                    *r.state.lock_or_recover(),
+                    RunnerState::Error { .. }
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn skill_hold_releases_on_cancel_timeout_and_cv_errors() {
+        for step in ["cancel", "hidden", "miss", "fatal"] {
+            let (mut r, log) = simulation(vec![step, "hidden", "ready"], vec![]);
+            assert!(r.skip_after_confirmed_skill());
+            let timeout = if step == "hidden" {
+                Duration::ZERO
+            } else {
+                SKILL_WAIT_TIMEOUT
+            };
+            let outcome = r.wait_for_skill_animation_finish("Battle", timeout);
+            match step {
+                "cancel" => assert_eq!(outcome.unwrap(), SkillWait::Cancelled),
+                "hidden" => assert_eq!(outcome.unwrap(), SkillWait::TimedOut),
+                "miss" => assert_eq!(outcome.unwrap(), SkillWait::Ready),
+                _ => assert!(outcome.is_err()),
+            }
+            let mut expected = vec!["ocr", "down", "up"];
+            if step == "miss" {
+                expected.extend(["ocr", "down", "up"]);
+            }
+            assert_eq!(log.events(), expected, "{step}");
+            assert!(!r.touch.is_holding());
+        }
+    }
+
+    #[test]
+    fn skill_and_story_waits_preserve_cv_errors_and_report_failed_release() {
+        use crate::{automation_error::AutomationError, screen::CvError};
+        for story in [false, true] {
+            for step in ["ready", "fatal"] {
+                let (mut r, log) = simulation(vec!["hidden", step], vec![]);
+                log.fail_next_up.store(true, Ordering::Release);
+                let err = if story {
+                    r.config.story_clear = true;
+                    r.auto_cast_story_support_only_skills().unwrap_err()
+                } else {
+                    r.wait_for_skill_animation_finish("Battle", SKILL_WAIT_TIMEOUT)
+                        .unwrap_err()
+                };
+                if step == "fatal" {
+                    assert!(matches!(
+                        err,
+                        AutomationError::Cv(CvError::TemplateLoad { .. })
+                    ));
+                } else {
+                    assert_eq!(err.to_string(), "test UP failed");
+                }
+                assert!(r.touch.is_holding());
+                drop(r);
+                assert!(log.events().ends_with(&["down", "up", "up"]));
+            }
+        }
+    }
+
+    #[test]
+    fn skill_hold_firewall_veto_next_gesture_and_drop_are_safe() {
+        for text in ["行动力回复", "使用令咒", "消耗圣晶石续关", "战败"] {
+            let (mut r, log) = simulation(vec![], vec![text]);
+            assert!(!r.skip_after_confirmed_skill(), "{text}");
+            assert_eq!(log.events(), ["ocr"]);
+        }
+        let (mut r, log) = simulation(vec![], vec![]);
+        assert!(r.skip_after_confirmed_skill());
+        assert!(r.tap_at("Battle", ATTACK_BUTTON));
+        assert!(r.skip_after_confirmed_skill());
+        r.cancel.store(true, Ordering::Release);
+        drop(r);
+        assert_eq!(
+            log.events(),
+            ["ocr", "down", "ocr", "up", "tap", "ocr", "down", "up"]
+        );
+    }
+
+    #[test]
+    fn command_spell_holds_after_the_target_dialog_closes() {
+        let (mut r, log) = simulation(vec!["hidden", "ready"], vec![]);
+        let turn = serde_json::from_value(json!({"id":"test","preparationActions":[
+            {"id":"spell","type":"commandSpell","spell":"restore","target":"servant_1"}
+        ]}))
+        .unwrap();
+        assert!(r.execute_turn_skills(&turn).unwrap());
+        assert_eq!(
+            log.events(),
+            ["tap", "tap", "tap", "tap", "ocr", "down", "up"]
+        );
+    }
+
+    #[test]
+    fn story_servant_and_master_holds_release_before_late_target_and_completion() {
+        let mut probes = vec!["hidden", "late-target", "ready"];
+        for _ in 0..10 {
+            probes.extend(["hidden", "ready"]);
+        }
+        let (mut r, log) = simulation(probes, vec![]);
+        r.config.story_clear = true;
+        r.auto_cast_story_support_only_skills().unwrap();
+        let events = log.events();
+        assert_eq!(
+            &events[..7],
+            ["ocr", "tap", "ocr", "down", "up", "ocr", "tap"]
+        );
+        assert_eq!(events.iter().filter(|&&e| e == "down").count(), 11);
+        assert_eq!(events.iter().filter(|&&e| e == "up").count(), 11);
+        assert_eq!(events.last(), Some(&"up"));
     }
 }

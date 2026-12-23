@@ -10,6 +10,9 @@ mod support_unavailable;
 pub(super) use network_retry::NetworkRetryAction;
 
 pub(super) const STALE_RECOVERY_LIST: &str = "AP 回复列表已变化或无法确认，重新观察画面";
+// Only an ordinary input veto can hand control back to AP recognition.
+// Never classify a failed spend, spell, transport or OCR by substring.
+pub(super) const AP_VETO: &str = "检测到 AP 回复弹窗，已阻止误触";
 
 pub(super) const DIALOG_AREA: NormRect = NormRect {
     x: 0.12,
@@ -20,20 +23,8 @@ pub(super) const DIALOG_AREA: NormRect = NormRect {
 
 pub(super) enum Gesture {
     Tap(Point),
+    HoldStart(Point, u32),
     Swipe(Point, Point, u32, Option<u32>),
-}
-
-impl Gesture {
-    // Dialog choice rows, target row and confirmation controls, including
-    // a margin for device rounding and touch jitter. A drag can cross a
-    // button even when its endpoints are outside the dialog.
-    fn intersects_dialog(&self) -> bool {
-        let (a, b) = match *self {
-            Self::Tap(p) => (p, p),
-            Self::Swipe(a, b, ..) => (a, b),
-        };
-        a.x.max(b.x) >= 0.18 && a.x.min(b.x) <= 0.86 && a.y.max(b.y) >= 0.14 && a.y.min(b.y) <= 0.88
-    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -46,7 +37,9 @@ pub(super) enum Intent {
 
 pub(super) struct ClickFirewall {
     backend: Box<dyn TouchBackend>,
+    holding: bool,
     last_screen: Option<Screen>,
+    pub(super) ap_rechecks: u8,
     size: (u32, u32),
     protected: bool,
     allow_story_apple_recovery: bool,
@@ -140,8 +133,10 @@ impl ClickFirewall {
             && !config.scheduler_zero_spend;
         Self {
             backend,
+            holding: false,
             allow_story_apple_recovery,
             last_screen: None,
+            ap_rechecks: 0,
             size,
             protected: config.scheduler_zero_spend || config.chapter_clear || config.story_clear,
             recovery_items: if allow_story_apple_recovery {
@@ -165,6 +160,24 @@ impl ClickFirewall {
         self.backend.timing()
     }
 
+    pub(super) fn supports_continuous_hold(&self) -> bool {
+        self.backend.supports_continuous_hold()
+    }
+
+    pub(super) fn is_holding(&self) -> bool {
+        self.holding
+    }
+
+    // UP must get through even if cancellation arrived during a CV read.
+    // Keep the contact pending on failure so cleanup can retry an aligned UP.
+    pub(super) fn release_hold(&mut self) -> Result<(), String> {
+        if self.holding {
+            self.backend.hold_end()?;
+            self.holding = false;
+        }
+        Ok(())
+    }
+
     pub(super) fn name(&self) -> &'static str {
         self.backend.name()
     }
@@ -183,6 +196,9 @@ impl ClickFirewall {
         gesture: &Gesture,
         snapshot: Option<&[OcrFragment]>,
     ) -> Result<Option<RecoverySpend>, String> {
+        if self.ap_rechecks != 0 {
+            return Err(AP_VETO.into());
+        }
         let story_recovery = self.allow_story_apple_recovery
             && matches!(intent, Intent::Recovery(_) | Intent::ConfirmRecovery(..));
         if self.protected && intent != Intent::Ordinary && !story_recovery {
@@ -232,18 +248,11 @@ impl ClickFirewall {
             _ => false,
         };
         if !recovery && self.last_screen == Some(Screen::APRecovery) {
-            return Err("检测到 AP 回复弹窗，已阻止非回复操作".into());
+            return Err(AP_VETO.into());
         }
-        // Scrcpy encodes the skill speedup above the dialog as a stationary
-        // swipe. Both the first press and each retry need a live check.
-        let tap_or_hold = matches!(gesture, Gesture::Tap(_))
-            || matches!(gesture, Gesture::Swipe(from, to, _, Some(_)) if from == to);
-        let battle_input = tap_or_hold
-            && (matches!(
-                self.last_screen,
-                Some(Screen::Battle | Screen::Attack | Screen::Unknown | Screen::TeamConfirm)
-            ) || (self.protected && self.last_screen == Some(Screen::InterludeCompletion)));
-        if !self.cn || (!story_recovery && !battle_input && !gesture.intersects_dialog()) {
+        // On CN the AP overlay can appear over any page. Even a skip, swipe
+        // or renewed hold outside its buttons must pass the live dialog check.
+        if !self.cn {
             return match intent {
                 Intent::ConfirmRecovery(item, budget) => {
                     RecoverySpend::checked(item, budget, None).map(Some)
@@ -258,11 +267,29 @@ impl ClickFirewall {
         let rows = if let Some(rows) = snapshot {
             rows
         } else {
-            body = port
-                .ocr(DIALOG_AREA)
-                .map_err(|err| format!("未能核对资源弹窗，已暂停点击：{err}"))?;
+            body = if intent == Intent::Ordinary {
+                port.ordinary_dialog(DIALOG_AREA)
+            } else {
+                port.ocr(DIALOG_AREA)
+            }
+            .map_err(|err| format!("未能核对资源弹窗，已暂停点击：{err}"))?;
             &body.fragments
         };
+        if matches!(intent, Intent::Recovery(_)) {
+            // Slider captures still match both a list label and a bright fruit
+            // icon. Their quantity controls must never receive list gestures.
+            let text: String = rows
+                .iter()
+                .flat_map(|row| row.text.chars())
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if text.contains("是否执行")
+                || text.contains("的消耗数")
+                || (text.contains("取消") && (text.contains("决定") || text.contains("決定")))
+            {
+                return Err("当前已打开回复确认框，已阻止列表操作，请核对后重试".into());
+            }
+        }
         if matches!(intent, Intent::ConfirmRecovery(item, _) if item != ApRecoveryItem::Rainbow) {
             // A bare inventory label can show through the foreground. A
             // second cost, revive or spell prompt is never an apple quote.
@@ -286,7 +313,10 @@ impl ClickFirewall {
             return Err("未能确认主线苹果回复弹窗，已暂停".into());
         }
         if contains_ap_recovery_prompt(rows) && !recovery {
-            return Err("检测到 AP 回复弹窗，已阻止误触".into());
+            if contains_defeat_revive_prompt(rows) {
+                return Err("检测到续关或资源消耗确认，已阻止误触".into());
+            }
+            return Err(AP_VETO.into());
         }
         if contains_explicit_revive_prompt(rows) {
             // Configured normal farming may use an AP refill or a skill
@@ -348,7 +378,7 @@ impl ClickFirewall {
         gesture: Gesture,
         intent: Intent,
     ) -> Result<Option<RecoverySpend>, String> {
-        self.dispatch_checked(port, cancel, gesture, intent, |_, submit| submit())
+        self.dispatch_checked(port, cancel, None, gesture, intent, |_, submit| submit())
             .map_err(|err| err.to_string())
     }
 
@@ -356,6 +386,7 @@ impl ClickFirewall {
         &mut self,
         port: &mut dyn io::ObservationPort,
         cancel: &AtomicBool,
+        stop_repeat: Option<&AtomicBool>,
         gesture: Gesture,
         intent: Intent,
         before_spend: impl FnOnce(
@@ -365,6 +396,9 @@ impl ClickFirewall {
     ) -> Result<Option<RecoverySpend>, ConfirmFailure> {
         if cancel.load(Ordering::Acquire) {
             return Err("操作已取消".into());
+        }
+        if intent != Intent::Ordinary {
+            port.input_pending();
         }
         if self.cn && matches!(intent, Intent::ConfirmRecovery(..)) {
             if let Some(stream) = port.dialog_stream() {
@@ -415,7 +449,14 @@ impl ClickFirewall {
                 if cancel.load(Ordering::Acquire) {
                     return Err("操作已取消".into());
                 }
-                self.submit_confirmation(cancel, gesture, spend, before_spend, recheck)?;
+                self.submit_confirmation(
+                    cancel,
+                    stop_repeat,
+                    gesture,
+                    spend,
+                    before_spend,
+                    recheck,
+                )?;
                 return Ok(Some(spend));
             }
         }
@@ -425,8 +466,11 @@ impl ClickFirewall {
         if intent == Intent::Recovery(None) && !matches!(port.screen(), Ok(Screen::APRecovery)) {
             return Err(STALE_RECOVERY_LIST.into());
         }
+        if intent == Intent::Ordinary {
+            port.input_pending();
+        }
         if let Some(quote) = spend {
-            self.submit_confirmation(cancel, gesture, quote, before_spend, || Ok(()))?;
+            self.submit_confirmation(cancel, stop_repeat, gesture, quote, before_spend, || Ok(()))?;
         } else {
             self.send_if_active(cancel, gesture)?;
         }
@@ -436,6 +480,7 @@ impl ClickFirewall {
     fn submit_confirmation(
         &mut self,
         cancel: &AtomicBool,
+        stop_repeat: Option<&AtomicBool>,
         gesture: Gesture,
         spend: RecoverySpend,
         transaction: impl FnOnce(
@@ -444,6 +489,7 @@ impl ClickFirewall {
         ) -> Result<(), ConfirmFailure>,
         mut recheck: impl FnMut() -> Result<(), ConfirmFailure>,
     ) -> Result<(), ConfirmFailure> {
+        self.release_hold()?;
         let Gesture::Tap(point) = gesture else {
             return Err("未授权的回复确认手势".into());
         };
@@ -456,6 +502,10 @@ impl ClickFirewall {
                 return Err("回复确认已提交".into());
             }
             recheck()?;
+            // A stop can arrive during either live frame verification.
+            if stop_repeat.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err("已请求本轮后停止，取消回复".into());
+            }
             runtime::input_if_active(cancel, || dispatched = true)
                 .ok_or_else(|| "操作已取消".into())
         })?;
@@ -495,17 +545,29 @@ impl ClickFirewall {
         if !still_needed(port)? {
             return Ok(false);
         }
+        port.input_pending();
         self.send_if_active(cancel, gesture)?;
         Ok(true)
     }
 
     fn send_if_active(&mut self, cancel: &AtomicBool, gesture: Gesture) -> Result<(), String> {
+        self.release_hold()?;
         let (w, h) = self.size;
         // Cancellation may arrive while the OCR request is in flight.
         runtime::input_if_active(cancel, || match gesture {
             Gesture::Tap(point) => {
                 let (x, y) = point.to_physical(w, h);
                 self.backend.tap(x, y)
+            }
+            Gesture::HoldStart(point, max_ms) => {
+                let (x, y) = point.to_physical(w, h);
+                // Even a lost response may mean DOWN reached the device.
+                self.holding = true;
+                if let Err(err) = self.backend.hold_start(x, y, max_ms) {
+                    let _ = self.release_hold();
+                    return Err(err);
+                }
+                Ok(())
             }
             Gesture::Swipe(a, b, ms, settle) => {
                 let (a, b) = (a.to_physical(w, h), b.to_physical(w, h));
@@ -516,5 +578,11 @@ impl ClickFirewall {
             }
         })
         .unwrap_or_else(|| Err("操作已取消".into()))
+    }
+}
+
+impl Drop for ClickFirewall {
+    fn drop(&mut self) {
+        let _ = self.release_hold();
     }
 }

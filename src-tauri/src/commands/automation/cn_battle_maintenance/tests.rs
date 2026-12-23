@@ -40,7 +40,7 @@ fn paused_retry_only_reenters_route_when_on_terminal_menu_with_bound_route() {
         assert!(!should_reenter_route_on_paused_retry(screen, true, true));
     }
 }
-fn task() -> MaintenanceTask {
+pub(super) fn task() -> MaintenanceTask {
     let config:RunConfig=serde_json::from_value(serde_json::json!({"projectId":"p","servantSelections":[],"maxSupportScrolls":3,"repeatMission":true,"maxMissionRuns":40})).unwrap();
     let project: Project =
         serde_json::from_value(serde_json::json!({"id":"p","name":"测试","slots":[]})).unwrap();
@@ -59,6 +59,11 @@ fn task() -> MaintenanceTask {
             rotation_advice: Default::default(),
             dreamfires_used: 0,
             dreamfire_limit: 0,
+            enhanced_batches: 0,
+            enhanced_cards: 0,
+            enhanced_qp: 0,
+            enhance_triggers: 0,
+            pending_enhancement: false,
             needs_verification: false,
             can_retry: false,
         },
@@ -71,6 +76,8 @@ fn task() -> MaintenanceTask {
         per_run_pods: 1,
         restock_requested: true,
         purchase: None,
+        last_enhance_at: None,
+        pending_digest_batch: None,
         rotation_record: None,
         pending_successors: BTreeMap::new(),
         dreamfire_usage_by_servant: BTreeMap::new(),
@@ -153,7 +160,7 @@ impl ShopGame for Fake {
         }
     }
 }
-fn route(awaiting: bool, token: &str) -> BondRoute {
+pub(super) fn route(awaiting: bool, token: &str) -> BondRoute {
     serde_json::from_value(serde_json::json!({
         "awaitingEntry":awaiting, "token":token, "questId":94150841,
         "ap":40, "title":"冠位钻研战", "ember":false,

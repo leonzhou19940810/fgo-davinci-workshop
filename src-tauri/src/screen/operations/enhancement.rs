@@ -3,7 +3,7 @@
 use super::*;
 
 impl SidecarClient {
-    /// CN Dream Lantern's five-column list has text across each portrait.
+    /// The CN selector can also read eligibility text on a matched card.
     pub fn find_cn_bond_servants(
         &mut self,
         image_path: &Path,
@@ -16,7 +16,7 @@ impl SidecarClient {
             }),
         )?;
         Self::add_image_path(&mut req, Some(image_path));
-        let response = self.send_recv(&req)?;
+        let response = self.send_recv_with_timeout(&req, RECOVERABLE_OCR_COMMAND_TIMEOUT)?;
         if let Some(error) = response.get("error").and_then(|v| v.as_str()) {
             return Err(error.to_owned().into());
         }

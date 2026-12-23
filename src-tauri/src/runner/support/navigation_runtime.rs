@@ -4,7 +4,9 @@ use super::*;
 use crate::SupportClassFilterMode;
 
 fn cn_fixed_support_search(server: Server, story: bool, interlude: bool, grand: bool) -> bool {
-    server == Server::Cn && (story || interlude) && !grand
+    // A saved Grand filter still governs every player row. A story may
+    // instead force guest cards, independently of that saved preference.
+    server == Server::Cn && (story || (interlude && !grand))
 }
 
 /// Only an exhausted, empty corresponding-class search can widen a user's
@@ -21,8 +23,8 @@ fn advance_after_support_miss(
     scan_all && progress.advance_to_all_classes(Both)
 }
 
-fn probe_on_arrival(enabled: bool, tab_done: bool, refreshes: u32, scrolls: u32) -> bool {
-    enabled && !tab_done && refreshes == 0 && scrolls == 0
+fn probe_on_arrival(enabled: bool, tab_done: bool, scrolls: u32) -> bool {
+    enabled && !tab_done && scrolls == 0
 }
 
 fn probe_after_miss(
@@ -169,15 +171,20 @@ impl Runner {
     }
 
     pub(super) fn try_initial_fixed_support(&mut self) -> AutomationResult<bool> {
+        if matches!(
+            self.support_class_search.all_tab,
+            AllTabState::Waiting { .. }
+        ) {
+            return self.resume_all_tab();
+        }
         if !probe_on_arrival(
             self.cn_fixed_support_enabled(),
             self.support_class_search.tab_done,
-            self.support_refresh_count,
             self.support_scroll_count,
         ) {
             return Ok(false);
         }
-        self.try_fixed_support()
+        self.try_fixed_support(AllTabPurpose::VerifyGuests)
     }
 
     /// A filtered miss is not evidence that the other classes have no
@@ -195,65 +202,242 @@ impl Runner {
         } else if self.interlude.is_none() {
             return Ok(false);
         }
-        self.try_fixed_support()
+        // A long-list probe may have uncovered player rows. Match the
+        // current page on the next poll rather than scrolling with old anchors.
+        let before = self.support_scroll_count;
+        let handled = self.try_fixed_support(AllTabPurpose::VerifyGuests)?;
+        Ok(handled || self.support_scroll_count != before)
     }
 
     /// Never combine labels from a moving list with filtered or stale rows.
-    fn try_fixed_support(&mut self) -> AutomationResult<bool> {
+    fn fixed_page(&mut self, after: Option<u64>) -> AutomationResult<Option<FixedPage>> {
+        let cn = self.server == Server::Cn;
+        let full_list = self.config.support_full_list_ocr_fallback;
+        let probe = self.sidecar().read_live_snapshot_after(after, |cv| {
+            if cv.detect(None)? != Screen::SupportSelect {
+                return Ok(after.map(|_| FixedPage::Pending));
+            }
+            let region = NormRect {
+                x: 0.06,
+                y: 0.15,
+                w: 0.90,
+                h: 0.80,
+            };
+            let labels = if cn {
+                // Weak player text vetoes a selection. Only positive NPC
+                // evidence is confidence-gated below.
+                cv.ocr_region_with_min_score(None, region, 0.)?
+            } else {
+                cv.ocr_region(None, region)?
+            }
+            .fragments;
+            if !labels.iter().any(is_cn_npc_support_marker)
+                || (cn && !has_cn_story_npc_support_evidence(&labels))
+            {
+                return Ok(None);
+            }
+            let found = cv.find_supports(None, "", &[], &[], &[], false, false, full_list, true)?;
+            if !cn {
+                return Ok(interlude_fixed_row(&found.supports, &labels).map(FixedPage::Short));
+            }
+            let start = cv.find_element_by_name(
+                None,
+                SUPPORT_SELECT_SCREEN,
+                SUPPORT_SCROLL_THUMB_START_ELEMENT,
+            )?;
+            let end = cv.find_element_by_name(
+                None,
+                SUPPORT_SELECT_SCREEN,
+                SUPPORT_SCROLL_THUMB_END_ELEMENT,
+            )?;
+            let anchors = &found.diagnostics.confirm_button_anchors;
+            if anchors.len() > found.supports.len() {
+                return Ok(None);
+            }
+            if !start.found && !end.found {
+                return Ok(
+                    cn_fixed_row(false, !anchors.is_empty(), &found.supports, &labels)
+                        .map(FixedPage::Short),
+                );
+            }
+            // A single thumb tip or a player anchor cannot prove continuity.
+            if !start.found
+                || !end.found
+                || start.y >= end.y
+                || (start.x - end.x).abs() > 0.015
+                || !anchors.is_empty()
+                || !found.supports.is_empty()
+            {
+                return Ok(None);
+            }
+            let at_top = cv
+                .find_element_by_name(None, SUPPORT_SELECT_SCREEN, "support_scroll_start")?
+                .found;
+            let at_end = end.y >= 0.90
+                && cv
+                    .find_element_by_name(None, SUPPORT_SELECT_SCREEN, SUPPORT_SCROLL_END_ELEMENT)?
+                    .found;
+            Ok(guest_page(&labels, start.y, at_top, at_end).map(FixedPage::Long))
+        });
+        match self.recoverable_probe(probe)? {
+            Ok(page) => Ok(page),
+            // Do not fall through to another selector on a stale pre-input frame.
+            Err(_) if after.is_some() => Ok(Some(FixedPage::Pending)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    // OCR can lag several frames behind the decoder. Install the wait
+    // immediately after the tap, even when the head cannot yet be sampled.
+    pub(super) fn begin_all_tab_wait(&mut self, purpose: AllTabPurpose) -> AutomationResult<()> {
+        let since = self.clock.now();
+        let sample = self.sidecar().sample_live_frame_id();
+        let after = self.recoverable_probe(sample)?.ok();
+        self.support_class_search.all_tab = AllTabState::Waiting {
+            after,
+            since,
+            purpose,
+        };
+        Ok(())
+    }
+
+    fn resume_all_tab(&mut self) -> AutomationResult<bool> {
+        let AllTabState::Waiting {
+            after,
+            since,
+            purpose,
+        } = self.support_class_search.all_tab
+        else {
+            return Ok(false);
+        };
+        if self.is_cancelled() {
+            return Ok(true);
+        }
+        if self.clock.elapsed(since) >= SUPPORT_SELECT_TRANSITION_TIMEOUT {
+            self.fail_action(
+                "SupportSelect",
+                "等待全职阶列表更新",
+                "未能核实切换后的新画面，请检查助战列表后重试".into(),
+            );
+            return Ok(true);
+        }
+        let Some(after) = after else {
+            let sample = self.sidecar().sample_live_frame_id();
+            self.support_class_search.all_tab = AllTabState::Waiting {
+                after: self.recoverable_probe(sample)?.ok(),
+                since,
+                purpose,
+            };
+            return Ok(true);
+        };
+        if matches!(purpose, AllTabPurpose::MatchPin) {
+            // Normal class-filter searches must give the pin first choice.
+            let fresh = self
+                .sidecar()
+                .read_live_snapshot_after(Some(after), |cv| cv.detect(None));
+            if !matches!(self.recoverable_probe(fresh)?, Ok(Screen::SupportSelect)) {
+                return Ok(true);
+            }
+            self.support_class_search.all_tab = AllTabState::Ready { after };
+            return Ok(false);
+        }
+        let page = self.fixed_page(Some(after))?;
+        if matches!(page, Some(FixedPage::Pending)) {
+            return Ok(true);
+        }
+        self.support_class_search.all_tab = AllTabState::Ready { after };
+        if let Some(page) = page {
+            if self.select_fixed_page(page)? {
+                return Ok(true);
+            }
+        }
+        if matches!(purpose, AllTabPurpose::RefreshTimeout) {
+            self.fail_fixed_support_timeout();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn try_fixed_support(&mut self, purpose: AllTabPurpose) -> AutomationResult<bool> {
         if self.is_cancelled() {
             return Ok(false);
         }
-        let cn = self.server == Server::Cn;
-        let full_list = self.config.support_full_list_ocr_fallback;
-        let probe = self.sidecar().read_live_snapshot(|cv| {
-            if cv.detect(None)? != Screen::SupportSelect {
-                return Ok(None);
-            }
-            let labels = cv
-                .ocr_region(
-                    None,
-                    NormRect {
-                        x: 0.06,
-                        y: 0.15,
-                        w: 0.90,
-                        h: 0.80,
-                    },
-                )?
-                .fragments;
-            if !labels.iter().any(is_cn_npc_support_marker) {
-                return Ok(None);
-            }
-            // A visible thumb means player rows can be outside the OCR area.
-            // Inspect both tips before accepting an otherwise pure viewport.
-            let scrollbar = cn
-                && (cv
-                    .find_element_by_name(
-                        None,
-                        SUPPORT_SELECT_SCREEN,
-                        SUPPORT_SCROLL_THUMB_START_ELEMENT,
-                    )?
-                    .found
-                    || cv
-                        .find_element_by_name(
-                            None,
-                            SUPPORT_SELECT_SCREEN,
-                            SUPPORT_SCROLL_THUMB_END_ELEMENT,
-                        )?
-                        .found);
-            let found = cv.find_supports(None, "", &[], &[], &[], false, false, full_list, true)?;
-            Ok(if cn {
-                cn_fixed_row(
-                    scrollbar,
-                    !found.diagnostics.confirm_button_anchors.is_empty(),
-                    &found.supports,
-                    &labels,
-                )
-            } else {
-                interlude_fixed_row(&found.supports, &labels)
-            })
-        });
-        let Ok(Some(point)) = self.recoverable_probe(probe)? else {
+        let after = match self.support_class_search.all_tab {
+            AllTabState::Waiting { .. } => return self.resume_all_tab(),
+            AllTabState::Ready { after } => Some(after),
+            AllTabState::Inactive => None,
+        };
+        let Some(page) = self.fixed_page(after)? else {
             return Ok(false);
+        };
+        if matches!(page, FixedPage::Pending) {
+            self.support_class_search.all_tab = AllTabState::Waiting {
+                after,
+                since: self.clock.now(),
+                purpose,
+            };
+            return Ok(true);
+        }
+        if self.server == Server::Cn && after.is_none() {
+            if self.is_cancelled() || !self.tap_at("SupportSelect", SUPPORT_TAB_ALL) {
+                return Ok(true);
+            }
+            self.begin_all_tab_wait(purpose)?;
+            self.clock.sleep(SUPPORT_CLASS_TAB_SETTLE);
+            return self.resume_all_tab();
+        }
+        self.select_fixed_page(page)
+    }
+
+    fn select_fixed_page(&mut self, page: FixedPage) -> AutomationResult<bool> {
+        let point = match page {
+            FixedPage::Pending => return Ok(true),
+            FixedPage::Short(p) => p,
+            FixedPage::Long(mut current) => {
+                // A remembered ALL tab can reopen partway down the list.
+                // Rewind only across verified overlapping guests, then audit
+                // from the top. A stationary thumb ends the probe immediately.
+                let mut rewind = !current.at_top;
+                while rewind || !current.at_end {
+                    let high = Point::new(0.50, 0.49);
+                    let low = Point::new(0.50, 0.75);
+                    let (from, to) = if rewind { (high, low) } else { (low, high) };
+                    let Some(before) = self.sidecar().stream_frame_id() else {
+                        return Ok(true);
+                    };
+                    if self.is_cancelled()
+                        || !self.swipe_with_settle_at(
+                            "SupportSelect",
+                            from,
+                            to,
+                            scroll_support_list_duration_ms(0.26),
+                            SUPPORT_SCROLL_SETTLE_MS,
+                        )
+                    {
+                        return Ok(true);
+                    }
+                    self.support_scroll_count += 1;
+                    self.clock
+                        .sleep(support_scroll_redraw_wait(self.touch.timing()));
+                    if self.is_cancelled() {
+                        return Ok(true);
+                    }
+                    let Some(FixedPage::Long(next)) = self.fixed_page(Some(before))? else {
+                        return Ok(false);
+                    };
+                    let continuous = if rewind {
+                        next.overlaps(&current)
+                    } else {
+                        current.overlaps(&next)
+                    };
+                    if !continuous {
+                        return Ok(false);
+                    }
+                    rewind &= !next.at_top;
+                    current = next;
+                }
+                current.tap
+            }
         };
         if !self.should_defer_support_ocr_release() {
             self.release_support_ocr()?;
@@ -273,10 +457,15 @@ impl Runner {
     pub(crate) fn handle_story_support_refresh_timeout(&mut self) -> AutomationResult<()> {
         if (self.cn_fixed_support_enabled()
             || (self.server != Server::Cn && self.interlude.is_some()))
-            && self.try_fixed_support()?
+            && self.try_fixed_support(AllTabPurpose::RefreshTimeout)?
         {
             return Ok(());
         }
+        self.fail_fixed_support_timeout();
+        Ok(())
+    }
+
+    fn fail_fixed_support_timeout(&self) {
         if !self.is_cancelled() {
             self.fail_action(
                 "SupportSelect",
@@ -284,7 +473,6 @@ impl Runner {
                 "助战无法刷新，未能逐行核实纯固定 NPC 助战，请手动选择后继续".into(),
             );
         }
-        Ok(())
     }
 
     #[cfg_attr(
@@ -576,14 +764,17 @@ fn is_cn_player_support_marker(f: &crate::screen::OcrFragment) -> bool {
     {
         return true;
     }
-    f.region.x >= 0.68
-        && (compact.contains("分钟前")
-            || compact.contains("小时前")
-            || compact.contains("天前")
-            || compact.contains("日前")
-            || compact.contains("秒前")
-            || compact.contains("个月前")
-            || compact.contains("年前"))
+    f.region.x >= 0.68 && relative_login_time(&compact)
+}
+
+fn relative_login_time(compact: &str) -> bool {
+    compact.contains("分钟前")
+        || compact.contains("小时前")
+        || compact.contains("天前")
+        || compact.contains("日前")
+        || compact.contains("秒前")
+        || compact.contains("个月前")
+        || compact.contains("年前")
 }
 
 fn is_cn_npc_support_marker(f: &crate::screen::OcrFragment) -> bool {
@@ -683,10 +874,124 @@ pub(crate) fn has_cn_story_npc_support_evidence(fragments: &[crate::screen::OcrF
         .iter()
         .map(|f| crate::commands::automation::cn_nav::canonical_alnum(&f.text))
         .collect::<String>();
+    let right = fragments
+        .iter()
+        .filter(|f| f.region.x >= 0.68 && f.ocr_confidence >= 0.75)
+        .map(|f| crate::commands::automation::cn_nav::canonical_alnum(&f.text))
+        .collect::<String>();
     !["最后登录", "好友", "关注", "跟随", "助战编队确认"]
         .iter()
         .any(|word| text.contains(word))
+        && !relative_login_time(&right)
         && !fragments.iter().any(is_cn_player_support_marker)
+}
+
+enum FixedPage {
+    Pending,
+    Short(Point),
+    Long(GuestPage),
+}
+
+struct GuestPage {
+    thumb: f64,
+    at_top: bool,
+    at_end: bool,
+    names: Vec<(String, f64)>,
+    tap: Point,
+}
+
+impl GuestPage {
+    fn overlaps(&self, next: &Self) -> bool {
+        next.thumb > self.thumb
+            && self.names.iter().any(|(name, y)| {
+                next.names
+                    .iter()
+                    .any(|(other, next_y)| name == other && (0.0..=0.30).contains(&(y - next_y)))
+            })
+    }
+}
+
+fn panel_cue(f: &crate::screen::OcrFragment) -> Option<f64> {
+    let cx = f.region.x + f.region.w / 2.;
+    let cy = f.region.y + f.region.h / 2.;
+    if !(0.85..=1.).contains(&f.ocr_confidence)
+        || is_cn_npc_support_marker(f)
+        || !(0.17..=0.62).contains(&cx)
+        || !(0.18..=0.94).contains(&cy)
+    {
+        return None;
+    }
+    let text = crate::commands::automation::cn_nav::canonical_alnum(&f.text);
+    (text.contains("从者") || text.contains("宝具")).then_some(cy)
+}
+
+// More than one viewport requires stronger evidence than the short-list
+// fallback: explicit guest titles at card pitch and named, overlapping rows.
+fn guest_page(
+    labels: &[crate::screen::OcrFragment],
+    thumb: f64,
+    at_top: bool,
+    at_end: bool,
+) -> Option<GuestPage> {
+    use crate::commands::automation::cn_nav::canonical_alnum;
+    if !has_cn_story_npc_support_evidence(labels) || (at_top && at_end) {
+        return None;
+    }
+    let mut badges: Vec<_> = labels
+        .iter()
+        .filter(|f| is_cn_npc_support_marker(f) && canonical_alnum(&f.text) == "客将从者")
+        .map(|f| f.region.y + f.region.h / 2.)
+        .filter(|y| (0.235..=0.94).contains(y))
+        .collect();
+    badges.sort_by(f64::total_cmp);
+    let first = *badges.first()?;
+    let last = *badges.last()?;
+    if first > (if at_top { 0.37 } else { 0.53 })
+        || (at_end && last < 0.69)
+        || badges
+            .windows(2)
+            .any(|w| !(0.245..=0.31).contains(&(w[1] - w[0])))
+    {
+        return None;
+    }
+    let cues: Vec<_> = labels.iter().filter_map(panel_cue).collect();
+    for cy in &cues {
+        // The preceding row may lose its header above the clip on later pages.
+        if !at_top && *cy < first - 0.09 && *cy < 0.40 {
+            continue;
+        }
+        if !badges.iter().any(|y| (0.015..=0.17).contains(&(cy - y))) {
+            return None;
+        }
+    }
+    let mut names = Vec::new();
+    for y in badges {
+        if !at_end && y > 0.80 {
+            continue;
+        }
+        if !cues.iter().any(|cy| (0.015..=0.17).contains(&(cy - y))) {
+            return None;
+        }
+        let name = labels.iter().find_map(|f| {
+            let text = canonical_alnum(&f.text);
+            let name = text.trim_start_matches("从者");
+            ((0.90..=1.).contains(&f.ocr_confidence)
+                && (0.27..0.55).contains(&f.region.x)
+                && (0.055..=0.118).contains(&(f.region.y + f.region.h / 2. - y))
+                && !name.is_empty()
+                && name != "宝具")
+                .then(|| name.to_owned())
+        })?;
+        names.push((name, y));
+    }
+    let y = names.first()?.1;
+    Some(GuestPage {
+        thumb,
+        at_top,
+        at_end,
+        names,
+        tap: Point::new(0.45, y + 0.05),
+    })
 }
 
 /// Every visible row needs its own unambiguous badge. A shared badge in
@@ -707,19 +1012,7 @@ fn cn_fixed_row(
         }
         // Pure story cards can show friend points but lack the confirmation
         // buttons used as row anchors. Check each visible name/NP panel instead.
-        let cues: Vec<_> = labels
-            .iter()
-            .filter(|label| label.ocr_confidence >= 0.85 && !is_cn_npc_support_marker(label))
-            .filter_map(|label| {
-                let cx = label.region.x + label.region.w / 2.0;
-                let cy = label.region.y + label.region.h / 2.0;
-                if !(0.19..=0.55).contains(&cx) || !(0.18..=0.92).contains(&cy) {
-                    return None;
-                }
-                let text = crate::commands::automation::cn_nav::canonical_alnum(&label.text);
-                (text.contains("从者") || text.contains("宝具")).then_some(cy)
-            })
-            .collect();
+        let cues: Vec<_> = labels.iter().filter_map(panel_cue).collect();
         if cues.is_empty() {
             return None;
         }
@@ -731,11 +1024,16 @@ fn cn_fixed_row(
             .collect();
         let mut top = f64::INFINITY;
         for cy in cues {
-            let matched = badges
+            // Measured guest title -> NP = 0.1425/0.1419, with ~0.279
+            // between cards. The band remains narrower than the pitch.
+            let mut matches = badges
                 .iter()
                 .copied()
-                .filter(|y| (cy - 0.14..=cy + 0.08).contains(y))
-                .reduce(f64::min)?;
+                .filter(|y| (cy - 0.17..=cy + 0.08).contains(y));
+            let matched = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
             top = top.min(matched);
         }
         return Some(Point::new(0.45, (top + 0.05).clamp(0.24, 0.84)));
@@ -990,6 +1288,67 @@ mod story_support_timeout_tests {
         assert_eq!(cn_fixed_row(false, false, &[], &labels[1..]), None);
     }
 
+    fn guest_labels() -> Vec<OcrFragment> {
+        // PP-OCRv6 over kejiang_game_16x9, full-frame normalized boxes.
+        serde_json::from_str(include_str!(
+            "../../../tests/fixtures/cn_guest_support.json"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn guest_np_distance_real_capture_aspect_drift_and_mixed_vetoes() {
+        let mut labels = guest_labels();
+        let center = |i: usize| labels[i].region.y + labels[i].region.h / 2.;
+        assert!((center(4) - center(1) - 0.1425).abs() < 0.0001);
+        assert!((center(10) - center(7) - 0.1419).abs() < 0.0001);
+        let point = cn_fixed_row(false, false, &[], &labels).unwrap();
+        assert!((point.y - 0.3703).abs() < 0.0001);
+        for label in &mut labels {
+            if label.text == "宝具" {
+                label.region.y += 0.017;
+                label.region.x -= 0.039;
+            }
+        }
+        assert_eq!(cn_fixed_row(false, false, &[], &labels), Some(point));
+        for extra in [
+            frag_at("好友", 0.54, 0.8, 0.7),
+            frag_at("1小时前", 0.94, 0.71, 0.57),
+            frag_at("从者", 0.96, 0.54, 0.82),
+            frag_at("宝具", 0.96, 0.15, 0.48),
+            frag_at("客将从者", 0.96, 0.28, 0.36),
+        ] {
+            labels.push(extra);
+            assert!(cn_fixed_row(false, false, &[], &labels).is_none());
+            labels.pop();
+        }
+        labels.remove(7);
+        assert!(cn_fixed_row(false, false, &[], &labels).is_none());
+    }
+
+    #[test]
+    fn scrollable_guests_need_unbroken_named_overlap_and_both_edges() {
+        let labels = guest_labels();
+        assert!(cn_fixed_row(true, false, &[], &labels).is_none());
+        let top = guest_page(&labels, 0.23, true, false).unwrap();
+        let mut next = labels.clone();
+        for f in &mut next {
+            f.region.y += 0.13;
+        }
+        next[2].text = "Passionlip".into();
+        next[8].text = "第三位客将".into();
+        let bottom = guest_page(&next, 0.38, false, true).unwrap();
+        assert!(top.overlaps(&bottom));
+        assert!(!top.overlaps(&top));
+        next[2].text = "另一名从者".into();
+        assert!(!top.overlaps(&guest_page(&next, 0.38, false, true).unwrap()));
+        next.push(frag_at("最后登录", 0.4, 0.71, 0.58));
+        assert!(guest_page(&next, 0.38, false, true).is_none());
+        next.pop();
+        next.remove(7);
+        assert!(guest_page(&next, 0.38, false, true).is_none());
+    }
+
     #[test]
     fn cn_guest_servants_without_confirm_buttons_require_both_guest_titles() {
         // With no CE strip, even a separately recognized 从者 cue can sit at x=0.21.
@@ -1081,7 +1440,7 @@ mod story_support_timeout_tests {
         let npc = frag("固定助战", 0.98);
         let enabled = cn_fixed_support_search(Server::Cn, true, false, false);
         let mut stage = SupportClassSearchProgress::default();
-        assert!(probe_on_arrival(enabled, stage.tab_done, 0, 0));
+        assert!(probe_on_arrival(enabled, stage.tab_done, 0));
         assert_eq!(
             cn_fixed_row(false, true, &rows, &[npc.clone()]),
             Some(support_row_tap_point(&rows[0]))
@@ -1090,6 +1449,11 @@ mod story_support_timeout_tests {
             vec![npc.clone(), frag("好友", 0.98)],
             vec![npc.clone(), frag("非 好　友", 0.50)],
             vec![npc.clone(), frag("最后", 0.96), frag("登录", 0.96)],
+            vec![
+                npc.clone(),
+                frag_at("3小时", 0.96, 0.72, 0.50),
+                frag_at("前", 0.95, 0.8, 0.50),
+            ],
             vec![npc.clone(), frag("助战编队确认", 0.62)],
             vec![npc.clone(), frag("助战编队", 0.92), frag("确认", 0.96)],
         ] {
@@ -1103,9 +1467,9 @@ mod story_support_timeout_tests {
             Some(SupportClassFilterAction::Tap(tab)) if tab == SUPPORT_TAB_BERSERKER
         ));
         stage.tab_done = true;
-        assert!(!probe_on_arrival(enabled, stage.tab_done, 0, 0));
+        assert!(!probe_on_arrival(enabled, stage.tab_done, 0));
         assert!(!probe_after_miss(stage, Some(("berserker", mode)), 0));
-        assert!(!probe_on_arrival(enabled, false, 1, 0));
+        assert!(!probe_on_arrival(enabled, false, 1));
     }
 
     #[test]
@@ -1119,7 +1483,7 @@ mod story_support_timeout_tests {
                 assert!(advance_after_support_miss(&mut stage, mode, enabled, true));
                 stage.tab_done = true;
                 let filter = mode.map(|m| ("berserker", m));
-                assert!(!probe_on_arrival(enabled, stage.tab_done, 0, 0));
+                assert!(!probe_on_arrival(enabled, stage.tab_done, 0));
                 assert!(probe_after_miss(stage, filter, 0));
                 let rows = [sample_support()];
                 assert_eq!(

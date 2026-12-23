@@ -49,8 +49,10 @@ export function OptionCardRadioGroup({
             aria-pressed={selected}
             className={`option-card-radio-item${selected ? " is-selected" : ""}${option.className ? ` ${option.className}` : ""}`}
             style={option.style}
-            onClick={() => {
-              if (disabled) return;
+            onClick={event => {
+              // Radix already commits direct (including keyboard) radio clicks.
+              // Only the surrounding card needs to forward the selection.
+              if (disabled || (event.target as Element).closest('[role="radio"]')) return;
               option.onSelect?.();
               onValueChange(option.value);
             }}

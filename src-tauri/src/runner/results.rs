@@ -111,6 +111,7 @@ pub(crate) fn is_battle_result_screen(screen: Screen) -> bool {
 
 mod defeat_guard;
 mod handoff;
+pub(crate) mod inventory_full;
 mod modals;
 
 pub(crate) use defeat_guard::*;
@@ -118,6 +119,10 @@ pub(crate) use handoff::*;
 pub(crate) use modals::*;
 
 impl Runner {
+    pub(super) fn repeat_decision_pending(&self) -> bool {
+        self.battle_result_continue_accounted && !self.battle_result_continue_handled
+    }
+
     pub(super) fn may_repeat_after(&self, completed: u32) -> bool {
         crate::commands::automation::cn_battle_maintenance::remaining_missions(
             &self.config,
@@ -161,9 +166,7 @@ impl Runner {
                 BATTLE_RESULT_TAP_TIMEOUT,
             )? {
                 self.finish_interlude_takeover_after_settlement();
-            } else if !self.is_cancelled()
-                && !matches!(*self.state.lock_or_recover(), RunnerState::Error { .. })
-            {
+            } else if !self.input_interrupted() {
                 self.fail_action(screen, "关闭战斗结算", "请在游戏内手动关闭结算页".into());
             }
             return Ok(());
@@ -187,8 +190,6 @@ impl Runner {
             self.clock.sleep(ACTION_DELAY);
             return Ok(());
         }
-        self.battle_result_continue_handled = true;
-
         if self.rank_up_quest_active() {
             let already_returning = self
                 .rank_up_quest
@@ -197,24 +198,21 @@ impl Runner {
             if already_returning {
                 // Repeated BattleResultContinue in AwaitingReturn shares the exact same
                 // CN dialog-body safety OCR check and unified 20-tap post-result budget.
-                // If safety OCR transiently fails (`NotHandled`), clear
-                // `battle_result_continue_handled` so the next Continue frame re-checks
-                // instead of stalling indefinitely on "等待结算页切换…".
                 let step = self.checked_rank_up_post_result_tap(
                     "BattleResultContinue",
                     BATTLE_RESULT_CONTINUE_STOP,
                     "重试结束当前强化关卡，返回任务列表",
                     true,
                 )?;
-                if matches!(step, RankUpCompletionStep::NotHandled) {
-                    self.battle_result_continue_handled = false;
-                }
+                self.battle_result_continue_handled =
+                    matches!(step, RankUpCompletionStep::HandledConfirmed);
                 return Ok(());
             }
             self.emit("BattleResultContinue", "结束当前强化关卡，返回任务列表");
             if !self.tap_at("BattleResultContinue", BATTLE_RESULT_CONTINUE_STOP) {
                 return Ok(());
             }
+            self.battle_result_continue_handled = true;
             self.record_quest_battle_completion();
             self.mark_rank_up_quest_return_pending();
             self.clock.sleep(ACTION_DELAY);
@@ -230,12 +228,15 @@ impl Runner {
     fn account_regular_result(&mut self) -> AutomationResult<bool> {
         self.battle.settlement_pending = false;
         self.completed_mission_runs += 1;
+        self.report_ocr_metrics();
+        self.start_ocr_metrics();
         self.emit_run_progress();
         self.maintenance_checkpoint()?;
         Ok(self.may_repeat_after(self.completed_mission_runs))
     }
 
     fn reset_for_next_mission(&mut self) {
+        self.recycle_idle_ocr();
         // Run-level AP usage, drop counters and maintenance ownership survive.
         // Keep Continue's own tap latch until we actually leave that dialog.
         self.battle_result_continue_waiting_since = None;
@@ -260,7 +261,13 @@ impl Runner {
         restock: impl FnOnce(&mut Self) -> AutomationResult<bool>,
         return_to_team: impl FnOnce(&mut Self) -> AutomationResult<()>,
     ) -> AutomationResult<()> {
-        let may_repeat = self.account_regular_result()?;
+        let may_repeat = if self.battle_result_continue_accounted {
+            self.may_repeat_after(self.completed_mission_runs)
+        } else {
+            let may_repeat = self.account_regular_result()?;
+            self.battle_result_continue_accounted = true;
+            may_repeat
+        };
         if may_repeat && self.maintenance_rotation_due {
             self.maintenance_team_checked = false;
             if self.bond_route.is_none() {
@@ -293,7 +300,10 @@ impl Runner {
             if !self.tap_at("BattleResultContinue", BATTLE_RESULT_CONTINUE_REPEAT) {
                 return Ok(());
             }
+            self.battle_result_continue_handled = true;
             self.reset_for_next_mission();
+            self.battle.expect_direct_battle_after_support = true;
+            self.arm_inventory_check(inventory_full::Trigger::Repeat);
             self.clock.sleep(ACTION_DELAY);
         } else {
             self.emit(
@@ -303,6 +313,7 @@ impl Runner {
             if !self.tap_at("BattleResultContinue", BATTLE_RESULT_CONTINUE_STOP) {
                 return Ok(());
             }
+            self.battle_result_continue_handled = true;
             self.transition_lifecycle(RunnerLifecycleEvent::Finished);
         }
         Ok(())

@@ -150,13 +150,14 @@ impl Runner {
                 false
             }
         };
-        if !restored {
+        if !restored && !self.input_interrupted() {
             self.wait_for_grand_ce_confirmation(None);
         }
     }
 
     pub(super) fn wait_for_grand_ce_confirmation(&mut self, slot_index: Option<u32>) {
-        while !self.is_cancelled() && !self.team_confirmation_visible() {
+        while !self.is_cancelled() && !self.team_confirmation_visible() && !self.input_interrupted()
+        {
             self.wait_for_team_verification(vec![restore_grand_ce_issue(slot_index)]);
         }
     }
@@ -217,6 +218,10 @@ impl Runner {
             .and_then(|()| self.read_grand_ce_popup(member, image_path))
         {
             Ok(slots) => issues.extend(grand_ce_issues(member, &slots)),
+            Err(error) if error == click_firewall::AP_VETO => {
+                self.guard_ap_prompt();
+                return MemberCheck::Cancelled;
+            }
             Err(error) => issues.push(grand_popup_issue(Some(slot_index), error)),
         }
         if self.is_cancelled() {
@@ -239,6 +244,10 @@ impl Runner {
             .sidecar()
             .detect(Some(image_path))
             .map_err(|error| error.to_string())?;
+        if page == Screen::APRecovery {
+            self.guard_ap_prompt();
+            return Err(click_firewall::AP_VETO.into());
+        }
         if page != Screen::TeamConfirm {
             return Err("请回到「队伍确认」后重新检查".into());
         }
@@ -288,6 +297,9 @@ impl Runner {
                 break;
             }
             let page = self.grand_ce_return_page(image_path);
+            if self.input_interrupted() {
+                return false;
+            }
             match progress.observe(page) {
                 ReturnAction::Restored => return true,
                 ReturnAction::CancelPopup(point) => {
@@ -295,6 +307,10 @@ impl Runner {
                         break;
                     }
                     if let Err(error) = self.try_tap_at(point) {
+                        if error == click_firewall::AP_VETO {
+                            self.guard_ap_prompt();
+                            return false;
+                        }
                         self.emit_debug(SCREEN, &format!("关闭冠位礼装弹窗：{error}"));
                     }
                     deadline = self.clock.now() + PAGE_WAIT;
@@ -314,6 +330,10 @@ impl Runner {
         }
         match self.sidecar().detect(Some(image_path)) {
             Ok(Screen::TeamConfirm) => ReturnPage::Confirmation,
+            Ok(Screen::APRecovery) => {
+                self.guard_ap_prompt();
+                ReturnPage::Unknown
+            }
             // A formation frame can arrive while confirmation already handles
             // input. The upper-left Close and Back hitboxes overlap.
             Ok(Screen::TeamChange) => ReturnPage::Formation,
@@ -333,11 +353,7 @@ impl Runner {
     }
 
     fn capture_grand_ce_frame(&mut self, image_path: &Path) -> Result<(), String> {
-        let png = self
-            .sidecar()
-            .get_frame_png(0.0)
-            .map_err(|error| error.to_string())?;
-        std::fs::write(image_path, png).map_err(|error| error.to_string())
+        self.save_team_frame(image_path)
     }
 }
 

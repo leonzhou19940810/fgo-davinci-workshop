@@ -136,3 +136,310 @@ fn name_punctuation_does_not_bypass_owned_identity_binding() {
     assert!(!matched_name("未知角色", "未知角色", &[]));
     assert!(!matched_name("未知角色", "阿尔托莉雅·潘德拉贡", &[]));
 }
+
+fn settlement_point(screen: Screen, rows: &[OcrFragment]) -> Option<Point> {
+    super::settlement_action(screen, rows, false).map(|(_, p)| p)
+}
+
+fn label(text: &str, x: f64, y: f64) -> OcrFragment {
+    OcrFragment {
+        text: text.into(),
+        ocr_confidence: 0.99,
+        region: NormRect {
+            x: x - 0.04,
+            y: y - 0.02,
+            w: 0.08,
+            h: 0.04,
+        },
+    }
+}
+
+#[test]
+fn verified_upgrade_and_reward_only_dismiss_the_dialog_in_the_current_frame() {
+    // PP-OCRv6 centres from battle_result_bond_level_up_cn_level_{10,11}.
+    for (title, body, prize, footer) in [
+        (0.6770, 0.6375, "愿望啊，维系星辰吧1张", 0.8958),
+        (0.6762, 0.6492, "圣晶石30个", 0.8979),
+    ] {
+        let rows = [
+            label("牵绊等级提升", title, 0.2132),
+            label("与从者的牵绊加深了", body, 0.4771),
+            label(prize, 0.61, 0.65),
+            label("请点击游戏界面", 0.4996, footer),
+        ];
+        for screen in [Screen::Unknown, Screen::Battle, Screen::BattleResultBond] {
+            assert_eq!(
+                settlement_point(screen, &rows),
+                Some(Point::new(0.4996, footer))
+            );
+            assert!(settlement_point(screen, &rows[..3]).is_none());
+        }
+        assert!(settlement_point(Screen::Unknown, &rows[1..]).is_none());
+    }
+    for title in [
+        "获得概念礼装",
+        "牵绊礼装获得",
+        "获得圣晶石",
+        "牵绊等级提升奖励",
+    ] {
+        for (action, y) in [("关闭", 0.80), ("请点击游戏界面", 0.90)] {
+            let mut rows = vec![label(title, 0.5, 0.2), label(action, 0.5, y)];
+            if !title.contains("牵绊") {
+                assert!(settlement_point(Screen::Unknown, &rows).is_none());
+                assert!(super::settlement_action(Screen::Unknown, &rows, true).is_some());
+                let mut weak = label("战斗结果", 0.5, 0.075);
+                weak.ocr_confidence = 0.48;
+                rows.push(weak);
+                assert!(settlement_point(Screen::Unknown, &rows).is_none());
+                rows.pop();
+            }
+            rows.push(label("战斗结果", 0.50, 0.075));
+            assert_eq!(
+                settlement_point(Screen::Unknown, &rows),
+                Some(Point::new(0.5, y))
+            );
+            rows.push(rows[1].clone());
+            assert_eq!(settlement_point(Screen::Unknown, &rows), None);
+            rows.pop();
+            rows[1].ocr_confidence = 0.91;
+            assert_eq!(settlement_point(Screen::Battle, &rows), None);
+        }
+    }
+}
+
+#[test]
+fn repeat_dialog_never_selects_repeat_and_mixed_spend_prompts_always_veto() {
+    let close = label("关闭", 0.348, 0.809);
+    let repeat = label("连续出击", 0.657, 0.809);
+    for screen in [
+        Screen::Unknown,
+        Screen::Battle,
+        Screen::BattleResultContinue,
+        Screen::BattleResultLoot,
+    ] {
+        let mut rows = vec![close.clone(), repeat.clone()];
+        assert_eq!(
+            settlement_point(screen, &rows),
+            Some(crate::runner::BATTLE_RESULT_CONTINUE_STOP)
+        );
+        rows[0].region.x = 0.60;
+        assert!(settlement_point(screen, &rows).is_none());
+        rows[0] = close.clone();
+        for marker in [
+            "行动力回复",
+            "AP恢复",
+            "消耗1个圣晶石",
+            "使用令咒",
+            "购买",
+            "是否执行",
+            "商店",
+            "召唤",
+            "抽卡",
+            "兑换",
+            "重试",
+            "決定",
+            "取消",
+            "牵绊等级上限开放",
+        ] {
+            let mut veto = label(marker, 0.5, 0.52);
+            veto.ocr_confidence = 0.4;
+            rows.push(veto.clone());
+            assert_eq!(settlement_point(screen, &rows), None, "{marker}");
+            assert_eq!(
+                settlement_point(
+                    screen,
+                    &[
+                        label("战斗结果", 0.5, 0.075),
+                        label("获得圣晶石", 0.5, 0.15),
+                        label("关闭", 0.5, 0.8),
+                        veto
+                    ]
+                ),
+                None,
+                "{marker}"
+            );
+            rows.pop();
+        }
+    }
+    for screen in [
+        Screen::Unknown,
+        Screen::Battle,
+        Screen::Attack,
+        Screen::APRecovery,
+    ] {
+        assert!(settlement_point(screen, &[]).is_none());
+        assert!(settlement_point(screen, &[close.clone()]).is_none());
+        assert!(settlement_point(screen, &[repeat.clone()]).is_none());
+        assert!(settlement_point(screen, &[label("请点击游戏界面", 0.5, 0.9)]).is_none());
+    }
+    assert!(settlement_point(Screen::APRecovery, &[close, repeat]).is_none());
+}
+
+#[test]
+fn ordinary_settlement_templates_keep_their_forward_or_skip_destinations() {
+    use crate::runner::*;
+    for (screen, point) in [
+        (Screen::BattleResultBond, BATTLE_RESULT_BOND_NEXT),
+        (Screen::BattleResultExp, BATTLE_RESULT_EXP_NEXT),
+        (Screen::BattleResultLoot, BATTLE_RESULT_LOOT_NEXT),
+        (Screen::BattleResultFriendRequest, BATTLE_RESULT_FRIEND_SKIP),
+    ] {
+        assert_eq!(settlement_point(screen, &[]), Some(point));
+        assert_eq!(
+            settlement_point(screen, &[label("行动力回复", 0.5, 0.5)]),
+            None
+        );
+    }
+}
+
+use crate::commands::automation::cn_enhancement_entry::{
+    bond_navigation_captures, dangerous_menu_frames, scripted_bond_frames,
+};
+use serde_json::json;
+
+fn run_settlement(
+    frames: Vec<serde_json::Value>,
+    taps: &mut Vec<Point>,
+    budget: Duration,
+) -> Result<SettlementStep, String> {
+    let mut cv = scripted_bond_frames(frames);
+    settlement_cycle(
+        &mut cv,
+        Path::new("settlement.png"),
+        Instant::now() + budget,
+        false,
+        |_| Ok(()),
+        |point| {
+            taps.push(point);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn real_bond_terminal_settlement_only_arrives_on_safe_pages() {
+    for (name, frame) in bond_navigation_captures() {
+        let mut taps = Vec::new();
+        let result = run_settlement(vec![frame.clone()], &mut taps, Duration::from_secs(35));
+        if frame["expect"] == "reject" {
+            assert!(result.is_err(), "{name}");
+        } else {
+            assert_eq!(
+                result.unwrap_or_else(|e| panic!("{name}: {e}")),
+                SettlementStep::Arrived,
+                "{name}"
+            );
+        }
+        assert!(taps.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn settlement_never_hands_a_dangerous_foreground_to_navigation() {
+    let mut taps = Vec::new();
+    for page in dangerous_menu_frames() {
+        for sequence in [
+            vec![page.clone()],
+            vec![json!({"screen":"BattleResultLoot"}), page],
+        ] {
+            assert!(run_settlement(sequence, &mut taps, Duration::from_secs(35)).is_err());
+        }
+    }
+    for key in ["terminalMenu", "terminalEnhance"] {
+        assert_eq!(
+            run_settlement(
+                vec![json!({"screen":"Unknown",key:1.0})],
+                &mut taps,
+                Duration::from_secs(35)
+            )
+            .unwrap(),
+            SettlementStep::Wait
+        );
+    }
+    let terminal = json!({"screen":"Unknown","terminalTitle":1.0,"terminalMenu":1.0});
+    assert_eq!(
+        run_settlement(vec![terminal], &mut taps, Duration::from_secs(35)).unwrap(),
+        SettlementStep::Arrived
+    );
+    assert!(taps.is_empty());
+}
+
+#[test]
+fn settlement_expiry_during_either_ocr_cannot_send_the_recognized_point() {
+    for first in [true, false] {
+        let mut taps = Vec::new();
+        let mut frames = vec![json!({"screen":"BattleResultExp","delay":60})];
+        if !first {
+            frames.insert(0, json!({"screen":"BattleResultExp"}));
+        }
+        assert_eq!(
+            run_settlement(frames, &mut taps, Duration::from_millis(30)).unwrap_err(),
+            SETTLE_TIMEOUT
+        );
+        assert!(taps.is_empty());
+    }
+}
+
+#[test]
+fn settlement_requires_the_same_action_on_a_second_fresh_frame() {
+    let loot = json!({"screen":"BattleResultLoot"});
+    let mut taps = Vec::new();
+    for next in [
+        json!({"screen":"BattleResultExp"}),
+        json!({"screen":"Battle"}),
+        json!({"screen":"Unknown","terminalTitle":1.0,"terminalMenu":1.0}),
+    ] {
+        assert_eq!(
+            run_settlement(vec![loot.clone(), next], &mut taps, Duration::from_secs(35)).unwrap(),
+            SettlementStep::Wait
+        );
+    }
+    let reward = |name| {
+        json!({"screen":"Unknown","rows":[label(name,0.5,0.2),
+        label("战斗结果",0.50,0.075),label("关闭",0.5,0.8)]})
+    };
+    assert_eq!(
+        run_settlement(
+            vec![reward("获得概念礼装"), reward("获得圣晶石")],
+            &mut taps,
+            Duration::from_secs(35)
+        )
+        .unwrap(),
+        SettlementStep::Wait
+    );
+    assert!(taps.is_empty());
+    run_settlement(vec![loot.clone(), loot], &mut taps, Duration::from_secs(35)).unwrap();
+    assert_eq!(taps, [crate::runner::BATTLE_RESULT_LOOT_NEXT]);
+}
+
+#[test]
+fn friend_limit_modal_has_priority_over_the_underlying_skip() {
+    let mut taps = Vec::new();
+    let prompt = json!({"screen":"BattleResultFriendRequest","friend_limit_reached":1.0,
+        "friend_limit_close":1.0,"rows":[label("已达上限。",0.4926,0.465),label("关闭",0.504,0.781)]});
+    let bare = json!({"screen":"BattleResultFriendRequest"});
+    for key in ["friend_limit_close", "friend_limit_reached"] {
+        let mut partial = prompt.clone();
+        partial[key] = json!(0.0);
+        assert_eq!(
+            run_settlement(vec![partial], &mut taps, Duration::from_secs(35)).unwrap(),
+            SettlementStep::Wait
+        );
+    }
+    run_settlement(
+        vec![prompt.clone(), bare.clone()],
+        &mut taps,
+        Duration::from_secs(35),
+    )
+    .unwrap();
+    assert!(taps.is_empty());
+    run_settlement(
+        vec![prompt.clone(), prompt],
+        &mut taps,
+        Duration::from_secs(35),
+    )
+    .unwrap();
+    assert_eq!(taps, [Point::new(0.502, 0.779)]);
+    run_settlement(vec![bare.clone(), bare], &mut taps, Duration::from_secs(35)).unwrap();
+    assert_eq!(taps[1], crate::runner::BATTLE_RESULT_FRIEND_SKIP);
+}

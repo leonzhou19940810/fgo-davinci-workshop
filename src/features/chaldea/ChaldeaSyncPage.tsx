@@ -44,7 +44,7 @@ export function ChaldeaSyncPage({ onBack, onNavigationLockChange, initialCalcula
       </section>}
       {workspace?.phase === "waiting" && <section className="chaldea-waiting" aria-label="等待游戏登录"><Spinner size="2" /><div><Text as="div" weight="medium">请在模拟器里正常重新登录 FGO</Text><Text as="div" size="2" color="gray" mt="1">收到本次登录数据后自动导入。游戏会保持打开，你可以随时取消。</Text></div></section>}
       {snapshot ? <ChaldeaAccountView key={`${snapshot.server}:${snapshot.accountId}`} snapshot={snapshot} initialCalculator={calculator} {...calculatorProps} />
-        : calculator ? <BondCalculatorView onProjectSaved={calculatorProps.onProjectSaved} />
+        : calculator ? <BondCalculatorView onCommand={calculatorProps.onCommand} />
         : !sync.initialLoading && !setup && <section className="chaldea-empty-state"><span className="chaldea-empty-mark" aria-hidden="true">◇</span><Text as="div" size="3" weight="medium">尚未同步账号</Text><Text as="p" size="2" color="gray">同步后查看持有从者、概念礼装、道具、羁绊与冠位资料。</Text>
           <Flex gap="3" justify="center" wrap="wrap" mt="3">{importButton}<Button variant="outline" onClick={() => setCalculator(true)}>羁绊计算器</Button></Flex>
         </section>}

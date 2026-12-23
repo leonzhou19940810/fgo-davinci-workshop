@@ -7,13 +7,12 @@ import {
 import {
   arrayMove
 } from "@dnd-kit/sortable";
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import grandBondIconSrc from "../../../src-tauri/resources/images/icon_grand_bond_ce.png";
 import grandBondNpIconSrc from "../../../src-tauri/resources/images/icon_grand_bond_ce_np.png";
 import mlbIconSrc from "../../../src-tauri/resources/images/icon_mlb_mark.png";
-import { invoke } from "../../tauri";
 import { ownedCatalogSummary } from "../chaldea/useChaldeaAccountSnapshot";
-import { PendingProjectWrites, type OperationKeys } from "../projects/pendingProjectWrites";
+import type { OperationKeys, ProjectChange } from "../projects/projectSaveQueue";
 import type { CraftEssence } from "../../types/craftEssence";
 import type {
   OwnedGrandSlotChange,
@@ -61,28 +60,6 @@ function displayCe(catalog: CraftEssence[], id: number): CraftEssence {
   return catalog.find(ce => ce.id === id) ?? { id, name: `未收录礼装 #${id}`, category: "other", rarity: 0 };
 }
 
-// The workspace applies edits to IPC responses. Standalone grids can still
-// supply plain value callbacks, with a per-grid queue until props catch up.
-function useGridEditor<T>(
-  value: T | null,
-  save: ((next: T) => void | Promise<void>) & { edit?: (keys: OperationKeys, change: (latest: T) => T) => void },
-  writes: PendingProjectWrites,
-  projectId: string,
-) {
-  const latest = useRef(value);
-  useLayoutEffect(() => { latest.current = value; }, [value]);
-  return (keys: OperationKeys, change: (current: T) => T) => {
-    if (save.edit) return save.edit(keys, change);
-    void writes.enqueue(projectId, keys, async () => {
-      const base = latest.current;
-      if (!base) return;
-      const next = change(base);
-      await save(next);
-      if (latest.current === base) latest.current = next;
-    }).catch(console.error);
-  };
-}
-
 function grandCeFields(project: Project) {
   const ids = normalizeSupportGrandCraftEssenceIds(project.supportGrandCraftEssenceIds);
   return {
@@ -105,7 +82,7 @@ export function useContentGrid({
   onClearSupportServant,
   onDeleteSlotServant,
   accountSnapshot = null
-}: ContentGridProps & { onDeleteSlotServant?: DeleteSlotServant }) {
+}: ContentGridProps & { onDeleteSlotServant: DeleteSlotServant }) {
   const slots: SlotItem[] = useMemo(() => inputSlots.map((slot: SlotItem) => {
     if (slot.type !== "support") return slot;
     const saved = activeProject?.slots.find(item => item.id === slot.id);
@@ -118,9 +95,10 @@ export function useContentGrid({
       craftEssenceMlbRequired: slot.craftEssenceMlbRequired ?? saved?.craftEssenceMlbRequired,
     };
   }), [inputSlots, activeProject, craftEssences]);
-  const [gridWrites] = useState(() => new PendingProjectWrites());
-  const editProject = useGridEditor(activeProject, onUpdateActiveProject, gridWrites, activeProject?.id ?? "");
-  const editSlots = useGridEditor(slots, onSlotsChange, gridWrites, activeProject?.id ?? "");
+  const editProject = (keys: OperationKeys, edit: ProjectChange) => {
+    if (activeProject) void onUpdateActiveProject(activeProject.id, keys, edit).catch(console.error);
+  };
+  const editSlots = onSlotsChange;
   const accountCatalog = useMemo(() => ownedCatalogSummary(accountSnapshot), [accountSnapshot]);
   const [servantPicker, setServantPicker] = useState<{ slotId: string } | null>(null);
   const activeSlotId = servantPicker?.slotId;
@@ -236,7 +214,6 @@ export function useContentGrid({
   const handleGrandModeToggle = () => {
     if (!activeProject) return;
     editProject("support:grand-mode", latest => ({
-      ...latest,
       ...grandCeFields(latest),
       supportGrandMode: !(latest.supportGrandMode ?? false),
     }));
@@ -301,7 +278,7 @@ export function useContentGrid({
       fields.supportGrandCraftEssenceIds[index] = ids[0] ?? null;
       if (mlbRequiredOverride != null) fields.supportGrandCraftEssenceMlbRequired[index] = mlbRequiredOverride;
       if (index === 1 && ids.length === 0) fields.supportGrandBondCeMode = "any";
-      return { ...latest, ...fields };
+      return fields;
     });
   };
 
@@ -372,14 +349,13 @@ export function useContentGrid({
     editProject(`ce:grand:${activeCeTarget.index}:mlb`, latest => {
       const mlb = normalizeSupportGrandCraftEssenceMlbRequired(latest.supportGrandCraftEssenceMlbRequired);
       mlb[activeCeTarget.index] = required;
-      return { ...latest, supportGrandCraftEssenceMlbRequired: mlb };
+      return { supportGrandCraftEssenceMlbRequired: mlb };
     });
   };
 
   const handleGrandBondCeModeChange = (mode: SupportGrandBondCeMode) => {
     if (!activeProject) return;
-    editProject("support:bond-mode", latest => ({
-      ...latest,
+    editProject("support:bond-mode", () => ({
       supportGrandBondCeMode: mode,
     }));
   };
@@ -392,8 +368,7 @@ export function useContentGrid({
       // `RunConfig::support_servant_id`. Leave `slots` untouched for the
       // support row — the support visual derives from the project.
       if (activeProject) {
-        editProject("support:servant", latest => ({
-          ...latest,
+        editProject("support:servant", () => ({
           supportServantId: servant.id,
           supportServantVariantKey: servant.variantKey,
         }));
@@ -483,8 +458,7 @@ export function useContentGrid({
     appendSkillLevels: SupportAppendSkillLevelMins;
   }) => {
     if (!activeProject) return;
-    editProject("support:settings", latest => ({
-      ...latest,
+    editProject("support:settings", () => ({
       supportGrandMode: next.grandMode,
       supportClassFilter: next.supportClassFilter,
       supportServantLevelMin: next.servantLevel,
@@ -510,15 +484,7 @@ export function useContentGrid({
 
   const handleDeleteConfirm = (slotId: string) => {
     if (!activeProject) return Promise.resolve();
-    if (onDeleteSlotServant) return onDeleteSlotServant(activeProject.id, slotId);
-    return invoke<{ project: Project }>("delete_slot_servant", {
-      projectId: activeProject.id,
-      slotId,
-    })
-      .then(({ project }) => {
-        void onUpdateActiveProject(project);
-      })
-      .catch(() => { });
+    return onDeleteSlotServant(activeProject.id, slotId);
   };
 
   const handlePortraitSettingsOpen = (slot: SlotItem) => {

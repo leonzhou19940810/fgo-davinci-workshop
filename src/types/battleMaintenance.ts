@@ -1,3 +1,4 @@
+import type { InventoryEnhanceSettings } from "./project";
 import type { AutoDreamfireSettings, BondRotationSettings, StormPodRestockSettings } from "./project";
 
 export interface DreamfireReceipt {
@@ -21,6 +22,7 @@ export interface BattleMaintenanceSettings {
   restock: StormPodRestockSettings;
   rotation: BondRotationSettings;
   autoDreamfire: AutoDreamfireSettings;
+  inventoryEnhance?: InventoryEnhanceSettings;
   recommendationBaseBond: number;
   rotationOptions: {
     slots: { slotId: string; slotIndex: number; servantId: number | null; name: string; lockedReason: string | null }[];
@@ -32,7 +34,7 @@ export interface BattleMaintenanceSettings {
 
 export interface BattleMaintenanceSummary {
   id: string;
-  phase: "running" | "restockPending" | "submitted" | "returning" | "paused" | "finished" | "cancelled";
+  phase: "running" | "enhancePending" | "restockPending" | "submitted" | "returning" | "paused" | "finished" | "cancelled";
   message: string;
   completedRuns: number;
   remainingRuns: number | null;
@@ -44,6 +46,11 @@ export interface BattleMaintenanceSummary {
   rotationAdvice?: Record<string, string>;
   dreamfiresUsed: number;
   dreamfireLimit: number;
+  enhancedBatches?: number;
+  enhancedCards?: number;
+  enhancedQp?: number;
+  enhanceTriggers?: number;
+  pendingEnhancement?: boolean;
   needsVerification: boolean;
   canRetry: boolean;
 }

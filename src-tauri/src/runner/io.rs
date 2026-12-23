@@ -101,6 +101,13 @@ pub(crate) trait ObservationPort: Send {
     }
     fn scene(&mut self) -> Reading<Option<(u32, u32)>>;
     fn ocr(&mut self, area: NormRect) -> Reading<OcrRegionResult>;
+    fn ordinary_dialog(&mut self, area: NormRect) -> Reading<OcrRegionResult> {
+        self.ocr(area)
+    }
+    fn input_pending(&mut self) {}
+    fn raid_ocr(&mut self, area: NormRect, _title: &str) -> Reading<OcrRegionResult> {
+        self.ocr(area)
+    }
     fn ocr_with_min_score(&mut self, area: NormRect, _min_score: f64) -> Reading<OcrRegionResult> {
         self.ocr(area)
     }
@@ -257,6 +264,15 @@ impl ObservationPort for SidecarClient {
     }
     fn ocr(&mut self, area: NormRect) -> Reading<OcrRegionResult> {
         self.ocr_region(None, area)
+    }
+    fn ordinary_dialog(&mut self, area: NormRect) -> Reading<OcrRegionResult> {
+        self.compact_dialog(area)
+    }
+    fn input_pending(&mut self) {
+        self.invalidate_dialog_read();
+    }
+    fn raid_ocr(&mut self, area: NormRect, title: &str) -> Reading<OcrRegionResult> {
+        self.ocr_activity(None, area, Some(title))
     }
     fn ocr_with_min_score(&mut self, area: NormRect, min_score: f64) -> Reading<OcrRegionResult> {
         self.ocr_region_with_min_score(None, area, min_score)
@@ -423,6 +439,34 @@ impl RunnerIo {
 }
 
 impl Runner {
+    pub(super) fn start_ocr_metrics(&mut self) {
+        if let Some(cv) = self.io.desktop().and_then(|host| host.cv.as_mut()) {
+            cv.begin_battle_ocr_stats();
+        }
+    }
+
+    pub(super) fn report_ocr_metrics(&mut self) {
+        if let Some(summary) = self
+            .io
+            .desktop()
+            .and_then(|host| host.cv.as_mut())
+            .and_then(|cv| cv.take_battle_ocr_stats())
+        {
+            self.emit_debug("Battle", &summary);
+        }
+    }
+
+    pub(super) fn recycle_idle_ocr(&mut self) {
+        if let Some(cv) = self.io.desktop().and_then(|host| host.cv.as_mut()) {
+            if let Err(error) = cv.recycle_ocr_if_due() {
+                self.emit_debug(
+                    "Battle",
+                    &format!("[ocr] 空档预热未完成，下一次识别会按需启动 {error}"),
+                );
+            }
+        }
+    }
+
     pub(super) fn app(&self) -> &crate::ProfileApp {
         self.io.app().expect("desktop-only operation")
     }

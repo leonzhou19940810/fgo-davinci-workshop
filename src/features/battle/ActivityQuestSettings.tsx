@@ -1,3 +1,4 @@
+import type { ProjectPatch } from "../projects/projectSaveQueue";
 import { useEffect, useRef, useState } from "react";
 import { Box, Button, Flex, Select, Text, TextField } from "@radix-ui/themes";
 import { MagnifyingGlassIcon } from "@radix-ui/react-icons";
@@ -24,7 +25,7 @@ function searchText(text: string) {
 export function ActivityQuestSettings({ project, disabled, onUpdate, onStateChange }: {
   project: Project;
   disabled: boolean;
-  onUpdate: (project: Project) => Promise<void>;
+  onUpdate: ProjectPatch;
   onStateChange: (state: ActivitySelectionState) => void;
 }) {
   const [quests, setQuests] = useState<ActivityQuest[]>([]);
@@ -92,7 +93,7 @@ export function ActivityQuestSettings({ project, disabled, onUpdate, onStateChan
     busyRef.current = true;
     setAttempt({ target: next }); setSaveError(""); setSaving(true);
     onStateChange({ projectId: project.id, busy: true, blocked: true, title: quests.find(quest => quest.questId === next?.questId)?.title ?? null });
-    try { await onUpdate({ ...project, activityQuest: next }); }
+    try { await onUpdate(project.id, "activityQuest", () => ({ activityQuest: next })); }
     catch (error) { if (mounted.current) setSaveError(`选关未保存：${String(error)}`); }
     finally { busyRef.current = false; if (mounted.current) setSaving(false); }
   }

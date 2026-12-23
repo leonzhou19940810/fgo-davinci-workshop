@@ -56,9 +56,31 @@ pub(crate) enum SupportClassFilterAction {
     CnExtra(ExtraClassFilter),
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum AllTabPurpose {
+    MatchPin,
+    VerifyGuests,
+    RefreshTimeout,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) enum AllTabState {
+    #[default]
+    Inactive,
+    Waiting {
+        after: Option<u64>,
+        since: Instant,
+        purpose: AllTabPurpose,
+    },
+    Ready {
+        after: u64,
+    },
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SupportClassSearchProgress {
     pub(crate) tab_done: bool,
+    pub(super) all_tab: AllTabState,
     searching_all_classes: bool,
 }
 

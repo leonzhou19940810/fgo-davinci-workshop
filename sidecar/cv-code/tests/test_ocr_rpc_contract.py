@@ -116,6 +116,19 @@ def test_ocr_reachable_handlers_share_worker_and_transport_budgets():
     for command in sorted(commands):
         variant = "".join(word.capitalize() for word in command.split("_"))
         callers = [m for m in methods if f"SidecarCommand::{variant}," in m]
+        if command == "find_enhancement_servant_grid":
+            # Only the cn_bond branch invokes OCR. Verify the early return,
+            # the ordinary path's call graph and *both* transport contracts.
+            grid, = functions["_find_enhancement_servant_grid"]
+            branch, = [n for n in grid.body if isinstance(n, ast.If)
+                       and ast.unparse(n.test) == "cmd.get('layout') == 'cn_bond'"]
+            assert isinstance(branch.body[-1], ast.Return) and not branch.orelse
+            assert refs(branch) & reachable
+            assert not any(refs(n) & reachable for n in grid.body if n is not branch)
+            ordinary, = [m for m in callers if '"anchorTemplateKey"' in m and '"layout"' not in m]
+            assert "self.send_recv(&req)?" in ordinary and "send_recv_with_timeout" not in ordinary
+            callers = [m for m in callers if m != ordinary]
+            assert len(callers) == 1 and re.search(r'"layout"\s*:\s*"cn_bond"', callers[0])
         assert callers and all(re.search(
             r"send_recv_with_timeout\(\s*&req,\s*RECOVERABLE_OCR_COMMAND_TIMEOUT,?\s*\)", m
         ) and not re.search(r"\.send_recv\(", m) for m in callers), command

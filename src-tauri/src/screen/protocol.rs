@@ -51,6 +51,7 @@ pub(super) enum SidecarCommand {
     ReadRegionLuma,
     RecognizeOwnedGrandCe,
     ReleaseOcr,
+    RecycleOcrIfDue,
     SetDigitRecognitionMode,
     SetSequenceRecognitionMode,
     SetServer,

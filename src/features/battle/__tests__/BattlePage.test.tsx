@@ -1,6 +1,6 @@
 import { describe,expect,it,vi } from "vitest";
 
-import { screen,waitFor } from "@testing-library/react";
+import { act, screen,waitFor } from "@testing-library/react";
 
 import userEvent from "@testing-library/user-event";
 
@@ -323,15 +323,16 @@ it("keeps cleared apples across rapid repeat-mode change before update_project r
   await user.click(await screen.findByRole("button", { name: "清空苹果" }));
   await user.click(screen.getByRole("radio", { name: /无限/ }));
 
-  expect(pendingUpdates.length).toBeGreaterThanOrEqual(2);
+  expect(pendingUpdates).toHaveLength(1);
+  expect(screen.getByRole("radio", { name: /无限/ })).toBeChecked();
+  await act(async () => pendingUpdates[0].resolve());
+  expect(pendingUpdates).toHaveLength(2);
   for (const update of pendingUpdates) {
     expect(update.project.apRecoveryItems).toEqual([]);
   }
   expect(pendingUpdates[pendingUpdates.length - 1].project.repeatMode).toBe("infinite");
 
-  for (const update of pendingUpdates) {
-    update.resolve();
-  }
+  await act(async () => pendingUpdates[pendingUpdates.length - 1].resolve());
 
   expect(await screen.findByText("未勾选苹果（体力不足将停止）")).toBeVisible();
   expect(screen.getByRole("checkbox", { name: /黄金果实/ })).not.toBeChecked();
@@ -372,15 +373,19 @@ it("keeps unchecked Saint Quartz across rapid select-all-apples and priority swi
   await user.click(screen.getByRole("button", { name: "一键勾选全部苹果（不含圣晶石）" }));
   await user.click(screen.getByRole("radio", { name: /小苹果优先/ }));
 
+  expect(pendingUpdates).toHaveLength(1);
+  expect(screen.getByRole("checkbox", { name: /圣晶石/ })).not.toBeChecked();
+  expect(screen.getByRole("radio", { name: /小苹果优先/ })).toBeChecked();
+  await act(async () => pendingUpdates[0].resolve());
+  expect(pendingUpdates).toHaveLength(2);
+  await act(async () => pendingUpdates[1].resolve());
   expect(pendingUpdates).toHaveLength(3);
   expect(pendingUpdates[0].project.apRecoveryItems).toEqual([]);
   expect(pendingUpdates[1].project.apRecoveryItems).toEqual(["gold", "silver", "bronze", "copper"]);
   expect(pendingUpdates[2].project.apRecoveryItems).toEqual(["gold", "silver", "bronze", "copper"]);
   expect(pendingUpdates[2].project.apRecoveryOrder).toBe("smallFirst");
 
-  for (const update of pendingUpdates) {
-    update.resolve();
-  }
+  await act(async () => pendingUpdates[pendingUpdates.length - 1].resolve());
 
   expect(await screen.findByText("已勾选 4 项")).toBeVisible();
   expect(screen.getByRole("checkbox", { name: /圣晶石/ })).not.toBeChecked();

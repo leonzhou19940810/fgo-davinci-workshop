@@ -20,6 +20,7 @@ pub(crate) use bond::{
     finish_ember_after_bond, start_battle_after_bond,
 };
 use engine::apply_batch;
+pub(super) use engine::verified_readback;
 use runtime::{after_battle, farming_route_token, DeviceContinuation};
 
 #[derive(Clone, Serialize, Deserialize)]

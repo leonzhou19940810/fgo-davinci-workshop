@@ -334,13 +334,17 @@ fn read_raid_map(
     title: &str,
     ap: u32,
 ) -> io::Reading<RaidList> {
+    // Use the same target-aware AP recheck on return as at first ingress.
     let rows = port
-        .ocr(NormRect {
-            x: 0.,
-            y: 0.,
-            w: 1.,
-            h: 1.,
-        })?
+        .raid_ocr(
+            NormRect {
+                x: 0.,
+                y: 0.,
+                w: 1.,
+                h: 1.,
+            },
+            title,
+        )?
         .fragments;
     let list = raid_list(&rows, title, ap);
     if list == RaidList::Unreadable {
@@ -358,6 +362,31 @@ fn read_raid_map(
     } else {
         RaidList::Unreadable
     })
+}
+
+#[test]
+fn raid_return_uses_the_same_cost_recheck_as_entrance() {
+    let title = "大蛇·冻土 追忆战α";
+    let mut port = crate::screen::SidecarClient::scripted(move |request| {
+        assert_eq!(request["cmd"], "ocr_region");
+        assert_eq!(request["completeActivityTitles"], true);
+        assert_eq!(request["targetTitle"], title);
+        assert_eq!(request["region"]["w"], 1.);
+        assert_eq!(request["region"]["h"], 1.);
+        Ok(serde_json::json!({"fragments": [
+            {"text":"关闭","region":{"x":0.03,"y":0.03,"w":0.06,"h":0.04},"ocrConfidence":1.0},
+            {"text":title,"region":{"x":0.607,"y":0.243,"w":0.139,"h":0.036},"ocrConfidence":0.999},
+            {"text":"AP 40","region":{"x":0.611,"y":0.346,"w":0.051,"h":0.040},"ocrConfidence":0.97}
+        ]}))
+    });
+    assert!(matches!(
+        read_raid_map(&mut port, title, 40).unwrap(),
+        RaidList::Target(_)
+    ));
+    assert_eq!(
+        read_raid_map(&mut port, title, 20).unwrap(),
+        RaidList::WrongAp
+    );
 }
 
 impl Runner {
@@ -434,15 +463,22 @@ impl Runner {
         {
             return Ok(GuardedPoll::Proceed);
         }
-        if is_battle_result_screen(screen) && !self.battle_result_continue_handled {
+        if is_battle_result_screen(screen) && !self.battle_result_continue_accounted {
             self.battle.settlement_pending = true;
         }
-        if !self.battle.settlement_pending
-            || !matches!(screen, Screen::SupportSelect | Screen::TeamConfirm)
-        {
+        if !matches!(screen, Screen::SupportSelect | Screen::TeamConfirm) {
             return Ok(GuardedPoll::Proceed);
         }
-        if !self.account_regular_result()? {
+        // A refill can lead straight to setup without exposing Continue
+        // again. The prior result was counted but its tap never ran.
+        let may_repeat = if self.repeat_decision_pending() {
+            self.may_repeat_after(self.completed_mission_runs)
+        } else if self.battle.settlement_pending {
+            self.account_regular_result()?
+        } else {
+            return Ok(GuardedPoll::Proceed);
+        };
+        if !may_repeat {
             self.transition_lifecycle(RunnerLifecycleEvent::Finished);
             return Ok(GuardedPoll::Stop(Some((
                 "BattleResult",
@@ -556,7 +592,9 @@ impl Runner {
                     return Ok(input);
                 }
                 state.submitted = true;
+                self.arm_inventory_check(inventory_full::Trigger::Raid);
                 state.polls = 0;
+                self.battle_result_continue_accounted = false;
                 self.battle_result_continue_handled = false;
                 self.reset_for_next_mission();
             }

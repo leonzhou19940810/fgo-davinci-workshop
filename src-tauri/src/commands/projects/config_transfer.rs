@@ -291,6 +291,7 @@ pub(crate) fn export_package_for_project_ids(
             .cloned()
             .ok_or_else(|| format!("未找到配置: {project_id}"))?;
         project.auto_dreamfire = None;
+        project.inventory_enhance = None;
         configs.push(ConfigExportEntry {
             battle_scenes: load_battle_scenes_from_root(root, &project.id)?,
             advanced_battle_scenes: load_advanced_battle_scenes_from_root(root, &project.id)?,
@@ -387,6 +388,7 @@ pub(crate) fn parse_config_import_from_bytes(
             Ok(mut entry) => {
                 entry.project = normalize_project(entry.project);
                 entry.project.auto_dreamfire = None;
+                entry.project.inventory_enhance = None;
                 let source_name = entry.project.name.trim().to_string();
                 if source_name.is_empty() {
                     invalid.push(ConfigImportInvalidItem {

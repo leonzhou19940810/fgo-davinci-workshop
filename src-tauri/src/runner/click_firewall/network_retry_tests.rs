@@ -1078,6 +1078,7 @@ fn apple_confirmation_rechecks_item_quantity_and_post_reservation_head() {
         let result = firewall.dispatch_checked(
             &mut device,
             &run.cancel,
+            None,
             Gesture::Tap(ap_recovery::ap_recovery_confirm_point(item)),
             Intent::ConfirmRecovery(item, Some(1)),
             |spend, submit| {

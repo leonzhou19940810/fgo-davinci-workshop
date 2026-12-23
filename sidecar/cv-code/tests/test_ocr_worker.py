@@ -648,7 +648,11 @@ def test_v6_adapter_uses_shared_local_models_and_preserves_wire_results(monkeypa
     assert calls[0] == calls[1]
     assert Path(calls[0]["Rec.model_path"]).name == "PP-OCRv6_rec_small.onnx"
     from mash_cv.ocr_worker import OCR_INTRA_OP_THREADS
-    assert OCR_INTRA_OP_THREADS == min(2, os.cpu_count() or 1)
+    from mash_cv.ocr_worker import inference_threads
+    assert OCR_INTRA_OP_THREADS == inference_threads(os.cpu_count())
+    assert [inference_threads(n) for n in (None, 1, 2, 4, 6, 8, 32)] == [1, 1, 2, 2, 3, 4, 4]
+    assert calls[0]["Global.use_cls"] is False
+    assert calls[0]["Rec.rec_batch_num"] == 16
     assert calls[0]["EngineConfig.onnxruntime.intra_op_num_threads"] == OCR_INTRA_OP_THREADS
     assert calls[0]["EngineConfig.onnxruntime.inter_op_num_threads"] == 1
     images = [np.zeros((8, 16, 3), dtype=np.uint8)] * 2

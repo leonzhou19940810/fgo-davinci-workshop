@@ -15,7 +15,7 @@ from typing import Iterator, Optional
 import numpy as np
 
 from mash_cv.ocr_protocol import read_message, write_message
-from mash_cv.host.process import hidden_process_options
+from mash_cv.host.process import can_stage_ocr_worker, hidden_process_options
 
 
 OCR_WORKER_MAX_REQUESTS = 200
@@ -49,6 +49,7 @@ def ocr_command_budget(seconds: float = OCR_WORKER_TOTAL_BUDGET_SECONDS) -> Iter
     _command_budget_state.start = prev_start if effective == prev else start
     if prev is None:
         _command_budget_state.timeout = None
+        _command_budget_state.samples = []
     try:
         yield effective
         # A domain reader may catch a failed digit crop and continue scanning
@@ -60,6 +61,11 @@ def ocr_command_budget(seconds: float = OCR_WORKER_TOTAL_BUDGET_SECONDS) -> Iter
         _command_budget_state.start = prev_start
         if prev is None:
             _command_budget_state.timeout = None
+            _command_budget_state.samples = None
+
+
+def command_samples() -> list:
+    return getattr(_command_budget_state, "samples", None) or []
 
 
 def _active_command_deadline() -> Optional[float]:
@@ -241,6 +247,9 @@ class OcrWorkerClient:
     ) -> None:
         self.server = server if server in ("JP", "CN", "TW") else "JP"
         self._worker: Optional[_WorkerProcess] = None
+        self._preparing: Optional[int] = None
+        self._standby: Optional[_WorkerProcess] = None
+        self._warm_failed = False
         self._next_id = 1
         self._generation = 0
         self._request_count = 0
@@ -283,8 +292,107 @@ class OcrWorkerClient:
                 return
             self._idle_timer = None
             worker = self._detach_worker_locked("idle-timeout")
+            spare = self._cancel_preheat_locked()
         if worker is not None:
             worker.close()
+        if spare is not None:
+            spare.close()
+
+    def _due(self) -> bool:
+        return self._worker is not None and (
+            self._request_count >= 0.8 * OCR_WORKER_MAX_REQUESTS
+            or self._detect_request_count >= 0.8 * OCR_WORKER_MAX_DETECT_REQUESTS
+            or time.monotonic() - self._started_at >= 0.8 * OCR_WORKER_MAX_LIFETIME_SECONDS
+        )
+
+    def _cancel_preheat_locked(self) -> Optional[_WorkerProcess]:
+        self._preparing = None
+        standby, self._standby = self._standby, None
+        return standby
+
+    def _warm_worker(self, generation: int, deadline: float) -> _WorkerProcess:
+        worker = _WorkerProcess(generation)
+        try:
+            response = worker.request(
+                {"id": 0, "action": "warmup", "server": self.server}, [],
+                max(0.0, deadline - time.monotonic()), deadline=deadline,
+            )
+            if not response.get("ok"):
+                raise RuntimeError("OCR model warmup failed")
+            return worker
+        except Exception:
+            worker.close(deadline=deadline)
+            raise
+
+    def _preheat(self, generation: int) -> None:
+        # A warmup failure never replaces the live reader or its safety deadline.
+        worker = None
+        try:
+            worker = self._warm_worker(generation, time.monotonic() + OCR_WORKER_PING_TIMEOUT_SECONDS)
+        except Exception as exc:
+            print(f"[mash-cv-ocr] preheat unavailable: {exc}", file=sys.stderr, flush=True)
+        with self._idle_lock:
+            if generation == self._preparing:
+                self._preparing = None
+                self._warm_failed = worker is None
+                self._standby, worker = worker, None
+        if worker is not None:
+            worker.close()
+
+    def _schedule_preheat(self) -> None:
+        if (not self._due() or self._preparing is not None or self._standby is not None
+                or self._warm_failed or not can_stage_ocr_worker()):
+            return
+        with self._idle_lock:
+            self._generation += 1
+            self._preparing = self._generation
+            task = threading.Thread(target=self._preheat, args=(self._generation,), daemon=True)
+        try:
+            task.start()
+        except RuntimeError:
+            with self._idle_lock:
+                self._preparing = None
+                self._warm_failed = True
+
+    def _adopt_ready(self, deadline: float) -> bool:
+        with self._idle_lock:
+            if self._standby is None or not self._due():
+                return False
+            previous = self._detach_worker_locked("preheated")
+            self._worker, self._standby = self._standby, None
+            self._started_at = time.monotonic()
+            self._warm_failed = False
+        if previous is not None:
+            previous.close(deadline=deadline)
+        return True
+
+    def recycle_ocr_if_due(self) -> bool:
+        """Loading/settlement gap. Low-memory hosts never overlap two engines."""
+        deadline = min(_active_command_deadline() or float("inf"),
+                       time.monotonic() + OCR_WORKER_PING_TIMEOUT_SECONDS)
+        with self._idle_lock:
+            if self._busy or not self._due():
+                return False
+            self._cancel_idle_timer_locked()
+            self._busy = True
+        try:
+            if self._adopt_ready(deadline):
+                return True
+            if self._preparing is not None:
+                return False
+            if not self._warm_failed and can_stage_ocr_worker():
+                self._schedule_preheat()
+                return False
+            self.close("safe-gap", deadline=deadline)
+            self._generation += 1
+            self._worker = self._warm_worker(self._generation, deadline)
+            self._started_at = time.monotonic()
+            self._warm_failed = False
+            return True
+        finally:
+            with self._idle_lock:
+                self._busy = False
+                self._schedule_idle_reap_locked()
 
     def _spawn(self, *, deadline: float, ping_timeout: float) -> _WorkerProcess:
         self._generation += 1
@@ -302,6 +410,7 @@ class OcrWorkerClient:
             worker.close(deadline=deadline)
             raise
         self._worker = worker
+        self._warm_failed = False
         self._request_count = 0
         self._detect_request_count = 0.0
         self._started_at = time.monotonic()
@@ -319,6 +428,7 @@ class OcrWorkerClient:
         deadline: float,
         ping_timeout: float,
     ) -> _WorkerProcess:
+        self._adopt_ready(deadline)
         if self._worker is not None and (
             self._request_count >= OCR_WORKER_MAX_REQUESTS
             or self._detect_request_count >= OCR_WORKER_MAX_DETECT_REQUESTS
@@ -342,6 +452,7 @@ class OcrWorkerClient:
         recycle_after: bool = False,
         text_score: Optional[float] = None,
         chapter_map: bool = False,
+        det_limit: Optional[dict] = None,
     ) -> dict:
         if getattr(_command_budget_state, "timeout", None) is not None:
             raise TimeoutError(_command_budget_state.timeout)
@@ -387,6 +498,8 @@ class OcrWorkerClient:
                 }
                 if text_score is not None:
                     header["textScore"] = max(0.0, min(1.0, float(text_score)))
+                if det_limit is not None and text_score is None and not chapter_map:
+                    header["detLimit"] = det_limit
                 if compact_map_retry:
                     header["compactMap"] = True
                 try:
@@ -416,17 +529,25 @@ class OcrWorkerClient:
                         raise
                     if not response.get("ok"):
                         raise RuntimeError(str(response.get("error", "OCR worker request failed")))
+                    samples = getattr(_command_budget_state, "samples", None)
+                    if samples is not None:
+                        samples.append([round(float(response.get("elapsed", 0)) * 1000, 3),
+                                        int(response.get("coldStart", False))])
                     self._request_count += 1
                     if action == "detect":
                         self._detect_request_count += self._detect_weight(images)
                     if recycle_after:
                         self.close("large-detect", deadline=deadline)
+                    elif self._adopt_ready(deadline):
+                        pass
                     elif self._request_count >= OCR_WORKER_MAX_REQUESTS:
                         self.close("request-limit", deadline=deadline)
                     elif self._detect_request_count >= OCR_WORKER_MAX_DETECT_REQUESTS:
                         self.close("detect-limit", deadline=deadline)
                     elif time.monotonic() - self._started_at >= OCR_WORKER_MAX_LIFETIME_SECONDS:
                         self.close("lifetime-limit", deadline=deadline)
+                    else:
+                        self._schedule_preheat()
                     if time.monotonic() >= deadline:
                         raise TimeoutError(budget_error())
                     return response
@@ -459,6 +580,7 @@ class OcrWorkerClient:
         recycle_after: bool = False,
         text_score: Optional[float] = None,
         chapter_map: bool = False,
+        det_limit: Optional[dict] = None,
     ):
         response = self._request(
             "detect",
@@ -466,6 +588,7 @@ class OcrWorkerClient:
             recycle_after=recycle_after,
             text_score=text_score,
             chapter_map=chapter_map,
+            det_limit=det_limit,
         )
         result = [tuple(item) for item in response.get("result", [])]
         return result, float(response.get("elapsed", 0.0))
@@ -497,5 +620,7 @@ class OcrWorkerClient:
     def close(self, reason: str = "requested", *, deadline: Optional[float] = None) -> None:
         with self._idle_lock:
             worker = self._detach_worker_locked(reason)
-        if worker is not None:
-            worker.close(deadline=deadline if deadline is not None else _active_command_deadline())
+            spare = self._cancel_preheat_locked()
+        for process in (worker, spare):
+            if process is not None:
+                process.close(deadline=deadline if deadline is not None else _active_command_deadline())

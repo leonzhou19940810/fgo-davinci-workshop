@@ -89,7 +89,15 @@ fn static_skip_still_opens_the_owned_grand_popup_and_reports_wrong_ce() {
     );
     runner.touch.observe(Screen::TeamConfirm);
     let cv = SidecarClient::scripted(move |req| match req["cmd"].as_str().unwrap() {
-        "get_frame" => Ok(json!({"ok": true, "pngB64": "AA=="})),
+        "get_frame" => {
+            assert_eq!(req["requireLive"], true);
+            assert_eq!(req["format"], "png");
+            assert!(req["outputPath"]
+                .as_str()
+                .unwrap()
+                .ends_with("grand-ce.png"));
+            Ok(json!({"ok": true, "written": true, "width": 1920, "height": 1080}))
+        }
         "detect" => Ok(json!({"screen": "TeamConfirm"})),
         "verify_team_slots" => {
             assert_eq!(req["targets"][0]["slotIndex"], 0);
@@ -139,7 +147,15 @@ fn skipped_static_check_cannot_authorize_a_grand_tap_for_the_wrong_servant() {
     let mut runner = grand_runner(|config| config.skip_static_team_verification = true);
     let mut result = runner.check_team(Path::new("unused"));
     let cv = SidecarClient::scripted(|req| match req["cmd"].as_str().unwrap() {
-        "get_frame" => Ok(json!({"ok": true, "pngB64": "AA=="})),
+        "get_frame" => {
+            assert_eq!(req["requireLive"], true);
+            assert_eq!(req["format"], "png");
+            assert!(req["outputPath"]
+                .as_str()
+                .unwrap()
+                .ends_with("grand-ce.png"));
+            Ok(json!({"ok": true, "written": true, "width": 1920, "height": 1080}))
+        }
         "detect" => Ok(json!({"screen": "TeamConfirm"})),
         "verify_team_slots" => Ok(json!({"issues": [{
             "slotIndex": 0, "kind": "servant", "expectedName": "预期从者", "reason": "从者不符"

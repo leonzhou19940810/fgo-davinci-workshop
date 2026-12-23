@@ -1,3 +1,4 @@
+import type { EmberTarget } from "./emberWorkflow";
 import type { ActivityQuestTarget } from "./activityQuest";
 import type { ProjectRecognitionSettings } from "./recognition";
 
@@ -173,11 +174,21 @@ export interface BondRotationSettings {
   slots: BondRotationSlot[];
 }
 
+export interface InventoryEnhanceSettings {
+  enabled: boolean;
+  targets: EmberTarget[];
+  preserveFiveStar: boolean;
+  maxBatches: number;
+  maxTriggers: number;
+  minQpReserve: number;
+}
+
 export interface Project {
   activityQuest?: ActivityQuestTarget | null;
   stormPodRestock?: StormPodRestockSettings | null;
   bondRotation?: BondRotationSettings | null;
   autoDreamfire?: AutoDreamfireSettings | null;
+  inventoryEnhance?: InventoryEnhanceSettings | null;
   useTeapot?: boolean;
   useStormPod?: boolean;
   id: string;

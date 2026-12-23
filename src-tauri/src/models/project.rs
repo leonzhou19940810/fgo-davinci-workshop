@@ -437,6 +437,79 @@ impl AutoDreamfireSettings {
 
 /// Explicit per-run navigation target and the per-entry cost ceiling selected
 /// with it. A cheaper live quote is allowed; a higher quote requires re-selection.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EmberTarget {
+    pub(crate) serial: String,
+    pub(crate) servant: String,
+    pub(crate) current: u32,
+    pub(crate) cap: u32,
+    pub(crate) remaining: u64,
+    pub(crate) portrait: Vec<u8>,
+    pub(crate) thumbnail: Vec<u8>,
+    #[serde(default)]
+    pub(crate) hp: Option<u64>,
+    #[serde(default)]
+    pub(crate) attack: Option<u64>,
+}
+
+/// Local-only authorization. Profile export and formation sharing strip the
+/// complete queue, including its device binding and image fingerprints.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct InventoryEnhanceSettings {
+    pub enabled: bool,
+    pub targets: Vec<EmberTarget>,
+    pub preserve_five_star: bool,
+    pub max_batches: u32,
+    pub max_triggers: u32,
+    pub min_qp_reserve: u64,
+}
+
+impl Default for InventoryEnhanceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            targets: Vec::new(),
+            preserve_five_star: false,
+            max_batches: 5,
+            max_triggers: 10,
+            min_qp_reserve: 5_000_000,
+        }
+    }
+}
+
+impl InventoryEnhanceSettings {
+    pub(crate) fn validate_for(&self, serial: &str) -> Result<(), String> {
+        if !self.enabled || !(1..=5).contains(&self.targets.len()) {
+            return Err("请在从者强化页记录 1 到 5 名满仓强化目标，或关闭满仓自动强化".into());
+        }
+        if self.max_batches == 0 || self.max_triggers == 0 {
+            return Err("满仓强化每次批数和任务触发次数必须为正整数".into());
+        }
+        for (i, t) in self.targets.iter().enumerate() {
+            if t.serial != serial || serial.is_empty() {
+                return Err(format!("强化目标 {} 来自其他设备，请重新记录", i + 1));
+            }
+            if t.servant.trim().is_empty()
+                || t.portrait.len() != 360
+                || t.thumbnail.is_empty()
+                || t.hp.is_none()
+                || t.attack.is_none()
+                || t.current == 0
+                || t.current > t.cap
+                || (t.current < t.cap && t.remaining == 0)
+            {
+                return Err(format!("强化目标 {} 信息不全，请重新记录", i + 1));
+            }
+            if self.targets[..i].iter().any(|p| p == t) {
+                return Err(format!("强化目标 {} 已记录过，请移除重复项", i + 1));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityQuestTarget {
@@ -456,6 +529,8 @@ pub struct Project {
     pub bond_rotation: Option<BondRotationSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_dreamfire: Option<AutoDreamfireSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) inventory_enhance: Option<InventoryEnhanceSettings>,
     /// Legacy one-way deserialization field migrated into `ProjectSlot.owned_grand_*`.
     #[serde(default, skip_serializing)]
     pub owned_grand: Option<OwnedGrand>,

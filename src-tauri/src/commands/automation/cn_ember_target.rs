@@ -5,21 +5,7 @@ use super::{
     *,
 };
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct EmberTarget {
-    pub(crate) serial: String,
-    pub(crate) servant: String,
-    pub(crate) current: u32,
-    pub(crate) cap: u32,
-    pub(crate) remaining: u64,
-    pub(crate) portrait: Vec<u8>,
-    pub(crate) thumbnail: Vec<u8>,
-    #[serde(default)]
-    pub(crate) hp: Option<u64>,
-    #[serde(default)]
-    pub(crate) attack: Option<u64>,
-}
+pub(crate) use crate::models::EmberTarget;
 
 impl EmberTarget {
     pub(crate) fn matches_batch(&self, batch: &EmberBatch) -> bool {
@@ -480,6 +466,83 @@ mod tests {
     }
 }
 
-pub(crate) fn list_page_signature(frame: &Path) -> Result<PageSignature, String> {
-    Ok(Pixels::read(frame)?.signature())
+// Dreamfire advances more than one small card per swipe. Direction alone
+// cannot distinguish a second copy entering the same column from overlap.
+// Measure translation on the portraits, independently of the scrollbar.
+const SAMPLES: usize = 42;
+pub(crate) struct BondPage {
+    lines: Vec<[u8; SAMPLES]>,
+    thumb: Option<(usize, usize)>,
+}
+
+pub(crate) fn list_page_signature(frame: &Path) -> Result<BondPage, String> {
+    let image = Pixels::read(frame)?;
+    let rgb = |x: usize, y: usize| image.rgb(x * image.width / 960, y * image.height / 540);
+    let lines = (140..530)
+        .map(|y| {
+            std::array::from_fn(|i| {
+                let c = rgb(63 + i * 16, y);
+                ((c[0] as u16 + 2 * c[1] as u16 + c[2] as u16) / 4) as u8
+            })
+        })
+        .collect();
+    let mut thumb = None;
+    let mut start = 145;
+    // Ignore isolated highlights. Use the longest contiguous white run
+    // inside the rail, not the first and last white pixels on the screen.
+    for y in 145..535 {
+        if (755..764)
+            .filter(|&x| rgb(x, y).iter().all(|v| *v > 217))
+            .count()
+            < 6
+        {
+            start = y + 1;
+        } else if y >= start + 8 && thumb.is_none_or(|(a, b)| y - start > b - a) {
+            thumb = Some((start, y));
+        }
+    }
+    Ok(BondPage { lines, thumb })
+}
+
+impl BondPage {
+    pub(crate) fn at_edge(&self, bottom: bool) -> bool {
+        self.thumb
+            .is_some_and(|(a, b)| if bottom { b >= 508 } else { a <= 160 })
+    }
+
+    pub(crate) fn has_thumb(&self) -> bool {
+        self.thumb.is_some()
+    }
+
+    // The face ROI is 400 px high. Keep >= 140 px of measured overlap,
+    // enough for the complete largest template even at a page boundary.
+    pub(crate) fn advance(&self, next: &Self) -> Result<usize, String> {
+        let error = |offset: usize| {
+            let mut sum = 0usize;
+            let mut samples = 0;
+            for (a, b) in self.lines[offset..].iter().zip(&next.lines).step_by(6) {
+                for (x, y) in a.iter().zip(b) {
+                    // Blinking 新! labels and small particle effects must not
+                    // outweigh the static card artwork across the grid.
+                    sum += x.abs_diff(*y).min(36) as usize;
+                }
+                samples += SAMPLES;
+            }
+            sum * 100 / samples
+        };
+        let still = error(0);
+        if still <= 300
+            && self
+                .thumb
+                .zip(next.thumb)
+                .is_none_or(|((a, b), (c, d))| a.abs_diff(c) <= 1 && b.abs_diff(d) <= 1)
+        {
+            return Ok(0);
+        }
+        let (score, shift) = (1..=260).map(|dy| (error(dy), dy)).min().unwrap();
+        if score > 1150 || score >= still {
+            return Err("未能核实梦火列表翻页重叠，请重新读取预览".into());
+        }
+        Ok(shift)
+    }
 }

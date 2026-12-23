@@ -45,15 +45,25 @@ impl ScrcpyControl {
 
     pub fn send(&mut self, events: &[ScrcpyTouchEvent]) -> Result<(), String> {
         let duration = events.last().map_or(0, |event| event.at_ms);
-        let request = request(
-            SidecarCommand::ScrcpyTouch,
-            serde_json::json!({
-                "streamId": self.stream_id,
-                "width": self.size.0,
-                "height": self.size.1,
-                "events": events,
-            }),
-        )?;
+        self.send_touch(serde_json::json!({"events": events}), duration)
+    }
+
+    pub fn hold_start(&mut self, x: u32, y: u32, max_ms: u32) -> Result<(), String> {
+        self.send_touch(
+            serde_json::json!({"mode": "down", "x": x, "y": y, "maxMs": max_ms}),
+            0,
+        )
+    }
+
+    pub fn hold_end(&mut self) -> Result<(), String> {
+        self.send_touch(serde_json::json!({"mode": "up"}), 0)
+    }
+
+    fn send_touch(&mut self, mut body: serde_json::Value, duration: u32) -> Result<(), String> {
+        body["streamId"] = serde_json::json!(self.stream_id);
+        body["width"] = self.size.0.into();
+        body["height"] = self.size.1.into();
+        let request = request(SidecarCommand::ScrcpyTouch, body)?;
         let response = self
             .transport
             .lock()

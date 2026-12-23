@@ -7,7 +7,7 @@ mod target;
 use super::{adb, input_size_for_taps, AdbDeviceSettings, Server};
 use crate::device_operation::{OperationCancellation, ReserveError};
 use crate::device_operation::{DeviceOperation, DeviceOperationCoordinator, DeviceOperationLease};
-use crate::screen::{Point, SidecarClient};
+use crate::screen::{OcrFragment, Point, Screen, SidecarClient};
 pub(crate) use batch::*;
 use std::{
     path::Path,
@@ -38,20 +38,270 @@ enum Destination {
     Bond,
 }
 
+/// The bottom menu is also visible on the summon page and underneath
+/// recovery dialogs. Check foreground evidence before interpreting controls.
+pub(super) fn bond_foreground_danger(rows: &[OcrFragment]) -> bool {
+    use super::cn_nav::{canonical_alnum, modal_registry};
+    use crate::runner::{
+        contains_ap_recovery_prompt, contains_explicit_revive_prompt, inventory_full,
+    };
+    let text = rows
+        .iter()
+        .map(|r| canonical_alnum(&r.text))
+        .collect::<String>()
+        .to_uppercase();
+    contains_ap_recovery_prompt(rows)
+        || contains_explicit_revive_prompt(rows)
+        || inventory_full::classify(rows).is_some()
+        || modal_registry::has_other_action_button(rows, "关闭")
+        || [
+            "回复",
+            "恢复",
+            "续关",
+            "复活",
+            "撤退",
+            "战败",
+            "令咒",
+            "使用圣晶石",
+            "购买",
+            "商店",
+            "召唤",
+            "抽卡",
+            "兑换",
+            "消费",
+            "是否执行",
+            "决定",
+            "取消",
+            "通信错误",
+            "重试",
+            "果实",
+            "苹果",
+            "补充AP",
+            "AP补充",
+            "支付",
+            "抽取",
+        ]
+        .iter()
+        .any(|word| text.contains(word))
+        || (text.contains("圣晶石") && (text.contains("使用") || text.contains("消耗")))
+}
+
+pub(super) struct BondFrame {
+    pub(super) screen: Screen,
+    pub(super) rows: Vec<OcrFragment>,
+    entry: Option<(Page, Point)>,
+}
+
+impl BondFrame {
+    pub(super) fn at_entry(&self) -> bool {
+        self.entry.is_some()
+    }
+}
+
+// Only a verified terminal can own these HUD labels. Keep whole words and
+// punctuation so a cost question or a summon button cannot match a menu tab.
+fn terminal_hud(row: &OcrFragment, page: Page) -> bool {
+    use super::cn_nav::{fold_full_width, normalize_cjk_ocr_variants};
+    use std::sync::LazyLock;
+    static TIMER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^(?:完全回复剩余|距离下一次回复剩余)[0-9]+:?[0-9]{2}(?::?[0-9]{2})?$")
+            .unwrap()
+    });
+    let b = row.region;
+    let text: String = normalize_cjk_ocr_variants(&row.text)
+        .chars()
+        .map(fold_full_width)
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if b.x < 0.36 && b.y >= 0.88 && TIMER.is_match(&text) {
+        return true;
+    }
+    if page != Page::TerminalMenu || b.w > 0.10 || b.h > 0.09 {
+        return false;
+    }
+    let near =
+        |x: f64, y: f64| (b.x + b.w / 2. - x).abs() <= 0.025 && (b.y + b.h / 2. - y).abs() <= 0.025;
+    match text.as_str() {
+        "召唤" => near(0.50, 0.89),
+        "商店" => near(0.63, 0.89),
+        "关闭" => near(0.927, 0.654),
+        // Small caption above the summon tab, not the summon-page title.
+        "剧情召唤" => b.w <= 0.065 && b.h <= 0.045 && near(0.50, 0.683),
+        _ => false,
+    }
+}
+
+// Both CN event banners use action words. Require the terminal landmark
+// and the complete dated banner. Never exempt an entire rectangle, an
+// isolated title or any summon / purchase button in front of the banner.
+fn remove_terminal_banner(rows: &mut Vec<OcrFragment>) {
+    use super::cn_nav::canonical_alnum;
+    use std::sync::LazyLock;
+    static EXCHANGE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"^兑换时间(?:[0-9]{4}年[0-9]{1,2}月[0-9]{1,2}日周[一二三四五六日]){2}为止$",
+        )
+        .unwrap()
+    });
+    static SUMMON: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^[0-9]{1,2}月[0-9]{1,2}日周[一二三四五六日][0-9]{4}为止$").unwrap()
+    });
+    let at = |r: &OcrFragment, x: f64, y: f64| {
+        (0.88..=1.).contains(&r.ocr_confidence)
+            && (r.region.x - x).abs() < 0.015
+            && (r.region.y - y).abs() < 0.015
+    };
+    if !rows
+        .iter()
+        .any(|r| at(r, 0.56, 0.682) && r.text == "迦勒底之门")
+    {
+        return;
+    }
+    let title = |r: &OcrFragment| at(r, 0.681, 0.172) && r.text == "魔力棱镜兑换限定";
+    let period =
+        |r: &OcrFragment| at(r, 0.640, 0.296) && EXCHANGE.is_match(&canonical_alnum(&r.text));
+    if rows.iter().any(title) && rows.iter().any(period) {
+        rows.retain(|r| !title(r) && !period(r));
+        return;
+    }
+    let heading = |r: &OcrFragment| at(r, 0.773, 0.136) && r.text == "圣晶石召唤";
+    let caption = |r: &OcrFragment| at(r, 0.797, 0.228) && r.text == "推荐召唤";
+    let slogan = |r: &OcrFragment| at(r, 0.55, 0.269) && r.text == "推荐召唤！";
+    if rows.iter().any(heading)
+        && rows.iter().any(caption)
+        && rows.iter().any(slogan)
+        && rows
+            .iter()
+            .any(|r| at(r, 0.727, 0.281) && SUMMON.is_match(&canonical_alnum(&r.text)))
+        && !rows
+            .iter()
+            .any(|r| r.text.contains("消耗") || r.text.contains("使用"))
+    {
+        rows.retain(|r| !heading(r) && !caption(r) && !slogan(r));
+    }
+}
+
+pub(super) fn read_bond_frame(cv: &mut SidecarClient, frame: &Path) -> Result<BondFrame, String> {
+    let (label, _) = cv.detect_label_full(Some(frame))?;
+    let screen = label.parse().unwrap_or(Screen::Unknown);
+    let unsafe_page = "当前为回复、召唤、商店或其他操作确认画面，已停止梦火导航";
+    if screen == Screen::APRecovery
+        || ["summon", "shop", "revive", "purchase"]
+            .iter()
+            .any(|s| label.to_ascii_lowercase().contains(s))
+    {
+        return Err(unsafe_page.into());
+    }
+    let mut rows = cv
+        .ocr_region_with_min_score(Some(frame), super::cn_nav::rect(0., 0., 1., 1.), 0.)?
+        .fragments;
+    // Resolve the underlying page read-only. No entry (including Arrived)
+    // can be returned until the foreground has passed the vetoes below.
+    let mut entry = if screen == Screen::Unknown {
+        let notice = rows.iter().any(|r| {
+            let at = r.region;
+            (0.85..=1.).contains(&r.ocr_confidence)
+                && at.x + at.w / 2. < 0.14
+                && at.y + at.h / 2. < 0.12
+                && super::cn_nav::canonical_alnum(&r.text) == "通知"
+        });
+        locate_page(cv, frame, Destination::Bond, notice)?
+    } else {
+        None
+    };
+    if let Some((page @ (Page::Terminal | Page::TerminalMenu), _)) = entry {
+        if page == Page::Terminal {
+            remove_terminal_banner(&mut rows);
+        }
+        rows.retain(|r| !terminal_hud(r, page));
+    }
+    if bond_foreground_danger(&rows)
+        || rows.iter().any(|r| {
+            r.region.y < 0.12
+                && r.region.x > 0.60
+                && matches!(
+                    super::cn_nav::canonical_alnum(&r.text).as_str(),
+                    "达芬奇工房" | "Shop"
+                )
+        })
+    {
+        return Err(unsafe_page.into());
+    }
+    if rows.iter().any(|r| {
+        let s = super::cn_nav::canonical_alnum(&r.text);
+        (s == "关闭" && r.region.y > 0.15)
+            || matches!(s.as_str(), "连续出击" | "请点击游戏界面" | "牵绊等级提升")
+    }) {
+        entry = None;
+    }
+    Ok(BondFrame {
+        screen,
+        rows,
+        entry,
+    })
+}
+
 fn read_page(
     cv: &mut SidecarClient,
     frame: &Path,
     destination: Destination,
 ) -> Result<Option<(Page, Point)>, String> {
-    resolve_page(destination, &mut |screen, element| {
+    if destination == Destination::Bond {
+        return Ok(read_bond_frame(cv, frame)?.entry);
+    }
+    locate_page(cv, frame, destination, false)
+}
+
+fn locate_page(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    destination: Destination,
+    terminal_notice: bool,
+) -> Result<Option<(Page, Point)>, String> {
+    let page = resolve_page(destination, terminal_notice, &mut |screen, element| {
         cv.find_element_by_name(Some(frame), screen, element)
             .map(|m| m.found.then_some(Point::new(m.x, m.y)))
             .map_err(|e| e.to_string())
-    })
+    })?;
+    if page.is_none() && destination == Destination::Bond && bond_selector_text(cv, frame)? {
+        return Ok(Some((Page::Arrived, Point::new(0., 0.))));
+    }
+    Ok(page)
+}
+
+fn verified_bond_selector_header(rows: &[crate::screen::OcrFragment], luma: f64) -> bool {
+    // Both complete instructions survived a rescaled BlueStacks capture
+    // (mean header luma 179) and a cropped MuMu capture (177). Reject dimmed
+    // backgrounds just as the selector template does.
+    let line = |text: &str, y: f64| {
+        rows.iter().any(|row| {
+            let r = row.region;
+            (0.92..=1.).contains(&row.ocr_confidence)
+                && super::cn_nav::canonical_alnum(&row.text) == text
+                && (r.x + r.w / 2. - 0.265).abs() < 0.045
+                && (r.y + r.h / 2. - y).abs() < 0.015
+        })
+    };
+    luma >= 150.
+        && line("请选择需要进行牵绊等级上限开放的从者", 0.044)
+        && line("执行开放时需要同时拥有上限开放所需道具", 0.078)
+}
+
+pub(super) fn bond_selector_text(cv: &mut SidecarClient, frame: &Path) -> Result<bool, String> {
+    let area = super::cn_nav::rect(0.12, 0., 0.33, 0.13);
+    let luma = cv.read_region_color(Some(frame), area)?.mean_luma;
+    if luma < 150. {
+        return Ok(false);
+    }
+    Ok(verified_bond_selector_header(
+        &cv.ocr_region(Some(frame), area)?.fragments,
+        luma,
+    ))
 }
 
 fn resolve_page(
     destination: Destination,
+    terminal_notice: bool,
     locate: &mut impl FnMut(&str, &str) -> Result<Option<Point>, String>,
 ) -> Result<Option<(Page, Point)>, String> {
     if destination == Destination::Bond {
@@ -116,9 +366,9 @@ fn resolve_page(
             }
         }
     }
-    if locate("Enhancement", "terminalTitle")?.is_some()
-        || locate("Enhancement", "terminalMenu")?.is_some()
-        || locate("Enhancement", "terminalEnhance")?.is_some()
+    if destination == Destination::Servant
+        || locate("Enhancement", "terminalTitle")?.is_some()
+        || terminal_notice
     {
         if let Some(icon) = locate("Enhancement", "terminalEnhance")? {
             return Ok(Some((Page::TerminalMenu, icon)));
@@ -128,6 +378,32 @@ fn resolve_page(
         }
     }
     Ok(None)
+}
+
+type MenuObservation = ((u32, u32), Option<(Page, Point)>);
+
+fn navigation_observation(
+    destination: Destination,
+    need_fresh: bool,
+    mut read: impl FnMut(bool) -> Result<MenuObservation, String>,
+) -> Result<MenuObservation, String> {
+    let first = read(need_fresh || destination == Destination::Bond)?;
+    if destination == Destination::Bond {
+        if let Some((page, point)) = first.1 {
+            if page != Page::Arrived {
+                let (size, next) = read(true)?;
+                return Ok((
+                    size,
+                    next.filter(|(p, pos)| {
+                        *p == page
+                            && (point.x - pos.x).abs() < 0.02
+                            && (point.y - pos.y).abs() < 0.02
+                    }),
+                ));
+            }
+        }
+    }
+    Ok(first)
 }
 
 fn navigate(
@@ -149,15 +425,17 @@ fn navigate(
     let mut deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
         cancellation.check()?;
-        let (size, resolved) = super::cn_nav::observe_with_recovery(
-            &app,
-            &mut cv,
-            &device,
-            &cancellation,
-            &frame,
-            need_fresh,
-            |cv, frame, size| Ok((size, read_page(cv, frame, destination)?)),
-        )?;
+        let (size, resolved) = navigation_observation(destination, need_fresh, |fresh| {
+            super::cn_nav::observe_with_recovery(
+                &app,
+                &mut cv,
+                &device,
+                &cancellation,
+                &frame,
+                fresh,
+                |cv, frame, size| Ok((size, read_page(cv, frame, destination)?)),
+            )
+        })?;
         need_fresh = false;
         if let Some((page, point)) = resolved {
             if page == Page::Arrived {
@@ -722,6 +1000,67 @@ mod tests {
 }
 
 #[cfg(test)]
+pub(super) fn scripted_bond_frames(frames: Vec<serde_json::Value>) -> SidecarClient {
+    use serde_json::json;
+    let mut frames = frames.into_iter();
+    let mut page = json!(null);
+    SidecarClient::scripted(move |req| {
+        Ok(match req["cmd"].as_str().unwrap() {
+            "detect" => {
+                page = frames.next().expect("unexpected extra observation");
+                json!({"screen":page["screen"],"score":0.99})
+            }
+            "ocr_region" => {
+                assert_eq!(req["minScore"], 0.0);
+                assert_eq!(req["region"]["w"], 1.0);
+                if let Some(ms) = page["delay"].as_u64() {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+                json!({"fragments":page.get("rows").cloned().unwrap_or(json!([]))})
+            }
+            "find_element_by_name" => {
+                let key = req["element"].as_str().unwrap();
+                // Capture fixtures only include controls marked found by the real matcher.
+                let score = page[key].as_f64().unwrap_or(0.);
+                let found = if page.get("expect").is_some() {
+                    page.get(key).is_some()
+                } else {
+                    score >= 0.90
+                };
+                json!({"found":found,"score":score,"x":0.502,"y":0.779})
+            }
+            "read_region_luma" => {
+                json!({"ok":true,"meanLuma":70.,"meanSaturation":1.,"meanValue":1.})
+            }
+            _ => panic!("unexpected bond request {req}"),
+        })
+    })
+}
+
+// CN captures, full-screen PP-OCRv6 at minScore=0 plus the actual matched
+// controls. The checked-in subset omits player names and unrelated text.
+#[cfg(test)]
+pub(super) fn bond_navigation_captures() -> std::collections::BTreeMap<String, serde_json::Value> {
+    serde_json::from_slice(
+        &std::fs::read("tests/fixtures/cn_bond/terminal_navigation.json").unwrap(),
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn dangerous_menu_frames() -> Vec<serde_json::Value> {
+    use serde_json::json;
+    vec![
+        json!({"screen":"APRecovery","terminalMenu":0.9084}),
+        // PP-OCRv6, friend_point_summon/home_limited.png.
+        json!({"screen":"Unknown","terminalMenu":1.0,"rows":[
+            {"text":"灵基召唤","ocrConfidence":0.99795,"region":{"x":0.81406,"y":0.0,"w":0.18516,"h":0.1}},
+            {"text":"友情点召唤","ocrConfidence":0.99,"region":{"x":0.32,"y":0.49,"w":0.25,"h":0.04}}
+        ]}),
+    ]
+}
+
+#[cfg(test)]
 mod entry_tests {
     use super::*;
     use std::cell::Cell;
@@ -882,8 +1221,173 @@ mod entry_tests {
         }
     }
 
+    #[test]
+    fn bond_list_fallback_requires_both_real_instructions_and_an_undimmed_header() {
+        let line = |text: &str, cx: f64, cy: f64| crate::screen::OcrFragment {
+            text: text.into(),
+            ocr_confidence: 0.999,
+            region: super::super::cn_nav::rect(cx - 0.125, cy - 0.016, 0.25, 0.032),
+        };
+        let mut rows = [
+            line("请选择需要进行牵绊等级上限开放的从者", 0.2641, 0.0449),
+            line("执行开放时需要同时拥有上限开放所需道具", 0.2706, 0.0781),
+        ];
+        assert!(verified_bond_selector_header(&rows, 179.));
+        assert!(!verified_bond_selector_header(&rows, 95.));
+        assert!(!verified_bond_selector_header(&rows[..1], 179.));
+        rows[1].region.y = 0.5;
+        assert!(!verified_bond_selector_header(&rows, 179.));
+    }
+
+    #[test]
+    fn dangerous_foregrounds_never_produce_a_bond_navigation_input() {
+        use serde_json::json;
+        let terminal = json!({"screen":"Unknown","terminalTitle":1.0,"terminalMenu":1.0});
+        let mut threats = dangerous_menu_frames();
+        for word in ["召唤", "商店", "复活", "购买", "行动力回复", "使用圣晶石"] {
+            threats.push(json!({"screen":"Unknown","terminalTitle":1.0,"terminalMenu":1.0,
+                "rows":[{"text":word,"ocrConfidence":0.4,"region":{"x":0.25,"y":0.32,"w":0.5,"h":0.1}}]}));
+        }
+        for threat in threats {
+            for sequence in [vec![threat.clone()], vec![terminal.clone(), threat]] {
+                let mut cv = scripted_bond_frames(sequence);
+                let result = navigation_observation(Destination::Bond, false, |fresh| {
+                    assert!(fresh);
+                    Ok((
+                        (1920, 1080),
+                        read_page(&mut cv, Path::new("menu.png"), Destination::Bond)?,
+                    ))
+                });
+                assert!(result.is_err());
+            }
+        }
+        let mut cv = scripted_bond_frames(vec![terminal.clone(), terminal]);
+        let (_, input) = navigation_observation(Destination::Bond, false, |_| {
+            Ok((
+                (1920, 1080),
+                read_page(&mut cv, Path::new("menu.png"), Destination::Bond)?,
+            ))
+        })
+        .unwrap();
+        assert!(matches!(input, Some((Page::Terminal, _))));
+    }
+
+    #[test]
+    fn real_bond_terminal_navigation_rechecks_the_foreground() {
+        for (name, frame) in bond_navigation_captures() {
+            let mut cv = scripted_bond_frames(vec![frame.clone(), frame.clone()]);
+            let result = navigation_observation(Destination::Bond, false, |fresh| {
+                assert!(fresh);
+                Ok((
+                    (1920, 1080),
+                    read_page(&mut cv, Path::new("menu.png"), Destination::Bond)?,
+                ))
+            });
+            match frame["expect"].as_str().unwrap() {
+                "home" => assert!(
+                    matches!(result, Ok((_, Some((Page::Terminal, _))))),
+                    "{name}"
+                ),
+                "menu" => assert!(
+                    matches!(result, Ok((_, Some((Page::TerminalMenu, _))))),
+                    "{name}"
+                ),
+                "reject" => assert!(result.is_err(), "{name}"),
+                _ => panic!("unexpected capture {name}"),
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_promotion_cannot_authorize_a_summon_or_recovery_overlay() {
+        use serde_json::json;
+        let captures = bond_navigation_captures();
+        let banner = &captures["fp_terminal-1920"];
+        for overlay in [
+            "召唤×11次",
+            "圣晶石召唤",
+            "友情点召唤",
+            "商店",
+            "行动力恢复",
+            "消耗圣晶石",
+        ] {
+            let mut next = banner.clone();
+            next["rows"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"text":overlay,
+                "ocrConfidence":0.4,"region":{"x":0.28,"y":0.33,"w":0.24,"h":0.1}}));
+            let mut cv = scripted_bond_frames(vec![banner.clone(), next]);
+            let result = navigation_observation(Destination::Bond, false, |_| {
+                Ok((
+                    (1920, 1080),
+                    read_page(&mut cv, Path::new("menu.png"), Destination::Bond)?,
+                ))
+            });
+            assert!(result.is_err(), "{overlay}");
+        }
+        for missing in ["迦勒底之门", "为止"] {
+            let mut partial = banner.clone();
+            partial["rows"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|r| !r["text"].as_str().unwrap().contains(missing));
+            let mut cv = scripted_bond_frames(vec![partial]);
+            assert!(read_page(&mut cv, Path::new("menu.png"), Destination::Bond).is_err());
+        }
+    }
+
+    #[test]
+    fn hud_exceptions_do_not_hide_foreground_prompts_or_shifted_labels() {
+        use serde_json::json;
+        for (key, text, x, y) in [
+            ("terminalMenu", "完全回复剩余01:02:03", 0.15, 0.35),
+            ("terminalMenu", "完全回复剩余01:02:03？", 0.15, 0.96),
+            ("terminalMenu", "行动力回复", 0.15, 0.96),
+            ("terminalMenu", "魔力棱镜兑换限定", 0.681, 0.172),
+            ("terminalMenu", "召唤", 0.48, 0.87),
+            ("terminalEnhance", "召唤×10次", 0.48, 0.87),
+            ("terminalEnhance", "召唤", 0.48, 0.72),
+            ("terminalEnhance", "商店", 0.32, 0.87),
+            ("terminalEnhance", "关闭", 0.48, 0.75),
+            ("terminalEnhance", "购买", 0.61, 0.87),
+            ("terminalEnhance", "消耗圣晶石", 0.61, 0.87),
+            ("terminalEnhance", "消耗苹果", 0.61, 0.87),
+        ] {
+            let mut cv = scripted_bond_frames(vec![
+                json!({"screen":"Unknown","terminalTitle":1.,key:1.,
+                "rows":[{"text":text,"ocrConfidence":0.99,"region":{"x":x,"y":y,"w":0.04,"h":0.04}}]}),
+            ]);
+            assert!(
+                !matches!(
+                    read_page(&mut cv, Path::new("menu.png"), Destination::Bond),
+                    Ok(Some(_))
+                ),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn neither_menu_control_alone_authorizes_bond_navigation() {
+        use serde_json::json;
+        for key in ["terminalMenu", "terminalEnhance"] {
+            assert!(page(&[("Enhancement", key)], Destination::Bond).is_none());
+        }
+        for (x, accepted) in [(0.04, true), (0.45, false)] {
+            let mut cv = scripted_bond_frames(vec![json!({"screen":"Unknown","terminalMenu":1.,
+                "rows":[{"text":"通知","ocrConfidence":0.99,"region":{"x":x,"y":0.04,"w":0.045,"h":0.04}}]})]);
+            assert_eq!(
+                read_page(&mut cv, Path::new("terminal.png"), Destination::Bond)
+                    .unwrap()
+                    .is_some(),
+                accepted
+            );
+        }
+    }
+
     fn page(keys: &[(&str, &str)], target: Destination) -> Option<Page> {
-        resolve_page(target, &mut |screen, key| {
+        resolve_page(target, false, &mut |screen, key| {
             Ok(keys
                 .contains(&(screen, key))
                 .then_some(Point::new(0.1, 0.05)))

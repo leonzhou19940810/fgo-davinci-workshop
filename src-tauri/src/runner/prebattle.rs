@@ -9,7 +9,6 @@ use super::team_verification::{
 };
 use super::*;
 use crate::screen::TeapotState;
-use crate::sync_util::MutexExt;
 
 /// Normalized location of the Master outfit icon on the TeamConfirm page.
 /// The game keeps this control anchored to the lower-left corner across
@@ -124,6 +123,7 @@ impl Runner {
         if !self.maintenance_rotate_before_start()? || self.maintenance_restock_if_needed(false)? {
             return Ok(());
         }
+        let start_time = self.clock.now();
         let mut artwork_wait = TeamArtworkLoadWait::default();
         let mut loading_message_emitted = false;
         let mut teapot_tapped = false;
@@ -135,7 +135,7 @@ impl Runner {
             }
             if let Some(slot) = manual_recovery.take() {
                 self.wait_for_grand_ce_confirmation(Some(slot));
-                if self.is_cancelled() {
+                if self.input_interrupted() {
                     return Ok(());
                 }
             }
@@ -151,6 +151,10 @@ impl Runner {
             let image_path = snapshot.path().join("team-confirm.png");
             match self.sidecar().detect(Some(&image_path)).recoverable()? {
                 Ok(Screen::TeamConfirm) => {}
+                Ok(Screen::APRecovery) => {
+                    self.guard_ap_prompt();
+                    return Ok(());
+                }
                 Ok(_) => {
                     self.transition_battle_flow(BattleFlowEvent::BattleLoadRetryDeferred);
                     self.emit_debug("TeamConfirm", "当前帧已不在队伍确认页，等待下一次画面识别");
@@ -164,7 +168,7 @@ impl Runner {
             if self.config.story_clear && self.server == Server::Cn {
                 let prev_auto_steps = self.story_auto_formation_steps;
                 if self.try_dismiss_story_info_modal(Some(&image_path))? {
-                    if matches!(*self.state.lock_or_recover(), RunnerState::Error { .. }) {
+                    if self.input_interrupted() {
                         return Ok(());
                     }
                     drop(snapshot);
@@ -193,11 +197,34 @@ impl Runner {
                 self.clock.sleep(TEAM_ARTWORK_LOAD_POLL);
                 continue;
             }
+            let artwork_done = self.clock.now();
+            let check_grand = !self.config.story_support_only
+                && !self.manual_team_check_skipped()
+                && !self.team_check_targets.owned_grand.is_empty();
+            if check_grand {
+                self.emit("TeamConfirm", "正在核对冠位礼装…");
+            }
+            // Sample a positive switch while the portraits are already verified.
+            // Only one read-only CE popup may intervene, never a switch tap.
+            let before_ce = if check_grand
+                && self.server == Server::Cn
+                && !self.config.story_clear
+                && self.team_check_targets.owned_grand.len() == 1
+                && result.issues.is_empty()
+                && !self.team_check_skipped()
+            {
+                self.read_rotating_item()
+            } else {
+                None
+            };
             manual_recovery = if self.config.story_support_only {
                 None
             } else {
                 self.check_owned_grand_ces(&mut result, snapshot.path())
             };
+            if self.input_interrupted() {
+                return Ok(());
+            }
             let final_frame = snapshot.path().join("grand-ce.png");
             let evidence_frame = if result.issues.is_empty() && final_frame.is_file() {
                 // This is the fresh confirmation frame accepted by the restore
@@ -220,8 +247,13 @@ impl Runner {
                 return Ok(());
             }
 
+            let grand_done = self.clock.now();
             if self.server == Server::Cn {
-                if !self.sync_cn_quest_items(false)? {
+                self.emit("TeamConfirm", "正在核对茶壶和风暴罐…");
+                let verified = final_frame.is_file()
+                    && manual_recovery.is_none()
+                    && self.verify_rotating_pair(before_ce);
+                if !verified && !self.sync_cn_quest_items(false)? {
                     return Ok(());
                 }
             } else {
@@ -269,6 +301,7 @@ impl Runner {
             if self.is_cancelled() {
                 return Ok(());
             }
+            let items_done = self.clock.now();
             self.emit("TeamConfirm", "队伍就绪，点击开始任务");
             if !self.tap_at("TeamConfirm", Point::new(0.90, 0.93)) {
                 return Ok(());
@@ -277,7 +310,16 @@ impl Runner {
                 source: BattleLoadSource::TeamConfirm,
                 at: self.clock.now(),
             });
+            self.emit_debug("TeamConfirm", &format!(
+                "[prebattle] 立绘及编队 {} ms，冠位礼装及回读 {} ms，道具 {} ms，开始点击 {} ms，总计 {} ms",
+                artwork_done.duration_since(start_time).as_millis(),
+                grand_done.duration_since(artwork_done).as_millis(),
+                items_done.duration_since(grand_done).as_millis(),
+                self.clock.elapsed(items_done).as_millis(),
+                self.clock.elapsed(start_time).as_millis(),
+            ));
             self.emit("TeamConfirm", "已点击开始任务，等待进入战斗页面");
+            self.recycle_idle_ocr();
             battle_step!(self, "battle.poll_wait", self.clock.sleep(ACTION_DELAY));
             return Ok(());
         }
@@ -288,19 +330,36 @@ impl Runner {
             return false;
         };
         let image_path = snapshot.path().join("team-confirm.png");
-        matches!(
-            self.sidecar().detect(Some(&image_path)),
-            Ok(Screen::TeamConfirm)
-        ) && !self
+        match self.sidecar().detect(Some(&image_path)) {
+            Ok(Screen::TeamConfirm) => {}
+            Ok(Screen::APRecovery) => {
+                self.guard_ap_prompt();
+                return false;
+            }
+            _ => return false,
+        }
+        !self
             .sidecar()
             .recognize_owned_grand_ce(&image_path, None)
             .is_ok_and(|frame| frame.popup_present)
     }
 
+    pub(super) fn save_team_frame(&mut self, path: &Path) -> Result<(), String> {
+        use crate::screen::StreamFrameSaveOutcome;
+        match self
+            .sidecar()
+            .save_stream_frame_png_checked(path, 0.0, false)
+            .map_err(|error| error.to_string())?
+        {
+            StreamFrameSaveOutcome::Saved { .. } => Ok(()),
+            StreamFrameSaveOutcome::StreamDead(message) => Err(message),
+            StreamFrameSaveOutcome::StaticScreenNoNewerFrame => Err("未获得编队确认画面".into()),
+        }
+    }
+
     fn capture_team_confirm_frame(&mut self) -> AutomationResult<tempfile::TempDir> {
         let dir = tempfile::tempdir().context("创建临时截图目录失败")?;
-        let png = self.sidecar().get_frame_png(0.0)?;
-        std::fs::write(dir.path().join("team-confirm.png"), png).context("写入临时截图失败")?;
+        self.save_team_frame(&dir.path().join("team-confirm.png"))?;
         Ok(dir)
     }
 

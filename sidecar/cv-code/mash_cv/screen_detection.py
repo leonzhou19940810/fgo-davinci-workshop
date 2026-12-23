@@ -491,7 +491,9 @@ def _detect_screen(
             best_score = screen_score
             best_name = screen_name
             best_priority = priority
-    if (_runtime._current_server == "CN" and best_name in ("Battle", "APRecovery", "Unknown")
+    # The slider can hide the AP title while leaving any underlying page
+    # visible. Keep the caller's detection scope and require all slider probes.
+    if (_runtime._current_server == "CN"
             and "APRecovery" in _runtime.config.get("screens", {})
             and (screen_names is None or "APRecovery" in screen_names)):
         slider = _cn_apple_slider(img)

@@ -531,7 +531,49 @@ fn raid_ap_prompt(rows: &[OcrFragment]) -> bool {
     crate::runner::contains_ap_recovery_prompt(&candidates)
 }
 
-fn raid_unknown_button(row: &OcrFragment) -> bool {
+// The stream can split the 5/7 counter into a tiny 完成 label or merge it
+// vertically with 周常任务. Never exempt a standalone dialog button: the
+// measured badge layout and its own high-confidence footer must agree.
+fn raid_split_weekly_badge(rows: &[OcrFragment], b: NormRect, text: &str) -> bool {
+    static MERGED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^完[眼里]?常任[务行]?[0-9/lIT|]{0,6}$").unwrap());
+    static TIME_LEFT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^剩余[0-9]+(?:日|天|小时|时|分)$").unwrap());
+    if !(0.372..0.410).contains(&b.x) || b.x + b.w > 0.465 {
+        return false;
+    }
+    let matches_layout = match text {
+        "完成" => {
+            (0.788..0.813).contains(&b.y)
+                && (0.018..0.046).contains(&b.w)
+                && (0.018..0.045).contains(&b.h)
+        }
+        "一周常任务" => {
+            (0.76..0.79).contains(&b.y)
+                && (0.04..0.08).contains(&b.w)
+                && (0.02..0.05).contains(&b.h)
+        }
+        _ => {
+            (0.755..0.79).contains(&b.y)
+                && (0.05..0.085).contains(&b.w)
+                && (0.052..0.085).contains(&b.h)
+                && MERGED.is_match(text)
+        }
+    };
+    matches_layout
+        && rows.iter().any(|r| {
+            let q = r.region;
+            r.ocr_confidence >= 0.85
+                && (0.37..0.41).contains(&q.x)
+                && (0.817..0.853).contains(&q.y)
+                && (q.x - b.x).abs() < 0.022
+                && q.x + q.w <= 0.47
+                && q.h <= 0.05
+                && TIME_LEFT.is_match(&raid_compact_text(&r.text))
+        })
+}
+
+fn raid_unknown_button(rows: &[OcrFragment], row: &OcrFragment) -> bool {
     static WEEKLY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             // PP-OCRv6 can merge the two stacked lines of the blue 周常任务 HUD
@@ -554,7 +596,8 @@ fn raid_unknown_button(row: &OcrFragment) -> bool {
         return false;
     }
     let text = raid_compact_text(&row.text);
-    !((button || badge) && PLAQUE.is_match(&text) || badge && WEEKLY.is_match(&text))
+    !(PLAQUE.is_match(&text)
+        || badge && (WEEKLY.is_match(&text) || raid_split_weekly_badge(rows, b, &text)))
 }
 
 pub(crate) fn raid_obscured(rows: &[OcrFragment]) -> bool {
@@ -615,7 +658,7 @@ pub(super) fn raid_obscured_reason(rows: &[OcrFragment]) -> Option<String> {
         .any(|s| text.contains(s))
         {
             "warning"
-        } else if raid_unknown_button(r) {
+        } else if raid_unknown_button(rows, r) {
             "unknown_button"
         } else {
             return None;
@@ -866,6 +909,7 @@ pub(super) fn preview(q: &ActivityQuest, dialog: bool) -> ActivityPreview {
         } else {
             "已定位活动关卡，尚未进入".into()
         },
+        servant_box_full: false,
         held_storm_pods: None,
         confirm_point: None,
     }

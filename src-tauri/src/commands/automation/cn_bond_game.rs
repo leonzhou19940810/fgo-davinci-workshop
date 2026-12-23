@@ -13,7 +13,9 @@ use self::readings::{
 };
 use super::{BondQuote, BondRoute, BondWorkflow};
 use crate::adb;
-use crate::commands::automation::cn_enhancement_entry::with_cn_menu_linked;
+use crate::commands::automation::cn_enhancement_entry::{
+    bond_foreground_danger, read_bond_frame, with_cn_menu_linked,
+};
 use crate::commands::automation::input_size_for_taps;
 use crate::commands::settings::AdbDeviceSettings;
 use crate::device_operation::OperationCancellation;
@@ -194,6 +196,211 @@ fn preview_read(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SettlementAction {
+    Next,
+    CloseRepeat,
+    CloseFriendLimit,
+    Upgrade,
+    Reward(&'static str),
+}
+
+fn settlement_action(
+    screen: Screen,
+    rows: &[OcrFragment],
+    after_bond: bool,
+) -> Option<(SettlementAction, Point)> {
+    use self::readings::canonical;
+    use crate::commands::automation::cn_nav::modal_registry;
+    use crate::runner::*;
+    if !matches!(
+        screen,
+        Screen::BattleResultBond
+            | Screen::BattleResultExp
+            | Screen::BattleResultLoot
+            | Screen::BattleResultFriendRequest
+            | Screen::BattleResultContinue
+            | Screen::Unknown
+            | Screen::Battle
+    ) {
+        return None;
+    }
+    let text: String = rows
+        .iter()
+        .map(|r| canonical(&r.text))
+        .collect::<String>()
+        .to_uppercase();
+    if bond_foreground_danger(rows) || text.contains("上限开放") {
+        return None;
+    }
+    let located = |label: &str, at: Point, dx: f64, dy: f64| {
+        let mut hits = rows.iter().filter(|r| canonical(&r.text) == label);
+        let row = hits.next()?;
+        let p = Point::new(
+            row.region.x + row.region.w / 2.,
+            row.region.y + row.region.h / 2.,
+        );
+        (hits.next().is_none()
+            && (0.92..=1.).contains(&row.ocr_confidence)
+            && (p.x - at.x).abs() < dx
+            && (p.y - at.y).abs() < dy)
+            .then_some(p)
+    };
+    // A continuation modal takes precedence over the loot page beneath it.
+    // The only permitted action is the left exit, never the repeat button.
+    if screen == Screen::BattleResultContinue || text.contains("连续出击") {
+        let close = located("关闭", BATTLE_RESULT_CONTINUE_STOP, 0.065, 0.06)?;
+        if screen != Screen::BattleResultContinue {
+            located("连续出击", BATTLE_RESULT_CONTINUE_REPEAT, 0.065, 0.06)?;
+        }
+        return Some((SettlementAction::CloseRepeat, close));
+    }
+    let upgrade = located("牵绊等级提升", Point::new(0.68, 0.21), 0.17, 0.10).is_some()
+        && located("与从者的牵绊加深了", Point::new(0.64, 0.48), 0.14, 0.10).is_some();
+    let title = |label: &str| located(label, Point::new(0.50, 0.24), 0.22, 0.20).is_some();
+    let reward = [
+        "获得牵绊礼装",
+        "牵绊礼装获得",
+        "牵绊等级提升奖励",
+        "获得概念礼装",
+        "获得圣晶石",
+    ]
+    .into_iter()
+    .find(|s| title(s));
+    if !upgrade
+        && matches!(reward, Some("获得概念礼装" | "获得圣晶石"))
+        && !after_bond
+        && screen != Screen::BattleResultBond
+        && located("战斗结果", Point::new(0.5, 0.075), 0.12, 0.06).is_none()
+    {
+        return None;
+    }
+    if upgrade || reward.is_some() {
+        if modal_registry::contains_reward_receipt_danger(rows, &[]) {
+            return None;
+        }
+        // Prefer the explicit central dismiss button. A full-screen animation
+        // instead has the instruction at the bottom, never an arbitrary tap.
+        let point = if text.contains("关闭") {
+            located("关闭", Point::new(0.50, 0.80), 0.075, 0.10)
+        } else {
+            located("请点击游戏界面", Point::new(0.50, 0.90), 0.09, 0.075)
+        }?;
+        let action = if upgrade {
+            SettlementAction::Upgrade
+        } else {
+            SettlementAction::Reward(reward?)
+        };
+        return Some((action, point));
+    }
+    if text.contains("关闭") || text.contains("已达上限") {
+        return None;
+    }
+    // These are direct result template matches. Unknown/Battle never inherit
+    // the previous frame's click, even after a verified upgrade.
+    match screen {
+        Screen::BattleResultBond => Some(BATTLE_RESULT_BOND_NEXT),
+        Screen::BattleResultExp => Some(BATTLE_RESULT_EXP_NEXT),
+        Screen::BattleResultLoot => Some(BATTLE_RESULT_LOOT_NEXT),
+        Screen::BattleResultFriendRequest => Some(BATTLE_RESULT_FRIEND_SKIP),
+        _ => None,
+    }
+    .map(|point| (SettlementAction::Next, point))
+}
+
+const SETTLE_TIMEOUT: &str = "未能从满绊结算返回菜单，请检查游戏画面";
+
+fn remaining(end: Instant) -> Result<Duration, String> {
+    let left = end.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(SETTLE_TIMEOUT.into());
+    }
+    Ok(left)
+}
+
+#[derive(Debug, PartialEq)]
+enum SettlementStep {
+    Arrived,
+    Wait,
+    Tap(Screen, SettlementAction, Point),
+}
+
+fn settlement_step(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    after_bond: bool,
+) -> Result<SettlementStep, String> {
+    let view = read_bond_frame(cv, frame)?;
+    if view.at_entry() {
+        return Ok(SettlementStep::Arrived);
+    }
+    if view.screen == Screen::BattleResultFriendRequest {
+        // Same pair of CN templates as runner/results/friend_request. Never
+        // skip the underlying request while the foreground dialog is up.
+        let probe = |cv: &mut SidecarClient, key| {
+            cv.find_element_by_name(Some(frame), "BattleResultFriendRequest", key)
+        };
+        let limit = probe(cv, "friend_limit_reached")?.found;
+        let close = probe(cv, "friend_limit_close")?;
+        if limit || close.found {
+            return Ok(if limit && close.found {
+                SettlementStep::Tap(
+                    view.screen,
+                    SettlementAction::CloseFriendLimit,
+                    Point::new(close.x, close.y),
+                )
+            } else {
+                SettlementStep::Wait
+            });
+        }
+    }
+    Ok(
+        match settlement_action(view.screen, &view.rows, after_bond) {
+            Some((action, point)) => SettlementStep::Tap(view.screen, action, point),
+            None => SettlementStep::Wait,
+        },
+    )
+}
+
+fn settlement_cycle(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    end: Instant,
+    after_bond: bool,
+    mut capture: impl FnMut(&mut SidecarClient) -> Result<(), String>,
+    send: impl FnOnce(Point) -> Result<(), String>,
+) -> Result<SettlementStep, String> {
+    let mut observe = || {
+        remaining(end)?;
+        let result = cv.with_request_deadline(end, |cv| {
+            capture(cv)?;
+            remaining(end)?;
+            settlement_step(cv, frame, after_bond)
+        });
+        remaining(end)?;
+        result
+    };
+    let first = observe()?;
+    let SettlementStep::Tap(screen, action, point) = first else {
+        return Ok(first);
+    };
+    // Re-read all foreground evidence on a fresh capture. Even two safe
+    // dialogs at the same coordinates must not authorize one another.
+    let next = observe()?;
+    if let SettlementStep::Tap(page, choice, current) = next {
+        if page == screen
+            && action == choice
+            && (current.x - point.x).abs() < 0.015
+            && (current.y - point.y).abs() < 0.015
+        {
+            remaining(end)?;
+            send(current)?;
+            return Ok(next);
+        }
+    }
+    Ok(SettlementStep::Wait)
+}
+
 fn settle(
     app: crate::ProfileApp,
     external: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -202,33 +409,57 @@ fn settle(
         app,
         external,
         |cv, frame, device, cancel| {
+            use crate::commands::automation::cn_nav;
+            use crate::screen::StreamFrameSaveOutcome;
             let end = Instant::now() + Duration::from_secs(35);
-            while Instant::now() < end {
-                refresh(cv, frame, device, cancel)?;
-                if cv
-                    .find_element_by_name(Some(frame), "Enhancement", "terminalMenu")?
-                    .found
-                    || cv
-                        .find_element_by_name(Some(frame), "Enhancement", "bondTitle")?
-                        .found
-                {
-                    return Ok(());
-                }
-                let point = match cv.detect(Some(frame))? {
-                    Screen::BattleResultBond => crate::runner::BATTLE_RESULT_BOND_NEXT,
-                    Screen::BattleResultExp => crate::runner::BATTLE_RESULT_EXP_NEXT,
-                    Screen::BattleResultLoot => crate::runner::BATTLE_RESULT_LOOT_NEXT,
-                    Screen::BattleResultFriendRequest => crate::runner::BATTLE_RESULT_FRIEND_SKIP,
-                    Screen::BattleResultContinue => crate::runner::BATTLE_RESULT_CONTINUE_STOP,
-                    _ => {
-                        cancel.wait(Duration::from_millis(400));
-                        continue;
+            let mut after_bond = false;
+            loop {
+                cancel.check()?;
+                let step = settlement_cycle(
+                    cv,
+                    frame,
+                    end,
+                    after_bond,
+                    |cv| {
+                        cancel.check()?;
+                        if cv.stream_matches_device(device.serial(), device.display_id()) {
+                            let before = cv.stream_frame_id();
+                            let wait = remaining(end)?.as_secs_f64().min(0.45);
+                            let saved = cv.save_stream_frame_png_checked(frame, wait, true);
+                            if matches!(saved, Ok(StreamFrameSaveOutcome::Saved { .. }))
+                                && cv
+                                    .stream_frame_id()
+                                    .is_some_and(|id| id > before.unwrap_or(0))
+                            {
+                                return Ok(());
+                            }
+                            if !cv.is_healthy() {
+                                return Err("满绊结算画面连接中断".into());
+                            }
+                        }
+                        remaining(end)?;
+                        cn_nav::capture_original_frame_until(
+                            device,
+                            frame,
+                            cancel.cancel_flag(),
+                            end,
+                        )
+                    },
+                    |point| {
+                        tap_checked(device, frame, cancel, point, || remaining(end).map(|_| ()))
+                    },
+                )?;
+                let delay = match step {
+                    SettlementStep::Arrived => return Ok(()),
+                    SettlementStep::Wait => 400,
+                    SettlementStep::Tap(screen, action, _) => {
+                        after_bond = screen == Screen::BattleResultBond
+                            || action == SettlementAction::Upgrade;
+                        650
                     }
                 };
-                tap(device, frame, cancel, point)?;
-                cancel.wait(Duration::from_millis(650));
+                cancel.wait(Duration::from_millis(delay).min(remaining(end)?));
             }
-            Err("未能从满绊结算返回菜单，请检查游戏画面".into())
         },
     ))
 }

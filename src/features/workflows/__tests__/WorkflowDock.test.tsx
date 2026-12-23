@@ -198,6 +198,25 @@ describe("WorkflowDock", () => {
     expect(invoke).toHaveBeenCalledWith("resume_cn_bond_workflow", { id: "bond-2", manualReturned: true });
   });
 
+  it("requires manual inventory acknowledgement without presenting a replay or cancellation", async () => {
+    vi.mocked(invoke).mockImplementation(async cmd => cmd === "get_cn_active_workflows" ?
+      emptyWorkflows({ maintenance: {
+        id: "inventory", phase: "paused", message: "待核对", completedRuns: 1, remainingRuns: 9,
+        purchased: 0, manaPrismsSpent: 0, purchaseLimit: 0, manaPrismLimit: 0, rotations: 0,
+        dreamfiresUsed: 0, dreamfireLimit: 0, enhanceTriggers: 1, enhancedBatches: 2,
+        enhancedCards: 37, enhancedQp: 61000, needsVerification: true, pendingEnhancement: true,
+        canRetry: false,
+      } }) : null);
+    renderWithTheme(<WorkflowDock />);
+    const card = await screen.findByRole("region",{name:"自动续刷进度"});
+    expect(card).toHaveTextContent("已核对 2 批 · 种火 37 张 · QP 61,000");
+    expect(screen.queryByRole("button",{name:"停止任务"})).toBeNull();
+    expect(screen.queryByRole("button",{name:"核对操作结果"})).toBeNull();
+    await userEvent.setup().click(screen.getByRole("button",{name:"我已核对强化结果，结束本次任务"}));
+    expect(invoke).toHaveBeenCalledWith("acknowledge_cn_inventory_batch",{id:"inventory"});
+    expect(invoke).not.toHaveBeenCalledWith("retry_cn_battle_maintenance",expect.anything());
+  });
+
   it("routes uncertain maintenance purchases to verification and omits retry while backend is busy", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd) =>
       cmd === "get_cn_active_workflows"

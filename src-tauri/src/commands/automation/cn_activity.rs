@@ -24,6 +24,8 @@ pub(crate) struct ActivityPreview {
     pub confirmation_required: bool,
     pub message: String,
     #[serde(skip)]
+    pub(super) servant_box_full: bool,
+    #[serde(skip)]
     pub(super) held_storm_pods: Option<u32>,
     #[serde(skip)]
     pub(super) confirm_point: Option<Point>,
@@ -198,6 +200,9 @@ pub(crate) async fn enter_scheduled_activity(
         match entry {
             cn_activity_start::EntryResult::Arrived(quote) => Ok(quote),
             cn_activity_start::EntryResult::Restock(_) => Err("调度不允许补购风暴罐".into()),
+            cn_activity_start::EntryResult::InventoryFull(_) => {
+                Err(crate::runner::inventory_full::PAUSED.into())
+            }
         }
     })
     .await

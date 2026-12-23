@@ -20,7 +20,7 @@ function mount(save = vi.fn(async (_next: Project) => { void _next; }), disabled
   const busy = vi.fn();
   function Harness() {
     const [current, setCurrent] = useState(project);
-    return <><StormPodPopover project={current} disabled={disabled} onUpdate={async next => { await save(next); setCurrent(next); }} onSavingChange={busy} />
+    return <><StormPodPopover project={current} disabled={disabled} onUpdate={async (_id, _keys, edit) => { const next = { ...current, ...edit(current) }; await save(next); setCurrent(next); }} onSavingChange={busy} />
       <button onClick={() => setCurrent({ ...project, id: "b", name: "乙" })}>切队</button></>;
   }
   renderWithTheme(<Harness />); return { save, busy };

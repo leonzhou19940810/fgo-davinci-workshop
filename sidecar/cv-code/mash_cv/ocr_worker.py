@@ -11,10 +11,13 @@ import numpy as np
 
 from mash_cv.ocr_protocol import OcrProtocolError, read_message, write_message
 
-# Two intra-op threads cut full-screen OCR from about 1.3 s to 0.74 s for
-# roughly 14% more CPU time. Beyond that the gain shrinks while the game
-# emulator, which often shares the machine, loses more CPU.
-OCR_INTRA_OP_THREADS = min(2, os.cpu_count() or 1)
+def inference_threads(cores: Optional[int]) -> int:
+    # Share the CPU with the emulator, even on many-core desktops.
+    return min(4, max(2, (cores or 1) // 2), cores or 1)
+
+
+OCR_INTRA_OP_THREADS = inference_threads(os.cpu_count())
+DIALOG_DET_MAX_SIDE = 832
 # RapidOCR 3.10 normally expands the short side to 736 *after* global
 # resizing. A 1018x130 chapter title then costs a 5760x736 detector pass.
 # At 1088 the Tunguska map also retains its small 下一个 label.
@@ -67,6 +70,8 @@ class RapidOcrEngine:
         )
         self._engine = RapidOCR(params={
             **paths,
+            "Global.use_cls": False,
+            "Rec.rec_batch_num": 16,
             "Global.log_level": "warning",
             "Global.max_side_len": 2000,
             "Global.min_side_len": 30,
@@ -90,6 +95,7 @@ class RapidOcrEngine:
         *,
         text_score: Optional[float] = None,
         compact_map: bool = False,
+        det_limit: Optional[dict] = None,
     ) -> list[list]:
         if text_score is not None:
             text_score = max(0.0, min(1.0, float(text_score)))
@@ -98,14 +104,18 @@ class RapidOcrEngine:
             self._text_score_overridden = False
             text_score = self._default_text_score
         kwargs = {} if text_score is None else {"text_score": text_score}
-        if compact_map:
+        if det_limit is not None:
+            if det_limit not in ({"type": "max", "side": DIALOG_DET_MAX_SIDE},
+                                 {"type": "max", "side": MAP_RETRY_DET_MAX_SIDE}):
+                raise OcrProtocolError("unsupported detector limit")
+        if compact_map or det_limit is not None:
             # Only change DBNet's input. RapidOCR maps boxes back to the
             # original crop before classification and recognition. The worker
             # serves one request at a time and may next be asked to verify AP.
             detector = self._engine._load_det_model()
             previous = detector.limit_type, detector.limit_side_len
             try:
-                detector.limit_type, detector.limit_side_len = "max", MAP_RETRY_DET_MAX_SIDE
+                detector.limit_type, detector.limit_side_len = "max", (det_limit["side"] if det_limit else MAP_RETRY_DET_MAX_SIDE)
                 result = self._engine(image, **kwargs)
             finally:
                 detector.limit_type, detector.limit_side_len = previous
@@ -178,17 +188,28 @@ def serve(
 
         try:
             server = str(request.get("server", "JP")).upper()
-            if engine is None or engine_server != server:
+            cold = engine is None or engine_server != server
+            if cold:
                 engine = engine_factory(server)
                 engine_server = server
             images = _decode_images(request, payload)
             started = time.monotonic()
-            if action == "detect":
+            if action == "warmup":
+                # Ping alone does not load either ONNX session. Exercise both
+                # using a tiny synthetic input, never queue a live screenshot.
+                strip = np.full((48, 192, 3), 224, dtype=np.uint8)
+                strip[8:40, 12:180:12] = 20
+                engine.detect(strip, compact_map=True)
+                engine.recognize_batch([strip])
+                result = []
+            elif action == "detect":
                 if len(images) != 1:
                     raise OcrProtocolError("detect expects exactly one image")
                 raw_text_score = request.get("textScore")
                 if raw_text_score is None and request.get("compactMap") is True:
                     result = engine.detect(images[0], compact_map=True)
+                elif raw_text_score is None and request.get("detLimit") is not None:
+                    result = engine.detect(images[0], det_limit=request["detLimit"])
                 elif raw_text_score is None:
                     result = engine.detect(images[0])
                 else:
@@ -204,6 +225,7 @@ def serve(
                     "ok": True,
                     "result": result,
                     "elapsed": time.monotonic() - started,
+                    "coldStart": cold,
                 },
             )
         except Exception as exc:  # noqa: BLE001 - isolate worker failures

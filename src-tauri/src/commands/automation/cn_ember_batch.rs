@@ -211,8 +211,60 @@ pub(crate) async fn prepare_cn_ember_batch_limited(
     goal: u32,
     max_cards: usize,
 ) -> Result<Option<EmberBatch>, String> {
+    prepare_batch(app, goal, max_cards, None).await
+}
+
+#[derive(Clone)]
+pub(crate) struct InventorySelection {
+    pub serial: String,
+    pub preserve_five_star: bool,
+    pub cancelled: std::sync::Arc<AtomicBool>,
+}
+
+// Check every class, not just the visible page. A five-star card is eligible
+// only when every four-star cell has been read and accounted for.
+fn inventory_tier(
+    rows: &[[Option<u32>; 5]; 8],
+    preserve_five_star: bool,
+) -> Result<Option<(u8, u64)>, String> {
+    let count = |column: usize| {
+        rows.iter()
+            .try_fold(0u64, |sum, row| row[column].map(|v| sum + u64::from(v)))
+    };
+    let four = count(1).ok_or("四星种火库存未能核实，不会改用五星")?;
+    if four != 0 {
+        return Ok(Some((4, four)));
+    }
+    if preserve_five_star {
+        return Ok(None);
+    }
+    let five = count(0).ok_or("五星种火库存未能核实")?;
+    Ok((five != 0).then_some((5, five)))
+}
+
+pub(crate) async fn prepare_inventory_batch(
+    app: crate::ProfileApp,
+    goal: u32,
+    policy: InventorySelection,
+) -> Result<Option<EmberBatch>, String> {
+    prepare_batch(app, goal, 20, Some(policy)).await
+}
+
+async fn prepare_batch(
+    app: crate::ProfileApp,
+    goal: u32,
+    max_cards: usize,
+    policy: Option<InventorySelection>,
+) -> Result<Option<EmberBatch>, String> {
     let app_for_stock = app.clone();
-    with_cn_menu(app, move |cv, frame, device, cancel| {
+    let stop = policy.as_ref().map(|p| p.cancelled.clone());
+    with_cn_menu_linked(app, stop, move |cv, frame, device, cancel| {
+        if policy
+            .as_ref()
+            .is_some_and(|p| device.serial() != Some(&p.serial))
+        {
+            return Err("强化设备已变化，请重新核对".into());
+        }
         let mut m = Menu::new(cv, frame, device, cancel)?;
         let level = selected_level(m.cv, frame)?;
         if goal <= level.current || goal > level.cap {
@@ -238,11 +290,26 @@ pub(crate) async fn prepare_cn_ember_batch_limited(
             return Err("强化栏已有素材，请先处理当前选择".into());
         }
         let stock = read_stock(&app_for_stock, m.cv, frame, device, cancel)?;
-        let available = stock
-            .rows
-            .iter()
-            .flat_map(|row| row[..2].iter().copied())
-            .try_fold(0u64, |acc, n| n.map(|v| acc + u64::from(v)));
+        let (tier, available) = if let Some(p) = &policy {
+            let Some((tier, count)) = inventory_tier(&stock.rows, p.preserve_five_star)? else {
+                return Ok(None);
+            };
+            (Some(tier), Some(count))
+        } else {
+            (
+                None,
+                stock
+                    .rows
+                    .iter()
+                    .flat_map(|row| row[..2].iter().copied())
+                    .try_fold(0u64, |acc, n| n.map(|v| acc + u64::from(v))),
+            )
+        };
+        let eligible = |card: &crate::screen::EmberCard| {
+            !card.selected
+                && matches!(card.stars, 4 | 5)
+                && tier.is_none_or(|rarity| card.stars == rarity)
+        };
         if available == Some(0) {
             return Ok(None);
         }
@@ -273,7 +340,7 @@ pub(crate) async fn prepare_cn_ember_batch_limited(
                 break;
             }
             let mut view = m.cards("list")?;
-            while !view.cards.iter().any(|c| !c.selected) {
+            while !view.cards.iter().any(eligible) {
                 if view.scroll.is_none() || view.scroll == last_scroll {
                     break;
                 }
@@ -298,7 +365,7 @@ pub(crate) async fn prepare_cn_ember_batch_limited(
             let Some(card) = view
                 .cards
                 .iter()
-                .filter(|c| !c.selected)
+                .filter(|c| eligible(c))
                 .max_by_key(|c| c.stars)
             else {
                 break;
@@ -308,7 +375,12 @@ pub(crate) async fn prepare_cn_ember_batch_limited(
             stars.push(card.stars);
         }
         if stars.is_empty() {
-            return Err("当前筛选中没有识别到可用的四、五星种火".into());
+            return Err(match tier {
+                Some(4) => "有四星种火但列表未能核对，请检查筛选和锁定状态，未使用五星",
+                Some(5) => "有五星种火但列表未能核对，请检查筛选和锁定状态",
+                _ => "当前筛选中没有识别到可用的四、五星种火",
+            }
+            .into());
         }
         if m.text(rect(816, 204, 945, 239))? != servant
             || m.number(rect(853, 331, 948, 361))? != remaining
@@ -355,41 +427,108 @@ pub(crate) async fn apply_cn_ember_batch_cancellable(
     batch: EmberBatch,
     stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<String, String> {
-    with_cn_menu(app, move |cv, frame, device, cancel| {
-        let mut m = Menu::new(cv, frame, device, cancel)?;
-        let badges = verify_tray(&mut m, &batch)?;
-        if !same_badges(&batch.badges, &badges) {
-            return Err("种火的职阶或顺序已变化，请重新选取".into());
+    apply_verified_batch(app, batch, stopped, None).await
+}
+
+const QP_UNREADABLE: &str = "未能核实当前持有的 QP，未提交强化";
+
+pub(crate) fn check_balance(held: u64, price: u64, reserve: u64) -> Result<(), String> {
+    if price == 0 || !held.checked_sub(price).is_some_and(|left| left >= reserve) {
+        return Err(format!(
+            "本批需要 {price} QP，持有 {held} QP，无法保留 {reserve} QP，已暂停强化"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn verify_inventory_balance(
+    app: crate::ProfileApp,
+    batch: EmberBatch,
+    serial: String,
+    reserve: u64,
+    stopped: std::sync::Arc<AtomicBool>,
+) -> Result<u64, String> {
+    with_cn_menu_linked(app, Some(stopped), move |cv, frame, device, cancel| {
+        if device.serial() != Some(&serial) {
+            return Err("强化设备已变化".into());
         }
-        m.tap_element("startSynthesis")?;
-        m.wait("synthesisQuestion", 6)?;
-        let cost = m.find("synthesisCost")?.ok_or("未找到强化所需 QP")?;
-        let price = m.number(NormRect {
-            x: cost.x + 0.08,
-            y: cost.y - 0.034,
-            w: 0.15,
-            h: 0.068,
-        })?;
-        if price != batch.qp || !matches_batch(&m.cards("confirmation")?, &batch.stars, false) {
-            return Err("最终确认页中的素材或 QP 与预览不符，请手动核对".into());
+        let mut menu = Menu::new(cv, frame, device, cancel)?;
+        let mut held = None;
+        for i in 0..2 {
+            if i == 1 {
+                cancel.check()?;
+                menu.refresh()?;
+            }
+            let badges = verify_tray(&mut menu, &batch)?;
+            if !same_badges(&batch.badges, &badges) {
+                return Err("强化素材已变化，请重新核对".into());
+            }
+            let balance = menu
+                .number(rect(516, 503, 663, 534))
+                .map_err(|_| QP_UNREADABLE)?;
+            if held.is_some_and(|value| value != balance) {
+                return Err(QP_UNREADABLE.into());
+            }
+            check_balance(balance, batch.qp, reserve)?;
+            held = Some(balance);
         }
-        m.refresh()?;
-        if m.find("synthesisQuestion")?.is_none()
-            || !matches_batch(&m.cards("confirmation")?, &batch.stars, false)
-        {
-            return Err("确认页已变化，请在游戏内核对".into());
-        }
-        if stopped.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err("强化已停止".into());
-        }
-        m.tap_element("approveSynthesis")?;
-        m.wait("synthesisResult", 45)
-            .map_err(|_| "已发送一次强化确认，未读到结果，请直接查看游戏".to_owned())?;
-        Ok(format!(
-            "已在游戏结果页确认「{}」本批强化完成",
-            batch.servant
-        ))
+        held.ok_or_else(|| QP_UNREADABLE.into())
     })
+    .await
+}
+
+/// A persisted inventory intent must match this very device and balance at
+/// the last tray check. The ordinary standalone enhancement keeps its adapter.
+pub(crate) async fn apply_verified_batch(
+    app: crate::ProfileApp,
+    batch: EmberBatch,
+    stopped: std::sync::Arc<AtomicBool>,
+    inventory: Option<(String, u64)>,
+) -> Result<String, String> {
+    with_cn_menu_linked(
+        app,
+        Some(stopped.clone()),
+        move |cv, frame, device, cancel| {
+            let mut m = Menu::new(cv, frame, device, cancel)?;
+            if let Some((serial, held)) = inventory {
+                if device.serial() != Some(&serial) || m.number(rect(516, 503, 663, 534))? != held {
+                    return Err("设备或 QP 余额已变化，未提交强化".into());
+                }
+            }
+            let badges = verify_tray(&mut m, &batch)?;
+            if !same_badges(&batch.badges, &badges) {
+                return Err("种火的职阶或顺序已变化，请重新选取".into());
+            }
+            m.tap_element("startSynthesis")?;
+            m.wait("synthesisQuestion", 6)?;
+            let cost = m.find("synthesisCost")?.ok_or("未找到强化所需 QP")?;
+            let price = m.number(NormRect {
+                x: cost.x + 0.08,
+                y: cost.y - 0.034,
+                w: 0.15,
+                h: 0.068,
+            })?;
+            if price != batch.qp || !matches_batch(&m.cards("confirmation")?, &batch.stars, false) {
+                return Err("最终确认页中的素材或 QP 与预览不符，请手动核对".into());
+            }
+            m.refresh()?;
+            if m.find("synthesisQuestion")?.is_none()
+                || !matches_batch(&m.cards("confirmation")?, &batch.stars, false)
+            {
+                return Err("确认页已变化，请在游戏内核对".into());
+            }
+            if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("强化已停止".into());
+            }
+            m.tap_element("approveSynthesis")?;
+            m.wait("synthesisResult", 45)
+                .map_err(|_| "已发送一次强化确认，未读到结果，请直接查看游戏".to_owned())?;
+            Ok(format!(
+                "已在游戏结果页确认「{}」本批强化完成",
+                batch.servant
+            ))
+        },
+    )
     .await
 }
 
@@ -443,6 +582,26 @@ pub(crate) async fn read_cn_ember_after_batch(
 mod tests {
     use super::*;
     use crate::screen::EmberCard;
+    #[test]
+    fn inventory_priority_is_global_and_does_not_change_manual_batch_selection() {
+        let mut stock = [[Some(0); 5]; 8];
+        stock[0][0] = Some(55);
+        stock[6][1] = Some(1);
+        stock[3][4] = Some(100);
+        assert_eq!(inventory_tier(&stock, false).unwrap(), Some((4, 1)));
+        assert_eq!(inventory_tier(&stock, true).unwrap(), Some((4, 1)));
+        stock[6][1] = None;
+        assert!(inventory_tier(&stock, false).is_err());
+        stock[6][1] = Some(0);
+        assert_eq!(inventory_tier(&stock, false).unwrap(), Some((5, 55)));
+        assert_eq!(inventory_tier(&stock, true).unwrap(), None);
+        stock[0][0] = Some(0);
+        assert_eq!(inventory_tier(&stock, false).unwrap(), None);
+        assert!(check_balance(5_000_001, 1, 5_000_000).is_ok());
+        assert!(check_balance(5_000_000, 1, 5_000_000).is_err());
+        assert!(check_balance(10, 11, 0).is_err());
+        assert!(check_balance(u64::MAX, 0, 0).is_err());
+    }
     #[test]
     fn unknown_or_swapped_materials_cannot_be_approved() {
         let p = Point::new(0.5, 0.3);

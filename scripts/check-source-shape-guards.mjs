@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
+import ts from "typescript";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -19,6 +20,36 @@ export function checkImplementation(root) {
   const requireCheck = (ok, message) => {
     if (!ok) errors.push(message);
   };
+  // ProjectPatch rejects complete snapshots by type. Check the IPC boundary
+  // as well, including files added outside the existing workspace hooks.
+  let writers = 0;
+  function scanProjectWriters(dir) {
+    for (const item of readdirSync(path.join(root, dir), { withFileTypes: true })) {
+      const file = dir + "/" + item.name;
+      if (item.isDirectory()) {
+        if (!["__tests__", "test", "devMock", "assets"].includes(item.name)) scanProjectWriters(file);
+        continue;
+      }
+      if (!file.endsWith(".ts") && !file.endsWith(".tsx")) continue;
+      const source = read(file);
+      if (!source.includes("update_project")) continue;
+      const ast = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
+      function visit(node) {
+        if (ts.isCallExpression(node) && node.arguments[0] && ts.isStringLiteralLike(node.arguments[0])
+            && node.arguments[0].text === "update_project") {
+          writers++;
+          const owner = node.parent.parent;
+          requireCheck(file === "src/App.tsx" && ts.isArrowFunction(node.parent)
+            && ts.isNewExpression(owner) && owner.expression.getText(ast) === "ProjectSaveQueue",
+          file + " must use ProjectSaveQueue.patch or .command instead of writing a project snapshot.");
+        }
+        ts.forEachChild(node, visit);
+      }
+      visit(ast);
+    }
+  }
+  scanProjectWriters("src");
+  requireCheck(writers === 1, "Expected exactly one queue-owned update_project IPC boundary.");
   const nav = rust("commands/automation/cn_nav");
   const memory = nav.split("fn observe_with_recovery<T>")[1]?.split("fn observe_core")[0] ?? "";
   requireCheck(!/\.screen_size\s*\(|"wm"\s*,\s*"size"/.test(nav) &&

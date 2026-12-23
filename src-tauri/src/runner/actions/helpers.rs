@@ -1,10 +1,10 @@
 use super::*;
 
-/// Duration of each stationary hold burst sent at `SKIP_ANIMATION_BUTTON` on
-/// streamed touch backends (scrcpy) to engage FGO's press-and-hold skill
-/// animation speedup while still letting `wait_for_skill_animation_finish`
-/// re-check Battle HUD readiness promptly between bursts.
+/// Streamed backends without independent DOWN/UP keep the burst contract.
 pub(crate) const SKILL_ANIMATION_HOLD_MS: u32 = 420;
+pub(crate) const SKILL_CONTINUOUS_HOLD_SEGMENT_MS: u64 = 2500;
+pub(crate) const SKILL_CONTINUOUS_HOLD_WATCHDOG_MS: u32 = 3500;
+pub(crate) const SKILL_HOLD_POLL_INTERVAL: Duration = Duration::from_millis(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SkillSkipGesture {

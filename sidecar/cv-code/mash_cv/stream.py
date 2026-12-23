@@ -193,7 +193,7 @@ class ScrcpyStream:
             )
             try:
                 control_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                self._control = ScrcpyControl(control_sock)
+                self._control = ScrcpyControl(control_sock, self._control_frame_size)
             except Exception:
                 control_sock.close()
                 raise
@@ -265,19 +265,38 @@ class ScrcpyStream:
             return None
         return {"version": 1, "streamId": self._stream_id}
 
+    def _control_frame_size(self) -> Optional[tuple[int, int]]:
+        # The last decoded frame remains useful for UP during stream teardown.
+        with self._latest_lock:
+            if self._latest_frame is None:
+                return None
+            height, width = self._latest_frame.shape[:2]
+            if 0 < width <= 65535 and 0 < height <= 65535:
+                return width, height
+            return None
+
     def send_touch(self, cmd: dict) -> None:
         if self._control is None:
             raise RuntimeError("scrcpy control unavailable")
         if cmd.get("streamId") != self._stream_id:
             raise ValueError("stale scrcpy stream session")
+        mode = cmd.get("mode", "gesture")
+        if mode == "up":
+            # The control reads the latest frame size, not the caller's
+            # potentially stale dimensions. UP must survive decoder shutdown.
+            self._control.hold_end()
+            return
+        if mode not in ("gesture", "down"):
+            raise ValueError("invalid scrcpy touch mode")
         width, height = cmd.get("width"), cmd.get("height")
         if type(width) is not int or type(height) is not int:
             raise ValueError("invalid scrcpy touch dimensions")
-        with self._latest_lock:
-            size = None if self._latest_frame is None else self._latest_frame.shape[:2]
-        if size != (height, width) or not self.is_decoder_alive():
+        if self._control_frame_size() != (width, height) or not self.is_decoder_alive():
             raise RuntimeError("scrcpy frame dimensions changed or stream stopped; restart the stream")
-        self._control.send(cmd.get("events"), width, height)
+        if mode == "down":
+            self._control.hold_start(cmd.get("x"), cmd.get("y"), width, height, cmd.get("maxMs"))
+        else:
+            self._control.send(cmd.get("events"), width, height)
 
     # -- frame access --------------------------------------------------------
 

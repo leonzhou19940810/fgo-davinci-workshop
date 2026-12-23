@@ -78,7 +78,7 @@ pub(super) fn claim_activity(
     Ok(MaintenanceActivityGuard(run.clone()))
 }
 pub(super) fn resumable_phase(task: &MaintenanceTask, current_run_id: &str) -> bool {
-    if task.pending_auto_dreamfire_workflow_id.is_some() {
+    if task.pending_auto_dreamfire_workflow_id.is_some() || task.pending_digest_batch.is_some() {
         return false;
     }
     matches!(
@@ -132,7 +132,7 @@ pub(super) fn current_run(app: &crate::ProfileApp, run: &Arc<BattleRunHandle>) -
         run,
     )
 }
-fn check_run(app: &crate::ProfileApp, run: &Arc<BattleRunHandle>) -> Result<(), String> {
+pub(super) fn check_run(app: &crate::ProfileApp, run: &Arc<BattleRunHandle>) -> Result<(), String> {
     if !current_run(app, run)
         || !run.maintenance_active.load(Ordering::Acquire)
         || run.cancel.load(Ordering::Acquire)
@@ -753,6 +753,34 @@ pub(crate) fn complete_run(
                     done(app, run);
                 }
                 return outcome;
+            }
+            if state.summary.phase == MaintenancePhase::EnhancePending {
+                let current = check_run(&app, &run).is_ok()
+                    && matches!(*run.state.lock_or_recover(), RunnerState::Finished)
+                    && state.run_id == run.team_verification.lock_or_recover().run_id()
+                    && completion.is_none();
+                if current {
+                    *run.state.lock_or_recover() = RunnerState::Starting;
+                    let (stop, watch) = watch_route(app.clone(), run.clone());
+                    let result = super::enhance::execute(&app, &run, stop);
+                    drop(watch);
+                    if let Err(error) = result {
+                        mark_failure(&app, &run, error.clone());
+                        return continuation_outcome(&run, completed_runs, Err(error));
+                    }
+                    let result = resume_with_result(app, run.clone(), None);
+                    return continuation_outcome(&run, completed_runs, result);
+                }
+                let _ = locked(&app, |task| {
+                    if task.summary.id == id
+                        && task.summary.phase == MaintenancePhase::EnhancePending
+                    {
+                        task.summary.phase = MaintenancePhase::Paused;
+                        task.summary.message = "本段已停止或由其他流程接管，未开始满仓强化".into();
+                        save(&app, task)?;
+                    }
+                    Ok(())
+                });
             }
             if state.summary.phase == MaintenancePhase::RestockPending
                 && matches!(*run.state.lock_or_recover(), RunnerState::Finished)

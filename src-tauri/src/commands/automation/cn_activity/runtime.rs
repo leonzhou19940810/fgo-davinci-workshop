@@ -1,6 +1,7 @@
 //! Activity ingress receipt, cancellation and device navigation.
 
 use super::*;
+use crate::runner::inventory_full;
 
 pub(super) fn tap(
     cv: &SidecarClient,
@@ -24,8 +25,34 @@ pub(super) fn raid_preflight(view: &View, quest: &ActivityQuest) -> Result<RaidL
 
 fn log_activity_error(app: &crate::ProfileApp, quest: &ActivityQuest, view: &View, err: &str) {
     let raid_reason = if quest.kind == "raid" {
-        let reason = raid_obscured_reason(&view.rows);
-        format!(" raid_reason={}", reason.as_deref().unwrap_or("none"))
+        // Record which evidence failed, without logging the full game screen.
+        let reason = raid_obscured_reason(&view.rows).unwrap_or_else(|| {
+            let target = view
+                .rows
+                .iter()
+                .find(|r| r.region.x >= 0.47 && canonical(&r.text) == canonical(&quest.title));
+            let Some(t) = target else {
+                return "target_missing".into();
+            };
+            let costs: Vec<_> = view
+                .rows
+                .iter()
+                .filter(|r| {
+                    (0.47..0.94).contains(&r.region.x)
+                        && r.region.y > t.region.y
+                        && r.region.y < t.region.y + 0.18
+                        && canonical(&r.text).starts_with("AP")
+                })
+                .map(|r| format!("{:.3}", r.ocr_confidence))
+                .collect();
+            format!(
+                "list({:?},title_conf={:.3},ap_conf=[{}])",
+                raid_list(&view.rows, &quest.title, quest.ap),
+                t.ocr_confidence,
+                costs.join(",")
+            )
+        });
+        format!(" raid_reason={reason}")
     } else {
         String::new()
     };
@@ -258,6 +285,20 @@ pub(super) enum SentScreenOutcome {
     Wait,
 }
 
+fn can_clear_inventory_receipt(sent: Sent, pods: u32, kind: inventory_full::Kind) -> bool {
+    sent == Sent::Row && pods == 0 && kind != inventory_full::Kind::Uncertain
+}
+#[test]
+fn inventory_receipts_are_retained_for_ambiguous_or_resource_bearing_entries() {
+    use inventory_full::Kind::*;
+    assert!(can_clear_inventory_receipt(Sent::Row, 0, Servant));
+    assert!(can_clear_inventory_receipt(Sent::Row, 0, CraftEssence));
+    assert!(!can_clear_inventory_receipt(Sent::Row, 0, Uncertain));
+    assert!(!can_clear_inventory_receipt(Sent::Row, 1, Servant));
+    assert!(!can_clear_inventory_receipt(Sent::Confirmation, 0, Servant));
+    assert!(!can_clear_inventory_receipt(Sent::Confirmation, 1, Servant));
+}
+
 pub(super) fn classify_sent_screen(
     screen: Screen,
     allow_ap_recovery_handoff: bool,
@@ -330,6 +371,7 @@ pub(super) fn drive_travel(
         stream_input_size,
         fast_confirm,
         false,
+        false,
     )
 }
 
@@ -350,6 +392,7 @@ fn drive_travel_with_handoff(
     stream_input_size: Option<(u32, u32)>,
     fast_confirm: Option<VerifiedConfirm>,
     allow_ap_recovery_handoff: bool,
+    allow_inventory_enhance: bool,
 ) -> Result<ActivityPreview, String> {
     let _temp_dir = if frame.is_none() {
         Some(tempfile::tempdir().map_err(|e| e.to_string())?)
@@ -375,6 +418,8 @@ fn drive_travel_with_handoff(
         route.sent = Some(prior.sent);
     }
     let mut sent_deadline = None;
+    let mut inventory_candidate: Option<inventory_full::Warning> = None;
+    let mut sent_polls = 0;
     if let (Some(verified), Some(_)) = (fast_confirm, stream_input_size) {
         if can_fast_confirm(verified, &quest, enter, has_prior, Instant::now()) {
             cancel.check()?;
@@ -437,16 +482,69 @@ fn drive_travel_with_handoff(
     for _ in 0..100 {
         cancel.check()?;
         if let Some(sent) = route.sent {
-            let screen = super::super::cn_nav::observe_with_recovery(
+            sent_polls += 1;
+            let (screen, size, warning) = super::super::cn_nav::observe_with_recovery(
                 app,
                 cv,
                 device,
                 cancel,
                 frame_path,
                 need_fresh_frame,
-                |cv, path, _| cv.detect(Some(path)).map_err(|e| e.to_string()),
+                |cv, path, size| {
+                    let screen = cv.detect(Some(path))?;
+                    // The normal fast path is still a single screen check.
+                    // Inspect only stalled entry, using the same frozen frame.
+                    let warning = if screen == Screen::Unknown && (sent_polls >= 2 || has_prior) {
+                        let rows = cv.ocr_region(Some(path), inventory_full::AREA)?;
+                        inventory_full::classify(&rows.fragments)
+                    } else {
+                        None
+                    };
+                    Ok((screen, size, warning))
+                },
             )?;
             need_fresh_frame = true;
+            if let Some(warning) = warning {
+                if !can_clear_inventory_receipt(sent, quest.storm_pods, warning.kind) {
+                    return Err(format!(
+                        "{}。入场费用仍待核对，已保留回执，不会重复入场",
+                        warning.message()
+                    ));
+                }
+                if warning.close(true).is_err() && warning.kind == inventory_full::Kind::Servant {
+                    return Err(warning.message());
+                }
+                if let Some(previous) = inventory_candidate {
+                    if !previous.same(warning) {
+                        return Err(format!("{}。弹窗已变化，已保留入场回执", warning.message()));
+                    }
+                    // A verified zero-pod row was refused, never a paid
+                    // confirmation. Clearing this receipt cannot repay a fee.
+                    cancel.check()?;
+                    let close = warning.close(allow_inventory_enhance && allow_ap_recovery_handoff);
+                    if let Ok(point) = &close {
+                        tap(
+                            cv,
+                            device,
+                            stream_input_size.unwrap_or(size),
+                            cancel,
+                            *point,
+                        )?;
+                        super::super::cn_bond_workflow::remember_activity_preview(app, &quest)?;
+                    }
+                    write_json_atomic(receipt_path, &Option::<Receipt>::None, "活动入场回执")?;
+                    close?;
+                    return Ok(ActivityPreview {
+                        servant_box_full: true,
+                        message: "从者背包已满，未入场，准备按授权强化".into(),
+                        ..preview(&quest, false)
+                    });
+                }
+                inventory_candidate = Some(warning);
+                cancel.wait(Duration::from_millis(180));
+                continue;
+            }
+            inventory_candidate = None;
             let outcome =
                 classify_sent_screen(screen, allow_ap_recovery_handoff, sent, quest.storm_pods);
             if let Some(arrival) = resolve_sent_screen(outcome, &quest, receipt_path, |target| {
@@ -587,6 +685,7 @@ pub(in crate::commands::automation) fn travel_in_battle_session(
     cancel: &OperationCancellation,
     fast_confirm: Option<VerifiedConfirm>,
     allow_ap_recovery_handoff: bool,
+    allow_inventory_enhance: bool,
 ) -> Result<ActivityPreview, String> {
     let (path, _lock, prior) = open_entry(app)?;
     drive_travel_with_handoff(
@@ -602,6 +701,7 @@ pub(in crate::commands::automation) fn travel_in_battle_session(
         Some(input_size),
         fast_confirm,
         allow_ap_recovery_handoff,
+        allow_inventory_enhance,
     )
 }
 

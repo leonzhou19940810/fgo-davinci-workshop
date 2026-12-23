@@ -65,7 +65,7 @@ it.each(["light", "dark"] as const)("calculates a manual row without sync and se
 it("displays caps and saves exactly the requested candidates by slot ID", async () => {
   synced = true;
   const user = userEvent.setup(), onProjectSaved = vi.fn();
-  renderWithTheme(<BondCalculatorView activeProjectId="team" onProjectSaved={onProjectSaved} />);
+  renderWithTheme(<BondCalculatorView activeProjectId="team" onCommand={async (_id, _keys, run) => { const result = await run(saved); onProjectSaved(result); return result; }} />);
   expect(await screen.findByText("已满上限")).toBeVisible();
   expect(await screen.findByRole("table", { name: "羁绊候补" })).toHaveTextContent("下一级可开梦火");
   expect(invoke).toHaveBeenCalledWith("suggest_bond_rotation_candidates", expect.objectContaining({ projectId: "team", slotId: "slot-5", strategy: "fastestSq", targetBondLevel: null }));
@@ -85,7 +85,7 @@ it("displays caps and saves exactly the requested candidates by slot ID", async 
 it("inherits the team's nine-bond threshold in all three recommendation modes", async () => {
   synced = true;
   const user = userEvent.setup();
-  renderWithTheme(<BondCalculatorView activeProjectId={saved.id} />);
+  renderWithTheme(<BondCalculatorView activeProjectId={saved.id} onCommand={(_id, _keys, run) => run(saved)} />);
   expect(saved.bondRotation.targetBondLevel).toBe(9);
   for (const [strategy, label] of [
     ["fastestSq", "最快出石"], ["closest", "最快满绊/9绊"], ["efficiency", "最高单场产石"],
@@ -106,7 +106,7 @@ it("inherits the team's nine-bond threshold in all three recommendation modes", 
 it("passes the same explicit ten-bond request to Rust for preview and saving on a nine-bond team", async () => {
   synced = true;
   const user = userEvent.setup();
-  renderWithTheme(<BondCalculatorView activeProjectId={saved.id} />);
+  renderWithTheme(<BondCalculatorView activeProjectId={saved.id} onCommand={(_id, _keys, run) => run(saved)} />);
   await screen.findByRole("table", { name: "羁绊候补" });
   await user.click(screen.getByLabelText("推荐排序"));
   await user.click(await screen.findByRole("option", { name: "最快满绊/9绊" }));

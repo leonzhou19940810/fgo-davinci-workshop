@@ -108,8 +108,9 @@ impl Runner {
             }
         }
 
-        self.skip_after_skill()?;
-
+        if !self.skip_after_confirmed_skill() {
+            return Ok(self.fail_skill_execution(&action_label, "令咒加速失败"));
+        }
         if !self.finish_skill_animation(&action_label)? {
             return Ok(false);
         }

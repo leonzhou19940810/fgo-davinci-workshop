@@ -447,45 +447,38 @@ describe("BattlePage", () => {
   });
 
 
-  it("starts with pending local draft before project save resolves", async () => {
+  it("waits for acknowledged run settings before starting and uses the backend reply", async () => {
     const user = userEvent.setup();
-    const pendingUpdates: Array<(project: Project) => void> = [];
-    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
-      const typedArgs = args as { project?: Project } | undefined;
-      if (cmd === "update_project") {
-        return new Promise<Project>((resolve) => {
-          pendingUpdates.push(resolve);
-          void typedArgs;
-        });
-      }
-      return null;
-    });
-    renderBattlePage({
-      ...PROJECT,
-      repeatMission: true,
-      repeatMode: "count",
-      repeatCount: 2,
-    });
-
+    let accept!: (project: Project) => void;
+    vi.mocked(invoke).mockImplementation(async cmd => cmd === "update_project"
+      ? new Promise<Project>(resolve => { accept = resolve; }) : null);
+    const initial: Project = { ...PROJECT, repeatMission: true, repeatMode: "count", repeatCount: 2 };
+    const callbacks = renderBattlePage(initial);
     await user.click(await screen.findByRole("button", { name: "增加重复次数" }));
     await user.click(screen.getByRole("button", { name: "开始任务" }));
-
-    await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith("start_automation", {
-        config: expect.objectContaining({
-          maxMissionRuns: 3,
-        }),
-      });
-    });
-
-    pendingUpdates[0]?.({
-      ...PROJECT,
-      repeatMission: true,
-      repeatMode: "count",
-      repeatCount: 3,
-    });
+    expect(invoke).toHaveBeenCalledWith("update_project", { project: expect.objectContaining({ repeatCount: 3 }) });
+    expect(callbacks.onAutomationStart).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalledWith("start_automation", expect.anything());
+    await act(async () => { accept({ ...initial, repeatCount: 4 }); });
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_automation", {
+      config: expect.objectContaining({ maxMissionRuns: 4 }),
+    }));
   });
 
+  it("rechecks the acknowledged rainbow authorization after a delayed save", async () => {
+    const user = userEvent.setup();
+    let accept!: (project: Project) => void;
+    vi.mocked(invoke).mockImplementation(async cmd => cmd === "update_project"
+      ? new Promise<Project>(resolve => { accept = resolve; }) : null);
+    const initial: Project = { ...PROJECT, repeatMission: true, repeatMode: "count", repeatCount: 2 };
+    const callbacks = renderBattlePage(initial);
+    await user.click(await screen.findByRole("button", { name: "增加重复次数" }));
+    await user.click(screen.getByRole("button", { name: "开始任务" }));
+    await act(async () => { accept({ ...initial, repeatCount: 3, apRecoveryItems: ["rainbow"] }); });
+    expect(await screen.findByRole("button", { name: "确认开始" })).toBeVisible();
+    expect(callbacks.onAutomationStart).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalledWith("start_automation", expect.anything());
+  });
 
   it("hides the selected stop-after-current action when the task completes", async () => {
     mockProjectCommands();

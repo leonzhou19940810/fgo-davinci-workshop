@@ -10,6 +10,7 @@ const AP_RECOVERY_CLOSE_TIMEOUT: Duration = Duration::from_secs(6);
 const AP_RECOVERY_SCROLL_SETTLE: Duration = Duration::from_millis(500);
 const CONFIRM_RETRIES: u8 = 2;
 const CONFIRM_RETRY_SETTLE: Duration = Duration::from_millis(400);
+const MAX_AP_RECHECKS: u8 = 6;
 pub(crate) const AP_RECOVERY_TAP_SETTLE: Duration = Duration::from_millis(500);
 
 pub(crate) fn ap_recovery_confirm_wait_duration(wait_ms: u32) -> Duration {
@@ -175,6 +176,95 @@ pub(crate) fn available_ap_recovery_items(
 }
 
 impl Runner {
+    // Only an unsent repeat belongs to the already settled battle. Once
+    // Repeat has been sent, a stop request applies to the new battle.
+    fn finish_if_no_repeat_due(&self) -> bool {
+        if !self.repeat_decision_pending() || self.may_repeat_after(self.completed_mission_runs) {
+            return false;
+        }
+        if !self.is_cancelled() {
+            self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+            self.emit(
+                "APRecovery",
+                "本场已结算，无需再次出击，已结束任务并保留回复弹窗",
+            );
+        }
+        true
+    }
+
+    fn can_defer_to_ap_recovery(&self) -> bool {
+        let mode_allows = if self.config.story_clear {
+            self.server == Server::Cn
+                && self.config.story_push_allow_apple_recovery
+                && self.config.story_apple_attempts < STORY_APPLE_ATTEMPT_LIMIT
+        } else {
+            !self.config.chapter_clear
+        };
+        mode_allows
+            && !self.config.scheduler_zero_spend
+            && !apple_only_recovery_items(&self.available_ap_recovery_items()).is_empty()
+    }
+
+    /// Discard the interrupted action. A veto never authorizes a recovery tap:
+    /// only the main loop can accept a fresh APRecovery observation.
+    pub(super) fn guard_ap_prompt(&mut self) -> GuardedPoll {
+        if self.is_cancelled() || self.finish_if_no_repeat_due() {
+            return GuardedPoll::Stop(None);
+        }
+        if !self.can_defer_to_ap_recovery() {
+            self.progress.lock_or_recover().ap_recovery_seen = true;
+            self.fail_action(
+                "APRecovery",
+                "操作",
+                "检测到 AP 恢复弹窗，未授权或苹果额度已用完，已安全暂停，绝不消耗苹果或圣晶石"
+                    .into(),
+            );
+            return GuardedPoll::Stop(None);
+        }
+        if self.touch.ap_rechecks >= MAX_AP_RECHECKS {
+            self.fail_action(
+                "APRecovery",
+                "核对行动力回复画面",
+                "连续识别到 AP 回复提示，但无法确认回复页面，已停止点击，请核对游戏画面".into(),
+            );
+            return GuardedPoll::Stop(None);
+        }
+        self.touch.ap_rechecks += 1;
+        if self.touch.ap_rechecks == 1 {
+            self.emit(
+                "APRecovery",
+                "检测到 AP 回复弹窗，已拦截普通操作，等待重新识别后按配置使用苹果",
+            );
+        }
+        GuardedPoll::Reobserve
+    }
+
+    pub(super) fn recheck_ap_prompt(&mut self, screen: Screen) -> AutomationResult<GuardedPoll> {
+        if self.touch.ap_rechecks == 0 || screen == Screen::APRecovery {
+            self.touch.ap_rechecks = 0;
+            return Ok(GuardedPoll::Proceed);
+        }
+        // A still-visible background label alone cannot end a veto. Re-read
+        // the dialog even when that page would otherwise wait without tapping.
+        let body = self
+            .observations()
+            .ordinary_dialog(click_firewall::DIALOG_AREA)
+            .recoverable()?;
+        if let Ok(body) = body {
+            let ap = contains_ap_recovery_prompt(&body.fragments);
+            if contains_explicit_revive_prompt(&body.fragments)
+                || (ap && contains_defeat_revive_prompt(&body.fragments))
+            {
+                return Err("检测到续关或资源消耗确认，已阻止误触".into());
+            }
+            if screen != Screen::Unknown && !ap {
+                self.touch.ap_rechecks = 0;
+                return Ok(GuardedPoll::Proceed);
+            }
+        }
+        Ok(self.guard_ap_prompt())
+    }
+
     pub(crate) fn available_ap_recovery_items(&self) -> Vec<ApRecoveryItem> {
         available_ap_recovery_items(
             &self.config.ap_recovery_items,
@@ -278,13 +368,20 @@ impl Runner {
             if self.is_cancelled() {
                 return Err("操作已取消".into());
             }
+            if self.finish_if_no_repeat_due() {
+                return Ok(ApRecoveryUseOutcome::Failed);
+            }
             if self.resume_pending() {
                 return Err(checkpoint::UNPROVEN.into());
             }
+            let stop_repeat = self
+                .repeat_decision_pending()
+                .then_some(self.stop_after_current.as_ref());
             let mut attempted = None;
             let result = self.touch.dispatch_checked(
                 self.io.port(),
                 &self.cancel,
+                stop_repeat,
                 Gesture::Tap(ap_recovery_confirm_point(item)),
                 Intent::ConfirmRecovery(item, remaining),
                 |quote, submit| {
@@ -294,6 +391,9 @@ impl Runner {
                     Ok(())
                 },
             );
+            if attempted.is_none() && self.finish_if_no_repeat_due() {
+                return Ok(ApRecoveryUseOutcome::Failed);
+            }
             if let Some(quote) = attempted.filter(|_| self.config.story_clear) {
                 self.config.story_apple_attempts += 1;
                 self.record_ap_recovery_usage(quote);
@@ -374,6 +474,9 @@ impl Runner {
             self.config.ap_recovery_order,
         );
         for (item, swipe) in plan {
+            if self.finish_if_no_repeat_due() {
+                return Ok(Some(ApRecoveryUseOutcome::Failed));
+            }
             if let Some((from, to)) = swipe {
                 self.emit(
                     "APRecovery",
@@ -394,10 +497,35 @@ impl Runner {
                 self.clock.sleep(AP_RECOVERY_SCROLL_SETTLE);
             }
             if let Some(point) = self.find_ap_recovery_item(item)? {
+                if self.finish_if_no_repeat_due() {
+                    return Ok(Some(ApRecoveryUseOutcome::Failed));
+                }
                 return self.tap_ap_recovery_item(item, point).map(Some);
             }
         }
         Ok(None)
+    }
+
+    fn wait_for_ap_list(&mut self) -> AutomationResult<bool> {
+        let clock = self.clock.clone();
+        let cancel = self.cancel.clone();
+        let mut delayed = false;
+        let visible = poll_ap_list(clock.as_ref(), &cancel, || {
+            let found = self.ap_recovery_list_visible()?;
+            delayed |= !found;
+            Ok(found)
+        })?;
+        // A label found after an animation wait cannot reuse the screen
+        // authorization from before the wait. The player may have left AP.
+        if delayed && self.observations().screen()? != Screen::APRecovery {
+            return Ok(false);
+        }
+        if !visible && !self.config.story_clear {
+            // The fixed confirmation can match APRecovery but hide every
+            // list label. Never confirm a selection we did not make.
+            return Err("未能确认回复列表，请核对是否已有打开的确认框".into());
+        }
+        Ok(visible)
     }
 
     fn story_ap_attempt(&mut self) -> AutomationResult<StoryApRecoveryOutcome> {
@@ -410,9 +538,7 @@ impl Runner {
         {
             return Ok(DepletedOrLimitReached);
         }
-        let clock = self.clock.clone();
-        let cancel = self.cancel.clone();
-        if !poll_story_list(clock.as_ref(), &cancel, || self.ap_recovery_list_visible())? {
+        if !self.wait_for_ap_list()? {
             return Ok(ListNotReady);
         }
         Ok(story_recovery_result(self.recover_from_visible_list()?))
@@ -455,6 +581,10 @@ impl Runner {
     }
 
     pub(crate) fn handle_ap_recovery(&mut self) -> AutomationResult<()> {
+        // The stop flag can change between the veto and this fresh AP frame.
+        if self.finish_if_no_repeat_due() {
+            return Ok(());
+        }
         if self.config.story_clear {
             let attempts_before = self.config.story_apple_attempts;
             let result = self.story_ap_attempt();
@@ -472,8 +602,23 @@ impl Runner {
             return Ok(());
         }
 
-        match self.ap_recovery_list_visible().recoverable()? {
+        if self.config.scheduler_zero_spend || self.config.chapter_clear {
+            self.fail_action(
+                "APRecovery",
+                "回复行动力",
+                "当前任务禁止使用回复道具，已安全暂停".into(),
+            );
+            return Ok(());
+        }
+
+        let list = if self.server == Server::Cn {
+            self.wait_for_ap_list()
+        } else {
+            self.ap_recovery_list_visible()
+        };
+        match list.recoverable()? {
             Ok(true) => {}
+            Ok(false) if self.server == Server::Cn => return Ok(()),
             Ok(false) => {
                 self.emit("APRecovery", "未定位到道具列表，等待重试…");
                 self.clock.sleep(ACTION_DELAY);
@@ -515,7 +660,7 @@ pub(super) fn story_recovery_result(
     }
 }
 
-fn poll_story_list(
+fn poll_ap_list(
     clock: &dyn clock::Clock,
     cancel: &AtomicBool,
     mut visible: impl FnMut() -> AutomationResult<bool>,
@@ -542,7 +687,7 @@ fn animated_apple_list_has_bounded_retries_and_preserves_recognition_errors() {
         let clock = VirtualClock::default();
         let start = clock.now();
         let mut polls = 0;
-        let visible = poll_story_list(&clock, &cancel, || {
+        let visible = poll_ap_list(&clock, &cancel, || {
             polls += 1;
             Ok(Some(polls) == ready)
         })
@@ -551,7 +696,7 @@ fn animated_apple_list_has_bounded_retries_and_preserves_recognition_errors() {
         assert_eq!(polls, ready.unwrap_or(8));
         assert!(clock.elapsed(start) < Duration::from_secs(4));
     }
-    let error = poll_story_list(&VirtualClock::default(), &cancel, || {
+    let error = poll_ap_list(&VirtualClock::default(), &cancel, || {
         Err("OCR 读取失败".into())
     })
     .unwrap_err();
@@ -576,6 +721,7 @@ mod confirmation_tests {
         taps: usize,
         lost_receipt: bool,
         cancel_on_tap: Option<Arc<AtomicBool>>,
+        stop_on_second_check: Option<Arc<AtomicBool>>,
     }
 
     const SILVER: ApRecoveryItem = ApRecoveryItem::Silver;
@@ -681,6 +827,11 @@ mod confirmation_tests {
                     "meanLuma":if reason == "invalid_luma" { 256 } else { 110 }})),
                 "verify_confirmation" => {
                     trace.verifications += 1;
+                    if trace.verifications == 2 {
+                        if let Some(flag) = &trace.stop_on_second_check {
+                            flag.store(true, Ordering::Release);
+                        }
+                    }
                     assert_eq!(req["screen"], "APRecovery");
                     assert_eq!(req["apSliderTemplate"], json!(icon));
                     let after = req["afterFrameId"].as_u64().unwrap();
@@ -709,6 +860,33 @@ mod confirmation_tests {
         );
         runner.touch.observe(Screen::APRecovery);
         (runner, trace)
+    }
+
+    #[test]
+    fn stop_on_final_ap_check_only_blocks_an_unsent_repeat() {
+        for sent in [false, true] {
+            let (mut r, trace) = runner(false, 0, false, QUOTE);
+            r.config.repeat_mission = true;
+            r.config.max_mission_runs = Some(2);
+            r.completed_mission_runs = 1;
+            r.battle_result_continue_accounted = true;
+            r.battle_result_continue_handled = sent;
+            trace.lock().unwrap().stop_on_second_check = Some(r.stop_after_current.clone());
+            let outcome = r
+                .tap_ap_recovery_item(ap_recovery_template(GOLD), ROW)
+                .unwrap();
+            let trace = trace.lock().unwrap();
+            assert_eq!((trace.selections, trace.verifications), (1, 2));
+            assert_eq!(trace.taps, usize::from(sent));
+            if sent {
+                assert!(matches!(outcome, ApRecoveryUseOutcome::Confirmed(_)));
+                assert_eq!(*r.state.lock_or_recover(), RunnerState::Running);
+            } else {
+                assert_eq!(outcome, ApRecoveryUseOutcome::Failed);
+                assert_eq!(*r.state.lock_or_recover(), RunnerState::Finished);
+                assert_eq!(r.ap_recovery_usage.gold, 0);
+            }
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import type { ProjectPatch } from "../projects/projectSaveQueue";
 import { useEffect, useRef, useState } from "react";
 import { Button, Flex, IconButton, Popover, Separator, Switch, Text, TextField } from "@radix-ui/themes";
 import { Cross2Icon } from "@radix-ui/react-icons";
@@ -12,7 +13,7 @@ interface Props {
   project: Project;
   disabled?: boolean;
   compact?: boolean;
-  onUpdate: (project: Project) => Promise<void>;
+  onUpdate: ProjectPatch;
   onSavingChange?: (saving: boolean) => void;
 }
 interface Draft { use: boolean; autoBuy: boolean; count: string; mana: string }
@@ -60,8 +61,8 @@ function StormPodSettings({ project, disabled = false, compact = false, onUpdate
     }
     savingRef.current = true; setSaving(true); onSavingChange?.(true); setError("");
     try {
-      await onUpdate({ ...project, useStormPod: draft.use,
-        stormPodRestock: { enabled: draft.autoBuy, maxPurchases: count, maxManaPrisms: mana } });
+      await onUpdate(project.id, ["useStormPod", "stormPodRestock"], () => ({ useStormPod: draft.use,
+        stormPodRestock: { enabled: draft.autoBuy, maxPurchases: count, maxManaPrisms: mana } }));
       setSaved(draft); setOpen(false);
     } catch (reason) { setError(`未保存：${String(reason)}`); }
     finally { savingRef.current = false; setSaving(false); onSavingChange?.(false); }

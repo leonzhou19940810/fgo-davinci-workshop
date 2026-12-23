@@ -531,7 +531,7 @@ describe("ProjectBar", () => {
           { id: 286, name: "高卢战记", rarity: 4, category: "bond" },
         ],
         openCapture: vi.fn(),
-        applied,
+        command: async (_id, _keys, run) => { const result = await run(saved); applied(result); return result; },
       },
     });
     await user.click(screen.getByRole("button", { name: "队伍操作" }));
@@ -611,7 +611,7 @@ describe("ProjectBar", () => {
     const user = userEvent.setup();
     const openCapture = vi.fn();
     vi.mocked(invoke).mockResolvedValue([]);
-    renderProjectBar({ autofill: { server: "JP", assetRevision: 0, servants: [], craftEssences: [], openCapture, applied: vi.fn() } });
+    renderProjectBar({ autofill: { server: "JP", assetRevision: 0, servants: [], craftEssences: [], openCapture, command: vi.fn() } });
     await user.click(screen.getByRole("button", { name: "队伍操作" }));
     await user.click(await screen.findByRole("menuitem", { name: "自动补全" }));
     expect(await screen.findByText(/没有可用的日服/)).toBeInTheDocument();

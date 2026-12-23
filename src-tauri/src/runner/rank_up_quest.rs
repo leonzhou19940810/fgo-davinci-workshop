@@ -79,6 +79,7 @@ pub(crate) enum PostResultAttackDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RankUpCompletionStep {
     NotHandled,
+    Reobserve,
     HandledConfirmed,
     HandledFallback,
     Stopped,
@@ -95,6 +96,7 @@ pub(crate) enum RankUpQuestPhase {
 pub(crate) struct RankUpQuestRuntime {
     pub(crate) config: RankUpQuestWorkflowConfig,
     pub(crate) phase: RankUpQuestPhase,
+    departure_list_since: Option<Instant>,
     pub(crate) post_result_settlement_seen: bool,
     post_result_attack_flickers: u32,
     completion_taps: u32,
@@ -113,6 +115,7 @@ impl RankUpQuestRuntime {
         Self {
             config,
             phase: RankUpQuestPhase::NeedList,
+            departure_list_since: None,
             post_result_settlement_seen: false,
             post_result_attack_flickers: 0,
             completion_taps: 0,
@@ -181,13 +184,18 @@ impl Runner {
         let Some(runtime) = self.rank_up_quest.as_mut() else {
             return true;
         };
-        if screen == Screen::RankUpQuest || screen == Screen::Unknown {
+        if screen == Screen::RankUpQuest
+            || screen == Screen::Unknown
+            || (screen == Screen::APRecovery
+                && runtime.phase == RankUpQuestPhase::AwaitingDeparture)
+        {
             return true;
         }
         match runtime.phase {
             RankUpQuestPhase::AwaitingDeparture => {
                 if screen == Screen::SupportSelect {
                     runtime.phase = RankUpQuestPhase::InQuest;
+                    runtime.departure_list_since = None;
                     runtime.post_result_settlement_seen = false;
                     runtime.post_result_attack_flickers = 0;
                     runtime.completion_taps = 0;
@@ -344,13 +352,10 @@ impl Runner {
                 .ocr(CN_REWARD_CONTINUE_OCR_AREA)
                 .recoverable()?
             {
-                if contains_ap_recovery_prompt(&ocr.fragments) {
-                    self.fail_action(
-                        "RankUpQuest",
-                        "强化任务结算检查",
-                        "检测到 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石".into(),
-                    );
-                    return Ok(RankUpCompletionStep::Stopped);
+                if contains_ap_recovery_prompt(&ocr.fragments)
+                    && !contains_rank_up_defeat_or_retreat_prompt(&ocr.fragments)
+                {
+                    return Ok(self.rank_up_ap_prompt());
                 }
                 if contains_rank_up_defeat_or_retreat_prompt(&ocr.fragments) {
                     self.fail_action(
@@ -388,6 +393,14 @@ impl Runner {
         self.checked_rank_up_post_result_tap("RankUpQuest", point, message, confirmed)
     }
 
+    fn rank_up_ap_prompt(&mut self) -> RankUpCompletionStep {
+        if self.guard_ap_prompt() == GuardedPoll::Reobserve {
+            RankUpCompletionStep::Reobserve
+        } else {
+            RankUpCompletionStep::Stopped
+        }
+    }
+
     /// Single safety-checked & budget-capped tap gate for ALL Rank Up Quest
     /// post-result taps (reward prompts, modal closes, `AwaitingReturn` popup
     /// skips, AND repeated `BattleResultContinue` retries in `AwaitingReturn`).
@@ -398,9 +411,8 @@ impl Runner {
         message: &str,
         confirmed: bool,
     ) -> AutomationResult<RankUpCompletionStep> {
-        // Mandatory CN dialog-body safety check BEFORE EVERY tap (covers coordinates
-        // outside ClickFirewall::intersects_dialog such as `reward_continue` at y>0.88
-        // and `BATTLE_RESULT_POPUP_SKIP` at y=0.095). Fails closed on OCR error.
+        // Check the entire dialog before every reward tap, including standalone
+        // retreat labels. The live firewall checks again at dispatch.
         if self.server == Server::Cn {
             let body = match self
                 .observations()
@@ -416,13 +428,10 @@ impl Runner {
                     return Ok(RankUpCompletionStep::NotHandled);
                 }
             };
-            if contains_ap_recovery_prompt(&body.fragments) {
-                self.fail_action(
-                    screen_label,
-                    "强化任务结算检查",
-                    "检测到 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石".into(),
-                );
-                return Ok(RankUpCompletionStep::Stopped);
+            if contains_ap_recovery_prompt(&body.fragments)
+                && !contains_rank_up_defeat_or_retreat_prompt(&body.fragments)
+            {
+                return Ok(self.rank_up_ap_prompt());
             }
             if contains_rank_up_defeat_or_retreat_prompt(&body.fragments) {
                 self.fail_action(
@@ -447,20 +456,23 @@ impl Runner {
             );
             return Ok(RankUpCompletionStep::Stopped);
         }
-        if let Some(runtime) = self.rank_up_quest.as_mut() {
-            runtime.completion_taps = runtime.completion_taps.saturating_add(1);
-        }
         if confirmed {
             self.emit(screen_label, message);
         } else {
             self.emit_debug(screen_label, message);
         }
         let tapped = self.tap_at(screen_label, point);
+        if !tapped && self.touch.ap_rechecks != 0 {
+            return Ok(RankUpCompletionStep::Reobserve);
+        }
         if !tapped
             || self.is_cancelled()
             || matches!(*self.state.lock_or_recover(), RunnerState::Error { .. })
         {
             return Ok(RankUpCompletionStep::Stopped);
+        }
+        if let Some(runtime) = self.rank_up_quest.as_mut() {
+            runtime.completion_taps = runtime.completion_taps.saturating_add(1);
         }
         self.clock.sleep(ACTION_DELAY);
         Ok(if confirmed {
@@ -502,7 +514,23 @@ impl Runner {
         };
 
         if runtime.phase == RankUpQuestPhase::AwaitingDeparture {
-            self.emit("RankUpQuest", "等待进入助战选择页面…");
+            // List frames reset the generic Unknown timeout. Keep a separate
+            // clock from the first list frame after the tap, across AP/Unknown.
+            let since = *runtime.departure_list_since.get_or_insert(self.clock.now());
+            let budget = engine::unknown_screen_budget(
+                self.config.unknown_screen_timeout_count,
+                false,
+                false,
+            );
+            if self.clock.elapsed(since) >= budget {
+                self.fail_action(
+                    "RankUpQuest",
+                    "进入强化任务",
+                    "仍停留在强化任务列表，等待助战选择超时，已暂停且未重复点击，请核对游戏画面后重试".into(),
+                );
+            } else {
+                self.emit("RankUpQuest", "等待进入助战选择页面…");
+            }
             self.rank_up_quest = Some(runtime);
             return Ok(());
         }
@@ -725,6 +753,7 @@ impl Runner {
         self.emit("RankUpQuest", "点击强化任务，等待进入助战选择");
         if self.tap_at("RankUpQuest", point) {
             runtime.phase = RankUpQuestPhase::AwaitingDeparture;
+            runtime.departure_list_since = None;
             runtime.reset_stability();
             self.clock.sleep(ACTION_DELAY);
         }
@@ -1179,7 +1208,10 @@ use crate::sync_util::MutexExt;
                         Screen::Unknown,
                         Screen::Unknown,
                     ]),
-                    body_ocr_queue: VecDeque::from([Ok(vec![mk(danger_text, 0.42, 0.22)])]),
+                    body_ocr_queue: VecDeque::from([
+                        Ok(vec![]), // live firewall before Loot Next
+                        Ok(vec![mk(danger_text, 0.42, 0.22)]),
+                    ]),
                     reward_ocr_queue: VecDeque::new(),
                     ocr_regions_read: regions.clone(),
                     reward_template_y: Some(0.93),
@@ -1244,6 +1276,7 @@ use crate::sync_util::MutexExt;
                         Ok(reward_ok),
                     ]),
                     body_ocr_queue: VecDeque::from([
+                        Ok(vec![]), // live firewall before Loot Next
                         Err("simulated ocr timeout".into()),
                         Ok(vec![mk("获得圣晶石×2!", 0.32, 0.72)]),
                     ]),

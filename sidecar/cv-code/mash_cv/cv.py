@@ -812,6 +812,7 @@ def _ocr_region(
     scale: float = 1.0,
     min_score: Optional[float] = None,
     chapter_map: bool = False,
+    det_limit: Optional[dict] = None,
 ) -> dict:
     """Run OCR inside ``region`` and return raw fragments + joined text."""
     h, w = img.shape[:2]
@@ -852,6 +853,8 @@ def _ocr_region(
         raw, _ = ocr(ocr_crop, text_score=min_score)
     elif chapter_map:
         raw, _ = ocr.detect(ocr_crop, chapter_map=True)
+    elif det_limit is not None:
+        raw, _ = ocr.detect(ocr_crop, det_limit=det_limit)
     else:
         raw, _ = ocr(ocr_crop)
     if not raw:
@@ -1653,8 +1656,54 @@ def _handle_find_supports(cmd: dict) -> dict:
     )
 
 
+# One entry scoped to one live stream frame and one unbroken input epoch.
+_dialog_cache = None
+
+
+def _compact_dialog(cmd: dict) -> dict:
+    global _dialog_cache
+    limit = {"type": "max", "side": 832}
+    region = cmd["region"]
+    if cmd.get("imagePath"):
+        return _with_frame(cmd, lambda img: _ocr_region(img, region, det_limit=limit))
+    if stream is None:
+        return {"error": "no frame available: stream not started"}
+    if _frozen_snapshot is not None:
+        img, meta = _frozen_snapshot
+        alive = stream.is_stream_live()
+    else:
+        img, meta, alive = stream.get_probe_snapshot(None, float(cmd.get("waitSeconds", 5.0)))
+    if not alive or img is None:
+        _dialog_cache = None
+        return {"error": "no live frame available for dialog check"}
+    frame = (meta or {}).get("frameId")
+    epoch = cmd.get("inputEpoch")
+    key = None
+    if isinstance(frame, int) and frame > 0 and isinstance(epoch, int):
+        key = (_current_server, id(stream), frame, epoch, tuple(region[k] for k in "xywh"))
+    if key is not None and _dialog_cache is not None and _dialog_cache[0] == key:
+        return {**_dialog_cache[1], "ocrCacheHit": True}
+    _dialog_cache = None
+    result = _ocr_region(img, region, det_limit=limit)
+    if key is not None and "error" not in result:
+        _dialog_cache = (key, result)
+    return dict(result)
+
+
 def _handle_ocr_region(cmd: dict) -> dict:
+    if (cmd.get("compactDialog") is True and cmd.get("minScore") is None
+            and not cmd.get("completeActivityTitles") and not cmd.get("chapterMap")):
+        return _compact_dialog(cmd)
+
     def _run(img):
+        # Only an explicit, narrow HUD read may opt into the 1088 detector.
+        # Keep the ordinary-dialog budget private to its separate entry point.
+        region = cmd.get("region", DEFAULT_REGION)
+        limit = cmd.get("detLimit")
+        hud = (limit == {"type": "max", "side": 1088}
+               and isinstance(region, dict) and 0 < float(region.get("h", 1.0)) <= 0.20
+               and not any(cmd.get(k) for k in ("completeActivityTitles", "targetTitle", "chapterMap", "compactDialog"))
+               and cmd.get("minScore") is None)
         raw_min_score = cmd.get("minScore")
         min_score = float(raw_min_score) if raw_min_score is not None else None
         result = _ocr_region(
@@ -1663,6 +1712,7 @@ def _handle_ocr_region(cmd: dict) -> dict:
             scale=float(cmd.get("scale", 1.0)),
             min_score=min_score,
             chapter_map=cmd.get("chapterMap") is True and not cmd.get("completeActivityTitles"),
+            **({"det_limit": limit} if hud else {}),
         )
         if cmd.get("completeActivityTitles", False):
             from .cn_activity import complete_cost_rows, complete_titles
@@ -1762,10 +1812,17 @@ def _handle_cn_story_list(cmd: dict) -> dict:
 
 
 def _dispatch_command(action: Optional[str], cmd: dict) -> dict:
-    from .ocr_client import ocr_command_budget
+    global _dialog_cache
+    from .ocr_client import command_samples, ocr_command_budget
 
+    if action in ("start_stream", "stop_stream", "set_server", "scrcpy_touch", "release_ocr"):
+        _dialog_cache = None
     with ocr_command_budget():
-        return _dispatch_command_inner(action, cmd)
+        reply = _dispatch_command_inner(action, cmd)
+        samples = command_samples()
+        if samples and isinstance(reply, dict):
+            reply = {**reply, "ocrSamples": samples}
+        return reply
 
 
 def _dispatch_command_inner(action: Optional[str], cmd: dict) -> dict:
@@ -1794,6 +1851,9 @@ def _dispatch_command_inner(action: Optional[str], cmd: dict) -> dict:
         "scrcpy_touch": _scrcpy_touch,
         "stop_stream": lambda c: _stop_stream(),
         "release_ocr": lambda c: _release_ocr(),
+        "recycle_ocr_if_due": lambda c: {
+            "ok": True, "recycled": _ocr_engine is not None and _ocr_engine.recycle_ocr_if_due()
+        },
         "get_frame": _get_frame,
         "detect": _handle_detect,
         "find_element": lambda c: _with_frame(

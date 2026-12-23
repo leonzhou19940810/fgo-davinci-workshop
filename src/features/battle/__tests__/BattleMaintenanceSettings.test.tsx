@@ -1,3 +1,4 @@
+import { ProjectSaveQueue } from "../../projects/projectSaveQueue";
 import { beforeEach, expect, it, vi } from "vitest";
 import { Theme } from "@radix-ui/themes";
 import { buildProjectRunConfig } from "../projectRunConfig";
@@ -15,6 +16,8 @@ let settings: Settings;
 beforeEach(() => {
   vi.resetAllMocks();
   settings = {
+    inventoryEnhance: { enabled: false, targets: [], preserveFiveStar: false, maxBatches: 5,
+      maxTriggers: 10, minQpReserve: 5_000_000 },
     recommendationBaseBond: 855,
     autoDreamfire: { enabled: false, whitelistServantIds: [], maxPerServant: 1, maxPerTask: 1,
       minLanternsReserve: 5, minQpReserve: 50_000_000 },
@@ -29,13 +32,21 @@ beforeEach(() => {
   };
   vi.mocked(invoke).mockImplementation(async cmd => { if (cmd === "get_battle_maintenance_settings") return structuredClone(settings); throw new Error(`unexpected ${cmd}`); });
 });
+function writers(current: Project, update: (next: Project) => Promise<void>, applied = vi.fn()) {
+  const queue = new ProjectSaveQueue(async next => { await update(next); return next; });
+  queue.add(current);
+  return { onUpdate: queue.patch, onCommand: (id: string, key: string | readonly string[], run: (latest: Project) => Promise<Project>) =>
+    queue.command(id, key, run).then(saved => { applied(saved); return saved; }) };
+}
+
 function render(disabled = false, fail = false, onProjectSaved = vi.fn()) {
   const update = vi.fn(async (next: Project) => {
     if (fail) throw new Error("保存失败");
     if (next.bondRotation) settings.rotation = structuredClone(next.bondRotation);
     if (next.autoDreamfire) settings.autoDreamfire = structuredClone(next.autoDreamfire);
+    if (next.inventoryEnhance) settings.inventoryEnhance = structuredClone(next.inventoryEnhance);
   });
-  renderWithTheme(<BattleMaintenanceSettings project={project} disabled={disabled} onUpdate={update} onProjectSaved={onProjectSaved} />);
+  renderWithTheme(<BattleMaintenanceSettings project={project} disabled={disabled} {...writers(project, update, onProjectSaved)} />);
   return update;
 }
 
@@ -52,7 +63,7 @@ it("candidate changes never replay the old restock snapshot over current project
   const user = userEvent.setup();
   const current = { ...project, stormPodRestock: { enabled: true, maxPurchases: 17, maxManaPrisms: 170 } };
   const update = vi.fn(async () => {});
-  renderWithTheme(<BattleMaintenanceSettings project={current} disabled={false} onUpdate={update} />);
+  renderWithTheme(<BattleMaintenanceSettings project={current} disabled={false} {...writers(current, update)} />);
   await user.click(await screen.findByRole("switch", { name: "满羁绊时换用候补" }));
   expect(update).toHaveBeenCalledWith(expect.objectContaining({ stormPodRestock: current.stormPodRestock, bondRotation: expect.objectContaining({ enabled: true }) }));
 });
@@ -111,7 +122,7 @@ it.each(["light", "dark"] as const)("lets a locked slot clear legacy candidates 
     return { ...project, bondRotation: structuredClone(settings.rotation) };
   });
   renderWithTheme(<Theme appearance={appearance}>
-    <BattleMaintenanceSettings project={project} disabled={false} onUpdate={vi.fn()} onProjectSaved={saved} />
+    <BattleMaintenanceSettings project={project} disabled={false} {...writers(project, vi.fn(), saved)} />
   </Theme>);
   expect(await screen.findByRole("button", { name: "上移3" })).toBeDisabled();
   expect(screen.getByRole("button", { name: "下移2" })).toBeDisabled();
@@ -132,7 +143,7 @@ it.each(["light", "dark"] as const)("only authorizes individually selected owned
     { id: "support", type: "support", servantId: 4 }, { id: "s6", type: "servant", servantId: 7 }] };
   settings.rotationOptions.slots.push({ slotId: "s6", slotIndex: 5, servantId: 7, name: "从者乙", lockedReason: "指令锁定" });
   const update = vi.fn(async (next: Project) => { settings.autoDreamfire = structuredClone(next.autoDreamfire!); });
-  renderWithTheme(<BattleMaintenanceSettings project={current} disabled={false} onUpdate={update} />, {
+  renderWithTheme(<BattleMaintenanceSettings project={current} disabled={false} {...writers(current, update)} />, {
     wrapper: ({ children }) => <Theme appearance={appearance}>{children}</Theme>,
   });
   const toggle = await screen.findByRole("switch", { name: /自动喂梦火/ });
@@ -246,4 +257,95 @@ it("keeps 15-bond replacements separate from dreamfire authority", async () => {
   expect(settings.autoDreamfire.whitelistServantIds).toEqual([]);
   await user.click(screen.getByRole("button", {name:"移除接替候补2"}));
   expect(settings.autoDreamfire.replacements).toEqual([]);
+});
+
+function sampleTarget(servant: string) {
+  return { serial: "local", servant, current: 23, cap: 90, remaining: 999,
+    hp: 1800, attack: 1400, portrait: Array<number>(360).fill(3), thumbnail: [1,2,3] };
+}
+
+it("keeps inventory off by default and gates the local target queue on explicit desktop opt-in", async () => {
+  const user = userEvent.setup();
+  const update = render();
+  const toggle = await screen.findByRole("switch", { name: "从者背包满时自动强化" });
+  expect(toggle).not.toBeChecked();
+  expect(screen.queryByRole("button",{ name: "记录当前强化页的从者" })).toBeNull();
+  await user.click(toggle);
+  await waitFor(() => expect(toggle).toBeChecked());
+  expect(screen.getByRole("switch", { name: /保留 5★/ })).not.toBeChecked();
+  expect(screen.getByLabelText("每次最多批数")).toHaveValue(5);
+  expect(screen.getByLabelText("每个任务最多触发次数")).toHaveValue(10);
+  expect(screen.getByLabelText("强化后至少保留 QP")).toHaveValue(5_000_000);
+  expect(screen.getByText(/先使用 4★ 猛火/)).toBeVisible();
+  expect(screen.getByText(/自动排程遇到满仓会暂停/)).toBeVisible();
+  const enabled = { ...update.mock.calls[0][0], inventoryEnhance: { ...settings.inventoryEnhance!, targets: [sampleTarget("甲")] } };
+  expect(buildProjectRunConfig(enabled)).not.toHaveProperty("inventoryEnhance");
+  const start = buildProjectRunConfig(enabled,{ inventoryEnhance: true });
+  expect(start.inventoryEnhance).toBe(true);
+  expect(JSON.stringify(start)).not.toContain("portrait");
+  expect(buildProjectRunConfig(project,{ inventoryEnhance: true }).inventoryEnhance).toBeUndefined();
+});
+
+it("captures only the chosen targets, safeguards their device and prevents reordering data loss", async () => {
+  const user = userEvent.setup();
+  settings.inventoryEnhance!.enabled = true;
+  const targets = [sampleTarget("甲"),sampleTarget("乙"),sampleTarget("乙"),{...sampleTarget("丙"),serial:"other"}];
+  vi.mocked(invoke).mockImplementation(async cmd => {
+    if (cmd === "capture_cn_ember_target") return targets.shift();
+    if (cmd === "get_battle_maintenance_settings") return structuredClone(settings);
+    throw new Error(String(cmd));
+  });
+  const update = render();
+  const capture = await screen.findByRole("button",{ name: "记录当前强化页的从者" });
+  await user.click(capture);
+  expect(await screen.findByText(/1\. 甲/)).toBeVisible();
+  await user.click(capture);
+  await user.click(await screen.findByRole("button",{name:"上移强化目标2"}));
+  expect(await screen.findByText(/1\. 乙/)).toBeVisible();
+  await user.click(capture);
+  expect(await screen.findByRole("alert")).toHaveTextContent("已记录");
+  await user.click(capture);
+  expect(await screen.findByRole("alert")).toHaveTextContent("不同设备");
+  expect(update).toHaveBeenCalledTimes(3);
+  await user.click(screen.getByRole("switch",{ name:/保留 5★/ }));
+  await waitFor(() => expect(settings.inventoryEnhance?.preserveFiveStar).toBe(true));
+  await user.click(await screen.findByRole("button",{name:"移除强化目标1"}));
+  expect(await screen.findByText(/1\. 甲/)).toBeVisible();
+  await user.click(screen.getByRole("switch",{ name:"从者背包满时自动强化" }));
+  await waitFor(() => expect(settings.inventoryEnhance?.enabled).toBe(false));
+  expect(settings.inventoryEnhance?.targets.map(t => t.servant)).toEqual(["甲"]);
+  expect(settings.inventoryEnhance?.preserveFiveStar).toBe(true);
+});
+
+it("enforces the five-target cap, rejects invalid limits and saves valid QP floors", async () => {
+  const user = userEvent.setup();
+  settings.inventoryEnhance!.enabled = true;
+  settings.inventoryEnhance!.targets = ["甲","乙","丙","丁","戊"].map(sampleTarget);
+  const update = render();
+  expect(await screen.findByRole("button",{name:"记录当前强化页的从者"})).toBeDisabled();
+  const batch = screen.getByLabelText("每次最多批数");
+  await user.clear(batch);
+  await user.type(batch,"0");
+  await user.tab();
+  expect(screen.getByRole("alert")).toHaveTextContent("正整数");
+  expect(batch).toHaveValue(5);
+  expect(update).not.toHaveBeenCalled();
+  const qp = screen.getByLabelText("强化后至少保留 QP");
+  await user.clear(qp);
+  await user.type(qp,"3000000");
+  await user.tab();
+  await waitFor(() => expect(settings.inventoryEnhance?.minQpReserve).toBe(3_000_000));
+  expect(settings.inventoryEnhance?.targets).toHaveLength(5);
+});
+
+it("locks the full inventory editor while running and never captures automatically", async () => {
+  settings.inventoryEnhance!.enabled = true;
+  settings.inventoryEnhance!.targets = [sampleTarget("甲")];
+  const update = render(true);
+  expect(await screen.findByRole("button",{name:"记录当前强化页的从者"})).toBeDisabled();
+  expect(screen.getByRole("switch",{ name:/保留 5★/ })).toBeDisabled();
+  expect(screen.getByLabelText("每次最多批数")).toBeDisabled();
+  expect(screen.getByRole("button",{name:"移除强化目标1"})).toBeDisabled();
+  expect(invoke).toHaveBeenCalledTimes(1);
+  expect(update).not.toHaveBeenCalled();
 });

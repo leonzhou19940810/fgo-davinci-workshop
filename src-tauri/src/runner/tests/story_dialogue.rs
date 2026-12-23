@@ -213,9 +213,10 @@ fn dialogue_controls_behind_a_prompt_are_never_tapped() {
         },
     ] {
         let mut rig = story_clear_runner(frame);
-        assert!(!rig.runner.advance_story_clear_dialogue().unwrap());
+        let ap = frame.body.contains("行动力回复");
+        assert_eq!(rig.runner.advance_story_clear_dialogue().unwrap(), ap);
         assert!(rig.taps().is_empty());
-        assert!(!rig.paused());
+        assert_eq!(rig.paused(), ap);
     }
 }
 
@@ -320,12 +321,33 @@ fn zero_cost_support_confirm_answers_while_cost_confirm_stays_blocked() {
             body: dangerous_body,
             ..Frame::default()
         });
-        for _ in 0..4 {
-            assert!(!blocked_rig.runner.handle_story_clear_in_run_story().unwrap());
+        assert!(!blocked_rig
+            .runner
+            .handle_story_clear_in_run_story()
+            .unwrap());
+        assert!(
+            blocked_rig.taps().is_empty(),
+            "must not tap skip or yes on {dangerous_body}"
+        );
+        assert!(blocked_rig.paused());
+
+        // The same prompt may first appear after three clean skips, when
+        // the branch-choice fallback is about to check the Yes button.
+        let mut late = story_clear_runner(Frame {
+            skip: true,
+            skip_yes_only: true,
+            ..Frame::default()
+        });
+        for _ in 0..3 {
+            assert!(!late.runner.handle_story_clear_in_run_story().unwrap());
         }
-        let blocked_taps = blocked_rig.taps();
-        assert_eq!(blocked_taps.len(), 3, "must not tap yes on {dangerous_body}");
-        assert!(blocked_taps.iter().all(|&tap| near(tap, Point::new(0.93, 0.05))));
+        late.frame.lock_or_recover().body = dangerous_body;
+        assert!(!late.runner.handle_story_clear_in_run_story().unwrap());
+        assert_eq!(late.taps().len(), 3);
+        assert!(late
+            .taps()
+            .iter()
+            .all(|&tap| near(tap, Point::new(0.93, 0.05))));
     }
 
     // 2) Unproven support/buff confirmation (`是否发动援护效果？` without zero-cost proof or verified

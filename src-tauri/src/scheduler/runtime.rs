@@ -363,6 +363,7 @@ pub(super) fn build_scheduled_battle_config(
     config.storm_pod_restock = None;
     config.bond_rotation = None;
     config.auto_dreamfire = None;
+    config.inventory_enhance = false;
     // The scheduler navigates once and hands the verified route token to battle startup.
     config.activity_quest = None;
     config.rank_up_quest = None;
@@ -473,7 +474,9 @@ pub(super) fn activity_lookup_failure(
 }
 
 fn battle_failure(reason: String) -> TaskOutcome {
-    if is_safety_fatal_error(&reason) {
+    if reason.starts_with(crate::runner::inventory_full::PAUSED) {
+        TaskOutcome::InventoryFull { reason }
+    } else if is_safety_fatal_error(&reason) {
         TaskOutcome::FatalSafetyPause { reason }
     } else {
         TaskOutcome::Failed { reason }
@@ -777,6 +780,11 @@ async fn wait_for_scheduled_battle(
     let was_cancelled = finished.cancel.load(Ordering::Relaxed);
     if was_cancelled {
         return Err("已按要求停止当前战斗".into());
+    }
+    if let RunnerState::Error { message } = &state {
+        if message.starts_with(crate::runner::inventory_full::PAUSED) {
+            return Err(format!("{message}。已完成 {completed} 场"));
+        }
     }
     if state != RunnerState::Finished || completed == 0 {
         return Err(format!(
@@ -1364,7 +1372,14 @@ pub(super) fn exit_alert(state: &SchedulerState, cancelled: bool) -> Option<(Str
         return None;
     }
     let url = state.policy.webhook_url.clone()?;
-    let reason = crate::webhook::error_summary(&state.message);
+    let reason = if state
+        .message
+        .contains(crate::runner::inventory_full::PAUSED)
+    {
+        "仓库已满，未自动强化，请清理后返回终端再恢复排程".to_string()
+    } else {
+        crate::webhook::error_summary(&state.message).to_string()
+    };
     Some((url, format!("自动调度已暂停，{reason}")))
 }
 
