@@ -1,11 +1,9 @@
 # Third-Party Notices
 
-The MIT + NO CLAUDE License (`MITNC-1.0`) in `LICENSE` applies to DaVinci
-Workshop's additions, modifications, documentation, and combined distributions,
-while the upstream MIT License notice in `LICENSE` remains preserved for Mash's
-original source code and documentation unless a file states otherwise. Neither
-replaces or overrides the licenses, copyright, trademark, or other rights that
-apply to the material listed below.
+The MIT License in `LICENSE` applies to Mash's original source code and
+documentation unless a file states otherwise. It does not replace or override
+the licenses, copyright, trademark, or other rights that apply to the material
+listed below.
 
 ## Android Debug Bridge (ADB)
 
@@ -70,7 +68,7 @@ versions are recorded in:
 - `sidecar/cv-runtime/poetry.lock`
 
 Those packages remain under their respective licenses. Their inclusion here
-does not relicense them under `LICENSE`.
+does not relicense them under the Mash MIT License.
 
 ## Fate/Grand Order material
 
@@ -81,8 +79,8 @@ for interoperability, testing, and screen recognition.
 Fate/Grand Order and all associated game artwork, characters, names, logos, and
 trademarks belong to their respective rights holders. Mash is an independent,
 unofficial project and is not affiliated with or endorsed by those rights
-holders. Neither the MITNC-1.0 nor the upstream Mash MIT License grants any
-rights to any such third-party game material.
+holders. The Mash MIT License grants no rights to any such third-party game
+material.
 
 ## Apache License 2.0
 

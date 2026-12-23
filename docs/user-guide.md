@@ -108,4 +108,4 @@
 
 ---
 
-*致谢与协议：本项目基于 ZaiZheTingDun 开源的 Mash（MIT License）二次开发并完整保留原作者版权声明；达·芬奇工房分支新增与整体分发采用 MIT + NO CLAUDE License（MITNC-1.0）。欢迎通过 GitHub Discussions 或飞书许愿池提交你的想法！*
+*开源致谢：本项目基于 ZaiZheTingDun 开源的 Mash（MIT License）二次开发，完整保留原作者版权声明。欢迎通过 GitHub Discussions 或飞书许愿池提交你的想法！*
