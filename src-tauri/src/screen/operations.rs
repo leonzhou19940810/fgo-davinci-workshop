@@ -346,15 +346,15 @@ impl SidecarClient {
 
     /// Search for an AP recovery item icon, but only accept it when the
     /// surrounding row is enabled. Depleted rows keep the item icon visible
-    /// under a dark overlay, so plain template matching is not enough.
+    /// under a dark overlay, so plain template matching is not enough. Only
+    /// a located, darkened row proves the item has run out.
     pub fn find_enabled_ap_recovery_item(
         &mut self,
         image_path: Option<&Path>,
         template_key: &str,
         region: NormRect,
         threshold: f64,
-        require_stock_evidence: bool,
-    ) -> Result<Option<Point>, CvError> {
+    ) -> Result<ApRecoveryRow, CvError> {
         let mut req = request(
             SidecarCommand::FindElement,
             serde_json::json!({
@@ -377,13 +377,13 @@ impl SidecarClient {
         if resp["found"].as_bool().unwrap_or(false) {
             let x = resp["x"].as_f64().unwrap_or(0.0);
             let y = resp["y"].as_f64().unwrap_or(0.0);
-            Ok(Some(Point::new(x, y)))
-        } else if require_stock_evidence && (resp["apRecoveryRow"]["enabled"] != false
-            || !resp["apRecoveryRow"]["region"].is_object())
+            Ok(ApRecoveryRow::Enabled(Point::new(x, y)))
+        } else if resp["apRecoveryRow"]["enabled"] == false
+            && resp["apRecoveryRow"]["region"].is_object()
         {
-            Err("未能识别已配置苹果的库存状态，已暂停核对".into())
+            Ok(ApRecoveryRow::Depleted)
         } else {
-            Ok(None)
+            Ok(ApRecoveryRow::Unverified)
         }
     }
 

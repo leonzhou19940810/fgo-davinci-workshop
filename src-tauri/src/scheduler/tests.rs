@@ -1905,3 +1905,105 @@ fn inventory_full_defers_scheduled_farming_and_pauses_without_charging_failures(
     assert!(message.contains("仓库已满") && message.contains("未自动强化"));
     assert!(super::runtime::exit_alert(&state, true).is_none());
 }
+
+#[test]
+fn manual_stop_followed_by_two_wrong_pages_keeps_the_schedule_running() {
+    // 2026-12-23: these three stops tripped the breaker for the whole day.
+    let mut state = SchedulerState::default();
+    state.phase = SchedulerPhase::Running;
+    let mut settle = |kind, reason: &str| {
+        let id = state.tasks.iter().find(|t| t.kind == kind).unwrap().id.clone();
+        apply_task_outcome(&mut state, &id, super::runtime::activity_stop(1, reason.into()), 1000);
+        (state.phase, state.consecutive_global_failures)
+    };
+    use ScheduledTaskKind::*;
+    let running = SchedulerPhase::Running;
+    assert_eq!(settle(StormPodClear, super::runtime::BATTLE_STOPPED), (running, 0));
+    assert_eq!(settle(DailyFriendSummon, "未能进入国服灵基召唤"), (running, 1));
+    assert_eq!(settle(StormPodClear, "当前已在助战页"), (running, 2));
+    // Three real failures in a row still protect the account.
+    assert_eq!(
+        settle(DailyFriendSummon, "未能进入国服灵基召唤"),
+        (SchedulerPhase::CircuitBroken, 3)
+    );
+}
+
+#[test]
+fn manual_battle_stop_leaves_the_device_alone_for_five_minutes() {
+    use ScheduledTaskKind::*;
+    let mut state = SchedulerState::default();
+    state.phase = SchedulerPhase::Running;
+    for task in &mut state.tasks {
+        task.enabled = matches!(task.kind, StormPodClear | NaturalApFarm | DailyFriendSummon);
+        task.config.project_id = Some("team".into());
+        task.config.quest_id = Some(1);
+    }
+    let id = |state: &SchedulerState, kind| {
+        state.tasks.iter().find(|t| t.kind == kind).unwrap().id.clone()
+    };
+    let stopped = id(&state, StormPodClear);
+    apply_task_outcome(&mut state, &stopped, TaskOutcome::ManualBattleStop, 1000);
+    // Neither the other farm, its forced patrol nor the summon may tap yet.
+    for now in [1000, 1299] {
+        assert!(matches!(
+            pick_next_decision(&state, now, None),
+            SchedulerDecision::SleepUntil { wake_at: 1300, .. }
+        ));
+    }
+    // Then the balance is read again. A failed patrol keeps its own backoff
+    // instead of burning through the breaker in seconds.
+    let patrol = id(&state, TerminalHudCheck);
+    assert_eq!(
+        pick_next_decision(&state, 1300, None),
+        SchedulerDecision::RunNow { task_id: patrol.clone(), manual: false }
+    );
+    let failed = TaskOutcome::Failed { reason: "当前不在终端".into() };
+    apply_task_outcome(&mut state, &patrol, failed, 1300);
+    assert!(matches!(
+        pick_next_decision(&state, 1301, None),
+        SchedulerDecision::SleepUntil { wake_at: 1600, .. }
+    ));
+}
+
+#[test]
+fn a_failed_farm_discards_the_balance_it_may_have_spent() {
+    for (kind, kept) in [
+        (ScheduledTaskKind::StormPodClear, false),
+        (ScheduledTaskKind::NaturalApFarm, false),
+        (ScheduledTaskKind::DailyFriendSummon, true),
+    ] {
+        let mut state = SchedulerState::default();
+        state.phase = SchedulerPhase::Running;
+        state.hud = serde_json::from_value(serde_json::json!({
+            "onTerminal": true, "serial": "A", "selectionRevision": 1, "capturedAt": 900,
+            "apCurrent": 80, "apMax": 149, "stormPods": 3, "evidence": "terminal"
+        }))
+        .unwrap();
+        let id = state.tasks.iter().find(|t| t.kind == kind).unwrap().id.clone();
+        let failed = TaskOutcome::Failed { reason: "识别失败".into() };
+        apply_task_outcome(&mut state, &id, failed, 1000);
+        assert_eq!(state.hud.is_some(), kept, "{kind:?}");
+    }
+}
+
+#[test]
+fn manual_story_run_gets_one_patrol_attempt_per_request() {
+    use ScheduledTaskKind::*;
+    let mut state = SchedulerState::default();
+    state.phase = SchedulerPhase::Running;
+    for task in &mut state.tasks {
+        task.enabled = false;
+        task.manual_run_requested = task.kind == StoryPush;
+    }
+    let patrol = state.tasks.iter().find(|t| t.kind == TerminalHudCheck).unwrap().id.clone();
+    assert_eq!(
+        pick_next_decision(&state, 1000, None),
+        SchedulerDecision::RunNow { task_id: patrol.clone(), manual: false }
+    );
+    let failed = TaskOutcome::Failed { reason: "当前不在终端".into() };
+    apply_task_outcome(&mut state, &patrol, failed, 1000);
+    assert!(!matches!(pick_next_decision(&state, 1001, None), SchedulerDecision::RunNow { .. }));
+    assert_eq!((state.phase, state.consecutive_global_failures), (SchedulerPhase::Running, 1));
+    let story = state.tasks.iter().find(|t| t.kind == StoryPush).unwrap();
+    assert!(story.last_message.contains("已取消本次立即执行"));
+}

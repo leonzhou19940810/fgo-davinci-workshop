@@ -4,7 +4,7 @@ use crate::sync_util::MutexExt;
 use super::operations::RECOVERABLE_OCR_COMMAND_TIMEOUT;
 use super::error::{template_response_error, CvError, CvResult};
 use super::input::ScrcpyControl;
-use super::protocol::{request, SidecarCommand};
+use super::protocol::{is_repeatable, request, SidecarCommand};
 use super::recovery::{
     is_fatal_transport_error, is_timeout_transport_error, CONSECUTIVE_TIMEOUT_UNHEALTHY_THRESHOLD,
 };
@@ -26,6 +26,7 @@ use tauri_plugin_shell::ShellExt;
 /// Idle cached sidecars are automatically hibernated (process shut down)
 /// after 3 minutes of inactivity when no live stream is active, reclaiming
 /// ~150-250 MB RAM between sessions.
+const READ_RETRY_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const DEFAULT_SIDECAR_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Process-wide strictly monotonic token generator so two distinct
@@ -571,16 +572,28 @@ impl SidecarClient {
         } else {
             timeout
         };
-        let response = match self.exchange(&request, timeout) {
-            Ok(resp) => {
-                self.consecutive_timeouts = 0;
-                resp
+        let mut result = self.exchange(&request, timeout);
+        if let Err(error) = &result {
+            self.record_transport_error(error);
+            // One slow reply is not a dead sidecar. Ask once more; a second
+            // timeout marks the client unhealthy as before.
+            let wait = self.request_deadline.map_or(READ_RETRY_TIMEOUT, |end| {
+                READ_RETRY_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
+            });
+            if self.healthy
+                && !wait.is_zero()
+                && is_timeout_transport_error(&error.to_string())
+                && is_repeatable(&request)
+            {
+                eprintln!("[mash-cv] 识别超时，重试一次：{error}");
+                result = self.exchange(&request, wait);
+                if let Err(error) = &result {
+                    self.record_transport_error(error);
+                }
             }
-            Err(error) => {
-                self.record_transport_error(&error);
-                return Err(error);
-            }
-        };
+        }
+        let response = result?;
+        self.consecutive_timeouts = 0;
         self.check_response(&response)?;
         if let Some(stats) = &mut self.ocr_stats {
             stats.record(&response);

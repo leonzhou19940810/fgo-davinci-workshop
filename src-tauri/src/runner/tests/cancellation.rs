@@ -226,7 +226,13 @@ fn cancellation_racing_with_bond_stop_publishes_finished_once() {
         },
     );
     assert_eq!(*run.state.lock_or_recover(), RunnerState::Finished);
-    assert_eq!(events, [("finished", "自动化已完成".to_owned())]);
+    assert_eq!(
+        events,
+        [(
+            "finished",
+            "自动化已停止：从者羁绊等级提升，本次完成 1 场".to_owned()
+        )]
+    );
 }
 
 #[test]

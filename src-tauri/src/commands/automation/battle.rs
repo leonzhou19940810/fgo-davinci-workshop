@@ -734,15 +734,39 @@ fn battle_notification(
             "battle_error",
             "编队战斗异常停止",
             format!(
-                "已完成 {completed} 场；原因：{}",
+                "{}；原因：{}",
+                match completed {
+                    0 => "没有记录到已完成的场次".to_owned(),
+                    _ => format!("已完成 {completed} 场"),
+                },
                 crate::webhook::error_summary(message)
             ),
         )),
-        RunnerState::Finished => Some((
-            "battle_completed",
-            "编队战斗已完成",
-            format!("累计完成 {completed} 场战斗"),
-        )),
+        RunnerState::Finished => {
+            let reason = run.progress.lock_or_recover().stop_reason;
+            Some(match (reason, completed) {
+                (Some(reason), 0) => (
+                    "battle_stopped",
+                    "编队战斗未开始",
+                    format!("一场未打；原因：{reason}"),
+                ),
+                (Some(reason), _) => (
+                    "battle_stopped",
+                    "编队战斗已停止",
+                    format!("已完成 {completed} 场；原因：{reason}"),
+                ),
+                (None, 0) => (
+                    "battle_stopped",
+                    "编队战斗已结束",
+                    "没有记录到已完成的场次，请在本机核对游戏画面".into(),
+                ),
+                (None, _) => (
+                    "battle_completed",
+                    "编队战斗已完成",
+                    format!("累计完成 {completed} 场战斗"),
+                ),
+            })
+        }
         _ => None,
     }
 }
@@ -823,6 +847,31 @@ fn entry_restock_notifies_only_on_failure_and_reports_cumulative_wins() {
         crate::webhook::error_summary("sidecar failed /Users/alice"),
         "识别服务异常，请检查识别服务后重试"
     );
+}
+
+#[test]
+fn finishing_early_reports_the_reason_and_never_claims_completion() {
+    let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Finished, Some(100));
+    let notice = |completed| battle_notification(&run, &RunnerState::Finished, completed).unwrap();
+    assert_eq!(
+        notice(0),
+        (
+            "battle_stopped",
+            "编队战斗已结束",
+            "没有记录到已完成的场次，请在本机核对游戏画面".into()
+        )
+    );
+    run.progress.lock_or_recover().stop_reason = Some("所有已配置苹果数量不足");
+    for (completed, title, message) in [
+        (0, "编队战斗未开始", "一场未打；原因：所有已配置苹果数量不足"),
+        (
+            40,
+            "编队战斗已停止",
+            "已完成 40 场；原因：所有已配置苹果数量不足",
+        ),
+    ] {
+        assert_eq!(notice(completed), ("battle_stopped", title, message.into()));
+    }
 }
 
 #[test]

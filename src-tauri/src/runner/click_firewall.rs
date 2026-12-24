@@ -410,10 +410,31 @@ impl ClickFirewall {
                 let mut before = Vec::new();
                 let mut screen = Screen::Unknown;
                 let mut slider = None;
+                let mut unreadable = false;
                 let id = stream
                     .read_frame(None, &mut |frame| {
                         let body = frame.ocr_with_min_score(DIALOG_AREA, 0.0)?;
-                        quote = self.check(frame, intent, &gesture, Some(&body.fragments))?;
+                        let checked = self.check(frame, intent, &gesture, Some(&body.fragments));
+                        if matches!(&checked, Err(e) if e == UNREADABLE_QUOTE) {
+                            // Lost text may be read again, but not over another
+                            // page or another item's slider.
+                            let (base, icon) = frame.recovery_dialog()?;
+                            let own = match intent {
+                                Intent::ConfirmRecovery(item, _)
+                                    if point == AP_RECOVERY_CONFIRM_LOWER =>
+                                {
+                                    Some(ap_recovery::ap_recovery_template(item).template_key)
+                                }
+                                _ => None,
+                            };
+                            if !matches!(base, Screen::APRecovery | Screen::Unknown)
+                                || icon.as_deref().is_some_and(|icon| Some(icon) != own)
+                            {
+                                return Err(STALE_CONFIRM.into());
+                            }
+                            unreadable = true;
+                        }
+                        quote = checked?;
                         let (base, icon) = frame.recovery_dialog()?;
                         screen = base;
                         // A raw Battle label is never a recovery authorization.
@@ -431,6 +452,10 @@ impl ClickFirewall {
                         regions = confirmation_regions(&body.fragments, point);
                         before = confirmation_luma(frame, &regions)?;
                         Ok(())
+                    })
+                    .map_err(|error| match unreadable {
+                        true => ConfirmFailure::QuoteUnreadable(error.to_string()),
+                        false => error.into(),
                     })?
                     .filter(|id| *id > 0)
                     .ok_or(STALE_CONFIRM)?;
@@ -441,7 +466,7 @@ impl ClickFirewall {
                         .verify_confirmation(verified, screen, slider, &regions, &before)
                         .map_err(|failure| match failure {
                             ConfirmFailure::FrameUnstable => failure,
-                            ConfirmFailure::Rejected(_) => STALE_CONFIRM.into(),
+                            _ => STALE_CONFIRM.into(),
                         })?;
                     Ok(())
                 };
@@ -460,7 +485,13 @@ impl ClickFirewall {
                 return Ok(Some(spend));
             }
         }
-        let spend = self.check(port, intent, &gesture, None)?;
+        let spend = self.check(port, intent, &gesture, None).map_err(|error| {
+            if error == UNREADABLE_QUOTE {
+                ConfirmFailure::QuoteUnreadable(error)
+            } else {
+                error.into()
+            }
+        })?;
         // The cached screen authorizes the intent, not the live destination.
         // The list may have closed during the previous page's settle or OCR.
         if intent == Intent::Recovery(None) && !matches!(port.screen(), Ok(Screen::APRecovery)) {

@@ -375,6 +375,9 @@ pub(crate) struct SchedulerState {
     pub serial: Option<String>,
     #[serde(skip)]
     pub selection_revision: u64,
+    /// The player stopped a battle and may still be using the device.
+    #[serde(skip)]
+    pub hold_until: Option<i64>,
 }
 
 impl Default for SchedulerState {
@@ -392,6 +395,7 @@ impl Default for SchedulerState {
             logs: Vec::new(),
             serial: None,
             selection_revision: 0,
+            hold_until: None,
         }
     }
 }

@@ -296,6 +296,30 @@ impl Runner {
         Ok(true)
     }
 
+    /// Repeat and a manual start can enter battle without TeamConfirm. The
+    /// formation is then the one last sent out, so fight on and check the bench
+    /// after this battle. Only an unproven replacement must not be fought with.
+    pub(super) fn accept_battle_without_team_check(&mut self) -> AutomationResult<bool> {
+        if let (Some(app), Some(id)) = (self.io.app(), self.config.maintenance_id.as_deref()) {
+            if maintenance::replacement_unproven(app, id)? {
+                return Ok(false);
+            }
+        }
+        // Only this battle is waived. A later TeamConfirm still checks the bench.
+        self.battle.team_check_waived = true;
+        // Without a bound quest there is no route back to TeamConfirm.
+        self.maintenance_rotation_due |= self.bond_route.is_some();
+        self.emit(
+            "BattleMaintenance",
+            if self.bond_route.is_some() {
+                "本场直接进入战斗，未经过编队确认；沿用当前队伍，结算后返回编队核对候补"
+            } else {
+                "本场直接进入战斗，未经过编队确认；沿用当前队伍，未选关无法返回编队核对候补"
+            },
+        );
+        Ok(true)
+    }
+
     /// Repeat-support selection can bypass TeamConfirm. A full-bond observation
     /// therefore leaves the result and re-enters the bound quest normally.
     pub(super) fn maintenance_return_for_rotation(&mut self) -> AutomationResult<()> {

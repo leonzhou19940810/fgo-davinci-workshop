@@ -158,6 +158,30 @@ pub(crate) fn is_cn_summon_dialogue_overlay(
     joined.chars().count() >= 6 && has_summon_cue && has_punctuation
 }
 
+/// The master level-up notice says AP was refilled, but it is not a dialog and
+/// spends nothing. Any item, cost or button of a real prompt keeps the veto.
+fn is_master_level_up_notice(text: &str) -> bool {
+    ["御主等级", "好友上限", "LEVELUP"]
+        .iter()
+        .any(|word| text.contains(word))
+        && ![
+            "果实",
+            "树苗",
+            "圣晶石",
+            "令咒",
+            "消耗",
+            "使用",
+            "持有",
+            "是否",
+            "取消",
+            "决定",
+            "确定",
+            "关闭",
+        ]
+        .iter()
+        .any(|word| text.contains(word))
+}
+
 pub(crate) fn contains_ap_recovery_prompt(fragments: &[crate::screen::OcrFragment]) -> bool {
     let joined: String = fragments
         .iter()
@@ -168,6 +192,9 @@ pub(crate) fn contains_ap_recovery_prompt(fragments: &[crate::screen::OcrFragmen
         return false;
     }
     let upper = joined.to_uppercase();
+    if is_master_level_up_notice(&upper) {
+        return false;
+    }
     upper.contains("行动力回复")
         || upper.contains("回复行动力")
         || upper.contains("恢复行动力")
@@ -184,6 +211,15 @@ pub(crate) fn contains_ap_recovery_prompt(fragments: &[crate::screen::OcrFragmen
             && (upper.contains("回复") || upper.contains("恢复")))
 }
 
+/// Every battle page shows a bare `令咒` under the master portrait.
+fn is_command_spell_hud_label(fragment: &crate::screen::OcrFragment) -> bool {
+    let region = &fragment.region;
+    let (x, y) = (region.x + region.w * 0.5, region.y + region.h * 0.5);
+    fragment.text.replace(' ', "") == "令咒"
+        && (0.79..=0.87).contains(&x)
+        && (0.15..=0.22).contains(&y)
+}
+
 pub(crate) fn contains_explicit_revive_prompt(fragments: &[crate::screen::OcrFragment]) -> bool {
     let joined: String = fragments
         .iter()
@@ -193,6 +229,13 @@ pub(crate) fn contains_explicit_revive_prompt(fragments: &[crate::screen::OcrFra
     if joined.is_empty() {
         return false;
     }
+    // Beside ordinary battle text, the HUD's own label is not a revive cost.
+    let names_cost = joined.contains("圣晶石")
+        || fragments.iter().any(|f| {
+            f.ocr_confidence >= 0.75
+                && f.text.replace(' ', "").contains("令咒")
+                && !is_command_spell_hud_label(f)
+        });
     let has_revive_cost = joined.contains("使用圣晶石")
         || joined.contains("消耗1个圣晶石")
         || joined.contains("使用1个圣晶石")
@@ -203,11 +246,9 @@ pub(crate) fn contains_explicit_revive_prompt(fragments: &[crate::screen::OcrFra
         || joined.contains("使用令咒")
         || joined.contains("消耗圣晶石")
         || joined.contains("消耗令咒")
-        || ((joined.contains("圣晶石") || joined.contains("令咒"))
-            && (joined.contains("继续")
-                || joined.contains("复活")
-                || joined.contains("撤退")
-                || joined.contains("续关")));
+        || (names_cost
+            && (joined.contains("继续") || joined.contains("复活") || joined.contains("撤退")))
+        || ((names_cost || joined.contains("令咒")) && joined.contains("续关"));
     let has_continue_retreat = joined.contains("是否续关")
         || joined.contains("是否继续战斗")
         || ((joined.contains("继续战斗") || joined.contains("续关")) && joined.contains("撤退"))

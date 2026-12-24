@@ -27,7 +27,7 @@ mod prebattle;
 mod quest_items;
 mod rank_up_quest;
 mod recovery_spend;
-use recovery_spend::RecoverySpend;
+use recovery_spend::{RecoverySpend, UNREADABLE_QUOTE};
 mod results;
 mod runtime;
 mod state;

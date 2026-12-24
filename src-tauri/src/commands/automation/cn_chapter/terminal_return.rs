@@ -61,7 +61,11 @@ impl ReturnRoute {
             Step::Wait
         } else if matches!(
             screen,
-            Screen::Unknown | Screen::InterludeMap | Screen::InterludeList
+            Screen::Unknown
+                | Screen::InterludeMap
+                | Screen::InterludeList
+                | Screen::SupportSelect
+                | Screen::TeamConfirm
         ) {
             read_menu()?
         } else {
@@ -83,6 +87,8 @@ enum Page {
     Unverified,
     Navigation,
     Grand,
+    /// Support or team page. Nothing is spent before the quest starts.
+    Prebattle,
 }
 
 // The bottom-right menu and top-left close control are also present in Summon,
@@ -231,10 +237,11 @@ fn menu_step(
     }
     let page = match screen {
         Screen::InterludeList | Screen::InterludeMap => Page::Navigation,
+        Screen::SupportSelect | Screen::TeamConfirm => Page::Prebattle,
         Screen::Unknown if !buttons.is_empty() => identify_unknown()?,
         _ => Page::Unverified,
     };
-    if page == Page::Unverified || (!menu && page != Page::Grand) {
+    if page == Page::Unverified || (!menu && page == Page::Navigation) {
         return Ok(Step::Wait);
     }
     // Require a single candidate across all allowed labels, even when OCR
@@ -246,8 +253,12 @@ fn menu_step(
         (row.ocr_confidence >= if menu { 0.90 } else { 0.85 }
             && (0.0..0.14).contains(&point.x)
             && (0.0..0.12).contains(&point.y)
-            && (matches!(label.as_str(), "关闭" | "返回")
-                || (page == Page::Navigation && label == "管理室")))
+            && match label.as_str() {
+                "返回" => true,
+                "关闭" => page != Page::Prebattle,
+                "管理室" => page == Page::Navigation,
+                _ => false,
+            })
             .then_some(point)
     });
     Ok(match (hits.next(), hits.next()) {
@@ -738,14 +749,28 @@ mod tests {
     }
 
     #[test]
+    fn support_and_team_pages_leave_only_through_their_own_back_button() {
+        for screen in [Screen::SupportSelect, Screen::TeamConfirm] {
+            let step = |buttons: &[OcrFragment]| {
+                ReturnRoute::default().next(screen, CnModalDecision::None, || {
+                    menu_step(screen, false, false, buttons, || panic!("known page"))
+                })
+            };
+            assert!(matches!(step(&[top("返回")]), Ok(Step::Back(_))));
+            // Without the page's own label, or with two, nothing is tapped.
+            assert_eq!(step(&[top("关闭")]), Ok(Step::Wait));
+            assert_eq!(step(&[top("返回"), top("返回")]), Ok(Step::Wait));
+            assert_eq!(step(&[]), Ok(Step::Wait));
+        }
+    }
+
+    #[test]
     fn combat_or_any_modal_stops_before_reading_underlying_buttons() {
         use CnModalDecision::*;
         let p = Point::new(0.5, 0.8);
         for (screen, modal) in [
             (Screen::Battle, None),
             (Screen::Attack, None),
-            (Screen::SupportSelect, None),
-            (Screen::TeamConfirm, None),
             (Screen::TeamChange, None),
             (Screen::OwnedGrandCePopup, None),
             (Screen::APRecovery, None),
@@ -761,6 +786,14 @@ mod tests {
                 },
             ),
             (Screen::Unknown, DismissStrategyTip(p)),
+            (Screen::SupportSelect, DismissStrategyTip(p)),
+            (
+                Screen::TeamConfirm,
+                PauseDanger {
+                    kind: CnDangerKind::ApRecovery,
+                    reason: "恢复".into(),
+                },
+            ),
             (
                 Screen::Unknown,
                 DismissInfo {

@@ -2,13 +2,17 @@
 
 use super::click_firewall::{Gesture, Intent};
 use super::*;
-use crate::screen::ConfirmFailure;
+use crate::screen::{ApRecoveryRow, ConfirmFailure};
 use crate::sync_util::MutexExt;
 
 const AP_RECOVERY_CLOSE_POLL: Duration = Duration::from_millis(300);
 const AP_RECOVERY_CLOSE_TIMEOUT: Duration = Duration::from_secs(6);
 const AP_RECOVERY_SCROLL_SETTLE: Duration = Duration::from_millis(500);
 const CONFIRM_RETRIES: u8 = 2;
+/// Five readings in total. Nothing has been tapped while a quote is unread.
+const QUOTE_REREADS: u8 = 4;
+const ROW_READS: u8 = 3;
+const UNVERIFIED_STOCK: &str = "未能识别已配置苹果的库存状态，已暂停核对";
 const CONFIRM_RETRY_SETTLE: Duration = Duration::from_millis(400);
 const MAX_AP_RECHECKS: u8 = 6;
 pub(crate) const AP_RECOVERY_TAP_SETTLE: Duration = Duration::from_millis(500);
@@ -276,15 +280,34 @@ impl Runner {
     pub(crate) fn find_ap_recovery_item(
         &mut self,
         item: ApRecoveryTemplate,
-    ) -> AutomationResult<Option<Point>> {
-        let story = self.config.story_clear;
+    ) -> AutomationResult<ApRecoveryRow> {
         Ok(self.sidecar().find_enabled_ap_recovery_item(
             None,
             item.template_key,
             AP_RECOVERY_ITEMS_REGION,
             AP_RECOVERY_ITEM_THRESHOLD,
-            story,
         )?)
+    }
+
+    /// A missing icon says nothing about stock, so read a few more frames
+    /// before giving up on the row.
+    fn read_ap_recovery_row(
+        &mut self,
+        item: ApRecoveryTemplate,
+    ) -> AutomationResult<ApRecoveryRow> {
+        for read in 0..ROW_READS {
+            if read > 0 {
+                self.clock.sleep(AP_RECOVERY_SCROLL_SETTLE);
+            }
+            if self.is_cancelled() {
+                return Err("操作已取消".into());
+            }
+            let row = self.find_ap_recovery_item(item)?;
+            if row != ApRecoveryRow::Unverified {
+                return Ok(row);
+            }
+        }
+        Ok(ApRecoveryRow::Unverified)
     }
 
     pub(crate) fn ap_recovery_list_visible(&mut self) -> AutomationResult<bool> {
@@ -364,6 +387,7 @@ impl Runner {
             .get(item)
             .map(|limit| limit.saturating_sub(self.ap_recovery_usage.get(item)));
         let mut retries = 0;
+        let mut rereads = 0;
         let spend = loop {
             if self.is_cancelled() {
                 return Err("操作已取消".into());
@@ -409,6 +433,19 @@ impl Runner {
                     &format!(
                         "确认弹窗仍在变化，稍候重新核对（第 {retries}/{CONFIRM_RETRIES} 次重试）…"
                     ),
+                );
+                self.clock.sleep(CONFIRM_RETRY_SETTLE);
+                continue;
+            }
+            if attempted.is_none()
+                && rereads < QUOTE_REREADS
+                && matches!(&result, Err(ConfirmFailure::QuoteUnreadable(_)))
+                && !self.is_cancelled()
+            {
+                rereads += 1;
+                self.emit(
+                    "APRecovery",
+                    &format!("确认框文字未认全，未点击决定，换新画面重读（第 {rereads}/{QUOTE_REREADS} 次）…"),
                 );
                 self.clock.sleep(CONFIRM_RETRY_SETTLE);
                 continue;
@@ -466,14 +503,19 @@ impl Runner {
         }
     }
 
-    // None means every configured row was checked and disabled. In story
-    // mode a missing icon or an unclassified row is a recognition error.
+    // None means every configured row was checked and disabled. A missing
+    // icon or an unclassified row is a recognition error, never empty stock.
     fn recover_from_visible_list(&mut self) -> AutomationResult<Option<ApRecoveryUseOutcome>> {
         let plan = ap_recovery_plan(
             &self.available_ap_recovery_items(),
             self.config.ap_recovery_order,
         );
+        let mut unverified = false;
         for (item, swipe) in plan {
+            // Quartz is the last resort after apples run out, not after a misread.
+            if unverified && item.item == ApRecoveryItem::Rainbow {
+                break;
+            }
             if self.finish_if_no_repeat_due() {
                 return Ok(Some(ApRecoveryUseOutcome::Failed));
             }
@@ -496,12 +538,28 @@ impl Runner {
                 }
                 self.clock.sleep(AP_RECOVERY_SCROLL_SETTLE);
             }
-            if let Some(point) = self.find_ap_recovery_item(item)? {
-                if self.finish_if_no_repeat_due() {
-                    return Ok(Some(ApRecoveryUseOutcome::Failed));
+            match self.read_ap_recovery_row(item)? {
+                ApRecoveryRow::Enabled(point) => {
+                    if self.finish_if_no_repeat_due() {
+                        return Ok(Some(ApRecoveryUseOutcome::Failed));
+                    }
+                    return self.tap_ap_recovery_item(item, point).map(Some);
                 }
-                return self.tap_ap_recovery_item(item, point).map(Some);
+                ApRecoveryRow::Depleted => {}
+                ApRecoveryRow::Unverified if self.config.story_clear => {
+                    return Err(UNVERIFIED_STOCK.into());
+                }
+                ApRecoveryRow::Unverified => {
+                    unverified = true;
+                    self.emit_warn(
+                        "APRecovery",
+                        &format!("未能识别{}的库存状态，继续核对其他已配置道具", item.label),
+                    );
+                }
             }
+        }
+        if unverified {
+            return Err(UNVERIFIED_STOCK.into());
         }
         Ok(None)
     }
@@ -580,6 +638,12 @@ impl Runner {
         Ok(())
     }
 
+    fn finish_out_of_ap(&self, reason: &'static str) {
+        self.progress.lock_or_recover().stop_reason = Some(reason);
+        self.emit("APRecovery", &format!("{reason}，停止"));
+        self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+    }
+
     pub(crate) fn handle_ap_recovery(&mut self) -> AutomationResult<()> {
         // The stop flag can change between the veto and this fresh AP frame.
         if self.finish_if_no_repeat_due() {
@@ -591,14 +655,12 @@ impl Runner {
             return self.finish_story_ap_attempt(result, attempts_before);
         }
         if self.config.ap_recovery_items.is_empty() {
-            self.emit("APRecovery", "行动力不足且未配置自动吃苹果，停止");
-            self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+            self.finish_out_of_ap("行动力不足且未配置自动吃苹果");
             return Ok(());
         }
 
         if self.available_ap_recovery_items().is_empty() {
-            self.emit("APRecovery", "所有已配置苹果均已达到使用上限，停止");
-            self.transition_lifecycle(RunnerLifecycleEvent::Finished);
+            self.finish_out_of_ap("所有已配置苹果均已达到使用上限");
             return Ok(());
         }
 
@@ -640,10 +702,7 @@ impl Runner {
                 self.pending_ap_recovery_item = Some(spend)
             }
             Ok(Some(ApRecoveryUseOutcome::Failed)) => {}
-            Ok(None) => {
-                self.emit("APRecovery", "所有已配置苹果数量不足，停止");
-                self.transition_lifecycle(RunnerLifecycleEvent::Finished);
-            }
+            Ok(None) => self.finish_out_of_ap("所有已配置苹果数量不足"),
             Err(error) => self.fail_action("APRecovery", "回复行动力", error.to_string()),
         }
         Ok(())
@@ -1016,6 +1075,23 @@ mod confirmation_tests {
             assert_eq!(r.clock.elapsed(start), Duration::ZERO);
             let trace = trace.lock().unwrap();
             assert_eq!((trace.attempts, trace.taps), (1, 0));
+        }
+    }
+
+    #[test]
+    fn clipped_quote_over_another_page_or_item_is_not_read_again() {
+        const CLIPPED: &str = "白银果实的消耗数：1个，是否执行消耗白银果实来回复行动力？";
+        for (reason, readings) in [
+            ("initial_screen", 1),
+            ("initial_icon", 1),
+            ("frame_unstable", 5),
+        ] {
+            let (mut r, trace) = scripted_runner(false, SILVER, 0, false, CLIPPED, reason);
+            assert!(r
+                .confirm_ap_recovery_item(SILVER, |_, _| panic!("unexpected submission"))
+                .is_err());
+            let trace = trace.lock().unwrap();
+            assert_eq!((trace.attempts, trace.taps), (readings, 0), "{reason}");
         }
     }
 

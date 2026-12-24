@@ -37,6 +37,8 @@ pub(crate) const STALE_CONFIRM: &str = "确认弹窗画面在点击前发生变�
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ConfirmFailure {
     FrameUnstable,
+    /// Part of the quote was not read. Nothing was tapped.
+    QuoteUnreadable(String),
     Rejected(String),
 }
 
@@ -44,7 +46,7 @@ impl std::fmt::Display for ConfirmFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::FrameUnstable => STALE_CONFIRM,
-            Self::Rejected(message) => message,
+            Self::QuoteUnreadable(message) | Self::Rejected(message) => message,
         })
     }
 }
@@ -65,6 +67,14 @@ impl From<super::CvError> for ConfirmFailure {
     fn from(error: super::CvError) -> Self {
         Self::Rejected(error.to_string())
     }
+}
+
+/// One configured row on the AP recovery list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ApRecoveryRow {
+    Enabled(Point),
+    Depleted,
+    Unverified,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

@@ -99,6 +99,8 @@ pub(crate) enum TaskOutcome {
         reason: String,
     },
     ManualChapterStop,
+    /// The player stopped this battle, not the schedule. Not a failure.
+    ManualBattleStop,
 }
 
 pub(super) fn hud_is_fresh(hud: &TerminalHudSnapshot, now_ts: i64) -> bool {
@@ -291,6 +293,29 @@ pub(super) fn recovers_activity(task: &ScheduledTaskEntry, pending: Option<u32>)
             .is_some_and(|id| !id.is_empty())
 }
 
+/// A task that needs fresh AP may bring the patrol forward, but not past the
+/// backoff of a patrol that just failed on the same page.
+fn required_patrol(state: &SchedulerState, now_ts: i64) -> Option<SchedulerDecision> {
+    let patrol = state.tasks.iter().find(|t| {
+        t.kind == ScheduledTaskKind::TerminalHudCheck && t.status != TaskStatus::DisabledByBreaker
+    })?;
+    let task_id = patrol.id.clone();
+    let backoff = patrol
+        .next_run_at
+        .filter(|at| *at > now_ts && patrol.consecutive_failures > 0);
+    Some(match backoff {
+        Some(wake_at) => SchedulerDecision::SleepUntil {
+            wake_at,
+            task_id,
+            reason: "上次终端巡检失败，等待重试".into(),
+        },
+        None => SchedulerDecision::RunNow {
+            task_id,
+            manual: false,
+        },
+    })
+}
+
 pub(crate) fn pick_next_decision(
     state: &SchedulerState,
     now_ts: i64,
@@ -323,6 +348,16 @@ pub(crate) fn pick_next_decision(
             task_id: manual.id.clone(),
             manual: true,
         };
+    }
+
+    if let Some(wake_at) = state.hold_until.filter(|at| *at > now_ts) {
+        if let Some(task) = state.tasks.iter().find(|t| t.enabled) {
+            return SchedulerDecision::SleepUntil {
+                wake_at,
+                task_id: task.id.clone(),
+                reason: "已手动停止单场战斗，暂不操作游戏，稍后重新评估".into(),
+            };
+        }
     }
 
     // A submitted entry owns the current screen. P10 cannot read the terminal
@@ -360,14 +395,8 @@ pub(crate) fn pick_next_decision(
                 // If an AP task needed a fresh HUD reading and we haven't checked HUD yet,
                 // run HUD check first when available.
                 if needs_hud && task.kind != ScheduledTaskKind::TerminalHudCheck {
-                    if let Some(hud_task) = state.tasks.iter().find(|t| {
-                        t.kind == ScheduledTaskKind::TerminalHudCheck
-                            && t.status != TaskStatus::DisabledByBreaker
-                    }) {
-                        return SchedulerDecision::RunNow {
-                            task_id: hud_task.id.clone(),
-                            manual: false,
-                        };
+                    if let Some(patrol) = required_patrol(state, now_ts) {
+                        return patrol;
                     }
                 }
                 return SchedulerDecision::RunNow {
@@ -391,14 +420,8 @@ pub(crate) fn pick_next_decision(
     }
 
     if needs_hud {
-        if let Some(hud_task) = state.tasks.iter().find(|t| {
-            t.kind == ScheduledTaskKind::TerminalHudCheck
-                && t.status != TaskStatus::DisabledByBreaker
-        }) {
-            return SchedulerDecision::RunNow {
-                task_id: hud_task.id.clone(),
-                manual: false,
-            };
+        if let Some(patrol) = required_patrol(state, now_ts) {
+            return patrol;
         }
     }
 
@@ -521,6 +544,25 @@ pub(crate) fn apply_task_outcome(
             }
         }
         TaskOutcome::Failed { reason } => {
+            if state.tasks[idx].kind == ScheduledTaskKind::TerminalHudCheck {
+                // A manual story run starts with this patrol. One request buys
+                // one attempt; repeating it at once would trip the breaker.
+                let story = state.tasks.iter_mut().find(|t| {
+                    t.kind == ScheduledTaskKind::StoryPush && t.manual_run_requested
+                });
+                if let Some(story) = story {
+                    story.manual_run_requested = false;
+                    story.last_message = format!("终端巡检失败，已取消本次立即执行：{reason}");
+                }
+            }
+            if matches!(
+                state.tasks[idx].kind,
+                ScheduledTaskKind::StormPodClear | ScheduledTaskKind::NaturalApFarm
+            ) {
+                // Battles before the failure may have spent AP. The next task
+                // must not plan its reserve from the old balance.
+                state.hud = None;
+            }
             state.tasks[idx].consecutive_failures += 1;
             state.consecutive_global_failures += 1;
             let count = state.tasks[idx].consecutive_failures;
@@ -556,6 +598,16 @@ pub(crate) fn apply_task_outcome(
             } else {
                 state.message = format!("「{title}」失败：{reason}");
             }
+        }
+        TaskOutcome::ManualBattleStop => {
+            // Battles before the stop may have spent AP or Storm Pods.
+            state.hud = None;
+            state.hold_until = Some(now_ts + 300);
+            state.tasks[idx].status = TaskStatus::Waiting;
+            state.tasks[idx].next_run_at = Some(now_ts + 300);
+            state.tasks[idx].last_message = "已手动停止本次战斗，5 分钟后重新评估".into();
+            state.message = format!("「{title}」已手动停止本次战斗，不计入失败，5 分钟后重新评估");
+            state.push_log(now_ts, "info", Some(task_id), state.message.clone());
         }
         TaskOutcome::ManualChapterStop => {
             state.tasks[idx].status = TaskStatus::Idle;

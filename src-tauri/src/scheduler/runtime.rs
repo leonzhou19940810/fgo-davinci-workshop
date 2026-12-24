@@ -473,8 +473,12 @@ pub(super) fn activity_lookup_failure(
     }
 }
 
+pub(super) const BATTLE_STOPPED: &str = "已按要求停止当前战斗";
+
 fn battle_failure(reason: String) -> TaskOutcome {
-    if reason.starts_with(crate::runner::inventory_full::PAUSED) {
+    if reason == BATTLE_STOPPED {
+        TaskOutcome::ManualBattleStop
+    } else if reason.starts_with(crate::runner::inventory_full::PAUSED) {
         TaskOutcome::InventoryFull { reason }
     } else if is_safety_fatal_error(&reason) {
         TaskOutcome::FatalSafetyPause { reason }
@@ -545,15 +549,33 @@ impl TaskSettlement {
         outcome: TaskOutcome,
         updated_hud: Option<TerminalHudSnapshot>,
     ) -> Self {
-        let return_to_terminal = matches!(
-            kind,
-            ScheduledTaskKind::StormPodClear | ScheduledTaskKind::NaturalApFarm
-        ) && matches!(outcome, TaskOutcome::Succeeded { .. });
+        // A failed task can leave the game on any page. The next one starts
+        // from the terminal, so try the verified way back before it runs.
+        // Chapter workflows resume from their own page and keep their rule.
+        let return_to_terminal = match outcome {
+            TaskOutcome::Succeeded { .. } => matches!(
+                kind,
+                ScheduledTaskKind::StormPodClear | ScheduledTaskKind::NaturalApFarm
+            ),
+            TaskOutcome::Failed { .. } => !matches!(
+                kind,
+                ScheduledTaskKind::StoryPush | ScheduledTaskKind::ZeroApChapterClear
+            ),
+            _ => false,
+        };
         Self {
             outcome,
             updated_hud,
             return_to_terminal,
         }
+    }
+
+    /// A submitted entry owns the current page until its result is checked.
+    fn keep_page_for_pending_entry(mut self, pending: &Result<Option<u32>, String>) -> Self {
+        if matches!(self.outcome, TaskOutcome::Failed { .. }) && !matches!(pending, Ok(None)) {
+            self.return_to_terminal = false;
+        }
+        self
     }
 
     fn chapter(workflow: &ChapterClearWorkflow, outcome: TaskOutcome) -> Self {
@@ -779,7 +801,7 @@ async fn wait_for_scheduled_battle(
     let completed = progress.completed_runs;
     let was_cancelled = finished.cancel.load(Ordering::Relaxed);
     if was_cancelled {
-        return Err("已按要求停止当前战斗".into());
+        return Err(BATTLE_STOPPED.into());
     }
     if let RunnerState::Error { message } = &state {
         if message.starts_with(crate::runner::inventory_full::PAUSED) {
@@ -1565,7 +1587,9 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                     };
 
                     let settlement =
-                        run_task_once(&app, &task_entry, &run_snapshot, recovering, cancel.clone()).await;
+                        run_task_once(&app, &task_entry, &run_snapshot, recovering, cancel.clone())
+                            .await
+                            .keep_page_for_pending_entry(&cn_activity::pending_scheduled_quest(&app));
                     let bound = (run_snapshot.serial, run_snapshot.selection_revision);
                     let store = app.state::<SchedulerStore>();
                     let run = TaskRun {

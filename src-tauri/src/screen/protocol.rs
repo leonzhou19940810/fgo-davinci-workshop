@@ -62,6 +62,26 @@ pub(super) enum SidecarCommand {
     VerifyTeamSlots,
 }
 
+/// Commands that only observe, or replace the frozen frame they set. Repeating
+/// one after a lost reply can neither touch the device nor change a setting.
+pub(super) fn is_repeatable(request: &serde_json::Value) -> bool {
+    request["cmd"].as_str().is_some_and(|command| {
+        ["find_", "read_", "probe_", "verify_"]
+            .iter()
+            .any(|prefix| command.starts_with(prefix))
+            || matches!(
+                command,
+                "detect"
+                    | "ocr_region"
+                    | "sample_skill_state"
+                    | "recognize_owned_grand_ce"
+                    | "get_frame"
+                    | "freeze_stream_frame"
+                    | "clear_frozen_frame"
+            )
+    })
+}
+
 pub(super) fn request(
     command: SidecarCommand,
     fields: serde_json::Value,
@@ -80,6 +100,26 @@ pub(super) fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_and_configuration_commands_are_never_repeated() {
+        use SidecarCommand::*;
+        for command in [
+            ScrcpyTouch,
+            StartStream,
+            StopStream,
+            LoadConfig,
+            LoadTemplates,
+            SetServer,
+            ReleaseOcr,
+            Quit,
+        ] {
+            assert!(!is_repeatable(&request(command, serde_json::json!({})).unwrap()));
+        }
+        for command in [Detect, OcrRegion, FindElement, FreezeStreamFrame] {
+            assert!(is_repeatable(&request(command, serde_json::json!({})).unwrap()));
+        }
+    }
 
     #[test]
     fn command_names_use_python_protocol_spelling() {

@@ -266,7 +266,7 @@ impl Runner {
             return true;
         }
         // An unidentified upgrade never overrides either configured stop rule.
-        match bond_result_stop_action(
+        let stop_reason = match bond_result_stop_action(
             true,
             read,
             level_up && !handled_by_rotation,
@@ -281,6 +281,7 @@ impl Runner {
                     "BattleResultBond",
                     &format!("检测到牵绊等级提升{level}，自动停止"),
                 );
+                "从者羁绊等级提升"
             }
             BondResultStopAction::StopOnMaxLevel => {
                 let level = read
@@ -319,6 +320,7 @@ impl Runner {
                         }
                     }
                 }
+                "从者羁绊已达到停止等级"
             }
             BondResultStopAction::Continue => {
                 if self.may_repeat_after(self.completed_mission_runs.saturating_add(1)) {
@@ -333,7 +335,8 @@ impl Runner {
                 }
                 return false;
             }
-        }
+        };
+        self.progress.lock_or_recover().stop_reason = Some(stop_reason);
 
         // Both stop actions exit on the victory overlay before regular
         // settlement can record this win. Continue uses the regular path.

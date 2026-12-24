@@ -307,3 +307,72 @@ async fn failed_save_or_manual_stop_never_starts_navigation() {
         assert_eq!(exit, manual);
     }
 }
+
+#[tokio::test]
+async fn failed_task_returns_to_terminal_unless_an_entry_is_pending() {
+    use ScheduledTaskKind::*;
+    for kind in [
+        TerminalHudCheck,
+        StormPodClear,
+        NaturalApFarm,
+        DailyFriendSummon,
+    ] {
+        for (pending, navigates) in [
+            (Ok(None), true),
+            (Ok(Some(1)), false),
+            (Err("回执读取失败".to_owned()), false),
+        ] {
+            let store = SchedulerStore::default();
+            let (task, cancel) = running(&store, kind);
+            let run = TaskRun {
+                store: &store,
+                generation: 0,
+                cancel: &cancel,
+                task: &task,
+            };
+            let failed = TaskOutcome::Failed {
+                reason: "未能进入目标页面".into(),
+            };
+            let result =
+                TaskSettlement::new(kind, failed, None).keep_page_for_pending_entry(&pending);
+            let visited = Cell::new(false);
+            let exit = run
+                .settle(result, selected, |_| Ok(()), || async {
+                    visited.set(true);
+                    Ok(())
+                })
+                .await;
+            assert!(!exit);
+            assert_eq!(visited.get(), navigates, "{kind:?} {pending:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn manual_battle_stop_neither_navigates_nor_counts() {
+    let store = SchedulerStore::default();
+    let (task, cancel) = running(&store, ScheduledTaskKind::StormPodClear);
+    store.0.lock_or_recover().state.hud = Some(hud(120, 3));
+    let run = TaskRun {
+        store: &store,
+        generation: 0,
+        cancel: &cancel,
+        task: &task,
+    };
+    let outcome = activity_stop(1, BATTLE_STOPPED.into());
+    let result = TaskSettlement::new(task.kind, outcome, None);
+    let exit = run
+        .settle(result, selected, |_| Ok(()), || async {
+            panic!("the player has the device")
+        })
+        .await;
+    assert!(!exit);
+    let ctrl = store.0.lock_or_recover();
+    let entry = ctrl.state.tasks.iter().find(|t| t.id == task.id).unwrap();
+    assert_eq!(entry.consecutive_failures, 0);
+    assert_eq!(ctrl.state.consecutive_global_failures, 0);
+    assert_eq!(entry.status, TaskStatus::Waiting);
+    assert!(entry.enabled && entry.next_run_at.is_some());
+    // Finished battles before the stop make the old balance unusable.
+    assert!(ctrl.state.hud.is_none());
+}

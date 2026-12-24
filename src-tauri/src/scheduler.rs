@@ -197,6 +197,7 @@ pub(crate) fn start_cn_scheduler(app: crate::ProfileApp) -> Result<SchedulerStat
             return Ok(ctrl.state.clone());
         }
         ctrl.state.set_phase(SchedulerPhase::Running);
+        ctrl.state.hold_until = None;
         ctrl.state.consecutive_global_failures = 0;
         ctrl.state.message = "调度器已启动，正在评估队列与终端体力".into();
         ctrl.state.push_log(

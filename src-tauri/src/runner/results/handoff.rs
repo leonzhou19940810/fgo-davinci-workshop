@@ -413,7 +413,7 @@ impl Runner {
 
     fn finish_raid_as_planned(&self) -> GuardedPoll {
         self.transition_lifecycle(RunnerLifecycleEvent::Finished);
-        GuardedPoll::Stop(Some(("RaidMap", "柱子战已结算，按计划结束任务")))
+        GuardedPoll::Stop(Some(("RaidMap", self.completed_message())))
     }
 
     fn send_raid_input(

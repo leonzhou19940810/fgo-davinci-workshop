@@ -31,6 +31,8 @@ pub(crate) struct BattleState {
     attack_animation_skip_at: Option<Instant>,
     /// Shared by loading, direct support entry and the opening banner.
     pub(crate) raid_intro_skip_at: Option<Instant>,
+    /// This battle may proceed although TeamConfirm was bypassed.
+    pub(crate) team_check_waived: bool,
     pub(crate) expect_direct_battle_after_support: bool,
     /// Which battle-scene config index we're executing (0-based into the
     /// `scenes` vec). One config block = one battle scene as labeled in
@@ -112,6 +114,7 @@ impl BattleState {
             flow: BattleFlowState::PreBattle,
             attack_animation_skip_at: None,
             raid_intro_skip_at: None,
+            team_check_waived: false,
             expect_direct_battle_after_support: false,
             current_scene_index: 0,
             current_turn_index: 0,

@@ -35,3 +35,5 @@ mod screen_debouncer;
 mod firewall;
 
 mod story_dialogue;
+
+mod unattended_farming;

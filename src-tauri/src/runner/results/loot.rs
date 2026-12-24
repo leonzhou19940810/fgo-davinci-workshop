@@ -115,6 +115,13 @@ impl Runner {
                                 "BattleResultLoot",
                                 &format!("五星礼装掉落累计达到 {target} 个，自动停止"),
                             );
+                            // As on the bond page, regular settlement never
+                            // sees this win.
+                            self.completed_mission_runs =
+                                self.completed_mission_runs.saturating_add(1);
+                            self.progress.lock_or_recover().stop_reason =
+                                Some("五星礼装掉落已达到设定数量");
+                            self.emit_run_progress();
                             self.transition_lifecycle(RunnerLifecycleEvent::Finished);
                             return Ok(());
                         }

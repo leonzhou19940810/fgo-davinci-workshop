@@ -236,6 +236,9 @@ pub struct BattleRunProgressEvent {
     /// Terminal reason for the battle completion and scheduler owners.
     #[serde(skip)]
     pub(crate) raid_depleted: bool,
+    /// Why a run finished before its target, for the player to read.
+    #[serde(skip)]
+    pub(crate) stop_reason: Option<&'static str>,
     #[serde(skip)]
     pub(crate) reached_settlement: bool,
     /// Retain the runner's observation even if the next frame is unavailable.

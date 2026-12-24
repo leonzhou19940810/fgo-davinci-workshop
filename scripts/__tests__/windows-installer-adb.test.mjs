@@ -121,6 +121,9 @@ try {
   const installer = path.join(root, "installer.exe");
   const nsi = path.join(root, "fixture.nsi");
   fs.writeFileSync(replacement, "new DLL content");
+  // The writable-executable check must neither block nor alter an idle app.
+  const app = path.join(installDir, "mash-test.exe");
+  fs.writeFileSync(app, "old app");
   fs.writeFileSync(nsi, `\uFEFFUnicode true
 Name "Mash ADB test"
 OutFile "${installer}"
@@ -143,6 +146,7 @@ SectionEnd
   invoke(installer, ["/S"]);
   await waitFor(() => ownedAgain.child.exitCode !== null || ownedAgain.child.signalCode !== null, "installed ADB to exit after NSIS cleanup");
   assert.equal(fs.readFileSync(ownedAgain.dll, "utf8"), "new DLL content");
+  assert.equal(fs.readFileSync(app, "utf8"), "old app");
   assert.throws(() => fs.writeFileSync(foreign.dll, "must remain locked"));
 });
 

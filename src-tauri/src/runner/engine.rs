@@ -57,6 +57,23 @@ impl Runner {
         self.finish_run(result, &mut support_trace, emit);
     }
 
+    /// New parties run once by default, which reads as a stall to anyone who
+    /// expected farming. Say which setting ended the run.
+    pub(super) fn completed_message(&self) -> &'static str {
+        let c = &self.config;
+        let ordinary = !c.chapter_clear
+            && !c.story_clear
+            && !c.scheduler_zero_spend
+            && !self.should_stop_after_current()
+            && c.rank_up_quest.is_none()
+            && self.interlude.is_none();
+        if ordinary && !c.repeat_mission && c.max_mission_runs.is_none() && self.completed_mission_runs == 1 {
+            "已打完 1 场：「重复任务」当前是「不重复」。要连刷请改为「无限」或「设置次数」"
+        } else {
+            "自动化已完成"
+        }
+    }
+
     fn finish_run(
         &mut self,
         result: AutomationResult<Option<CompletionMessage>>,
@@ -83,8 +100,19 @@ impl Runner {
                     emit(self, "", "自动化已停止");
                 }
                 RunnerState::Finished => {
-                    let (screen, message) = completion.unwrap_or(("", "自动化已完成"));
-                    emit(self, screen, message);
+                    let stop_reason = self.progress.lock_or_recover().stop_reason;
+                    match (completion, stop_reason) {
+                        (Some((screen, message)), _) => emit(self, screen, message),
+                        (None, Some(reason)) => emit(
+                            self,
+                            "",
+                            &format!(
+                                "自动化已停止：{reason}，本次完成 {} 场",
+                                self.completed_mission_runs
+                            ),
+                        ),
+                        (None, None) => emit(self, "", self.completed_message()),
+                    }
                 }
                 // Failed actions publish their own specific error at the failure site.
                 RunnerState::Error { .. } => {}
@@ -468,6 +496,8 @@ impl Runner {
                 && self.config.maintenance_id.is_some()
                 && self.config.rotates_bond_slots()
                 && !self.maintenance_team_checked
+                && !self.battle.team_check_waived
+                && !self.accept_battle_without_team_check()?
             {
                 self.fail_action(
                     "BattleMaintenance",

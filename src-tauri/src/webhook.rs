@@ -46,6 +46,14 @@ pub(crate) fn error_summary(message: &str) -> &'static str {
         "识别服务异常，请检查识别服务后重试"
     } else if lower.contains("adb") {
         "ADB 设备操作失败，请检查设备连接后重试"
+    } else if message.contains("确认框文字未认全") {
+        "吃苹果的确认框没认全，未点击确认，请核对画面后重新开始"
+    } else if message.contains("苹果的库存状态") {
+        "没认出苹果库存，未继续使用道具，请核对画面后重新开始"
+    } else if message.contains("编队与任务") && message.contains("不一致") {
+        "游戏编队与任务设置不一致，请核对从者和礼装"
+    } else if message.contains("无法识别当前画面") {
+        "无法识别当前画面，请在本机核对游戏画面"
     } else if message.contains("补给任务记录") {
         "无法读取补给任务记录，请在本机核对补给进度"
     } else if message.contains("等待确认") || message.contains("人工确认") {
@@ -222,6 +230,21 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
+    fn common_overnight_stops_name_what_to_check() {
+        for (reason, expected) in [
+            ("回复确认框文字未认全，未点击决定", "确认框"),
+            ("未能识别已配置苹果的库存状态，已暂停核对", "苹果库存"),
+            (
+                "核对羁绊候补轮换失败: 游戏编队与任务的从者／礼装不一致，未继续出击",
+                "从者和礼装",
+            ),
+            ("无法识别当前画面", "无法识别"),
+        ] {
+            assert!(error_summary(reason).contains(expected), "{reason}");
+        }
+    }
+
+    #[test]
     fn outgoing_fields_hide_devices_paths_and_credentials() {
         let examples = [
             ("所选 ADB 设备不在线：127.0.0.1:5555", "127.0.0.1"),
@@ -371,7 +394,7 @@ mod tests {
         for status in [StatusCode::OK, StatusCode::INTERNAL_SERVER_ERROR] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!(
-                "http://{}/hook?token=SECRET",
+                "http://davinci:SECRET@{}/hook?token=SECRET",
                 listener.local_addr().unwrap()
             );
             let server = tokio::spawn(async move {
@@ -379,6 +402,11 @@ mod tests {
                 let service = service_fn(move |request: Request<Incoming>| async move {
                     assert_eq!(request.method(), "POST");
                     assert_eq!(request.headers()["content-type"], "application/json");
+                    // The local notification hub checks the address's own password.
+                    assert_eq!(
+                        request.headers()["authorization"],
+                        "Basic ZGF2aW5jaTpTRUNSRVQ="
+                    );
                     let bytes = request.into_body().collect().await.unwrap().to_bytes();
                     let body: Value = serde_json::from_slice(&bytes).unwrap();
                     assert_eq!(body["event"], "test");

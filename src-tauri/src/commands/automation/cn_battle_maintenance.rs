@@ -761,6 +761,11 @@ pub(crate) fn request_restock(
     request_gap(app, config, completed, usage, true)
 }
 
+/// A replacement was submitted but its result has not been confirmed.
+pub(crate) fn replacement_unproven(app: &crate::ProfileApp, id: &str) -> Result<bool, String> {
+    Ok(read(app)?.is_none_or(|s| s.summary.id != id || s.summary.needs_verification))
+}
+
 pub(crate) fn request_rotation(
     app: &crate::ProfileApp,
     config: &RunConfig,

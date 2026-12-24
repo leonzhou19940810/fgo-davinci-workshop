@@ -16,6 +16,7 @@ fn battle_run_progress_serializes_all_recovery_counts() {
         bond_observations: vec![],
         returned_to_map: false,
         raid_depleted: false,
+        stop_reason: Some("行动力不足"),
         reached_settlement: true,
         ap_recovery_seen: true,
         story_ap_recovery: Some(StoryApRecoveryOutcome::ConsumedAndClosed),
@@ -30,6 +31,7 @@ fn battle_run_progress_serializes_all_recovery_counts() {
     assert!(value.get("storyApRecovery").is_none());
     assert!(value.get("returnedToMap").is_none());
     assert!(value.get("raidDepleted").is_none());
+    assert!(value.get("stopReason").is_none());
     assert_eq!(value["completedRuns"], 15);
     assert_eq!(value["maxRuns"], 30);
     for key in ["gold", "silver", "bronze", "copper", "rainbow"] {
