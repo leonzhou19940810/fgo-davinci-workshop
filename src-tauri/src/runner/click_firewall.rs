@@ -48,6 +48,7 @@ pub(super) struct ClickFirewall {
 }
 
 pub(super) const BARE_DEFEAT: &str = "检测到战败画面，已暂停点击";
+pub(super) const REVIVE_VETO: &str = "检测到续关或资源消耗确认，已阻止误触";
 
 pub(super) use crate::screen::STALE_CONFIRM;
 
@@ -314,7 +315,7 @@ impl ClickFirewall {
         }
         if contains_ap_recovery_prompt(rows) && !recovery {
             if contains_defeat_revive_prompt(rows) {
-                return Err("检测到续关或资源消耗确认，已阻止误触".into());
+                return Err(REVIVE_VETO.into());
             }
             return Err(AP_VETO.into());
         }
@@ -342,7 +343,7 @@ impl ClickFirewall {
             ) && contains_ap_recovery_prompt(rows)
                 && !text.contains("令咒");
             if revive || !(spell_only || quartz_refill) {
-                return Err("检测到续关或资源消耗确认，已阻止误触".into());
+                return Err(REVIVE_VETO.into());
             }
         } else if contains_defeat_revive_prompt(rows) && !self.confirmed_support_or_result(port) {
             if !has_strategy_tip_header(rows) {

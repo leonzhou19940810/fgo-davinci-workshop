@@ -259,7 +259,7 @@ impl Runner {
             if contains_explicit_revive_prompt(&body.fragments)
                 || (ap && contains_defeat_revive_prompt(&body.fragments))
             {
-                return Err("检测到续关或资源消耗确认，已阻止误触".into());
+                return Err(click_firewall::REVIVE_VETO.into());
             }
             if screen != Screen::Unknown && !ap {
                 self.touch.ap_rechecks = 0;

@@ -1329,16 +1329,30 @@ mod continue_tests {
     }
 
     #[test]
-    fn raid_intro_defers_ocr_misses_but_stops_on_unauthorized_ap_revive_or_cancellation() {
+    fn raid_intro_defers_ocr_misses_and_revive_words_but_stops_on_unauthorized_ap_or_cancellation() {
         for dialog in ["行动力回复", "error", "cancel", "消耗圣晶石续关", "战败"] {
             let (r, taps, checks) = intro_replay(TeamConfirm, true, dialog);
             assert!(taps.is_empty(), "{dialog}");
-            let fatal = matches!(dialog, "行动力回复" | "消耗圣晶石续关" | "战败");
+            let fatal = dialog == "行动力回复";
             assert_eq!(
                 matches!(*r.state.lock_or_recover(), RunnerState::Error { .. }),
                 fatal
             );
             assert_eq!(checks.len() == 1, fatal || dialog == "cancel");
+        }
+        // 2026-12-24 14:39: a repeat stopped while its battle was still loading.
+        // The page may never be tapped through, yet the run must survive it.
+        for entry in [TeamConfirm, BattleResultContinue, SupportSelect, Battle] {
+            let clear = intro_replay(entry, true, "").1.len();
+            for dialog in ["使用3划令咒或1个圣晶石续关", "消耗圣晶石续关", "战败"] {
+                let (r, taps, checks) = intro_replay(entry, true, dialog);
+                assert!(
+                    !matches!(*r.state.lock_or_recover(), RunnerState::Error { .. }),
+                    "{entry:?} {dialog}"
+                );
+                assert!(checks.len() >= 2, "{entry:?} {dialog} {checks:?}");
+                assert_eq!(taps.len(), clear - checks.len(), "{entry:?} {dialog}");
+            }
         }
         let (r, taps, _) = intro_replay(Battle, true, "行动力回复");
         assert!(taps.is_empty() && matches!(*r.state.lock_or_recover(), RunnerState::Error { .. }));

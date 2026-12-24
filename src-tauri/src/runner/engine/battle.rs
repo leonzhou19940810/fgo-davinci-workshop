@@ -65,6 +65,18 @@ impl Runner {
             Err(err) if err.contains("未能核对资源弹窗") => {
                 self.emit_local_debug(screen_label, &format!("{reason}，等待重新识别：{err}"));
             }
+            // No turn has been played yet, so this cannot be a defeat. The random
+            // 小贴士 on loading pages show such words. Never tap, keep waiting. The
+            // loading deadline still ends a page that does not move on.
+            Err(err)
+                if err == click_firewall::REVIVE_VETO || err == click_firewall::BARE_DEFEAT =>
+            {
+                self.battle.raid_intro_skip_at = Some(self.clock.now());
+                self.emit_debug(
+                    screen_label,
+                    "战斗尚未开始，画面上有续关或战败字样，本次不点跳过，继续等待",
+                );
+            }
             Err(err) => self.fail_action(screen_label, "点击", err),
         }
         Ok(false)
