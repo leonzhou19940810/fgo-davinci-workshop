@@ -1,6 +1,8 @@
 use super::*;
+use crate::runner::click_firewall::{Gesture, Intent};
 
 const RAID_INTRO_SKIP_INTERVAL: Duration = Duration::from_millis(450);
+const RAID_OPENING_HOLD: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
 pub(super) struct NetworkRetry {
@@ -22,6 +24,51 @@ impl Runner {
         &mut self,
         screen_label: &str,
         reason: &str,
+    ) -> AutomationResult<bool> {
+        self.try_raid_intro_skip(screen_label, reason, Gesture::Tap(SKIP_ANIMATION_BUTTON))
+    }
+
+    /// The tree casts its opening skills before the first turn. Like any skill
+    /// they play faster under a held finger, and letting go also counts as a tap.
+    pub(super) fn speed_up_raid_opening(&mut self) -> AutomationResult<()> {
+        let reason = "柱子战开场动画跳过";
+        if !self.touch.supports_continuous_hold() {
+            self.try_raid_intro_skip_tap("Battle", reason)?;
+            return Ok(());
+        }
+        // The sidecar lets go by itself even if a slow read blocks the loop below.
+        let hold = Gesture::HoldStart(
+            SKIP_ANIMATION_BUTTON,
+            RAID_OPENING_HOLD.as_millis() as u32,
+        );
+        if !self.try_raid_intro_skip("Battle", reason, hold)? {
+            return Ok(());
+        }
+        let start = self.clock.now();
+        let mut result = Ok(());
+        while !self.is_cancelled() && self.clock.elapsed(start) < RAID_OPENING_HOLD {
+            match self.observations().battle_ready().recoverable() {
+                Ok(Ok((attack, menu))) if !(attack && menu) => {
+                    self.clock.sleep(SKILL_HOLD_POLL_INTERVAL)
+                }
+                Ok(_) => break,
+                Err(err) => {
+                    result = Err(err);
+                    break;
+                }
+            }
+        }
+        // The main loop looks at the whole page again before the next hold.
+        let released = self.touch.release_hold();
+        result?;
+        Ok(released?)
+    }
+
+    fn try_raid_intro_skip(
+        &mut self,
+        screen_label: &str,
+        reason: &str,
+        gesture: Gesture,
     ) -> AutomationResult<bool> {
         if self.is_cancelled()
             || self
@@ -49,7 +96,7 @@ impl Runner {
                 .recoverable()?
                 .map_err(|err| err.to_string())
         } else {
-            self.try_tap_at(SKIP_ANIMATION_BUTTON).map(|()| true)
+            self.try_gesture(gesture, Intent::Ordinary).map(|_| true)
         };
         match tapped {
             Ok(true) => {
@@ -371,7 +418,7 @@ impl Runner {
                     .inactive_since
                     .is_some_and(|since| self.clock.elapsed(since) >= RAID_INTRO_SKIP_INTERVAL)
             {
-                self.try_raid_intro_skip_tap("Battle", "柱子战开场动画跳过")?;
+                self.speed_up_raid_opening()?;
             }
             return Ok(());
         }

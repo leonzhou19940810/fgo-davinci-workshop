@@ -23,6 +23,10 @@ pub(super) fn raid_preflight(view: &View, quest: &ActivityQuest) -> Result<RaidL
     Ok(raid_list(&view.rows, &quest.title, quest.ap))
 }
 
+/// The list cannot be reached from a battle, and which quest it belongs to is
+/// unknown, so repeating it could spend AP on the wrong one.
+const RAID_START_IN_BATTLE: &str = "游戏还在战斗中，请先打完这场，再点开始";
+
 fn log_activity_error(app: &crate::ProfileApp, quest: &ActivityQuest, view: &View, err: &str) {
     let raid_reason = if quest.kind == "raid" {
         // Record which evidence failed, without logging the full game screen.
@@ -171,6 +175,9 @@ fn raid_list_open(
         }
         if retries_left == 0 {
             log_activity_error(app, quest, &view, unverified);
+            if in_battle(&view.rows) {
+                return Err(RAID_START_IN_BATTLE.into());
+            }
         }
     }
     Err(unverified.into())

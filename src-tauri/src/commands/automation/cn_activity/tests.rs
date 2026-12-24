@@ -3017,3 +3017,36 @@ fn a_raid_can_leave_its_support_and_team_pages_but_not_under_a_dialog() {
     other.rows.retain(|r| r.text != "队伍确认");
     assert_eq!(raid_prebattle_leave(&other), None);
 }
+
+#[test]
+fn a_lancer_raid_list_showing_one_row_is_recognized_after_a_battle() {
+    // The frame saved when a repeat stopped on 2026-12-24 17:50.
+    let parsed: crate::screen::OcrRegionResult =
+        serde_json::from_str(include_str!("../fixtures/activity/raid-lancer-return.json")).unwrap();
+    assert!(matches!(
+        raid_list(&parsed.fragments, "类星体·创世记 追忆战α", 40),
+        RaidList::Target(p) if (p.y - 0.26).abs() < 0.02
+    ));
+    assert_eq!(raid_map_chrome(&parsed.fragments), (true, true));
+}
+
+#[test]
+fn starting_a_raid_from_inside_a_battle_is_recognized() {
+    let rows = |text| {
+        serde_json::from_str::<crate::screen::OcrRegionResult>(text)
+            .unwrap()
+            .fragments
+    };
+    let battle = rows(include_str!("../fixtures/activity/raid-battle-page.json"));
+    assert!(in_battle(&battle));
+    assert!(raid_obscured(&battle), "a battle page is never tapped as a list");
+    assert!(!in_battle(&rows(include_str!(
+        "../fixtures/activity/raid-lancer-return.json"
+    ))));
+    // One label alone, or the words elsewhere on a page, prove nothing.
+    assert!(!in_battle(&[raid_fragment("战斗场次", 1., 0.61, 0.013, 0.08, 0.04)]));
+    assert!(!in_battle(&[
+        raid_fragment("战斗场次", 1., 0.2, 0.4, 0.08, 0.04),
+        raid_fragment("回合数", 1., 0.2, 0.5, 0.08, 0.04),
+    ]));
+}

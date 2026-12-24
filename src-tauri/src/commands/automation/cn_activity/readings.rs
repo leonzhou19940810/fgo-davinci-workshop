@@ -934,6 +934,16 @@ pub(super) fn prebattle_leave_point(
     None
 }
 
+/// A battle keeps these labels in its top right corner, also during animations.
+pub(super) fn in_battle(rows: &[OcrFragment]) -> bool {
+    let corner = area(0.5, 0., 0.5, 0.2);
+    ["战斗场次", "敌方单位", "回合数"]
+        .iter()
+        .filter(|label| unique(rows, label, corner).is_some())
+        .count()
+        >= 2
+}
+
 /// Before entry, a bound raid can start from its own support or team page. Both
 /// return to the quest list for free. A dialog over either page blocks this.
 pub(super) fn raid_prebattle_leave(view: &View) -> Option<Point> {

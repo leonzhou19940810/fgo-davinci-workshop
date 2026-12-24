@@ -4,16 +4,16 @@
 ; The closed app can keep its executable locked for a moment, and an app
 ; started as administrator cannot be closed from here at all. Without this
 ; check NSIS shows only "cannot open file for writing".
-!macro MASH_WAIT_FOR_EXECUTABLE FILE
+!macro MASH_WAIT_FOR_EXECUTABLE DIR NAME
   Push $0
   Push $1
   StrCpy $1 0
   ${Do}
-    ${IfNot} ${FileExists} "${FILE}"
+    ${IfNot} ${FileExists} "${DIR}\${NAME}"
       ${ExitDo}
     ${EndIf}
     ClearErrors
-    FileOpen $0 "${FILE}" a
+    FileOpen $0 "${DIR}\${NAME}" a
     ${IfNot} ${Errors}
       FileClose $0
       ${ExitDo}
@@ -21,7 +21,7 @@
     ${If} $1 < 20
       IntOp $1 $1 + 1
       Sleep 500
-    ${ElseIf} ${Cmd} `MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法替换旧版程序：$\r$\n${FILE}$\r$\n$\r$\n请先在任务管理器中结束 ${MAINBINARYNAME}.exe，再点「重试」。$\r$\n仍然失败时，请取消安装，右键安装包选择「以管理员身份运行」，或把软件装到其他文件夹。" /SD IDCANCEL IDRETRY`
+    ${ElseIf} ${Cmd} `MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法替换旧版程序：$\r$\n${DIR}\${NAME}$\r$\n$\r$\n请先在任务管理器中结束 ${NAME}，再点「重试」。$\r$\n仍然失败时，请取消安装，右键安装包选择「以管理员身份运行」，或把软件装到其他文件夹。" /SD IDCANCEL IDRETRY`
       StrCpy $1 0
     ${Else}
       SetErrorLevel 1
@@ -38,8 +38,13 @@
 !macro NSIS_HOOK_PREINSTALL
   ; Tauri's default app check follows PREINSTALL. Do it first as well so an
   ; older app cannot restart ADB between cleanup and resource replacement.
-  !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
-  !insertmacro MASH_WAIT_FOR_EXECUTABLE "$INSTDIR\${MAINBINARYNAME}.exe"
+  ; The check looks up which process holds the file, so it needs full paths.
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  !insertmacro MASH_WAIT_FOR_EXECUTABLE "$INSTDIR" "${MAINBINARYNAME}.exe"
+  ; Up to v0.40.2 the program was mash.exe. Tauri deletes that file and moves
+  ; the shortcuts, but never closes a copy that is still running.
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\mash.exe" "${PRODUCTNAME}"
+  !insertmacro MASH_WAIT_FOR_EXECUTABLE "$INSTDIR" "mash.exe"
   Push $0
   Push $1
   InitPluginsDir

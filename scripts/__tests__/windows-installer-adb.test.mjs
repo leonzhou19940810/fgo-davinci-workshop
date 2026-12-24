@@ -22,6 +22,17 @@ test("Windows installer enables the ADB cleanup hook", () => {
   assert.match(fs.readFileSync(hooks, "utf8"), /!macro NSIS_HOOK_PREINSTALL/);
 });
 
+test("the program is DaVinci and updates also close the former mash.exe", () => {
+  const config = JSON.parse(fs.readFileSync(path.join(repo, "src-tauri/tauri.conf.json"), "utf8"));
+  assert.equal(config.mainBinaryName, "DaVinci");
+  const hook = fs.readFileSync(hooks, "utf8");
+  // Restart Manager only finds the owner of a file given by its full path.
+  for (const name of ["${MAINBINARYNAME}.exe", "mash.exe"]) {
+    assert.ok(hook.includes(`CheckIfAppIsRunning "$INSTDIR\\${name}"`), name);
+    assert.ok(hook.includes(`MASH_WAIT_FOR_EXECUTABLE "$INSTDIR" "${name}"`), name);
+  }
+});
+
 async function waitFor(predicate, description, timeoutMs = 10_000) {
   const deadline = performance.now() + timeoutMs;
   while (!predicate()) {
@@ -124,6 +135,8 @@ try {
   // The writable-executable check must neither block nor alter an idle app.
   const app = path.join(installDir, "mash-test.exe");
   fs.writeFileSync(app, "old app");
+  const formerApp = path.join(installDir, "mash.exe");
+  fs.writeFileSync(formerApp, "former app");
   fs.writeFileSync(nsi, `\uFEFFUnicode true
 Name "Mash ADB test"
 OutFile "${installer}"
@@ -147,6 +160,7 @@ SectionEnd
   await waitFor(() => ownedAgain.child.exitCode !== null || ownedAgain.child.signalCode !== null, "installed ADB to exit after NSIS cleanup");
   assert.equal(fs.readFileSync(ownedAgain.dll, "utf8"), "new DLL content");
   assert.equal(fs.readFileSync(app, "utf8"), "old app");
+  assert.equal(fs.readFileSync(formerApp, "utf8"), "former app");
   assert.throws(() => fs.writeFileSync(foreign.dll, "must remain locked"));
 });
 

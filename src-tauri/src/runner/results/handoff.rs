@@ -293,13 +293,18 @@ use crate::commands::automation::cn_activity::{
     raid_list, raid_map_chrome, RaidList, RAID_DEPLETED,
 };
 
+/// The way back to the map, or on to support after the one tap, has loading and
+/// map animations of its own. On 2026-12-24 the list needed 17 seconds to show.
+/// Nothing is tapped meanwhile, so a long wait costs only time.
+const RAID_RETURN_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// One settlement owns the map until a single verified row tap reaches support/AP.
 /// This is separate from Continue's own latch, which must retain its existing semantics.
 #[derive(Default)]
 pub(in crate::runner) struct RaidReturn {
     accounted: bool,
     submitted: bool,
-    polls: u32,
+    waiting_since: Option<Instant>,
     stable: Option<RaidList>,
     previous_list: Option<String>,
     upward: bool,
@@ -534,8 +539,9 @@ impl Runner {
         if self.is_cancelled() {
             return Ok(GuardedPoll::Stop(None));
         }
-        state.polls += 1;
-        if state.polls > 32 {
+        let now = self.clock.now();
+        let since = *state.waiting_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= RAID_RETURN_TIMEOUT {
             return Err(if state.submitted {
                 "柱子战关卡已点击一次，未能核对助战或 AP 回复页，已停止，未重复点击"
             } else {
@@ -593,7 +599,7 @@ impl Runner {
                 }
                 state.submitted = true;
                 self.arm_inventory_check(inventory_full::Trigger::Raid);
-                state.polls = 0;
+                state.waiting_since = None;
                 self.battle_result_continue_accounted = false;
                 self.battle_result_continue_handled = false;
                 self.reset_for_next_mission();

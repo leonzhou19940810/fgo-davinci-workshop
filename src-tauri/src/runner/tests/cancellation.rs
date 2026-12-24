@@ -982,6 +982,7 @@ fn raid_friend_return_danger_bad_ap_swapped_tiers_and_stale_submission_never_bli
             .unwrap();
         let mut failed = false;
         for _ in 0..36 {
+            runner.clock.sleep(Duration::from_secs(2));
             match runner.poll_raid_return(&mut state, Unknown) {
                 Ok(GuardedPoll::Reobserve) => {}
                 Err(_) => {
@@ -995,6 +996,36 @@ fn raid_friend_return_danger_bad_ap_swapped_tiers_and_stale_submission_never_bli
         assert_eq!(taps.lock_or_recover().len(), usize::from(case == "stale"));
         assert!(runner.completed_mission_runs <= 1);
     }
+}
+
+#[test]
+fn raid_return_outlasts_a_slow_map_animation() {
+    // 2026-12-24 17:50: the list came up 17 seconds after the last result page,
+    // just as the former limit of 32 looks ran out.
+    let (mut runner, _, taps) = raid_runner(vec![], vec![], 3);
+    let mut state = RaidReturn::default();
+    runner
+        .observe_regular_reentry(Screen::BattleResultLoot)
+        .unwrap();
+    for _ in 0..80 {
+        runner.clock.sleep(Duration::from_millis(500));
+        assert_eq!(
+            runner
+                .poll_raid_return(&mut state, Screen::Unknown)
+                .unwrap(),
+            GuardedPoll::Reobserve
+        );
+    }
+    assert!(taps.lock_or_recover().is_empty());
+    let (mut ready, _, _) = raid_runner(vec![], raid_rows("α"), 3);
+    std::mem::swap(&mut runner.io, &mut ready.io);
+    for _ in 0..2 {
+        runner
+            .poll_raid_return(&mut state, Screen::Unknown)
+            .unwrap();
+    }
+    assert_eq!(taps.lock_or_recover().len(), 1, "the original row, once");
+    assert_eq!(runner.completed_mission_runs, 1);
 }
 
 #[test]

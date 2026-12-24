@@ -2147,6 +2147,7 @@ mod continuous_hold_tests {
     struct Log {
         events: Arc<Mutex<Vec<&'static str>>>,
         fail_next_up: Arc<AtomicBool>,
+        max_hold_ms: Arc<std::sync::atomic::AtomicU32>,
     }
 
     impl Log {
@@ -2167,7 +2168,7 @@ mod continuous_hold_tests {
         }
         fn hold_start(&mut self, x: u32, y: u32, max_ms: u32) -> Result<(), String> {
             assert_eq!((x, y), SKIP_ANIMATION_BUTTON.to_physical(1920, 1080));
-            assert_eq!(max_ms, 3500);
+            self.max_hold_ms.store(max_ms, Ordering::Release);
             self.push("down");
             Ok(())
         }
@@ -2267,7 +2268,38 @@ mod continuous_hold_tests {
         );
         assert_eq!(r.clock.elapsed(start), Duration::from_millis(180));
         assert_eq!(log.events(), ["ocr", "down", "up"]);
+        assert_eq!(log.max_hold_ms.load(Ordering::Acquire), 3500);
         assert!(!r.touch.is_holding());
+    }
+
+    #[test]
+    fn raid_opening_is_held_until_ready_and_let_go_for_a_fresh_look() {
+        let (mut r, log) = simulation(vec!["hidden", "partial", "ready"], vec![]);
+        let start = r.clock.now();
+        r.speed_up_raid_opening().unwrap();
+        assert_eq!(log.events(), ["ocr", "down", "up"]);
+        assert_eq!(r.clock.elapsed(start), Duration::from_millis(120));
+        // The backend releases it by then even while a slow read blocks us.
+        assert_eq!(log.max_hold_ms.load(Ordering::Acquire), 1500);
+
+        // A long opening is held in pieces, so the page is looked at in between.
+        let (mut r, log) = simulation(vec!["hidden"; 60], vec![]);
+        let start = r.clock.now();
+        r.speed_up_raid_opening().unwrap();
+        assert_eq!(log.events(), ["ocr", "down", "up"]);
+        assert_eq!(r.clock.elapsed(start), Duration::from_millis(1500));
+
+        for step in ["cancel", "miss", "fatal"] {
+            let (mut r, log) = simulation(vec![step, "hidden"], vec![]);
+            assert_eq!(r.speed_up_raid_opening().is_err(), step == "fatal");
+            assert_eq!(log.events(), ["ocr", "down", "up"], "{step}");
+        }
+        for danger in ["消耗圣晶石续关", "战败"] {
+            let (mut r, log) = simulation(vec!["hidden"], vec![danger]);
+            r.speed_up_raid_opening().unwrap();
+            assert_eq!(log.events(), ["ocr"], "{danger}");
+            assert_eq!(*r.state.lock_or_recover(), RunnerState::Running);
+        }
     }
 
     #[test]
