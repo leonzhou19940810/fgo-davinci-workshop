@@ -117,6 +117,7 @@ fn raid_list_open(
     let mut need_fresh = false;
     let mut ap_close_taps = 0;
     let mut retries_left = 7;
+    let mut pages_left = 0;
     while retries_left > 0 {
         let (size, reading) = super::super::cn_nav::observe_with_recovery(
             app,
@@ -143,6 +144,15 @@ fn raid_list_open(
                 continue;
             }
         };
+        if pages_left < 3 {
+            if let Some(point) = raid_prebattle_leave(&view) {
+                tap(cv, device, size, cancel, point)?;
+                pages_left += 1;
+                retries_left = 7;
+                cancel.wait(Duration::from_millis(1500));
+                continue;
+            }
+        }
         retries_left -= 1;
         match raid_preflight(&view, quest)? {
             RaidList::Target(_) | RaidList::Siblings(_) => return Ok(true),

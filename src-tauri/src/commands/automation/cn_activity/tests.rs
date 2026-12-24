@@ -2710,25 +2710,22 @@ fn raid_cn_ocr_hud_exceptions_never_hide_modal_or_unknown_button_text() {
         "重试",
         "使用",
         "未知按钮",
-        "完成2X7",
         "完成217使用",
-        "好的",
         "确定",
         "使用圣晶石",
         "行动力回复",
         "是否续关",
         "复活",
-        "未知文字",
         "周常任务确认",
         "剩余4日前往商店",
     ] {
-        for y in [0.771, 0.825, 0.86] {
+        for (x, y) in [(0.380, 0.86), (0.330, 0.771), (0.440, 0.80), (0.380, 0.70)] {
             let mut rows = frozen_alpha_frame();
-            rows.push(raid_fragment(text, 1., 0.380, y, 0.074, 0.04));
+            rows.push(raid_fragment(text, 1., x, y, 0.074, 0.04));
             assert_eq!(
                 raid_list(&rows, FROZEN_ALPHA, 40),
                 RaidList::Unreadable,
-                "{text} at {y}"
+                "{text} at {x},{y}"
             );
         }
     }
@@ -2770,7 +2767,7 @@ fn raid_obscured_reason_reports_the_same_veto_as_the_click_guard() {
         "通信错误",
     ] {
         let mut rows = clear.clone();
-        rows.push(raid_fragment(text, 0.99, 0.385, 0.799, 0.064, 0.033));
+        rows.push(raid_fragment(text, 0.99, 0.385, 0.740, 0.064, 0.033));
         let reason = raid_obscured_reason(&rows);
         assert_eq!(reason.is_some(), raid_obscured(&rows), "{text}");
         assert_eq!(
@@ -2779,7 +2776,7 @@ fn raid_obscured_reason_reports_the_same_veto_as_the_click_guard() {
         );
         if text == "未知按钮" {
             let detail = reason.unwrap();
-            assert!(detail.contains(text) && detail.contains("0.385") && detail.contains("0.799"));
+            assert!(detail.contains(text) && detail.contains("0.385") && detail.contains("0.740"));
         }
     }
 }
@@ -2929,81 +2926,94 @@ fn raid_preflight_bypasses_map_only_for_verified_list_and_never_resubmits() {
 }
 
 #[test]
-fn raid_cn_weekly_split_and_merged_badges_need_a_matching_countdown() {
-    // Observed on the 1080p CN live stream after a clear. The blue 5/7
-    // counter may be split or read twice with overlapping boxes.
-    let split = raid_fragment("完成", 0.992, 0.386, 0.800, 0.0375, 0.031);
-    let footer = raid_fragment("剩余4日", 0.984, 0.387, 0.825, 0.064, 0.032);
+fn raid_weekly_badge_is_ignored_by_place_however_it_is_misread() {
     let bare = || {
         let mut rows = frozen_alpha_frame();
         rows.retain(|r| !(0.36..0.47).contains(&r.region.x));
         rows
     };
-    let mut cases = vec![
-        vec![split.clone()],
-        vec![raid_fragment(
-            "一周常任务",
-            0.939,
-            0.394,
-            0.778,
-            0.056,
-            0.036,
-        )],
-    ];
-    for merged in [
-        "完眼常任务7",
-        "完眼常任7",
-        "完常任行",
+    // The first two stopped the owner's runs on 2026-12-24.
+    for text in [
+        "完周常任7",
+        "完周常任77",
         "完眼常任行7",
-        "完常任行7",
+        "完常任 I7",
+        "一周常任务",
+        "完成2X7",
+        "未知文字",
+        "5/7",
     ] {
-        cases.push(vec![
-            raid_fragment(merged, 0.689, 0.391, 0.769, 0.064, 0.071),
-            split.clone(),
-        ]);
-    }
-    for mut badge in cases {
         let mut rows = bare();
-        rows.append(&mut badge);
-        assert_eq!(raid_list(&rows, FROZEN_ALPHA, 40), RaidList::Unreadable);
-        rows.push(footer.clone());
+        rows.push(raid_fragment(text, 0.7, 0.377, 0.764, 0.079, 0.079));
         assert!(
             matches!(raid_list(&rows, FROZEN_ALPHA, 40), RaidList::Target(_)),
-            "{:?}",
+            "{text}: {:?}",
             raid_obscured_reason(&rows)
         );
-        for veto in [
-            "使用",
-            "完成任务并确认",
-            "确认",
-            "关闭",
-            "圣晶石",
-            "复活",
-            "未知按钮",
-        ] {
-            let mut overlay = rows.clone();
-            overlay.push(raid_fragment(veto, 0.92, 0.387, 0.800, 0.029, 0.031));
-            assert_eq!(raid_list(&overlay, FROZEN_ALPHA, 40), RaidList::Unreadable);
-        }
     }
-    for candidate in [
-        raid_fragment("完成", 1., 0.340, 0.800, 0.03, 0.03),
-        raid_fragment("完成", 1., 0.386, 0.740, 0.03, 0.03),
-        raid_fragment("完成", 1., 0.386, 0.800, 0.10, 0.04),
-        raid_fragment("完眼常任行7", 0.61, 0.391, 0.769, 0.064, 0.025),
-        raid_fragment("完眼常任行7确认", 0.61, 0.391, 0.769, 0.064, 0.071),
+    for (text, x, y, w, h) in [
+        // Text that leaves the badge on any side is judged as before.
+        ("未知文字", 0.340, 0.800, 0.030, 0.030),
+        ("未知文字", 0.386, 0.740, 0.030, 0.030),
+        ("未知文字", 0.386, 0.800, 0.100, 0.040),
+        ("未知文字", 0.386, 0.830, 0.030, 0.040),
     ] {
         let mut rows = bare();
-        rows.extend([candidate, footer.clone()]);
-        assert_eq!(raid_list(&rows, FROZEN_ALPHA, 40), RaidList::Unreadable);
+        rows.push(raid_fragment(text, 1., x, y, w, h));
+        assert_eq!(
+            raid_list(&rows, FROZEN_ALPHA, 40),
+            RaidList::Unreadable,
+            "{text} at {x},{y}"
+        );
     }
-    for bad_footer in [
-        raid_fragment("剩余4日", 0.5, 0.387, 0.825, 0.064, 0.032),
-        raid_fragment("剩余4日", 0.99, 0.44, 0.825, 0.064, 0.032),
-        raid_fragment("剩余4日", 0.99, 0.387, 0.735, 0.064, 0.032),
+    // A dialog whose left button lies in the badge is caught by the rest of it.
+    for (label, body) in [
+        ("否", "是否确认执行？"),
+        ("取消", "使用圣晶石"),
+        ("关闭", "行动力回复"),
+        ("未知按钮", "通信错误"),
     ] {
         let mut rows = bare();
-        rows.extend([split.clone(), bad_footer]);
-        assert_eq!(raid_list(&rows, FROZEN_ALPHA, 40), RaidList::Unreadable);
+        rows.push(raid_fragment(label, 1., 0.380, 0.780, 0.040, 0.040));
+        assert!(matches!(
+            raid_list(&rows, FROZEN_ALPHA, 40),
+            RaidList::Target(_)
+        ));
+        rows.push(raid_fragment(body, 1., 0.36, 0.42, 0.28, 0.05));
+        assert_eq!(raid_list(&rows, FROZEN_ALPHA, 40), RaidList::Unreadable, "{body}");
     }
+}
+
+#[test]
+fn a_raid_can_leave_its_support_and_team_pages_but_not_under_a_dialog() {
+    let back = Some(Point::new(0.08, 0.055));
+    let mut support = view("support");
+    support.rows.clear();
+    support.leave = back;
+    assert_eq!(raid_prebattle_leave(&support), back);
+    support.leave = None;
+    assert_eq!(raid_prebattle_leave(&support), None);
+
+    let team = || {
+        let mut v = view("terminal");
+        v.leave = back;
+        v.rows = vec![
+            raid_fragment("返回", 1., 0.056, 0.025, 0.055, 0.061),
+            raid_fragment("队伍确认", 1., 0.813, 0.001, 0.183, 0.093),
+            raid_fragment("120级", 1., 0.346, 0.721, 0.05, 0.03),
+            raid_fragment("确认", 1., 0.405, 0.907, 0.031, 0.039),
+            raid_fragment("特效详情", 1., 0.390, 0.940, 0.065, 0.039),
+        ];
+        v
+    };
+    assert_eq!(raid_prebattle_leave(&team()), back);
+    for dialog in ["确认", "取消", "是否执行", "行动力回复", "圣晶石"] {
+        let mut v = team();
+        v.rows.push(raid_fragment(dialog, 1., 0.45, 0.5, 0.1, 0.04));
+        assert_eq!(raid_prebattle_leave(&v), None, "{dialog}");
+    }
+    // Any other page with a leave button keeps its existing handling.
+    let mut other = team();
+    other.rows.retain(|r| r.text != "队伍确认");
+    assert_eq!(raid_prebattle_leave(&other), None);
 }

@@ -81,25 +81,38 @@ pub(super) fn terminal_grand_entry(rows: &[OcrFragment]) -> Option<Point> {
         r.region.y + r.region.h / 2.,
     ))
 }
-const GRAND_CLASS_CENTER: NormRect = NormRect { x: 0.03, y: 0.40, w: 0.30, h: 0.20 };
+const GRAND_CLASS_CENTER: NormRect = NormRect {
+    x: 0.03,
+    y: 0.40,
+    w: 0.30,
+    h: 0.20,
+};
 
 fn canonical_grand_class(text: &str) -> String {
-    canonical(text).replace("魔木师", "魔术师").replace("暗医者", "暗匿者")
+    canonical(text)
+        .replace("魔木师", "魔术师")
+        .replace("暗医者", "暗匿者")
 }
 
 pub(super) fn selected_grand_class(rows: &[OcrFragment], class: &str) -> bool {
     let expected = canonical_grand_class(class);
     let center = GRAND_CLASS_CENTER;
-    !expected.is_empty() && rows.iter().filter(|r| {
-        r.ocr_confidence >= 0.85
-            && (center.x..center.x + center.w).contains(&r.region.x)
-            && (center.y..center.y + center.h).contains(&r.region.y)
-            && canonical_grand_class(&r.text) == expected
-    }).count() == 1
+    !expected.is_empty()
+        && rows
+            .iter()
+            .filter(|r| {
+                r.ocr_confidence >= 0.85
+                    && (center.x..center.x + center.w).contains(&r.region.x)
+                    && (center.y..center.y + center.h).contains(&r.region.y)
+                    && canonical_grand_class(&r.text) == expected
+            })
+            .count()
+            == 1
 }
 pub(super) fn matches_grand_class_text(text: &str, class: &str) -> bool {
     // Compare the bracketed class only: 额外职阶I is a prefix of 额外职阶II.
-    let label = text.split_once(['〔', '[', '【'])
+    let label = text
+        .split_once(['〔', '[', '【'])
         .and_then(|(_, rest)| rest.split_once(['〕', ']', '】']))
         .map_or(text, |(label, _)| label);
     let expected = canonical_grand_class(class);
@@ -263,12 +276,9 @@ fn parse_grand_quest_title(text: &str) -> Option<GrandQuestTitle> {
         (None, tail_raw)
     };
     if roman_raw.is_empty()
-        || !roman_raw.chars().all(|c| {
-            matches!(
-                c,
-                'Ⅰ' | 'Ⅱ' | 'Ⅲ' | 'Ⅳ' | 'Ⅴ' | 'Ⅵ' | 'Ⅶ' | 'Ⅷ' | 'I' | 'V'
-            )
-        })
+        || !roman_raw
+            .chars()
+            .all(|c| matches!(c, 'Ⅰ' | 'Ⅱ' | 'Ⅲ' | 'Ⅳ' | 'Ⅴ' | 'Ⅵ' | 'Ⅶ' | 'Ⅷ' | 'I' | 'V'))
     {
         return None;
     }
@@ -399,9 +409,7 @@ pub(super) fn cost_checked(
         let confirmed_different_quest = match title_candidates.as_slice() {
             [only] => {
                 let cand = canonical(&only.text);
-                only.region.x >= 0.25
-                    && only.region.w >= 0.12
-                    && !expected_title.contains(&cand)
+                only.region.x >= 0.25 && only.region.w >= 0.12 && !expected_title.contains(&cand)
             }
             _ => false,
         };
@@ -531,49 +539,15 @@ fn raid_ap_prompt(rows: &[OcrFragment]) -> bool {
     crate::runner::contains_ap_recovery_prompt(&candidates)
 }
 
-// The stream can split the 5/7 counter into a tiny 完成 label or merge it
-// vertically with 周常任务. Never exempt a standalone dialog button: the
-// measured badge layout and its own high-confidence footer must agree.
-fn raid_split_weekly_badge(rows: &[OcrFragment], b: NormRect, text: &str) -> bool {
-    static MERGED: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^完[眼里]?常任[务行]?[0-9/lIT|]{0,6}$").unwrap());
-    static TIME_LEFT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^剩余[0-9]+(?:日|天|小时|时|分)$").unwrap());
-    if !(0.372..0.410).contains(&b.x) || b.x + b.w > 0.465 {
-        return false;
-    }
-    let matches_layout = match text {
-        "完成" => {
-            (0.788..0.813).contains(&b.y)
-                && (0.018..0.046).contains(&b.w)
-                && (0.018..0.045).contains(&b.h)
-        }
-        "一周常任务" => {
-            (0.76..0.79).contains(&b.y)
-                && (0.04..0.08).contains(&b.w)
-                && (0.02..0.05).contains(&b.h)
-        }
-        _ => {
-            (0.755..0.79).contains(&b.y)
-                && (0.05..0.085).contains(&b.w)
-                && (0.052..0.085).contains(&b.h)
-                && MERGED.is_match(text)
-        }
-    };
-    matches_layout
-        && rows.iter().any(|r| {
-            let q = r.region;
-            r.ocr_confidence >= 0.85
-                && (0.37..0.41).contains(&q.x)
-                && (0.817..0.853).contains(&q.y)
-                && (q.x - b.x).abs() < 0.022
-                && q.x + q.w <= 0.47
-                && q.h <= 0.05
-                && TIME_LEFT.is_match(&raid_compact_text(&r.text))
-        })
+/// The weekly mission badge has a fixed place on the terminal HUD and says
+/// nothing about the quest. Its stacked lines are misread in a new way on almost
+/// every frame, so the raid pages never look at text lying entirely inside it. A
+/// dialog is still caught by its title, body and other buttons.
+fn in_weekly_badge(b: NormRect) -> bool {
+    b.x >= 0.368 && b.x + b.w <= 0.472 && b.y >= 0.752 && b.y + b.h <= 0.865
 }
 
-fn raid_unknown_button(rows: &[OcrFragment], row: &OcrFragment) -> bool {
+fn raid_unknown_button(row: &OcrFragment) -> bool {
     static WEEKLY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             // PP-OCRv6 can merge the two stacked lines of the blue 周常任务 HUD
@@ -596,8 +570,7 @@ fn raid_unknown_button(rows: &[OcrFragment], row: &OcrFragment) -> bool {
         return false;
     }
     let text = raid_compact_text(&row.text);
-    !(PLAQUE.is_match(&text)
-        || badge && (WEEKLY.is_match(&text) || raid_split_weekly_badge(rows, b, &text)))
+    !(PLAQUE.is_match(&text) || badge && WEEKLY.is_match(&text))
 }
 
 pub(crate) fn raid_obscured(rows: &[OcrFragment]) -> bool {
@@ -606,6 +579,11 @@ pub(crate) fn raid_obscured(rows: &[OcrFragment]) -> bool {
 
 pub(super) fn raid_obscured_reason(rows: &[OcrFragment]) -> Option<String> {
     use crate::commands::automation::cn_nav::{arbitrate_cn_modal_from_unified, CnModalDecision};
+    let rows: &[OcrFragment] = &rows
+        .iter()
+        .filter(|r| !in_weekly_badge(r.region))
+        .cloned()
+        .collect::<Vec<_>>();
     match arbitrate_cn_modal_from_unified(None, rows) {
         CnModalDecision::None => {}
         CnModalDecision::PauseDanger { kind, .. } => return Some(format!("modal({kind:?})")),
@@ -618,56 +596,64 @@ pub(super) fn raid_obscured_reason(rows: &[OcrFragment]) -> Option<String> {
         return Some("defeat_revive".into());
     }
     rows.iter().find_map(|r| {
-        let text = canonical(&r.text);
-        if text.is_empty() || (text == "关闭" && r.region.x < 0.16 && r.region.y < 0.12) {
-            return None;
-        }
-        let reason = if [
-            "确认",
-            "确定",
-            "取消",
-            "关闭",
-            "重试",
-            "决定",
-            "任务开始",
-            "是",
-            "否",
-            "返回标题",
-            "OK",
-            "提示",
-            "注意",
-            "公告",
-            "未知弹窗",
-        ]
-        .contains(&text.as_str())
-        {
-            "button"
-        } else if [
-            "果实",
-            "圣晶石",
-            "令咒",
-            "复活",
-            "续关",
-            "撤退",
-            "是否",
-            "回复AP",
-            "AP回复",
-            "通信错误",
-        ]
-        .iter()
-        .any(|s| text.contains(s))
-        {
-            "warning"
-        } else if raid_unknown_button(rows, r) {
-            "unknown_button"
-        } else {
-            return None;
-        };
-        Some(format!(
-            "{reason}({text:.16}@{:.3},{:.3})",
-            r.region.x, r.region.y
-        ))
+        raid_row_veto(r).map(|reason| {
+            format!(
+                "{reason}({:.16}@{:.3},{:.3})",
+                canonical(&r.text),
+                r.region.x,
+                r.region.y
+            )
+        })
     })
+}
+
+fn raid_row_veto(r: &OcrFragment) -> Option<&'static str> {
+    let text = canonical(&r.text);
+    if text.is_empty() || (text == "关闭" && r.region.x < 0.16 && r.region.y < 0.12) {
+        return None;
+    }
+    let reason = if [
+        "确认",
+        "确定",
+        "取消",
+        "关闭",
+        "重试",
+        "决定",
+        "任务开始",
+        "是",
+        "否",
+        "返回标题",
+        "OK",
+        "提示",
+        "注意",
+        "公告",
+        "未知弹窗",
+    ]
+    .contains(&text.as_str())
+    {
+        "button"
+    } else if [
+        "果实",
+        "圣晶石",
+        "令咒",
+        "复活",
+        "续关",
+        "撤退",
+        "是否",
+        "回复AP",
+        "AP回复",
+        "通信错误",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
+    {
+        "warning"
+    } else if raid_unknown_button(r) {
+        "unknown_button"
+    } else {
+        return None;
+    };
+    Some(reason)
 }
 
 pub(crate) fn raid_map_chrome(rows: &[OcrFragment]) -> (bool, bool) {
@@ -948,12 +934,30 @@ pub(super) fn prebattle_leave_point(
     None
 }
 
+/// Before entry, a bound raid can start from its own support or team page. Both
+/// return to the quest list for free. A dialog over either page blocks this.
+pub(super) fn raid_prebattle_leave(view: &View) -> Option<Point> {
+    // Ordinary labels here look like unknown buttons to the map, and the bottom
+    // toolbar has its own 确认 (特效详情). No dialog reaches down to the toolbar.
+    let rows: Vec<_> = view
+        .rows
+        .iter()
+        .filter(|r| r.region.y < 0.89 && raid_row_veto(r) != Some("unknown_button"))
+        .cloned()
+        .collect();
+    if raid_obscured(&rows) {
+        return None;
+    }
+    if view.support {
+        return view.leave;
+    }
+    unique(&view.rows, "队伍确认", area(0.70, 0., 0.30, 0.12))?;
+    view.leave
+}
+
 /// Safely exit a benign non-target Terminal subpage (`迦勒底之门` with top-left
 /// `关闭`) back to Terminal without touching any quest or modal.
-pub(super) fn chaldea_gate_leave_point(
-    rows: &[OcrFragment],
-    top: &[OcrFragment],
-) -> Option<Point> {
+pub(super) fn chaldea_gate_leave_point(rows: &[OcrFragment], top: &[OcrFragment]) -> Option<Point> {
     unique(rows, "迦勒底之门", area(0.70, 0., 0.30, 0.12))?;
     unique(top, "关闭", area(0., 0., 0.14, 0.12))
 }
@@ -1039,19 +1043,25 @@ pub(super) fn read(
 ) -> Result<ActivityReading, String> {
     let target_title = target.map(|q| q.title.as_str());
     let detected_screen = cv.detect(frame)?;
+    let raid = target.is_some_and(|q| q.kind == "raid");
     if detected_screen == Screen::SupportSelect {
+        let leave = if raid {
+            let corner = area(0., 0., 0.14, 0.12);
+            unique(&cv.ocr_region(frame, corner)?.fragments, "返回", corner)
+        } else {
+            None
+        };
         return Ok(ActivityReading::Page(View {
             rows: Vec::new(),
             support: true,
             terminal: false,
             grand: false,
             back: None,
-            leave: None,
+            leave,
             down: None,
             up: None,
         }));
     }
-    let raid = target.is_some_and(|q| q.kind == "raid");
     if raid && detected_screen == Screen::APRecovery {
         let close = if inspect_ap_close {
             let rows = cv.ocr_region(frame, ap_recovery_close_area())?.fragments;
@@ -1098,9 +1108,12 @@ pub(super) fn read(
     };
     let terminal = is_cn_terminal(terminal_title, terminal_menu, &top);
     let grand = unique(&rows, "冠位戴冠战", area(0.72, 0., 0.28, 0.12)).is_some();
-    supplement_grand_class(&mut rows, grand, target.and_then(|q| q.war.lines().last()), |roi| {
-        Ok(cv.ocr_region(frame, roi)?.fragments)
-    })?;
+    supplement_grand_class(
+        &mut rows,
+        grand,
+        target.and_then(|q| q.war.lines().last()),
+        |roi| Ok(cv.ocr_region(frame, roi)?.fragments),
+    )?;
     let back = unique(&top, "返回", area(0., 0., 0.14, 0.12))
         .or_else(|| unique(&top, "关闭", area(0., 0., 0.14, 0.12)));
     let leave = if bond || enhancement {
