@@ -225,6 +225,7 @@ pub struct Runner {
         Option<crate::commands::automation::cn_chapter_clear::ChapterRotationOwner>,
     maintenance_rotation_due: bool,
     maintenance_require_start_page: bool,
+    maintenance_refill_dialog: bool,
     // Battle progress tracking
     battle: BattleState,
     #[cfg(dev)]
@@ -396,6 +397,7 @@ impl Runner {
             chapter_rotation: None,
             maintenance_rotation_due: false,
             maintenance_require_start_page: false,
+            maintenance_refill_dialog: false,
             battle: BattleState::new(),
             #[cfg(dev)]
             battle_trace: battle_trace::BattleTrace::new(run_id),

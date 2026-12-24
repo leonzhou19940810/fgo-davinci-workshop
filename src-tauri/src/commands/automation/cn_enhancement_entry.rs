@@ -41,6 +41,11 @@ enum Destination {
 /// The bottom menu is also visible on the summon page and underneath
 /// recovery dialogs. Check foreground evidence before interpreting controls.
 pub(super) fn bond_foreground_danger(rows: &[OcrFragment]) -> bool {
+    bond_danger_word(rows).is_some()
+}
+
+/// Names the evidence with a fixed word, never with text read from the screen.
+fn bond_danger_word(rows: &[OcrFragment]) -> Option<&'static str> {
     use super::cn_nav::{canonical_alnum, modal_registry};
     use crate::runner::{
         contains_ap_recovery_prompt, contains_explicit_revive_prompt, inventory_full,
@@ -50,40 +55,73 @@ pub(super) fn bond_foreground_danger(rows: &[OcrFragment]) -> bool {
         .map(|r| canonical_alnum(&r.text))
         .collect::<String>()
         .to_uppercase();
-    contains_ap_recovery_prompt(rows)
-        || contains_explicit_revive_prompt(rows)
-        || inventory_full::classify(rows).is_some()
-        || modal_registry::has_other_action_button(rows, "关闭")
-        || [
-            "回复",
-            "恢复",
-            "续关",
-            "复活",
-            "撤退",
-            "战败",
-            "令咒",
-            "使用圣晶石",
-            "购买",
-            "商店",
-            "召唤",
-            "抽卡",
-            "兑换",
-            "消费",
-            "是否执行",
-            "决定",
-            "取消",
-            "通信错误",
-            "重试",
-            "果实",
-            "苹果",
-            "补充AP",
-            "AP补充",
-            "支付",
-            "抽取",
-        ]
-        .iter()
-        .any(|word| text.contains(word))
-        || (text.contains("圣晶石") && (text.contains("使用") || text.contains("消耗")))
+    if contains_ap_recovery_prompt(rows) {
+        return Some("行动力回复");
+    }
+    if contains_explicit_revive_prompt(rows) {
+        return Some("续关");
+    }
+    if inventory_full::classify(rows).is_some() {
+        return Some("背包已满");
+    }
+    if modal_registry::has_other_action_button(rows, "关闭") {
+        return Some("操作按钮");
+    }
+    [
+        "回复",
+        "恢复",
+        "续关",
+        "复活",
+        "撤退",
+        "战败",
+        "令咒",
+        "使用圣晶石",
+        "购买",
+        "商店",
+        "召唤",
+        "抽卡",
+        "兑换",
+        "消费",
+        "是否执行",
+        "决定",
+        "取消",
+        "通信错误",
+        "重试",
+        "果实",
+        "苹果",
+        "补充AP",
+        "AP补充",
+        "支付",
+        "抽取",
+    ]
+    .into_iter()
+    .find(|word| text.contains(word))
+    .or_else(|| {
+        (text.contains("圣晶石") && (text.contains("使用") || text.contains("消耗")))
+            .then_some("圣晶石")
+    })
+}
+
+const UNSAFE_PAGE: &str = "当前为回复、召唤、商店或其他操作确认画面，已停止梦火导航";
+
+fn unsafe_page(word: &str) -> String {
+    format!("{UNSAFE_PAGE}（识别到「{word}」）")
+}
+
+/// Farming a raid returns to its map, not to the terminal. The map has the same
+/// bottom menu and AP timer, but a 关闭 button where the terminal shows 通知.
+fn raid_map(rows: &[OcrFragment]) -> bool {
+    use super::cn_nav::canonical_alnum;
+    let seen = |label: &str, x: std::ops::Range<f64>| {
+        rows.iter().any(|r| {
+            let b = r.region;
+            (0.85..=1.).contains(&r.ocr_confidence)
+                && x.contains(&(b.x + b.w / 2.))
+                && b.y + b.h / 2. < 0.12
+                && canonical_alnum(&r.text) == label
+        })
+    };
+    seen("关闭", 0.0..0.14) && seen("人理诈称天球马里斯迦勒底亚斯", 0.5..1.0)
 }
 
 pub(super) struct BondFrame {
@@ -184,13 +222,12 @@ fn remove_terminal_banner(rows: &mut Vec<OcrFragment>) {
 pub(super) fn read_bond_frame(cv: &mut SidecarClient, frame: &Path) -> Result<BondFrame, String> {
     let (label, _) = cv.detect_label_full(Some(frame))?;
     let screen = label.parse().unwrap_or(Screen::Unknown);
-    let unsafe_page = "当前为回复、召唤、商店或其他操作确认画面，已停止梦火导航";
     if screen == Screen::APRecovery
         || ["summon", "shop", "revive", "purchase"]
             .iter()
             .any(|s| label.to_ascii_lowercase().contains(s))
     {
-        return Err(unsafe_page.into());
+        return Err(unsafe_page(&label));
     }
     let mut rows = cv
         .ocr_region_with_min_score(Some(frame), super::cn_nav::rect(0., 0., 1., 1.), 0.)?
@@ -205,7 +242,7 @@ pub(super) fn read_bond_frame(cv: &mut SidecarClient, frame: &Path) -> Result<Bo
                 && at.y + at.h / 2. < 0.12
                 && super::cn_nav::canonical_alnum(&r.text) == "通知"
         });
-        locate_page(cv, frame, Destination::Bond, notice)?
+        locate_page(cv, frame, Destination::Bond, notice || raid_map(&rows))?
     } else {
         None
     };
@@ -215,17 +252,18 @@ pub(super) fn read_bond_frame(cv: &mut SidecarClient, frame: &Path) -> Result<Bo
         }
         rows.retain(|r| !terminal_hud(r, page));
     }
-    if bond_foreground_danger(&rows)
-        || rows.iter().any(|r| {
-            r.region.y < 0.12
-                && r.region.x > 0.60
-                && matches!(
-                    super::cn_nav::canonical_alnum(&r.text).as_str(),
-                    "达芬奇工房" | "Shop"
-                )
-        })
-    {
-        return Err(unsafe_page.into());
+    if let Some(word) = bond_danger_word(&rows) {
+        return Err(unsafe_page(word));
+    }
+    if rows.iter().any(|r| {
+        r.region.y < 0.12
+            && r.region.x > 0.60
+            && matches!(
+                super::cn_nav::canonical_alnum(&r.text).as_str(),
+                "达芬奇工房" | "Shop"
+            )
+    }) {
+        return Err(unsafe_page("达芬奇工房"));
     }
     if rows.iter().any(|r| {
         let s = super::cn_nav::canonical_alnum(&r.text);
@@ -1270,6 +1308,45 @@ mod entry_tests {
         })
         .unwrap();
         assert!(matches!(input, Some((Page::Terminal, _))));
+    }
+
+    #[test]
+    fn a_raid_map_leads_to_the_enhancement_menu_like_the_terminal() {
+        use serde_json::json;
+        // 2026-12-24 20:03: both frames come from the page a raid returns to. Its
+        // AP timer beside 行动力 was taken for a refill dialog.
+        let frames: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/activity/raid-map-menu.json")).unwrap();
+        let page = |rows: &serde_json::Value, key: &str| {
+            let mut page = json!({"screen":"Unknown","rows":rows});
+            page[key] = json!(1.);
+            page
+        };
+        let map = page(&frames["map"], "terminalMenu");
+        let menu = page(&frames["menu"], "terminalEnhance");
+        let read = |frame: &serde_json::Value| {
+            let mut cv = scripted_bond_frames(vec![frame.clone()]);
+            read_page(&mut cv, Path::new("menu.png"), Destination::Bond)
+        };
+        assert!(matches!(read(&map), Ok(Some((Page::Terminal, _)))));
+        assert!(matches!(read(&menu), Ok(Some((Page::TerminalMenu, _)))));
+        // The same page never lends its trust to a dialog in front of it.
+        for text in ["行动力回复", "黄金果实", "是否消耗圣晶石", "召唤", "取消"] {
+            for frame in [&map, &menu] {
+                let mut covered = frame.clone();
+                covered["rows"].as_array_mut().unwrap().push(json!({"text":text,
+                    "ocrConfidence":0.99,"region":{"x":0.4,"y":0.4,"w":0.2,"h":0.06}}));
+                let error = read(&covered).err().unwrap_or_else(|| panic!("{text}"));
+                assert!(error.contains("识别到「"), "{error}");
+            }
+        }
+        // Without the chapter title, a 关闭 button proves nothing.
+        let mut other = map.clone();
+        other["rows"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|r| !r["text"].as_str().unwrap().contains("迦勒底亚斯"));
+        assert!(!matches!(read(&other), Ok(Some(_))));
     }
 
     #[test]

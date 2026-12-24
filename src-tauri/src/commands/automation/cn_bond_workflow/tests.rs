@@ -138,6 +138,7 @@ fn fixture() -> (BondWorkflow, Game) {
                 title: "禁果之园".into(),
                 ember: false,
                 activity: None,
+                refill_dialog: false,
                 serial: "test-device".into(),
                 entered_at: 0,
             }),
@@ -161,6 +162,53 @@ fn fixture() -> (BondWorkflow, Game) {
         },
     )
 }
+#[test]
+fn an_unused_submission_can_be_confirmed_again_but_a_spent_one_never() {
+    let refused = transaction::Submission::default();
+    refused.before_input(false, || Ok(())).unwrap();
+    assert!(matches!(
+        refused.failure(false, transaction::REFUSED.into()),
+        SubmitFailure::BeforeSend(e) if e == transaction::REFUSED
+    ));
+    refused.before_input(true, || Ok(())).unwrap();
+    assert!(matches!(
+        refused.failure(false, transaction::REFUSED.into()),
+        SubmitFailure::AfterSend(_)
+    ));
+
+    for spent in [false, true] {
+        let (mut state, mut game) = fixture();
+        prepare(&mut state, &mut game, &mut |_| Ok(())).unwrap();
+        state.phase = BondPhase::Submitted;
+        game.outcome_visible = false;
+        if spent {
+            game.quote.owned_lanterns -= 1;
+        }
+        let mut saved = Vec::new();
+        let result = transaction::verify(&mut state, &mut game, &mut |s| {
+            saved.push(s.phase.clone());
+            Ok(())
+        });
+        assert!(result.is_err(), "neither case continues the run by itself");
+        assert_eq!(game.confirmations, 0);
+        if spent {
+            assert_eq!(state.phase, BondPhase::Submitted);
+            assert!(saved.is_empty());
+        } else {
+            assert_eq!(state.phase, BondPhase::AwaitingApproval);
+            assert_eq!(saved, [BondPhase::AwaitingApproval]);
+            game.outcome_visible = true;
+            // The old check button, clicked again before the page refreshes.
+            assert!(transaction::verify(&mut state, &mut game, &mut |_| Ok(())).is_err());
+            assert_eq!(game.confirmations, 0);
+            assert_eq!(state.phase, BondPhase::AwaitingApproval);
+            apply(&mut state, &mut game, &mut |_| Ok(())).unwrap();
+            assert_eq!(game.confirmations, 1);
+            assert_eq!(state.phase, BondPhase::Opened);
+        }
+    }
+}
+
 #[test]
 fn raid_preview_token_survives_failed_preflight_and_only_arrival_is_consumed() {
     let (mut state, _) = fixture();
@@ -573,7 +621,8 @@ fn auto_after_send_disconnect_survives_restart_and_can_only_verify() {
     game.outcome_visible = true;
     apply(&mut s, &mut game, &mut |_| Ok(())).unwrap();
     assert_eq!(s.phase, BondPhase::Opened);
-    assert_eq!((game.previews, game.confirmations), (2, 1));
+    // The third read only compared the balances. It never confirms again.
+    assert_eq!((game.previews, game.confirmations), (3, 1));
     assert_eq!(
         (game.quote.owned_lanterns, game.quote.owned_qp),
         (5, 50_000_000)

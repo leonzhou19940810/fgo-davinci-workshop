@@ -1436,6 +1436,10 @@ fn returning_arrived_receipt_rechecks_refreshed_successors_and_preserves_arrival
             serde_json::from_slice(&serde_json::to_vec(&task).unwrap()).unwrap();
         let arrived_route = route(false, "fresh-support-token");
         assert!(can_reuse_arrival(&task, &arrived_route), "{label}");
+        // Left at a refill dialog, the game may show another quest's by now.
+        let mut at_dialog = arrived_route.clone();
+        at_dialog.refill_dialog = true;
+        assert!(!can_reuse_arrival(&task, &at_dialog), "{label}");
 
         let mut edited = task.project.clone();
         edited.auto_dreamfire = task.config.auto_dreamfire.clone();

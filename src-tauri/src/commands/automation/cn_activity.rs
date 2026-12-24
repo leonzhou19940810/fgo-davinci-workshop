@@ -89,7 +89,7 @@ pub(crate) async fn prepare_cn_activity_quest(
     quest_id: u32,
 ) -> Result<ActivityPreview, String> {
     let q = activity_quest_for(&app, &cache, quest_id).await?;
-    travel(app, q, false, None).await
+    travel(app, q, false, None, false).await
 }
 #[tauri::command]
 pub(crate) async fn enter_cn_activity_quest(
@@ -102,7 +102,7 @@ pub(crate) async fn enter_cn_activity_quest(
     let q = activity_quest_for(&app, &cache, quest_id)
         .await?
         .with_entry_cost(expected_ap, expected_storm_pods)?;
-    let result = travel(app.clone(), q.clone(), true, None).await?;
+    let result = travel(app.clone(), q.clone(), true, None, false).await?;
     Ok(result.message)
 }
 pub(crate) async fn return_to_activity(
@@ -110,16 +110,13 @@ pub(crate) async fn return_to_activity(
     quest_id: u32,
     expected_ap: u32,
     expected_storm_pods: u32,
+    refill_follows: bool,
 ) -> Result<String, String> {
     let cache = tauri::Manager::state::<QuestGuideCache>(app.global());
-    enter_cn_activity_quest(
-        app.clone(),
-        cache,
-        quest_id,
-        expected_ap,
-        expected_storm_pods,
-    )
-    .await
+    let q = activity_quest_for(&app, &cache, quest_id)
+        .await?
+        .with_entry_cost(expected_ap, expected_storm_pods)?;
+    Ok(travel(app, q, true, None, refill_follows).await?.message)
 }
 
 pub(crate) async fn return_to_activity_controlled(
@@ -128,12 +125,13 @@ pub(crate) async fn return_to_activity_controlled(
     expected_ap: u32,
     expected_storm_pods: u32,
     cancel: Arc<AtomicBool>,
+    refill_follows: bool,
 ) -> Result<String, String> {
     let cache = tauri::Manager::state::<QuestGuideCache>(app.global());
     let q = activity_quest_for(&app, &cache, quest_id)
         .await?
         .with_entry_cost(expected_ap, expected_storm_pods)?;
-    Ok(travel(app, q, true, Some(cancel)).await?.message)
+    Ok(travel(app, q, true, Some(cancel), refill_follows).await?.message)
 }
 
 fn pending_quest_for_device(prior: Option<&Receipt>, serial: Option<&str>) -> Option<u32> {

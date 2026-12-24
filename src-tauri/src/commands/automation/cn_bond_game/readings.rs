@@ -61,19 +61,21 @@ pub(super) fn confirmation_point(
         || cost != quote.qp
         || owned != quote.owned_qp
         || owned < cost
-        || button(dialog, "取消").is_none()
     {
         return None;
     }
-    // The observed CN font reads 决定 at 0.918 confidence. This concession is
-    // local to a verified bond confirmation and its fixed right-hand button.
-    // It does not lower the threshold for unrelated dialogs or general taps.
+    let cancel = button(dialog, "取消")?;
+    // The CN font reads 决定 at 0.918 on one capture and steadily at 0.76 on
+    // another. This concession is local to a verified bond confirmation. The
+    // word must also mirror a clearly read 取消 on the same line.
     let region = rect(530, 410, 735, 470);
     let mut hits = dialog.iter().filter(|r| {
         let x = r.region.x + r.region.w / 2.;
         let y = r.region.y + r.region.h / 2.;
-        r.ocr_confidence >= 0.90
+        r.ocr_confidence >= 0.70
             && canonical(&r.text) == "决定"
+            && (y - cancel.y).abs() < 0.012
+            && ((x + cancel.x) / 2. - 0.501).abs() < 0.008
             && x >= region.x
             && x <= region.x + region.w
             && y >= region.y

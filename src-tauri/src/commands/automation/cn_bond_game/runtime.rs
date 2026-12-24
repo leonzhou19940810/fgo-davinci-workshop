@@ -1,5 +1,5 @@
 //! Device-backed transitions for the durable dreamfire transaction.
-use super::super::transaction::{BondGame, Submission, SubmitFailure, STOPPED};
+use super::super::transaction::{BondGame, Submission, SubmitFailure, REFUSED, STOPPED};
 use super::super::{get_pending_bond_route, BondQuote, BondRoute};
 use super::readings::{button, confirmation_point, has_text, matched_name, rect, same_card};
 use super::{
@@ -112,6 +112,25 @@ impl BondScan {
     }
 }
 
+/// Pulled past either end, the list springs back for about 0.6 seconds. A page
+/// read meanwhile makes the next one appear to move against the swipe.
+fn settled_page(
+    mut read: impl FnMut() -> Result<BondPage, String>,
+    mut wait: impl FnMut(),
+) -> Result<BondPage, String> {
+    let mut page = read()?;
+    for _ in 0..12 {
+        wait();
+        let next = read()?;
+        let settled = page.same_position(&next);
+        page = next;
+        if settled {
+            break;
+        }
+    }
+    Ok(page)
+}
+
 impl NativeBondGame {
     fn check_return(&self) -> Result<(), String> {
         if let Some(ticket) = &self.automatic {
@@ -182,7 +201,13 @@ impl BondGame for NativeBondGame {
                     let mut scan = BondScan::default();
                     let mut selected = false;
                     for _ in 0..1600 {
-                        refresh(cv, frame, device, cancel)?;
+                        let page = settled_page(
+                            || {
+                                refresh(cv, frame, device, cancel)?;
+                                list_page_signature(frame)
+                            },
+                            || cancel.wait(Duration::from_millis(90)),
+                        )?;
                         if !cv
                             .find_element_by_name(Some(frame), "Enhancement", "bondSelect")?
                             .found
@@ -190,7 +215,7 @@ impl BondGame for NativeBondGame {
                         {
                             return Err("梦火从者列表已变化，请重新读取预览".into());
                         }
-                        let edge = scan.arrive(list_page_signature(frame)?)?;
+                        let edge = scan.arrive(page)?;
                         if scan.phase != ScanPhase::SeekTop {
                             let found =
                                 cv.find_cn_bond_servants(frame, &target.face_template_paths)?;
@@ -324,7 +349,7 @@ impl BondGame for NativeBondGame {
                         })?;
                         return Ok(());
                     }
-                    return Err("梦火确认框或费用与已核对预览不一致，未点击决定".into());
+                    return Err(REFUSED.into());
                 }
                 Err("未能核对梦火最终确认框，请检查游戏；不会重发开放操作".into())
             },
@@ -440,6 +465,7 @@ impl BondGame for NativeBondGame {
         let route = route.unwrap();
         if let Some(activity) = &route.activity {
             self.check_return()?;
+            let refill_follows = config.may_refill_ap();
             if let Some(signal) = &self.cancel {
                 tauri::async_runtime::block_on(cn_activity::return_to_activity_controlled(
                     self.app.clone(),
@@ -447,6 +473,7 @@ impl BondGame for NativeBondGame {
                     route.ap,
                     activity.storm_pods,
                     signal.clone(),
+                    refill_follows,
                 ))?;
             } else {
                 tauri::async_runtime::block_on(cn_activity::return_to_activity(
@@ -454,6 +481,7 @@ impl BondGame for NativeBondGame {
                     route.quest_id,
                     route.ap,
                     activity.storm_pods,
+                    refill_follows,
                 ))?;
             }
             self.check_return()?;
@@ -615,5 +643,30 @@ mod scan_tests {
         assert!(scan.arrive(page(227, 240, false)).is_err());
         assert!(page(0, 156, false).advance(&page(312, 320, false)).is_err());
         assert!(page(227, 490, false).at_edge(true));
+
+        // 2026-12-24 20:13: pulled past the top, the list was read 19 px and then
+        // 8 px away from rest. Only the page it comes to rest on may be compared.
+        let sprung = |down: usize| page(300 - down, 156, false);
+        let mut scan = BondScan::default();
+        assert!(!scan.arrive(sprung(19)).unwrap());
+        assert!(scan.arrive(sprung(8)).is_err());
+        let mut scan = BondScan::default();
+        for swipe in [[19, 8, 0, 0], [14, 3, 0, 0]] {
+            let mut downs = swipe.into_iter();
+            let mut waits = 0;
+            let rest = settled_page(|| Ok(sprung(downs.next().unwrap())), || waits += 1).unwrap();
+            assert!(rest.same_position(&sprung(0)));
+            assert_eq!(waits, 3);
+            assert!(!scan.arrive(rest).unwrap());
+        }
+        assert!(scan.phase == ScanPhase::Audit);
+        // A list that never stops is still read, and arrive decides about it.
+        let mut reads = 0;
+        let moving = || {
+            reads += 1;
+            Ok(page(reads * 20, 156, false))
+        };
+        assert!(settled_page(moving, || ()).is_ok());
+        assert_eq!(reads, 13);
     }
 }

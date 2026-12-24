@@ -165,6 +165,9 @@ pub(super) fn start_battle_transaction(
     } else {
         cn_bond_workflow::route_for_use(app, route_token.as_deref(), Some(&config))?
     };
+    let refill_dialog = bond_route
+        .as_mut()
+        .is_some_and(|r| std::mem::take(&mut r.refill_dialog));
     let raid_preview = bond_route.take_if(|r| r.zero_pod_raid_preview());
     if let Some(preview) = raid_preview.as_ref() {
         selected_activity = Some(cn_activity_start::select_raid_preview(
@@ -598,7 +601,7 @@ pub(super) fn start_battle_transaction(
             }
             runner.chapter_rotation = chapter_owner;
             runner.set_bond_route(bond_route);
-            runner.require_maintenance_start_page(maintenance_resume);
+            runner.require_maintenance_start_page(maintenance_resume, refill_dialog);
             runner.run();
                 };
                 work();

@@ -336,8 +336,9 @@ pub(super) fn resolve_sent_screen(
     outcome: SentScreenOutcome,
     quest: &ActivityQuest,
     receipt_path: &Path,
-    remember_route: impl FnOnce(&ActivityQuest) -> Result<(), String>,
+    remember_route: impl FnOnce(&ActivityQuest, bool) -> Result<(), String>,
 ) -> Result<Option<ActivityPreview>, String> {
+    let refill_dialog = matches!(outcome, SentScreenOutcome::HandoffApRecovery);
     let message = match outcome {
         SentScreenOutcome::ArrivedSupport => format!("已到达「{}」助战页", quest.title),
         SentScreenOutcome::HandoffApRecovery => format!(
@@ -352,7 +353,7 @@ pub(super) fn resolve_sent_screen(
         }
         SentScreenOutcome::Wait => return Ok(None),
     };
-    remember_route(quest)?;
+    remember_route(quest, refill_dialog)?;
     write_json_atomic(receipt_path, &Option::<Receipt>::None, "活动入场回执")?;
     Ok(Some(ActivityPreview {
         message,
@@ -564,8 +565,8 @@ fn drive_travel_with_handoff(
             inventory_candidate = None;
             let outcome =
                 classify_sent_screen(screen, allow_ap_recovery_handoff, sent, quest.storm_pods);
-            if let Some(arrival) = resolve_sent_screen(outcome, &quest, receipt_path, |target| {
-                super::super::cn_bond_workflow::remember_activity_route(app, target)
+            if let Some(arrival) = resolve_sent_screen(outcome, &quest, receipt_path, |target, refill| {
+                super::super::cn_bond_workflow::remember_activity_route(app, target, refill)
             })? {
                 return Ok(arrival);
             }
@@ -640,7 +641,7 @@ fn drive_travel_with_handoff(
                 return Ok(p);
             }
             Action::Arrived => {
-                super::super::cn_bond_workflow::remember_activity_route(app, &quest)?;
+                super::super::cn_bond_workflow::remember_activity_route(app, &quest, false)?;
                 write_json_atomic(receipt_path, &Option::<Receipt>::None, "活动入场回执")?;
                 return Ok(ActivityPreview {
                     message: format!("已到达「{}」助战页", quest.title),
@@ -722,22 +723,32 @@ pub(in crate::commands::automation) fn travel_in_battle_session(
     )
 }
 
+/// An interrupted entry left its receipt behind. The dialog seen now may have
+/// been opened since then for another quest, so only a tap sent by this very
+/// navigation may pass it on.
+pub(super) fn may_hand_over_refill(refill_follows: bool, prior: Option<&Receipt>) -> bool {
+    refill_follows && prior.is_none()
+}
+
 pub(super) async fn travel(
     app: crate::ProfileApp,
     quest: ActivityQuest,
     enter: bool,
     external_cancel: Option<Arc<AtomicBool>>,
+    // A battle that may refill AP starts right after this navigation.
+    refill_follows: bool,
 ) -> Result<ActivityPreview, String> {
     let (path, lock, prior) = open_entry(&app)?;
     if quest.kind == "raid" && prior.is_none() {
         locate_raid(app.clone(), &quest, external_cancel.clone()).await?;
     }
+    let refill_follows = may_hand_over_refill(refill_follows, prior.as_ref());
     with_cn_menu_linked(
         app.clone(),
         external_cancel,
         move |cv, frame, device, cancel| {
             let _lock = lock;
-            drive_travel(
+            drive_travel_with_handoff(
                 &app,
                 quest,
                 enter,
@@ -749,6 +760,8 @@ pub(super) async fn travel(
                 cancel,
                 None,
                 None,
+                refill_follows,
+                false,
             )
         },
     )

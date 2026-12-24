@@ -84,6 +84,10 @@ pub(super) enum SubmitFailure {
 }
 
 pub(super) const STOPPED: &str = "任务已停止，未点击梦火确认";
+pub(super) const REFUSED: &str =
+    "梦火确认框或费用与已核对预览不一致，未点击决定。请在游戏里点「取消」后重新确认";
+
+const UNUSED: &str = "已核对：牵绊上限、梦火和 QP 都没有变化，上次没有使用梦火，可以重新确认";
 
 /// The opening tap only reveals the fee dialog. Mark the final dispatch
 /// before transport so a lost acknowledgement can never cause a replay.
@@ -114,6 +118,9 @@ impl Submission {
             SubmitFailure::AfterSend(error)
         } else if stopped || error == "操作已停止" || error == STOPPED {
             SubmitFailure::BeforeSend(STOPPED.into())
+        } else if error == REFUSED {
+            // The fee dialog was read and turned down: nothing was sent.
+            SubmitFailure::BeforeSend(error)
         } else if self.opening.load(Ordering::Acquire) {
             SubmitFailure::AfterSend(error)
         } else {
@@ -176,6 +183,19 @@ pub(super) fn apply(
     submit(state, game, persist, false)
 }
 
+/// The check may reopen an unused submission. A second click on the old button
+/// must then find nothing to check, never the confirmation behind it.
+pub(super) fn verify(
+    state: &mut BondWorkflow,
+    game: &mut impl BondGame,
+    persist: &mut impl FnMut(&BondWorkflow) -> Result<(), String>,
+) -> Result<(), String> {
+    if state.phase != BondPhase::Submitted {
+        return Err("开放结果已经核对过，请按最新状态操作".into());
+    }
+    submit(state, game, persist, false)
+}
+
 pub(super) fn auto_apply(
     state: &mut BondWorkflow,
     game: &mut impl BondGame,
@@ -203,6 +223,15 @@ fn submit(
             state.phase = BondPhase::Opened;
             state.message = "已核对牵绊上限开放结果".into();
             return persist(state);
+        }
+        // The same servant, cap, lanterns and QP on the preview page prove that
+        // nothing was used. Otherwise this record could never be closed.
+        if matches!(game.preview(&state.servant, state.level), Ok(fresh) if fresh == quote) {
+            state.auto_submitted = false;
+            state.phase = BondPhase::AwaitingApproval;
+            state.message = UNUSED.into();
+            persist(state)?;
+            return Err(UNUSED.into());
         }
         return Err("已发送过开放确认，结果尚未核对，请查看游戏".into());
     }

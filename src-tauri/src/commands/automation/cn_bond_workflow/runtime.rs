@@ -1,5 +1,5 @@
 //! Execute one durable dreamfire operation while holding its journal lock.
-use super::transaction::{apply, auto_apply, prepare, resume};
+use super::transaction::{apply, auto_apply, prepare, resume, verify};
 use super::{
     game, path, reconcile_resume, save_with_suspects, BondPhase, BondWorkflow,
     LegacyBondTicketSuspects,
@@ -91,6 +91,7 @@ fn execute_locked(
             _ if automatic => auto_apply(&mut state, &mut game, &mut persist)?,
             0 => return prepare(&mut state, &mut game, &mut persist),
             1 => apply(&mut state, &mut game, &mut persist)?,
+            4 => verify(&mut state, &mut game, &mut persist)?,
             _ => {}
         }
         if state.auto_policy.is_some() {

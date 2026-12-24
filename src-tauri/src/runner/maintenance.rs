@@ -109,8 +109,13 @@ impl Runner {
         )
     }
 
-    pub(crate) fn require_maintenance_start_page(&mut self, required: bool) {
+    pub(crate) fn require_maintenance_start_page(
+        &mut self,
+        required: bool,
+        refill_dialog: bool,
+    ) {
         self.maintenance_require_start_page = required;
+        self.maintenance_refill_dialog = refill_dialog;
     }
     pub(super) fn maintenance_accept_resume_screen(&mut self, screen: Screen) -> bool {
         if !self.maintenance_require_start_page || screen == Screen::Unknown {
@@ -118,6 +123,14 @@ impl Runner {
         }
         if matches!(screen, Screen::SupportSelect | Screen::TeamConfirm) {
             self.maintenance_require_start_page = false;
+            return true;
+        }
+        // The way back to the bound quest just opened this dialog. One found on a
+        // manual retry may belong to any quest, so a stored route is no proof.
+        if screen == Screen::APRecovery
+            && self.maintenance_refill_dialog
+            && self.config.may_refill_ap()
+        {
             return true;
         }
         self.fail_action(

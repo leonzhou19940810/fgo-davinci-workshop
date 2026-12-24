@@ -999,6 +999,35 @@ fn raid_friend_return_danger_bad_ap_swapped_tiers_and_stale_submission_never_bli
 }
 
 #[test]
+fn a_continued_raid_may_start_from_the_refill_dialog_only_with_chosen_items() {
+    use Screen::*;
+    // 2026-12-24 20:48: after a dream lantern the way back met this dialog at
+    // 18 AP. Gold fruit was selected, yet the run could not go on from there.
+    for (items, zero_spend, handed_over, accepted) in [
+        (vec![ApRecoveryItem::Gold], false, true, true),
+        (vec![], false, true, false),
+        (vec![ApRecoveryItem::Gold], true, true, false),
+        (vec![ApRecoveryItem::Gold], false, false, false),
+    ] {
+        let (mut runner, run, taps) = raid_runner(vec![], vec![], 3);
+        runner.config.ap_recovery_items = items;
+        runner.config.scheduler_zero_spend = zero_spend;
+        // The route stays bound in every case: alone it proves nothing.
+        runner.require_maintenance_start_page(true, handed_over);
+        assert_eq!(runner.maintenance_accept_resume_screen(APRecovery), accepted);
+        assert_eq!(
+            matches!(*run.state.lock_or_recover(), RunnerState::Error { .. }),
+            !accepted
+        );
+        assert!(taps.lock_or_recover().is_empty());
+        if accepted {
+            // Answering the dialog does not lift the requirement by itself.
+            assert!(!runner.maintenance_accept_resume_screen(BattleResultLoot));
+        }
+    }
+}
+
+#[test]
 fn raid_return_outlasts_a_slow_map_animation() {
     // 2026-12-24 17:50: the list came up 17 seconds after the last result page,
     // just as the former limit of 32 looks ran out.

@@ -443,6 +443,38 @@ mod tests {
         ));
     }
     #[test]
+    fn dreamfire_pages_tell_blinking_labels_from_a_real_move() {
+        // `noise` changes that many of 1000 samples by the full counted amount.
+        let page = |offset: usize, noise: usize, thumb: (usize, usize)| BondPage {
+            lines: (0..390)
+                .map(|y| {
+                    std::array::from_fn(|x| {
+                        let at = (y + offset) * 97 + x * 31;
+                        let value = (at * 7919 ^ (at >> 5) * 3571) % 200;
+                        let hit = (y * 53 + x * 17) % 1000 < noise;
+                        (value + if hit { 40 } else { 0 }) as u8
+                    })
+                })
+                .collect(),
+            thumb: Some(thumb),
+        };
+        let rest = page(0, 0, (157, 194));
+        // 新! and 编队 in another phase, over the former limit of 300.
+        let blinking = page(0, 150, (157, 194));
+        assert!((400..700).contains(&rest.error(&blinking, 0)));
+        assert_eq!(rest.advance(&blinking), Ok(0));
+        // The rail's highlight can cut the thumb short.
+        assert_eq!(rest.advance(&page(0, 0, (157, 177))), Ok(0));
+        // A real page turn whose score was over the former limit of 1150.
+        let turned = page(198, 340, (169, 206));
+        assert!((1150..1500).contains(&rest.error(&turned, 198)));
+        assert_eq!(rest.advance(&turned), Ok(198));
+        // Neither another list, nor a moved rail under the same cards, passes.
+        assert!(rest.advance(&page(5000, 0, (169, 206))).is_err());
+        assert!(rest.advance(&page(0, 0, (169, 206))).is_err());
+    }
+
+    #[test]
     fn thumbnail_has_bounded_crop_and_masks_the_selected_ribbon() {
         let temp = tempfile::tempdir().unwrap();
         let frame = temp.path().join("frame.png");
@@ -514,33 +546,45 @@ impl BondPage {
         self.thumb.is_some()
     }
 
-    // The face ROI is 400 px high. Keep >= 140 px of measured overlap,
-    // enough for the complete largest template even at a page boundary.
-    pub(crate) fn advance(&self, next: &Self) -> Result<usize, String> {
-        let error = |offset: usize| {
-            let mut sum = 0usize;
-            let mut samples = 0;
-            for (a, b) in self.lines[offset..].iter().zip(&next.lines).step_by(6) {
-                for (x, y) in a.iter().zip(b) {
-                    // Blinking 新! labels and small particle effects must not
-                    // outweigh the static card artwork across the grid.
-                    sum += x.abs_diff(*y).min(36) as usize;
-                }
-                samples += SAMPLES;
-            }
-            sum * 100 / samples
-        };
-        let still = error(0);
-        if still <= 300
+    /// Whether the list stands still. Blinking card labels stay well below the
+    /// limit, while a list moved by a single pixel is far above it.
+    pub(crate) fn same_position(&self, next: &Self) -> bool {
+        self.error(next, 0) <= 300
             && self
                 .thumb
                 .zip(next.thumb)
                 .is_none_or(|((a, b), (c, d))| a.abs_diff(c) <= 1 && b.abs_diff(d) <= 1)
-        {
-            return Ok(0);
+    }
+
+    fn error(&self, next: &Self, offset: usize) -> usize {
+        let mut sum = 0usize;
+        let mut samples = 0;
+        for (a, b) in self.lines[offset..].iter().zip(&next.lines).step_by(6) {
+            for (x, y) in a.iter().zip(b) {
+                // Blinking 新! labels and small particle effects must not
+                // outweigh the static card artwork across the grid.
+                sum += x.abs_diff(*y).min(36) as usize;
+            }
+            samples += SAMPLES;
         }
-        let (score, shift) = (1..=260).map(|dy| (error(dy), dy)).min().unwrap();
-        if score > 1150 || score >= still {
+        sum * 100 / samples
+    }
+
+    // The face ROI is 400 px high. Keep >= 140 px of measured overlap,
+    // enough for the complete largest template even at a page boundary.
+    //
+    // Measured on 2026-12-24 over a whole list of 369 servants, both ways: the true
+    // shift scored 868 to 1490 and any other at least 2283. Two resting views of the
+    // same page differ by up to 565, since 新! and 编队 blink on most cards.
+    // Standing still is therefore just the shift 0, compared with all others.
+    pub(crate) fn advance(&self, next: &Self) -> Result<usize, String> {
+        let (score, shift) = (0..=260).map(|dy| (self.error(next, dy), dy)).min().unwrap();
+        // The rail's highlight can hide the thumb's lower end, never its start.
+        let rail_moved = self
+            .thumb
+            .zip(next.thumb)
+            .is_some_and(|((a, _), (b, _))| a.abs_diff(b) > 1);
+        if score > 1850 || (shift == 0 && rail_moved) {
             return Err("未能核实梦火列表翻页重叠，请重新读取预览".into());
         }
         Ok(shift)

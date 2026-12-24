@@ -32,6 +32,10 @@ pub(crate) struct BondRoute {
     pub ember: bool,
     #[serde(default)]
     pub activity: Option<ActivityReturn>,
+    /// The tap on this quest just opened the refill dialog. True only for the
+    /// battle that takes this token, never for a stored or reused route.
+    #[serde(default)]
+    pub refill_dialog: bool,
     serial: String,
     entered_at: u64,
 }
@@ -64,21 +68,23 @@ impl BondRoute {
 pub(crate) fn remember_activity_route(
     app: &crate::ProfileApp,
     quest: &crate::commands::quest_guide::ActivityQuest,
+    refill_dialog: bool,
 ) -> Result<(), String> {
-    remember_activity_location(app, quest, false)
+    remember_activity_location(app, quest, false, refill_dialog)
 }
 
 pub(crate) fn remember_activity_preview(
     app: &crate::ProfileApp,
     quest: &crate::commands::quest_guide::ActivityQuest,
 ) -> Result<(), String> {
-    remember_activity_location(app, quest, true)
+    remember_activity_location(app, quest, true, false)
 }
 
 fn remember_activity_location(
     app: &crate::ProfileApp,
     quest: &crate::commands::quest_guide::ActivityQuest,
     awaiting_entry: bool,
+    refill_dialog: bool,
 ) -> Result<(), String> {
     let serial = app
         .state::<Mutex<AdbDeviceSettings>>()
@@ -99,6 +105,7 @@ fn remember_activity_location(
                 storm_pods: quest.storm_pods,
                 kind: quest.kind.clone(),
             }),
+            refill_dialog,
             serial,
             entered_at: now(),
         }),
@@ -139,6 +146,7 @@ pub(crate) fn remember_route(
             title: title.into(),
             ember,
             activity: None,
+            refill_dialog: false,
             serial,
             entered_at: now(),
         }),
@@ -703,8 +711,9 @@ pub(crate) async fn prepare_cn_bond_workflow(
 pub(crate) async fn apply_cn_bond_workflow(
     app: crate::ProfileApp,
     id: String,
+    verify: bool,
 ) -> Result<BondWorkflow, String> {
-    execute(app, id, 1).await
+    execute(app, id, if verify { 4 } else { 1 }).await
 }
 #[tauri::command]
 pub(crate) async fn resume_cn_bond_workflow(

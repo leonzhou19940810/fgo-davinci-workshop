@@ -380,7 +380,7 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                   size="2"
                   disabled={busyKey === "bond"}
                   onClick={() => void runAction("bond", async () => {
-                    await invoke("apply_cn_bond_workflow", { id: bond.id });
+                    await invoke("apply_cn_bond_workflow", { id: bond.id, verify: false });
                     await refresh();
                   })}
                 >
@@ -392,7 +392,7 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                   size="2"
                   disabled={busyKey === "bond"}
                   onClick={() => void runAction("bond", async () => {
-                    await invoke("apply_cn_bond_workflow", { id: bond.id });
+                    await invoke("apply_cn_bond_workflow", { id: bond.id, verify: true });
                     await refresh();
                   })}
                 >

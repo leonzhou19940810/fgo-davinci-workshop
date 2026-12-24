@@ -152,6 +152,7 @@ describe("WorkflowDock", () => {
     await user.click(confirm);
     await waitFor(() => expect(screen.getByText("已启动原关卡的剩余场数")).toBeVisible());
     expect(resources).toEqual({ lanterns: 22, qp: 10000000, runs: 5 });
+    expect(invoke).toHaveBeenCalledWith("apply_cn_bond_workflow", expect.objectContaining({ verify: false }));
   });
 
   it("handles submitted verification and manual return for bond workflows without catalog routes", async () => {
@@ -193,7 +194,7 @@ describe("WorkflowDock", () => {
     const user = userEvent.setup();
     renderWithTheme(<WorkflowDock />);
     await user.click(await screen.findByRole("button", { name: "核对开放结果" }));
-    expect(invoke).toHaveBeenCalledWith("apply_cn_bond_workflow", { id: "bond-2" });
+    expect(invoke).toHaveBeenCalledWith("apply_cn_bond_workflow", { id: "bond-2", verify: true });
     await user.click(await screen.findByRole("button", { name: "已返回原关助战，继续" }));
     expect(invoke).toHaveBeenCalledWith("resume_cn_bond_workflow", { id: "bond-2", manualReturned: true });
   });

@@ -493,6 +493,11 @@ pub struct RunConfig {
 }
 
 impl RunConfig {
+    /// The user chose refill items, and nothing limits this run to natural AP.
+    pub(crate) fn may_refill_ap(&self) -> bool {
+        !self.scheduler_zero_spend && !self.ap_recovery_items.is_empty()
+    }
+
     pub(crate) fn handles_post_battle_bond(&self) -> bool {
         self.bond_rotation.as_ref().is_some_and(|s| s.enabled)
             || self

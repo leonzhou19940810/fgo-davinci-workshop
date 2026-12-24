@@ -55,12 +55,49 @@ fn low_confidence_decide_is_local_to_the_verified_right_hand_button() {
     .unwrap();
     assert!(button(&dialog, "决定").is_none());
     assert!(confirmation_point(&dialog, 10_000_000, 20_000_000, &quote()).is_some());
-    for (confidence, x) in [(0.89, 0.62), (0.95, 0.15)] {
+    for (confidence, x) in [(0.69, 0.623), (0.95, 0.15), (0.95, 0.60)] {
         let mut damaged = dialog.clone();
         let decide = damaged.iter_mut().find(|r| r.text == "决定").unwrap();
         decide.ocr_confidence = confidence;
         decide.region.x = x;
         assert!(confirmation_point(&damaged, 10_000_000, 20_000_000, &quote()).is_none());
+    }
+}
+
+#[test]
+fn a_dim_decide_still_needs_every_other_proof() {
+    // 2026-12-24 20:36: 决定 read at 0.76 on every frame, all else at 0.98 or more.
+    let dialog: Vec<OcrFragment> = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/cn_bond/confirmation-dim-decide.json"
+    ))
+    .unwrap();
+    let quote = BondQuote {
+        qp: 18_000_000,
+        owned_qp: 4_740_965_393,
+        ..quote()
+    };
+    let decide = dialog.iter().find(|r| r.text == "决定").unwrap();
+    assert!(decide.ocr_confidence < 0.80);
+    let point = confirmation_point(&dialog, 18_000_000, 4_740_965_393, &quote).unwrap();
+    assert!((point.x - 0.655).abs() < 0.01 && (point.y - 0.818).abs() < 0.01);
+    assert!(confirmation_point(&dialog, 18_000_001, 4_740_965_393, &quote).is_none());
+    assert!(confirmation_point(&dialog, 18_000_000, 4_740_965_392, &quote).is_none());
+    for change in ["dim cancel", "other line", "not mirrored", "other word"] {
+        let mut damaged = dialog.clone();
+        let row = |rows: &mut Vec<OcrFragment>, text: &str| {
+            rows.iter().position(|r| r.text == text).unwrap()
+        };
+        let (cancel, decide) = (row(&mut damaged, "取消"), row(&mut damaged, "决定"));
+        match change {
+            "dim cancel" => damaged[cancel].ocr_confidence = 0.85,
+            "other line" => damaged[decide].region.y -= 0.02,
+            "not mirrored" => damaged[decide].region.x += 0.03,
+            _ => damaged[decide].text = "购买".into(),
+        }
+        assert!(
+            confirmation_point(&damaged, 18_000_000, 4_740_965_393, &quote).is_none(),
+            "{change}"
+        );
     }
 }
 

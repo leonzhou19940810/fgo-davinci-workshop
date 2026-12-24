@@ -120,7 +120,8 @@ fn sent_ap_recovery_only_releases_safe_receipts_and_binds_a_handoff_before_clear
         write_json_atomic(&path, &Some(receipt), "test").unwrap();
         let outcome = classify_sent_screen(Screen::APRecovery, handoff, sent, pods);
         let mut remembered = false;
-        let result = resolve_sent_screen(outcome, &q, &path, |target| {
+        let result = resolve_sent_screen(outcome, &q, &path, |target, refill| {
+            assert!(refill, "only this arrival carries the open dialog");
             assert_eq!(pending().unwrap().quest_id, target.quest_id);
             remembered = true;
             Ok(())
@@ -163,18 +164,19 @@ fn sent_receipt_survives_unknown_and_route_save_failure_until_support_is_bound()
     let pending = || read_json_or_default::<Option<Receipt>>(&path, "test").unwrap();
     let outcome = |screen| classify_sent_screen(screen, true, Sent::Confirmation, q.storm_pods);
 
-    let waiting = resolve_sent_screen(outcome(Screen::Unknown), &q, &path, |_| {
+    let waiting = resolve_sent_screen(outcome(Screen::Unknown), &q, &path, |_, _| {
         panic!("unknown screen cannot bind a route")
     });
     assert!(waiting.unwrap().is_none());
     assert!(pending().is_some());
-    let failed = resolve_sent_screen(outcome(Screen::APRecovery), &q, &path, |_| {
+    let failed = resolve_sent_screen(outcome(Screen::APRecovery), &q, &path, |_, _| {
         Err("路线保存失败".into())
     });
     assert_eq!(failed.unwrap_err(), "路线保存失败");
     assert!(pending().is_some());
 
-    let arrival = resolve_sent_screen(outcome(Screen::SupportSelect), &q, &path, |target| {
+    let arrival = resolve_sent_screen(outcome(Screen::SupportSelect), &q, &path, |target, refill| {
+        assert!(!refill);
         assert_eq!(pending().unwrap().quest_id, target.quest_id);
         Ok(())
     })
@@ -3049,4 +3051,29 @@ fn starting_a_raid_from_inside_a_battle_is_recognized() {
         raid_fragment("战斗场次", 1., 0.2, 0.4, 0.08, 0.04),
         raid_fragment("回合数", 1., 0.2, 0.5, 0.08, 0.04),
     ]));
+}
+
+#[test]
+fn an_interrupted_entry_never_passes_on_a_refill_dialog() {
+    let receipt = Receipt {
+        quest_id: 700,
+        serial: "device".into(),
+        sent: Sent::Row,
+        ap: Some(40),
+        storm_pods: Some(0),
+    };
+    for (follows, prior, passes) in [
+        (true, None, true),
+        (true, Some(&receipt), false),
+        (false, None, false),
+    ] {
+        assert_eq!(may_hand_over_refill(follows, prior), passes);
+        let outcome = classify_sent_screen(
+            Screen::APRecovery,
+            may_hand_over_refill(follows, prior),
+            Sent::Row,
+            0,
+        );
+        assert_eq!(outcome == SentScreenOutcome::HandoffApRecovery, passes);
+    }
 }

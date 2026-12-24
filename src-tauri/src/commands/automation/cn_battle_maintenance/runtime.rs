@@ -370,7 +370,9 @@ pub(super) fn reuse_arrival(previous: &BondRoute, next: &BondRoute) -> bool {
 }
 
 pub(super) fn can_reuse_arrival(state: &MaintenanceTask, next: &BondRoute) -> bool {
-    state.purchase.is_none()
+    // The dialog may belong to another quest by now. Entering again is free.
+    !next.refill_dialog
+        && state.purchase.is_none()
         && state.summary.phase != MaintenancePhase::Submitted
         && state
             .route
@@ -512,6 +514,7 @@ fn resume_with_result(
                     route.ap,
                     activity.storm_pods,
                     route_cancel.clone(),
+                    state.config.may_refill_ap(),
                 ))?;
             } else if route.ember {
                 tauri::async_runtime::block_on(cn_daily::enter_cn_ember_quest_controlled(
