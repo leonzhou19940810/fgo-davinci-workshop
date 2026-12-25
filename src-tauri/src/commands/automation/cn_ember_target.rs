@@ -462,16 +462,48 @@ mod tests {
         // 新! and 编队 in another phase, over the former limit of 300.
         let blinking = page(0, 150, (157, 194));
         assert!((400..700).contains(&rest.error(&blinking, 0)));
-        assert_eq!(rest.advance(&blinking), Ok(0));
+        assert!(!rest.moved(&blinking, true));
+        assert!(!rest.moved(&blinking, false));
         // The rail's highlight can cut the thumb short.
-        assert_eq!(rest.advance(&page(0, 0, (157, 177))), Ok(0));
+        assert!(!rest.moved(&page(0, 0, (157, 177)), true));
         // A real page turn whose score was over the former limit of 1150.
         let turned = page(198, 340, (169, 206));
         assert!((1150..1500).contains(&rest.error(&turned, 198)));
-        assert_eq!(rest.advance(&turned), Ok(198));
-        // Neither another list, nor a moved rail under the same cards, passes.
-        assert!(rest.advance(&page(5000, 0, (169, 206))).is_err());
-        assert!(rest.advance(&page(0, 0, (169, 206))).is_err());
+        assert!(rest.moved(&turned, true));
+        assert!(turned.moved(&rest, false));
+        // A page without any overlap has moved too, as has a rail under equal cards.
+        assert!(rest.moved(&page(5000, 0, (169, 206)), true));
+        assert!(rest.moved(&page(0, 0, (169, 206)), true));
+    }
+
+    #[test]
+    fn the_card_size_button_is_told_apart_by_its_tiles() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("frame.png");
+        // Real crops of the lower left corner, 100 x 130 at (0, 950).
+        let read = |crop: Option<&[u8]>| {
+            let mut screen = vec![40u8; 1920 * 1080 * 3];
+            if let Some(crop) = crop {
+                let mut reader = png::Decoder::new(crop).read_info().unwrap();
+                let mut icon = vec![0; reader.output_buffer_size()];
+                let info = reader.next_frame(&mut icon).unwrap();
+                assert_eq!((info.width, info.height), (100, 130));
+                for y in 0..130 {
+                    let at = (950 + y) * 1920 * 3;
+                    screen[at..at + 300].copy_from_slice(&icon[y * 300..(y + 1) * 300]);
+                }
+            }
+            let mut png = png::Encoder::new(std::fs::File::create(&path).unwrap(), 1920, 1080);
+            png.set_color(png::ColorType::Rgb);
+            png.set_depth(png::BitDepth::Eight);
+            png.write_header().unwrap().write_image_data(&screen).unwrap();
+            card_size_tiles(&path).unwrap()
+        };
+        let crop = |bytes: &'static [u8]| Some(bytes);
+        assert_eq!(read(crop(include_bytes!("fixtures/dreamfire/card-size-large.png"))), Some(2));
+        assert_eq!(read(crop(include_bytes!("fixtures/dreamfire/card-size-medium.png"))), Some(3));
+        assert_eq!(read(crop(include_bytes!("fixtures/dreamfire/card-size-small.png"))), Some(4));
+        assert_eq!(read(None), None);
     }
 
     #[test]
@@ -570,23 +602,47 @@ impl BondPage {
         sum * 100 / samples
     }
 
-    // The face ROI is 400 px high. Keep >= 140 px of measured overlap,
-    // enough for the complete largest template even at a page boundary.
-    //
-    // Measured on 2026-12-24 over a whole list of 369 servants, both ways: the true
-    // shift scored 868 to 1490 and any other at least 2283. Two resting views of the
-    // same page differ by up to 565, since 新! and 编队 blink on most cards.
-    // Standing still is therefore just the shift 0, compared with all others.
-    pub(crate) fn advance(&self, next: &Self) -> Result<usize, String> {
-        let (score, shift) = (0..=260).map(|dy| (self.error(next, dy), dy)).min().unwrap();
+    /// Whether a swipe turned the page.
+    ///
+    /// Measured on 2026-12-24 and 2026-12-25 over a whole list in all sizes: the
+    /// true shift scored 643 to 1490 and any other at least 1858. Two resting
+    /// views of the same page differ by up to 565, since 新! and 编队 blink on most
+    /// cards. Standing still is therefore just the shift 0, compared with all others.
+    pub(crate) fn moved(&self, next: &Self, down: bool) -> bool {
+        let (above, below) = if down { (self, next) } else { (next, self) };
+        let best = (0..=260).min_by_key(|&dy| above.error(below, dy));
         // The rail's highlight can hide the thumb's lower end, never its start.
         let rail_moved = self
             .thumb
             .zip(next.thumb)
             .is_some_and(|((a, _), (b, _))| a.abs_diff(b) > 1);
-        if score > 1850 || (shift == 0 && rail_moved) {
-            return Err("未能核实梦火列表翻页重叠，请重新读取预览".into());
-        }
-        Ok(shift)
+        best != Some(0) || rail_moved
     }
+}
+
+/// Tiles in one row of the card size button: 2 for large cards, 3 or 4 for the
+/// smaller ones. None if the button is covered or looks different.
+pub(crate) fn card_size_tiles(frame: &Path) -> Result<Option<usize>, String> {
+    let image = Pixels::read(frame)?;
+    // The first tile row and column, on a 1920 x 1080 screen.
+    let runs = |across: bool| {
+        let mut widths = vec![0];
+        let (from, to) = if across { (4, 86) } else { (974, 1056) };
+        for at in from..to {
+            let (x, y) = if across { (at, 989) } else { (17, at) };
+            let c = image.rgb(x * image.width / 1920, y * image.height / 1080);
+            if c[..3].iter().all(|v| *v > 170) {
+                *widths.last_mut().unwrap() += 1;
+            } else if *widths.last().unwrap() > 0 {
+                widths.push(0);
+            }
+        }
+        widths.retain(|w| *w > 0);
+        widths
+    };
+    let (row, column) = (runs(true), runs(false));
+    let tiles = row.len();
+    let even = |w: &[i32]| w.iter().all(|w| (64 / tiles as i32 - 9..=64 / tiles as i32).contains(w));
+    Ok(((2..=4).contains(&tiles) && column.len() == tiles && even(&row) && even(&column))
+        .then_some(tiles))
 }

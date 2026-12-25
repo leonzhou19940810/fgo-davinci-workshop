@@ -187,10 +187,12 @@ def read_cn_terminal_hud(
     """
     menu_found = False
     title_found = False
+    menu_score = 0.0
     if find_element_fn is not None:
         menu_res = find_element_fn(img, "Enhancement", "terminalMenu") or {}
         title_res = find_element_fn(img, "Enhancement", "terminalTitle") or {}
         menu_found = bool(menu_res.get("found"))
+        menu_score = float(menu_res.get("score") or 0.0)
         title_found = bool(title_res.get("found"))
 
     bar = ocr_region_fn(img, HUD_BAR_REGION, scale=2.5)
@@ -209,6 +211,7 @@ def read_cn_terminal_hud(
         or (ap_has_label and level_has_label and ap_parsed is not None)
     )
     if not on_terminal:
+        seen = "、".join(t for t in (bar_text, level_text) if t)[:40]
         return {
             "onTerminal": False,
             "apCurrent": None,
@@ -218,7 +221,8 @@ def read_cn_terminal_hud(
             "stormPodsMax": None,
             "masterLevel": None,
             "masterLevelCap": None,
-            "evidence": "当前画面未确认处于国服终端主界面",
+            "evidence": "当前画面未确认处于国服终端主界面"
+                        f"（菜单按钮相似度 {menu_score:.2f}，读到「{seen or '无文字'}」）",
         }
 
     storm_parsed = _parse_storm_from_fragments(bar_frags)

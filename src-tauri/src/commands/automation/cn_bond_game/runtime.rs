@@ -8,59 +8,42 @@ use super::{
 };
 use crate::commands::automation::cn_battle_maintenance as maintenance;
 use crate::commands::automation::cn_enhancement_entry::{
-    bond_selector_text, list_page_signature, open_cn_bond_limit_linked, with_cn_menu_linked,
+    bond_selector_text, card_size_tiles, list_page_signature, open_cn_bond_limit_linked, with_cn_menu_linked,
     BondPage,
 };
 use crate::commands::automation::{cn_activity, cn_chapter, cn_daily, cn_ember_workflow, cn_nav};
 use crate::runner::RunConfig;
-use crate::screen::{Point, Screen};
+use crate::screen::{Point, Screen, SidecarClient};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-#[derive(Default, PartialEq, Eq, Clone, Copy)]
-enum ScanPhase {
-    #[default]
-    SeekTop,
-    Audit,
-    Return,
-}
-
+/// Goes to the top of the list, then down to its end. The servant is taken as
+/// soon as a page shows them, on either way: bond and cap belong to the servant,
+/// so copies are interchangeable, and the preview still proves who was chosen.
 #[derive(Default)]
 struct BondScan {
-    phase: ScanPhase,
+    going_down: bool,
     previous: Option<BondPage>,
     stationary: u8,
-    offset: i32,
-    candidate: Option<(f64, i32)>,
     seen_thumb: bool,
 }
 
 impl BondScan {
-    // A missed swipe in the middle of a long list is not an endpoint.
-    // When there is no rail (short list), verify stasis twice.
+    /// True once the end was reached after starting from the top. A missed swipe
+    /// in the middle of a long list is not an end. Without a rail (short list),
+    /// the list has to stand still twice.
     fn arrive(&mut self, page: BondPage) -> Result<bool, String> {
-        let down = self.phase == ScanPhase::Audit;
         self.seen_thumb |= page.has_thumb();
         let Some(prior) = self.previous.replace(page) else {
             return Ok(false);
         };
         let current = self.previous.as_ref().unwrap();
-        let movement = if down {
-            prior.advance(current)?
-        } else {
-            current.advance(&prior)?
-        };
-        if movement != 0 {
+        if prior.moved(current, self.going_down) {
             self.stationary = 0;
-            self.offset += if down {
-                movement as i32
-            } else {
-                -(movement as i32)
-            };
             return Ok(false);
         }
         self.stationary += 1;
-        if !current.at_edge(down) {
+        if !current.at_edge(self.going_down) {
             if self.stationary < 2 {
                 return Ok(false);
             }
@@ -69,47 +52,32 @@ impl BondScan {
             }
         }
         self.stationary = 0;
-        if self.phase == ScanPhase::SeekTop {
-            self.phase = ScanPhase::Audit;
-            self.offset = 0;
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(std::mem::replace(&mut self.going_down, true))
     }
+}
 
-    fn observe(&mut self, hits: &[Point], at_edge: bool) -> Result<Option<Point>, String> {
-        if hits.len() > 1 {
-            return Err("同一画面有多个相同从者，请核对梦火对象".into());
+/// The button at the lower left cycles through three card sizes and returns the
+/// list to its top. Large cards are read most reliably. An unreadable button or
+/// one that does not react is no reason to stop, since any size can be searched.
+const CARD_SIZE_BUTTON: Point = Point::new(44. / 1920., 1014. / 1080.);
+
+fn at_rest(first: Point, now: Point) -> bool {
+    (first.x - now.x).abs() <= 0.004 && (first.y - now.y).abs() <= 0.004
+}
+
+fn use_large_cards<C>(
+    game: &mut C,
+    mut tiles: impl FnMut(&mut C) -> Result<Option<usize>, String>,
+    mut press: impl FnMut(&mut C) -> Result<(), String>,
+) -> Result<(), String> {
+    for _ in 0..3 {
+        // The search that follows takes its own frame and reports a lost page,
+        // so a failed tap only means that the size stays as it is.
+        if !matches!(tiles(game)?, Some(3 | 4)) || press(game).is_err() {
+            break;
         }
-        if let Some(&point) = hits.first() {
-            let y = self.offset + (point.y * 540.).round() as i32;
-            if let Some((x, prior)) = self.candidate {
-                // Even the smallest grid has ~100 px column/row pitch. The
-                // margin allows subpixel resize drift over a whole return trip.
-                let tolerance = if self.phase == ScanPhase::Return {
-                    32
-                } else {
-                    8
-                };
-                if (x - point.x).abs() > 0.02 || y.abs_diff(prior) > tolerance {
-                    return Err(
-                        "列表中有多个相同从者或顺序已变化，请在游戏中点选后重新读取预览".into(),
-                    );
-                }
-                if self.phase == ScanPhase::Return {
-                    return Ok(Some(point));
-                }
-            }
-            self.candidate = Some((point.x, y));
-        }
-        if at_edge && self.phase == ScanPhase::Audit && self.candidate.is_some() {
-            if let Some(&point) = hits.first() {
-                return Ok(Some(point));
-            }
-            self.phase = ScanPhase::Return;
-        }
-        Ok(None)
     }
+    Ok(())
 }
 
 /// Pulled past either end, the list springs back for about 0.6 seconds. A page
@@ -129,6 +97,22 @@ fn settled_page(
         }
     }
     Ok(page)
+}
+
+/// A tap the emulator dropped would strand the way back on the success page, so
+/// it is repeated while the same verified result is still showing.
+fn leave_result<C>(
+    game: &mut C,
+    mut read: impl FnMut(&mut C) -> Result<Option<Point>, String>,
+    mut press: impl FnMut(&mut C, Point) -> Result<(), String>,
+) -> Result<(), String> {
+    for _ in 0..3 {
+        let Some(point) = read(game)? else {
+            return Ok(());
+        };
+        press(game, point)?;
+    }
+    Ok(())
 }
 
 impl NativeBondGame {
@@ -198,9 +182,37 @@ impl BondGame for NativeBondGame {
             self.cancel.clone(),
             move |cv, frame, device, cancel| {
                 if let Some(target) = target {
+                    refresh(cv, frame, device, cancel)?;
+                    let list_open = |cv: &mut SidecarClient| -> Result<bool, String> {
+                        Ok(cv
+                            .find_element_by_name(Some(frame), "Enhancement", "bondSelect")?
+                            .found
+                            || bond_selector_text(cv, frame)?)
+                    };
+                    let press = |cv: &mut SidecarClient, point| {
+                        let size = cn_nav::input_size_for_frame(device, frame)?;
+                        cancel.check()?;
+                        crate::touch::tap_humanized_with_cv(device, cv, size, point)
+                    };
+                    use_large_cards(
+                        cv,
+                        |cv| {
+                            if !list_open(cv)? {
+                                return Err("梦火从者列表已变化，请重新读取预览".into());
+                            }
+                            card_size_tiles(frame)
+                        },
+                        |cv| {
+                            press(cv, CARD_SIZE_BUTTON)?;
+                            let wait = Duration::from_millis(900);
+                            cn_nav::refresh_after_input(cv, device, frame, cancel, wait)
+                        },
+                    )?;
+                    cancel.check()?;
                     let mut scan = BondScan::default();
                     let mut selected = false;
-                    for _ in 0..1600 {
+                    // 1000 large cards take about 150 swipes each way.
+                    for _ in 0..400 {
                         let page = settled_page(
                             || {
                                 refresh(cv, frame, device, cancel)?;
@@ -208,32 +220,30 @@ impl BondGame for NativeBondGame {
                             },
                             || cancel.wait(Duration::from_millis(90)),
                         )?;
-                        if !cv
-                            .find_element_by_name(Some(frame), "Enhancement", "bondSelect")?
-                            .found
-                            && !bond_selector_text(cv, frame)?
-                        {
+                        if !list_open(cv)? {
                             return Err("梦火从者列表已变化，请重新读取预览".into());
                         }
-                        let edge = scan.arrive(page)?;
-                        if scan.phase != ScanPhase::SeekTop {
+                        let find = |cv: &mut SidecarClient| -> Result<Option<Point>, String> {
                             let found =
                                 cv.find_cn_bond_servants(frame, &target.face_template_paths)?;
-                            let points: Vec<_> = found
+                            Ok(found
                                 .matches
                                 .iter()
-                                .filter(|m| m.found && m.score >= 0.90)
-                                .map(|m| Point::new(m.x, m.y))
-                                .collect();
-                            let returning = scan.phase == ScanPhase::Return;
-                            if let Some(point) = scan.observe(&points, edge)? {
-                                tap(device, frame, cancel, point)?;
-                                selected = true;
-                                break;
-                            }
-                            if edge && (returning || scan.candidate.is_none()) {
-                                break;
-                            }
+                                .find(|m| m.found && m.score >= 0.90)
+                                .map(|m| Point::new(m.x, m.y)))
+                        };
+                        if let Some(first) = find(cv)? {
+                            // A list that is still gliding must not be tapped.
+                            refresh(cv, frame, device, cancel)?;
+                            let Some(point) = find(cv)?.filter(|now| at_rest(first, *now)) else {
+                                continue;
+                            };
+                            press(cv, point)?;
+                            selected = true;
+                            break;
+                        }
+                        if scan.arrive(page)? {
+                            break;
                         }
                         let (w, h) = cn_nav::input_size_for_frame(device, frame)?;
                         cancel.check()?;
@@ -242,7 +252,7 @@ impl BondGame for NativeBondGame {
                         // fresh frame. No second 450 ms sleep or blind scroll.
                         let top = Point::new(0.45, 0.36).to_physical(w, h);
                         let bottom = Point::new(0.45, 0.78).to_physical(w, h);
-                        let (from, to) = if scan.phase == ScanPhase::Audit {
+                        let (from, to) = if scan.going_down {
                             (bottom, top)
                         } else {
                             (top, bottom)
@@ -432,10 +442,18 @@ impl BondGame for NativeBondGame {
                 self.cancel.clone(),
                 move |cv, frame, device, cancel| {
                     refresh(cv, frame, device, cancel)?;
-                    if let Some(point) = read_result(cv, frame, &quote)? {
-                        tap(device, frame, cancel, point)?;
-                        cancel.wait(Duration::from_millis(700));
-                    }
+                    leave_result(
+                        cv,
+                        |cv| read_result(cv, frame, &quote),
+                        |cv, point| {
+                            let size = cn_nav::input_size_for_frame(device, frame)?;
+                            cancel.check()?;
+                            crate::touch::tap_humanized_with_cv(device, cv, size, point)?;
+                            // Only a frame newer than the tap may ask for another.
+                            let wait = Duration::from_millis(1200);
+                            cn_nav::refresh_after_input(cv, device, frame, cancel, wait)
+                        },
+                    )?;
                     Ok(())
                 },
             ))?;
@@ -575,43 +593,64 @@ mod scan_tests {
     use super::*;
 
     #[test]
-    fn cannot_select_until_the_last_page_and_return_must_relocate_the_same_card() {
-        let p = Point::new(0.52, 0.54);
-        let mut scan = BondScan {
-            phase: ScanPhase::Audit,
-            ..Default::default()
-        };
-        assert_eq!(scan.observe(&[p], false).unwrap(), None);
-        scan.offset = 227;
-        assert_eq!(scan.observe(&[], true).unwrap(), None);
-        assert!(scan.phase == ScanPhase::Return);
-        scan.offset = 0;
-        assert_eq!(scan.observe(&[p], false).unwrap(), Some(p));
-        assert!(scan.observe(&[Point::new(0.52, 0.74)], false).is_err());
-        assert!(scan.observe(&[p, p], true).is_err());
-    }
-
-    #[test]
-    fn overlapping_card_is_one_but_same_column_second_copy_can_also_move_up() {
-        let mut scan = BondScan {
-            phase: ScanPhase::Audit,
-            ..Default::default()
-        };
-        let point = |y: f64| Point::new(0.52, y / 540.);
-        scan.observe(&[point(449.)], false).unwrap();
-        scan.offset = 227;
-        assert_eq!(scan.observe(&[point(222.)], false).unwrap(), None);
-        assert_eq!(
-            scan.observe(&[point(222.)], true).unwrap(),
-            Some(point(222.))
+    fn the_success_page_is_pressed_only_while_it_is_still_showing() {
+        let point = Point::new(0.5, 0.93);
+        for (closes_after, presses) in [(0, 0), (1, 1), (2, 2), (9, 3)] {
+            let mut pressed = 0;
+            leave_result(
+                &mut pressed,
+                |pressed| Ok((*pressed < closes_after).then_some(point)),
+                |pressed, at| {
+                    assert_eq!((at.x, at.y), (point.x, point.y));
+                    *pressed += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(pressed, presses);
+        }
+        let stopped = leave_result(
+            &mut (),
+            |_| Ok(Some(point)),
+            |_, _| Err("操作已取消".into()),
         );
-        // At the same x a different copy one 7-column row lower can still
-        // move upwards from 449 to 328 across one large page turn.
-        assert!(scan.observe(&[point(328.)], true).is_err());
+        assert!(stopped.is_err());
     }
 
     #[test]
-    fn measured_overlap_blinking_and_stalled_mid_list_do_not_end_the_audit() {
+    fn the_card_size_is_cycled_to_large_and_never_blocks_the_search() {
+        // Tiles on the button: 2 is large, 3 medium, 4 small.
+        for (start, presses) in [(Some(2), 0), (Some(3), 2), (Some(4), 1), (None, 0)] {
+            let mut game = (start, 0);
+            use_large_cards(
+                &mut game,
+                |game| Ok(game.0),
+                |game| {
+                    *game = (game.0.map(|n| if n == 4 { 2 } else { n + 1 }), game.1 + 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(game.1, presses, "{start:?}");
+        }
+        let mut stuck = 0;
+        use_large_cards(&mut stuck, |_| Ok(Some(4)), |n| Ok(*n += 1)).unwrap();
+        assert_eq!(stuck, 3);
+        // A tap that cannot be sent leaves the size alone, a lost page does not.
+        assert!(use_large_cards(&mut (), |_| Ok(Some(4)), |_| Err("触控断开".into())).is_ok());
+        assert!(use_large_cards(&mut (), |_| Err("列表已变化".into()), |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn a_card_is_tapped_only_where_it_was_just_seen() {
+        let card = Point::new(0.27, 0.545);
+        assert!(at_rest(card, Point::new(0.271, 0.543)));
+        assert!(!at_rest(card, Point::new(0.27, 0.56)), "8 px further down");
+        assert!(!at_rest(card, Point::new(0.416, 0.545)), "another card");
+    }
+
+    #[test]
+    fn blinking_labels_and_a_swipe_stalled_mid_list_do_not_end_the_search() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("page.png");
         let page = |offset: usize, thumb: usize, blink: bool| {
@@ -636,20 +675,24 @@ mod scan_tests {
         let mut scan = BondScan::default();
         assert!(!scan.arrive(page(0, 156, false)).unwrap());
         assert!(!scan.arrive(page(0, 155, true)).unwrap());
-        assert!(scan.phase == ScanPhase::Audit);
+        assert!(scan.going_down, "the top was reached");
         assert!(!scan.arrive(page(227, 240, false)).unwrap());
-        assert_eq!(scan.offset, 227);
         assert!(!scan.arrive(page(227, 240, true)).unwrap());
         assert!(scan.arrive(page(227, 240, false)).is_err());
-        assert!(page(0, 156, false).advance(&page(312, 320, false)).is_err());
         assert!(page(227, 490, false).at_edge(true));
+
+        // On 2026-12-25 pages that could not be laid over each other stopped the
+        // run. They only have to differ for the search to go on.
+        let mut scan = BondScan::default();
+        assert!(!scan.arrive(page(0, 156, false)).unwrap());
+        assert!(!scan.arrive(page(0, 156, false)).unwrap());
+        assert!(!scan.arrive(page(312, 320, false)).unwrap());
+        assert!(!scan.arrive(page(600, 490, false)).unwrap());
+        assert!(scan.arrive(page(600, 490, true)).unwrap(), "the end");
 
         // 2026-12-24 20:13: pulled past the top, the list was read 19 px and then
         // 8 px away from rest. Only the page it comes to rest on may be compared.
         let sprung = |down: usize| page(300 - down, 156, false);
-        let mut scan = BondScan::default();
-        assert!(!scan.arrive(sprung(19)).unwrap());
-        assert!(scan.arrive(sprung(8)).is_err());
         let mut scan = BondScan::default();
         for swipe in [[19, 8, 0, 0], [14, 3, 0, 0]] {
             let mut downs = swipe.into_iter();
@@ -659,7 +702,7 @@ mod scan_tests {
             assert_eq!(waits, 3);
             assert!(!scan.arrive(rest).unwrap());
         }
-        assert!(scan.phase == ScanPhase::Audit);
+        assert!(scan.going_down);
         // A list that never stops is still read, and arrive decides about it.
         let mut reads = 0;
         let moving = || {

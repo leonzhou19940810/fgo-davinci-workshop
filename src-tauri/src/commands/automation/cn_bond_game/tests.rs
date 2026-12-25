@@ -165,6 +165,44 @@ fn quantity_reads_never_accept_a_matching_substring_or_uncertain_digits() {
 }
 
 #[test]
+fn a_leading_digit_read_twice_does_not_hide_an_opened_cap() {
+    // Read from the page that stopped a run on 2026-12-25 17:15.
+    let part = |text: &str, x, y, r, b| OcrFragment {
+        text: text.into(),
+        region: rect(x, y, r, b),
+        ocr_confidence: 0.991,
+    };
+    let title = [part("牵绊等级上限开放", 390, 106, 842, 166)];
+    let previous = [
+        part("1", 512, 264, 532, 300),
+        part("13/13", 518, 260, 600, 308),
+    ];
+    let next = [
+        part("1", 512, 393, 534, 431),
+        part("13/14", 518, 390, 600, 438),
+    ];
+    let footer = [part("请点击游戏界面", 372, 482, 588, 526)];
+    let mut opened = quote();
+    (opened.level, opened.previous_cap, opened.next_cap) = (13, 13, 14);
+    assert!(result_point(&title, &previous, &next, &footer, &opened).is_some());
+    // The order of the two boxes changes from one frame to the next.
+    let reversed: Vec<_> = next.iter().rev().cloned().collect();
+    assert_eq!(pair_from_rows(&reversed).unwrap(), (13, 14));
+    // A digit beside the pair belongs to it, and another digit is a conflict.
+    let beside = [part("1", 495, 390, 515, 438), part("3/14", 518, 390, 600, 438)];
+    assert_eq!(pair_from_rows(&beside).unwrap(), (13, 14));
+    let conflict = [part("7", 512, 393, 534, 431), next[1].clone()];
+    assert_ne!(pair_from_rows(&conflict).ok(), Some((13, 14)));
+    // Without a complete pair there is nothing to compare the digit with.
+    let split = [part("1", 512, 393, 534, 431), part("1/14", 518, 390, 600, 438)];
+    assert_eq!(pair_from_rows(&split).unwrap(), (11, 14));
+    let below = [part("1", 512, 450, 534, 480), next[1].clone()];
+    assert_ne!(pair_from_rows(&below).ok(), Some((13, 14)));
+    opened.next_cap = 15;
+    assert!(result_point(&title, &previous, &next, &footer, &opened).is_none());
+}
+
+#[test]
 fn name_punctuation_does_not_bypass_owned_identity_binding() {
     assert_eq!(
         canonical("阿尔托莉雅 潘德拉贡"),

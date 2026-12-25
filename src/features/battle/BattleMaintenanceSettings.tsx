@@ -1,5 +1,6 @@
 import { captureError } from "./inventoryEnhanceTarget";
 import { InventoryEnhanceSettings } from "./InventoryEnhanceSettings";
+import { BondCapStopSetting } from "./BondCapStopSetting";
 import type { EmberTarget } from "../../types/emberWorkflow";
 import type { ProjectPatch, ProjectCommand, ProjectChange, OperationKeys } from "../projects/projectSaveQueue";
 import { useEffect, useState } from "react";
@@ -204,6 +205,8 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onComma
           </>}
         </Flex>}
       </Box>
+      <BondCapStopSetting disabled={blocked} hasUncovered={!!policy?.enabled
+        && owned.some(slot => !policy.whitelistServantIds.includes(slot.servantId!))} />
       {policy && <Box>
         <Text as="label" size="2"><Flex align="center" gap="2">
           <Switch checked={policy.enabled} disabled={blocked} onCheckedChange={enabled => updatePolicy({ enabled })} />
@@ -211,7 +214,8 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onComma
         </Flex></Text>
         <Text as="p" size="1" color="gray" mt="2" mb="0">仅限逐个勾选的自有从者。每次消耗 1 个梦火和游戏显示的 QP，双读不一致或低于保留量时暂停。</Text>
         {policy.enabled && <Flex direction="column" gap="3" mt="3">
-          <Text size="1" color="amber">同时在白名单与换人槽位时优先喂梦火，配额用尽再换人。</Text>
+          <Text size="2">现在的规则：每位从者最多喂 {policy.maxPerServant} 次，整个任务最多 {policy.maxPerTask} 次，喂完至少留 {policy.minLanternsReserve.toLocaleString()} 个梦火和 {policy.minQpReserve.toLocaleString()} QP。</Text>
+          <Text size="1" color="amber">勾选的从者如果也设了换人候补，会先喂梦火，达到下方的单从者上限或本任务上限后再换人。</Text>
           <Flex gap="3" wrap="wrap">
             {owned.map(slot => {
               const id = slot.servantId!;
@@ -222,6 +226,14 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onComma
                 {slot.name}（#{id}）
               </Flex></Text>;
             })}
+          </Flex>
+          {!owned.some(slot => policy.whitelistServantIds.includes(slot.servantId!)) &&
+            <Text size="1" color="gray">尚未勾选从者，不会自动使用梦火。助战不可选。</Text>}
+          <Flex gap="3" wrap="wrap">
+            {quota("maxPerServant", "单从者上限（1～5）", 1, 5)}
+            {quota("maxPerTask", "本任务上限（1～10）", 1, 10)}
+            {quota("minLanternsReserve", "梦火最低保留（个）", 0, 4_294_967_295)}
+            {quota("minQpReserve", "QP 最低保留（点）", 0, Number.MAX_SAFE_INTEGER)}
           </Flex>
           <Text size="2" weight="medium">15 绊候补接替列表</Text>
           <Text size="1" color="gray">白名单从者满 15 绊时，固定位也按顺序接替。战斗指令锁定、冠位或无可用候补时暂停。接替不授予梦火权限。</Text>
@@ -243,14 +255,6 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onComma
             <Button size="1" variant="ghost" color="gray" aria-label={`移除接替候补${id}`} disabled={blocked}
               onClick={() => updatePolicy({ replacements: replacements.filter(n => n !== id) })}><Cross2Icon /></Button>
           </Flex>)}
-          {!owned.some(slot => policy.whitelistServantIds.includes(slot.servantId!)) &&
-            <Text size="1" color="gray">尚未勾选从者，不会自动使用梦火。助战不可选。</Text>}
-          <Flex gap="3" wrap="wrap">
-            {quota("maxPerServant", "单从者上限（1～5）", 1, 5)}
-            {quota("maxPerTask", "本任务上限（1～10）", 1, 10)}
-            {quota("minLanternsReserve", "梦火最低保留（个）", 0, 4_294_967_295)}
-            {quota("minQpReserve", "QP 最低保留（点）", 0, Number.MAX_SAFE_INTEGER)}
-          </Flex>
         </Flex>}
       </Box>}
       {inventory && <InventoryEnhanceSettings policy={inventory} disabled={blocked} onError={setError}

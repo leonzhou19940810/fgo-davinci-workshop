@@ -101,6 +101,8 @@ def test_rejects_non_terminal_frames_and_low_confidence_digits():
     )
     res = read_cn_terminal_hud(img, ocr_non_terminal, _find_stub(False, False))
     assert res["onTerminal"] is False
+    assert "菜单按钮相似度" in res["evidence"]
+    assert "读到「149/149」" in res["evidence"]
     assert res["apCurrent"] is None
     assert res["stormPods"] is None
 

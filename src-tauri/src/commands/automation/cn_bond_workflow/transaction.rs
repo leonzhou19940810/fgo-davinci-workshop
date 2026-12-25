@@ -18,7 +18,7 @@ pub(crate) fn auto_eligible(
         return Err("当前从者不在自动梦火白名单中".into());
     }
     if used_for_servant >= policy.max_per_servant || used_in_task >= policy.max_per_task {
-        return Err("从者或本任务的自动梦火配额已用尽".into());
+        return Err("自动喂梦火已达到单从者上限或本任务上限".into());
     }
     Ok(())
 }

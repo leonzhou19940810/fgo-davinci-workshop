@@ -30,7 +30,7 @@ beforeEach(() => {
       snapshotCapturedAt: 1, warning: null,
     },
   };
-  vi.mocked(invoke).mockImplementation(async cmd => { if (cmd === "get_battle_maintenance_settings") return structuredClone(settings); throw new Error(`unexpected ${cmd}`); });
+  vi.mocked(invoke).mockImplementation(async cmd => { if (cmd === "get_battle_maintenance_settings") return structuredClone(settings); if (cmd === "get_recognition_settings") return { stopOnBondMaxLevel: false }; throw new Error(`unexpected ${cmd}`); });
 });
 function writers(current: Project, update: (next: Project) => Promise<void>, applied = vi.fn()) {
   const queue = new ProjectSaveQueue(async next => { await update(next); return next; });
@@ -56,7 +56,52 @@ it("keeps old teams opted out and opening settings never purchases or navigates"
   expect(screen.queryByRole("switch", { name: "风暴罐不足时自动补购" })).toBeNull();
   expect(screen.queryByLabelText("魔力棱镜预算")).toBeNull();
   expect(update).not.toHaveBeenCalled();
-  expect(invoke).toHaveBeenCalledExactlyOnceWith("get_battle_maintenance_settings", { projectId: "team" });
+  expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd).sort())
+    .toEqual(["get_battle_maintenance_settings", "get_recognition_settings"]);
+});
+
+it("offers the full-bond stop beside automatic lanterns and warns about unticked servants", async () => {
+  const user = userEvent.setup();
+  settings.autoDreamfire!.enabled = true;
+  let stop = false;
+  const load = vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+    if (cmd === "set_stop_on_bond_max_level") stop = (args as { value: boolean }).value;
+    else if (cmd !== "get_recognition_settings") return load(cmd, args);
+    return { stopOnBondMaxLevel: stop };
+  });
+  const update = render();
+  const toggle = await screen.findByRole("switch", { name: "有人满绊时停止" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(toggle).not.toBeChecked();
+  const warning = /没勾选自动喂梦火的从者满绊后会继续刷/;
+  expect(screen.getByText(warning)).toBeVisible();
+
+  await user.click(toggle);
+  await waitFor(() => expect(toggle).toBeChecked());
+  expect(invoke).toHaveBeenCalledWith("set_stop_on_bond_max_level", { value: true });
+  expect(screen.queryByText(warning)).toBeNull();
+  expect(update).not.toHaveBeenCalled();
+});
+
+it("states the limits in force before anyone edits them, right below the servants", async () => {
+  settings.autoDreamfire = { ...settings.autoDreamfire!, enabled: true, whitelistServantIds: [1] };
+  render();
+  expect(await screen.findByText("现在的规则：每位从者最多喂 1 次，整个任务最多 1 次，喂完至少留 5 个梦火和 50,000,000 QP。")).toBeVisible();
+  const limit = screen.getByLabelText("本任务上限（1～10）");
+  expect(limit.compareDocumentPosition(screen.getByText("15 绊候补接替列表")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+it("does not warn when every owned servant is ticked, and shows a failed save", async () => {
+  const user = userEvent.setup();
+  settings.autoDreamfire = { ...settings.autoDreamfire!, enabled: true, whitelistServantIds: [1] };
+  render();
+  const toggle = await screen.findByRole("switch", { name: "有人满绊时停止" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(screen.queryByText(/没勾选自动喂梦火的从者/)).toBeNull();
+  await user.click(toggle);
+  expect(await screen.findByRole("alert")).toHaveTextContent("set_stop_on_bond_max_level");
+  expect(toggle).not.toBeChecked();
 });
 
 it("candidate changes never replay the old restock snapshot over current project settings", async () => {
@@ -149,7 +194,7 @@ it.each(["light", "dark"] as const)("only authorizes individually selected owned
   const toggle = await screen.findByRole("switch", { name: /自动喂梦火/ });
   expect(toggle).not.toBeChecked();
   await user.click(toggle);
-  expect(await screen.findByText(/配额用尽再换人/)).toBeVisible();
+  expect(await screen.findByText(/达到下方的单从者上限或本任务上限后再换人/)).toBeVisible();
   expect(screen.queryByText(/全选/)).toBeNull();
   expect(screen.getAllByRole("checkbox")).toHaveLength(2);
   const mash = screen.getByRole("checkbox", { name: /#1）/ });
@@ -209,6 +254,7 @@ it("offers sync and manual import when a snapshot is missing without overwriting
   settings.rotation.enabled = true;
   settings.rotationOptions.snapshotCapturedAt = null;
   vi.mocked(invoke).mockImplementation(async cmd => {
+    if (cmd === "get_recognition_settings") return { stopOnBondMaxLevel: false };
     if (cmd === "get_battle_maintenance_settings") return structuredClone(settings);
     throw new Error("没有符合条件的候补，请先同步迦勒底或手动导入抓包");
   });
@@ -224,6 +270,7 @@ it("passes only the selected ID and never writes back an ineligible selection", 
   settings.rotation.targetBondLevel = 9;
   settings.rotationOptions.candidates.push({ ...settings.rotationOptions.candidates[0], servantId: 9, name: "九绊候补" });
   vi.mocked(invoke).mockImplementation(async cmd => {
+    if (cmd === "get_recognition_settings") return { stopOnBondMaxLevel: false };
     if (cmd === "get_battle_maintenance_settings") return structuredClone(settings);
     throw new Error("已达换人目标");
   });
@@ -295,6 +342,7 @@ it("captures only the chosen targets, safeguards their device and prevents reord
   settings.inventoryEnhance!.enabled = true;
   const targets = [sampleTarget("甲"),sampleTarget("乙"),sampleTarget("乙"),{...sampleTarget("丙"),serial:"other"}];
   vi.mocked(invoke).mockImplementation(async cmd => {
+    if (cmd === "get_recognition_settings") return { stopOnBondMaxLevel: false };
     if (cmd === "capture_cn_ember_target") return targets.shift();
     if (cmd === "get_battle_maintenance_settings") return structuredClone(settings);
     throw new Error(String(cmd));
@@ -350,6 +398,7 @@ it("locks the full inventory editor while running and never captures automatical
   expect(screen.getByRole("switch",{ name:/保留 5★/ })).toBeDisabled();
   expect(screen.getByLabelText("每次最多批数")).toBeDisabled();
   expect(screen.getByRole("button",{name:"移除强化目标1"})).toBeDisabled();
-  expect(invoke).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("switch", { name: "有人满绊时停止" })).toBeDisabled();
+  expect(vi.mocked(invoke).mock.calls.every(([cmd]) => cmd.startsWith("get_"))).toBe(true);
   expect(update).not.toHaveBeenCalled();
 });

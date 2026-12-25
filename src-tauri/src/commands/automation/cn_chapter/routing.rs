@@ -234,9 +234,31 @@ pub(super) struct MenuObservation {
     pub(super) buttons: Vec<OcrFragment>,
     pub(super) banners: Vec<OcrFragment>,
     pub(super) menu: bool,
+    pub(super) menu_score: f64,
     pub(super) terminal: bool,
     pub(super) map_spots_confirmed: bool,
     pub(super) terminal_badges: Option<Vec<TerminalBannerBadge>>,
+}
+
+/// The title screen, a battle, an unfinished login and a menu button that was
+/// just missed all look the same to the user. Reports come without a screenshot,
+/// so the error has to tell them apart.
+pub(super) fn without_menu<'a>(
+    score: f64,
+    rows: impl IntoIterator<Item = &'a OcrFragment>,
+) -> String {
+    let texts: Vec<_> = rows
+        .into_iter()
+        .map(|r| r.text.trim())
+        .filter(|text| !text.is_empty())
+        .take(3)
+        .collect();
+    let seen = if texts.is_empty() {
+        "没有读到菜单文字".into()
+    } else {
+        format!("只读到「{}」", texts.join("、"))
+    };
+    format!("{seen}，菜单按钮相似度 {score:.2}")
 }
 
 impl ChapterRoute {
@@ -335,21 +357,7 @@ impl ChapterRoute {
         if !view.menu {
             self.missing_menu += 1;
             if self.missing_menu >= 8 {
-                // The title screen, a battle or an unfinished login all end up
-                // here. Say what was visible, or the report explains nothing.
-                let seen: Vec<_> = view
-                    .header
-                    .iter()
-                    .chain(&view.buttons)
-                    .map(|r| r.text.trim())
-                    .filter(|text| !text.is_empty())
-                    .take(3)
-                    .collect();
-                let seen = if seen.is_empty() {
-                    "没有读到菜单文字".into()
-                } else {
-                    format!("只读到「{}」", seen.join("、"))
-                };
+                let seen = without_menu(view.menu_score, view.header.iter().chain(&view.buttons));
                 return Err(NavError::Uncertain(format!(
                     "未能读取章节菜单（{seen}）。请先在游戏里回到终端，或打开目标地图，再重新开始"
                 )));

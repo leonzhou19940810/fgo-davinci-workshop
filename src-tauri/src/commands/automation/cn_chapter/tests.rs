@@ -423,6 +423,7 @@ fn observation(header: &str, button: &str, banners: &[&str], terminal: bool) -> 
         buttons: vec![fragment(button)],
         banners: banners.iter().map(|s| fragment(s)).collect(),
         menu: true,
+        menu_score: 0.,
         terminal,
         map_spots_confirmed: false,
         terminal_badges: None,
@@ -457,6 +458,7 @@ fn recorded_main_record_one_opens_third_singularity() {
         banners: rows(frame, "banners"),
         terminal: frame == "terminal-old",
         menu: true,
+        menu_score: 0.,
         map_spots_confirmed: false,
         terminal_badges: None,
     };
@@ -771,6 +773,7 @@ fn ordeal_empty_hud_frames_preserve_click_and_recenter_guards_and_share_wait_cap
         buttons: vec![],
         banners: vec![],
         menu: true,
+        menu_score: 0.,
         terminal: false,
         map_spots_confirmed: false,
         terminal_badges: None,
@@ -1483,6 +1486,7 @@ fn chapter_route_arrives_on_bright_map_even_with_partial_ordeal_call_header() {
         buttons: vec![fragment("返回")],
         banners: vec![],
         menu: true,
+        menu_score: 0.,
         terminal: false,
         map_spots_confirmed: true,
         terminal_badges: None,
@@ -1543,6 +1547,7 @@ fn main_interlude_archive_entry_stays_clear_of_menu_and_routes_christmas_2018() 
         buttons: vec![fragment("通知")],
         banners: vec![interlude_banner],
         menu: true,
+        menu_score: 0.,
         terminal: true,
         map_spots_confirmed: false,
         terminal_badges: None,
@@ -1659,6 +1664,7 @@ fn real_main_interlude_screen_with_empty_header_is_recognized_and_routes_dubai_a
             buttons: close.clone(),
             banners: banners.clone(),
             menu: true,
+            menu_score: 0.,
             terminal: false,
             map_spots_confirmed: false,
             terminal_badges: None,
@@ -1733,6 +1739,7 @@ fn war_dash_chapters_never_match_empty_or_unrelated_headers_and_support_fallback
             },
         ],
         menu: true,
+        menu_score: 0.,
         terminal: false,
         map_spots_confirmed: false,
         terminal_badges: None,
@@ -2214,6 +2221,7 @@ fn empty_terminal_banners_and_scroll_budget_exhaustion_return_uncertain_not_chap
         buttons: vec![],
         banners: vec![],
         menu: true,
+        menu_score: 0.,
         terminal: true,
         map_spots_confirmed: false,
         terminal_badges: None,
@@ -2236,6 +2244,7 @@ fn empty_terminal_banners_and_scroll_budget_exhaustion_return_uncertain_not_chap
         buttons: vec![],
         banners: vec![fragment("AP 0"), fragment("剩余 3 天"), fragment("CLEAR")],
         menu: true,
+        menu_score: 0.,
         terminal: true,
         map_spots_confirmed: false,
         terminal_badges: None,
@@ -2260,6 +2269,7 @@ fn empty_terminal_banners_and_scroll_budget_exhaustion_return_uncertain_not_chap
             buttons: vec![],
             banners: vec![fragment(&format!("其他横幅{i}"))],
             menu: true,
+            menu_score: 0.,
             terminal: true,
             map_spots_confirmed: false,
             terminal_badges: None,
@@ -2784,6 +2794,7 @@ fn transition_frame_with_menu_and_empty_hud_waits_instead_of_aborting() {
         buttons: vec![],
         banners: vec![],
         menu: true,
+        menu_score: 0.,
         terminal: false,
         map_spots_confirmed: false,
         terminal_badges: None,
@@ -2801,6 +2812,7 @@ fn transition_frame_with_menu_and_empty_hud_waits_instead_of_aborting() {
         buttons: vec![fragment("< 通知")],
         banners: vec![fragment("Ordeal Call III")],
         menu: true,
+        menu_score: 0.,
         terminal: super::runtime::is_cn_terminal(false, true, &[fragment("< 通知")]),
         map_spots_confirmed: false,
         terminal_badges: None,
@@ -2862,6 +2874,7 @@ fn terminal_cleared_chapter_auto_skip_handles_live_lb1_lb4_lb5_and_recenter_safe
         buttons: vec![fragment("通知")],
         banners: bs_bug_now_banners.clone(),
         menu: true,
+        menu_score: 0.,
         terminal: true,
         map_spots_confirmed: false,
         terminal_badges: Some(vec![]),
@@ -2889,6 +2902,7 @@ fn terminal_cleared_chapter_auto_skip_handles_live_lb1_lb4_lb5_and_recenter_safe
             at("-完成-", 0.839, 0.370, 0.076, 0.048), // LB1 own -完成-
         ],
         menu: true,
+        menu_score: 0.,
         terminal: true,
         map_spots_confirmed: false,
         terminal_badges: Some(vec![]),
@@ -2928,6 +2942,7 @@ fn terminal_cleared_chapter_auto_skip_handles_live_lb1_lb4_lb5_and_recenter_safe
             at("-完成-", 0.535, 0.227, 0.081, 0.047),
         ],
         menu: true,
+        menu_score: 0.,
         terminal: true,
         map_spots_confirmed: false,
         terminal_badges: Some(vec![]),
@@ -2958,6 +2973,7 @@ fn terminal_cleared_chapter_auto_skip_handles_live_lb1_lb4_lb5_and_recenter_safe
             at("-完成-", 0.831, 0.557, 0.087, 0.050),
         ],
         menu: true,
+        menu_score: 0.,
         terminal: true,
         map_spots_confirmed: false,
         terminal_badges: Some(vec![TerminalBannerBadge {
@@ -2994,6 +3010,7 @@ fn terminal_cleared_chapter_auto_skip_handles_live_lb1_lb4_lb5_and_recenter_safe
             at("SIN", 0.627, 0.394, 0.096, 0.072),
         ],
         menu: true,
+        menu_score: 0.,
         terminal: true,
         map_spots_confirmed: false,
         terminal_badges: Some(vec![]),
@@ -4363,6 +4380,7 @@ fn chapter_entry_waits_for_top_left_control_slide_in_before_arriving_or_failing(
         buttons: vec![],
         banners: vec![],
         menu: true,
+        menu_score: 0.,
         terminal: false,
         map_spots_confirmed: false,
         terminal_badges: None,
@@ -4372,6 +4390,7 @@ fn chapter_entry_waits_for_top_left_control_slide_in_before_arriving_or_failing(
         buttons: vec![fragment("管理室")],
         banners: vec![],
         menu: true,
+        menu_score: 0.,
         terminal: false,
         map_spots_confirmed: false,
         terminal_badges: None,
@@ -6105,4 +6124,15 @@ fn ordinary_map_fallback_requires_the_same_fresh_marker() {
     assert_eq!(refreshed_fallback(&marker, "下一个", point), None);
     marker.spot_badges.push(marker.spot_badges[0].clone());
     assert_eq!(refreshed_fallback(&marker, "橙标地点", point), None);
+}
+
+#[test]
+fn a_missing_menu_says_what_was_on_screen_and_how_close_it_came() {
+    let mut view = observation("战斗结果", "返回", &[], false);
+    (view.menu, view.menu_score) = (false, 0.84);
+    let (map, headers) = (target_map(), Vec::new());
+    let mut route = ChapterRoute::default();
+    let error = (0..8).find_map(|_| route.next(&view, &map, &headers).err()).unwrap();
+    assert!(error.contains("只读到「战斗结果、返回」，菜单按钮相似度 0.84"), "{error}");
+    assert_eq!(super::routing::without_menu(0., &[]), "没有读到菜单文字，菜单按钮相似度 0.00");
 }

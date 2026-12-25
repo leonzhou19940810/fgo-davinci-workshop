@@ -8,6 +8,7 @@ use super::readings::{
     ListingPlaque, MapIdentity, ARCHIVE_MAIN_INTERLUDE,
 };
 use super::routing::{
+    without_menu,
     ChapterRoute, ListingAction, ListingRoute, ListingScroll, ListingScrollAction, MenuObservation,
     PanAction, PanPlanner, RouteAction,
 };
@@ -620,9 +621,9 @@ impl ChapterNavigation<'_> {
                     let header =
                         read_chapter_header(map, |area| read_map(cv, frame, self.cancel, area))?;
                     let buttons = read_map(cv, frame, self.cancel, BUTTON_AREA)?;
-                    let menu = cv
-                        .find_element_by_name(Some(frame), "Enhancement", "terminalMenu")?
-                        .found;
+                    let menu_match =
+                        cv.find_element_by_name(Some(frame), "Enhancement", "terminalMenu")?;
+                    let menu = menu_match.found;
                     let terminal_title = cv
                         .find_element_by_name(Some(frame), "Enhancement", "terminalTitle")?
                         .found;
@@ -684,6 +685,7 @@ impl ChapterNavigation<'_> {
                             buttons,
                             banners,
                             menu,
+                            menu_score: menu_match.score,
                             terminal,
                             map_spots_confirmed,
                             terminal_badges,
@@ -2759,9 +2761,9 @@ pub(super) async fn open_main_interlude_story_list(
                 }
                 let header = read(cv, frame, [0.47, 0., 0.53, 0.12])?;
                 let buttons = read(cv, frame, BUTTON_AREA)?;
-                let menu = cv
-                    .find_element_by_name(Some(frame), "Enhancement", "terminalMenu")?
-                    .found;
+                let menu_match =
+                    cv.find_element_by_name(Some(frame), "Enhancement", "terminalMenu")?;
+                let menu = menu_match.found;
                 let terminal_title = cv
                     .find_element_by_name(Some(frame), "Enhancement", "terminalTitle")?
                     .found;
@@ -2907,10 +2909,10 @@ pub(super) async fn open_main_interlude_story_list(
 
                     missing_menu += 1;
                     if missing_menu >= 8 {
-                        return Err(
-                            "当前画面未检测到游戏菜单，请回到终端或章节页面后点「重新核对并继续」"
-                                .into(),
-                        );
+                        return Err(format!(
+                            "当前画面未检测到游戏菜单（{}），请回到终端或章节页面后点「重新核对并继续」",
+                            without_menu(menu_match.score, header.iter().chain(&buttons))
+                        ));
                     }
                     cancel.wait(Duration::from_millis(550));
                     capture_frame(cv, device, frame, cancel)?;

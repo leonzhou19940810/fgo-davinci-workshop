@@ -24,9 +24,36 @@ pub(super) fn number_from_rows(rows: &[OcrFragment]) -> Result<u64, String> {
 }
 
 pub(super) fn pair_from_rows(rows: &[OcrFragment]) -> Result<(u32, u32), String> {
+    let rows: Vec<_> = rows.iter().filter(|r| r.ocr_confidence >= 0.92).collect();
+    // The crop starts right at the first digit, which can come back a second
+    // time as a box of its own inside the complete pair. On 2026-12-25 that made
+    // 13/14 read as 113/14, and an opened cap was never confirmed.
+    // Caps being opened run from 10 to 15, so a complete pair has two digits on
+    // both sides, and only a copy of its first digit at its left end is dropped.
+    let complete = |text: &str| {
+        text.split_once('/').is_some_and(|(a, b)| {
+            [a, b]
+                .iter()
+                .all(|n| n.len() == 2 && n.bytes().all(|c| c.is_ascii_digit()))
+        })
+    };
+    let repeated = |r: &OcrFragment| {
+        rows.iter().any(|whole| {
+            let (part, w) = (r.region, whole.region);
+            let middle = part.y + part.h / 2.;
+            let shared = part.x + part.w - w.x;
+            let text = whole.text.replace(' ', "");
+            complete(&text)
+                && r.text.len() == 1
+                && text.starts_with(&r.text)
+                && (w.y..w.y + w.h).contains(&middle)
+                && part.x + part.w < w.x + w.w / 2.
+                && shared > part.w / 2.
+        })
+    };
     let text: String = rows
         .iter()
-        .filter(|r| r.ocr_confidence >= 0.92)
+        .filter(|r| !repeated(r))
         .map(|r| r.text.replace(' ', ""))
         .collect();
     let (a, b) = text.split_once('/').ok_or("未能核对牵绊等级与上限")?;

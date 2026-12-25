@@ -110,6 +110,14 @@ describe("SettingsBasicPage", () => {
     expect(input).toHaveValue("https://example.org");
   });
 
+  it("leaves the full-bond stop to the run settings on CN only", async () => {
+    const page = renderWithTheme(<SettingsBasicPage active server="JP" />);
+    expect(await screen.findByRole("switch", { name: "满级自动停止" })).toBeInTheDocument();
+    page.rerender(<SettingsBasicPage active server="CN" />);
+    expect(screen.queryByRole("switch", { name: "满级自动停止" })).toBeNull();
+    expect(screen.getByRole("switch", { name: "升级自动停止" })).toBeInTheDocument();
+  });
+
   it("shows CN device evidence, saves a manual lock and resets it", async () => {
     const serial = "emulator-5554";
     vi.mocked(invoke).mockImplementation(async (cmd, args) => {

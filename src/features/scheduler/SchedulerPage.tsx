@@ -782,6 +782,7 @@ function TaskConfigDialog({
                       setConfig((c) => ({ ...c, questId: Number.isInteger(n) && n > 0 ? n : null }));
                     }}
                   />
+                  {!isActivity && <Text size="1" color="gray">在「工坊总览 → 国服关卡资料与种火」搜索关卡名，每关后面都写着 ID。</Text>}
                 </Box>
                 <Box className="scheduler-field-row" style={{ flex: 1 }}>
                   <Text size="1" weight="medium">备注名称（可选）</Text>
