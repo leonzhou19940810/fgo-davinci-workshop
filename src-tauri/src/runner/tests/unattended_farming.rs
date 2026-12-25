@@ -31,6 +31,8 @@ enum Fault {
     ClippedQuote,
     /// The apple icon is not matched on the list.
     MissedIcon,
+    /// The emulator ignores the drag, so the list stays on its first page.
+    DroppedDrag,
     /// The row is found and darkened.
     Depleted,
     /// The experience page announces a new master level, which refills AP.
@@ -46,6 +48,8 @@ struct Game {
     battles: u32,
     confirmations: u32,
     quartz_taps: u32,
+    at_bottom: bool,
+    drags: u32,
     fault: Fault,
     /// How many consecutive readings the fault spoils.
     faults_left: u32,
@@ -79,7 +83,10 @@ impl TouchBackend for Pad {
                 game.battles += 1;
                 Phase::Continue
             }
-            Phase::Continue if hit(BATTLE_RESULT_CONTINUE_REPEAT) => Phase::ApList,
+            Phase::Continue if hit(BATTLE_RESULT_CONTINUE_REPEAT) => {
+                game.at_bottom = false;
+                Phase::ApList
+            }
             Phase::ApList if hit(COPPER_ROW) => Phase::ApConfirm,
             Phase::ApConfirm if hit(ap_recovery_confirm_point(ApRecoveryItem::Copper)) => {
                 game.confirmations += 1;
@@ -89,7 +96,12 @@ impl TouchBackend for Pad {
         };
         Ok(())
     }
-    fn swipe(&mut self, _: (u32, u32), _: (u32, u32), _: u32) -> Result<(), String> {
+    fn swipe(&mut self, from: (u32, u32), to: (u32, u32), _: u32) -> Result<(), String> {
+        let mut game = self.0.lock_or_recover();
+        game.drags += u32::from(game.battles == FAULT_AFTER);
+        if game.phase == Phase::ApList && !game.spoils(Fault::DroppedDrag) {
+            game.at_bottom = to.1 > from.1;
+        }
         Ok(())
     }
     fn swipe_with_settle(
@@ -160,6 +172,8 @@ fn farm_configured(
         battles: 0,
         confirmations: 0,
         quartz_taps: 0,
+        at_bottom: false,
+        drags: 0,
         fault,
         faults_left: readings,
         frozen: false,
@@ -213,7 +227,10 @@ fn farm_configured(
                 let quartz = ap_recovery_template(ApRecoveryItem::Rainbow).template_key;
                 if req["templateKey"] == quartz {
                     Ok(json!({"found":true, "x":QUARTZ_ROW.x, "y":QUARTZ_ROW.y}))
-                } else if req["templateKey"] != copper || game.spoils(Fault::MissedIcon) {
+                } else if req["templateKey"] != copper
+                    || !game.at_bottom
+                    || game.spoils(Fault::MissedIcon)
+                {
                     Ok(json!({"found":false}))
                 } else if game.spoils(Fault::Depleted) {
                     Ok(json!({"found":false, "apRecoveryRow":{"enabled":false,
@@ -357,6 +374,29 @@ fn apple_icon_missed_for_up_to_two_readings_recovers() {
     for readings in 1..=2 {
         farm(Fault::MissedIcon, readings).assert_all_runs_finished();
     }
+}
+
+#[test]
+fn a_dropped_drag_to_the_copper_apples_is_repeated() {
+    for drags in 1..=2 {
+        farm(Fault::DroppedDrag, drags).assert_all_runs_finished();
+    }
+    let outcome = farm(Fault::DroppedDrag, u32::MAX);
+    outcome.assert_stopped_without_spending();
+    assert!(
+        matches!(outcome.state(), RunnerState::Error { message } if message.contains("库存状态"))
+    );
+}
+
+#[test]
+fn both_copper_apples_share_the_repeated_drags() {
+    let outcome = farm_with(
+        vec![ApRecoveryItem::Bronze, ApRecoveryItem::Copper],
+        Fault::DroppedDrag,
+        u32::MAX,
+    );
+    outcome.assert_stopped_without_spending();
+    assert_eq!(outcome.game.lock_or_recover().drags, 3);
 }
 
 #[test]

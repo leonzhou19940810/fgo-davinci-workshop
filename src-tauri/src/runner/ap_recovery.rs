@@ -12,6 +12,8 @@ const CONFIRM_RETRIES: u8 = 2;
 /// Five readings in total. Nothing has been tapped while a quote is unread.
 const QUOTE_REREADS: u8 = 4;
 const ROW_READS: u8 = 3;
+/// Shared by both copper apples while one list is open.
+const BOTTOM_PAGE_RETRIES: u8 = 2;
 const UNVERIFIED_STOCK: &str = "未能识别已配置苹果的库存状态，已暂停核对";
 const CONFIRM_RETRY_SETTLE: Duration = Duration::from_millis(400);
 const MAX_AP_RECHECKS: u8 = 6;
@@ -503,6 +505,23 @@ impl Runner {
         }
     }
 
+    /// False means the list is gone and the main loop has to look again.
+    fn drag_ap_recovery_list(
+        &mut self,
+        (from, to): (Point, Point),
+    ) -> AutomationResult<bool> {
+        let drag = Gesture::Swipe(from, to, 350, None);
+        if let Err(err) = self.try_gesture(drag, Intent::Recovery(None)) {
+            if err == click_firewall::STALE_RECOVERY_LIST {
+                self.emit("APRecovery", &err);
+                return Ok(false);
+            }
+            return Err(err.into());
+        }
+        self.clock.sleep(AP_RECOVERY_SCROLL_SETTLE);
+        Ok(true)
+    }
+
     // None means every configured row was checked and disabled. A missing
     // icon or an unclassified row is a recognition error, never empty stock.
     fn recover_from_visible_list(&mut self) -> AutomationResult<Option<ApRecoveryUseOutcome>> {
@@ -511,6 +530,7 @@ impl Runner {
             self.config.ap_recovery_order,
         );
         let mut unverified = false;
+        let mut drags_left = BOTTOM_PAGE_RETRIES;
         for (item, swipe) in plan {
             // Quartz is the last resort after apples run out, not after a misread.
             if unverified && item.item == ApRecoveryItem::Rainbow {
@@ -519,7 +539,7 @@ impl Runner {
             if self.finish_if_no_repeat_due() {
                 return Ok(Some(ApRecoveryUseOutcome::Failed));
             }
-            if let Some((from, to)) = swipe {
+            if let Some(drag) = swipe {
                 self.emit(
                     "APRecovery",
                     match item.page {
@@ -527,18 +547,33 @@ impl Runner {
                         ApRecoveryPage::Top => "返回上页查找回复道具",
                     },
                 );
-                if let Err(err) =
-                    self.try_gesture(Gesture::Swipe(from, to, 350, None), Intent::Recovery(None))
-                {
-                    if err == click_firewall::STALE_RECOVERY_LIST {
-                        self.emit("APRecovery", &err);
-                        return Ok(Some(ApRecoveryUseOutcome::Failed));
-                    }
-                    return Err(err.into());
+                if !self.drag_ap_recovery_list(drag)? {
+                    return Ok(Some(ApRecoveryUseOutcome::Failed));
                 }
-                self.clock.sleep(AP_RECOVERY_SCROLL_SETTLE);
             }
-            match self.read_ap_recovery_row(item)? {
+            let mut row = self.read_ap_recovery_row(item)?;
+            // A busy emulator can drop the drag, leaving the list on the first
+            // page where neither copper apple exists. Dragging a list that did
+            // reach the bottom moves nothing, so repeating it is safe.
+            while row == ApRecoveryRow::Unverified
+                && item.page == ApRecoveryPage::Bottom
+                && drags_left > 0
+            {
+                drags_left -= 1;
+                if self.finish_if_no_repeat_due() {
+                    return Ok(Some(ApRecoveryUseOutcome::Failed));
+                }
+                self.emit(
+                    "APRecovery",
+                    &format!("下页没有看到{}，重新滚动到底部", item.label),
+                );
+                let drag = (AP_RECOVERY_SCROLL_FROM, AP_RECOVERY_SCROLL_TO);
+                if !self.drag_ap_recovery_list(drag)? {
+                    return Ok(Some(ApRecoveryUseOutcome::Failed));
+                }
+                row = self.read_ap_recovery_row(item)?;
+            }
+            match row {
                 ApRecoveryRow::Enabled(point) => {
                     if self.finish_if_no_repeat_due() {
                         return Ok(Some(ApRecoveryUseOutcome::Failed));

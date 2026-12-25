@@ -27,36 +27,40 @@ pub(super) fn raid_preflight(view: &View, quest: &ActivityQuest) -> Result<RaidL
 /// unknown, so repeating it could spend AP on the wrong one.
 const RAID_START_IN_BATTLE: &str = "游戏还在战斗中，请先打完这场，再点开始";
 
+/// Which evidence failed, without repeating the full game screen. It is shown
+/// with the error too, since most reports quote the error and carry no log.
+pub(super) fn raid_failure_reason(quest: &ActivityQuest, view: &View) -> String {
+    raid_obscured_reason(&view.rows).unwrap_or_else(|| {
+        let target = view
+            .rows
+            .iter()
+            .find(|r| r.region.x >= 0.47 && canonical(&r.text) == canonical(&quest.title));
+        let Some(t) = target else {
+            return "target_missing".into();
+        };
+        let costs: Vec<_> = view
+            .rows
+            .iter()
+            .filter(|r| {
+                (0.47..0.94).contains(&r.region.x)
+                    && r.region.y > t.region.y
+                    && r.region.y < t.region.y + 0.18
+                    && canonical(&r.text).starts_with("AP")
+            })
+            .map(|r| format!("{:.3}", r.ocr_confidence))
+            .collect();
+        format!(
+            "list({:?},title_conf={:.3},ap_conf=[{}])",
+            raid_list(&view.rows, &quest.title, quest.ap),
+            t.ocr_confidence,
+            costs.join(",")
+        )
+    })
+}
+
 fn log_activity_error(app: &crate::ProfileApp, quest: &ActivityQuest, view: &View, err: &str) {
     let raid_reason = if quest.kind == "raid" {
-        // Record which evidence failed, without logging the full game screen.
-        let reason = raid_obscured_reason(&view.rows).unwrap_or_else(|| {
-            let target = view
-                .rows
-                .iter()
-                .find(|r| r.region.x >= 0.47 && canonical(&r.text) == canonical(&quest.title));
-            let Some(t) = target else {
-                return "target_missing".into();
-            };
-            let costs: Vec<_> = view
-                .rows
-                .iter()
-                .filter(|r| {
-                    (0.47..0.94).contains(&r.region.x)
-                        && r.region.y > t.region.y
-                        && r.region.y < t.region.y + 0.18
-                        && canonical(&r.text).starts_with("AP")
-                })
-                .map(|r| format!("{:.3}", r.ocr_confidence))
-                .collect();
-            format!(
-                "list({:?},title_conf={:.3},ap_conf=[{}])",
-                raid_list(&view.rows, &quest.title, quest.ap),
-                t.ocr_confidence,
-                costs.join(",")
-            )
-        });
-        format!(" raid_reason={reason}")
+        format!(" raid_reason={}", raid_failure_reason(quest, view))
     } else {
         String::new()
     };
@@ -117,7 +121,7 @@ fn raid_list_open(
     cancel: &OperationCancellation,
     ap_policy: RaidApPolicy,
 ) -> Result<bool, String> {
-    let unverified = "无法核实柱子战列表或弹窗，请检查当前画面";
+    let mut unverified = String::from("无法核实柱子战列表或弹窗，请检查当前画面");
     let mut need_fresh = false;
     let mut ap_close_taps = 0;
     let mut retries_left = 7;
@@ -174,13 +178,14 @@ fn raid_list_open(
             RaidList::Defeated => return Err(RAID_DEPLETED.into()),
         }
         if retries_left == 0 {
-            log_activity_error(app, quest, &view, unverified);
+            log_activity_error(app, quest, &view, &unverified);
             if in_battle(&view.rows) {
                 return Err(RAID_START_IN_BATTLE.into());
             }
+            unverified += &format!("（诊断：{}）", raid_failure_reason(quest, &view));
         }
     }
-    Err(unverified.into())
+    Err(unverified)
 }
 
 pub(super) async fn locate_raid(

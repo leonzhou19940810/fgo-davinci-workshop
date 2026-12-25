@@ -547,30 +547,25 @@ fn in_weekly_badge(b: NormRect) -> bool {
     b.x >= 0.368 && b.x + b.w <= 0.472 && b.y >= 0.752 && b.y + b.h <= 0.865
 }
 
+/// Map plaques, chapter names and enemy counters drift through the place where a
+/// dialog keeps its buttons, and every event adds new ones. Only a label that
+/// reads like a command counts as a button there. The dialog's own title, body
+/// and ordinary buttons are judged separately, wherever they appear.
 fn raid_unknown_button(row: &OcrFragment) -> bool {
-    static WEEKLY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            // PP-OCRv6 can merge the two stacked lines of the blue 周常任务 HUD
-            // pill (e.g. 完常任务7I7, 完常任77, 完常任7IT7, 完里常任务77) and
-            // read the thin yellow slash in 2/7 as 1, I, l, T or |.
-            r"^(?:(?:周|完里?|同)?(?:常任务?|任务)(?:完成)?[0-9/lIT|]*|",
-            r"完成[0-9/lIT|]{1,6}|已?全部完成|",
-            r"剩余[0-9]+(?:日|天|小时|时|分))$"
-        ))
-        .unwrap()
-    });
-    static PLAQUE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^(?i)Lostbelt-?(?:No\.?[1-7]|NO_?No\.?)$").unwrap());
+    const COMMANDS: [&str; 28] = [
+        "使用", "前往", "执行", "购买", "兑换", "领取", "接受", "接收", "开始", "继续", "跳过",
+        "更新", "下载", "删除", "出售", "同意", "拒绝", "放弃", "返回", "查看", "确认", "确定",
+        "取消", "关闭", "重试", "决定", "按钮", "知道了",
+    ];
     let b = row.region;
     let center = b.x + b.w / 2.;
     let button = (0.32..0.58).contains(&center) && (0.65..0.84).contains(&b.y) && b.x < 0.47;
-    // A panned plaque can overlap the badge. Neither exception authorizes a tap.
     let badge = (0.36..0.47).contains(&b.x) && (0.72..=0.86).contains(&b.y);
     if !button && !badge {
         return false;
     }
     let text = raid_compact_text(&row.text);
-    !(PLAQUE.is_match(&text) || badge && WEEKLY.is_match(&text))
+    text.chars().count() <= 8 && COMMANDS.iter().any(|word| text.contains(word))
 }
 
 pub(crate) fn raid_obscured(rows: &[OcrFragment]) -> bool {

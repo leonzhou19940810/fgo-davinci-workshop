@@ -14,9 +14,6 @@ pub(crate) fn auto_eligible(
     if !policy.enabled || policy.whitelist_servant_ids.is_empty() {
         return Err("未开启自动梦火或未逐个授权从者".into());
     }
-    if servant_id == 1 {
-        return Err("禁止为玛修自动使用梦火".into());
-    }
     if servant_id == 0 || !policy.whitelist_servant_ids.contains(&servant_id) {
         return Err("当前从者不在自动梦火白名单中".into());
     }

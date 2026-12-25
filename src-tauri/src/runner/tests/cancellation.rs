@@ -82,7 +82,21 @@ impl ObservationPort for TestDevice {
                 probe();
             }
             return Ok(OcrRegionResult {
-                fragments: if area.w == 1. { rows.clone() } else { vec![] },
+                fragments: if area.w == 1. {
+                    rows.clone()
+                } else if rows.iter().any(|r| r.text == "请点击游戏界面") {
+                    // The reward card needs its parts read separately.
+                    rows.iter()
+                        .filter(|r| {
+                            let (x, y) = (r.region.x + r.region.w / 2., r.region.y + r.region.h / 2.);
+                            (area.x..area.x + area.w).contains(&x)
+                                && (area.y..area.y + area.h).contains(&y)
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    vec![]
+                },
                 full_text: String::new(),
             });
         }
@@ -1024,6 +1038,87 @@ fn a_continued_raid_may_start_from_the_refill_dialog_only_with_chosen_items() {
             // Answering the dialog does not lift the requirement by itself.
             assert!(!runner.maintenance_accept_resume_screen(BattleResultLoot));
         }
+    }
+}
+
+/// The frame saved when a run stopped on 2026-12-25 02:22, after bond 10.
+fn bond_reward_rows() -> Vec<crate::screen::OcrFragment> {
+    [
+        ("胡姆巴巴之花", 0.419, 0.750, 0.173, 0.085),
+        ("+1009YC+100", 0.370, 0.846, 0.252, 0.082),
+        ("概念礼装", 0.463, 0.832, 0.076, 0.036),
+        ("请点击游戏界面", 0.391, 0.925, 0.217, 0.064),
+    ]
+    .map(|(text, x, y, w, h)| crate::screen::OcrFragment {
+        text: text.into(),
+        region: NormRect { x, y, w, h },
+        ocr_confidence: 0.99,
+    })
+    .into()
+}
+
+#[test]
+fn a_bond_reward_card_before_the_raid_map_is_tapped_away() {
+    let skip = crate::runner::BATTLE_RESULT_POPUP_SKIP.to_physical(1920, 1080);
+    let (mut runner, _, taps) = raid_runner(vec![], bond_reward_rows(), 3);
+    let mut state = RaidReturn::default();
+    // Before a settled battle the same words never permit a tap.
+    let _ = runner.poll_raid_return(&mut state, Screen::Unknown).unwrap();
+    assert!(taps.lock_or_recover().is_empty());
+
+    runner
+        .observe_regular_reentry(Screen::BattleResultBond)
+        .unwrap();
+    assert_eq!(
+        runner
+            .poll_raid_return(&mut state, Screen::Unknown)
+            .unwrap(),
+        GuardedPoll::Reobserve
+    );
+    assert_eq!(*taps.lock_or_recover(), [skip]);
+    // A tap the game ignored is repeated, never faster than the card can close.
+    let tapped = runner.clock.now();
+    let _ = runner.poll_raid_return(&mut state, Screen::Unknown).unwrap();
+    assert_eq!(*taps.lock_or_recover(), [skip, skip]);
+    assert!(runner.clock.elapsed(tapped) >= Duration::from_millis(1500));
+    // The map follows, and the original row is entered exactly once.
+    let (mut ready, _, _) = raid_runner(vec![], raid_rows("α"), 3);
+    std::mem::swap(&mut runner.io, &mut ready.io);
+    for _ in 0..2 {
+        runner
+            .poll_raid_return(&mut state, Screen::Unknown)
+            .unwrap();
+    }
+    assert_eq!(taps.lock_or_recover().len(), 3);
+    assert_eq!(runner.completed_mission_runs, 1);
+}
+
+#[test]
+fn a_reward_prompt_under_a_dangerous_dialog_is_never_tapped() {
+    for danger in ["是否使用圣晶石复活", "使用令咒续关", "行动力回复"] {
+        let mut rows = bond_reward_rows();
+        rows.push(crate::screen::OcrFragment {
+            text: danger.into(),
+            region: NormRect {
+                x: 0.35,
+                y: 0.40,
+                w: 0.30,
+                h: 0.05,
+            },
+            ocr_confidence: 0.99,
+        });
+        let (mut runner, _, taps) = raid_runner(vec![], rows, 3);
+        let mut state = RaidReturn::default();
+        runner
+            .observe_regular_reentry(Screen::BattleResultBond)
+            .unwrap();
+        assert!(
+            runner
+                .poll_raid_return(&mut state, Screen::Unknown)
+                .is_err(),
+            "{danger}"
+        );
+        assert!(taps.lock_or_recover().is_empty(), "{danger}");
     }
 }
 

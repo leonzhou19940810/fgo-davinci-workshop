@@ -577,7 +577,7 @@ fn dreamfire_precedes_rotation_only_for_authorized_servants_with_both_budgets() 
     assert_eq!(observe(&mut t, "阿拉什", 10), Dreamfire(16));
     assert_eq!(observe(&mut t, "阿拉什", 14), Dreamfire(16));
     assert_eq!(observe(&mut t, "阿拉什", 9), Rotate);
-    assert_eq!(observe(&mut t, "玛修·基列莱特", 10), Rotate);
+    assert_eq!(observe(&mut t, "玛修·基列莱特", 14), Dreamfire(1));
     assert_eq!(observe(&mut t, "斯巴达克斯", 10), Rotate);
     t.dreamfire_usage_by_servant.insert(16, 1);
     assert_eq!(observe(&mut t, "阿拉什", 10), Rotate);
@@ -586,6 +586,16 @@ fn dreamfire_precedes_rotation_only_for_authorized_servants_with_both_budgets() 
     assert_eq!(observe(&mut t, "阿拉什", 10), Rotate);
     t.config.bond_rotation = None;
     assert_eq!(observe(&mut t, "阿拉什", 10), Ordinary);
+    // Below 10 the story opens Mash's cap. At 15 she stays, without a successor.
+    t.summary.dreamfires_used = 0;
+    for level in [9, 15] {
+        assert_eq!(observe(&mut t, "玛修·基列莱特", level), Ordinary);
+        assert!(t.pending_successors.is_empty());
+    }
+    // Without her own tick she is left alone.
+    let policy = t.config.auto_dreamfire.as_mut().unwrap();
+    policy.whitelist_servant_ids.retain(|id| *id != 1);
+    assert_eq!(observe(&mut t, "玛修·基列莱特", 14), Ordinary);
 }
 
 #[test]

@@ -174,11 +174,10 @@ pub(super) fn prepare_run(
             // Bind only the originally selected owned members. A later
             // rotation must never make a stale checkbox eligible.
             policy.whitelist_servant_ids.retain(|id| {
-                *id > 1
-                    && project
-                        .slots
-                        .iter()
-                        .any(|slot| slot.kind == "servant" && slot.servant_id == Some(*id))
+                project
+                    .slots
+                    .iter()
+                    .any(|slot| slot.kind == "servant" && slot.servant_id == Some(*id))
             });
         }
     }
@@ -1245,6 +1244,7 @@ impl MaintenanceTask {
                 .filter_map(|s| s.servant_id)
                 .collect();
             let id = crate::commands::catalog::resolve_cn_servant_identity_name(name, &owned)?;
+            // Mash may use lanterns, but at 15 she keeps her seat.
             if level == 15 && id > 1 && policy.whitelist_servant_ids.contains(&id) {
                 // This overlay is already a completed fight. Do not start a paid
                 // return if the bound party cannot possibly hand off this seat.

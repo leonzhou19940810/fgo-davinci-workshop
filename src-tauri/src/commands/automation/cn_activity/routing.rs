@@ -49,7 +49,10 @@ impl RouteState {
                     self.pending_scroll_target_y = None;
                     self.unrecognized += 1;
                     if self.unrecognized > 10 {
-                        Err("柱子战标题、难度顺序或 AP 无法核实，请检查弹窗和目标列表".into())
+                        Err(format!(
+                            "柱子战标题、难度顺序或 AP 无法核实，请检查弹窗和目标列表（诊断：{}）",
+                            raid_failure_reason(q, v)
+                        ))
                     } else {
                         Ok(Action::Wait)
                     }

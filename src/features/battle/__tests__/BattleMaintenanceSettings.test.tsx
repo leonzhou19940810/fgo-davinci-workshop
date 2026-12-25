@@ -137,7 +137,7 @@ it.each(["light", "dark"] as const)("lets a locked slot clear legacy candidates 
   expect(saved).toHaveBeenLastCalledWith({ ...project, bondRotation: { enabled: true, slots: [] } });
 });
 
-it.each(["light", "dark"] as const)("only authorizes individually selected owned servants, excluding Mash and support (%s)", async appearance => {
+it.each(["light", "dark"] as const)("only authorizes individually selected owned servants, Mash included and support never (%s)", async appearance => {
   const user = userEvent.setup();
   const current: Project = { ...project, slots: [...project.slots,
     { id: "support", type: "support", servantId: 4 }, { id: "s6", type: "servant", servantId: 7 }] };
@@ -151,7 +151,9 @@ it.each(["light", "dark"] as const)("only authorizes individually selected owned
   await user.click(toggle);
   expect(await screen.findByText(/配额用尽再换人/)).toBeVisible();
   expect(screen.queryByText(/全选/)).toBeNull();
-  expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+  expect(screen.getAllByRole("checkbox")).toHaveLength(2);
+  const mash = screen.getByRole("checkbox", { name: /#1）/ });
+  expect(mash).not.toBeChecked();
   const own = screen.getByRole("checkbox", { name: /从者乙/ });
   expect(own).not.toBeChecked();
   expect(screen.getByLabelText("QP 最低保留（点）")).toHaveValue(50000000);
@@ -167,6 +169,8 @@ it.each(["light", "dark"] as const)("only authorizes individually selected owned
   expect(settings.autoDreamfire.whitelistServantIds).toEqual([7]);
   await user.click(own);
   await waitFor(() => expect(settings.autoDreamfire.whitelistServantIds).toEqual([]));
+  await user.click(mash);
+  await waitFor(() => expect(settings.autoDreamfire.whitelistServantIds).toEqual([1]));
 });
 
 it("selects nine and renders the backend's merged list capped at five", async () => {

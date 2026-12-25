@@ -511,15 +511,16 @@ fn auto_requires_explicit_nonempty_whitelist_and_enabled_policy() {
 }
 
 #[test]
-fn auto_forbids_mash_even_when_injected_in_whitelist() {
+fn auto_opens_mash_only_when_she_is_ticked_herself() {
     let (mut s, game) = auto_fixture();
-    s.auto_policy
-        .as_mut()
-        .unwrap()
-        .whitelist_servant_ids
-        .push(1);
     s.servant_id = Some(1);
-    assert!(rejected(s, game).contains("玛修"));
+    assert!(rejected(s, game).contains("白名单"));
+
+    let (mut s, mut game) = auto_fixture();
+    s.servant_id = Some(1);
+    s.auto_policy.as_mut().unwrap().whitelist_servant_ids = vec![1];
+    transaction::auto_apply(&mut s, &mut game, &mut |_| Ok(())).unwrap();
+    assert_eq!(game.confirmations, 1);
 }
 
 #[test]

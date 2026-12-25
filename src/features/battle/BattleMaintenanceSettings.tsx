@@ -89,7 +89,7 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onComma
     });
   }
   const owned = settings?.rotationOptions.slots.filter(slot =>
-    slot.servantId != null && slot.servantId > 1 &&
+    slot.servantId != null &&
     project.slots.some(s => s.id === slot.slotId && s.type === "servant" && s.servantId === slot.servantId)
   ) ?? [];
   function updatePolicy(change: Partial<AutoDreamfireSettings>) {
@@ -244,7 +244,7 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onComma
               onClick={() => updatePolicy({ replacements: replacements.filter(n => n !== id) })}><Cross2Icon /></Button>
           </Flex>)}
           {!owned.some(slot => policy.whitelistServantIds.includes(slot.servantId!)) &&
-            <Text size="1" color="gray">尚未勾选从者，不会自动使用梦火。玛修与助战不可选。</Text>}
+            <Text size="1" color="gray">尚未勾选从者，不会自动使用梦火。助战不可选。</Text>}
           <Flex gap="3" wrap="wrap">
             {quota("maxPerServant", "单从者上限（1～5）", 1, 5)}
             {quota("maxPerTask", "本任务上限（1～10）", 1, 10)}

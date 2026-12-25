@@ -72,8 +72,8 @@ fn execute_locked(
             }
             let resolved =
                 crate::commands::catalog::resolve_cn_servant_identity_name(&state.servant, &owned)?;
-            if Some(resolved) != state.servant_id || resolved <= 1 {
-                return Err("梦火从者与原队伍授权编号不一致，禁止为玛修使用梦火".into());
+            if Some(resolved) != state.servant_id {
+                return Err("梦火从者与原队伍授权编号不一致".into());
             }
             owned = vec![resolved];
         }

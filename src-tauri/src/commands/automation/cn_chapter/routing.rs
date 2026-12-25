@@ -335,9 +335,24 @@ impl ChapterRoute {
         if !view.menu {
             self.missing_menu += 1;
             if self.missing_menu >= 8 {
-                return Err(NavError::Uncertain(
-                    "未能读取章节菜单，请查看模拟器后重新定位".into(),
-                ));
+                // The title screen, a battle or an unfinished login all end up
+                // here. Say what was visible, or the report explains nothing.
+                let seen: Vec<_> = view
+                    .header
+                    .iter()
+                    .chain(&view.buttons)
+                    .map(|r| r.text.trim())
+                    .filter(|text| !text.is_empty())
+                    .take(3)
+                    .collect();
+                let seen = if seen.is_empty() {
+                    "没有读到菜单文字".into()
+                } else {
+                    format!("只读到「{}」", seen.join("、"))
+                };
+                return Err(NavError::Uncertain(format!(
+                    "未能读取章节菜单（{seen}）。请先在游戏里回到终端，或打开目标地图，再重新开始"
+                )));
             }
             return Ok(RouteAction::Wait);
         }

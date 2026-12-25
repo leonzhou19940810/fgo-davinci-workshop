@@ -297,6 +297,7 @@ use crate::commands::automation::cn_activity::{
 /// map animations of its own. On 2026-12-24 the list needed 17 seconds to show.
 /// Nothing is tapped meanwhile, so a long wait costs only time.
 const RAID_RETURN_TIMEOUT: Duration = Duration::from_secs(60);
+const RAID_REWARD_SETTLE: Duration = Duration::from_millis(1500);
 
 /// One settlement owns the map until a single verified row tap reaches support/AP.
 /// This is separate from Continue's own latch, which must retain its existing semantics.
@@ -560,6 +561,9 @@ impl Runner {
             .unwrap_or(RaidList::Unreadable);
         if reading == RaidList::Unreadable {
             state.stable = None;
+            if !state.accounted {
+                self.continue_past_raid_reward()?;
+            }
             return Ok(GuardedPoll::Reobserve);
         }
         if reading == RaidList::NeedsTierEvidence {
@@ -635,6 +639,35 @@ impl Runner {
             _ => unreachable!(),
         }
         Ok(GuardedPoll::Reobserve)
+    }
+
+    /// Reaching bond 10 shows the new Craft Essence between the results and the
+    /// map, and it stays until tapped. On 2026-12-25 a run waited there until it
+    /// timed out. Only the game's own prompt, read twice, permits the tap.
+    fn continue_past_raid_reward(&mut self) -> AutomationResult<()> {
+        fn prompted(port: &mut dyn io::ObservationPort) -> io::Reading<bool> {
+            let rows = port.ocr(CN_REWARD_CONTINUE_OCR_AREA)?.fragments;
+            Ok(cn_reward_continue_ocr_point(&rows).is_some())
+        }
+        if !prompted(self.observations())
+            .recoverable()?
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        let sent = self.touch.dispatch_if(
+            self.io.port(),
+            &self.cancel,
+            Gesture::Tap(BATTLE_RESULT_POPUP_SKIP),
+            |port| Ok(prompted(port).recoverable()?.unwrap_or(false)),
+        )?;
+        if sent {
+            self.emit("BattleResult", "获得羁绊奖励，点击继续返回柱子战");
+            // Let the card leave before looking again. A lost tap is repeated
+            // only while the same prompt stays, within the return timeout.
+            self.clock.sleep(RAID_REWARD_SETTLE);
+        }
+        Ok(())
     }
 
     fn handoff_after_settlement(&mut self) -> AutomationResult<GuardedPoll> {

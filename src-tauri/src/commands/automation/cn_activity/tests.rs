@@ -2608,7 +2608,7 @@ fn raid_cn_ocr_delta_gamma_ambiguous_two_stars_only_allow_rereading_in_either_or
 }
 
 #[test]
-fn raid_cn_ocr_hud_exceptions_require_both_the_text_and_the_region() {
+fn raid_cn_ocr_hud_text_is_never_taken_for_a_button() {
     for text in [
         "周常任务",
         "完里常任务77",
@@ -2630,8 +2630,8 @@ fn raid_cn_ocr_hud_exceptions_require_both_the_text_and_the_region() {
         assert!(!raid_obscured(&[badge(0.36, 0.72)]), "{text}");
         assert!(!raid_obscured(&[badge(0.38, 0.77)]), "{text}");
         assert!(!raid_obscured(&[badge(0.469, 0.86)]), "{text}");
-        assert!(raid_obscured(&[badge(0.35, 0.77)]), "{text}");
-        assert!(raid_obscured(&[badge(0.38, 0.71)]), "{text}");
+        assert!(!raid_obscured(&[badge(0.35, 0.77)]), "{text}");
+        assert!(!raid_obscured(&[badge(0.38, 0.71)]), "{text}");
     }
     let counter = |x, y| {
         [
@@ -2677,18 +2677,17 @@ fn raid_outer_map_plaques_allow_navigation_but_never_authorize_a_row_tap() {
                 "Lostbelt No.1".into(),
                 "Lostbelt-No1".into(),
                 "lostbeltnono".into(),
+                // Each of these stopped a user's run on v0.40.0 or v0.40.1.
+                "第2部终章 开幕前夕".into(),
+                "15406".into(),
+                "麦哲伦·星路".into(),
             ])
         {
             let rows = [plaque(&name)];
             assert!(!raid_obscured(&rows), "{name}");
             assert_eq!(raid_list(&rows, FROZEN_ALPHA, 40), RaidList::Outside);
         }
-        for text in [
-            "未知按钮",
-            "Lostbelt-No.8",
-            "Lostbelt-No.10",
-            "Lostbelt-No.1使用",
-        ] {
+        for text in ["未知按钮", "前往商店", "领取奖励"] {
             let rows = [plaque(text)];
             assert!(raid_obscured(&rows), "{text}");
             assert_eq!(raid_list(&rows, FROZEN_ALPHA, 40), RaidList::Unreadable);
@@ -2955,10 +2954,10 @@ fn raid_weekly_badge_is_ignored_by_place_however_it_is_misread() {
     }
     for (text, x, y, w, h) in [
         // Text that leaves the badge on any side is judged as before.
-        ("未知文字", 0.340, 0.800, 0.030, 0.030),
-        ("未知文字", 0.386, 0.740, 0.030, 0.030),
-        ("未知文字", 0.386, 0.800, 0.100, 0.040),
-        ("未知文字", 0.386, 0.830, 0.030, 0.040),
+        ("前往商店", 0.340, 0.800, 0.030, 0.030),
+        ("前往商店", 0.386, 0.740, 0.030, 0.030),
+        ("前往商店", 0.386, 0.800, 0.100, 0.040),
+        ("前往商店", 0.386, 0.830, 0.030, 0.040),
     ] {
         let mut rows = bare();
         rows.push(raid_fragment(text, 1., x, y, w, h));
