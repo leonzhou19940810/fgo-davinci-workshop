@@ -106,6 +106,25 @@ def test_dimmed_copy_needs_explicit_limit_and_uncertain_copy_remains(monkeypatch
         return {"fragments": [{"text": t, "ocrConfidence": .99} for t in texts]}
     monkeypatch.setattr(cv, "_ocr_region", lambda *_: labels("已到达", "牵绊等级上限"))
     assert not find_faces(frame, command)["matches"]
+    hit, = cv._find_enhancement_servant_grid(frame, dict(
+        command, layout="cn_bond", checkBondEligibility=False))["matches"]
+    assert hit["found"] and hit["score"] > .90
     for text in ["", "13/13", "可以开放"]:
         monkeypatch.setattr(cv, "_ocr_region", lambda *_: labels(text))
         assert len(find_faces(frame, command)["matches"]) == 1
+
+
+@pytest.mark.parametrize("name,x,y", [("enhance_five", 118, 397), ("enhance_seven", 299, 296)])
+def test_enhancement_cards_are_matched_beside_their_stars(name, x, y):
+    # The same servant on large and small cards, 2026-12-26. Two rows of stars
+    # cover the lower face area used for the Dream Lantern list.
+    frame = np.zeros((540, 960, 3), np.uint8)
+    frame[136:536, 49:749] = cv2.imread(str(DATA / f"{name}.png"))
+    command = dict(layout="cn_bond", faceTemplatePaths=[str(DATA / "109_4.png")])
+    hit, = cv._find_enhancement_servant_grid(
+        frame, dict(command, checkBondEligibility=False))["matches"]
+    assert hit["score"] > .93
+    assert abs(hit["x"] * 960 - x) < 3 and abs(hit["y"] * 540 - y) < 3
+    assert find_faces(frame, command)["score"] < .90
+    other = dict(command, faceTemplatePaths=[str(DATA / "other_art.png")], checkBondEligibility=False)
+    assert not find_faces(frame, other)["matches"]

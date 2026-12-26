@@ -1,6 +1,7 @@
 import { captureError } from "./inventoryEnhanceTarget";
 import { InventoryEnhanceSettings } from "./InventoryEnhanceSettings";
 import { BondCapStopSetting } from "./BondCapStopSetting";
+import { resourceQuantity } from "./useAccountResourceCounts";
 import type { EmberTarget } from "../../types/emberWorkflow";
 import type { ProjectPatch, ProjectCommand, ProjectChange, OperationKeys } from "../projects/projectSaveQueue";
 import { useEffect, useState } from "react";
@@ -60,11 +61,12 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onComma
     finally { setSaving(false); onSavingChange?.(false); }
   }
   const inventory = project.inventoryEnhance ?? settings?.inventoryEnhance;
-  async function captureTarget() {
+  async function captureTarget(pick?: () => Promise<EmberTarget | null>) {
     if (blocked || !inventory || inventory.targets.length >= 5) return;
     setSaving(true); onSavingChange?.(true); setError(""); setNotice("");
     try {
-      const target = await invoke<EmberTarget>("capture_cn_ember_target");
+      const target = await (pick ? pick() : invoke<EmberTarget>("capture_cn_ember_target"));
+      if (!target) return;
       const error = captureError(inventory.targets, target);
       if (error) throw new Error(error);
       await onUpdate(project.id, "inventoryEnhance:targets", latest => {
@@ -73,7 +75,7 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onComma
         return { inventoryEnhance: { ...current, targets: [...current.targets, target] } };
       });
       setSettings(await invoke<Settings>("get_battle_maintenance_settings", { projectId: project.id }));
-    } catch (e) { setError(String(e)); }
+    }
     finally { setSaving(false); onSavingChange?.(false); }
   }
   const policy = settings?.autoDreamfire;
@@ -214,7 +216,7 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onComma
         </Flex></Text>
         <Text as="p" size="1" color="gray" mt="2" mb="0">仅限逐个勾选的自有从者。每次消耗 1 个梦火和游戏显示的 QP，双读不一致或低于保留量时暂停。</Text>
         {policy.enabled && <Flex direction="column" gap="3" mt="3">
-          <Text size="2">现在的规则：每位从者最多喂 {policy.maxPerServant} 次，整个任务最多 {policy.maxPerTask} 次，喂完至少留 {policy.minLanternsReserve.toLocaleString()} 个梦火和 {policy.minQpReserve.toLocaleString()} QP。</Text>
+          <Text size="2">现在的规则：每位从者最多喂 {policy.maxPerServant} 次，整个任务最多 {policy.maxPerTask} 次，喂完至少留 {resourceQuantity(policy.minLanternsReserve)} 个梦火和 {resourceQuantity(policy.minQpReserve)} QP。</Text>
           <Text size="1" color="amber">勾选的从者如果也设了换人候补，会先喂梦火，达到下方的单从者上限或本任务上限后再换人。</Text>
           <Flex gap="3" wrap="wrap">
             {owned.map(slot => {
@@ -258,7 +260,7 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onComma
         </Flex>}
       </Box>}
       {inventory && <InventoryEnhanceSettings policy={inventory} disabled={blocked} onError={setError}
-        onCapture={() => void captureTarget()}
+        onCapture={captureTarget}
         onChange={(key, edit) => void save("inventoryEnhance:" + key, latest => {
           const current = latest.inventoryEnhance ?? inventory;
           return { inventoryEnhance: { ...current, ...edit(current) } };

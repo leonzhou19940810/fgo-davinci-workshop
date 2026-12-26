@@ -8,96 +8,15 @@ use super::{
 };
 use crate::commands::automation::cn_battle_maintenance as maintenance;
 use crate::commands::automation::cn_enhancement_entry::{
-    bond_selector_text, card_size_tiles, list_page_signature, open_cn_bond_limit_linked, with_cn_menu_linked,
-    BondPage,
+    bond_selector_text, card_size_tiles, list_page_signature, open_cn_bond_limit_linked,
+    scan::{at_rest, settled_page, swipe_page, use_large_cards, BondScan, CARD_SIZE_BUTTON},
+    with_cn_menu_linked,
 };
 use crate::commands::automation::{cn_activity, cn_chapter, cn_daily, cn_ember_workflow, cn_nav};
 use crate::runner::RunConfig;
 use crate::screen::{Point, Screen, SidecarClient};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-
-/// Goes to the top of the list, then down to its end. The servant is taken as
-/// soon as a page shows them, on either way: bond and cap belong to the servant,
-/// so copies are interchangeable, and the preview still proves who was chosen.
-#[derive(Default)]
-struct BondScan {
-    going_down: bool,
-    previous: Option<BondPage>,
-    stationary: u8,
-    seen_thumb: bool,
-}
-
-impl BondScan {
-    /// True once the end was reached after starting from the top. A missed swipe
-    /// in the middle of a long list is not an end. Without a rail (short list),
-    /// the list has to stand still twice.
-    fn arrive(&mut self, page: BondPage) -> Result<bool, String> {
-        self.seen_thumb |= page.has_thumb();
-        let Some(prior) = self.previous.replace(page) else {
-            return Ok(false);
-        };
-        let current = self.previous.as_ref().unwrap();
-        if prior.moved(current, self.going_down) {
-            self.stationary = 0;
-            return Ok(false);
-        }
-        self.stationary += 1;
-        if !current.at_edge(self.going_down) {
-            if self.stationary < 2 {
-                return Ok(false);
-            }
-            if self.seen_thumb {
-                return Err("梦火列表未到边界且滑动未生效，请核对画面后重试".into());
-            }
-        }
-        self.stationary = 0;
-        Ok(std::mem::replace(&mut self.going_down, true))
-    }
-}
-
-/// The button at the lower left cycles through three card sizes and returns the
-/// list to its top. Large cards are read most reliably. An unreadable button or
-/// one that does not react is no reason to stop, since any size can be searched.
-const CARD_SIZE_BUTTON: Point = Point::new(44. / 1920., 1014. / 1080.);
-
-fn at_rest(first: Point, now: Point) -> bool {
-    (first.x - now.x).abs() <= 0.004 && (first.y - now.y).abs() <= 0.004
-}
-
-fn use_large_cards<C>(
-    game: &mut C,
-    mut tiles: impl FnMut(&mut C) -> Result<Option<usize>, String>,
-    mut press: impl FnMut(&mut C) -> Result<(), String>,
-) -> Result<(), String> {
-    for _ in 0..3 {
-        // The search that follows takes its own frame and reports a lost page,
-        // so a failed tap only means that the size stays as it is.
-        if !matches!(tiles(game)?, Some(3 | 4)) || press(game).is_err() {
-            break;
-        }
-    }
-    Ok(())
-}
-
-/// Pulled past either end, the list springs back for about 0.6 seconds. A page
-/// read meanwhile makes the next one appear to move against the swipe.
-fn settled_page(
-    mut read: impl FnMut() -> Result<BondPage, String>,
-    mut wait: impl FnMut(),
-) -> Result<BondPage, String> {
-    let mut page = read()?;
-    for _ in 0..12 {
-        wait();
-        let next = read()?;
-        let settled = page.same_position(&next);
-        page = next;
-        if settled {
-            break;
-        }
-    }
-    Ok(page)
-}
 
 /// A tap the emulator dropped would strand the way back on the success page, so
 /// it is repeated while the same verified result is still showing.
@@ -197,6 +116,7 @@ impl BondGame for NativeBondGame {
                     use_large_cards(
                         cv,
                         |cv| {
+                            refresh(cv, frame, device, cancel)?;
                             if !list_open(cv)? {
                                 return Err("梦火从者列表已变化，请重新读取预览".into());
                             }
@@ -207,6 +127,7 @@ impl BondGame for NativeBondGame {
                             let wait = Duration::from_millis(900);
                             cn_nav::refresh_after_input(cv, device, frame, cancel, wait)
                         },
+                        || cancel.wait(Duration::from_millis(200)),
                     )?;
                     cancel.check()?;
                     let mut scan = BondScan::default();
@@ -245,28 +166,7 @@ impl BondGame for NativeBondGame {
                         if scan.arrive(page)? {
                             break;
                         }
-                        let (w, h) = cn_nav::input_size_for_frame(device, frame)?;
-                        cancel.check()?;
-                        // 227 px on a 540 px viewport leaves 173 px overlap.
-                        // Hold before lift to avoid inertial flings, then get a
-                        // fresh frame. No second 450 ms sleep or blind scroll.
-                        let top = Point::new(0.45, 0.36).to_physical(w, h);
-                        let bottom = Point::new(0.45, 0.78).to_physical(w, h);
-                        let (from, to) = if scan.going_down {
-                            (bottom, top)
-                        } else {
-                            (top, bottom)
-                        };
-                        crate::touch::swipe_settled_with_cv(
-                            device,
-                            cv,
-                            (w, h),
-                            from,
-                            to,
-                            300,
-                            240,
-                        )?;
-                        cancel.wait(Duration::from_millis(160));
+                        swipe_page(cv, frame, device, cancel, scan.going_down)?;
                     }
                     if !selected {
                         return Err(format!(
@@ -629,16 +529,33 @@ mod scan_tests {
                     *game = (game.0.map(|n| if n == 4 { 2 } else { n + 1 }), game.1 + 1);
                     Ok(())
                 },
+                || {},
             )
             .unwrap();
             assert_eq!(game.1, presses, "{start:?}");
         }
         let mut stuck = 0;
-        use_large_cards(&mut stuck, |_| Ok(Some(4)), |n| Ok(*n += 1)).unwrap();
+        use_large_cards(&mut stuck, |_| Ok(Some(4)), |n| Ok(*n += 1), || {}).unwrap();
         assert_eq!(stuck, 3);
+        // On 2026-12-26 the button was not readable yet while the list faded in, so
+        // the whole list was searched in the smallest size.
+        let mut fading = (0, 0);
+        use_large_cards(
+            &mut fading,
+            |game| {
+                game.0 += 1;
+                Ok((game.0 > 3).then_some(if game.1 == 0 { 4 } else { 2 }))
+            },
+            |game| Ok(game.1 += 1),
+            || {},
+        )
+        .unwrap();
+        assert_eq!(fading.1, 1);
         // A tap that cannot be sent leaves the size alone, a lost page does not.
-        assert!(use_large_cards(&mut (), |_| Ok(Some(4)), |_| Err("触控断开".into())).is_ok());
-        assert!(use_large_cards(&mut (), |_| Err("列表已变化".into()), |_| Ok(())).is_err());
+        let refused = |_: &mut ()| Err("触控断开".into());
+        assert!(use_large_cards(&mut (), |_| Ok(Some(4)), refused, || {}).is_ok());
+        let lost = |_: &mut ()| Err("列表已变化".into());
+        assert!(use_large_cards(&mut (), lost, |_| Ok(()), || {}).is_err());
     }
 
     #[test]

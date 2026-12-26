@@ -1,5 +1,8 @@
-import { ArrowDownIcon, ArrowUpIcon, Cross2Icon } from "@radix-ui/react-icons";
-import { Box, Button, Flex, Switch, Text, TextField } from "@radix-ui/themes";
+import { useEffect, useRef, useState } from "react";
+import { ArrowDownIcon, ArrowUpIcon, Cross2Icon, MagnifyingGlassIcon } from "@radix-ui/react-icons";
+import { Box, Button, Dialog, Flex, Spinner, Switch, Text, TextField } from "@radix-ui/themes";
+import { emit, invoke } from "../../tauri";
+import type { EmberTarget, EnhancementChoices } from "../../types/emberWorkflow";
 import type { InventoryEnhanceSettings as Policy } from "../../types/project";
 
 type Limit = "maxBatches" | "maxTriggers" | "minQpReserve";
@@ -7,12 +10,113 @@ type Props = {
   policy: Policy;
   disabled: boolean;
   onChange: (key: keyof Policy, change: (current: Policy) => Partial<Policy>) => void;
-  onCapture: () => void;
+  onCapture: (pick?: () => Promise<EmberTarget | null>) => Promise<void>;
   onError: (message: string) => void;
 };
 
+function EnhancementPicker({ disabled, onCapture }: Pick<Props, "disabled" | "onCapture">) {
+  const [open, setOpen] = useState(false);
+  const [data, setData] = useState<EnhancementChoices | null>(null);
+  const [search, setSearch] = useState("");
+  const [error, setError] = useState("");
+  const [checking, setChecking] = useState(false);
+  const pending = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let live = true;
+    void invoke<EnhancementChoices>("list_cn_enhancement_choices")
+      .then(value => { if (live) setData(value); })
+      .catch(e => { if (live) setError(String(e)); });
+    return () => {
+      live = false;
+      pending.current?.abort();
+    };
+  }, [open]);
+
+  async function pick(instanceId: string) {
+    if (disabled || pending.current) return;
+    const control = new AbortController();
+    pending.current = control;
+    control.signal.addEventListener("abort", () => {
+      void emit("cancel-cn-ember-pick").catch(e => setError(String(e)));
+    }, { once: true });
+    setError("");
+    setChecking(true);
+    try {
+      await onCapture(async () => {
+        const target = await invoke<EmberTarget>("pick_cn_ember_target", { instanceId });
+        pending.current = null;
+        setChecking(false);
+        return control.signal.aborted ? null : target;
+      });
+      setOpen(false);
+    } catch (e) {
+      if (!control.signal.aborted) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      pending.current = null;
+      setChecking(false);
+    }
+  }
+
+  const choices = data?.choices.filter(card => card.name.toLowerCase().includes(search.trim().toLowerCase()));
+  return <Dialog.Root open={open} onOpenChange={next => {
+    if (next) { setData(null); setSearch(""); setError(""); }
+    else pending.current?.abort();
+    setOpen(next);
+  }}>
+    <Dialog.Trigger><Button size="2" variant="soft" disabled={disabled}>从我的从者里选</Button></Dialog.Trigger>
+    <Dialog.Content maxWidth="480px">
+      <Dialog.Title mb="1">从我的从者里选</Dialog.Title>
+      <Dialog.Description size="2" color="gray" mb="3">
+        {data?.snapshotCapturedAt != null
+          ? "上次同步 " + new Date(data.snapshotCapturedAt).toLocaleString("zh-CN")
+          : data?.reason ?? (error ? "未能读取从者列表。" : "正在读取从者列表…")}
+      </Dialog.Description>
+      {!!data?.choices.length && <>
+        <TextField.Root aria-label="搜索从者名字" placeholder="搜索从者名字" value={search} autoFocus
+          onChange={e => setSearch(e.target.value)} disabled={checking}>
+          <TextField.Slot><MagnifyingGlassIcon /></TextField.Slot>
+        </TextField.Root>
+        <Flex direction="column" gap="1" mt="3" maxHeight="45vh" overflowY="auto">
+          {choices?.map(card => <Button key={card.instanceId} variant="surface" color="gray"
+            disabled={disabled || checking} onClick={() => void pick(card.instanceId)}
+            style={{ height: "auto", padding: "var(--space-2) var(--space-3)", whiteSpace: "normal" }}>
+            <Flex direction="column" width="100%" gap="1" align="start">
+              <Flex align="baseline" justify="between" width="100%" gap="2" wrap="wrap">
+                <Text weight="medium">{card.name} · {card.className}</Text>
+                <Text>Lv.{card.level ?? "?"}</Text>
+              </Flex>
+              <Text size="1" color="gray">
+                {card.locked == null ? "锁定状态未知" : card.locked ? "已锁定" : "未锁定"} · 攻击 {card.atk ?? "—"} · 生命 {card.hp ?? "—"}
+              </Text>
+            </Flex>
+          </Button>)}
+          {!choices?.length && <Text size="2" color="gray">没有找到这名从者。</Text>}
+        </Flex>
+      </>}
+      {data && !data.choices.length && !data.reason && <Text size="2">背包里没有可选的从者。</Text>}
+      {error && <Text as="p" role="alert" color="red" size="2" mt="3">{error}</Text>}
+      <Flex mt="4" align="center" justify="between" gap="3">
+        {checking ? <Flex role="status" align="center" gap="2"><Spinner /><Text size="2">正在游戏里核对…</Text></Flex>
+          : <Text size="1" color="gray">核对时不会消耗种火或 QP。</Text>}
+        <Dialog.Close><Button variant="soft" color="gray">{checking ? "取消核对" : "关闭"}</Button></Dialog.Close>
+      </Flex>
+    </Dialog.Content>
+  </Dialog.Root>;
+}
+
 export function InventoryEnhanceSettings({ policy, disabled, onChange, onCapture, onError }: Props) {
   const { targets } = policy;
+  const [captureError, setCaptureError] = useState("");
+  const capture: Props["onCapture"] = pick => {
+    setCaptureError("");
+    return onCapture(pick);
+  };
+  async function record() {
+    try { await capture(); }
+    catch (e) { setCaptureError(e instanceof Error ? e.message : String(e)); }
+  }
   function move(index: number, to: number) {
     onChange("targets", current => {
       const ordered = [...current.targets];
@@ -50,10 +154,14 @@ export function InventoryEnhanceSettings({ policy, disabled, onChange, onCapture
     {policy.enabled && <Flex direction="column" gap="3" mt="3">
       <Flex align="center" justify="between" gap="2" wrap="wrap">
         <Text size="2" weight="medium">强化顺序（{targets.length}/5）</Text>
-        <Button size="2" variant="soft" disabled={disabled || targets.length >= 5} onClick={onCapture}>
-          记录当前强化页的从者
-        </Button>
+        <Flex gap="2" wrap="wrap">
+          <Button size="2" variant="soft" disabled={disabled || targets.length >= 5} onClick={() => void record()}>
+            记录当前强化页的从者
+          </Button>
+          <EnhancementPicker disabled={disabled || targets.length >= 5} onCapture={capture} />
+        </Flex>
       </Flex>
+      {captureError && <Text as="p" role="alert" color="red" size="2" m="0">{captureError}</Text>}
       {targets.map((target, index) => <Flex align="center" gap="2" wrap="wrap"
         key={target.servant + "-" + index}>
         <Text size="2">{index + 1}. {target.servant} · Lv.{target.current}/{target.cap}</Text>
@@ -66,7 +174,7 @@ export function InventoryEnhanceSettings({ policy, disabled, onChange, onCapture
             targets: current.targets.filter((_, i) => i !== index),
           }))}><Cross2Icon /></Button>
       </Flex>)}
-      {targets.length === 0 && <Text size="1" color="gray">请在游戏的从者强化页选择目标，清空素材栏，至少记录 1 名从者后再开始。</Text>}
+      {targets.length === 0 && <Text size="1" color="gray">请先清空游戏里的强化素材栏。至少记录 1 名从者后再开始。</Text>}
       <Text as="label" size="2"><Flex align="center" gap="2">
         <Switch checked={policy.preserveFiveStar} disabled={disabled}
           onCheckedChange={preserveFiveStar => onChange("preserveFiveStar", () => ({ preserveFiveStar }))} />

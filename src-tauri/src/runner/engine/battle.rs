@@ -551,6 +551,17 @@ impl Runner {
             }
         }
 
+        // A card screen misread while the battle was loading started the clock of
+        // the speed check. A long skill chain then used it up before the cards were
+        // opened. Once per turn, so a stuck card screen still runs out of time.
+        let turn = (
+            self.battle.current_scene_index,
+            self.battle.current_turn_index,
+        );
+        if self.battle.actionable_turn.replace(turn) != Some(turn) {
+            self.battle.speed_check = None;
+        }
+
         if self.advanced_mode && tick.needs_exec {
             self.battle.scene_config_used = false;
             let scene_str = match screen_scene {

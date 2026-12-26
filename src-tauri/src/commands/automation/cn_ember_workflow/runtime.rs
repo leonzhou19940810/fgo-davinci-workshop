@@ -36,6 +36,13 @@ pub(super) struct DeviceContinuation {
     pub(super) app: crate::ProfileApp,
     pub(super) id: String,
 }
+impl DeviceContinuation {
+    fn stop(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        let store = self.app.state::<EmberWorkflowStore>();
+        let control = store.0.lock_or_recover();
+        control.cancel.clone()
+    }
+}
 impl Continuation for DeviceContinuation {
     fn snapshot(&self) -> Result<EmberWorkflow, String> {
         check(&self.app, &self.id)
@@ -61,7 +68,7 @@ impl Continuation for DeviceContinuation {
     async fn restore(&mut self, target: EmberTarget) -> Result<(), String> {
         tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
         self.snapshot()?;
-        restore_cn_ember_target(self.app.clone(), target)
+        restore_cn_ember_target(self.app.clone(), target, self.stop())
             .await
             .map(|_| ())
     }
@@ -69,7 +76,7 @@ impl Continuation for DeviceContinuation {
         prepare_cn_ember_batch_limited(self.app.clone(), goal, max_cards).await
     }
     async fn readback(&mut self, target: EmberTarget, goal: u32) -> Result<EmberTarget, String> {
-        read_cn_ember_after_batch(self.app.clone(), target, goal).await
+        read_cn_ember_after_batch(self.app.clone(), target, goal, self.stop()).await
     }
     async fn refill(&mut self, workflow: EmberWorkflow) -> Result<FarmOutcome, String> {
         self.snapshot()?;

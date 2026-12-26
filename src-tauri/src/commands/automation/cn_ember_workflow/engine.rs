@@ -89,7 +89,7 @@ pub(in crate::commands::automation) fn verified_readback(
 }
 
 fn validate_readback(previous: &EmberTarget, next: &EmberTarget) -> Result<(), String> {
-    if previous.servant != next.servant
+    if !crate::commands::automation::same_name(&previous.servant, &next.servant)
         || previous.serial != next.serial
         || previous.cap != next.cap
         || next.current < previous.current

@@ -1,6 +1,6 @@
 //! Prepare a batch using the game's own EXP preview. Spending is a separate command.
 use super::*;
-use crate::screen::{EmberCardView, NormRect};
+use crate::screen::{EmberCardView, NormRect, OcrFragment};
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,9 +78,10 @@ impl<'a> Menu<'a> {
     }
 
     pub(super) fn tap(&self, p: Point) -> Result<(), String> {
+        // A page is drawn a moment before it takes input.
+        self.cancel.wait(Duration::from_millis(200));
         self.cancel.check()?;
-        let (x, y) = p.to_physical(self.size.0, self.size.1);
-        self.device.tap(x, y)
+        crate::touch::tap_humanized_with_cv(self.device, self.cv, self.size, p)
     }
 
     pub(super) fn tap_element(&mut self, key: &str) -> Result<(), String> {
@@ -90,12 +91,56 @@ impl<'a> Menu<'a> {
         self.tap(p)
     }
 
+    /// Taps a button that leads to another page, again if the tap was lost.
+    pub(super) fn follow(&mut self, button: &str, page: &str) -> Result<(), String> {
+        press_until(
+            self,
+            |m| m.tap_element(button),
+            |m| m.wait(page, 2).is_ok(),
+            |m| {
+                // Judge by a new frame: a failed capture also ends the wait.
+                m.refresh()?;
+                Ok(m.find(button)?.is_some())
+            },
+        )?;
+        self.wait(page, 6).map(|_| ())
+    }
+
+    /// With 自动配置 switched on, the game itself fills the slots whenever a servant is
+    /// chosen or strengthened. Call this only right after that. Nothing is spent.
+    pub(super) fn clear_autofill(&mut self, stopped: impl Fn() -> bool) -> Result<(), String> {
+        for _ in 0..8 {
+            match self.cards("tray")?.empty {
+                Some(20) => return Ok(()),
+                _ if stopped() => return Ok(()),
+                Some(_) if self.find("targetSelected")?.is_some() => self.tap(CLEAR_MATERIALS)?,
+                _ => {}
+            }
+            self.cancel.wait(Duration::from_millis(500));
+            self.refresh()?;
+        }
+        Err("游戏自动填入的素材未能清除，请在强化页点「清除」后重试".into())
+    }
+
     pub(super) fn text(&mut self, region: NormRect) -> Result<String, String> {
         let result = self.cv.ocr_region(Some(self.frame), region)?;
         match result.fragments.as_slice() {
             [f] if f.ocr_confidence >= 0.90 => Ok(f.text.trim().to_owned()),
             _ => Err("游戏文字未能辨认，请核对画面后重试".into()),
         }
+    }
+
+    /// The name beside the material grid. A class suffix, as in `卫宫〔Assassin〕`,
+    /// is often read as a fragment of its own. The wider area reads some names better,
+    /// as 列奥尼达一世 on 2026-12-26, but also takes in more of the page.
+    pub(super) fn servant_name(&mut self) -> Result<String, String> {
+        for area in [rect(816, 204, 945, 239), rect(807, 195, 959, 248)] {
+            let rows = self.cv.ocr_region(Some(self.frame), area)?;
+            if let Some(name) = one_line(area, rows.fragments) {
+                return Ok(name);
+            }
+        }
+        Err("未能读出素材页右侧的从者名字，请核对画面后重试".into())
     }
 
     pub(super) fn number(&mut self, region: NormRect) -> Result<u64, String> {
@@ -137,6 +182,48 @@ impl<'a> Menu<'a> {
     pub(super) fn cards(&mut self, area: &str) -> Result<EmberCardView, String> {
         Ok(self.cv.find_ember_materials(self.frame, area)?)
     }
+}
+
+const CLEAR_MATERIALS: Point = Point::new(1843. / 1920., 250. / 1080.);
+
+/// Repeats a press only while its button is still showing, at most three times.
+fn press_until<C>(
+    game: &mut C,
+    mut press: impl FnMut(&mut C) -> Result<(), String>,
+    mut arrived: impl FnMut(&mut C) -> bool,
+    mut still_there: impl FnMut(&mut C) -> Result<bool, String>,
+) -> Result<(), String> {
+    for _ in 0..3 {
+        press(game)?;
+        if arrived(game) || !still_there(game)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The dot in a name like `巴沙洛缪·罗伯茨` is not read every time.
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
+    let letters = |name: &str| -> String {
+        name.chars().filter(|c| !matches!(c, '·' | '・' | '•' | '.' | ' ')).collect()
+    };
+    letters(a) == letters(b)
+}
+
+/// Joins the fragments on the area's middle line from left to right. None if one
+/// is uncertain or two overlap, as then they are not parts of a single line.
+fn one_line(area: NormRect, mut parts: Vec<OcrFragment>) -> Option<String> {
+    let middle = area.y + area.h / 2.;
+    parts.retain(|f| (f.region.y + f.region.h / 2. - middle).abs() < 0.016);
+    parts.sort_by(|a, b| a.region.x.total_cmp(&b.region.x));
+    let apart = |w: &[OcrFragment]| {
+        let (a, b) = (w[0].region, w[1].region);
+        b.x + b.w / 2. > a.x + a.w && a.x + a.w / 2. < b.x
+    };
+    let sure = parts.iter().all(|f| f.ocr_confidence >= 0.90);
+    (sure && parts.windows(2).all(apart))
+        .then(|| parts.iter().map(|f| f.text.trim()).collect::<String>().replace('奧', "奥"))
+        .filter(|name| !name.is_empty())
 }
 
 pub(super) fn rect(x: u32, y: u32, r: u32, b: u32) -> NormRect {
@@ -324,7 +411,7 @@ async fn prepare_batch(
         if m.count()? != 0 {
             return Err("素材选择页已有勾选，请先核对".into());
         }
-        let servant = m.text(rect(816, 204, 945, 239))?;
+        let servant = m.servant_name()?;
         let mut stars = Vec::new();
         let mut xp = 0;
         let mut last_scroll = None;
@@ -382,7 +469,7 @@ async fn prepare_batch(
             }
             .into());
         }
-        if m.text(rect(816, 204, 945, 239))? != servant
+        if !same_name(&m.servant_name()?, &servant)
             || m.number(rect(853, 331, 948, 361))? != remaining
         {
             return Err("强化对象或经验已变化，请核对蓝叠".into());
@@ -537,17 +624,25 @@ pub(crate) async fn read_cn_ember_after_batch(
     app: crate::ProfileApp,
     previous: EmberTarget,
     goal: u32,
+    stop: std::sync::Arc<AtomicBool>,
 ) -> Result<EmberTarget, String> {
     let expected = previous.clone();
+    let stopping = stop.clone();
     let next = with_cn_menu(app.clone(), move |cv, frame, device, cancel| {
         let mut m = Menu::new(cv, frame, device, cancel)?;
+        // A batch that was spent is still read after a stop, but nothing is tapped then.
+        let stopped = || stop.load(std::sync::atomic::Ordering::SeqCst);
         if m.find("synthesisResult")?.is_some() {
+            if stopped() {
+                return Err("已停止，本批强化的结果请在游戏里核对".into());
+            }
             m.tap_element("synthesisResult")?;
             m.wait("variants.main.detect", 25)?;
         }
+        m.clear_autofill(stopped)?;
         let level = selected_level(m.cv, frame)?;
         let view = m.cards("tray")?;
-        if view.empty != Some(20) || !same_portrait(&view.portrait, &expected.portrait) {
+        if (view.empty != Some(20) && !stopped()) || !same_portrait(&view.portrait, &expected.portrait) {
             return Err("强化后对象或素材栏未能核对，请查看游戏结果".into());
         }
         let mut next = expected;
@@ -558,16 +653,23 @@ pub(crate) async fn read_cn_ember_after_batch(
         } else {
             level.remaining.ok_or("强化后距升级经验未识别")?
         };
+        next.hp = number_in(m.cv, frame, rect(170, 498, 260, 528))?;
+        next.attack = number_in(m.cv, frame, rect(490, 391, 606, 418))?;
         Ok(next)
     })
     .await?;
-    if next.current >= goal || next.current >= next.cap {
+    let stopped = || stopping.load(std::sync::atomic::Ordering::SeqCst);
+    if stopped() || next.current >= goal || next.current >= next.cap {
         return Ok(next);
     }
     // Level text and stats are part of the identity used when returning from
     // another farming round, so renew them after this verified enhancement.
-    let captured = capture_cn_ember_target(app).await?;
-    if captured.servant != previous.servant
+    let captured = match super::target::capture_linked(app, Some(stopping.clone())).await {
+        // The batch itself has been verified above.
+        Err(_) if stopped() => return Ok(next),
+        result => result?,
+    };
+    if !same_name(&captured.servant, &previous.servant)
         || captured.serial != previous.serial
         || captured.current != next.current
         || captured.remaining != next.remaining
@@ -601,6 +703,45 @@ mod tests {
         assert!(check_balance(5_000_000, 1, 5_000_000).is_err());
         assert!(check_balance(10, 11, 0).is_err());
         assert!(check_balance(u64::MAX, 0, 0).is_err());
+    }
+    #[test]
+    fn a_lost_tap_is_repeated_only_while_its_button_is_showing() {
+        // (taps that get lost, whether the button stays visible) -> presses
+        for (lost, showing, presses) in [(0, true, 1), (1, true, 2), (9, true, 3), (9, false, 1)] {
+            let mut pressed = 0;
+            press_until(
+                &mut pressed,
+                |n| Ok(*n += 1),
+                |n| *n > lost,
+                |_| Ok(showing),
+            )
+            .unwrap();
+            assert_eq!(pressed, presses, "{lost} {showing}");
+        }
+        assert!(press_until(&mut (), |_| Err("操作已取消".into()), |_| true, |_| Ok(true)).is_err());
+    }
+    #[test]
+    fn a_class_suffix_read_on_its_own_still_belongs_to_the_name() {
+        let part = |text: &str, x: f64, y: f64, w: f64, sure: f64| -> OcrFragment {
+            serde_json::from_value(serde_json::json!({"text":text, "ocrConfidence":sure,
+                "region":{"x":x, "y":y, "w":w, "h":0.034}}))
+            .unwrap()
+        };
+        let area = rect(816, 204, 945, 239);
+        let name = |parts: Vec<OcrFragment>| one_line(area, parts);
+        // As read from a report of 2026-12-26, with an emulator's key label below.
+        let suffix = || part("[Assassin]", 0.879, 0.391, 0.099, 0.98);
+        let key = || part("R", 0.928, 0.420, 0.009, 0.99);
+        let first = |sure| part("卫宫", 0.853, 0.394, 0.032, sure);
+        assert_eq!(name(vec![suffix(), key(), first(1.)]).unwrap(), "卫宫[Assassin]");
+        assert_eq!(name(vec![part("玛修·基列莱特", 0.86, 0.394, 0.1, 0.99)]).unwrap(), "玛修·基列莱特");
+        assert_eq!(name(vec![suffix(), first(0.7)]), None);
+        assert_eq!(name(vec![suffix(), part("卫宫[Assassin]", 0.853, 0.394, 0.12, 0.99)]), None);
+        assert_eq!(name(vec![part("列奧尼达一世", 0.849, 0.393, 0.092, 0.97)]).unwrap(), "列奥尼达一世");
+        assert!(same_name("巴沙洛缪罗伯茨", "巴沙洛缪·罗伯茨"));
+        assert!(!same_name("卫宫", "卫宫[Assassin]"));
+        assert_eq!(name(vec![key()]), None);
+        assert_eq!(name(vec![]), None);
     }
     #[test]
     fn unknown_or_swapped_materials_cannot_be_approved() {

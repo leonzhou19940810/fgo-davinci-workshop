@@ -11,6 +11,9 @@ const TIMEOUT: &str = "sidecar response timeout (waiting for id=42)";
 const QUOTE: &str = "赤铜果实的消耗数：4个，是否执行消耗赤铜果实来回复行动力？决定";
 /// The button text is missing, as in the 2026-12-23 23:16 stop.
 const CLIPPED: &str = "赤铜果实的消耗数：4个，是否执行消耗赤铜果实来回复行动力？";
+/// Read from `battle_result_bond_level_up_cn.jpg`.
+const BOND_REWARD: &str = "牵绊等级提 从者 与从者的牵绊加深了 LV. 5 牵绊等级 黄金果实1个 \
+    3(+ +4,748 748(+1 从者币（伊阿宋）×5获得 EXT 违占生游戏思面 生命";
 const COPPER_ROW: Point = Point::new(0.3, 0.4);
 const QUARTZ_ROW: Point = Point::new(0.3, 0.6);
 
@@ -37,6 +40,8 @@ enum Fault {
     Depleted,
     /// The experience page announces a new master level, which refills AP.
     LevelUp,
+    /// A servant's bond level rises and the page names a golden apple as reward.
+    BondReward,
     /// Battle text beside the HUD's own command spell label.
     BattleWords(&'static str),
     /// The sidecar does not answer the request with this number.
@@ -261,6 +266,9 @@ fn farm_configured(
             "ocr_region" if game.phase == Phase::Exp && game.spoils(Fault::LevelUp) => {
                 text("御主等级 Lv.187 188 好友上限 行动力已全部回复 请点击游戏界面")
             }
+            "ocr_region" if game.phase == Phase::Exp && game.spoils(Fault::BondReward) => {
+                text(BOND_REWARD)
+            }
             "ocr_region" if battle && matches!(game.fault, Fault::BattleWords(_)) => {
                 let Fault::BattleWords(words) = game.fault else {
                     unreachable!()
@@ -444,6 +452,26 @@ fn quartz_is_not_a_substitute_for_an_unseen_apple() {
     assert!(
         matches!(outcome.state(), RunnerState::Error { message } if message.contains("库存状态"))
     );
+}
+
+#[test]
+fn a_golden_apple_as_bond_reward_does_not_end_the_run() {
+    farm(Fault::BondReward, u32::MAX).assert_all_runs_finished();
+}
+
+#[test]
+fn a_real_ap_prompt_over_a_bond_reward_is_still_an_ap_prompt() {
+    let ap = |text: &str| {
+        contains_ap_recovery_prompt(&[serde_json::from_value(json!({"text":text,
+            "region":{"x":0.2,"y":0.2,"w":0.6,"h":0.6}, "ocrConfidence":0.99}))
+        .unwrap()])
+    };
+    assert!(!ap(BOND_REWARD));
+    for dialog in ["行动力回复", "是否执行", "使用", "持有数", "取消", "决定", "关闭"] {
+        assert!(ap(&format!("{BOND_REWARD} {dialog}")), "{dialog}");
+    }
+    // The fruit alone, without the page's own wording, stays a prompt.
+    assert!(ap("牵绊等级 黄金果实1个"));
 }
 
 /// Every request of a whole run is dropped once, in turn.

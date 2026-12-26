@@ -2568,7 +2568,7 @@ dependencies = [
 
 [[package]]
 name = "mash"
-version = "0.40.6"
+version = "0.40.7"
 dependencies = [
  "base64 0.22.1",
  "chrono",

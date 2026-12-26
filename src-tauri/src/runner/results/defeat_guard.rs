@@ -182,6 +182,19 @@ fn is_master_level_up_notice(text: &str) -> bool {
         .any(|word| text.contains(word))
 }
 
+/// The bond level-up page names its reward, for example `黄金果实1个`. That is a
+/// gift. Any wording or button of a real prompt keeps the veto.
+fn is_bond_level_up_notice(text: &str) -> bool {
+    text.contains("牵绊加深了")
+        && text.contains("牵绊等级")
+        && ![
+            "回复", "恢复", "行动力", "树苗", "令咒", "消耗", "使用", "持有", "是否", "取消",
+            "决定", "确定", "关闭",
+        ]
+        .iter()
+        .any(|word| text.contains(word))
+}
+
 pub(crate) fn contains_ap_recovery_prompt(fragments: &[crate::screen::OcrFragment]) -> bool {
     let joined: String = fragments
         .iter()
@@ -192,7 +205,7 @@ pub(crate) fn contains_ap_recovery_prompt(fragments: &[crate::screen::OcrFragmen
         return false;
     }
     let upper = joined.to_uppercase();
-    if is_master_level_up_notice(&upper) {
+    if is_master_level_up_notice(&upper) || is_bond_level_up_notice(&upper) {
         return false;
     }
     upper.contains("行动力回复")

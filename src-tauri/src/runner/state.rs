@@ -22,6 +22,8 @@ pub(crate) struct BattleState {
     /// Unknown or AP recovery between settlement and setup must not lose it.
     pub(crate) settlement_pending: bool,
     pub(crate) speed_check: Option<SpeedCheck>,
+    /// The last turn whose battle screen was ready for commands.
+    pub(crate) actionable_turn: Option<(usize, usize)>,
     /// Explicit finite state for the battle runner's screen/action flow.
     /// Counters below are context carried by this state machine; transient
     /// "where are we in the flow?" facts live in `flow` instead of booleans.
@@ -111,6 +113,7 @@ impl BattleState {
         Self {
             settlement_pending: false,
             speed_check: None,
+            actionable_turn: None,
             flow: BattleFlowState::PreBattle,
             attack_animation_skip_at: None,
             raid_intro_skip_at: None,

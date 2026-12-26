@@ -2,6 +2,11 @@
 //! never enters a quest, spends an item or opens the Dream Lantern screen.
 use super::*;
 use crate::adb::Adb;
+use crate::commands::automation::cn_enhancement_entry::{
+    card_size_tiles, party_page_signature,
+    scan::{settled_page, use_large_cards, CARD_SIZE_BUTTON},
+    BondPage,
+};
 use crate::commands::catalog::load_enhancement_target;
 use crate::commands::runtime::{resolve_ce_assets_dir, resolve_servant_assets_dir};
 use crate::runner::{build_team_check_targets, RunConfig};
@@ -416,6 +421,24 @@ impl Native<'_> {
             self.tap(Point::new(0.667, 0.883))?;
             self.wait_for_selector()?;
         }
+        // `cards` reads the six columns of the largest size only.
+        use_large_cards(
+            self,
+            |game| {
+                game.refresh()?;
+                game.require_selector()?;
+                card_size_tiles(&game.frame)
+            },
+            |game| {
+                game.tap(CARD_SIZE_BUTTON)?;
+                game.refresh()
+            },
+            || std::thread::sleep(Duration::from_millis(200)),
+        )?;
+        self.require_selector()?;
+        if matches!(card_size_tiles(&self.frame)?, Some(3 | 4)) {
+            return Err("未能切换到大图，请在游戏的从者选择页点左下角按钮切到最大卡片后重试".into());
+        }
         Ok(())
     }
     fn faces(&self, id: u32) -> Result<Vec<PathBuf>, String> {
@@ -467,27 +490,34 @@ impl Native<'_> {
         (self.cancel)()?;
         let (w, h) =
             super::super::input_size_for_taps(self.device.screen_size(), png_size(&self.frame)?);
-        let (from, to) = if down { (0.87, 0.39) } else { (0.39, 0.87) };
+        // As much overlap as the Dream Lantern list, whose page check this uses.
+        let (from, to) = if down { (0.78, 0.36) } else { (0.36, 0.78) };
         let point = |y: f64| (w * 9 / 10, (h as f64 * y).round().clamp(0.0, h.saturating_sub(1) as f64) as u32);
         crate::touch::swipe_settled_with_cv(&self.device, self.cv, (w, h), point(from), point(to), 360, 220)?;
-        std::thread::sleep(Duration::from_millis(550));
-        self.refresh()
+        std::thread::sleep(Duration::from_millis(160));
+        Ok(())
+    }
+    fn page(&mut self) -> Result<BondPage, String> {
+        settled_page(
+            || {
+                self.refresh()?;
+                party_page_signature(&self.frame)
+            },
+            || std::thread::sleep(Duration::from_millis(90)),
+        )
+    }
+    /// Swipes once and reports whether that end of the list was reached.
+    fn turn(&mut self, list: &mut ListEnd, down: bool) -> Result<bool, String> {
+        self.swipe(down)?;
+        let page = self.page()?;
+        list.reached(page, down)
     }
     fn top(&mut self) -> Result<(), String> {
-        let mut last: Option<Vec<u8>> = None;
-        for _ in 0..45 {
-            self.require_selector()?;
-            // Bond labels can repeat across pages, so compare actual artwork.
-            let bytes = std::fs::read(&self.frame).map_err(|e| e.to_string())?;
-            let hash = page_hash(&bytes)?;
-            if last
-                .as_ref()
-                .is_some_and(|previous| same_page(previous, &hash))
-            {
-                return Ok(());
+        let mut list = ListEnd::at(self.page()?);
+        for _ in 0..MAX_PAGES {
+            if self.turn(&mut list, false)? {
+                return self.require_selector();
             }
-            last = Some(hash);
-            self.swipe(false)?;
         }
         Err("从者列表未到达顶端，请核对筛选设置".into())
     }
@@ -501,8 +531,8 @@ impl Native<'_> {
             return Ok(Some(c));
         }
         self.top()?;
-        let mut last: Option<Vec<u8>> = None;
-        for _ in 0..70 {
+        let mut list = ListEnd::at(self.page()?);
+        for _ in 0..MAX_PAGES {
             let hits = self.matches(id, selected)?;
             if hits.len() > 1 {
                 return Err("同一从者存在多个可选实例，未擅自选择".into());
@@ -510,15 +540,9 @@ impl Native<'_> {
             if let Some(c) = hits.into_iter().next() {
                 return Ok(Some(c));
             }
-            let hash = page_hash(&std::fs::read(&self.frame).map_err(|e| e.to_string())?)?;
-            if last
-                .as_ref()
-                .is_some_and(|previous| same_page(previous, &hash))
-            {
+            if self.turn(&mut list, true)? {
                 return Ok(None);
             }
-            last = Some(hash);
-            self.swipe(true)?;
         }
         Err("候补列表未完成核对，请检查筛选条件".into())
     }
@@ -539,33 +563,32 @@ impl Native<'_> {
         self.wait_for_team_page(true, "编队已保存，尚未回到任务确认页；请核对后续跑")
     }
 }
-/// Page signature excludes the animated header and scroll handle.
-fn same_page(a: &[u8], b: &[u8]) -> bool {
-    a.len() == 432
-        && b.len() == 432
-        && a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 1).count() <= 12
+/// 1000 large cards take about 120 swipes each way.
+const MAX_PAGES: usize = 200;
+
+struct ListEnd {
+    last: BondPage,
+    still: u8,
 }
-fn page_hash(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let mut reader = png::Decoder::new(bytes)
-        .read_info()
-        .map_err(|e| e.to_string())?;
-    let mut data = vec![0; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut data).map_err(|e| e.to_string())?;
-    let stride = match info.color_type {
-        png::ColorType::Rgba => 4,
-        png::ColorType::Rgb => 3,
-        _ => return Err("列表图片不可用".into()),
-    };
-    let mut s = Vec::new();
-    for y in 0..18 {
-        for x in 0..24 {
-            let px = ((0.10 + x as f64 / 24. * 0.82) * info.width as f64) as usize;
-            let py = ((0.28 + y as f64 / 18. * 0.66) * info.height as f64) as usize;
-            let offset = (py * info.width as usize + px) * stride;
-            s.push(data[offset] / 16);
-        }
+impl ListEnd {
+    fn at(page: BondPage) -> Self {
+        Self { last: page, still: 0 }
     }
-    Ok(s)
+    /// A swipe that turned nothing marks the end if the scroll bar agrees.
+    /// Elsewhere it was lost: a candidate further on must not be passed over. A
+    /// list too short for a scroll bar has to stand still twice.
+    fn reached(&mut self, page: BondPage, down: bool) -> Result<bool, String> {
+        let moved = self.last.moved(&page, down);
+        self.last = page;
+        self.still = if moved { 0 } else { self.still + 1 };
+        if self.still == 0 || (self.still == 1 && !self.last.at_edge(down)) {
+            return Ok(false);
+        }
+        if self.last.has_thumb() && !self.last.at_edge(down) {
+            return Err("从者列表滑动未生效，未核对完候补，请查看游戏画面后重试".into());
+        }
+        Ok(true)
+    }
 }
 impl RotationGame for Native<'_> {
     fn position(&mut self, plan: &RotationPlan) -> Result<RotationPosition, String> {
@@ -897,3 +920,7 @@ fn protected_front_support_and_empty_back_do_not_open_any_rotation_selector() {
         .is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "cn_bond_rotation_game_tests.rs"]
+mod tests;

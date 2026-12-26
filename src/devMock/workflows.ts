@@ -1,6 +1,7 @@
 import { preview } from "./bondCalculator";
 import { dismissibleItems, type CnActiveWorkflows, type DismissWorkflowDockItem } from "../types/activeWorkflows";
 import type { ChaldeaWorkspace } from "../types/chaldeaAccount";
+import type { EnhancementChoices } from "../types/emberWorkflow";
 import type { SchedulerPolicyPatch, SchedulerState, SchedulerTaskConfig, SchedulerTaskPatch } from "../types/scheduler";
 import type { InvokeArgs } from "./shared";
 import { clone } from "./shared";
@@ -513,6 +514,18 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
         },
       } as T;
     }
+    case "list_cn_enhancement_choices": {
+      const snapshot = preview.snapshot?.server === "CN" ? preview.snapshot : null;
+      return {
+        snapshotCapturedAt: snapshot?.source.capturedAt ?? null,
+        reason: snapshot ? null : "还没有国服账号数据。请到「迦勒底同步」导入，也可以手动记录。",
+        choices: snapshot ? devState.servants.map((s, i) => ({
+          instanceId: String(i + 1), servantId: s.id, name: s.name_cn_server ?? s.name_cn,
+          className: s.class, level: 30 + i, atk: 3100 + i, hp: 4500 + i, locked: i % 2 === 0,
+        })) : [],
+      } satisfies EnhancementChoices as T;
+    }
+    case "pick_cn_ember_target":
     case "capture_cn_ember_target":
     case "start_cn_ember_workflow":
     case "approve_cn_ember_workflow":

@@ -2,6 +2,8 @@
 use crate::sync_util::MutexExt;
 #[path = "cn_ember_batch.rs"]
 mod batch;
+#[path = "cn_servant_scan.rs"]
+pub(super) mod scan;
 #[path = "cn_ember_target.rs"]
 mod target;
 use super::{adb, input_size_for_taps, AdbDeviceSettings, Server};
@@ -444,12 +446,18 @@ fn navigation_observation(
     Ok(first)
 }
 
-fn navigate(
+fn navigate<T>(
     app: crate::ProfileApp,
     selected: Option<String>,
     lease: DeviceOperationLease,
     destination: Destination,
-) -> Result<(), String> {
+    on_arrival: impl FnOnce(
+        &mut SidecarClient,
+        &Path,
+        &adb::Adb,
+        &OperationCancellation,
+    ) -> Result<T, String>,
+) -> Result<T, String> {
     let mut device = adb::Adb::new(&app, selected);
     device.connect_for_automation()?;
     lease.bind_device(device.serial().ok_or("ADB 尚未连接")?)?;
@@ -477,7 +485,8 @@ fn navigate(
         need_fresh = false;
         if let Some((page, point)) = resolved {
             if page == Page::Arrived {
-                return Ok(());
+                cancellation.check()?;
+                return on_arrival(&mut cv, &frame, &device, &cancellation);
             }
             if matches!(page, Page::ScrollToBond | Page::ScrollToStart)
                 && previous.is_none_or(|prior| prior < Page::EnhancementMenu)
@@ -548,9 +557,11 @@ async fn open_cn_enhancement_page(
     let _link =
         crate::device_operation::CancellationLink::new(external_cancel, lease.cancellation());
     lease.cancellation().check()?;
-    tauri::async_runtime::spawn_blocking(move || navigate(app, selected, lease, destination))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        navigate(app, selected, lease, destination, |_, _, _, _| Ok(()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -571,15 +582,37 @@ fn number_in(
     let result = cv
         .ocr_region(Some(frame), region)
         .map_err(|e| e.to_string())?;
-    let mut numbers = result
-        .fragments
+    Ok(match numbers(&result.fragments).as_slice() {
+        [(number, _)] => Some(*number),
+        _ => None,
+    })
+}
+
+fn numbers(parts: &[OcrFragment]) -> Vec<(u64, crate::screen::NormRect)> {
+    parts
         .iter()
         .filter(|f| f.ocr_confidence >= 0.88)
         .filter_map(|f| {
             let text = f.text.trim().replace([',', '，'], "");
-            text.parse::<u64>().ok()
-        });
-    Ok(numbers.next().filter(|_| numbers.next().is_none()))
+            Some((text.parse().ok()?, f.region))
+        })
+        .collect()
+}
+
+/// The level left of the slash. The cut-off stroke of 级 at the left edge can pass for a
+/// digit, as it did beside a level 1 on 2026-12-26, but is half as wide as one. Only for
+/// these large digits: in a price it could be a real leading 1.
+fn level_beside_label(parts: &[OcrFragment], left: f64) -> Option<u64> {
+    let stroke = |r: &crate::screen::NormRect| r.w < 0.014 && r.x < left + 0.004;
+    match numbers(parts).as_slice() {
+        [(number, _)] => Some(*number),
+        [(a, x), (b, y)] => match (stroke(x), stroke(y)) {
+            (true, false) => Some(*b),
+            (false, true) => Some(*a),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Field order returns the stream to the cache before releasing device ownership.
@@ -795,16 +828,11 @@ fn selected_level(cv: &mut SidecarClient, frame: &Path) -> Result<SelectedServan
     let bounds = slash.region.filter(|_| slash.found).ok_or(unreadable)?;
     let read_box = |x, y, w, h| NormRect { x, y, w, h };
     let start = bounds.x + bounds.w;
-    let current = number_in(
-        cv,
-        frame,
-        read_box(
-            656. / 1920.,
-            682. / 1080.,
-            bounds.x - 656. / 1920.,
-            62. / 1080.,
-        ),
-    )?;
+    let left = 656. / 1920.;
+    let current = cv
+        .ocr_region(Some(frame), read_box(left, 682. / 1080., bounds.x - left, 62. / 1080.))
+        .map_err(|e| e.to_string())?;
+    let current = level_beside_label(&current.fragments, left);
     let cap = number_in(cv, frame, read_box(start, 0.628, 0.463 - start, 0.065))?;
     let line = cv
         .ocr_region(
@@ -1034,6 +1062,26 @@ mod tests {
         assert_eq!(checked_level_pair(Some((1, 25)), None), Some((1, 25)));
         assert_eq!(checked_level_pair(None, Some("90/90")), Some((90, 90)));
         assert_eq!(checked_level_pair(None, Some("112")), None);
+    }
+
+    #[test]
+    fn a_stroke_of_the_label_is_not_part_of_a_low_level() {
+        use super::{level_beside_label, OcrFragment};
+        let part = |text: &str, sure: f64, x: f64, w: f64| -> OcrFragment {
+            serde_json::from_value(serde_json::json!({"text":text, "ocrConfidence":sure,
+                "region":{"x":x, "y":0.631, "w":w, "h":0.056}}))
+            .unwrap()
+        };
+        let read = |parts: &[OcrFragment]| level_beside_label(parts, 656. / 1920.);
+        // Live stream, 等级 1/25.
+        let one = || part("1", 1.0, 0.367, 0.026);
+        let stroke = || part("3", 0.92, 0.342, 0.009);
+        assert_eq!(read(&[one(), stroke()]), Some(1));
+        assert_eq!(read(&[stroke(), one()]), Some(1));
+        assert_eq!(read(&[part("90", 1.0, 0.345, 0.048)]), Some(90));
+        // Two full digits read apart stay unreadable.
+        assert_eq!(read(&[part("9", 1.0, 0.345, 0.024), part("0", 1.0, 0.369, 0.024)]), None);
+        assert_eq!(read(&[stroke(), one(), one()]), None);
     }
 }
 

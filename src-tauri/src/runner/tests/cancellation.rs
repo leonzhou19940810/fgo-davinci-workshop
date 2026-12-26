@@ -645,6 +645,47 @@ fn raid_opening_banner_waits_for_attack_and_menu_twice_before_skill_and_attack()
 }
 
 #[test]
+fn a_card_screen_misread_while_loading_does_not_time_the_first_attack() {
+    for actionable_turn in [None, Some((0, 0))] {
+        let (mut runner, run, taps) = raid_runner(vec![], vec![], 2);
+        prepare_first_turn(&mut runner);
+        runner.io = io::RunnerIo::Offline(Box::new(TestDevice::Raid {
+            screens: vec![Screen::Battle; 2].into(),
+            rows: vec![],
+            labels: Default::default(),
+            after_check: None,
+            on_map_read: None,
+            readiness: [(true, true); 3].into(),
+            sample_id: 0,
+            skill_cooldown: true,
+        }));
+        let now = runner.clock.now();
+        runner.battle.actionable_turn = actionable_turn;
+        runner.battle.speed_check = Some(crate::runner::state::SpeedCheck {
+            turn: (0, 0),
+            started: now,
+            next_tap: now,
+            attempts: 0,
+        });
+        runner.handle_battle().unwrap();
+        assert_eq!(runner.battle.executed_turn_key, Some((0, 0)));
+        assert_eq!(taps.lock_or_recover().len(), 2);
+        // Within the same turn the clock goes on, so a stuck screen still stops.
+        assert_eq!(
+            runner.battle.speed_check.is_some(),
+            actionable_turn.is_some()
+        );
+        runner.clock.sleep(Duration::from_secs(60));
+        runner.transition_battle_flow(BattleFlowEvent::AttackScreenDetected);
+        runner.ensure_battle_speed_level_two().unwrap();
+        assert_eq!(
+            matches!(*run.state.lock_or_recover(), RunnerState::Error { .. }),
+            actionable_turn.is_some()
+        );
+    }
+}
+
+#[test]
 fn raid_opening_unacknowledged_skill_never_advances_to_attack() {
     for verify in [false, true] {
         let (mut runner, run, taps) = raid_runner(vec![], vec![], 2);

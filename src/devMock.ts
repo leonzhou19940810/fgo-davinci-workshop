@@ -228,6 +228,8 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "cancel_cn_battle_maintenance":
     case "acknowledge_cn_inventory_batch":
     case "get_battle_maintenance_settings":
+    case "list_cn_enhancement_choices":
+    case "pick_cn_ember_target":
     case "capture_cn_ember_target":
     case "start_cn_ember_workflow":
     case "approve_cn_ember_workflow":

@@ -7,9 +7,13 @@ use super::{
 
 pub(crate) use crate::models::EmberTarget;
 
+#[path = "cn_ember_picker.rs"]
+mod picker;
+pub(crate) use picker::*;
+
 impl EmberTarget {
     pub(crate) fn matches_batch(&self, batch: &EmberBatch) -> bool {
-        self.servant == batch.servant
+        batch::same_name(&self.servant, &batch.servant)
             && self.current == batch.current
             && self.cap == batch.cap
             && self.remaining == batch.remaining
@@ -243,49 +247,286 @@ fn label(cv: &mut SidecarClient, frame: &Path, text: &str) -> Result<Option<Poin
     )))
 }
 
+struct TargetReading {
+    level: SelectedServantLevel,
+    portrait: Vec<u8>,
+    hp: u64,
+    attack: u64,
+}
+
+impl TargetReading {
+    fn same(&self, other: &Self) -> bool {
+        (self.level.current, self.level.cap, self.level.remaining, self.hp, self.attack)
+            == (other.level.current, other.level.cap, other.level.remaining, other.hp, other.attack)
+            && same_portrait(&self.portrait, &other.portrait)
+    }
+}
+
+fn read_target(cv: &mut SidecarClient, frame: &Path) -> Result<TargetReading, String> {
+    let level = selected_level(cv, frame)?;
+    let view = cv.find_ember_materials(frame, "tray")?;
+    if view.empty != Some(20) {
+        return Err("请先在游戏里点「清除」，清空强化素材栏再记录从者".into());
+    }
+    let shades = view.portrait.iter().min().zip(view.portrait.iter().max());
+    if shades.is_none_or(|(dark, light)| light - dark < 16) {
+        return Err("从者立绘还没有显示，请稍后重试".into());
+    }
+    let hp = number_in(cv, frame, rect(170, 498, 260, 528))?.ok_or("未读到目标生命值")?;
+    let attack = number_in(cv, frame, rect(490, 391, 606, 418))?.ok_or("未读到目标攻击力")?;
+    Ok(TargetReading {
+        level,
+        portrait: view.portrait,
+        hp,
+        attack,
+    })
+}
+
+/// Right after a choice the page shows its label while the portrait and the material
+/// slots are still loading. Only two equal readings in a row count.
+fn settled_target(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+) -> Result<TargetReading, String> {
+    settled_reading(
+        || {
+            crate::commands::automation::cn_nav::capture_fresh_frame(cv, device, frame, cancel)?;
+            Ok(read_target(cv, frame))
+        },
+        || cancel.wait(Duration::from_millis(300)),
+    )
+}
+
+/// The outer error of `read` ends the attempt, the inner one is an unreadable page.
+fn settled_reading(
+    mut read: impl FnMut() -> Result<Result<TargetReading, String>, String>,
+    mut wait: impl FnMut(),
+) -> Result<TargetReading, String> {
+    let mut last = read()?;
+    for _ in 0..10 {
+        wait();
+        let next = read()?;
+        if let (Ok(a), Ok(b)) = (&last, &next) {
+            if a.same(b) {
+                return next;
+            }
+        }
+        last = next;
+    }
+    Err(last.err().unwrap_or_else(|| "从者强化页一直在变化，请稍后重试".into()))
+}
+
+/// Portraits are matched and recorded on large cards. Reports whether the size changed.
+fn show_large_cards(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+) -> Result<bool, String> {
+    use crate::commands::automation::cn_nav;
+    let mut changed = false;
+    scan::use_large_cards(
+        cv,
+        |cv| {
+            cn_nav::capture_fresh_frame(cv, device, frame, cancel)?;
+            if !cv
+                .find_element_by_name(
+                    Some(frame),
+                    "ServantEnhancement",
+                    "variants.servantSelect.detect",
+                )?
+                .found
+            {
+                return Err("从者列表已变化，请重新选择。".into());
+            }
+            card_size_tiles(frame)
+        },
+        |cv| {
+            let size = cn_nav::input_size_for_frame(device, frame)?;
+            cancel.check()?;
+            crate::touch::tap_humanized_with_cv(device, cv, size, scan::CARD_SIZE_BUTTON)?;
+            changed = true;
+            cn_nav::refresh_after_input(cv, device, frame, cancel, Duration::from_millis(900))
+        },
+        || cancel.wait(Duration::from_millis(200)),
+    )?;
+    // Faces on smaller cards can fall short of the match threshold.
+    if matches!(card_size_tiles(frame)?, Some(3 | 4)) {
+        return Err("未能切换到大图，请在游戏的从者列表点左下角按钮切到最大卡片后重试。".into());
+    }
+    Ok(changed)
+}
+
+fn capture_target(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    reading: TargetReading,
+) -> Result<EmberTarget, String> {
+    let TargetReading {
+        level,
+        portrait,
+        hp,
+        attack,
+    } = reading;
+    let mut m = Menu::new(cv, frame, device, cancel)?;
+    m.tap_element("emptyMaterial")?;
+    m.wait("materialGrid", 6)?;
+    let servant = m.servant_name()?;
+    m.follow("closeTargetList", "variants.main.detect")?;
+    m.follow("targetSelected", "variants.servantSelect.detect")?;
+    if show_large_cards(cv, frame, device, cancel)? {
+        // Changing the size scrolls the list. Opening it again shows the selected card.
+        let mut m = Menu::new(cv, frame, device, cancel)?;
+        m.follow("closeTargetList", "variants.main.detect")?;
+        m.follow("targetSelected", "variants.servantSelect.detect")?;
+    }
+    let selected =
+        label(cv, frame, "卸除")?.ok_or("未识别所选从者标记，请在列表显示所选从者后重试")?;
+    let thumbnail = crop_thumbnail(frame, selected)?;
+    let mut m = Menu::new(cv, frame, device, cancel)?;
+    m.follow("closeTargetList", "variants.main.detect")?;
+    Ok(EmberTarget {
+        serial: device.serial().ok_or("设备未连接")?.to_owned(),
+        servant,
+        current: level.current,
+        cap: level.cap,
+        remaining: level.remaining.ok_or("距升级经验未识别")?,
+        portrait,
+        thumbnail,
+        hp: Some(hp),
+        attack: Some(attack),
+    })
+}
+
 #[tauri::command]
 pub(crate) async fn capture_cn_ember_target(app: crate::ProfileApp) -> Result<EmberTarget, String> {
-    with_cn_menu(app, |cv, frame, device, cancel| {
-        let level = selected_level(cv, frame)?;
-        let view = cv.find_ember_materials(frame, "tray")?;
-        if view.empty != Some(20) {
-            return Err("请先清空强化素材栏再记录从者".into());
-        }
-        let hp = number_in(cv, frame, rect(170, 498, 260, 528))?.ok_or("未读到目标生命值")?;
-        let attack = number_in(cv, frame, rect(490, 391, 606, 418))?.ok_or("未读到目标攻击力")?;
-        let mut m = Menu::new(cv, frame, device, cancel)?;
-        m.tap_element("emptyMaterial")?;
-        m.wait("materialGrid", 6)?;
-        let servant = m.text(rect(816, 204, 945, 239))?;
-        m.tap_element("closeTargetList")?;
-        m.wait("variants.main.detect", 6)?;
-        m.tap_element("targetSelected")?;
-        m.wait("variants.servantSelect.detect", 6)?;
-        let selected =
-            label(cv, frame, "卸除")?.ok_or("未识别所选从者标记，请在列表显示所选从者后重试")?;
-        let thumbnail = crop_thumbnail(frame, selected)?;
-        let mut m = Menu::new(cv, frame, device, cancel)?;
-        m.tap_element("closeTargetList")?;
-        m.wait("variants.main.detect", 6)?;
-        Ok(EmberTarget {
-            serial: device.serial().ok_or("设备未连接")?.to_owned(),
-            servant,
-            current: level.current,
-            cap: level.cap,
-            remaining: level.remaining.ok_or("距升级经验未识别")?,
-            portrait: view.portrait,
-            thumbnail,
-            hp: Some(hp),
-            attack: Some(attack),
-        })
+    capture_linked(app, None).await
+}
+
+pub(super) async fn capture_linked(
+    app: crate::ProfileApp,
+    stop: Option<std::sync::Arc<AtomicBool>>,
+) -> Result<EmberTarget, String> {
+    with_cn_menu_linked(app, stop, |cv, frame, device, cancel| {
+        let reading = settled_target(cv, frame, device, cancel)?;
+        capture_target(cv, frame, device, cancel, reading)
     })
     .await
 }
 
-#[tauri::command]
+/// A copy that comes into full view must meet the first one still in view, or
+/// `CandidateTrack` would take both for one card. Smaller cards stand closer than the
+/// recorded picture is high, so one of two neighbours stays hidden for longer.
+fn swipe_reach(tiles: Option<usize>) -> f64 {
+    if tiles == Some(2) {
+        0.23
+    } else {
+        0.14
+    }
+}
+
+/// Looks through the list in its present card size. None if the card is not there.
+fn select_recorded(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    target: &EmberTarget,
+    template: &Path,
+) -> Result<Option<SelectedServantLevel>, String> {
+    let bytes = std::fs::read(frame).map_err(|e| e.to_string())?;
+    let size = png::Decoder::new(bytes.as_slice())
+        .read_info()
+        .map_err(|e| e.to_string())?
+        .info()
+        .size();
+    let input = input_size_for_taps(device.screen_size(), size);
+    // Reach the top first. Then audit every visible candidate before selecting.
+    let mut previous = PageSignature::default();
+    let mut phase = 0;
+    let mut track = CandidateTrack::default();
+    for _ in 0..1600 {
+        crate::commands::automation::cn_nav::capture_frame(cv, device, frame, cancel)?;
+        if Menu::new(cv, frame, device, cancel)?
+            .find("variants.servantSelect.detect")?
+            .is_none()
+        {
+            return Err("从者列表已变化".into());
+        }
+        let state = Pixels::read(frame)?.signature();
+        let stopped = same_list_page(&state, &previous);
+        if stopped {
+            if phase == 0 {
+                phase = 1;
+                previous = PageSignature::default();
+                continue;
+            }
+            if phase == 1 {
+                if track.count == 0 {
+                    break;
+                }
+                phase = 2;
+                previous = PageSignature::default();
+                continue;
+            }
+            break;
+        }
+        let hits = if phase == 0 {
+            vec![]
+        } else {
+            candidates(cv, frame, template, size)?
+        };
+        if phase == 1 {
+            track.observe(&hits)?;
+        }
+        if phase == 2 {
+            if hits.len() > 1 {
+                return Err("目标候选已变化，请重新核对".into());
+            }
+            if let Some(point) = hits.first() {
+                Menu::new(cv, frame, device, cancel)?.tap(*point)?;
+                let mut m = Menu::new(cv, frame, device, cancel)?;
+                m.wait("variants.main.detect", 6)?;
+                m.clear_autofill(|| false)?;
+                let now = settled_target(cv, frame, device, cancel)?;
+                let level = now.level;
+                if !same_portrait(&now.portrait, &target.portrait)
+                    || (level.current, level.cap, level.remaining)
+                        != (target.current, target.cap, Some(target.remaining))
+                    || Some(now.hp) != target.hp
+                    || Some(now.attack) != target.attack
+                {
+                    return Err(
+                        "候选从者的卡面、等级、经验、生命或攻击与原对象不符，请核对".into()
+                    );
+                }
+                return Ok(Some(level));
+            }
+        }
+        previous = state;
+        let reach = swipe_reach(card_size_tiles(frame)?);
+        let top = Point::new(0.45, 0.5 - reach / 2.).to_physical(input.0, input.1);
+        let bottom = Point::new(0.45, 0.5 + reach / 2.).to_physical(input.0, input.1);
+        let (from, to) = if phase == 1 {
+            (bottom, top)
+        } else {
+            (top, bottom)
+        };
+        cancel.check()?;
+        crate::touch::swipe_settled_with_cv(device, cv, input, from, to, 450, 240)?;
+        cancel.wait(Duration::from_millis(450));
+    }
+    Ok(None)
+}
+
 pub(crate) async fn restore_cn_ember_target(
     app: crate::ProfileApp,
     target: EmberTarget,
+    stop: std::sync::Arc<AtomicBool>,
 ) -> Result<SelectedServantLevel, String> {
     let selected = app
         .state::<Mutex<AdbDeviceSettings>>()
@@ -295,8 +536,8 @@ pub(crate) async fn restore_cn_ember_target(
     if selected.as_deref() != Some(target.serial.as_str()) {
         return Err("请连接补刷前的同一设备".into());
     }
-    open_cn_servant_enhancement(app.clone()).await?;
-    with_cn_menu(app, move |cv, frame, device, cancel| {
+    open_cn_enhancement_page(app.clone(), Destination::Servant, Some(stop.clone())).await?;
+    with_cn_menu_linked(app, Some(stop), move |cv, frame, device, cancel| {
         if device.serial() != Some(target.serial.as_str()) {
             return Err("补刷前后的设备不一致".into());
         }
@@ -315,87 +556,18 @@ pub(crate) async fn restore_cn_ember_target(
         Menu::new(cv, frame, device, cancel)?.wait("variants.servantSelect.detect", 6)?;
         let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let template = temp.path().join("target.png");
+        // The recorded card fits only the card size it was recorded in. New records
+        // use large cards, older ones whatever the list showed at the time.
         std::fs::write(&template, &target.thumbnail).map_err(|e| e.to_string())?;
-        let bytes = std::fs::read(frame).map_err(|e| e.to_string())?;
-        let size = png::Decoder::new(bytes.as_slice())
-            .read_info()
-            .map_err(|e| e.to_string())?
-            .info()
-            .size();
-        let input = input_size_for_taps(device.screen_size(), size);
-        // Reach the top first. Then audit every visible candidate before selecting.
-        let mut previous = PageSignature::default();
-        let mut phase = 0;
-        let mut track = CandidateTrack::default();
-        for _ in 0..1600 {
-            crate::commands::automation::cn_nav::capture_frame(cv, device, frame, cancel)?;
-            if Menu::new(cv, frame, device, cancel)?
-                .find("variants.servantSelect.detect")?
-                .is_none()
-            {
-                return Err("从者列表已变化".into());
+        for _ in 0..3 {
+            if let Some(level) = select_recorded(cv, frame, device, cancel, &target, &template)? {
+                return Ok(level);
             }
-            let state = Pixels::read(frame)?.signature();
-            let stopped = same_list_page(&state, &previous);
-            if stopped {
-                if phase == 0 {
-                    phase = 1;
-                    previous = PageSignature::default();
-                    continue;
-                }
-                if phase == 1 {
-                    if track.count == 0 {
-                        break;
-                    }
-                    phase = 2;
-                    previous = PageSignature::default();
-                    continue;
-                }
+            if card_size_tiles(frame)?.is_none() {
                 break;
             }
-            let hits = if phase == 0 {
-                vec![]
-            } else {
-                candidates(cv, frame, &template, size)?
-            };
-            if phase == 1 {
-                track.observe(&hits)?;
-            }
-            if phase == 2 {
-                if hits.len() > 1 {
-                    return Err("目标候选已变化，请重新核对".into());
-                }
-                if let Some(point) = hits.first() {
-                    Menu::new(cv, frame, device, cancel)?.tap(*point)?;
-                    Menu::new(cv, frame, device, cancel)?.wait("variants.main.detect", 6)?;
-                    let level = selected_level(cv, frame)?;
-                    let view = cv.find_ember_materials(frame, "tray")?;
-                    let hp = number_in(cv, frame, rect(170, 498, 260, 528))?;
-                    let attack = number_in(cv, frame, rect(490, 391, 606, 418))?;
-                    if !same_portrait(&view.portrait, &target.portrait)
-                        || (level.current, level.cap, level.remaining)
-                            != (target.current, target.cap, Some(target.remaining))
-                        || hp != target.hp
-                        || attack != target.attack
-                    {
-                        return Err(
-                            "候选从者的卡面、等级、经验、生命或攻击与原对象不符，请核对".into()
-                        );
-                    }
-                    return Ok(level);
-                }
-            }
-            previous = state;
-            let top = Point::new(0.45, 0.42).to_physical(input.0, input.1);
-            let bottom = Point::new(0.45, 0.56).to_physical(input.0, input.1);
-            let (from, to) = if phase == 1 {
-                (bottom, top)
-            } else {
-                (top, bottom)
-            };
-            cancel.check()?;
-            crate::touch::swipe_settled_with_cv(device, cv, input, from, to, 450, 240)?;
-            cancel.wait(Duration::from_millis(450));
+            Menu::new(cv, frame, device, cancel)?.tap(scan::CARD_SIZE_BUTTON)?;
+            cancel.wait(Duration::from_millis(900));
         }
         Err(format!(
             "当前筛选中未找到「{}」，请显示该从者后重试",
@@ -424,6 +596,59 @@ mod tests {
         across_gap.observe(&[]).unwrap();
         assert!(across_gap.observe(&[Point::new(0.3, 0.6)]).is_err());
     }
+    #[test]
+    fn two_equal_neighbours_are_noticed_in_every_card_size() {
+        // Row pitch in pixels of a 540 pixel screen, and the button's tiles.
+        for (pitch, tiles) in [(143., Some(2)), (122., Some(3)), (106., Some(4)), (106., None)] {
+            for start in 0..124 {
+                let mut track = CandidateTrack::default();
+                let mut noticed = false;
+                for step in 0..12 {
+                    let top = 540. + start as f64 - step as f64 * swipe_reach(tiles) * 540.;
+                    // `candidates` finds a card only in full view and apart from others.
+                    let mut hits: Vec<Point> = vec![];
+                    for y in [top, top + pitch] {
+                        let clear = hits.last().is_none_or(|p| y - (p.y * 540. - 68.) >= 136.);
+                        if y >= 132. && y + 136. <= 530. && clear {
+                            hits.push(Point::new(0.3, (y + 68.) / 540.));
+                        }
+                    }
+                    noticed |= track.observe(&hits).is_err();
+                }
+                assert!(noticed, "{tiles:?} from {start}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_that_is_still_loading_is_read_again() {
+        let reading = |hp: u64, portrait: u8| TargetReading {
+            level: SelectedServantLevel {
+                current: 80,
+                cap: 90,
+                remaining: Some(5),
+                name: None,
+                ember_class: None,
+            },
+            portrait: vec![portrait; 360],
+            hp,
+            attack: 9328,
+        };
+        // 2026-12-26: the slots were not readable, then the portrait was still black.
+        let mut pages = vec![
+            Err("请先清空强化素材栏再记录从者".into()),
+            Ok(reading(11468, 0)),
+            Ok(reading(11468, 120)),
+            Ok(reading(11468, 121)),
+        ]
+        .into_iter();
+        let settled = settled_reading(|| Ok(pages.next().unwrap()), || {}).unwrap();
+        assert_eq!((settled.hp, settled.portrait[0]), (11468, 121));
+        let filled = settled_reading(|| Ok(Err("素材栏已有素材".into())), || {});
+        assert_eq!(filled.err().unwrap(), "素材栏已有素材");
+        assert!(settled_reading(|| Err("操作已取消".into()), || {}).is_err());
+    }
+
     #[test]
     fn equal_level_text_does_not_make_different_portrait_pages_equal() {
         assert!(same_page(&[80; 100], &[81; 100]));
@@ -540,6 +765,15 @@ pub(crate) struct BondPage {
 }
 
 pub(crate) fn list_page_signature(frame: &Path) -> Result<BondPage, String> {
+    page_beside_rail(frame, 755)
+}
+
+/// The formation page has no side panel, so its scroll bar is further right.
+pub(crate) fn party_page_signature(frame: &Path) -> Result<BondPage, String> {
+    page_beside_rail(frame, 925)
+}
+
+fn page_beside_rail(frame: &Path, rail: usize) -> Result<BondPage, String> {
     let image = Pixels::read(frame)?;
     let rgb = |x: usize, y: usize| image.rgb(x * image.width / 960, y * image.height / 540);
     let lines = (140..530)
@@ -555,7 +789,7 @@ pub(crate) fn list_page_signature(frame: &Path) -> Result<BondPage, String> {
     // Ignore isolated highlights. Use the longest contiguous white run
     // inside the rail, not the first and last white pixels on the screen.
     for y in 145..535 {
-        if (755..764)
+        if (rail..rail + 9)
             .filter(|&x| rgb(x, y).iter().all(|v| *v > 217))
             .count()
             < 6
@@ -602,6 +836,10 @@ impl BondPage {
         sum * 100 / samples
     }
 
+    pub(super) fn shift_to(&self, next: &Self) -> usize {
+        (0..=260).min_by_key(|&dy| self.error(next, dy)).unwrap()
+    }
+
     /// Whether a swipe turned the page.
     ///
     /// Measured on 2026-12-24 and 2026-12-25 over a whole list in all sizes: the
@@ -610,13 +848,13 @@ impl BondPage {
     /// cards. Standing still is therefore just the shift 0, compared with all others.
     pub(crate) fn moved(&self, next: &Self, down: bool) -> bool {
         let (above, below) = if down { (self, next) } else { (next, self) };
-        let best = (0..=260).min_by_key(|&dy| above.error(below, dy));
+        let best = above.shift_to(below);
         // The rail's highlight can hide the thumb's lower end, never its start.
         let rail_moved = self
             .thumb
             .zip(next.thumb)
             .is_some_and(|((a, _), (b, _))| a.abs_diff(b) > 1);
-        best != Some(0) || rail_moved
+        best != 0 || rail_moved
     }
 }
 

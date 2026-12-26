@@ -15,29 +15,37 @@ _SCALES = (range(117, 124), range(96, 104), range(80, 87))
 _STEP = 4
 
 
-def _scores(image, template):
+# Clear parts of a card as (top, bottom, left, right). Both lists cover the class,
+# level and frame. The Dream Lantern list also puts "可以开放" across the middle.
+_BOND = ((.24, .43, .25, .96), (.64, .82, .12, .96))
+# The enhancement list has no banner, but two rows of stars from .69 down. With the
+# areas above, two thirds of 30 owned servants stayed below .90 there. With this one
+# all scored .94 or more on large cards, and no other card reached .84 (2026-12-26).
+_ENHANCEMENT = ((.23, .66, .13, .96),)
+
+
+def _scores(image, template, clear):
     size = len(template)
     mask = np.zeros_like(template)
-    # Exclude class, level, "可以开放", stars and the surrounding frame.
-    mask[round(.24*size):round(.43*size), round(.25*size):round(.96*size)] = 255
-    mask[round(.64*size):round(.82*size), round(.12*size):round(.96*size)] = 255
+    for top, bottom, left, right in clear:
+        mask[round(top*size):round(bottom*size), round(left*size):round(right*size)] = 255
     scores = cv2.matchTemplate(image, template, cv2.TM_CCOEFF_NORMED, mask=mask)
     scores[~np.isfinite(scores)] = -1
     return scores
 
 
-def _peaks(small, raw, sizes):
+def _peaks(small, raw, sizes, clear):
     # Search 1/16 of the pixels. Keep *all* plausible local maxima, not just
     # the best face: an adjacent copy may be slightly less sharp.
     n = round((sizes.start + sizes.stop - 1) / (2 * _STEP))
-    coarse = _scores(small, cv2.resize(raw, (n, n), interpolation=cv2.INTER_AREA))
+    coarse = _scores(small, cv2.resize(raw, (n, n), interpolation=cv2.INTER_AREA), clear)
     maxima = cv2.dilate(coarse, np.ones((n, n), np.uint8))
     ys, xs = np.where((coarse >= .62) & (coarse == maxima))
     for y, x in zip(ys, xs):
         yield (int(x) + n / 2) * _STEP, (int(y) + n / 2) * _STEP
 
 
-def _refine(roi, raw, sizes, cx, cy):
+def _refine(roi, raw, sizes, cx, cy, clear):
     best = None
     for size in sizes:
         x, y = round(cx - size / 2), round(cy - size / 2)
@@ -46,7 +54,7 @@ def _refine(roi, raw, sizes, cx, cy):
         if min(patch.shape) < size:
             continue
         template = cv2.resize(raw, (size, size), interpolation=cv2.INTER_LINEAR)
-        _, score, _, (dx, dy) = cv2.minMaxLoc(_scores(patch, template))
+        _, score, _, (dx, dy) = cv2.minMaxLoc(_scores(patch, template, clear))
         if best is None or score > best[0]:
             best = score, left + dx + _LEFT, top + dy + _TOP, size
     return best
@@ -93,6 +101,8 @@ def find_faces(image, command):
     roi = cv2.cvtColor(frame[_TOP:_BOTTOM, _LEFT:_RIGHT], cv2.COLOR_BGR2GRAY)
     small = cv2.resize(roi, None, fx=1/_STEP, fy=1/_STEP, interpolation=cv2.INTER_AREA)
     threshold = float(command.get("faceThreshold", 0.90))
+    bond = command.get("checkBondEligibility") is not False
+    clear = _BOND if bond else _ENHANCEMENT
     matches = []
     best = None
     for path in dict.fromkeys(command.get("faceTemplatePaths", [])):
@@ -100,8 +110,8 @@ def find_faces(image, command):
         if raw is None:
             continue
         for sizes in _SCALES:
-            for cx, cy in _peaks(small, raw, sizes):
-                result = _refine(roi, raw, sizes, cx, cy)
+            for cx, cy in _peaks(small, raw, sizes, clear):
+                result = _refine(roi, raw, sizes, cx, cy, clear)
                 if result is None:
                     continue
                 score, x, y, size = result
@@ -117,7 +127,8 @@ def find_faces(image, command):
     for item in sorted(matches, key=lambda m: -m["score"]):
         if not any(abs(item["x"]-p["x"]) < .05 and abs(item["y"]-p["y"]) < .09 for p in unique):
             unique.append(item)
-    eligible = [m for m in unique if not _unavailable(frame, m)]
+    # Servant enhancement shares the three CN card sizes, but has no bond requirement.
+    eligible = [m for m in unique if not _unavailable(frame, m)] if bond else unique
     if eligible:
         best = eligible[0]
     elif best:

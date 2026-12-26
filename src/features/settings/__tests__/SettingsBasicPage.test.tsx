@@ -111,6 +111,7 @@ describe("SettingsBasicPage", () => {
   });
 
   it("leaves the full-bond stop to the run settings on CN only", async () => {
+    vi.mocked(invoke).mockImplementation(async cmd => cmd === "get_recognition_settings" ? SETTINGS : null);
     const page = renderWithTheme(<SettingsBasicPage active server="JP" />);
     expect(await screen.findByRole("switch", { name: "满级自动停止" })).toBeInTheDocument();
     page.rerender(<SettingsBasicPage active server="CN" />);

@@ -1,4 +1,19 @@
 import type { EmberBatch } from "./emberPlan";
+export interface EnhancementChoice {
+  instanceId: string;
+  servantId: number;
+  name: string;
+  className: string;
+  level: number | null;
+  atk: number | null;
+  hp: number | null;
+  locked: boolean | null;
+}
+export interface EnhancementChoices {
+  choices: EnhancementChoice[];
+  snapshotCapturedAt: number | null;
+  reason: string | null;
+}
 export interface EmberTarget {
   servant: string;
   current: number;

@@ -5,12 +5,13 @@ import { buildProjectRunConfig } from "../projectRunConfig";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithTheme } from "../../../test/renderWithTheme";
-import { invoke } from "../../../tauri";
+import { emit, invoke } from "../../../tauri";
+import type { EnhancementChoices } from "../../../types/emberWorkflow";
 import { BattleMaintenanceSettings } from "../BattleMaintenanceSettings";
 import type { BattleMaintenanceSettings as Settings } from "../../../types/battleMaintenance";
 import type { Project } from "../../../types/project";
 
-vi.mock("../../../tauri", () => ({ invoke: vi.fn() }));
+vi.mock("../../../tauri", () => ({ invoke: vi.fn(), emit: vi.fn() }));
 const project: Project = { id: "team", name: "戴冠战", slots: [{ id: "s5", type: "servant", servantId: 1 }] };
 let settings: Settings;
 beforeEach(() => {
@@ -39,14 +40,15 @@ function writers(current: Project, update: (next: Project) => Promise<void>, app
     queue.command(id, key, run).then(saved => { applied(saved); return saved; }) };
 }
 
-function render(disabled = false, fail = false, onProjectSaved = vi.fn()) {
+function render(disabled = false, fail = false, onProjectSaved = vi.fn(), appearance: "light" | "dark" = "light") {
   const update = vi.fn(async (next: Project) => {
     if (fail) throw new Error("保存失败");
     if (next.bondRotation) settings.rotation = structuredClone(next.bondRotation);
     if (next.autoDreamfire) settings.autoDreamfire = structuredClone(next.autoDreamfire);
     if (next.inventoryEnhance) settings.inventoryEnhance = structuredClone(next.inventoryEnhance);
   });
-  renderWithTheme(<BattleMaintenanceSettings project={project} disabled={disabled} {...writers(project, update, onProjectSaved)} />);
+  renderWithTheme(<BattleMaintenanceSettings project={project} disabled={disabled} {...writers(project, update, onProjectSaved)} />,
+    appearance === "dark" ? { wrapper: ({ children }) => <Theme appearance="dark">{children}</Theme> } : undefined);
   return update;
 }
 
@@ -355,7 +357,10 @@ it("captures only the chosen targets, safeguards their device and prevents reord
   await user.click(await screen.findByRole("button",{name:"上移强化目标2"}));
   expect(await screen.findByText(/1\. 乙/)).toBeVisible();
   await user.click(capture);
-  expect(await screen.findByRole("alert")).toHaveTextContent("已记录");
+  // Beside the button, not at the top of the page, and without a technical prefix.
+  const refused = await screen.findByRole("alert");
+  expect(refused).toHaveTextContent(/^这名从者已记录/);
+  expect(capture.compareDocumentPosition(refused)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   await user.click(capture);
   expect(await screen.findByRole("alert")).toHaveTextContent("不同设备");
   expect(update).toHaveBeenCalledTimes(3);
@@ -375,6 +380,7 @@ it("enforces the five-target cap, rejects invalid limits and saves valid QP floo
   settings.inventoryEnhance!.targets = ["甲","乙","丙","丁","戊"].map(sampleTarget);
   const update = render();
   expect(await screen.findByRole("button",{name:"记录当前强化页的从者"})).toBeDisabled();
+  expect(screen.getByRole("button", { name: "从我的从者里选" })).toBeDisabled();
   const batch = screen.getByLabelText("每次最多批数");
   await user.clear(batch);
   await user.type(batch,"0");
@@ -395,10 +401,96 @@ it("locks the full inventory editor while running and never captures automatical
   settings.inventoryEnhance!.targets = [sampleTarget("甲")];
   const update = render(true);
   expect(await screen.findByRole("button",{name:"记录当前强化页的从者"})).toBeDisabled();
+  expect(screen.getByRole("button", { name: "从我的从者里选" })).toBeDisabled();
   expect(screen.getByRole("switch",{ name:/保留 5★/ })).toBeDisabled();
   expect(screen.getByLabelText("每次最多批数")).toBeDisabled();
   expect(screen.getByRole("button",{name:"移除强化目标1"})).toBeDisabled();
   expect(screen.getByRole("switch", { name: "有人满绊时停止" })).toBeDisabled();
   expect(vi.mocked(invoke).mock.calls.every(([cmd]) => cmd.startsWith("get_"))).toBe(true);
+  expect(update).not.toHaveBeenCalled();
+});
+
+const roster: EnhancementChoices = {
+  snapshotCapturedAt: 1740230100000, reason: null,
+  choices: [
+    { instanceId: "1", servantId: 2, name: "阿尔托莉雅", className: "Saber", level: 23, atk: 1234, hp: 1235, locked: false },
+    { instanceId: "900719925474099312345", servantId: 2, name: "阿尔托莉雅", className: "Saber", level: 23, atk: 1400, hp: 1800, locked: true },
+    { instanceId: "3", servantId: 1, name: "玛修", className: "Shielder", level: 11, atk: null, hp: null, locked: null },
+  ],
+};
+
+async function openPicker(pick: () => Promise<unknown>, list = roster, appearance: "light" | "dark" = "light") {
+  const user = userEvent.setup();
+  settings.inventoryEnhance!.enabled = true;
+  const load = vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+    if (cmd === "list_cn_enhancement_choices") return list;
+    if (cmd === "pick_cn_ember_target") return pick();
+    return load(cmd, args);
+  });
+  const update = render(false, false, undefined, appearance);
+  await user.click(await screen.findByRole("button", { name: "从我的从者里选" }));
+  expect(await screen.findByRole("dialog", { name: "从我的从者里选" })).toBeVisible();
+  return { user, update };
+}
+
+it.each(["light", "dark"] as const)("searches individual copies and queues the verified instance (%s)", async appearance => {
+  let finish!: (value: unknown) => void;
+  const { user, update } = await openPicker(() => new Promise(resolve => { finish = resolve; }), roster, appearance);
+  expect(screen.getByText(/上次同步/)).toHaveTextContent(new Date(roster.snapshotCapturedAt!).toLocaleString("zh-CN"));
+  expect(screen.getByRole("button", { name: /玛修.*Shielder.*Lv.11/ })).toBeVisible();
+  const search = screen.getByRole("textbox", { name: "搜索从者名字" });
+  await user.type(search, "阿尔");
+  expect(screen.queryByRole("button", { name: /玛修/ })).toBeNull();
+  expect(screen.getAllByRole("button", { name: /阿尔托莉雅.*Saber.*Lv.23/ })).toHaveLength(2);
+  expect(screen.getByRole("button", { name: /未锁定.*攻击 1234.*生命 1235/ })).toBeVisible();
+  await user.click(screen.getByRole("button", { name: /已锁定.*攻击 1400.*生命 1800/ }));
+  expect(invoke).toHaveBeenCalledWith("pick_cn_ember_target", { instanceId: "900719925474099312345" });
+  expect(screen.getByText("正在游戏里核对…")).toBeVisible();
+  expect(update).not.toHaveBeenCalled();
+  const target = sampleTarget("阿尔托莉雅");
+  finish(target);
+  expect(await screen.findByText("1. 阿尔托莉雅 · Lv.23/90")).toBeVisible();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(settings.inventoryEnhance?.targets).toEqual([target]);
+  expect(update).toHaveBeenCalledOnce();
+});
+
+it("keeps verification errors in the picker and shares duplicate and device checks", async () => {
+  const target = sampleTarget("阿尔托莉雅");
+  settings.inventoryEnhance!.targets = [target];
+  const pick = vi.fn().mockRejectedValueOnce("同名卡无法区分，请改用「记录当前强化页的从者」。")
+    .mockResolvedValueOnce(target).mockResolvedValueOnce({ ...target, serial: "other" });
+  const { user, update } = await openPicker(pick);
+  const row = screen.getByRole("button", { name: /攻击 1400/ });
+  for (const reason of ["同名卡无法区分", "已记录", "不同设备"]) {
+    await user.click(row);
+    expect(await screen.findByRole("alert")).toHaveTextContent(reason);
+  }
+  expect(update).not.toHaveBeenCalled();
+  expect(settings.inventoryEnhance?.targets).toEqual([target]);
+});
+
+it("explains how to import a missing snapshot and leaves manual recording available", async () => {
+  const pick = vi.fn();
+  const { user, update } = await openPicker(pick, {
+    snapshotCapturedAt: null, choices: [], reason: "请到「迦勒底同步」导入，也可以手动记录。",
+  });
+  expect(screen.getByText(/迦勒底同步/)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "关闭" }));
+  expect(screen.getByRole("button", { name: "记录当前强化页的从者" })).toBeEnabled();
+  expect(pick).not.toHaveBeenCalled();
+  expect(update).not.toHaveBeenCalled();
+});
+
+it("cancels the game lookup and discards a late reply", async () => {
+  vi.mocked(emit).mockResolvedValue(undefined);
+  let finish!: (value: unknown) => void;
+  const { user, update } = await openPicker(() => new Promise(resolve => { finish = resolve; }));
+  await user.click(screen.getByRole("button", { name: /玛修/ }));
+  await user.click(screen.getByRole("button", { name: "取消核对" }));
+  expect(emit).toHaveBeenCalledWith("cancel-cn-ember-pick");
+  finish(sampleTarget("玛修"));
+  await waitFor(() => expect(screen.getByRole("button", { name: "从我的从者里选" })).toBeEnabled());
   expect(update).not.toHaveBeenCalled();
 });

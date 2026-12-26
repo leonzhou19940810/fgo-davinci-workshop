@@ -9,6 +9,7 @@ import { invoke, listen } from "../../tauri";
 import { UPDATE_CHECK_CANCELLED } from "../../types/applicationUpdate";
 import type { SelfCheckStatus } from "../../types/selfCheck";
 import { checkApplicationUpdate, type ApplicationUpdate } from "../settings/applicationUpdate";
+import { BAIDU_MIRROR, QUARK_MIRROR } from "../status/downloadMirrors";
 
 export type UpdateCheckNotice = {
   kind: "upToDate" | "error";
@@ -18,7 +19,7 @@ export type UpdateCheckNotice = {
 function updateCheckError(error: unknown) {
   const detail = String(error);
   if (/error sending request|timed?\s*out|dns|network|offline|failed to fetch|connection (?:refused|reset)|超时|网络连接/i.test(detail)) {
-    return `检查更新失败: 国内网络直连 GitHub 可能超时或连接中断。请开启代理后重试，或通过百度网盘分流（提取码 rtj2）下载覆盖安装。原始错误：${detail}`;
+    return `检查更新失败: 国内网络直连 GitHub 可能超时或连接中断。请开启代理后重试，或从夸克网盘（${QUARK_MIRROR}）、百度网盘（${BAIDU_MIRROR}）下载安装包覆盖安装。原始错误：${detail}`;
   }
   return `检查更新失败: ${detail}`;
 }

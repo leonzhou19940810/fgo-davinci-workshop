@@ -269,7 +269,11 @@ impl Game for Native<'_> {
         Ok(())
     }
     fn restore(&mut self, target: &EmberTarget) -> Result<(), String> {
-        let level = block_on(restore_cn_ember_target(self.app.clone(), target.clone()))?;
+        let level = block_on(restore_cn_ember_target(
+            self.app.clone(),
+            target.clone(),
+            self.stop.clone(),
+        ))?;
         if level.current != target.current
             || level.cap != target.cap
             || level.remaining != Some(target.remaining)
@@ -322,6 +326,7 @@ impl Game for Native<'_> {
             self.app.clone(),
             t.clone(),
             t.cap,
+            self.stop.clone(),
         ))
     }
     fn renew(&mut self, index: usize, old: &EmberTarget, next: &EmberTarget) -> Result<(), String> {

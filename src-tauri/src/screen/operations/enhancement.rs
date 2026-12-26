@@ -9,10 +9,20 @@ impl SidecarClient {
         image_path: &Path,
         faces: &[PathBuf],
     ) -> Result<FindEnhancementServantGridResult, CvError> {
+        self.find_cn_servant_faces(image_path, faces, true)
+    }
+
+    pub fn find_cn_servant_faces(
+        &mut self,
+        image_path: &Path,
+        faces: &[PathBuf],
+        check_bond_eligibility: bool,
+    ) -> Result<FindEnhancementServantGridResult, CvError> {
         let mut req = request(
             SidecarCommand::FindEnhancementServantGrid,
             serde_json::json!({
                 "layout":"cn_bond", "faceTemplatePaths": faces, "faceThreshold":0.90,
+                "checkBondEligibility": check_bond_eligibility,
             }),
         )?;
         Self::add_image_path(&mut req, Some(image_path));

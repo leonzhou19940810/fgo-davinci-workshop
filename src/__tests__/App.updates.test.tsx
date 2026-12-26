@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 import { UPDATE_CHECK_CANCELLED, type UpdateCheckPreferences } from "../types/applicationUpdate";
 import { checkApplicationUpdate, type ApplicationUpdate } from "../features/settings/applicationUpdate";
+import { BAIDU_MIRROR, QUARK_MIRROR } from "../features/status/downloadMirrors";
 import { captureManualUpdateCheck, installAppMock, revealSettings } from "./helpers/AppFixtures";
 
 vi.mock("../features/settings/applicationUpdate", () => ({ checkApplicationUpdate: vi.fn() }));
@@ -62,7 +63,12 @@ describe("application update reminders", () => {
     const banner = await screen.findByRole("region", { name: "新版本提醒" });
     expect(banner).toHaveTextContent("发现新版本 v2.0.0（当前 v1.0.0）");
     expect(banner).toHaveTextContent("GitHub 仓库新版本");
-    expect(banner).toHaveTextContent(/开启代理.*应用内更新.*GitHub.*百度网盘分流.*rtj2.*覆盖安装/);
+    expect(banner).toHaveTextContent(/不能一键更新.*网盘.*覆盖安装.*开启代理/);
+    for (const [name, url] of [["夸克网盘", QUARK_MIRROR], ["百度网盘", BAIDU_MIRROR]]) {
+      await user.click(within(banner).getByRole("button", { name }));
+      expect(openUrl).toHaveBeenLastCalledWith(url);
+    }
+    vi.mocked(openUrl).mockClear();
     expect(within(banner).queryByRole("button", { name: "立即更新" })).toBeNull();
     expect(screen.queryByRole("region", { name: "更新日志" })).toBeNull();
     await user.click(within(banner).getByRole("button", { name: "前往 GitHub 下载" }));
@@ -120,7 +126,9 @@ describe("application update reminders", () => {
       check.mockRejectedValueOnce(new Error(detail));
       await user.click(section.getByRole("button", { name: "检查更新" }));
       const alert = await section.findByRole("alert");
-      expect(alert).toHaveTextContent(/国内网络直连 GitHub.*超时.*代理.*百度网盘分流.*rtj2/);
+      expect(alert).toHaveTextContent(/国内网络直连 GitHub.*超时.*代理.*网盘/);
+      expect(alert).toHaveTextContent(QUARK_MIRROR);
+      expect(alert).toHaveTextContent(BAIDU_MIRROR);
       expect(alert).toHaveTextContent(detail);
     }
     check.mockRejectedValueOnce("签名源下载地址不属于达·芬奇工房仓库");
