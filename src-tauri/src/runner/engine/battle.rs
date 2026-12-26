@@ -379,13 +379,16 @@ impl Runner {
                 .battle
                 .inactive_since
                 .get_or_insert_with(|| self.clock.now());
-            // Keep long NP cinematics within the existing loading allowance.
             let budget = unknown_screen_budget(
                 self.config.unknown_screen_timeout_count,
                 false,
                 self.config.chapter_clear,
             )
-            .max(Duration::from_secs(90));
+            .max(if self.battle.awaiting_attack_resolution() {
+                ATTACK_ANIMATION_ALLOWANCE
+            } else {
+                Duration::from_secs(90)
+            });
             if self.clock.elapsed(since) >= budget {
                 self.fail_action(
                     "Battle",

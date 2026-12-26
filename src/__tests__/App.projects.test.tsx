@@ -350,6 +350,91 @@ describe("App active project restore", () => {
     });
   });
 
+  it("says why the teams cannot be read and loads them on a retry", async () => {
+    installAppMock("project-1");
+    const original = vi.mocked(invoke).getMockImplementation()!;
+    let broken = true;
+    vi.mocked(invoke).mockImplementation((async (cmd, args) => {
+      if (cmd === "ensure_default_project" && broken) throw "项目配置格式错误（projects.json）";
+      return original(cmd, args);
+    }) as typeof invoke);
+    const user = userEvent.setup();
+    const view = renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await openFormation(user);
+    expect(await screen.findByRole("alert")).toHaveTextContent("读取队伍失败：项目配置格式错误（projects.json）");
+    // Empty slots that ignore every click must not be shown.
+    expect(view.container.querySelector(".slot-card")).toBeNull();
+    broken = false;
+    await user.click(screen.getByRole("button", { name: "重新读取" }));
+    await waitFor(() => expect(view.container.querySelectorAll(".slot-card")).toHaveLength(6));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("offers a new team when none is left and reports a failed creation", async () => {
+    installAppMock(null, { projectList: [] });
+    const original = vi.mocked(invoke).getMockImplementation()!;
+    let broken = true;
+    vi.mocked(invoke).mockImplementation((async (cmd, args) => {
+      if (cmd === "get_project_catalog") return { schemaVersion: 1, groups: [], ungroupedProjectIds: broken ? [] : ["new"] };
+      if (cmd !== "create_project") return original(cmd, args);
+      if (broken) throw "替换项目配置失败：拒绝访问";
+      return { id: "new", name: "默认队伍", slots: createInitialProjectSlots() };
+    }) as typeof invoke);
+    const user = userEvent.setup();
+    const view = renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await openFormation(user);
+    await user.click(await screen.findByRole("button", { name: "新建队伍" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("新建队伍失败：替换项目配置失败：拒绝访问");
+    broken = false;
+    await user.click(screen.getByRole("button", { name: "新建队伍" }));
+    await waitFor(() => expect(view.container.querySelectorAll(".slot-card")).toHaveLength(6));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("does not carry a failed copy over to another team", async () => {
+    installAppMock("project-1");
+    const original = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation((async (cmd, args) => {
+      if (cmd === "duplicate_project") throw "磁盘已满";
+      if (cmd === "update_project") throw "拒绝访问";
+      return original(cmd, args);
+    }) as typeof invoke);
+    const user = userEvent.setup();
+    renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await openFormation(user);
+    await user.click(screen.getByRole("button", { name: "队伍操作" }));
+    await user.click(await screen.findByRole("menuitem", { name: /复制/ }));
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: /复制|确定|确认|创建/ }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("复制队伍失败：磁盘已满");
+    // A later failed edit must not be hidden behind the older message.
+    await user.click(screen.getByRole("switch", { name: "自动使用茶壶" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("请重新改一次：拒绝访问"));
+    await user.click(screen.getByRole("button", { name: "第一套" }));
+    await user.click(await screen.findByText("第二套"));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+  });
+
+  it("shows an unsaved edit on the team page until it is saved", async () => {
+    installAppMock("project-1");
+    const original = vi.mocked(invoke).getMockImplementation()!;
+    let broken = true;
+    vi.mocked(invoke).mockImplementation((async (cmd, args) => {
+      if (cmd !== "update_project") return original(cmd, args);
+      if (broken) throw "替换项目配置失败：拒绝访问";
+      return (args as { project: Project }).project;
+    }) as typeof invoke);
+    const user = userEvent.setup();
+    renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await openFormation(user);
+    const teapot = await screen.findByRole("switch", { name: "自动使用茶壶" });
+    await user.click(teapot);
+    expect(await screen.findByRole("alert")).toHaveTextContent("请重新改一次：替换项目配置失败：拒绝访问");
+    broken = false;
+    await user.click(teapot);
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    expect(teapot).toBeChecked();
+  });
+
   it("blocks command navigation when no project is available", async () => {
     installAppMock(null, { projectList: [] });
     const user = userEvent.setup();

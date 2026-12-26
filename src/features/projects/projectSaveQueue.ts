@@ -141,12 +141,16 @@ export class ProjectSaveQueue {
     while (this.tails.has(id)) await this.tails.get(id);
   }
 
+  /** Why the latest edit of a field is not on disk, until that field is saved. */
+  failure(id: string | null): string | null {
+    const failed = id == null ? undefined : this.failures.get(id);
+    return failed?.size ? String(failed.values().next().value) : null;
+  }
+
   async wait(id: string): Promise<Project> {
     do { await this.drain(id); } while (this.tails.has(id));
-    const failed = this.failures.get(id);
-    if (failed?.size) {
-      throw new Error(`编队尚有保存失败的修改，请重新编辑保存后再试。 ${String(failed.values().next().value)}`);
-    }
+    const failed = this.failure(id);
+    if (failed) throw new Error(`编队尚有保存失败的修改，请重新编辑保存后再试。 ${failed}`);
     return this.latest(id);
   }
 }

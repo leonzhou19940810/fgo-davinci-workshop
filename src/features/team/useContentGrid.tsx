@@ -118,7 +118,6 @@ export function useContentGrid({
   const [clearAllCeConfirmOpen, setClearAllCeConfirmOpen] = useState(false);
   const [portraitSlotId, setPortraitSlotId] = useState<string | null>(null);
   const [portraitRefreshKey, setPortraitRefreshKey] = useState(0);
-  const [ownedGrandError, setOwnedGrandError] = useState<{ projectId: string; message: string } | null>(null);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } })
@@ -221,11 +220,7 @@ export function useContentGrid({
 
   const saveOwnedGrand = (slotId: string, servantId: number, change: OwnedGrandSlotChange) => {
     if (!activeProject) return;
-    const projectId = activeProject.id;
-    setOwnedGrandError(null);
-    void onUpdateOwnedGrandSlot(projectId, slotId, servantId, change).catch((error: unknown) => {
-      setOwnedGrandError({ projectId, message: String(error) });
-    });
+    void onUpdateOwnedGrandSlot(activeProject.id, slotId, servantId, change).catch(console.error);
   };
 
   const ownedGrandCeId = (target: OwnedGrandCeTarget) => {
@@ -647,7 +642,6 @@ export function useContentGrid({
     onClearSupportServant,
     openCeManager,
     openCePicker,
-    ownedGrandError,
     pickerBondByServantId,
     pickerOwnedCeIds,
     pickerOwnedServantIds,

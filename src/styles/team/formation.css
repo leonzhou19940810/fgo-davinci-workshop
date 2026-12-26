@@ -10,6 +10,16 @@
   overflow: hidden;
 }
 
+/* In the free space of the header, so the cards keep their height. */
+.formation-stage .team-stage { position: relative; }
+.team-stage-alert {
+  position: absolute;
+  inset: auto 28% 100%;
+  margin-block: 0 4px;
+  overflow-wrap: anywhere;
+}
+.team-stage-alert > span { display: block; }
+
 .formation-grid-viewport {
   flex: 1;
   min-width: 0;

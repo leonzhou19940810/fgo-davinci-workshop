@@ -42,6 +42,8 @@ enum Fault {
     LevelUp,
     /// A servant's bond level rises and the page names a golden apple as reward.
     BondReward,
+    /// The fading result page passes for the card screen at single speed.
+    FadingCards,
     /// Battle text beside the HUD's own command spell label.
     BattleWords(&'static str),
     /// The sidecar does not answer the request with this number.
@@ -53,6 +55,7 @@ struct Game {
     battles: u32,
     confirmations: u32,
     quartz_taps: u32,
+    speed_taps: u32,
     at_bottom: bool,
     drags: u32,
     fault: Fault,
@@ -81,6 +84,7 @@ impl TouchBackend for Pad {
         let mut game = self.0.lock_or_recover();
         let hit = |p: Point| (x, y) == p.to_physical(1920, 1080);
         game.quartz_taps += u32::from(hit(QUARTZ_ROW));
+        game.speed_taps += u32::from(hit(ATTACK_SCREEN_SPEED_BUTTON));
         game.phase = match game.phase {
             Phase::Support => Phase::Battle,
             Phase::Battle if hit(ATTACK_BUTTON) => Phase::Exp,
@@ -177,6 +181,7 @@ fn farm_configured(
         battles: 0,
         confirmations: 0,
         quartz_taps: 0,
+        speed_taps: 0,
         at_bottom: false,
         drags: 0,
         fault,
@@ -203,10 +208,18 @@ fn farm_configured(
         }
         let ap = matches!(game.phase, Phase::ApList | Phase::ApConfirm);
         let battle = game.phase == Phase::Battle;
+        let fading = game.phase == Phase::ApList
+            && game.fault == Fault::FadingCards
+            && game.battles == FAULT_AFTER
+            && game.faults_left > 0;
         let text = |text: &str| {
             Ok(json!({"fragments":[{"text":text, "region":req["region"], "ocrConfidence":0.99}]}))
         };
         match req["cmd"].as_str().unwrap() {
+            "detect" if fading => {
+                game.faults_left -= 1;
+                Ok(json!({"screen":"Attack"}))
+            }
             "detect" => {
                 let screen = match game.phase {
                     Phase::Support => "SupportSelect",
@@ -222,7 +235,8 @@ fn farm_configured(
                 "teapot":{"state":"off","point":{"x":0.61,"y":0.65}},
                 "stormPod":{"state":"off","point":{"x":0.39,"y":0.65}}})),
             "find_element_by_name" => {
-                Ok(json!({"found":battle && req["element"] == ATTACK_BUTTON_ELEMENT}))
+                let one = fading && req["element"] == ATTACK_SCREEN_SPEED_1_ELEMENT;
+                Ok(json!({"found":one || battle && req["element"] == ATTACK_BUTTON_ELEMENT}))
             }
             "probe_battle_ready" => {
                 Ok(json!({"ok":true, "attackFound":battle, "menuFound":battle}))
@@ -262,7 +276,7 @@ fn farm_configured(
                     QUOTE
                 })
             }
-            "ocr_region" if ap => text("行动力回复"),
+            "ocr_region" if ap && !fading => text("行动力回复"),
             "ocr_region" if game.phase == Phase::Exp && game.spoils(Fault::LevelUp) => {
                 text("御主等级 Lv.187 188 好友上限 行动力已全部回复 请点击游戏界面")
             }
@@ -510,4 +524,11 @@ fn a_real_ap_prompt_over_a_level_up_page_is_still_an_ap_prompt() {
         }
     }
     assert!(ap("行动力回复"));
+}
+
+#[test]
+fn a_fading_result_page_is_not_a_card_screen() {
+    let outcome = farm(Fault::FadingCards, 4);
+    outcome.assert_all_runs_finished();
+    assert_eq!(outcome.game.lock_or_recover().speed_taps, 0);
 }

@@ -241,6 +241,18 @@ impl Runner {
                 GuardedPoll::Proceed => {}
             }
             let effective_post_result = screens.previous(last_detected_screen);
+            // A fading result page can pass for the card screen. No cards can be
+            // open before the next battle starts, so do not touch its controls.
+            // Rank Up Quests count these frames themselves.
+            let screen = if screen == Screen::Attack
+                && self.battle.flow == BattleFlowState::PreBattle
+                && is_battle_result_screen(effective_post_result)
+                && self.rank_up_quest.is_none()
+            {
+                Screen::Unknown
+            } else {
+                screen
+            };
             let screen =
                 screens.observe(screen, single_chapter, self.clock.now(), settlement_budget)?;
             if !self.maintenance_accept_resume_screen(screen) {
@@ -743,11 +755,14 @@ impl Runner {
                     use click_firewall::NetworkRetryAction;
                     observe_unknown(&mut unknown_count, &mut unknown_since, self.clock.now());
                     let since = unknown_since.expect("first unknown observed");
-                    let budget = unknown_screen_budget(
+                    let mut budget = unknown_screen_budget(
                         self.config.unknown_screen_timeout_count,
                         is_battle_result_screen(effective_post_result),
                         self.config.chapter_clear,
                     );
+                    if self.battle.awaiting_attack_resolution() {
+                        budget = budget.max(ATTACK_ANIMATION_ALLOWANCE);
+                    }
                     if unknown_count >= 2 {
                         let mut action = self.handle_network_retry(screen, &mut network_retry)?;
                         if action == NetworkRetryAction::NoMatch {

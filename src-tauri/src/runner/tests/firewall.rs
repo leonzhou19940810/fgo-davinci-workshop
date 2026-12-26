@@ -80,7 +80,7 @@ impl ObservationPort for DialogFrame {
                 ..
             } => {
                 *reads += 1;
-                assert!(*reads <= 200, "guard rechecks bypassed the wait deadline");
+                assert!(*reads <= 400, "guard rechecks bypassed the wait deadline");
                 if slow_error {
                     clock.sleep(Duration::from_millis(1100));
                     return Err(CvError::Other("temporary OCR failure".into()));
@@ -705,7 +705,8 @@ fn defeat_guard_reobservations_do_not_renew_battle_or_unknown_deadlines() {
     for screen in [Screen::Battle, Screen::Unknown] {
         for slow_error in [false, true] {
             let (mut runner, calls) = animation_runner(screen, vec![], false);
-            runner.config.unknown_screen_timeout_count = 10; // 5 seconds, 90 for inactive Battle.
+            // Cards were submitted, so both wait for the whole attack animation.
+            runner.config.unknown_screen_timeout_count = 10;
             let clock = runner.clock.clone();
             let state = runner.state.clone();
             runner.io = io::RunnerIo::Offline(Box::new(DialogFrame::Repeating {
@@ -717,10 +718,11 @@ fn defeat_guard_reobservations_do_not_renew_battle_or_unknown_deadlines() {
             let start = clock.now();
             runner.run();
             let elapsed = clock.elapsed(start);
-            let (budget, message) = if screen == Screen::Battle {
-                (Duration::from_secs(90), "战斗画面长时间未恢复")
+            let budget = Duration::from_secs(180);
+            let message = if screen == Screen::Battle {
+                "战斗画面长时间未恢复"
             } else {
-                (Duration::from_secs(5), "无法识别当前画面")
+                "无法识别当前画面"
             };
             let state = state.lock().unwrap();
             assert!(

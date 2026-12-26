@@ -37,6 +37,7 @@ import { StatusBar } from "./features/status/StatusBar";
 import { UpdateReminderBanner } from "./features/status/UpdateReminderBanner";
 import { ApNoticePopover } from "./features/team/ApNoticePopover";
 import { ContentGrid } from "./features/team/ContentGrid";
+import { NoTeam } from "./features/team/NoTeam";
 import { FormationNavigationWheel } from "./features/team/FormationNavigationWheel";
 import { MysticCodeSelector } from "./features/team/MysticCodeSelector";
 
@@ -316,9 +317,12 @@ function App({
     handleSlotsChange,
     handleUpdateOwnedGrandSlot,
     handleUpdateProject,
+    loadProjects,
     partyLineup,
     partyMembers,
     partyServantIds,
+    projectError,
+    projectsLoaded,
     refreshProjectCatalog,
     refreshProjects,
     slots
@@ -338,6 +342,7 @@ function App({
     startupReady,
   });
 
+  const unsavedEdit = projectWrites.failure(activeProjectId);
   const draftKey = JSON.stringify([server, activeProject?.id ?? null]);
   const storyPushDraft = storyPushDrafts.get(draftKey);
   const setStoryPushDraft = useCallback((update: SetStateAction<MainStoryPushOptions | undefined>) => {
@@ -868,9 +873,15 @@ function App({
                 ) : (
                   <>
                     <Box className="team-stage">
+                      {activeProject && (projectError || unsavedEdit) && (
+                        <Text as="p" size="1" color="red" role="alert" align="center" className="team-stage-alert">
+                          {projectError && <span>{projectError}</span>}
+                          {unsavedEdit && <span>刚才的编队改动没有全部保存，请重新改一次：{unsavedEdit}</span>}
+                        </Text>
+                      )}
                       <Box className="team-stage-body">
-                        <ContentGrid
-                          key={activeProject?.id}
+                        {activeProject ? <ContentGrid
+                          key={activeProject.id}
                           servants={servants}
                           craftEssences={craftEssences}
                           slots={slots}
@@ -882,7 +893,8 @@ function App({
                           onUpdateOwnedGrandSlot={handleUpdateOwnedGrandSlot}
                           onClearSupportServant={handleClearSupportServant}
                           accountSnapshot={accountSnapshot}
-                        />
+                        /> : <NoTeam error={projectError} loaded={projectsLoaded} onRetry={loadProjects}
+                          onCreate={() => handleCreateProject("默认队伍")} />}
                       </Box>
                     </Box>
                     <Flex justify="between" align="center" className="page-footer" gap="3">

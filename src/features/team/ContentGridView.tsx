@@ -6,7 +6,7 @@ import {
   SortableContext,
   rectSortingStrategy
 } from "@dnd-kit/sortable";
-import { AlertDialog, Box, Button, Flex, Text } from "@radix-ui/themes";
+import { AlertDialog, Box, Button, Flex } from "@radix-ui/themes";
 import { CraftEssenceManageDialog } from "./CraftEssenceManageDialog";
 import { CraftEssenceSelectDialog } from "./CraftEssenceSelectDialog";
 import { PortraitSelectDialog } from "./PortraitSelectDialog";
@@ -47,7 +47,6 @@ export function ContentGridView({
   onClearSupportServant,
   openCeManager,
   openCePicker,
-  ownedGrandError,
   pickerBondByServantId,
   pickerOwnedCeIds,
   pickerOwnedServantIds,
@@ -88,9 +87,6 @@ export function ContentGridView({
 }: ReturnType<typeof useContentGrid>) {
   return (
     <>
-      {ownedGrandError && ownedGrandError.projectId === activeProject?.id && (
-        <Text as="p" size="2" color="red" role="alert">保存冠位设置失败：{ownedGrandError.message}</Text>
-      )}
       <DndContext
         sensors={sensors}
         collisionDetection={closestCenter}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke, listen } from "../../tauri";
 import {
   normalizeBattleStartPanel,
@@ -58,6 +58,8 @@ export function useProjectWorkspace({
   setSkillEditorLayout: React.Dispatch<React.SetStateAction<SkillEditorLayout>>;
   startupReady: boolean;
 }) {
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
+  const [projectError, setProjectError] = useState<string | null>(null);
   const persistActiveProjectId = useCallback((id: string | null) => {
     void invoke("set_active_project_id", { activeProjectId: id }).catch(console.error);
   }, []);
@@ -65,6 +67,7 @@ export function useProjectWorkspace({
   const handleProjectSelect = useCallback(
     (id: string | null) => {
       activeProjectIdRef.current = id;
+      setProjectError(null);
       setActiveProjectId(id);
       persistActiveProjectId(id);
     },
@@ -81,6 +84,8 @@ export function useProjectWorkspace({
       invoke<GrandClassDefinition[]>("get_grand_class_definitions"),
     ]);
     if (refreshId !== projectRefreshIdRef.current) return;
+    setProjectError(null);
+    setProjectsLoaded(true);
     projectWrites.refresh(loaded, since);
     const list = projectWrites.snapshot();
     setProjectCatalog(
@@ -105,10 +110,17 @@ export function useProjectWorkspace({
   // Load the project list at startup so the team-builder can read/write
   // `supportServantId` directly off the active project. The active project id
   // is also backend-owned, so app restarts reopen the last chosen lineup.
+  const reportFailure = useCallback((action: string) => (error: unknown) => {
+    console.error(error);
+    setProjectError(`${action}失败：${String(error)}`);
+  }, []);
+  const loadProjects = useCallback(() => {
+    invoke("ensure_default_project").then(refreshProjects)
+      .catch(reportFailure("读取队伍"));
+  }, [refreshProjects, reportFailure]);
   useEffect(() => {
-    if (!startupReady) return;
-    void invoke("ensure_default_project").then(refreshProjects).catch(console.error);
-  }, [refreshProjects, startupReady]);
+    if (startupReady) loadProjects();
+  }, [loadProjects, startupReady]);
 
   useEffect(() => {
     if (!startupReady) return;
@@ -326,14 +338,15 @@ export function useProjectWorkspace({
     grandClass: GrandClass = "saber",
     groupId: string | null = null,
   ) => {
+    setProjectError(null);
     invoke<Project>("create_project", { name, advancedMode, grandClass, groupId })
       .then((p) => {
         projectWrites.add(p);
         handleProjectSelect(p.id);
         void refreshProjectCatalog();
       })
-      .catch(console.error);
-  }, [handleProjectSelect, refreshProjectCatalog, projectWrites]);
+      .catch(reportFailure("新建队伍"));
+  }, [handleProjectSelect, refreshProjectCatalog, projectWrites, reportFailure]);
 
   const handleRenameProject = useCallback(
     (id: string, name: string) => {
@@ -345,26 +358,28 @@ export function useProjectWorkspace({
   );
 
   const handleDuplicateProject = useCallback((id: string, name: string) => {
+    setProjectError(null);
     projectWrites.wait(id).then(() => invoke<Project>("duplicate_project", { sourceId: id, name }))
       .then((p) => {
         projectWrites.add(p);
         handleProjectSelect(p.id);
         void refreshProjectCatalog();
       })
-      .catch(console.error);
-  }, [handleProjectSelect, refreshProjectCatalog, projectWrites]);
+      .catch(reportFailure("复制队伍"));
+  }, [handleProjectSelect, refreshProjectCatalog, projectWrites, reportFailure]);
 
   const handleDeleteProject = useCallback(
     (id: string) => {
+      setProjectError(null);
       projectWrites.drain(id).then(() => invoke("delete_project", { id }))
         .then(() => {
           projectWrites.remove(id);
           if (activeProjectIdRef.current === id) handleProjectSelect(projectWrites.snapshot()[0]?.id ?? null);
           void refreshProjectCatalog();
         })
-        .catch(console.error);
+        .catch(reportFailure("删除队伍"));
     },
-    [activeProjectIdRef, handleProjectSelect, refreshProjectCatalog, projectWrites]
+    [activeProjectIdRef, handleProjectSelect, refreshProjectCatalog, projectWrites, reportFailure]
   );
 
   const handleCreateProjectGroup = useCallback(async (name: string) => {
@@ -427,9 +442,12 @@ export function useProjectWorkspace({
     handleSlotsChange,
     handleUpdateOwnedGrandSlot,
     handleUpdateProject,
+    loadProjects,
     partyLineup,
     partyMembers,
     partyServantIds,
+    projectError,
+    projectsLoaded,
     refreshProjectCatalog,
     refreshProjects,
     slots
