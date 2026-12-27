@@ -378,12 +378,19 @@ esac
 
     #[cfg(unix)]
     fn capture_device(script: &str) -> (tempfile::TempDir, Adb) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let mut adb = Adb::test_device("emulator-5554");
         adb.adb_path = dir.path().join("adb");
-        std::fs::write(adb.path(), format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(adb.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Another test can start a process while this one still has the script open
+        // for writing, and Linux then refuses to run it (`Text file busy`). So the
+        // file is written by a process of its own.
+        let written = adb_command("sh")
+            .args(["-c", r#"printf '%s' "$1" > "$0" && chmod 755 "$0""#])
+            .arg(adb.path())
+            .arg(format!("#!/bin/sh\n{script}\n"))
+            .status()
+            .unwrap();
+        assert!(written.success());
         (dir, adb)
     }
 
