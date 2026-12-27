@@ -154,6 +154,92 @@ fn require_preview(cv: &mut SidecarClient, frame: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+/// The name under the card. `U－奥尔加玛丽` is read with 0.913 in the narrow box, so a
+/// slightly blurred frame gave no name at all on 2026-12-27. The wider box is clearer
+/// but also takes in the numbers beside it.
+fn shows_name(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    name: &str,
+    allowed_ids: &[u32],
+) -> Result<bool, String> {
+    for area in [rect(55, 466, 253, 485), rect(45, 463, 265, 488)] {
+        if matched_name(&name_in(&rows(cv, frame, area)?), name, allowed_ids) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn name_in(rows: &[OcrFragment]) -> String {
+    let written = |r: &&OcrFragment| r.text.chars().any(|c| !c.is_ascii_digit());
+    rows.iter()
+        .filter(|r| r.ocr_confidence >= 0.90)
+        .filter(written)
+        .map(|r| r.text.replace('奧', "奥"))
+        .collect()
+}
+
+/// Reads the preview on new frames for a few seconds before giving up. The page fades
+/// in, and a stream that has just started is blurred. The last error counts.
+fn settled_preview(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    name: &str,
+    allowed_ids: &[u32],
+) -> Result<BondQuote, String> {
+    let mut last = preview_read(cv, frame, name, allowed_ids);
+    for _ in 0..8 {
+        if last.is_ok() {
+            break;
+        }
+        cancel.wait(Duration::from_millis(350));
+        refresh(cv, frame, device, cancel)?;
+        last = preview_read(cv, frame, name, allowed_ids);
+    }
+    last
+}
+
+/// The card of a bond essence has no title of its own. A tap the game ignored
+/// leaves it there, and it must still be known for the next tap.
+fn still_after_bond(screen: Screen, action: SettlementAction) -> bool {
+    screen == Screen::BattleResultBond
+        || matches!(action, SettlementAction::Upgrade | SettlementAction::Reward("牵绊礼装"))
+}
+
+/// Any text where the result page has its title or its prompt. That page may be read
+/// only in part, and the tap that skips the animation would close it.
+fn result_showing(cv: &mut SidecarClient, frame: &Path) -> Result<bool, String> {
+    Ok(!rows(cv, frame, rect(390, 106, 842, 166))?.is_empty()
+        || !rows(cv, frame, rect(300, 450, 650, 540))?.is_empty())
+}
+
+/// One tap skips the animation. A second one would close the result behind it, which
+/// is the proof that the lantern was used, so taps are few and far apart.
+#[derive(Default)]
+struct AnimationSkip {
+    away: u32,
+    taps: u32,
+    last: Option<Instant>,
+}
+impl AnimationSkip {
+    /// `playing` is taken from a new frame that shows neither the page nor the result.
+    fn due(&mut self, playing: bool, now: Instant) -> bool {
+        self.away = if playing { self.away + 1 } else { 0 };
+        let rested = self
+            .last
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(4));
+        if self.away < 2 || self.taps >= 3 || !rested {
+            return false;
+        }
+        self.taps += 1;
+        self.last = Some(now);
+        true
+    }
+}
+
 fn preview_read(
     cv: &mut SidecarClient,
     frame: &Path,
@@ -161,12 +247,7 @@ fn preview_read(
     allowed_ids: &[u32],
 ) -> Result<BondQuote, String> {
     require_preview(cv, frame)?;
-    let read_name: String = rows(cv, frame, rect(55, 466, 253, 485))?
-        .iter()
-        .filter(|r| r.ocr_confidence >= 0.90)
-        .map(|r| r.text.as_str())
-        .collect();
-    if !matched_name(&read_name, name, allowed_ids) {
+    if !shows_name(cv, frame, name, allowed_ids)? {
         return Err("从者预览上的姓名与满绊对象不一致".into());
     }
     let (level, previous_cap) = pair(cv, frame, rect(329, 175, 421, 219))?;
@@ -203,6 +284,7 @@ enum SettlementAction {
     CloseFriendLimit,
     Upgrade,
     Reward(&'static str),
+    CloseNewEssence,
 }
 
 fn settlement_action(
@@ -246,6 +328,17 @@ fn settlement_action(
             && (p.y - at.y).abs() < dy)
             .then_some(p)
     };
+    // The gauges behind the prompt can join it: a report of 2026-12-27 has
+    // `一请点击游戏界面` on every frame of a bond level-up.
+    let prompt = |at: Point, dy: f64| {
+        const LABEL: &str = "请点击游戏界面";
+        rows.iter()
+            .map(|r| (r, canonical(&r.text)))
+            .find(|(_, text)| {
+                text.contains(LABEL) && text.chars().count() <= LABEL.chars().count() + 2
+            })
+            .and_then(|(_, text)| located(&text, at, 0.09, dy))
+    };
     // A continuation modal takes precedence over the loot page beneath it.
     // The only permitted action is the left exit, never the repeat button.
     if screen == Screen::BattleResultContinue || text.contains("连续出击") {
@@ -284,7 +377,7 @@ fn settlement_action(
         let point = if text.contains("关闭") {
             located("关闭", Point::new(0.50, 0.80), 0.075, 0.10)
         } else {
-            located("请点击游戏界面", Point::new(0.50, 0.90), 0.09, 0.075)
+            prompt(Point::new(0.50, 0.90), 0.075)
         }?;
         let action = if upgrade {
             SettlementAction::Upgrade
@@ -292,6 +385,18 @@ fn settlement_action(
             SettlementAction::Reward(reward?)
         };
         return Some((action, point));
+    }
+    // Bond 10 shows its Craft Essence as a full card without any title. One that is
+    // new to the account then opens its own page, seen on 2026-12-27.
+    if screen == Screen::Unknown && !modal_registry::contains_reward_receipt_danger(rows, &[]) {
+        if let Some(close) = located("关闭", Point::new(0.035, 0.058), 0.03, 0.03) {
+            return located("概念礼装", Point::new(0.942, 0.105), 0.05, 0.03)
+                .map(|_| (SettlementAction::CloseNewEssence, close));
+        }
+        if after_bond && located("概念礼装", Point::new(0.50, 0.85), 0.06, 0.04).is_some() {
+            return prompt(Point::new(0.50, 0.957), 0.04)
+                .map(|point| (SettlementAction::Reward("牵绊礼装"), point));
+        }
     }
     if text.contains("关闭") || text.contains("已达上限") {
         return None;
@@ -453,8 +558,7 @@ fn settle(
                     SettlementStep::Arrived => return Ok(()),
                     SettlementStep::Wait => 400,
                     SettlementStep::Tap(screen, action, _) => {
-                        after_bond = screen == Screen::BattleResultBond
-                            || action == SettlementAction::Upgrade;
+                        after_bond = still_after_bond(screen, action);
                         650
                     }
                 };

@@ -97,6 +97,72 @@ pub(crate) fn renew_matching_inventory_targets(
     Ok(())
 }
 
+/// A verified swap changed the party in the game. The saved team follows, or
+/// the next task would start from the old party and refuse to go on.
+pub(crate) fn follow_rotation(
+    app: &crate::ProfileApp,
+    before: &Project,
+    after: &Project,
+) -> Result<(), String> {
+    let _guard = app.state::<ProjectStoreLock>().inner().lock()?;
+    let mut projects = read_projects(app)?;
+    let Some(saved) = projects.iter_mut().find(|p| p.id == before.id) else {
+        return Ok(());
+    };
+    if !follow_seats(saved, before, after) {
+        return Ok(());
+    }
+    write_projects(app, &projects)?;
+    let _ = app.emit("external-projects-updated", ());
+    Ok(())
+}
+
+/// Only a seat that still holds what the task swapped out, and only what the swap
+/// changed. A seat edited since the task began, or a servant already placed
+/// elsewhere, is the player's choice.
+fn follow_seats(saved: &mut Project, before: &Project, after: &Project) -> bool {
+    let mut changed = false;
+    for new in &after.slots {
+        let Some(old) = before
+            .slots
+            .iter()
+            .find(|s| s.id == new.id && s.servant_id != new.servant_id)
+        else {
+            continue;
+        };
+        if saved.slots.iter().any(|s| s.kind == "servant" && s.servant_id == new.servant_id) {
+            continue;
+        }
+        let Some(seat) = saved.slots.iter_mut().find(|s| {
+            s.id == new.id
+                && s.kind == "servant"
+                && s.servant_id == old.servant_id
+                && s.craft_essence_id == old.craft_essence_id
+                && owned_grand(s) == owned_grand(old)
+        }) else {
+            continue;
+        };
+        seat.servant_id = new.servant_id;
+        seat.servant_variant_key = None;
+        seat.clear_owned_grand();
+        if new.craft_essence_id != old.craft_essence_id {
+            seat.craft_essence_id = new.craft_essence_id;
+            seat.craft_essence_ids.clone_from(&new.craft_essence_ids);
+            seat.owned_craft_essence_mlb = new.owned_craft_essence_mlb;
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn owned_grand(slot: &crate::models::ProjectSlot) -> (bool, [Option<u32>; 2], Option<bool>) {
+    (
+        slot.owned_grand_mode,
+        [slot.owned_grand_bond_craft_essence_id, slot.owned_grand_craft_essence_id],
+        slot.owned_grand_craft_essence_mlb,
+    )
+}
+
 fn renew_matching(
     projects: &mut [Project],
     previous: &crate::models::EmberTarget,
@@ -158,6 +224,55 @@ mod tests {
             .collect();
         assert_eq!(levels, [vec![30, 20], vec![21], vec![30]]);
         assert!(!renew_matching(&mut projects, &target("甲", 20), &target("甲", 30)));
+    }
+
+    #[test]
+    fn a_saved_team_follows_a_swap_but_keeps_what_the_player_changed() {
+        let team = |seats: [(u32, Option<u32>); 3]| -> Project {
+            let slots: Vec<_> = seats
+                .iter()
+                .enumerate()
+                .map(|(i, (servant, essence))| {
+                    serde_json::json!({"id": format!("slot-{i}"), "type": "servant",
+                        "servantId": servant, "craftEssenceId": essence})
+                })
+                .collect();
+            serde_json::from_value(serde_json::json!({"id":"p","name":"队","slots":slots}))
+                .unwrap()
+        };
+        let seats = |p: &Project| -> Vec<_> {
+            p.slots.iter().map(|s| (s.servant_id.unwrap(), s.craft_essence_id)).collect()
+        };
+        let before = team([(107, Some(2437)), (297, Some(1410)), (294, Some(2020))]);
+        // Seat 1 kept its essence, seat 2 gave it up to stay within the cost.
+        let after = team([(107, Some(2437)), (76, Some(1410)), (367, None)]);
+        let mut saved = before.clone();
+        assert!(follow_seats(&mut saved, &before, &after));
+        assert_eq!(seats(&saved), seats(&after));
+        assert!(!follow_seats(&mut saved, &before, &after));
+
+        let mut edited = team([(107, Some(2437)), (32, Some(1410)), (294, Some(2020))]);
+        assert!(follow_seats(&mut edited, &before, &after));
+        assert_eq!(seats(&edited), [(107, Some(2437)), (32, Some(1410)), (367, None)]);
+
+        // The leaving servant's own grand essences do not pass to the next one, and
+        // a setting the swap did not touch stays as the player left it.
+        let mut before_grand = before.clone();
+        before_grand.slots[1].owned_grand_bond_craft_essence_id = Some(2401);
+        let mut kept = before_grand.clone();
+        kept.slots[1].craft_essence_mlb_required = false;
+        assert!(follow_seats(&mut kept, &before_grand, &after));
+        assert_eq!(kept.slots[1].servant_id, Some(76));
+        assert_eq!(kept.slots[1].owned_grand_bond_craft_essence_id, None);
+        assert!(!kept.slots[1].craft_essence_mlb_required);
+        let mut regranded = before_grand.clone();
+        regranded.slots[1].owned_grand_mode = true;
+        follow_seats(&mut regranded, &before_grand, &after);
+        assert_eq!(regranded.slots[1].servant_id, Some(297));
+
+        let mut elsewhere = team([(76, None), (297, Some(1410)), (32, None)]);
+        assert!(!follow_seats(&mut elsewhere, &before, &after));
+        assert_eq!(seats(&elsewhere), [(76, None), (297, Some(1410)), (32, None)]);
     }
 
     #[test]

@@ -81,6 +81,7 @@ pub(super) fn task() -> MaintenanceTask {
         pending_digest_batch: None,
         rotation_record: None,
         pending_successors: BTreeMap::new(),
+        retired_servants: BTreeSet::new(),
         dreamfire_usage_by_servant: BTreeMap::new(),
         pending_auto_dreamfire_workflow_id: None,
         active_bond_workflow_id: None,
@@ -557,6 +558,81 @@ fn bond_task() -> MaintenanceTask {
         ..Default::default()
     });
     t
+}
+
+#[test]
+fn a_name_two_servants_share_is_resolved_in_the_bound_party() {
+    // 2026-12-27 19:19: two servants are called 莫德雷德, only one was on the
+    // bench, and the farm stopped. 所罗门 is No.83 and No.152 here.
+    let mut t = bond_task();
+    t.project.slots = serde_json::from_value(serde_json::json!([
+        {"id":"a","type":"servant","servantId":444},
+        {"id":"b","type":"servant","servantId":83},
+    ]))
+    .unwrap();
+    t.config.auto_dreamfire.as_mut().unwrap().whitelist_servant_ids = vec![444];
+    t.config.bond_rotation = Some(crate::models::BondRotationSettings {
+        enabled: true,
+        slots: vec![crate::models::BondRotationSlot {
+            slot_id: "b".into(),
+            candidates: vec![16, 83],
+        }],
+        ..Default::default()
+    });
+    let observe = |t: &mut MaintenanceTask| {
+        t.observed_bond("所罗门", 10, true, |_| Ok(Default::default()))
+    };
+    assert_eq!(observe(&mut t), Ok(BondHandling::Rotate));
+    // The whitelist names No.83. The other bearer of the name changes nothing.
+    t.config.auto_dreamfire.as_mut().unwrap().whitelist_servant_ids = vec![83, 152];
+    assert_eq!(observe(&mut t), Ok(BondHandling::Dreamfire(83)));
+
+    // Both in one party. The seats are read by portrait after the fight. A
+    // lantern is spent only when the name proves whose bond rose.
+    t.project.slots.push(
+        serde_json::from_value(serde_json::json!({"id":"c","type":"servant","servantId":152}))
+            .unwrap(),
+    );
+    assert!(observe(&mut t).is_err());
+    t.config.auto_dreamfire.as_mut().unwrap().whitelist_servant_ids = vec![152];
+    assert!(observe(&mut t).unwrap_err().contains("两位「所罗门」"));
+    t.config.auto_dreamfire.as_mut().unwrap().whitelist_servant_ids = vec![444];
+    assert_eq!(observe(&mut t), Ok(BondHandling::Rotate));
+}
+
+#[test]
+fn a_task_remembers_whom_it_swapped_out() {
+    let record = |old: u32, new: u32, level: u32| rotation::RotationRecord {
+        plan: serde_json::from_value(serde_json::json!({
+            "slotId":"b", "slotIndex":1, "oldServantId":old, "newServantId":new,
+            "sourceBond":{"level":level,"cap":10}, "candidateBond":{"level":5,"cap":10}
+        }))
+        .unwrap(),
+        phase: rotation::RotationPhase::Verified,
+        before_signatures: vec![],
+    };
+    let mut t = bond_task();
+    let settle = |t: &mut MaintenanceTask, new, count| {
+        let mut next = t.project.clone();
+        next.slots[1].servant_id = Some(new);
+        let saved = t.project.clone();
+        t.settle_rotation(next, count, || Ok(vec![saved]), |_| Ok(Default::default()), |_| Ok(()))
+            .unwrap();
+    };
+    // At 9 of 10 No.50 still earns, and may be wanted for another seat.
+    t.rotation_record = Some(serde_json::to_value(record(50, 83, 9)).unwrap());
+    settle(&mut t, 83, 1);
+    assert!(t.rotation_check().unwrap().retired.is_empty());
+    t.rotation_record = Some(serde_json::to_value(record(83, 2, 10)).unwrap());
+    settle(&mut t, 2, 1);
+    assert_eq!(t.rotation_check().unwrap().retired, BTreeSet::from([83]));
+    // A check without a swap changes nothing, and older journals have no list.
+    settle(&mut t, 2, 0);
+    let mut saved = serde_json::to_value(&t).unwrap();
+    assert_eq!(saved["retiredServants"], serde_json::json!([83]));
+    saved.as_object_mut().unwrap().remove("retiredServants");
+    let old: MaintenanceTask = serde_json::from_value(saved).unwrap();
+    assert!(old.rotation_check().unwrap().retired.is_empty());
 }
 
 #[test]

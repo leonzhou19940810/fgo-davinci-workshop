@@ -298,6 +298,18 @@ use crate::commands::automation::cn_activity::{
 /// Nothing is tapped meanwhile, so a long wait costs only time.
 const RAID_RETURN_TIMEOUT: Duration = Duration::from_secs(60);
 const RAID_REWARD_SETTLE: Duration = Duration::from_millis(1500);
+const ESSENCE_PAGE_CLOSE_AREA: crate::screen::NormRect = crate::screen::NormRect {
+    x: 0.0,
+    y: 0.0,
+    w: 0.07,
+    h: 0.12,
+};
+const ESSENCE_PAGE_KIND_AREA: crate::screen::NormRect = crate::screen::NormRect {
+    x: 0.88,
+    y: 0.07,
+    w: 0.12,
+    h: 0.07,
+};
 
 /// One settlement owns the map until a single verified row tap reaches support/AP.
 /// This is separate from Continue's own latch, which must retain its existing semantics.
@@ -562,7 +574,7 @@ impl Runner {
         if reading == RaidList::Unreadable {
             state.stable = None;
             if !state.accounted {
-                self.continue_past_raid_reward()?;
+                self.continue_past_bond_reward()?;
             }
             return Ok(GuardedPoll::Reobserve);
         }
@@ -644,7 +656,11 @@ impl Runner {
     /// Reaching bond 10 shows the new Craft Essence between the results and the
     /// map, and it stays until tapped. On 2026-12-25 a run waited there until it
     /// timed out. Only the game's own prompt, read twice, permits the tap.
-    fn continue_past_raid_reward(&mut self) -> AutomationResult<()> {
+    /// A Craft Essence new to the account then opens its own page.
+    fn continue_past_bond_reward(&mut self) -> AutomationResult<()> {
+        if self.close_new_essence_page()? {
+            return Ok(());
+        }
         fn prompted(port: &mut dyn io::ObservationPort) -> io::Reading<bool> {
             let rows = port.ocr(CN_REWARD_CONTINUE_OCR_AREA)?.fragments;
             Ok(cn_reward_continue_ocr_point(&rows).is_some())
@@ -662,12 +678,47 @@ impl Runner {
             |port| Ok(prompted(port).recoverable()?.unwrap_or(false)),
         )?;
         if sent {
-            self.emit("BattleResult", "获得羁绊奖励，点击继续返回柱子战");
+            self.emit("BattleResult", "获得羁绊奖励，点击继续");
             // Let the card leave before looking again. A lost tap is repeated
             // only while the same prompt stays, within the return timeout.
             self.clock.sleep(RAID_REWARD_SETTLE);
         }
         Ok(())
+    }
+
+    /// On 2026-12-27 the page of a first bond essence stood between two result
+    /// pages until the run stopped. It has `关闭` in one corner and `概念礼装`
+    /// under the name in the other. Both are read again before the tap.
+    pub(in crate::runner) fn close_new_essence_page(&mut self) -> AutomationResult<bool> {
+        fn close(port: &mut dyn io::ObservationPort) -> io::Reading<Option<Point>> {
+            let mut find = |word: &str, area| -> io::Reading<Option<Point>> {
+                let rows = port.ocr(area)?.fragments;
+                Ok(rows
+                    .iter()
+                    .find(|f| f.ocr_confidence >= 0.85 && f.text.trim() == word)
+                    .map(|f| {
+                        Point::new(f.region.x + f.region.w / 2.0, f.region.y + f.region.h / 2.0)
+                    }))
+            };
+            if find("概念礼装", ESSENCE_PAGE_KIND_AREA)?.is_none() {
+                return Ok(None);
+            }
+            find("关闭", ESSENCE_PAGE_CLOSE_AREA)
+        }
+        let Some(point) = close(self.observations()).recoverable()?.unwrap_or(None) else {
+            return Ok(false);
+        };
+        let sent = self.touch.dispatch_if(
+            self.io.port(),
+            &self.cancel,
+            Gesture::Tap(point),
+            |port| Ok(close(port).recoverable()?.unwrap_or(None).is_some()),
+        )?;
+        if sent {
+            self.emit("BattleResult", "关闭新获得的羁绊礼装详情页");
+            self.clock.sleep(RAID_REWARD_SETTLE);
+        }
+        Ok(sent)
     }
 
     fn handoff_after_settlement(&mut self) -> AutomationResult<GuardedPoll> {

@@ -67,11 +67,20 @@ pub(super) fn cn_identity_name_key(value: &str) -> String {
         .collect()
 }
 
-pub(super) fn resolve_cn_identity_name_in(
+/// The dash of `Ｕ－奥尔加玛丽` or `ＵＤＫ－巴格斯特` can be read as the character 一.
+fn is_written_as(name: &str, key: &str) -> bool {
+    const DASHES: [char; 4] = ['－', '-', '—', '‐'];
+    cn_identity_name_key(name) == key
+        || (name.contains(DASHES)
+            && cn_identity_name_key(&name.replace(DASHES, "一")) == key.replace('ー', "一"))
+}
+
+/// Every allowed servant that carries this name, never none.
+fn cn_identities_named_in(
     names_by_id: &HashMap<u32, Vec<String>>,
     name: &str,
     allowed_ids: &[u32],
-) -> Result<u32, String> {
+) -> Result<Vec<u32>, String> {
     let key = cn_identity_name_key(name);
     if key.is_empty() || allowed_ids.is_empty() {
         return Err("缺少可核对的从者名称或原队自有从者".into());
@@ -82,16 +91,32 @@ pub(super) fn resolve_cn_identity_name_in(
         .filter(|id| {
             names_by_id
                 .get(id)
-                .is_some_and(|names| names.iter().any(|n| cn_identity_name_key(n) == key))
+                .is_some_and(|names| names.iter().any(|n| is_written_as(n, &key)))
         })
         .collect::<Vec<_>>();
     matched.sort_unstable();
     matched.dedup();
-    match matched.as_slice() {
+    if matched.is_empty() {
+        return Err("从者名称未能与原队伍的自有从者匹配".into());
+    }
+    Ok(matched)
+}
+
+pub(super) fn resolve_cn_identity_name_in(
+    names_by_id: &HashMap<u32, Vec<String>>,
+    name: &str,
+    allowed_ids: &[u32],
+) -> Result<u32, String> {
+    match cn_identities_named_in(names_by_id, name, allowed_ids)?.as_slice() {
         [id] => Ok(*id),
-        [] => Err("从者名称未能与原队伍的自有从者匹配".into()),
         _ => Err("原队伍中有多个同名从者，请核对目标职阶".into()),
     }
+}
+
+/// All of the task's own servants with this name. Two classes can share it.
+pub(crate) fn cn_servants_named(name: &str, allowed_ids: &[u32]) -> Result<Vec<u32>, String> {
+    let names = cn_servant_identity_names_index()?;
+    cn_identities_named_in(names.as_ref(), name, allowed_ids)
 }
 
 /// Resolve an exact localized name only inside the task's explicitly bound

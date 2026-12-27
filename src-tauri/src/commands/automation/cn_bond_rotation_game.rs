@@ -23,6 +23,9 @@ pub(crate) struct RotationCheck {
     pub record: Option<RotationRecord>,
     pub scope: RotationScope,
     pub excluded: BTreeSet<String>,
+    /// Servants this task has already swapped out for a full bond. They are
+    /// looked for last: finding one costs time and it cannot come back in.
+    pub retired: BTreeSet<u32>,
 }
 
 impl RotationCheck {
@@ -68,9 +71,12 @@ fn compact(s: &str) -> String {
 }
 pub(super) fn parse_gauge(s: &str) -> Option<BondGauge> {
     let text = compact(s);
-    let rest = text
-        .strip_prefix("牵绊等级")
-        .or_else(|| text.strip_prefix("羁绊等级"))?;
+    // `牵绊等级10/10` on a small card is read as `拿绊等级10/10` every time. The
+    // first character says nothing the rest of the label does not.
+    let (before, rest) = text.split_once("绊等级")?;
+    if before.chars().count() > 1 {
+        return None;
+    }
     let (a, b) = rest.split_once('/')?;
     let gauge = BondGauge {
         level: a.parse().ok()?,
@@ -91,9 +97,13 @@ fn contains(r: NormRect, p: Point) -> bool {
 fn center(r: NormRect) -> Point {
     Point::new(r.x + r.w / 2., r.y + r.h / 2.)
 }
+#[cfg(test)]
 pub(super) fn cards(rows: &[OcrFragment]) -> Vec<Card> {
+    cards_above(rows, 0.94)
+}
+fn cards_above(rows: &[OcrFragment], gauge_confidence: f64) -> Vec<Card> {
     rows.iter()
-        .filter(|r| r.ocr_confidence >= 0.94)
+        .filter(|r| r.ocr_confidence >= gauge_confidence)
         .filter_map(|row| {
             let bond = parse_gauge(&row.text)?;
             let p = center(row.region);
@@ -274,6 +284,22 @@ pub(super) fn has_title(rows: &[OcrFragment], title: &str) -> bool {
         .contains(title)
 }
 
+/// `第 5 位的从者应为「芦屋道满」`, for each seat that differs.
+fn differing_seats(issues: &[crate::runner::TeamCheckIssue]) -> String {
+    let seats: Vec<_> = issues
+        .iter()
+        .map(|issue| {
+            let part = match issue.kind {
+                crate::runner::TeamCheckKind::CraftEssence => "礼装",
+                _ => "从者",
+            };
+            let seat = issue.slot_index.map_or(String::new(), |i| format!("第 {} 位的", i + 1));
+            format!("{seat}{part}应为「{}」", issue.expected_name)
+        })
+        .collect();
+    seats.join("，")
+}
+
 fn wait_for_page(
     mut ready: impl FnMut() -> Result<bool, String>,
     timeout_message: &str,
@@ -300,6 +326,11 @@ struct Native<'a> {
     frame: PathBuf,
     before: Vec<Vec<u8>>,
     chapter_clear: bool,
+    /// The seat whose selector is open, with nothing tapped in it so far.
+    open: Option<usize>,
+    /// What the open selector has shown up to now.
+    list: Option<SeenList>,
+    faces: BTreeMap<u32, Vec<PathBuf>>,
 }
 impl Native<'_> {
     fn refresh(&mut self) -> Result<(), String> {
@@ -381,6 +412,16 @@ impl Native<'_> {
         Ok(self.team_confirm()? || self.title("队伍编制")?)
     }
     fn verify_project(&mut self, project: &Project) -> Result<(), String> {
+        self.verify_project_within(project, Duration::from_secs(8))
+    }
+    /// The page can fade or slide in after the support is chosen. On 2026-12-27
+    /// 20:43 one such frame was not known as the team page, the looking ended there
+    /// and the right party was reported as four wrong seats.
+    fn verify_project_within(
+        &mut self,
+        project: &Project,
+        patience: Duration,
+    ) -> Result<(), String> {
         if !self.team_page()? {
             return Err("请停在队伍确认页核对轮换结果".into());
         }
@@ -392,7 +433,9 @@ impl Native<'_> {
             ces.as_deref(),
             crate::Server::Cn,
         )?;
-        for attempt in 0..12 {
+        let deadline = std::time::Instant::now() + patience;
+        let mut differences;
+        loop {
             let (issues, _) = self
                 .cv
                 .verify_team_slots(&self.frame, &plan.formation)
@@ -400,21 +443,27 @@ impl Native<'_> {
             if issues.is_empty() {
                 return Ok(());
             }
-            if attempt < 11 {
+            differences = differing_seats(&issues);
+            // Only a frame of the team page can say anything about the party.
+            let mut on_page = false;
+            while !on_page && std::time::Instant::now() < deadline {
                 (self.cancel)()?;
                 std::thread::sleep(Duration::from_millis(180));
                 self.refresh()?;
-                if !self.team_page()? {
-                    break;
-                }
+                on_page = self.team_page()?;
+            }
+            if !on_page {
+                break;
             }
         }
         if self.chapter_clear {
-            return Err(
-                "游戏内编队与所选队伍不一致，无法自动换人。请核对从者和礼装后重新核对并继续".into(),
-            );
+            return Err(format!(
+                "游戏内编队与所选队伍不一致，无法自动换人。{differences}。请核对从者和礼装后重新核对并继续"
+            ));
         }
-        Err("游戏编队与任务的从者／礼装不一致，未继续出击".into())
+        Err(format!(
+            "游戏编队与任务的从者／礼装不一致，未继续出击。{differences}"
+        ))
     }
     fn capture_baseline(&mut self) -> Result<(), String> {
         self.refresh()?;
@@ -495,6 +544,27 @@ impl Native<'_> {
                     self.team_confirm()?
                         && unchanged(&self.before, &signatures(&self.frame)?, &skip),
                 )
+            },
+            message,
+        )
+    }
+
+    /// The page fades in after the selector closes, and faces are known before the
+    /// picture is as bright as the recorded one. On 2026-12-27 a single look stopped
+    /// a run although nothing had changed.
+    fn wait_until_unchanged(
+        &mut self,
+        plan: Option<&RotationPlan>,
+        message: &str,
+    ) -> Result<(), String> {
+        let skip = self.moving(plan);
+        wait_for_page(
+            || {
+                let same = unchanged(&self.before, &signatures(&self.frame)?, &skip);
+                if !same {
+                    self.refresh()?;
+                }
+                Ok(same)
             },
             message,
         )
@@ -598,29 +668,63 @@ impl Native<'_> {
         if matches!(card_size_tiles(&self.frame)?, Some(3 | 4)) {
             return Err("未能切换到大图，请在游戏的从者选择页点左下角按钮切到最大卡片后重试".into());
         }
+        self.open = Some(index);
+        self.list = None;
         Ok(())
     }
-    fn faces(&self, id: u32) -> Result<Vec<PathBuf>, String> {
+    fn faces(&mut self, id: u32) -> Result<Vec<PathBuf>, String> {
+        if let Some(faces) = self.faces.get(&id) {
+            return Ok(faces.clone());
+        }
         let data = servants_data()?;
         let key = &data
             .iter()
             .find(|s| s.id == id)
             .ok_or("候补从者不在资料目录中")?
             .variant_key;
-        Ok(load_enhancement_target(self.app, key)?.face_template_paths)
+        let faces = load_enhancement_target(self.app, key)?.face_template_paths;
+        self.faces.insert(id, faces.clone());
+        Ok(faces)
     }
-    fn matches(&mut self, id: u32, only_selected: bool) -> Result<Vec<Card>, String> {
-        self.require_selector()?;
-        let rows = self.rows(rect(0.06, 0.24, 0.88, 0.755))?;
-        let faces = self.faces(id)?;
-        let width = png::Decoder::new(std::fs::File::open(&self.frame).map_err(|e| e.to_string())?)
-            .read_info()
+    /// Whether the portrait is anywhere on this page. It takes a tenth of the time
+    /// that reading the page does, so only a page with the right face is read.
+    fn shows(&mut self, frame: &Path, id: u32) -> Result<bool, String> {
+        let size = card_face_size(frame)?;
+        for face in self.faces(id)? {
+            let found = self
+                .cv
+                .find_region_with_template_crop_full(
+                    Some(frame),
+                    &face,
+                    rect(0.06, 0.24, 0.88, 0.755),
+                    CARD_FACE,
+                    Some((size, size)),
+                    0.93,
+                )
+                .map_err(|e| e.to_string())?;
+            if found.found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    fn matches_above(
+        &mut self,
+        frame: &Path,
+        id: u32,
+        only_selected: bool,
+        gauge_confidence: f64,
+        face_score: f64,
+    ) -> Result<Vec<Card>, String> {
+        let rows = self
+            .cv
+            .ocr_region(Some(frame), rect(0.06, 0.24, 0.88, 0.755))
             .map_err(|e| e.to_string())?
-            .info()
-            .width;
-        let size = (width as f64 * 0.124).round() as u32;
+            .fragments;
+        let faces = self.faces(id)?;
+        let size = card_face_size(frame)?;
         let mut hits = Vec::new();
-        for card in cards(&rows)
+        for card in cards_above(&rows, gauge_confidence)
             .into_iter()
             .filter(|c| !only_selected || c.selected)
         {
@@ -628,12 +732,12 @@ impl Native<'_> {
                 let found = self
                     .cv
                     .find_region_with_template_crop_full(
-                        Some(&self.frame),
+                        Some(frame),
                         face,
                         card.region,
-                        rect(0.2, 0.28, 0.6, 0.34),
+                        CARD_FACE,
                         Some((size, size)),
-                        0.93,
+                        face_score,
                     )
                     .map_err(|e| e.to_string())?;
                 if found.found {
@@ -645,7 +749,6 @@ impl Native<'_> {
         Ok(hits)
     }
     fn swipe(&mut self, down: bool) -> Result<(), String> {
-        self.require_selector()?;
         (self.cancel)()?;
         let (w, h) =
             super::super::input_size_for_taps(self.device.screen_size(), png_size(&self.frame)?);
@@ -665,48 +768,171 @@ impl Native<'_> {
             || std::thread::sleep(Duration::from_millis(90)),
         )
     }
-    /// Swipes once and reports whether that end of the list was reached.
-    fn turn(&mut self, list: &mut ListEnd, down: bool) -> Result<bool, String> {
+    /// Swipes once. A list that moved is still the list. Otherwise something may
+    /// cover it, so the title is read before the next swipe.
+    fn turn(&mut self, down: bool, last: &BondPage) -> Result<BondPage, String> {
         self.swipe(down)?;
         let page = self.page()?;
-        list.reached(page, down)
+        if !page.has_thumb() || !last.moved(&page, down) {
+            self.require_selector()?;
+        }
+        Ok(page)
     }
-    fn top(&mut self) -> Result<(), String> {
-        let mut list = ListEnd::at(self.page()?);
-        for _ in 0..MAX_PAGES {
-            if self.turn(&mut list, false)? {
-                return self.require_selector();
+    fn keep_page(&mut self, list: &mut SeenList, page: &BondPage) -> Result<(), String> {
+        let dir = self.frame.parent().ok_or("缺少临时截图目录")?;
+        let kept = dir.join(format!("list-{}.png", list.pages.len()));
+        std::fs::copy(&self.frame, &kept).map_err(|e| e.to_string())?;
+        list.pages.push((kept, page.rail()));
+        Ok(())
+    }
+    /// The servant's card as the list showed it, and where that was. Pages seen for
+    /// an earlier candidate are looked through first, so the list is walked once
+    /// however many are wanted.
+    fn seen_card(
+        &mut self,
+        id: u32,
+        selected: bool,
+    ) -> Result<Option<(Card, Option<usize>)>, String> {
+        let mut list = match self.list.take() {
+            Some(list) => list,
+            None => {
+                let page = self.page()?;
+                self.require_selector()?;
+                // The own card is at its full bond, so whoever still earns stands
+                // below it in the usual order.
+                let down = !self.text(rect(0.95, 0.12, 0.05, 0.05))?.contains('升');
+                let mut list = SeenList {
+                    walk: ListWalk::new(page.clone(), down),
+                    pages: Vec::new(),
+                };
+                self.keep_page(&mut list, &page)?;
+                list
+            }
+        };
+        let found = self.seen_in(&mut list, id, selected);
+        self.list = Some(list);
+        found
+    }
+    fn seen_in(
+        &mut self,
+        list: &mut SeenList,
+        id: u32,
+        selected: bool,
+    ) -> Result<Option<(Card, Option<usize>)>, String> {
+        let (mut next, mut unread) = (0, false);
+        // The kept pages say nothing about what the game shows by now.
+        let mut live = false;
+        loop {
+            while let Some((frame, rail)) = list.pages.get(next).cloned() {
+                next += 1;
+                if !self.shows(&frame, id)? {
+                    continue;
+                }
+                // A page can end in the middle of a card. The next one shows it whole.
+                match self.one_card(&frame, id, selected)? {
+                    Some(card) => return Ok(Some((card, rail))),
+                    // A copy that is not in this seat was read well enough.
+                    None => unread = !selected,
+                }
+            }
+            if !std::mem::replace(&mut live, true) {
+                self.refresh()?;
+                self.require_selector()?;
+            }
+            match list.walk.next(&mut |down, last| self.turn(down, last))? {
+                Some(page) => self.keep_page(list, &page)?,
+                None if unread => {
+                    return Err("候补的头像找到了，但没能读清羁绊等级，未更换".into())
+                }
+                None => return Ok(None),
             }
         }
-        Err("从者列表未到达顶端，请核对筛选设置".into())
     }
-    fn find_card(&mut self, id: u32, selected: bool) -> Result<Option<Card>, String> {
-        // The active card is automatically centered when opening this slot.
-        let hits = self.matches(id, selected)?;
+    fn one_card(
+        &mut self,
+        frame: &Path,
+        id: u32,
+        selected: bool,
+    ) -> Result<Option<Card>, String> {
+        let mut hits = self.matches_above(frame, id, selected, 0.94, 0.93)?;
         if hits.len() > 1 {
             return Err("同一从者存在多个可选实例，请先整理候补或筛选列表".into());
         }
-        if let Some(c) = hits.into_iter().next() {
-            return Ok(Some(c));
+        Ok(hits.pop())
+    }
+    /// Swipes back to where the servant was seen and reads the live card.
+    fn bring_up(&mut self, id: u32) -> Result<Option<Card>, String> {
+        let Some((_, target)) = self.seen_card(id, false)? else {
+            return Ok(None);
+        };
+        let mut page = self.page()?;
+        self.require_selector()?;
+        let mut down = page.rail().zip(target).is_none_or(|(at, target)| target >= at);
+        let mut end = ListEnd::at(page.clone());
+        let mut turned = false;
+        for _ in 0..2 * MAX_PAGES {
+            let frame = self.frame.clone();
+            if self.shows(&frame, id)? {
+                self.require_selector()?;
+                if let Some(card) = self.one_card(&frame, id, false)? {
+                    return Ok(Some(card));
+                }
+            }
+            let passed = page
+                .rail()
+                .zip(target)
+                .is_some_and(|(at, target)| if down { at > target } else { at < target });
+            let ended = passed || {
+                let next = self.turn(down, &page)?;
+                page = next.clone();
+                end.reached(next, down)?
+            };
+            if ended {
+                if turned {
+                    break;
+                }
+                (turned, down) = (true, !down);
+                end = ListEnd::at(page.clone());
+            }
         }
-        self.top()?;
-        let mut list = ListEnd::at(self.page()?);
-        for _ in 0..MAX_PAGES {
-            let hits = self.matches(id, selected)?;
-            if hits.len() > 1 {
-                return Err("同一从者存在多个可选实例，未擅自选择".into());
+        Ok(None)
+    }
+    /// Opening a seat centers its own card, the only one with `卸除`. The party
+    /// picture has already named the servant, so a softer reading is enough when
+    /// two frames in a row agree on the bond. Clear cards were read on 2026-12-27
+    /// at 0.946 of 0.94 and 0.942 of 0.93, too close to search the whole list for.
+    fn active_card(&mut self, id: u32) -> Result<Option<Card>, String> {
+        let mut last: Option<Card> = None;
+        for look in 0..8 {
+            if look > 0 {
+                (self.cancel)()?;
+                std::thread::sleep(Duration::from_millis(250));
+                self.refresh()?;
             }
-            if let Some(c) = hits.into_iter().next() {
-                return Ok(Some(c));
+            self.require_selector()?;
+            let frame = self.frame.clone();
+            let mut hits = self.matches_above(&frame, id, true, 0.80, 0.85)?;
+            let now = if hits.len() == 1 { hits.pop() } else { None };
+            if let (Some(before), Some(card)) = (&last, &now) {
+                if before.bond == card.bond {
+                    return Ok(now);
+                }
             }
-            if self.turn(&mut list, true)? {
-                return Ok(None);
+            last = now;
+        }
+        Ok(None)
+    }
+    fn find_card(&mut self, id: u32, selected: bool) -> Result<Option<Card>, String> {
+        if selected {
+            if let Some(card) = self.active_card(id)? {
+                return Ok(Some(card));
             }
         }
-        Err("候补列表未完成核对，请检查筛选条件".into())
+        Ok(self.seen_card(id, selected)?.map(|(card, _)| card))
     }
     fn close_selector(&mut self) -> Result<(), String> {
         self.require_selector()?;
+        (self.open, self.list) = (None, None);
         self.tap(Point::new(0.07, 0.06))?;
         self.wait_for_team_page(false, "关闭候补列表后未回到编队")
     }
@@ -724,6 +950,81 @@ impl Native<'_> {
 }
 /// 1000 large cards take about 120 swipes each way.
 const MAX_PAGES: usize = 200;
+/// The part of a portrait that no badge of a large card covers.
+const CARD_FACE: NormRect = NormRect { x: 0.2, y: 0.28, w: 0.6, h: 0.34 };
+
+fn card_face_size(frame: &Path) -> Result<u32, String> {
+    Ok((png_size(frame)?.0 as f64 * 0.124).round() as u32)
+}
+
+struct SeenList {
+    walk: ListWalk,
+    /// Every page kept as a picture, with the start of its scroll bar.
+    pages: Vec<(PathBuf, Option<usize>)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Leg {
+    First,
+    /// From one end back to the origin, over pages already seen.
+    Back,
+    Second,
+    Done,
+}
+
+/// Walks a list from where it opened to one end, then from there past the
+/// starting point to the other end. No page is handed out twice.
+struct ListWalk {
+    end: ListEnd,
+    origin: Option<usize>,
+    down: bool,
+    leg: Leg,
+    /// Swipes made in the present direction, over all calls.
+    swipes: usize,
+}
+impl ListWalk {
+    fn new(page: BondPage, down: bool) -> Self {
+        Self {
+            origin: page.rail(),
+            end: ListEnd::at(page),
+            down,
+            leg: Leg::First,
+            swipes: 0,
+        }
+    }
+    fn next(
+        &mut self,
+        turn: &mut impl FnMut(bool, &BondPage) -> Result<BondPage, String>,
+    ) -> Result<Option<BondPage>, String> {
+        while self.leg != Leg::Done {
+            if self.swipes >= MAX_PAGES {
+                return Err("候补列表未完成核对，请检查筛选条件".into());
+            }
+            self.swipes += 1;
+            let down = self.down == (self.leg == Leg::First);
+            let page = turn(down, &self.end.last)?;
+            if self.end.reached(page.clone(), down)? {
+                self.leg = match self.leg {
+                    Leg::First => Leg::Back,
+                    _ => Leg::Done,
+                };
+                (self.end.still, self.swipes) = (0, 0);
+                continue;
+            }
+            if self.leg == Leg::Back {
+                let back = self.origin.zip(page.rail()).is_none_or(|(origin, at)| {
+                    if down { at >= origin } else { at <= origin }
+                });
+                if !back {
+                    continue;
+                }
+                self.leg = Leg::Second;
+            }
+            return Ok(Some(page));
+        }
+        Ok(None)
+    }
+}
 
 struct ListEnd {
     last: BondPage,
@@ -752,15 +1053,24 @@ impl ListEnd {
 impl RotationGame for Native<'_> {
     fn position(&mut self, plan: &RotationPlan) -> Result<RotationPosition, String> {
         self.refresh()?;
+        // The party was proven before this selector opened, and nobody was tapped.
+        if self.open == Some(plan.slot_index as usize) && self.title("从者选择")? {
+            return Ok(RotationPosition::Original);
+        }
+        (self.open, self.list) = (None, None);
         if !self.team_page()? {
             return Ok(RotationPosition::Unknown);
         }
         let expected = apply_plan(self.project, plan)?;
-        if self.verify_project(&expected).is_ok() {
+        // One of the two parties does not match, so do not wait long for the first.
+        if self
+            .verify_project_within(&expected, Duration::from_secs(2))
+            .is_ok()
+        {
             return Ok(RotationPosition::Replaced);
         }
         if self.verify_project(self.project).is_ok()
-            && unchanged(&self.before, &signatures(&self.frame)?, &self.moving(None))
+            && self.wait_until_unchanged(None, "编队画面变化").is_ok()
         {
             return Ok(RotationPosition::Original);
         }
@@ -770,15 +1080,19 @@ impl RotationGame for Native<'_> {
         if plan.drop_essence {
             self.remove_essence(plan.slot_index as usize)?;
         }
-        self.open_slot(plan.slot_index as usize)?;
-        let source = self
-            .find_card(plan.old_servant_id, true)?
-            .ok_or("当前从者未能重新核对")?;
-        if source.bond != plan.source_bond || !source.bond.needs_rotation(plan.target_bond_level)? {
-            return Err("当前从者的羁绊状态已变化".into());
+        if self.open != Some(plan.slot_index as usize) {
+            self.open_slot(plan.slot_index as usize)?;
+            let source = self
+                .find_card(plan.old_servant_id, true)?
+                .ok_or("当前从者未能重新核对")?;
+            if source.bond != plan.source_bond
+                || !source.bond.needs_rotation(plan.target_bond_level)?
+            {
+                return Err("当前从者的羁绊状态已变化".into());
+            }
         }
         let card = self
-            .find_card(plan.new_servant_id, false)?
+            .bring_up(plan.new_servant_id)?
             .ok_or("候补从者已不在可选列表")?;
         if card.bond != plan.candidate_bond
             || !card.bond.candidate_eligible(plan.target_bond_level)?
@@ -787,6 +1101,7 @@ impl RotationGame for Native<'_> {
         {
             return Err("候补已变化或在队伍中，未更换".into());
         }
+        (self.open, self.list) = (None, None);
         self.tap(card.point)?;
         // No second tap if the selector reports cost/filter problems.
         self.wait_for_team_page(false, "游戏未接受换人，请核对费用上限或候补条件")
@@ -795,13 +1110,7 @@ impl RotationGame for Native<'_> {
         let expected = apply_plan(self.project, plan)?;
         self.refresh()?;
         self.verify_project(&expected)?;
-        if !unchanged(
-            &self.before,
-            &signatures(&self.frame)?,
-            &self.moving(Some(plan)),
-        ) {
-            return Err("非轮换位置或礼装发生变化，请核对全队后续跑".into());
-        }
+        self.wait_until_unchanged(Some(plan), "非轮换位置或礼装发生变化，请核对全队后续跑")?;
         // Also covers the seats whose essences cannot be compared by picture.
         let seat = self.read_seat_cost(plan.slot_index as usize)?;
         if (plan.drop_essence && seat.is_none_or(|s| s.essence != 0))
@@ -879,6 +1188,23 @@ pub(super) fn pick(
     Ok((best.map(|(_, pick)| pick), over))
 }
 
+/// Keeps the order, with the servants swapped out for a full bond at the end.
+fn retired_last<'a>(
+    mut ids: impl Iterator<Item = (u32, Option<u32>)> + 'a,
+    retired: &'a BTreeSet<u32>,
+) -> impl Iterator<Item = (u32, Option<u32>)> + 'a {
+    let mut held = std::collections::VecDeque::new();
+    std::iter::from_fn(move || {
+        for next in ids.by_ref() {
+            if !retired.contains(&next.0) {
+                return Some(next);
+            }
+            held.push_back(next);
+        }
+        held.pop_front()
+    })
+}
+
 pub(crate) fn rotate_on_team_confirm(
     app: &crate::ProfileApp,
     project: &Project,
@@ -912,6 +1238,9 @@ pub(crate) fn rotate_on_team_confirm(
         frame: dir.path().join("rotation.png"),
         before: Vec::new(),
         chapter_clear: config.chapter_clear,
+        open: None,
+        list: None,
+        faces: BTreeMap::new(),
     };
     if let Some(previous) = &check.record {
         *current_slot = Some(previous.plan.slot_id.clone());
@@ -1011,7 +1340,8 @@ pub(crate) fn rotate_on_team_confirm(
                 return Some(next);
             }
         };
-        let (selected, over) = pick(seat, std::iter::from_fn(next), cn_servant_cost, |id| {
+        let next = retired_last(std::iter::from_fn(next), &check.retired);
+        let (selected, over) = pick(seat, next, cn_servant_cost, |id| {
             (native.cancel)()?;
             let card = native.find_card(id, false)?;
             Ok(match card {
@@ -1026,71 +1356,85 @@ pub(crate) fn rotate_on_team_confirm(
             })
         })?;
         too_dear.extend(over);
-        native.close_selector()?;
-        let Pick {
-            id,
-            bond,
-            ce,
-            cost: card_cost,
-            drop_essence,
-        } = selected.ok_or_else(|| {
-            format!(
-                "{} 号位{}",
-                index + 1,
-                if !too_dear.is_empty() {
-                    "没有 Cost 放得下的候补，卸下本位礼装也会超出。请加一名 Cost 更低的候补"
-                } else if successor {
-                    "没有可接替的未满 15 绊候补，请核对列表与当前羁绊上限"
-                } else {
-                    "没有符合目标且可继续积累羁绊的候补，请核对持有、Cost 与羁绊"
-                }
-            )
-        })?;
-        // The live selector resolves one seat per transaction. Keep the
-        // ordinary planner's slot, occupancy and command checks on every path.
-        let one_seat = BondRotationSettings {
-            enabled: true,
-            target_bond_level: target,
-            slots: vec![crate::models::BondRotationSlot {
-                slot_id: slot.id.clone(),
-                candidates: vec![id],
-            }],
-            ..Default::default()
+        let planned = (|| -> Result<RotationPlan, String> {
+            let Pick {
+                id,
+                bond,
+                ce,
+                cost: card_cost,
+                drop_essence,
+            } = selected.ok_or_else(|| {
+                format!(
+                    "{} 号位{}",
+                    index + 1,
+                    if !too_dear.is_empty() {
+                        "没有 Cost 放得下的候补，卸下本位礼装也会超出。请加一名 Cost 更低的候补"
+                    } else if successor {
+                        "没有可接替的未满 15 绊候补，请核对列表与当前羁绊上限"
+                    } else {
+                        "没有符合目标且可继续积累羁绊的候补，请核对持有、Cost 与羁绊"
+                    }
+                )
+            })?;
+            // The live selector resolves one seat per transaction. Keep the
+            // ordinary planner's slot, occupancy and command checks on every path.
+            let one_seat = BondRotationSettings {
+                enabled: true,
+                target_bond_level: target,
+                slots: vec![crate::models::BondRotationSlot {
+                    slot_id: slot.id.clone(),
+                    candidates: vec![id],
+                }],
+                ..Default::default()
+            };
+            let gauges = BTreeMap::from([(old, source.bond), (id, bond)]);
+            let mut plan = plan_rotations(project, &one_seat, &protected, &gauges)?
+                .into_iter()
+                .next()
+                .ok_or("当前槽位已无需轮换")?;
+            apply_plan(project, &plan)?;
+            if automatic.is_some() || successor {
+                let suggestion = ce
+                    .map(|id| {
+                        format!(
+                            "建议手动核对并改用「{}」",
+                            crate::commands::projects::autofill::rotation_ce_name(id)
+                        )
+                    })
+                    .unwrap_or_else(|| "请核对原礼装".into());
+                plan.equipment_advice = Some(format!(
+                    "{} 号位仅换从者，保留礼装。{suggestion}",
+                    index + 1
+                ));
+            }
+            plan.candidate_cost = card_cost;
+            // An essence that comes along may replace the one in the seat.
+            plan.spare_after = live
+                .zip(card_cost.filter(|_| card_cost == cn_servant_cost(id)))
+                .and_then(|(seat, cost)| {
+                    (seat.spare + seat.servant + if drop_essence { seat.essence } else { 0 })
+                        .checked_sub(cost)
+                });
+            if drop_essence {
+                plan.drop_essence = true;
+                plan.equipment_advice = Some(format!(
+                    "{} 号位为腾出 Cost 已卸下礼装，再换上候补",
+                    index + 1
+                ));
+            }
+            Ok(plan)
+        })();
+        let plan = match planned {
+            Ok(plan) => plan,
+            Err(error) => {
+                native.close_selector()?;
+                return Err(error);
+            }
         };
-        let gauges = BTreeMap::from([(old, source.bond), (id, bond)]);
-        let mut plan = plan_rotations(project, &one_seat, &protected, &gauges)?
-            .into_iter()
-            .next()
-            .ok_or("当前槽位已无需轮换")?;
-        apply_plan(project, &plan)?;
-        if automatic.is_some() || successor {
-            let suggestion = ce
-                .map(|id| {
-                    format!(
-                        "建议手动核对并改用「{}」",
-                        crate::commands::projects::autofill::rotation_ce_name(id)
-                    )
-                })
-                .unwrap_or_else(|| "请核对原礼装".into());
-            plan.equipment_advice = Some(format!(
-                "{} 号位仅换从者，保留礼装。{suggestion}",
-                index + 1
-            ));
-        }
-        plan.candidate_cost = card_cost;
-        // An essence that comes along may replace the one in the seat.
-        plan.spare_after = live
-            .zip(card_cost.filter(|_| card_cost == cn_servant_cost(id)))
-            .and_then(|(seat, cost)| {
-                (seat.spare + seat.servant + if drop_essence { seat.essence } else { 0 })
-                    .checked_sub(cost)
-            });
-        if drop_essence {
-            plan.drop_essence = true;
-            plan.equipment_advice = Some(format!(
-                "{} 号位为腾出 Cost 已卸下礼装，再换上候补",
-                index + 1
-            ));
+        // The essence comes off on the team page. Otherwise the list stays open
+        // and the chosen card is tapped right there.
+        if plan.drop_essence {
+            native.close_selector()?;
         }
         let mut record = RotationRecord {
             plan: plan.clone(),
@@ -1107,9 +1451,7 @@ pub(crate) fn rotate_on_team_confirm(
     *current_slot = None;
     // Opening and closing a selector must leave a stable confirmation page.
     native.verify_project(project)?;
-    if !unchanged(&native.before, &signatures(&native.frame)?, &native.moving(None)) {
-        return Err("读取羁绊后编队画面变化，请核对再继续".into());
-    }
+    native.wait_until_unchanged(None, "读取羁绊后编队画面变化，请核对再继续")?;
     native.finish_edit()?;
     native.verify_returned_team(project, None, "返回任务页后编队或礼装变化，已停止")?;
     Ok(no_change())
@@ -1183,6 +1525,7 @@ fn protected_front_support_and_empty_back_do_not_open_any_rotation_selector() {
         record: None,
         scope: RotationScope::All,
         excluded: BTreeSet::new(),
+        retired: BTreeSet::new(),
     };
     let protected = BTreeSet::from(["slot-0".to_owned(), "slot-1".to_owned()]);
     let settings = project.bond_rotation.as_ref().unwrap();

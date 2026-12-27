@@ -8,6 +8,7 @@ use super::*;
 use crate::sync_util::MutexExt;
 
 mod battle;
+mod download;
 mod routing;
 mod story;
 
@@ -183,6 +184,7 @@ impl Runner {
         let mut unknown_since = None;
         let mut support_dismissals = 0;
         let mut network_retry = battle::NetworkRetry::default();
+        let mut download = download::DownloadWatch::default();
         let mut last_detected_screen = Screen::Unknown;
         let mut screens = debouncer::ScreenDebouncer::default();
         let mut raid_return = RaidReturn::default();
@@ -522,6 +524,17 @@ impl Runner {
                 return Ok(None);
             }
 
+            if self.wait_for_download(screen, &mut download)? {
+                unknown_count = 0;
+                unknown_since = None;
+                battle_step!(
+                    self,
+                    "battle.poll_wait",
+                    support_trace.wait_for_poll(self.clock.as_ref(), POLL_INTERVAL)
+                );
+                continue;
+            }
+
             if let Some(delay) = self.handle_battle_load_screen(screen, &mut network_retry)? {
                 if self.is_cancelled()
                     || matches!(
@@ -815,6 +828,17 @@ impl Runner {
                     }
                     if self.is_cancelled() {
                         return Ok(None);
+                    }
+                    // A raid looks for this page on its own way back. Whatever follows
+                    // it is a new page, so nothing else may be tapped in this poll.
+                    if screen == Screen::Unknown
+                        && self.server == Server::Cn
+                        && self.battle.settlement_pending
+                        && !self.bound_cn_raid()
+                        && self.close_new_essence_page()?
+                    {
+                        self.wait_for_unknown_recheck(since, budget)?;
+                        continue;
                     }
                     if screen == Screen::Unknown {
                         match self.skip_attack_animation_if_due(screen, false)? {
@@ -1350,7 +1374,7 @@ mod continue_tests {
         );
         assert!(taps.0.lock_or_recover().is_empty());
         r.clock.sleep(Duration::from_millis(1));
-        while r.clock.elapsed(start) < Duration::from_secs(90) {
+        while r.clock.elapsed(start) < BATTLE_LOAD_ALLOWANCE {
             assert_eq!(
                 r.handle_battle_load_screen(Unknown, &mut retry).unwrap(),
                 Some(ACTIVE_SCREEN_POLL_INTERVAL)

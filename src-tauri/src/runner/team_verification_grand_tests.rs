@@ -335,8 +335,16 @@ fn confirmed_empty_takes_precedence_over_a_missing_card_template() {
         observation(GrandCeArtwork::MatchedArtwork, Some(910)),
     ];
     assert!(!grand_ce_popup_ready(&target, &slots));
-    slots[1].observed = GrandCeArtwork::Empty;
-    assert!(grand_ce_popup_ready(&target, &slots));
+    // 2026-12-27: a card that was still appearing is no result yet. Neither is an empty
+    // place or another card, until the time for the page is over.
+    for early in [
+        GrandCeArtwork::Occupied,
+        GrandCeArtwork::DifferentArtwork,
+        GrandCeArtwork::Empty,
+    ] {
+        slots[1].observed = early;
+        assert!(!grand_ce_popup_ready(&target, &slots));
+    }
     let issues = grand_ce_issues(&target, &slots);
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].grand_ce_slot, Some(GrandCeSlot::Bond));

@@ -730,6 +730,8 @@ pub(crate) fn apply_plan(project: &Project, plan: &RotationPlan) -> Result<Proje
     }
     slot.servant_id = Some(plan.new_servant_id);
     slot.servant_variant_key = None;
+    // Kept even while its mode is off, and only right for the servant leaving.
+    slot.clear_owned_grand();
     if plan.drop_essence {
         slot.craft_essence_id = None;
         slot.craft_essence_ids.clear();

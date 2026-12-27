@@ -56,7 +56,7 @@ pub(crate) use team_verification::{
     build_team_check_targets, is_grand_seat, GrandCeExpectation, TeamCheckTarget,
 };
 pub use team_verification::{
-    TeamCheckIssue, TeamVerificationControl, TeamVerificationDecision, TeamVerificationReport,
+    TeamCheckIssue, TeamCheckKind, TeamVerificationControl, TeamVerificationDecision, TeamVerificationReport,
 };
 
 use crate::adb::Adb;
@@ -142,6 +142,9 @@ const ATTACK_RETRY_NAVIGATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// disappear if the game accepted the input. Keep this small so a missed
 /// tap retries promptly instead of stalling the whole turn.
 const SKILL_ACTIVATION_START_TIMEOUT: Duration = Duration::from_secs(2);
+/// The same window where a miss ends the battle instead of being tapped again.
+/// A busy computer has shown a skill going off more than 2.8 s after its tap.
+const SKILL_LATE_REACTION_TIMEOUT: Duration = Duration::from_secs(10);
 /// Allow the HUD to settle before selecting the initial normal-mode scene
 /// or advancing the turn after a submitted attack.
 const BATTLE_HUD_READ_TIMEOUT: Duration = Duration::from_secs(3);

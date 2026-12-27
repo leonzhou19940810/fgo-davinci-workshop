@@ -91,12 +91,15 @@ fn grand_ce_reason(
     }
 }
 
+/// Only a full match ends the reading early. While the dialog opens, its cards are seen
+/// before they are clear: on 2026-12-27 one of them passed for an uncertain essence and
+/// stopped a run. A real difference is reported once the time for the page is over.
 fn grand_ce_popup_ready(member: &OwnedGrandCheckTarget, slots: &[GrandCeObservation; 3]) -> bool {
     member
         .slots
         .iter()
         .zip(slots)
-        .all(|(expected, slot)| expected.id.is_none() || slot.observed != GrandCeArtwork::Unknown)
+        .all(|(expected, slot)| grand_ce_reason(expected, slot).is_none())
 }
 
 fn grand_ce_issues(

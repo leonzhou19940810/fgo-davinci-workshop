@@ -746,6 +746,7 @@ mod tests {
 // cannot distinguish a second copy entering the same column from overlap.
 // Measure translation on the portraits, independently of the scrollbar.
 const SAMPLES: usize = 42;
+#[derive(Clone)]
 pub(crate) struct BondPage {
     lines: Vec<[u8; SAMPLES]>,
     thumb: Option<(usize, usize)>,
@@ -793,6 +794,11 @@ impl BondPage {
     pub(crate) fn at_edge(&self, bottom: bool) -> bool {
         self.thumb
             .is_some_and(|(a, b)| if bottom { b >= 508 } else { a <= 160 })
+    }
+
+    /// Where the scroll bar's thumb starts. None for a list without one.
+    pub(crate) fn rail(&self) -> Option<usize> {
+        self.thumb.map(|(start, _)| start)
     }
 
     pub(crate) fn has_thumb(&self) -> bool {

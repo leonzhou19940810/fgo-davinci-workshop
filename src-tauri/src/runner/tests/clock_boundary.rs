@@ -103,7 +103,7 @@ fn loading_deadline_survives_retry_and_only_manual_verification_restarts_it() {
         );
     }
     state.transition(tap(clock.now()));
-    clock.sleep(Duration::from_secs(69));
+    clock.sleep(Duration::from_secs(159));
     assert_eq!(
         observe(&mut state, Screen::Unknown),
         BattleLoadGate::Waiting
@@ -115,7 +115,7 @@ fn loading_deadline_survives_retry_and_only_manual_verification_restarts_it() {
     );
     start = clock.now();
     state.resume_after_team_verification(start);
-    clock.sleep(Duration::from_secs(89));
+    clock.sleep(Duration::from_secs(179));
     assert_eq!(
         observe(&mut state, Screen::Unknown),
         BattleLoadGate::Waiting

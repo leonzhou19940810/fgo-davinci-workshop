@@ -7459,3 +7459,43 @@ fn story_safety_documentation_links_executable_regressions() {
         );
     }
 }
+
+#[test]
+fn a_price_in_passing_light_is_read_again_and_a_lasting_doubt_still_pauses() {
+    let seen = |ap: serde_json::Value, conflict: bool, observed: &[u32]| -> crate::screen::StoryQuestListView {
+        serde_json::from_value(serde_json::json!({"atTop":true, "atBottom":false,
+            "chapterHeader":"永续疯狂帝国七丘之城", "pointGateText":"", "mapAction":null,
+            "rows":[{"title":"前往高卢", "ap":ap, "apConflict":conflict,
+                "apObserved":observed,
+                "itemCost":false, "progress":0, "total":2, "cleared":false,
+                "isFreeQuest":false, "restricted":false, "preBattleFormation":false,
+                "supportOnly":false, "locked":false, "tap":{"x":0.7,"y":0.25}, "rowTop":176,
+                "evidence":""}]}))
+        .unwrap()
+    };
+    let view = |ap, conflict| seen(ap, conflict, &[0]);
+    let run = |frames: Vec<crate::screen::StoryQuestListView>| {
+        let (mut frames, mut reads) = (frames.into_iter(), 0);
+        let last = super::story_phase::read_until_priced(|| {
+            reads += 1;
+            Ok(frames.next().unwrap())
+        })
+        .unwrap();
+        (last.rows[0].ap, last.rows[0].ap_conflict, reads)
+    };
+    let doubt = || view(serde_json::Value::Null, true);
+    assert_eq!(run(vec![view(0.into(), false)]), (Some(0), false, 1));
+    assert_eq!(run(vec![doubt(), doubt(), view(0.into(), false)]), (Some(0), false, 3));
+    assert_eq!(run((0..6).map(|_| doubt()).collect()), (None, true, 6));
+    // A number seen once is evidence of a price. Empty readings do not erase it.
+    let unread = || seen(serde_json::Value::Null, false, &[]);
+    let paid = || seen(serde_json::Value::Null, true, &[24, 50]);
+    assert_eq!(run(vec![paid(), unread(), view(0.into(), false)]), (None, true, 1));
+    assert_eq!(run(vec![doubt(), paid(), view(0.into(), false)]), (None, true, 2));
+    // One doubt among readings of nothing is kept, whichever look it was.
+    for at in 0..6 {
+        let frames = (0..6).map(|i| if i == at { doubt() } else { unread() });
+        assert_eq!(run(frames.collect()), (None, true, 6), "{at}");
+    }
+    assert_eq!(run((0..6).map(|_| unread()).collect()), (None, false, 6));
+}

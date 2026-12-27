@@ -1,10 +1,10 @@
 //! Device-backed transitions for the durable dreamfire transaction.
 use super::super::transaction::{BondGame, Submission, SubmitFailure, REFUSED, STOPPED};
 use super::super::{get_pending_bond_route, BondQuote, BondRoute};
-use super::readings::{button, confirmation_point, has_text, matched_name, rect, same_card};
+use super::readings::{button, confirmation_point, has_text, rect, same_card};
 use super::{
-    number, pair, preview_read, read_result, refresh, require_preview, rows, settle, tap,
-    tap_checked, NativeBondGame,
+    number, pair, preview_read, read_result, refresh, require_preview, result_showing, rows, settle,
+    settled_preview, shows_name, tap, tap_checked, AnimationSkip, NativeBondGame,
 };
 use crate::commands::automation::cn_battle_maintenance as maintenance;
 use crate::commands::automation::cn_enhancement_entry::{
@@ -60,7 +60,10 @@ impl BondGame for NativeBondGame {
                 move |cv, frame, device, cancel| {
                     refresh(cv, frame, device, cancel)?;
                     if require_preview(cv, frame).is_ok() {
-                        return preview_read(cv, frame, &expected_name, &allowed_ids).map(Some);
+                        return settled_preview(
+                            cv, frame, device, cancel, &expected_name, &allowed_ids,
+                        )
+                        .map(Some);
                     }
                     Ok(None)
                 },
@@ -186,7 +189,8 @@ impl BondGame for NativeBondGame {
                     }
                     return Err("所选从者的梦火预览尚未读全，请等待后重试".into());
                 }
-                let mut actual = preview_read(cv, frame, &name, &allowed_ids)?;
+                let mut actual =
+                    settled_preview(cv, frame, device, cancel, &name, &allowed_ids)?;
                 if let Some(prior) = prior {
                     if !same_card(&actual.portrait, &prior.portrait) {
                         return Err("梦火对象卡面发生变化，请重新核对".into());
@@ -214,7 +218,8 @@ impl BondGame for NativeBondGame {
             self.cancel.clone(),
             move |cv, frame, device, cancel| {
                 refresh(cv, frame, device, cancel)?;
-                let actual = preview_read(cv, frame, &quote.servant, &allowed_ids)?;
+                let actual =
+                    settled_preview(cv, frame, device, cancel, &quote.servant, &allowed_ids)?;
                 if !same_card(&actual.portrait, &quote.portrait)
                     || actual.level != quote.level
                     || actual.previous_cap != quote.previous_cap
@@ -244,6 +249,7 @@ impl BondGame for NativeBondGame {
                 // The CN dialog identifies the operation and its QP, but omits
                 // the servant's name. Identity comes from the stable bound
                 // preview immediately above; fees are independently read here.
+                let mut refused = false;
                 for _ in 0..10 {
                     cancel.wait(Duration::from_millis(400));
                     refresh(cv, frame, device, cancel)?;
@@ -251,14 +257,22 @@ impl BondGame for NativeBondGame {
                     if !has_text(&dialog, "是否进行牵绊等级上限开放") {
                         continue;
                     }
-                    let cost = number(cv, frame, rect(510, 226, 657, 259))?;
-                    let owned = number(cv, frame, rect(480, 264, 660, 295))?;
+                    refused = true;
+                    // The dialog fades in. Only a frame that agrees in full is confirmed.
+                    let (Ok(cost), Ok(owned)) = (
+                        number(cv, frame, rect(510, 226, 657, 259)),
+                        number(cv, frame, rect(480, 264, 660, 295)),
+                    ) else {
+                        continue;
+                    };
                     if let Some(point) = confirmation_point(&dialog, cost, owned, &quote) {
                         tap_checked(device, frame, cancel, point, || {
                             worker.before_input(true, check)
                         })?;
                         return Ok(());
                     }
+                }
+                if refused {
                     return Err(REFUSED.into());
                 }
                 Err("未能核对梦火最终确认框，请检查游戏；不会重发开放操作".into())
@@ -281,6 +295,7 @@ impl BondGame for NativeBondGame {
             self.app.clone(),
             self.cancel.clone(),
             move |cv, frame, device, cancel| {
+                let mut skip = AnimationSkip::default();
                 let end = Instant::now() + Duration::from_secs(30);
                 while Instant::now() < end {
                     refresh(cv, frame, device, cancel)?;
@@ -288,15 +303,7 @@ impl BondGame for NativeBondGame {
                         if let Ok((level, cap)) = pair(cv, frame, rect(329, 175, 421, 219)) {
                             if level == quote.level
                                 && cap == quote.next_cap
-                                && matched_name(
-                                    &rows(cv, frame, rect(55, 466, 253, 485))?
-                                        .iter()
-                                        .filter(|r| r.ocr_confidence >= 0.90)
-                                        .map(|r| r.text.as_str())
-                                        .collect::<String>(),
-                                    &quote.servant,
-                                    &allowed_ids,
-                                )
+                                && shows_name(cv, frame, &quote.servant, &allowed_ids)?
                                 && same_card(
                                     &cv.find_ember_materials(frame, "tray")?.portrait,
                                     &quote.portrait,
@@ -324,6 +331,15 @@ impl BondGame for NativeBondGame {
                         return Err(
                             "已返回空白梦火页面，请选回同一从者核对上限；不会重复使用梦火".into(),
                         );
+                    }
+                    // Neither the page nor any part of the result: the animation is playing.
+                    let playing = confirmed_submission
+                        && !cv
+                            .find_element_by_name(Some(frame), "Enhancement", "bondTitle")?
+                            .found
+                        && !result_showing(cv, frame)?;
+                    if skip.due(playing, Instant::now()) {
+                        tap(device, frame, cancel, Point::new(0.498, 0.936))?;
                     }
                     cancel.wait(Duration::from_millis(450));
                 }

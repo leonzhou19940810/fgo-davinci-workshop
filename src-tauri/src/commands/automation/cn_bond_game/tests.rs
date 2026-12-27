@@ -212,6 +212,41 @@ fn name_punctuation_does_not_bypass_owned_identity_binding() {
     assert!(!matched_name("未知角色", "阿尔托莉雅·潘德拉贡", &[]));
 }
 
+#[test]
+fn the_name_is_taken_from_either_box_without_the_numbers_beside_it() {
+    let row = |text: &str, sure: f64| OcrFragment {
+        text: text.into(),
+        ocr_confidence: sure,
+        region: rect(55, 466, 253, 485),
+    };
+    // Readings of 2026-12-27 of the narrow and the wide box.
+    let narrow = super::name_in(&[row("U-奥尔加玛丽", 0.913)]);
+    let wide = super::name_in(&[row("U-奧尔加玛丽", 0.974), row("65", 0.95)]);
+    assert_eq!(narrow, "U-奥尔加玛丽");
+    assert_eq!(wide, narrow);
+    assert!(matched_name(&wide, "奥尔加玛丽·阿尼姆斯菲亚", &[444]));
+    assert_eq!(super::name_in(&[row("U-奥尔加玛丽", 0.89)]), "");
+}
+
+#[test]
+fn the_animation_is_skipped_with_single_taps_that_spare_the_result() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut skip = super::AnimationSkip::default();
+    // One frame without the title can be a misreading.
+    assert!(!skip.due(true, at(0)));
+    assert!(!skip.due(false, at(450)));
+    assert!(!skip.due(true, at(900)));
+    assert!(skip.due(true, at(1350)));
+    // The result needs a moment to appear and must not be tapped away.
+    assert!(!skip.due(true, at(1800)) && !skip.due(true, at(5000)));
+    // A lost tap is repeated, but not without end.
+    assert!(skip.due(true, at(5400)));
+    assert!(skip.due(true, at(9500)));
+    assert!(!skip.due(true, at(20_000)));
+}
+
 fn settlement_point(screen: Screen, rows: &[OcrFragment]) -> Option<Point> {
     super::settlement_action(screen, rows, false).map(|(_, p)| p)
 }
@@ -517,4 +552,92 @@ fn friend_limit_modal_has_priority_over_the_underlying_skip() {
     assert_eq!(taps, [Point::new(0.502, 0.779)]);
     run_settlement(vec![bare.clone(), bare], &mut taps, Duration::from_secs(35)).unwrap();
     assert_eq!(taps[1], crate::runner::BATTLE_RESULT_FRIEND_SKIP);
+}
+
+#[test]
+fn a_bond_essence_card_and_its_new_page_lead_back_from_settlement() {
+    use super::{settlement_action, SettlementAction};
+    // Saved on 2026-12-25 02:22 and 2026-12-27 17:37.
+    let card = [
+        label("胡姆巴巴之花", 0.505, 0.792),
+        label("概念礼装", 0.501, 0.850),
+        label("请点击游戏界面", 0.4995, 0.957),
+    ];
+    assert_eq!(
+        settlement_action(Screen::Unknown, &card, true),
+        Some((SettlementAction::Reward("牵绊礼装"), Point::new(0.4995, 0.957)))
+    );
+    assert!(settlement_action(Screen::Unknown, &card, false).is_none());
+    assert!(settlement_action(Screen::Unknown, &card[..2], true).is_none());
+    // The first tap can be lost. The same card is then answered again.
+    let mut after_bond = super::still_after_bond(Screen::Unknown, SettlementAction::Upgrade);
+    for _ in 0..3 {
+        let (action, _) = settlement_action(Screen::Unknown, &card, after_bond).unwrap();
+        after_bond = super::still_after_bond(Screen::Unknown, action);
+    }
+    assert!(!super::still_after_bond(Screen::BattleResultExp, SettlementAction::Next));
+    let page = [
+        label("关闭", 0.035, 0.058),
+        label("概念礼装", 0.942, 0.105),
+        label("持有技能", 0.435, 0.667),
+    ];
+    for after_bond in [false, true] {
+        let (action, point) = settlement_action(Screen::Unknown, &page, after_bond).unwrap();
+        assert_eq!(action, SettlementAction::CloseNewEssence);
+        assert!((point.x - 0.035).abs() < 1e-9 && (point.y - 0.058).abs() < 1e-9);
+    }
+    // A close button alone may belong to any list or shop.
+    assert!(settlement_action(Screen::Unknown, &page[..1], true).is_none());
+    let mut danger = page.to_vec();
+    danger.push(label("是否使用圣晶石", 0.5, 0.4));
+    assert!(settlement_action(Screen::Unknown, &danger, true).is_none());
+}
+
+#[test]
+fn a_gauge_behind_the_prompt_does_not_hold_up_a_bond_level_up() {
+    use super::{settlement_action, SettlementAction};
+    // A report of 2026-12-27: level 12 with 圣晶石 as its reward, 35 seconds long.
+    let page = |prompt: &str| {
+        [
+            label("牵绊等级提升", 0.679, 0.215),
+            label("与从者的牵绊加深了", 0.639, 0.478),
+            label("牵绊等级", 0.556, 0.577),
+            label("圣晶石30个", 0.612, 0.65),
+            label("从者币（歌果）×60获得", 0.679, 0.726),
+            label(prompt, 0.477, 0.896),
+        ]
+    };
+    for prompt in ["请点击游戏界面", "一请点击游戏界面"] {
+        let action = settlement_action(Screen::BattleResultBond, &page(prompt), false);
+        assert_eq!(action.unwrap().0, SettlementAction::Upgrade, "{prompt}");
+    }
+    let action = settlement_action(Screen::BattleResultBond, &page("点击游戏界面确认购买"), false);
+    assert!(action.is_none());
+    let mut spend = page("一请点击游戏界面").to_vec();
+    spend.push(label("使用圣晶石", 0.5, 0.5));
+    assert!(settlement_action(Screen::BattleResultBond, &spend, false).is_none());
+}
+
+#[test]
+fn a_partly_read_result_page_is_not_taken_for_the_animation() {
+    use std::cell::Cell;
+    let frame = std::path::Path::new("frame.png");
+    for (title, prompt, showing) in [
+        ("", "", false),
+        ("牵绊等级上限开放", "", true),
+        ("等级上限开", "", true),
+        ("", "请点击游戏界面", true),
+    ] {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Cell::new(0)));
+        let mut cv = crate::screen::SidecarClient::scripted(move |request| {
+            assert_eq!(request["cmd"], "ocr_region");
+            let calls = calls.lock().unwrap();
+            let text = if calls.replace(1) == 0 { title } else { prompt };
+            Ok(serde_json::json!({"fragments": if text.is_empty() { vec![] } else {
+                vec![serde_json::json!({"text": text, "ocrConfidence": 0.6,
+                    "region": {"x": 0.4, "y": 0.2, "w": 0.2, "h": 0.05}})]
+            }}))
+        });
+        assert_eq!(super::result_showing(&mut cv, frame).unwrap(), showing);
+    }
 }

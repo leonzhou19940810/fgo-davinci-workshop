@@ -187,6 +187,32 @@ fn malformed_projects_file_is_reported_without_overwriting_it() {
 }
 
 #[test]
+fn teams_copied_from_the_original_mash_are_readable() {
+    // The original saves every apple in order, or null. Both made the whole file
+    // unreadable: `expected value at line 123 column 24` (2026-12-27).
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("projects.json");
+    let mut row = serde_json::to_value(test_project("p", "原版队伍", false)).unwrap();
+    for (saved, expected) in [
+        (serde_json::json!(["gold", "silver", "bronze", "copper", "rainbow"]), "largeFirst"),
+        (serde_json::json!(["copper", "bronze", "silver", "gold", "rainbow"]), "smallFirst"),
+        (serde_json::json!(["silver", "gold", "bronze", "copper", "rainbow"]), "smallFirst"),
+        (serde_json::json!(["rainbow", "gold", "silver", "bronze", "copper"]), "largeFirst"),
+        (serde_json::json!([]), "largeFirst"),
+        (serde_json::Value::Null, "largeFirst"),
+        (serde_json::json!("smallFirst"), "smallFirst"),
+        (serde_json::json!("largeFirst"), "largeFirst"),
+    ] {
+        row["apRecoveryOrder"] = saved.clone();
+        fs::write(&path, serde_json::to_string_pretty(&[&row]).unwrap()).unwrap();
+        let projects = read_projects_from_path(&path).unwrap();
+        assert_eq!(projects[0].name, "原版队伍");
+        let written = serde_json::to_value(&projects[0]).unwrap();
+        assert_eq!(written["apRecoveryOrder"], expected, "{saved}");
+    }
+}
+
+#[test]
 fn project_ap_recovery_limits_round_trip_with_unlimited_items() {
     let mut project = test_project("project-ap-limits", "苹果上限", false);
     project.ap_recovery_items = vec![ApRecoveryItem::Gold, ApRecoveryItem::Silver];

@@ -90,11 +90,42 @@ pub enum ApRecoveryItem {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "SavedApRecoveryOrder")]
 pub enum ApRecoveryOrder {
     #[default]
     LargeFirst,
     SmallFirst,
+}
+
+/// The original mash saves every item in order instead of a direction. Teams copied
+/// from it made the whole file unreadable (two reports of 2026-12-27).
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum SavedApRecoveryOrder {
+    Direction(String),
+    Items(Vec<serde_json::Value>),
+    Other(serde::de::IgnoredAny),
+}
+
+impl From<SavedApRecoveryOrder> for ApRecoveryOrder {
+    fn from(saved: SavedApRecoveryOrder) -> Self {
+        let small_first = match saved {
+            SavedApRecoveryOrder::Direction(name) => name == "smallFirst",
+            // Here only the direction can be kept. Any order of the player's own
+            // starts with the smaller apples, so no gold one is eaten by surprise.
+            SavedApRecoveryOrder::Items(items) => {
+                const DEFAULT: [&str; 4] = ["gold", "silver", "bronze", "copper"];
+                let own = items.iter().filter_map(|i| i.as_str()).filter(|i| DEFAULT.contains(i));
+                !own.eq(DEFAULT.into_iter().take(items.len().min(4)))
+            }
+            SavedApRecoveryOrder::Other(_) => false,
+        };
+        if small_first {
+            Self::SmallFirst
+        } else {
+            Self::LargeFirst
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

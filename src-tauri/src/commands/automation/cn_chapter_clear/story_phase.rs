@@ -323,6 +323,50 @@ fn unclear_price(label: &str, row: &StoryQuestRow, ceiling: u32) -> String {
     )
 }
 
+/// A new quest card shines, and the light passing over the price makes it look
+/// damaged. Such a page is read again, up to five times. A clean page replaces the
+/// doubtful one only while nothing but 0 was seen: any other number is evidence of
+/// a price, and no later reading may wipe it out.
+pub(super) fn read_until_priced(
+    mut read: impl FnMut() -> Result<StoryQuestListView, String>,
+) -> Result<StoryQuestListView, String> {
+    let doubtful = |r: &&StoryQuestRow| {
+        !r.item_cost
+            && !r.locked
+            && !r.is_free_quest
+            && r.cleared != Some(true)
+            && (r.ap.is_none() || r.ap_conflict)
+    };
+    let priced = |r: &StoryQuestRow| r.ap.into_iter().chain(r.ap_observed.clone()).any(|ap| ap > 0);
+    let first = read()?;
+    if !first.rows.iter().any(|r| doubtful(&r)) {
+        return Ok(first);
+    }
+    if first.rows.iter().filter(doubtful).any(priced) {
+        return Ok(first);
+    }
+    // If the doubt lasts, return the page that shows it. An empty reading alone
+    // would offer to enter without a price.
+    let evident = |view: &StoryQuestListView| {
+        view.rows
+            .iter()
+            .filter(doubtful)
+            .any(|r| r.ap_conflict || !r.ap_observed.is_empty())
+    };
+    let mut held = first;
+    for _ in 0..5 {
+        let view = read()?;
+        let mut left = view.rows.iter().filter(doubtful).peekable();
+        if left.peek().is_none() || left.any(priced) {
+            return Ok(view);
+        }
+        if !evident(&held) && evident(&view) {
+            held = view;
+        }
+    }
+    Ok(held)
+}
+
 pub(super) fn validate_story_row_eligible(
     row: &StoryQuestRow,
     policy: StoryApPolicy,

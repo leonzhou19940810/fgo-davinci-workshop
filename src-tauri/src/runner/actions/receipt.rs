@@ -167,6 +167,18 @@ impl Runner {
         Ok(SkillPostTapOutcome::Cancelled)
     }
 
+    /// Looking longer sends no input. Only a miss that is tapped again, or skipped
+    /// by the story runner, has to be recognised quickly.
+    fn skill_reaction_time(&self, expectation: SkillPostTapExpectation) -> Duration {
+        let tapped_again = self.config.verify_skill_activation
+            && !matches!(expectation, SkillPostTapExpectation::OrderChange);
+        if tapped_again || self.config.story_clear {
+            SKILL_ACTIVATION_START_TIMEOUT
+        } else {
+            SKILL_LATE_REACTION_TIMEOUT
+        }
+    }
+
     pub(super) fn handle_skill_post_tap(
         &mut self,
         action_label: &str,
@@ -176,6 +188,7 @@ impl Runner {
         #[cfg(dev)]
         let _span = battle_span!(self, "battle.skill_response_wait").entered();
         let start = self.clock.now();
+        let patience = self.skill_reaction_time(expectation);
         let mut tick: u32 = 0;
         let mut logged_template_error = false;
         let mut used_hint = false;
@@ -197,7 +210,7 @@ impl Runner {
                 return Ok(SkillPostTapOutcome::Cancelled);
             }
             if activation && !evidence.lit {
-                if self.clock.elapsed(start) >= SKILL_ACTIVATION_START_TIMEOUT {
+                if self.clock.elapsed(start) >= patience {
                     return Ok(SkillPostTapOutcome::NotObserved);
                 }
                 battle_step!(
@@ -235,7 +248,7 @@ impl Runner {
                                 // A single dimmed popup during a fade must not
                                 // cause the runner to skip a still-ready skill.
                                 if !confirmed_used {
-                                    if self.clock.elapsed(start) >= SKILL_ACTIVATION_START_TIMEOUT {
+                                    if self.clock.elapsed(start) >= patience {
                                         return Err("无法复核技能已使用提示，已保留现场".into());
                                     }
                                     used_hint |= fresh;
@@ -309,7 +322,7 @@ impl Runner {
                 expectation_reached,
                 evidence.menu_visible,
                 evidence.cooldown,
-                self.clock.elapsed(start) >= SKILL_ACTIVATION_START_TIMEOUT,
+                self.clock.elapsed(start) >= patience,
             ) {
                 if outcome == SkillPostTapOutcome::AlreadyUsed {
                     self.emit_debug("Battle", &format!("{action_label} 已进入冷却"));
@@ -429,6 +442,8 @@ mod tests {
         luma: f64,
         polls: Arc<AtomicUsize>,
         freeze: bool,
+        /// Without a dialog, the look from which the slot shows its cooldown.
+        dark_from: Option<u64>,
     }
 
     impl ObservationPort for Camera {
@@ -447,12 +462,12 @@ mod tests {
                     static_frame: self.freeze,
                     core: Some(74.0),
                     menu: Some(true),
-                    slot: Some(112.0),
+                    slot: Some(if self.dark_from.is_some_and(|from| id >= from) { 40.0 } else { 112.0 }),
                     image: None,
                 },
                 dialog_probe: Some(SkillUseDialogProbe {
-                    found: true,
-                    score: 0.92,
+                    found: self.dark_from.is_none(),
+                    score: if self.dark_from.is_none() { 0.92 } else { 0.1 },
                     mean_luma: self.luma,
                     region: None,
                     error: None,
@@ -544,6 +559,7 @@ mod tests {
             &run,
             Arc::new(clock::VirtualClock::default()),
             Box::new(Camera {
+                dark_from: None,
                 luma: 109.,
                 freeze: false,
                 polls: Arc::default(),
@@ -569,6 +585,7 @@ mod tests {
             &run,
             Arc::new(clock::VirtualClock::default()),
             Box::new(Camera {
+                dark_from: None,
                 luma: 109.,
                 freeze: true,
                 polls: polls.clone(),
@@ -612,6 +629,7 @@ mod tests {
                 &run,
                 Arc::new(clock::VirtualClock::default()),
                 Box::new(Camera {
+                    dark_from: None,
                     luma,
                     freeze: luma > 200.,
                     polls: polls.clone(),
@@ -631,5 +649,41 @@ mod tests {
                 .wait_for_attack_button("Battle", Duration::ZERO)
                 .unwrap());
         }
+    }
+
+    #[test]
+    fn a_skill_that_goes_off_late_is_seen_without_another_tap() {
+        let look = |verify, dark_from| {
+            let project =
+                crate::commands::projects::new_project("测试队".into(), false, Default::default());
+            let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+            let mut config = RunConfig::from_project(&project);
+            config.verify_skill_activation = verify;
+            let mut runner = Runner::offline(
+                config,
+                vec![],
+                &run,
+                Arc::new(clock::VirtualClock::default()),
+                Box::new(Camera {
+                    dark_from: Some(dark_from),
+                    luma: 0.,
+                    freeze: false,
+                    polls: Arc::default(),
+                }),
+                Box::new(ExpectedTap(Point::new(0.0, 0.0))),
+            );
+            runner
+                .handle_skill_post_tap(
+                    "技能",
+                    SkillPostTapExpectation::ActivationStart,
+                    Some((SERVANT_SKILLS[0][0], 112.)),
+                )
+                .unwrap()
+        };
+        // About five seconds of looks. The old two-second window ended the battle.
+        assert_eq!(look(false, 40), SkillPostTapOutcome::AlreadyUsed);
+        assert_eq!(look(false, 10_000), SkillPostTapOutcome::NotObserved);
+        // Where a second tap follows, a miss is still reported promptly.
+        assert_eq!(look(true, 40), SkillPostTapOutcome::NotObserved);
     }
 }

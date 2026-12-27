@@ -70,12 +70,11 @@ fn execute_locked(
             if !matches!(state.phase, BondPhase::Opened | BondPhase::Resuming) {
                 maintenance::check_dreamfire(app, &state, automatic)?;
             }
-            let resolved =
-                crate::commands::catalog::resolve_cn_servant_identity_name(&state.servant, &owned)?;
-            if Some(resolved) != state.servant_id {
+            let named = crate::commands::catalog::cn_servants_named(&state.servant, &owned)?;
+            let Some(id) = state.servant_id.filter(|id| named.contains(id)) else {
                 return Err("梦火从者与原队伍授权编号不一致".into());
-            }
-            owned = vec![resolved];
+            };
+            owned = vec![id];
         }
         let mut game = game::NativeBondGame::new(app.clone(), &state, owned, cancel)?;
         let mut persist = |s: &BondWorkflow| {

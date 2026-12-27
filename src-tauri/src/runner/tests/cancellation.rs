@@ -43,6 +43,9 @@ impl ObservationPort for TestDevice {
     }
     fn element(&mut self, screen: &str, element: &str) -> Reading<ElementMatch> {
         let found = match (screen, element) {
+            // The page of a Craft Essence has a close button but no menu.
+            ("Enhancement", "terminalMenu") if matches!(self, Self::Raid { rows, .. }
+                if rows.iter().any(|r| r.text == "持有技能")) => false,
             ("Enhancement", "terminalMenu")
             | (BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT | BATTLE_ACTION_MENU_ELEMENT) => true,
             ("InterludeStory", "dialogue") | ("InterludeCompletion", "reward_continue") => false,
@@ -84,7 +87,10 @@ impl ObservationPort for TestDevice {
             return Ok(OcrRegionResult {
                 fragments: if area.w == 1. {
                     rows.clone()
-                } else if rows.iter().any(|r| r.text == "请点击游戏界面") {
+                } else if rows
+                    .iter()
+                    .any(|r| matches!(r.text.as_str(), "请点击游戏界面" | "关闭"))
+                {
                     // The reward card needs its parts read separately.
                     rows.iter()
                         .filter(|r| {
@@ -1132,6 +1138,44 @@ fn a_bond_reward_card_before_the_raid_map_is_tapped_away() {
     }
     assert_eq!(taps.lock_or_recover().len(), 3);
     assert_eq!(runner.completed_mission_runs, 1);
+}
+
+#[test]
+fn the_page_of_a_new_bond_essence_is_closed_between_results() {
+    // The frame a run stopped on at 2026-12-27 17:37.
+    let page = |words: &[(&str, f64, f64, f64, f64)]| -> Vec<_> {
+        words
+            .iter()
+            .map(|&(text, x, y, w, h)| crate::screen::OcrFragment {
+                text: text.into(),
+                region: NormRect { x, y, w, h },
+                ocr_confidence: 0.99,
+            })
+            .collect()
+    };
+    let close = ("关闭", 0.018, 0.040, 0.034, 0.036);
+    let kind = ("概念礼装", 0.909, 0.088, 0.066, 0.034);
+    let skill = ("持有技能", 0.400, 0.650, 0.070, 0.034);
+    for (words, taps_expected) in [
+        (vec![close, kind, skill], 1),
+        // Another page with a close button is not this one.
+        (vec![close, skill], 0),
+        (vec![kind, skill], 0),
+    ] {
+        let (mut runner, _, taps) = raid_runner(vec![], page(&words), 3);
+        let mut state = RaidReturn::default();
+        runner
+            .observe_regular_reentry(Screen::BattleResultBond)
+            .unwrap();
+        assert_eq!(
+            runner.poll_raid_return(&mut state, Screen::Unknown).unwrap(),
+            GuardedPoll::Reobserve
+        );
+        let sent = taps.lock_or_recover().clone();
+        assert_eq!(sent.len(), taps_expected);
+        let button = Point::new(0.035, 0.058).to_physical(1920, 1080);
+        assert!(sent.iter().all(|tap| *tap == button));
+    }
 }
 
 #[test]

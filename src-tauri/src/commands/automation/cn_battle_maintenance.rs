@@ -107,6 +107,9 @@ struct MaintenanceTask {
     // Original servant by slot, until a verified formation replaces them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pending_successors: BTreeMap<String, u32>,
+    /// Servants this task has swapped out for a full bond.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    retired_servants: BTreeSet<u32>,
     #[serde(default)]
     dreamfire_usage_by_servant: BTreeMap<u32, u32>,
     #[serde(default)]
@@ -315,6 +318,7 @@ pub(super) fn prepare_run(
         pending_digest_batch: None,
         rotation_record: None,
         pending_successors: BTreeMap::new(),
+        retired_servants: BTreeSet::new(),
         dreamfire_usage_by_servant: BTreeMap::new(),
         pending_auto_dreamfire_workflow_id: None,
         active_bond_workflow_id: None,
@@ -532,14 +536,14 @@ pub(crate) fn runtime_project(app: &crate::ProfileApp, id: &str) -> Result<Proje
         .map(|s| s.project)
         .ok_or("补给任务已变化".into())
 }
-pub(crate) fn rotation_record(
+pub(crate) fn rotation_check(
     app: &crate::ProfileApp,
     id: &str,
-) -> Result<Option<rotation::RotationRecord>, String> {
+) -> Result<rotation::game::RotationCheck, String> {
     read(app)?
         .filter(|s| s.summary.id == id)
         .ok_or("轮换任务已变化")?
-        .saved_rotation()
+        .rotation_check()
 }
 pub(crate) fn persist_rotation(
     app: &crate::ProfileApp,
@@ -570,6 +574,15 @@ pub(crate) fn persist_rotation(
 }
 
 impl MaintenanceTask {
+    fn rotation_check(&self) -> Result<rotation::game::RotationCheck, String> {
+        Ok(rotation::game::RotationCheck {
+            record: self.saved_rotation()?,
+            scope: rotation::game::RotationScope::All,
+            excluded: Default::default(),
+            retired: self.retired_servants.clone(),
+        })
+    }
+
     fn saved_rotation(&self) -> Result<Option<rotation::RotationRecord>, String> {
         self.rotation_record
             .as_ref()
@@ -647,6 +660,12 @@ impl MaintenanceTask {
         protected_slots: impl FnOnce(&Project) -> Result<BTreeSet<String>, String>,
         persist: impl FnOnce(&Self) -> Result<(), String>,
     ) -> Result<(), String> {
+        // One swapped out at a lower target can still come in for another seat.
+        if let Some(record) = self.saved_rotation()?.filter(|_| rotations > 0) {
+            if record.plan.source_bond.at_cap()? {
+                self.retired_servants.insert(record.plan.old_servant_id);
+            }
+        }
         self.accept_formation(project);
         self.summary.rotations = self.summary.rotations.saturating_add(rotations);
         if self.rotation_record.take().is_none() {
@@ -668,9 +687,13 @@ pub(crate) fn commit_rotation(
     project: Project,
     rotations: u32,
 ) -> Result<Option<crate::models::AutoDreamfireSettings>, String> {
-    locked(app, |s| {
+    let mut swap = None;
+    let result = locked(app, |s| {
         if s.summary.id != id {
             return Err("轮换任务已变化".into());
+        }
+        if rotations > 0 {
+            swap = Some((s.project.clone(), project.clone()));
         }
         s.settle_rotation(
             project,
@@ -680,7 +703,15 @@ pub(crate) fn commit_rotation(
             |state| save(app, state),
         )?;
         Ok(s.config.auto_dreamfire.clone())
-    })
+    });
+    // The game already holds the new party, even when a later check failed.
+    if let Some((before, after)) = swap {
+        if let Err(error) = crate::commands::projects::follow_rotation(app, &before, &after) {
+            // This task goes on with its own copy. Only the next one is affected.
+            eprintln!("[rotation] 换人结果未写回保存的编队：{error}");
+        }
+    }
+    result
 }
 
 pub(crate) fn apply_formation(config: &mut RunConfig, project: &Project) {
@@ -1304,9 +1335,25 @@ impl MaintenanceTask {
                 .filter(|s| s.kind == "servant")
                 .filter_map(|s| s.servant_id)
                 .collect();
-            let id = crate::commands::catalog::resolve_cn_servant_identity_name(name, &owned)?;
+            let named = crate::commands::catalog::cn_servants_named(name, &owned)?;
+            let listed: Vec<_> = named
+                .iter()
+                .copied()
+                .filter(|id| policy.whitelist_servant_ids.contains(id))
+                .collect();
+            // The reward page prints a name and no class. With two of that name in
+            // the party nothing proves whose bond rose, so no lantern is spent.
+            let id = match (named.as_slice(), listed.as_slice()) {
+                ([id], _) => Some(*id),
+                (_, []) => None,
+                _ => {
+                    return Err(format!(
+                        "队伍里有两位「{name}」，升级页只写了名字，分不清是谁满绊，未自动使用梦火"
+                    ))
+                }
+            };
             // Mash may use lanterns, but at 15 she keeps her seat.
-            if level == 15 && id > 1 && policy.whitelist_servant_ids.contains(&id) {
+            if let Some(id) = id.filter(|&id| level == 15 && id > 1 && listed.contains(&id)) {
                 // This overlay is already a completed fight. Do not start a paid
                 // return if the bound party cannot possibly hand off this seat.
                 if may_repeat {
@@ -1321,11 +1368,11 @@ impl MaintenanceTask {
                 }
                 return Ok(BondHandling::Successor);
             }
-            let (individual, total) = self.dreamfire_counts(id);
-            if (10..15).contains(&level)
-                && cn_bond_workflow::auto_eligible(policy, id, individual, total).is_ok()
-            {
-                return Ok(BondHandling::Dreamfire(id));
+            if let Some(id) = id.filter(|_| (10..15).contains(&level)) {
+                let (individual, total) = self.dreamfire_counts(id);
+                if cn_bond_workflow::auto_eligible(policy, id, individual, total).is_ok() {
+                    return Ok(BondHandling::Dreamfire(id));
+                }
             }
         }
         if let Some(settings) = self

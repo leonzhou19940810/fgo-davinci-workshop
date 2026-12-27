@@ -159,7 +159,8 @@ pub(crate) fn is_cn_summon_dialogue_overlay(
 }
 
 /// The master level-up notice says AP was refilled, but it is not a dialog and
-/// spends nothing. Any item, cost or button of a real prompt keeps the veto.
+/// spends nothing. From level 170 on it also names 圣晶石 as a gift. Any item, cost
+/// or button of a real prompt keeps the veto.
 fn is_master_level_up_notice(text: &str) -> bool {
     ["御主等级", "好友上限", "LEVELUP"]
         .iter()
@@ -167,12 +168,15 @@ fn is_master_level_up_notice(text: &str) -> bool {
         && ![
             "果实",
             "树苗",
-            "圣晶石",
             "令咒",
             "消耗",
             "使用",
             "持有",
             "是否",
+            "续关",
+            "继续",
+            "复活",
+            "购买",
             "取消",
             "决定",
             "确定",
@@ -180,6 +184,15 @@ fn is_master_level_up_notice(text: &str) -> bool {
         ]
         .iter()
         .any(|word| text.contains(word))
+}
+
+/// The same notice, read from the whole screen.
+pub(crate) fn shows_master_level_up(fragments: &[crate::screen::OcrFragment]) -> bool {
+    let text: String = fragments
+        .iter()
+        .map(|f| f.text.replace(' ', "").to_uppercase())
+        .collect();
+    is_master_level_up_notice(&text)
 }
 
 /// The bond level-up page names its reward, for example `黄金果实1个`. That is a

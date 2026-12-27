@@ -200,7 +200,7 @@ use identity::*;
 mod variants;
 use variants::*;
 
-pub(crate) use identity::resolve_cn_servant_identity_name;
+pub(crate) use identity::{cn_servants_named, resolve_cn_servant_identity_name};
 pub(crate) use identity::servant_name_overlaps_other_id;
 
 // Keep the existing metadata helpers available at their original crate paths.

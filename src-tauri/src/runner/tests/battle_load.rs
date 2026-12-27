@@ -261,8 +261,12 @@ fn battle_load_guard_is_not_active_without_a_successful_start_tap() {
 }
 
 #[test]
-fn battle_load_timeout_count_extends_default_to_ninety_second_floor() {
+fn battle_load_timeout_count_extends_default_to_three_minute_floor() {
+    assert_eq!(
+        POLL_INTERVAL * BATTLE_LOAD_MIN_TIMEOUT_POLLS,
+        Duration::from_secs(180)
+    );
     assert_eq!(battle_load_timeout_count(100), BATTLE_LOAD_MIN_TIMEOUT_POLLS);
     assert_eq!(battle_load_timeout_count(60), BATTLE_LOAD_MIN_TIMEOUT_POLLS);
-    assert_eq!(battle_load_timeout_count(240), 240);
+    assert_eq!(battle_load_timeout_count(480), 480);
 }

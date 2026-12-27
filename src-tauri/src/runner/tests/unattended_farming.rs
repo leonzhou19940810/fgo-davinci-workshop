@@ -516,10 +516,19 @@ fn a_real_ap_prompt_over_a_level_up_page_is_still_an_ap_prompt() {
         "御主等级 187 188 行动力已全部回复",
         "LEVEL UP 行动力回复",
         "好友上限 107 108 行动力恢复",
+        // From level 170 on the page also names a gift. Two reports of 2026-12-27.
+        "御主等级 169 170 行动力已全部回复 圣晶石 1个",
     ] {
         assert!(!ap(notice), "{notice}");
-        for dialog in ["黄金果实", "圣晶石", "青铜树苗", "是否执行", "取消", "关闭"]
-        {
+        for dialog in [
+            "黄金果实",
+            "使用圣晶石",
+            "圣晶石 1,400个持有",
+            "青铜树苗",
+            "是否执行",
+            "取消",
+            "关闭",
+        ] {
             assert!(ap(&format!("{notice} {dialog}")), "{notice} {dialog}");
         }
     }

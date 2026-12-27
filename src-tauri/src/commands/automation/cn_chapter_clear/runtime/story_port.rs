@@ -326,25 +326,34 @@ impl StoryPort for DevicePort {
             self.app.clone(),
             Some(cancel),
             move |cv, frame, device, cancel| {
-                crate::commands::automation::cn_nav::observe_with_recovery(
-                    &app_for_read,
-                    cv,
-                    device,
-                    cancel,
-                    frame,
-                    scan == StoryListScan::ConfirmUnreadAp,
-                    |cv, frame, _| {
+                let mut again = false;
+                // Every look freezes, reads and releases a frame of its own.
+                super::super::story_phase::read_until_priced(|| {
+                    let newer = std::mem::replace(&mut again, true);
+                    if newer {
+                        cancel.wait(Duration::from_millis(450));
                         cancel.check()?;
-                        if let crate::commands::automation::cn_nav::CnModalDecision::PauseDanger {
-                            reason,
-                            ..
-                        } = crate::commands::automation::cn_nav::probe_cn_modal(cv, frame, None)?
-                        {
-                            return Err(reason);
-                        }
-                        cv.read_cn_story_list(frame).map_err(|e| e.to_string())
-                    },
-                )
+                    }
+                    crate::commands::automation::cn_nav::observe_with_recovery(
+                        &app_for_read,
+                        cv,
+                        device,
+                        cancel,
+                        frame,
+                        newer || scan == StoryListScan::ConfirmUnreadAp,
+                        |cv, frame, _| {
+                            cancel.check()?;
+                            if let crate::commands::automation::cn_nav::CnModalDecision::PauseDanger {
+                                reason,
+                                ..
+                            } = crate::commands::automation::cn_nav::probe_cn_modal(cv, frame, None)?
+                            {
+                                return Err(reason);
+                            }
+                            cv.read_cn_story_list(frame).map_err(|e| e.to_string())
+                        },
+                    )
+                })
             },
         )
         .await

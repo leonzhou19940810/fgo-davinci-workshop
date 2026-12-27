@@ -98,6 +98,10 @@ def test_bond_match_accepts_server_name_and_snake_case_aliases(servant_catalog):
 def test_bond_ambiguous_name_does_not_choose_by_catalog_order(servant_catalog):
     servant_catalog.append({"id": 10, "collectionNo": 10, "nameCN": "水妃摩根"})
     result = cv._best_servant_match("水妃摩根", "nameCN")
+    assert (result["id"], result["collectionNo"]) == (None, None)
+    assert (result["name"], result["score"]) == ("水妃摩根", 1.0)
+    # A misread name that is equally near to both stays unknown.
+    result = cv._best_servant_match("水妃摩楣", "nameCN")
     assert result["score"] < cv.BOND_LEVEL_SERVANT_MATCH_THRESHOLD
 
 
@@ -212,3 +216,30 @@ def test_bond10_reader_preserves_level_and_uses_correct_coin_identity(
         assert result["servantCollectionNo"] == 385
     else:
         assert "servantId" not in result
+
+
+def test_bond10_hands_on_a_name_that_two_servants_share(monkeypatch, servant_catalog):
+    # The run of 2026-12-27 19:19: 莫德雷德 (No.76) reached 10 and the farm stopped.
+    servant_catalog.extend([
+        {"id": 100900, "collectionNo": 76, "nameCN": "莫德雷德"},
+        {"id": 401300, "collectionNo": 132, "nameCN": "莫德雷德"},
+    ])
+    monkeypatch.setattr(_bond_reading, "_bond_level_read_config", lambda: {
+        "servantCoinKeywords": ["从者币"], "servantNameField": "nameCN",
+    })
+    monkeypatch.setattr(cv, "_get_template", lambda _: np.zeros((1, 1)))
+    monkeypatch.setattr(_template_matching, "_match_template_region_multiscale", lambda *args: {
+        "found": True, "x": 0.54, "y": 0.58, "score": 0.90,
+    })
+    monkeypatch.setattr(_bond_reading, "_read_bond_level_after", lambda *args: {
+        "found": True, "value": 10, "score": 0.96,
+    })
+    monkeypatch.setattr(cv, "_ocr_region", lambda *args: {"fragments": [{
+        "text": "从者币（莫德雷德）×40获得36(+6,152)",
+        "region": {"x": 0.55, "y": 0.70, "w": 0.30, "h": 0.05},
+        "ocrConfidence": 0.97,
+    }]})
+    result = cv._read_bond_level_up(np.zeros((1, 1, 3), dtype=np.uint8))
+    assert result["ok"] is True
+    assert result["servantNameMatched"] == "莫德雷德"
+    assert result["servantId"] is None

@@ -231,6 +231,7 @@ impl ChapterRotationState {
                 RotationScope::Slots(self.due_slots.clone())
             },
             excluded: self.accepted_slots.clone(),
+            retired: Default::default(),
         })
     }
 

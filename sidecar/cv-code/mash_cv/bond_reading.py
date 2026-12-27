@@ -241,7 +241,14 @@ def _best_servant_match(candidate_text: str, name_field: str) -> dict:
                 servant.get("id"), servant.get("collectionNo")
             ) != (best["id"], best["collectionNo"]):
                 ambiguous = True
-    return unmatched if ambiguous else best
+    if ambiguous:
+        # A costume or class variant carries the very same name (莫德雷德 is both
+        # No.76 and No.132). The name was read right, so hand it on without an
+        # ID: the runner resolves it among the servants in the bound party.
+        if float(best["score"]) == 1.0:
+            return {**best, "id": None, "collectionNo": None}
+        return unmatched
+    return best
 
 
 def _read_bond_level_up(img: np.ndarray, debug: bool = False) -> dict:

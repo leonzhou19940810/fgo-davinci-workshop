@@ -126,3 +126,23 @@ fn cn_bond_identity_rejects_unknown_substrings_empty_scope_and_ambiguous_ids() {
         2
     );
 }
+
+#[test]
+fn a_dash_read_as_a_character_still_names_the_same_servant() {
+    let names = HashMap::from([
+        (444, vec!["Ｕ－奥尔加玛丽".to_owned(), "奥尔加玛丽·阿尼姆斯菲亚".to_owned()]),
+        (310, vec!["巴格斯特".to_owned(), "妖精骑士高文".to_owned()]),
+        (391, vec!["ＵＤＫ－巴格斯特".to_owned(), "巴格斯特".to_owned()]),
+        (72, vec!["一一".to_owned()]),
+    ]);
+    let find = |name: &str, ids: &[u32]| resolve_cn_identity_name_in(&names, name, ids);
+    // Both ascension names of the servant that stopped a run on 2026-12-27.
+    for name in ["U-奥尔加玛丽", "U－奥尔加玛丽", "U一奥尔加玛丽", "奥尔加玛丽·阿尼姆斯菲亚"] {
+        assert_eq!(find(name, &[444, 310]), Ok(444), "{name}");
+    }
+    // Part of a name is still not enough, and equal names stay ambiguous.
+    assert!(find("奥尔加玛丽", &[444]).is_err());
+    assert!(find("一奥尔加玛丽", &[444]).is_err());
+    assert!(find("巴格斯特", &[310, 391]).is_err());
+    assert_eq!(find("UDK一巴格斯特", &[310, 391]), Ok(391));
+}

@@ -542,6 +542,13 @@ impl ObservationPort for Device {
     }
     fn ocr(&mut self, area: NormRect) -> Reading<OcrRegionResult> {
         assert!(self.pinned.is_none(), "retry must not request a second OCR");
+        if area.x == 0.0 && area.y == 0.86 {
+            // No download is shown beside the progress bar's place.
+            return Ok(OcrRegionResult {
+                fragments: vec![],
+                full_text: String::new(),
+            });
+        }
         if self.screens.is_some() || (matches!(self.scenario, Scenario::Story) && area.x > 0.90) {
             return Ok(OcrRegionResult {
                 fragments: vec![],
@@ -786,7 +793,7 @@ fn loading_waits_three_seconds_and_restarts_its_own_deadline() {
     let (state, trace, elapsed) = run_scenario(Scenario::LoadingOnce, Server::Cn, true);
     assert_eq!(trace.probes[0], Duration::from_secs(3));
     assert_eq!(trace.taps, [Duration::from_secs(3)]);
-    assert_eq!(elapsed, Duration::from_secs(93));
+    assert_eq!(elapsed, Duration::from_secs(183));
     assert_eq!(
         state,
         RunnerState::Error {
@@ -1080,7 +1087,7 @@ fn an_expired_support_hands_a_bound_task_back_instead_of_failing() {
 /// the raid opening 52 seconds after the support had been picked.
 #[test]
 fn a_battle_entered_from_the_support_page_gets_the_full_loading_time() {
-    for (selected, seconds) in [(false, 25), (true, 90)] {
+    for (selected, seconds) in [(false, 25), (true, 180)] {
         let (state, _, elapsed) = run_prepared(Scenario::OcrError, Server::Cn, false, |r| {
             r.support_selected = selected;
         });

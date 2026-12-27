@@ -54,7 +54,12 @@ fn bond_danger_word(rows: &[OcrFragment]) -> Option<&'static str> {
     use super::cn_nav::{canonical_alnum, modal_registry};
     use crate::runner::{
         contains_ap_recovery_prompt, contains_explicit_revive_prompt, inventory_full,
+        shows_master_level_up,
     };
+    // `行动力已全部回复` of a level-up is not an offer to refill it.
+    if shows_master_level_up(rows) {
+        return None;
+    }
     let text = rows
         .iter()
         .map(|r| canonical_alnum(&r.text))

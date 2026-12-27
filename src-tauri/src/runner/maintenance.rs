@@ -6,7 +6,7 @@ use crate::commands::automation::{
 
 use crate::commands::automation::cn_chapter_clear::ChapterRotationOwner;
 use crate::models::Project;
-use rotation::game::{RotationCheck, RotationScope};
+use rotation::game::RotationCheck;
 
 enum RotationOwner {
     Maintenance(String),
@@ -23,11 +23,7 @@ impl RotationOwner {
 
     fn check(&self, app: &crate::ProfileApp) -> Result<Option<RotationCheck>, String> {
         match self {
-            Self::Maintenance(id) => Ok(Some(RotationCheck {
-                record: maintenance::rotation_record(app, id)?,
-                scope: RotationScope::All,
-                excluded: Default::default(),
-            })),
+            Self::Maintenance(id) => maintenance::rotation_check(app, id).map(Some),
             Self::ChapterClear(owner) => owner.check(app),
         }
     }
@@ -235,7 +231,9 @@ impl Runner {
             let mut inspected = std::collections::BTreeSet::new();
             // One adapter call replaces at most one owned slot. Save its overlay
             // before examining the next, so a restart cannot forget earlier changes.
-            for _ in 0..=5 {
+            // A seat can change twice, for 15 bond and then for the ordinary
+            // target. The last look finds nothing left to do.
+            for _ in 0..=2 * project.slots.len().max(6) {
                 current_slot = None;
                 let Some(mut scan) = owner.check(&app)? else {
                     return Ok(());
@@ -263,19 +261,22 @@ impl Runner {
                     &mut |record| owner.persist(&app, record),
                 )?;
                 let count = outcome.replacements.len() as u32;
-                if self.config.chapter_clear {
-                    for plan in &outcome.replacements {
-                        if scan.record.is_none() {
-                            // The adapter examined every eligible seat up to
-                            // this one. A recovered receipt only proves itself.
-                            inspected.extend(
-                                project
-                                    .slots
-                                    .iter()
-                                    .take(plan.slot_index as usize)
-                                    .map(|s| s.id.clone()),
-                            );
-                        }
+                for plan in &outcome.replacements {
+                    if scan.record.is_none() {
+                        // The adapter examined every eligible seat up to
+                        // this one. A recovered receipt only proves itself.
+                        let before = project.slots.iter().take(plan.slot_index as usize);
+                        inspected.extend(before.map(|s| s.id.clone()));
+                    }
+                    // A 15-bond successor may already be past the ordinary
+                    // target. Then this seat still has to be looked at.
+                    let target = self
+                        .config
+                        .bond_rotation
+                        .as_ref()
+                        .filter(|s| s.enabled)
+                        .and_then(|s| s.target_bond_level);
+                    if self.config.chapter_clear || !plan.candidate_bond.needs_rotation(target)? {
                         inspected.insert(plan.slot_id.clone());
                     }
                 }
