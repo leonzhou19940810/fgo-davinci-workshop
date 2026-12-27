@@ -12,7 +12,7 @@ mod tests;
 use runtime::{
     chapter_quest, chapter_quest_typed, locate_story_chapter_quest, open_main_interlude_story_list,
 };
-pub(super) use runtime::{enter_probed_card, LocatedCard};
+pub(super) use runtime::{enter_probed_card, wait_for_map_after_battle, LocatedCard};
 pub(crate) use terminal_return::return_to_terminal;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

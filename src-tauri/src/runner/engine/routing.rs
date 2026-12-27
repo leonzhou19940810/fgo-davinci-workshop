@@ -20,6 +20,9 @@ pub(in crate::runner) fn unknown_screen_timeout_for_context(
 /// Three noble phantasms in a row, then the wave clear, on a slow computer. A
 /// report of 2026-12-26 shows a chain of more than 70s that was still playing.
 pub(in crate::runner) const ATTACK_ANIMATION_ALLOWANCE: Duration = Duration::from_secs(180);
+/// Same as the wait after a start from the team page.
+pub(in crate::runner) const BATTLE_LOAD_ALLOWANCE: Duration =
+    Duration::from_millis(500 * BATTLE_LOAD_MIN_TIMEOUT_POLLS as u64);
 
 /// The user's legacy setting is in nominal 500 ms units. The old post-result
 /// floor of 240 fast polls represented about 65s, including recognition time.

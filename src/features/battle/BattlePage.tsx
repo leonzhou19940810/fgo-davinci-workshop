@@ -188,6 +188,9 @@ export function BattlePage({
     () => (selectedProject ? projectDraftFromProject(selectedProject) : null),
     [selectedProject]
   );
+  const dreamfire = selectedProject?.autoDreamfire;
+  const swapsServants = selectedProject?.bondRotation?.enabled
+    || (dreamfire?.enabled && dreamfire.whitelistServantIds.length > 0 && !!dreamfire.replacements?.length);
   const repeatMode = activeDraft?.repeatMode ?? "single";
   const repeatCount = activeDraft?.repeatCount ?? null;
   const apRecoveryItems = activeDraft?.apRecoveryItems ?? EMPTY_AP_RECOVERY_ITEMS;
@@ -730,6 +733,11 @@ export function BattlePage({
               {bindPendingRoute ? "不关联此关卡" : `关联「${pendingRoute.title}」`}
             </Button>
           </Flex>
+        )}
+        {!running && server === "CN" && swapsServants && !savedActivity && !routeBlocked && !selectedRoute && (
+          <Text size="1" color="amber" role="note" style={{ flex: 1, minWidth: 0, textAlign: "right" }}>
+            没选关卡，有人满绊时不能自动换候补。需要换人，请先在上方选关。
+          </Text>
         )}
         <Flex align="center" justify="end" className={`battle-task-actions${!running && selectedRoute ? " battle-task-actions-route" : ""}`}>
           {running && (

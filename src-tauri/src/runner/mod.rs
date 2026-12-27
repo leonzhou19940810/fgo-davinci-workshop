@@ -52,7 +52,9 @@ pub(crate) use results::*;
 pub(crate) use state::*;
 pub(crate) use support::*;
 use team_verification::TeamCheckPlan;
-pub(crate) use team_verification::{build_team_check_targets, GrandCeExpectation, TeamCheckTarget};
+pub(crate) use team_verification::{
+    build_team_check_targets, is_grand_seat, GrandCeExpectation, TeamCheckTarget,
+};
 pub use team_verification::{
     TeamCheckIssue, TeamVerificationControl, TeamVerificationDecision, TeamVerificationReport,
 };

@@ -80,10 +80,85 @@ pub(crate) fn renew_inventory_target(
     Ok(())
 }
 
+/// The same servant can be queued in several teams. Feeding it from the home
+/// page changes its level, which each team would otherwise find out of date.
+pub(crate) fn renew_matching_inventory_targets(
+    app: &crate::ProfileApp,
+    previous: &crate::models::EmberTarget,
+    next: &crate::models::EmberTarget,
+) -> Result<(), String> {
+    let _guard = app.state::<ProjectStoreLock>().inner().lock()?;
+    let mut projects = read_projects(app)?;
+    if !renew_matching(&mut projects, previous, next) {
+        return Ok(());
+    }
+    write_projects(app, &projects)?;
+    let _ = app.emit("external-projects-updated", ());
+    Ok(())
+}
+
+fn renew_matching(
+    projects: &mut [Project],
+    previous: &crate::models::EmberTarget,
+    next: &crate::models::EmberTarget,
+) -> bool {
+    let mut changed = false;
+    for target in projects
+        .iter_mut()
+        .filter_map(|p| p.inventory_enhance.as_mut())
+        .flat_map(|p| p.targets.iter_mut())
+        .filter(|t| *t == previous)
+    {
+        *target = next.clone();
+        changed = true;
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runner::RunConfig;
+
+    #[test]
+    fn feeding_from_home_renews_the_same_target_in_every_team() {
+        let target = |name: &str, current| crate::models::EmberTarget {
+            serial: "sim".into(),
+            servant: name.into(),
+            current,
+            cap: 80,
+            remaining: 1,
+            portrait: vec![1],
+            thumbnail: vec![1],
+            hp: Some(1),
+            attack: Some(1),
+        };
+        let team = |targets| {
+            let mut p: Project =
+                serde_json::from_value(serde_json::json!({"id":"p","name":"队","slots":[]}))
+                    .unwrap();
+            p.inventory_enhance = Some(crate::models::InventoryEnhanceSettings {
+                targets,
+                ..Default::default()
+            });
+            p
+        };
+        let mut projects = vec![
+            team(vec![target("甲", 20), target("乙", 20)]),
+            team(vec![target("甲", 21)]),
+            team(vec![target("甲", 20)]),
+        ];
+        assert!(renew_matching(&mut projects, &target("甲", 20), &target("甲", 30)));
+        let levels: Vec<Vec<u32>> = projects
+            .iter()
+            .map(|p| {
+                let targets = &p.inventory_enhance.as_ref().unwrap().targets;
+                targets.iter().map(|t| t.current).collect()
+            })
+            .collect();
+        assert_eq!(levels, [vec![30, 20], vec![21], vec![30]]);
+        assert!(!renew_matching(&mut projects, &target("甲", 20), &target("甲", 30)));
+    }
 
     #[test]
     fn legacy_teams_do_not_authorize_purchases_or_rotation() {

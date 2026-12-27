@@ -491,6 +491,19 @@ fn resume_with_result(
         if arrived {
             recheck_arrived_successors(&app, &run)?;
         } else {
+            // The battle may have closed a moment ago. Shop and quest routes
+            // both start from the map. An open receipt is settled in the shop.
+            if before.purchase.is_none() {
+                let (cancel, _watch) = watch_route(app.clone(), run.clone());
+                let relogin = before.returns_from_refused_start();
+                tauri::async_runtime::block_on(cn_enhancement_entry::with_cn_menu_linked(
+                    app.clone(),
+                    Some(cancel),
+                    move |cv, frame, device, cancel| {
+                        cn_chapter::wait_for_map_after_battle(cv, frame, device, cancel, relogin)
+                    },
+                ))?;
+            }
             native_transaction(&app, &run)?;
         }
         check_run(&app, &run)?;
@@ -804,12 +817,11 @@ pub(crate) fn complete_run(
                     } else {
                         MaintenancePhase::Paused
                     };
-                    state.summary.message = if state.summary.phase == MaintenancePhase::Finished {
-                        "刷本任务已结束"
-                    } else {
-                        "刷本已停止，可核对当前页面后处理"
-                    }
-                    .into();
+                    state.summary.message = segment_end_message(
+                        state.summary.phase == MaintenancePhase::Finished,
+                        &run.state.lock_or_recover(),
+                        run.progress.lock_or_recover().stop_reason,
+                    );
                     save(&app, state)?;
                 }
                 Ok(())
@@ -820,4 +832,39 @@ pub(crate) fn complete_run(
         done(app, run);
     }
     outcome
+}
+
+/// The task card is what stays on screen, so it carries the reason.
+fn segment_end_message(finished: bool, state: &RunnerState, reason: Option<&str>) -> String {
+    match (finished, state, reason) {
+        (true, _, Some(reason)) => format!("刷本任务已结束：{reason}"),
+        (true, _, None) => "刷本任务已结束".into(),
+        (false, RunnerState::Error { message }, _) => format!("刷本已停止：{message}"),
+        (false, ..) => "刷本已停止，可核对当前页面后处理".into(),
+    }
+}
+
+#[test]
+fn the_task_card_says_why_a_segment_ended() {
+    let error = RunnerState::Error {
+        message: "画面长时间未更新".into(),
+    };
+    for (finished, state, reason, text) in [
+        (true, &RunnerState::Finished, None, "刷本任务已结束"),
+        (
+            true,
+            &RunnerState::Finished,
+            Some("从者满绊"),
+            "刷本任务已结束：从者满绊",
+        ),
+        (false, &error, None, "刷本已停止：画面长时间未更新"),
+        (
+            false,
+            &RunnerState::Idle,
+            None,
+            "刷本已停止，可核对当前页面后处理",
+        ),
+    ] {
+        assert_eq!(segment_end_message(finished, state, reason), text);
+    }
 }

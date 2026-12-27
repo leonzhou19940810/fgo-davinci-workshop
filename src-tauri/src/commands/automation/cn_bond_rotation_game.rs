@@ -9,7 +9,7 @@ use crate::commands::automation::cn_enhancement_entry::{
 };
 use crate::commands::catalog::load_enhancement_target;
 use crate::commands::runtime::{resolve_ce_assets_dir, resolve_servant_assets_dir};
-use crate::runner::{build_team_check_targets, RunConfig};
+use crate::runner::{build_team_check_targets, is_grand_seat, RunConfig};
 use crate::screen::{NormRect, OcrFragment, Point, Screen, SidecarClient};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -57,6 +57,8 @@ pub(super) struct Card {
     pub(super) bond: BondGauge,
     pub(super) selected: bool,
     in_team: bool,
+    /// As printed, `16+12` for a servant that brings its own essence.
+    pub(super) cost: Option<u32>,
 }
 fn rect(x: f64, y: f64, w: f64, h: f64) -> NormRect {
     NormRect { x, y, w, h }
@@ -110,7 +112,23 @@ pub(super) fn cards(rows: &[OcrFragment]) -> Vec<Card> {
                         && contains(region, center(r.region))
                 })
             };
+            let mut printed: Vec<_> = rows
+                .iter()
+                .filter(|r| r.ocr_confidence >= 0.9 && contains(region, center(r.region)))
+                .filter(|r| (0.12..0.19).contains(&(center(r.region).y - region.y)))
+                .map(|r| (r.region.x, compact(&r.text)))
+                .filter(|(_, t)| {
+                    t.starts_with('消') || t.chars().all(|c| c.is_ascii_digit() || c == '+')
+                })
+                .collect();
+            printed.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let printed: String = printed.into_iter().map(|(_, t)| t).collect();
             Some(Card {
+                cost: printed
+                    .trim_start_matches(|c: char| !c.is_ascii_digit())
+                    .split('+')
+                    .map(|part| part.parse::<u32>().ok())
+                    .sum(),
                 point: Point::new(region.x + region.w / 2., region.y + 0.12),
                 region,
                 bond,
@@ -171,25 +189,84 @@ fn close_signature(a: &[u8], b: &[u8]) -> bool {
             .sum::<u64>()
             <= a.len() as u64 * 13
 }
-pub(super) fn unchanged(before: &[Vec<u8>], after: &[Vec<u8>], slot: usize) -> bool {
+pub(super) fn unchanged(before: &[Vec<u8>], after: &[Vec<u8>], skip: &[usize]) -> bool {
     before.len() == 12
         && after.len() == 12
         && (0..12)
-            .filter(|i| *i != slot)
+            .filter(|i| !skip.contains(i))
             .all(|i| close_signature(&before[i], &after[i]))
+}
+
+/// Essence strips that change by themselves: a grand seat shows its three in
+/// turn, and so may any support. Neither is touched by a swap.
+pub(super) fn cycling_strips(project: &Project) -> Vec<usize> {
+    (0..project.slots.len().min(6))
+        .filter(|&i| project.slots[i].kind == "support" || is_grand_seat(project, i))
+        .map(|i| 6 + i)
+        .collect()
+}
+
+/// Left edge of a card on the party page.
+fn card_left(index: usize) -> f64 {
+    if index < 3 {
+        0.030 + index as f64 * 0.157
+    } else {
+        0.512 + (index - 3) as f64 * 0.157
+    }
+}
+
+/// `总消耗 115/117` beside the start button, and `消耗值 3+12` at the foot of the
+/// card. All cards are read as one band, a narrow box cuts into the line above.
+pub(super) fn seat_cost(
+    total: &[OcrFragment],
+    band: &[OcrFragment],
+    index: usize,
+) -> Option<SeatCost> {
+    let only = |texts: Vec<String>| match texts.as_slice() {
+        [one] => Some(one.clone()),
+        _ => None,
+    };
+    let clear = |rows: &[OcrFragment], keep: &dyn Fn(&OcrFragment, &str) -> bool| {
+        rows.iter()
+            .filter(|r| r.ocr_confidence >= 0.9)
+            .map(|r| (r, compact(&r.text)))
+            .filter(|(r, text)| keep(r, text))
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+    };
+    let total = only(clear(total, &|_, text| text.contains('/')))?;
+    let (used, limit) = total.split_once('/')?;
+    let left = card_left(index);
+    let cost = only(clear(band, &|r, text| {
+        let x = center(r.region).x;
+        (left + 0.05..left + 0.157).contains(&x)
+            && text.len() <= 5
+            && text.starts_with(|c: char| c.is_ascii_digit())
+            && text.chars().all(|c| c.is_ascii_digit() || c == '+')
+    }))?;
+    let parse = |s: &str| s.parse::<u32>().ok();
+    let (servant, essence) = match cost.split_once('+') {
+        Some((servant, essence)) => (parse(servant)?, parse(essence)?),
+        None => (parse(&cost)?, 0),
+    };
+    Some(SeatCost {
+        servant,
+        essence,
+        spare: parse(limit)?.checked_sub(parse(used)?)?,
+    })
 }
 
 // Before opening a selector the initial TeamConfirm frame can still be
 // loading support art or CE strips not covered by the project's templates.
 // Only this pre-action baseline may settle. A journal or a post-edit check
 // must always compare against the original baseline.
-fn settled_baseline(previous: &mut Vec<Vec<u8>>, frame: Vec<Vec<u8>>) -> bool {
-    let stable = unchanged(previous, &frame, usize::MAX);
+fn settled_baseline(previous: &mut Vec<Vec<u8>>, frame: Vec<Vec<u8>>, skip: &[usize]) -> bool {
+    let stable = unchanged(previous, &frame, skip);
     *previous = frame;
     stable
 }
 
-fn has_title(rows: &[OcrFragment], title: &str) -> bool {
+pub(super) fn has_title(rows: &[OcrFragment], title: &str) -> bool {
     rows.iter()
         .filter(|r| r.ocr_confidence >= 0.85)
         .map(|r| compact(&r.text))
@@ -261,7 +338,8 @@ impl Native<'_> {
         Ok(())
     }
     fn title(&mut self, title: &str) -> Result<bool, String> {
-        Ok(has_title(&self.rows(rect(0.74, 0., 0.26, 0.14))?, title))
+        // A lower box misses `队伍编制` on the edit page.
+        Ok(has_title(&self.rows(rect(0.74, 0., 0.26, 0.20))?, title))
     }
     fn wait_for_selector(&mut self) -> Result<(), String> {
         wait_for_page(
@@ -341,6 +419,7 @@ impl Native<'_> {
     fn capture_baseline(&mut self) -> Result<(), String> {
         self.refresh()?;
         self.verify_project(self.project)?;
+        let cycling = cycling_strips(self.project);
         let mut previous = if self.team_confirm()? {
             signatures(&self.frame)?
         } else {
@@ -358,7 +437,7 @@ impl Native<'_> {
                     previous.clear();
                     return Ok(false);
                 }
-                Ok(settled_baseline(&mut previous, signatures(&self.frame)?))
+                Ok(settled_baseline(&mut previous, signatures(&self.frame)?, &cycling))
             },
             "队伍确认页的编队或礼装尚未稳定，请核对后重试",
         )?;
@@ -366,12 +445,45 @@ impl Native<'_> {
         Ok(())
     }
 
+    /// Parts of the picture that say nothing about an unwanted change.
+    fn moving(&self, plan: Option<&RotationPlan>) -> Vec<usize> {
+        let mut skip = cycling_strips(self.project);
+        if let Some(plan) = plan {
+            let slot = plan.slot_index as usize;
+            skip.push(slot);
+            if plan.drop_essence {
+                skip.push(6 + slot);
+            }
+        }
+        skip
+    }
+
+    fn seat_cost(&mut self, index: usize) -> Option<SeatCost> {
+        let total = self.rows(rect(0.70, 0.88, 0.15, 0.12)).ok()?;
+        let band = self.rows(rect(0.02, 0.80, 0.96, 0.06)).ok()?;
+        seat_cost(&total, &band, index)
+    }
+
+    /// A fading page can hide the numbers for a moment.
+    fn read_seat_cost(&mut self, index: usize) -> Result<Option<SeatCost>, String> {
+        for _ in 0..3 {
+            if let Some(seat) = self.seat_cost(index) {
+                return Ok(Some(seat));
+            }
+            (self.cancel)()?;
+            std::thread::sleep(Duration::from_millis(180));
+            self.refresh()?;
+        }
+        Ok(self.seat_cost(index))
+    }
+
     fn verify_returned_team(
         &mut self,
         expected: &Project,
-        slot: usize,
+        plan: Option<&RotationPlan>,
         message: &str,
     ) -> Result<(), String> {
+        let skip = self.moving(plan);
         wait_for_page(
             || {
                 self.refresh()?;
@@ -381,11 +493,58 @@ impl Native<'_> {
                 self.verify_project(expected)?;
                 Ok(
                     self.team_confirm()?
-                        && unchanged(&self.before, &signatures(&self.frame)?, slot),
+                        && unchanged(&self.before, &signatures(&self.frame)?, &skip),
                 )
             },
             message,
         )
+    }
+
+    /// Empties the essence of one seat inside the unsaved edit. The page prints
+    /// the party cost, which proves that the tap took off exactly this one.
+    fn remove_essence(&mut self, index: usize) -> Result<(), String> {
+        const TOTAL: (f64, f64, f64, f64) = (0.17, 0.13, 0.18, 0.09);
+        let seat = self
+            .read_seat_cost(index)?
+            .filter(|s| s.essence > 0)
+            .ok_or("未能读清要卸下的礼装，未改动编队")?;
+        self.tap(Point::new(card_left(index) + 0.074, 0.66))?;
+        wait_for_page(
+            || {
+                self.refresh()?;
+                self.title("礼装选择")
+            },
+            "未识别到概念礼装选择页，未改动编队",
+        )?;
+        let used = |game: &mut Self| -> Result<Option<u32>, String> {
+            let (x, y, w, h) = TOTAL;
+            let text = game.text(rect(x, y, w, h))?;
+            Ok(text.split_once('/').and_then(|(used, _)| used.parse().ok()))
+        };
+        let expected = used(self)?
+            .and_then(|used| used.checked_sub(seat.essence))
+            .ok_or("未能读清总消耗，未改动编队")?;
+        let hits: Vec<_> = self
+            .rows(rect(0.06, 0.50, 0.90, 0.50))?
+            .into_iter()
+            .filter(|r| r.ocr_confidence >= 0.93 && compact(&r.text) == "卸除")
+            .collect();
+        let [remove] = hits.as_slice() else {
+            return Err("未找到当前礼装的「卸除」按钮，未改动编队".into());
+        };
+        self.tap(center(remove.region))?;
+        wait_for_page(
+            || {
+                self.refresh()?;
+                Ok(self.title("礼装选择")? && used(self)? == Some(expected))
+            },
+            "卸下礼装后总消耗不符，编队尚未保存，请在游戏里取消编制",
+        )?;
+        if !self.text(rect(0.80, 0.35, 0.17, 0.14))?.contains('定') {
+            return Err("未识别到礼装页的「决定」，编队尚未保存，请在游戏里取消编制".into());
+        }
+        self.tap(Point::new(0.885, 0.423))?;
+        self.wait_for_team_page(false, "卸下礼装后未回到编队，编队尚未保存，请在游戏里核对")
     }
 
     fn open_slot(&mut self, index: usize) -> Result<(), String> {
@@ -601,13 +760,16 @@ impl RotationGame for Native<'_> {
             return Ok(RotationPosition::Replaced);
         }
         if self.verify_project(self.project).is_ok()
-            && unchanged(&self.before, &signatures(&self.frame)?, usize::MAX)
+            && unchanged(&self.before, &signatures(&self.frame)?, &self.moving(None))
         {
             return Ok(RotationPosition::Original);
         }
         Ok(RotationPosition::Unknown)
     }
     fn select(&mut self, plan: &RotationPlan) -> Result<(), String> {
+        if plan.drop_essence {
+            self.remove_essence(plan.slot_index as usize)?;
+        }
         self.open_slot(plan.slot_index as usize)?;
         let source = self
             .find_card(plan.old_servant_id, true)?
@@ -621,6 +783,7 @@ impl RotationGame for Native<'_> {
         if card.bond != plan.candidate_bond
             || !card.bond.candidate_eligible(plan.target_bond_level)?
             || card.in_team || card.selected
+            || plan.candidate_cost != card.cost.or_else(|| cn_servant_cost(plan.new_servant_id))
         {
             return Err("候补已变化或在队伍中，未更换".into());
         }
@@ -635,17 +798,85 @@ impl RotationGame for Native<'_> {
         if !unchanged(
             &self.before,
             &signatures(&self.frame)?,
-            plan.slot_index as usize,
+            &self.moving(Some(plan)),
         ) {
             return Err("非轮换位置或礼装发生变化，请核对全队后续跑".into());
+        }
+        // Also covers the seats whose essences cannot be compared by picture.
+        let seat = self.read_seat_cost(plan.slot_index as usize)?;
+        if (plan.drop_essence && seat.is_none_or(|s| s.essence != 0))
+            || (plan.spare_after.is_some() && seat.map(|s| s.spare) != plan.spare_after)
+        {
+            return Err("换人后的总消耗与计划不符，编队尚未保存，请在游戏里核对".into());
         }
         self.finish_edit()?;
         self.verify_returned_team(
             &expected,
-            plan.slot_index as usize,
+            Some(plan),
             "保存后全队或礼装核对未通过",
         )
     }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Pick {
+    pub id: u32,
+    pub bond: BondGauge,
+    pub ce: Option<u32>,
+    /// The cost this choice relies on, printed or else from the catalog.
+    pub cost: Option<u32>,
+    pub drop_essence: bool,
+}
+
+/// `look` reads the card in the selector, or None if it cannot be used. The
+/// printed cost counts an essence that the servant brings along, so the final
+/// order is only known here. The second list is too dear.
+pub(super) fn pick(
+    seat: Option<SeatCost>,
+    ids: impl Iterator<Item = (u32, Option<u32>)>,
+    catalog: impl Fn(u32) -> Option<u32>,
+    mut look: impl FnMut(u32) -> Result<Option<(BondGauge, Option<u32>)>, String>,
+) -> Result<(Option<Pick>, Vec<u32>), String> {
+    let fit = |cost: Option<u32>| match (seat, cost) {
+        (Some(seat), Some(cost)) => seat.fit(cost),
+        _ => CostFit::Unknown,
+    };
+    let mut best: Option<(CostFit, Pick)> = None;
+    let mut over = Vec::new();
+    for (id, ce) in ids {
+        // A card never costs less than the catalog says. Do not search the list
+        // for somebody who cannot do better.
+        let listed = catalog(id);
+        if listed.is_some() && best.as_ref().is_some_and(|(best, _)| fit(listed) >= *best) {
+            continue;
+        }
+        let Some((bond, printed)) = look(id)? else {
+            continue;
+        };
+        let cost = printed.or(listed);
+        let fit = fit(cost);
+        if fit == CostFit::Over {
+            over.push(id);
+            continue;
+        }
+        if best.as_ref().is_none_or(|(best, _)| fit < *best) {
+            best = Some((
+                fit,
+                Pick {
+                    id,
+                    bond,
+                    ce,
+                    cost,
+                    drop_essence: fit == CostFit::WithoutEssence,
+                },
+            ));
+        }
+        // The list comes sorted, so nobody after this one is preferred.
+        if fit <= CostFit::Cheaper || seat.is_none() {
+            break;
+        }
+    }
+    Ok((best.map(|(_, pick)| pick), over))
 }
 
 pub(crate) fn rotate_on_team_confirm(
@@ -689,11 +920,18 @@ pub(crate) fn rotate_on_team_confirm(
         }
         let mut record = previous.clone();
         native.before = record.before_signatures.clone();
-        execute_rotation(&mut native, &mut record, persist)?;
-        return Ok(RotationOutcome {
-            project: apply_plan(project, &record.plan)?,
-            replacements: vec![record.plan],
-        });
+        // The confirmation page shows the saved party. If that is still the old
+        // one, nothing was changed or the owner undid it. Choose afresh.
+        let untouched = record.phase != RotationPhase::Verified
+            && matches!(native.position(&record.plan)?, RotationPosition::Original)
+            && native.team_confirm()?;
+        if !untouched {
+            execute_rotation(&mut native, &mut record, persist)?;
+            return Ok(RotationOutcome {
+                project: apply_plan(project, &record.plan)?,
+                replacements: vec![record.plan],
+            });
+        }
     }
     // A receipt may describe an already completed swap. Inspect it before
     // applying the rules for new selections, including newly locked slots.
@@ -714,6 +952,8 @@ pub(crate) fn rotate_on_team_confirm(
         }
         *current_slot = Some(slot.id.clone());
         let old = slot.servant_id.ok_or("轮换槽位尚未配置")?;
+        let live = native.read_seat_cost(index)?;
+        let seat = live.or_else(|| SeatCost::of(old));
         native.open_slot(index)?;
         let source = native
             .find_card(old, true)?
@@ -745,36 +985,61 @@ pub(crate) fn rotate_on_team_confirm(
         } else {
             None
         };
-        let mut listed = match choice {
-            Selection::Listed(ids) | Selection::Successor(ids) => ids,
-            Selection::Autofill => vec![],
-        }
-        .into_iter();
+        // A fixed essence stays. Then only the party's spare cost counts.
+        let seat = seat.map(|mut seat| {
+            if keeps_essence(settings, &slot.id) {
+                seat.essence = 0;
+            }
+            seat
+        });
+        let (listed, mut too_dear) = by_cost(
+            seat,
+            match choice {
+                Selection::Listed(ids) | Selection::Successor(ids) => ids,
+                Selection::Autofill => vec![],
+            },
+            cn_servant_cost,
+        );
+        let mut listed = listed.into_iter();
         let mut seen = BTreeSet::new();
-        let mut selected = None;
-        loop {
-            (native.cancel)()?;
+        let next = || loop {
             let next = match &mut automatic {
                 Some(choices) => choices.next(),
                 None => listed.next().map(|id| (id, None)),
-            };
-            let Some((id, ce)) = next else { break };
-            if occupied.contains(&id) || !seen.insert(id) {
-                continue;
+            }?;
+            if !occupied.contains(&next.0) && seen.insert(next.0) {
+                return Some(next);
             }
-            if let Some(card) = native.find_card(id, false)? {
-                if !card.selected && !card.in_team && card.bond.candidate_eligible(target)? {
-                    selected = Some((id, card.bond, ce));
-                    break;
+        };
+        let (selected, over) = pick(seat, std::iter::from_fn(next), cn_servant_cost, |id| {
+            (native.cancel)()?;
+            let card = native.find_card(id, false)?;
+            Ok(match card {
+                Some(card)
+                    if !card.selected
+                        && !card.in_team
+                        && card.bond.candidate_eligible(target)? =>
+                {
+                    Some((card.bond, card.cost))
                 }
-            }
-        }
+                _ => None,
+            })
+        })?;
+        too_dear.extend(over);
         native.close_selector()?;
-        let (id, bond, ce) = selected.ok_or_else(|| {
+        let Pick {
+            id,
+            bond,
+            ce,
+            cost: card_cost,
+            drop_essence,
+        } = selected.ok_or_else(|| {
             format!(
                 "{} 号位{}",
                 index + 1,
-                if successor {
+                if !too_dear.is_empty() {
+                    "没有 Cost 放得下的候补，卸下本位礼装也会超出。请加一名 Cost 更低的候补"
+                } else if successor {
                     "没有可接替的未满 15 绊候补，请核对列表与当前羁绊上限"
                 } else {
                     "没有符合目标且可继续积累羁绊的候补，请核对持有、Cost 与羁绊"
@@ -812,6 +1077,21 @@ pub(crate) fn rotate_on_team_confirm(
                 index + 1
             ));
         }
+        plan.candidate_cost = card_cost;
+        // An essence that comes along may replace the one in the seat.
+        plan.spare_after = live
+            .zip(card_cost.filter(|_| card_cost == cn_servant_cost(id)))
+            .and_then(|(seat, cost)| {
+                (seat.spare + seat.servant + if drop_essence { seat.essence } else { 0 })
+                    .checked_sub(cost)
+            });
+        if drop_essence {
+            plan.drop_essence = true;
+            plan.equipment_advice = Some(format!(
+                "{} 号位为腾出 Cost 已卸下礼装，再换上候补",
+                index + 1
+            ));
+        }
         let mut record = RotationRecord {
             plan: plan.clone(),
             phase: RotationPhase::Planned,
@@ -827,11 +1107,11 @@ pub(crate) fn rotate_on_team_confirm(
     *current_slot = None;
     // Opening and closing a selector must leave a stable confirmation page.
     native.verify_project(project)?;
-    if !unchanged(&native.before, &signatures(&native.frame)?, usize::MAX) {
+    if !unchanged(&native.before, &signatures(&native.frame)?, &native.moving(None)) {
         return Err("读取羁绊后编队画面变化，请核对再继续".into());
     }
     native.finish_edit()?;
-    native.verify_returned_team(project, usize::MAX, "返回任务页后编队或礼装变化，已停止")?;
+    native.verify_returned_team(project, None, "返回任务页后编队或礼装变化，已停止")?;
     Ok(no_change())
 }
 
@@ -865,21 +1145,21 @@ fn team_confirm_waits_for_support_and_ce_art_but_never_rebases_after_edit() {
     loading[2].fill(20);
     loading[8].fill(0);
     let mut previous = Vec::new();
-    assert!(!settled_baseline(&mut previous, loading.clone()));
-    assert!(!settled_baseline(&mut previous, loaded.clone()));
-    assert!(settled_baseline(&mut previous, loaded.clone()));
+    assert!(!settled_baseline(&mut previous, loading.clone(), &[]));
+    assert!(!settled_baseline(&mut previous, loaded.clone(), &[]));
+    assert!(settled_baseline(&mut previous, loaded.clone(), &[]));
     let baseline = previous;
     let mut frames = [loading, loaded.clone()].into_iter();
     wait_for_page(
-        || Ok(unchanged(&baseline, &frames.next().unwrap(), usize::MAX)),
+        || Ok(unchanged(&baseline, &frames.next().unwrap(), &[])),
         "未恢复",
     )
     .unwrap();
     for index in 0..12 {
         let mut changed = loaded.clone();
         changed[index].fill(10);
-        assert!(!unchanged(&baseline, &changed, usize::MAX));
-        assert_eq!(unchanged(&baseline, &changed, 3), index == 3);
+        assert!(!unchanged(&baseline, &changed, &[]));
+        assert_eq!(unchanged(&baseline, &changed, &[3]), index == 3);
     }
 }
 

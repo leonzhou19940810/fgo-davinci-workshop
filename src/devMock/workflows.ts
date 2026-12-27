@@ -1,5 +1,6 @@
 import { preview } from "./bondCalculator";
 import { dismissibleItems, type CnActiveWorkflows, type DismissWorkflowDockItem } from "../types/activeWorkflows";
+import type { ServantFeed } from "../types/servantFeed";
 import type { ChaldeaWorkspace } from "../types/chaldeaAccount";
 import type { EnhancementChoices } from "../types/emberWorkflow";
 import type { SchedulerPolicyPatch, SchedulerState, SchedulerTaskConfig, SchedulerTaskPatch } from "../types/scheduler";
@@ -149,6 +150,10 @@ const devSchedulerDefaults: SchedulerState = {
   serial: "127.0.0.1:5555",
 };
 const devSchedulerState = clone(devSchedulerDefaults);
+const devServantFeed: ServantFeed = {
+  stage: "idle", message: "", batches: 0, cards: 0, qp: 0, goal: 120, needs: null, useGrails: false, grails: 0, grailNeeds: null,
+  policy: { enabled: true, targets: [], preserveFiveStar: false, maxBatches: 5, maxTriggers: 10, minQpReserve: 5_000_000 },
+};
 
 export function createMockWorkflowDock() {
   const dismissed = new Map<DismissWorkflowDockItem["kind"], string>();
@@ -484,6 +489,17 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
     case "get_cn_bond_workflow":
     case "get_cn_ember_workflow":
       return null as T;
+    case "get_cn_servant_feed":
+      return clone(devServantFeed) as T;
+    case "update_cn_servant_feed":
+      devServantFeed.policy = { ...(args.policy as typeof devServantFeed.policy), enabled: true };
+      devServantFeed.goal = Number(args.goal);
+      devServantFeed.useGrails = Boolean(args.useGrails);
+      return clone(devServantFeed) as T;
+    case "start_cn_servant_feed":
+    case "stop_cn_servant_feed":
+    case "acknowledge_cn_servant_feed":
+      throw new Error("请在桌面版使用从者强化");
     case "retry_cn_battle_maintenance":
     case "acknowledge_cn_inventory_batch":
     case "cancel_cn_battle_maintenance":

@@ -392,9 +392,7 @@ impl Selector<'_> {
                         continue;
                     };
                     // Tapping the current card would remove it.
-                    if selected.is_some_and(|p| {
-                        (p.x - point.x).abs() < 0.04 && (0. ..0.13).contains(&(p.y - point.y))
-                    }) {
+                    if selected.is_some_and(|mark| on_card(mark, point)) {
                         Menu::new(cv, self.frame, self.device, self.cancel)?
                             .follow("closeTargetList", MAIN)?;
                     } else {
@@ -421,7 +419,7 @@ impl Selector<'_> {
 
     fn pick(&self, cv: &mut SidecarClient, pick: &Pick<'_>) -> Result<EmberTarget, String> {
         self.open_list(cv)?;
-        show_large_cards(cv, self.frame, self.device, self.cancel)?;
+        show_large_cards(cv, self.frame, self.device, self.cancel, LIST)?;
         let mut search = match pick.required {
             None => Search::OnSight,
             Some(_) => Search::FromTop(0),

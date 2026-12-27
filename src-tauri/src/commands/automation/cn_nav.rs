@@ -876,6 +876,58 @@ mod tests {
     use crate::screen::SidecarRecoveryBudget;
     use proptest::prelude::*;
 
+    /// Read from the game on 2026-12-27 after the daily reset.
+    fn login_bonus() -> Vec<OcrFragment> {
+        [
+            ("连续登录奖励", 1.0, 0.417, 0.15, 0.178, 0.062),
+            ("每日登录时将获得各式奖励作为礼物！", 0.995, 0.351, 0.214, 0.321, 0.039),
+            ("连续登录7日即可获得呼符以及★4芙芙！", 0.996, 0.347, 0.253, 0.31, 0.036),
+            ("已获得", 0.993, 0.205, 0.356, 0.06, 0.061),
+            ("2,000", 0.908, 0.258, 0.393, 0.032, 0.024),
+            ("连续第2日", 1.0, 0.355, 0.427, 0.065, 0.029),
+            ("武会", 0.415, 0.277, 0.484, 0.022, 0.021),
+            ("连续第7日", 1.0, 0.731, 0.583, 0.065, 0.029),
+            ("获得了第2日的登录奖励！", 0.983, 0.414, 0.63, 0.173, 0.032),
+            ("请在礼物盒中领取。", 1.0, 0.427, 0.67, 0.143, 0.029),
+            (
+                "一旦连续登录中断，或到达第7日后，将会回到第1日重新开始。",
+                1.0,
+                0.311,
+                0.696,
+                0.374,
+                0.028,
+            ),
+            ("关闭", 1.0, 0.466, 0.747, 0.067, 0.068),
+            ("a tion", 0.925, 0.518, 0.832, 0.064, 0.019),
+        ]
+        .into_iter()
+        .map(|(text, ocr_confidence, x, y, w, h)| OcrFragment {
+            text: text.into(),
+            ocr_confidence,
+            region: NormRect { x, y, w, h },
+        })
+        .collect()
+    }
+
+    #[test]
+    fn the_login_bonus_is_closed_as_a_notice_but_never_with_a_second_choice() {
+        let rows = login_bonus();
+        let CnModalDecision::DismissSafeNotice(point) =
+            arbitrate_cn_modal_from_unified(Some(Screen::Unknown), &rows)
+        else {
+            panic!("login bonus not closed");
+        };
+        assert!((point.x - 0.4995).abs() < 1e-6 && (point.y - 0.781).abs() < 1e-6);
+        for (index, text) in [(11, "决定"), (12, "确定"), (8, "消耗圣晶石续关")] {
+            let mut other = rows.clone();
+            other[index].text = text.into();
+            assert!(
+                !arbitrate_cn_modal_from_unified(Some(Screen::Unknown), &other).is_safe_dismiss(),
+                "{text}"
+            );
+        }
+    }
+
     #[test]
     fn post_tap_refresh_rejects_a_stalled_frame_decoded_during_ocr() {
         use std::cell::Cell;

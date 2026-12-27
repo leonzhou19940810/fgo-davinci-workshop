@@ -32,6 +32,103 @@ fn cumulative(level: u32) -> u64 {
     }
 }
 
+/// Caps above the last ascension (Mooncell 圣杯转临). One grail for each step.
+pub(crate) fn next_grail_cap(cap: u32) -> u32 {
+    match cap {
+        60 => 70,
+        61..=89 => cap + 5,
+        _ => cap + 2,
+    }
+}
+
+/// From level 100 on each step also takes coins of that servant.
+pub(crate) fn grail_coins(cap: u32) -> u64 {
+    if cap >= 100 {
+        30
+    } else {
+        0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GrailNeed {
+    pub(crate) grails: u32,
+    pub(crate) coins: u64,
+    /// For 5 stars, or the highest rarity that has this cap. Others pay less.
+    pub(crate) qp: u64,
+}
+
+/// At most this much, counting every step from the present cap to the goal.
+pub(crate) fn grails_to_level(cap: u32, goal: u32) -> GrailNeed {
+    let mut need = GrailNeed::default();
+    let mut at = cap;
+    while (60..goal.min(120)).contains(&at) {
+        need.grails += 1;
+        need.coins += grail_coins(at);
+        need.qp += 10_000
+            * match at {
+                60 => 40,
+                61..=69 => 60,
+                70..=74 => 100,
+                75..=79 => 200,
+                80..=84 => 400,
+                85..=89 => 500,
+                90..=99 => 900 + u64::from((at - 90) / 2) * 100,
+                _ => 1500,
+            };
+        at = next_grail_cap(at);
+    }
+    need
+}
+
+/// EXP from the start of this level to the next.
+pub(crate) fn level_experience(level: u32) -> u64 {
+    cumulative(level + 1) - cumulative(level)
+}
+
+/// Feeding servants to a level with embers of one star count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EmberNeed {
+    pub(crate) cards: u64,
+    pub(crate) batches: u64,
+    pub(crate) qp: u64,
+}
+
+/// QP for one ember at this level (Mooncell, same table as the EXP).
+fn qp_per_ember(level: u32, stars: u32) -> u64 {
+    let step = u64::from(level - 1);
+    match stars {
+        5 => 600 + 180 * step,
+        4 => 400 + 120 * step,
+        _ => unreachable!("only 4 and 5 stars are fed"),
+    }
+}
+
+/// Embers of the same class or ALL, without great successes. The level, and
+/// with it the price, is taken at the start of each batch of 20.
+pub(crate) fn need_to_level(current: u32, goal: u32, remaining: u64, stars: u32) -> EmberNeed {
+    let mut need = EmberNeed::default();
+    if !(1..120).contains(&current) || !(current + 1..=120).contains(&goal) {
+        return need;
+    }
+    let each = 3u64.pow(stars - 1) * 1200;
+    let mut exp = cumulative(current + 1).saturating_sub(remaining);
+    let mut level = current;
+    while exp < cumulative(goal) {
+        let cards = (cumulative(goal) - exp).div_ceil(each).min(20);
+        need.cards += cards;
+        need.batches += 1;
+        need.qp += cards * qp_per_ember(level, stars);
+        exp += cards * each;
+        while level < goal && exp >= cumulative(level + 1) {
+            level += 1;
+        }
+    }
+    need
+}
+
 #[tauri::command]
 pub(crate) fn plan_cn_embers(
     current: u32,
@@ -97,6 +194,46 @@ pub(crate) fn plan_cn_embers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grail_steps_follow_the_published_table() {
+        let mut caps = vec![60];
+        while *caps.last().unwrap() < 120 {
+            caps.push(next_grail_cap(*caps.last().unwrap()));
+        }
+        assert_eq!(caps[..6], [60, 70, 75, 80, 85, 90]);
+        assert_eq!((caps[6], caps.len()), (92, 21));
+        assert_eq!(next_grail_cap(65), 70);
+        // 5 stars from 90: 5 steps to 100 and 10 more to 120.
+        let to_100 = grails_to_level(90, 100);
+        assert_eq!((to_100.grails, to_100.coins, to_100.qp), (5, 0, 55_000_000));
+        let all = grails_to_level(90, 120);
+        assert_eq!((all.grails, all.coins, all.qp), (15, 300, 205_000_000));
+        // The servant of 2026-12-27, whose first step cost 15,000,000.
+        let one = grails_to_level(110, 111);
+        assert_eq!((one.grails, one.coins, one.qp), (1, 30, 15_000_000));
+        assert_eq!(grails_to_level(110, 110), GrailNeed::default());
+        assert_eq!(grails_to_level(50, 120), GrailNeed::default(), "ascension first");
+    }
+
+    #[test]
+    fn needs_to_a_level_follow_the_game_prices() {
+        // On screen on 2026-12-27: level 109/110, 8,741,400 left, 20 cards
+        // of 5 stars for 400,800 QP.
+        let five = need_to_level(109, 110, 8_741_400, 5);
+        assert_eq!((five.cards, five.batches), (90, 5));
+        assert_eq!(five.qp, 90 * 20_040);
+        let four = need_to_level(109, 110, 8_741_400, 4);
+        assert_eq!((four.cards, four.batches), (270, 14));
+        assert_eq!(four.qp, 270 * 13_360);
+        // The price rises between batches, never within one.
+        let low = need_to_level(1, 50, 100, 5);
+        assert_eq!((low.cards, low.batches), (22, 2));
+        assert!(low.qp > 22 * qp_per_ember(1, 5) && low.qp < 22 * qp_per_ember(50, 5));
+        for (current, cap) in [(90, 90), (120, 120), (0, 10), (5, 121)] {
+            assert_eq!(need_to_level(current, cap, 0, 5), EmberNeed::default());
+        }
+    }
+
     #[test]
     fn plans_partial_levels_and_crosses_ascension_and_grail_boundaries() {
         let p = plan_cn_embers(1, 25, Some(100), 5, true, 1, None, None).unwrap();

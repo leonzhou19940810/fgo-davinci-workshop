@@ -41,13 +41,23 @@ impl Resource {
         .map_err(|error| format!("打开资源操作锁失败：{error}"))
     }
 
-    fn lease(self, root: &Path) -> Result<File, String> {
+    fn lease(self, root: &Path) -> Result<ResourceLock, String> {
         let lock = self.lock_file(root)?;
         match lock.try_lock() {
-            Ok(()) => Ok(lock),
+            Ok(()) => Ok(ResourceLock(lock)),
             Err(TryLockError::WouldBlock) => Err(self.busy().into()),
             Err(TryLockError::Error(error)) => Err(format!("锁定资源操作失败：{error}")),
         }
+    }
+}
+
+/// Closing the file is not enough. A process that starts at that moment holds a
+/// copy of the handle for a while, and the lock with it.
+struct ResourceLock(File);
+
+impl Drop for ResourceLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
@@ -70,16 +80,15 @@ struct ApplicationUpdateLease {
 }
 
 pub(crate) struct ProfileWorkLease {
-    lock: Option<File>,
+    lock: Option<ResourceLock>,
     pending: Arc<Mutex<PendingWork>>,
     exclusive_update: bool,
 }
 
 impl Drop for ProfileWorkLease {
     fn drop(&mut self) {
-        if let Some(lock) = self.lock.take() {
-            let _ = lock.unlock();
-        }
+        // Before the count, so that whoever sees it free can take the lock.
+        drop(self.lock.take());
         let mut pending = self.pending.lock_or_recover();
         pending.count -= 1;
         if self.exclusive_update {
@@ -105,7 +114,7 @@ impl ProfileWork {
     fn track(
         &self,
         exclusive_update: bool,
-        reserve_lock: impl FnOnce() -> Result<Option<File>, String>,
+        reserve_lock: impl FnOnce() -> Result<Option<ResourceLock>, String>,
     ) -> Result<ProfileWorkLease, String> {
         let mut pending = self.pending.lock_or_recover();
         if pending.closing {
@@ -307,6 +316,19 @@ pub(crate) fn publish_change(app: &crate::ProfileApp, change: ResourceChange) {
 mod tests {
     use super::*;
     use crate::device_operation::AutomationKind;
+
+    #[test]
+    fn a_released_lease_is_free_even_while_another_process_keeps_a_handle() {
+        let root = tempfile::tempdir().unwrap();
+        for resource in [Resource::Assets, Resource::Runtime, Resource::Application] {
+            let lease = resource.lease(root.path()).unwrap();
+            let inherited = lease.0.try_clone().unwrap();
+            assert!(resource.lease(root.path()).is_err());
+            drop(lease);
+            assert!(resource.lease(root.path()).is_ok());
+            drop(inherited);
+        }
+    }
 
     #[test]
     fn install_lease_rechecks_the_candidate_and_releases_on_rejection() {

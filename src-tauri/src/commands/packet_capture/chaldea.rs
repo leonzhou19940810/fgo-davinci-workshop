@@ -240,6 +240,9 @@ fn require_workflows_idle(app: &ProfileApp) -> Result<(), String> {
         .state::<crate::commands::automation::EmberWorkflowStore>()
         .is_running()
         || app
+            .state::<crate::commands::automation::ServantFeedStore>()
+            .is_running()
+        || app
             .state::<crate::commands::automation::ChapterClearWorkflowStore>()
             .is_running()
     {

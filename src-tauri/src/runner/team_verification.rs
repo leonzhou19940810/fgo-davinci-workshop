@@ -171,6 +171,22 @@ pub(crate) struct GrandCeExpectation {
 /// Snapshot the saved formation. Support and empty servant slots do not create
 /// any targets, even when they retain a CE id. Grand CE names can fall back to
 /// their ids, so a missing display name still permits artwork verification.
+/// Such a seat holds three essences and shows them in turn.
+pub(crate) fn is_grand_seat(project: &Project, index: usize) -> bool {
+    let slot = &project.slots[index];
+    slot.owned_grand_mode
+        || (project.advanced_mode
+            && project.grand_servants.iter().any(|member| {
+                !member.is_support
+                    && member.servant_id.is_some()
+                    && member.servant_id == slot.servant_id
+                    && match member.member_id.as_deref() {
+                        Some(member_id) => member_id == slot.id,
+                        None => member.slot_index == index as u32,
+                    }
+            }))
+}
+
 pub(crate) fn build_team_check_targets(
     project: &Project,
     servants_root: Option<&Path>,
@@ -236,15 +252,7 @@ pub(crate) fn build_team_check_targets(
             });
         }
         targets.push(servant_target);
-        let is_grand = slot.owned_grand_mode
-            || (project.advanced_mode && project.grand_servants.iter().any(|member| {
-                !member.is_support
-                    && member.servant_id == Some(id)
-                    && match member.member_id.as_deref() {
-                        Some(member_id) => member_id == slot.id,
-                        None => member.slot_index == index as u32,
-                    }
-            }));
+        let is_grand = is_grand_seat(project, index);
         if let Some(ce_id) = slot.craft_essence_id.filter(|_| !is_grand) {
             let ces = craft_essences_for_server(server)?;
             targets.push(TeamCheckTarget {

@@ -2,6 +2,8 @@
 use crate::sync_util::MutexExt;
 #[path = "cn_ember_batch.rs"]
 mod batch;
+#[path = "cn_grail.rs"]
+mod grail;
 #[path = "cn_servant_scan.rs"]
 pub(super) mod scan;
 #[path = "cn_ember_target.rs"]
@@ -11,6 +13,7 @@ use crate::device_operation::{OperationCancellation, ReserveError};
 use crate::device_operation::{DeviceOperation, DeviceOperationCoordinator, DeviceOperationLease};
 use crate::screen::{OcrFragment, Point, Screen, SidecarClient};
 pub(crate) use batch::*;
+pub(crate) use grail::*;
 use std::{
     path::Path,
     sync::{
@@ -579,13 +582,115 @@ fn number_in(
     frame: &Path,
     region: crate::screen::NormRect,
 ) -> Result<Option<u64>, String> {
-    let result = cv
-        .ocr_region(Some(frame), region)
-        .map_err(|e| e.to_string())?;
-    Ok(match numbers(&result.fragments).as_slice() {
-        [(number, _)] => Some(*number),
-        _ => None,
-    })
+    let mut read = |region| {
+        cv.ocr_region(Some(frame), region)
+            .map(|r| r.fragments)
+            .map_err(|e| e.to_string())
+    };
+    let parts = read(region)?;
+    if let [(number, _)] = numbers(&parts).as_slice() {
+        // One half of a longer number can be all that was read.
+        if !parts.iter().any(cut_off) {
+            return Ok(Some(*number));
+        }
+    }
+    let Some(pieces) = pieces(&parts) else {
+        return Ok(None);
+    };
+    // The height of the box decides whether a number is read in one piece. The
+    // second reading must be whole and agree with the pieces.
+    let changed = |x: f64, h: f64| crate::screen::NormRect {
+        x: region.x - x,
+        y: region.y + region.h * (1. - h) / 2.,
+        w: region.w + x * 2.,
+        h: region.h * h,
+    };
+    for area in [changed(0., 0.76), changed(0.005, 1.35)] {
+        let again = read(area)?;
+        if let [(number, _)] = numbers(&again).as_slice() {
+            if !again.iter().any(cut_off) && joins(&pieces, *number) {
+                return Ok(Some(*number));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn cut_off(f: &OcrFragment) -> bool {
+    let text = f.text.trim();
+    text.starts_with([',', '，']) || text.ends_with([',', '，'])
+}
+
+/// The EXP left to the next level is printed up to a fixed right edge. On 2026-12-27
+/// "20,311,500" touched the edge of a tight box and only the "11" inside it was read.
+/// Such a piece ends too early, and a whole number is never above the level's own EXP.
+fn ends_at(parts: &[OcrFragment], edge: f64, level: u32) -> Option<u64> {
+    let [(number, at)] = numbers(parts)[..] else {
+        return None;
+    };
+    let whole = (at.x + at.w - edge).abs() < 6. / 960.;
+    let cut = parts.iter().any(cut_off);
+    let possible = (1..120).contains(&level) && number <= crate::commands::automation::level_experience(level);
+    (whole && !cut && possible).then_some(number)
+}
+
+/// `area` leaves room around the number, `wide` more, for when it comes in halves.
+fn remaining_in(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    [area, wide]: [crate::screen::NormRect; 2],
+    edge: f64,
+    level: u32,
+) -> Result<Option<u64>, String> {
+    for region in [area, wide] {
+        let parts = cv
+            .ocr_region(Some(frame), region)
+            .map_err(|e| e.to_string())?
+            .fragments;
+        if let Some(number) = ends_at(&parts, edge, level) {
+            return Ok(Some(number));
+        }
+    }
+    Ok(None)
+}
+
+/// 2026-12-27: "8,741,400" was read as "8,741," and "1,400", which share the 1, and
+/// "367,200" as "367," with 0.87 and "7,200". One unclear piece is possible as well.
+fn pieces(parts: &[OcrFragment]) -> Option<Vec<String>> {
+    let mut found: Vec<_> = parts
+        .iter()
+        .filter(|f| f.ocr_confidence >= 0.50 && f.text.chars().any(|c| c.is_ascii_digit()))
+        .collect();
+    found.sort_by(|a, b| a.region.x.total_cmp(&b.region.x));
+    if let [left, right] = found.as_slice() {
+        let (a, b) = (left.region, right.region);
+        let same_line = ((a.y + a.h / 2.) - (b.y + b.h / 2.)).abs() < a.h.min(b.h) / 2.;
+        if !same_line || b.x >= a.x + a.w {
+            return None;
+        }
+    }
+    let digits = |f: &&OcrFragment| {
+        let text = f.text.trim().replace([',', '，'], "");
+        text.chars().all(|c| c.is_ascii_digit()).then_some(text)
+    };
+    (1..=2)
+        .contains(&found.len())
+        .then(|| found.iter().map(digits).collect())?
+}
+
+fn joins(pieces: &[String], whole: u64) -> bool {
+    let whole = whole.to_string();
+    match pieces {
+        [one] => whole.starts_with(one.as_str()) || whole.ends_with(one.as_str()),
+        [left, right] => {
+            whole.starts_with(left.as_str())
+                && whole.ends_with(right.as_str())
+                && whole.len() > left.len().max(right.len())
+                // They overlap, so at least one digit was read twice.
+                && whole.len() < left.len() + right.len()
+        }
+        _ => false,
+    }
 }
 
 fn numbers(parts: &[OcrFragment]) -> Vec<(u64, crate::screen::NormRect)> {
@@ -767,10 +872,13 @@ pub(super) async fn with_cn_menu_session<T: Send + 'static>(
         + 'static,
 ) -> Result<T, String> {
     let current = session.take();
+    let hold = crate::device_operation::current_hold();
     let (connected, result) = tauri::async_runtime::spawn_blocking(move || {
         let mut connected = match current {
             Some(existing) => existing,
-            None => CnMenuSession::connect(&app, external_cancel)?,
+            None => crate::device_operation::with_hold(hold, || {
+                CnMenuSession::connect(&app, external_cancel)
+            })?,
         };
         let cancel = connected.lease.cancellation();
         cancel.check()?;
@@ -811,6 +919,13 @@ fn checked_level_pair(split: Option<(u64, u64)>, line: Option<&str>) -> Option<(
         .filter(|&(current, cap)| current > 0 && current <= cap && cap <= 120)
 }
 
+/// Only the ember planner shows the name and class, which cost two more readings.
+fn selected_servant(cv: &mut SidecarClient, frame: &Path) -> Result<SelectedServantLevel, String> {
+    let mut level = selected_level(cv, frame)?;
+    (level.name, level.ember_class) = name_and_class(cv, frame);
+    Ok(level)
+}
+
 fn selected_level(cv: &mut SidecarClient, frame: &Path) -> Result<SelectedServantLevel, String> {
     use crate::screen::NormRect;
     let mut find = |target| {
@@ -848,12 +963,28 @@ fn selected_level(cv: &mut SidecarClient, frame: &Path) -> Result<SelectedServan
     let remaining = if current == cap {
         Some(0)
     } else {
-        number_in(
+        remaining_in(
             cv,
             frame,
-            read_box(985. / 1920., 732. / 1080., 238. / 1920., 48. / 1080.),
+            [
+                read_box(488. / 960., 360. / 540., 128. / 960., 36. / 540.),
+                read_box(440. / 960., 360. / 540., 180. / 960., 36. / 540.),
+            ],
+            610. / 960.,
+            current as u32,
         )?
     };
+    Ok(SelectedServantLevel {
+        current: current as u32,
+        cap: cap as u32,
+        remaining,
+        name: None,
+        ember_class: None,
+    })
+}
+
+fn name_and_class(cv: &mut SidecarClient, frame: &Path) -> (Option<String>, Option<String>) {
+    let read_box = |x, y, w, h| crate::screen::NormRect { x, y, w, h };
     let name = cv
         .ocr_region(Some(frame), read_box(0.0475, 0.8578, 0.215, 0.0422))
         .ok()
@@ -894,13 +1025,7 @@ fn selected_level(cv: &mut SidecarClient, frame: &Path) -> Result<SelectedServan
                     ember_class_name(&f.text.trim().to_ascii_lowercase()).map(str::to_owned)
                 })
         });
-    Ok(SelectedServantLevel {
-        current: current as u32,
-        cap: cap as u32,
-        remaining,
-        name,
-        ember_class,
-    })
+    (name, ember_class)
 }
 
 pub(super) async fn with_cn_menu<T: Send + 'static>(
@@ -935,7 +1060,7 @@ pub(crate) async fn read_cn_servant_level(
             cancel,
             frame,
             false,
-            |cv, frame, _| selected_level(cv, frame),
+            |cv, frame, _| selected_servant(cv, frame),
         )
     })
     .await
@@ -970,13 +1095,16 @@ fn read_stock(
         AlreadyInList(crate::screen::EmberStock),
         OpenList { size: (u32, u32), open: Point },
     }
-    let initial = super::cn_nav::observe_with_recovery(
+    // A page that is still fading in is looked at again for a while.
+    let mut look = 0;
+    let initial = loop {
+        let seen = super::cn_nav::observe_with_recovery(
         app,
         cv,
         device,
         cancel,
         frame,
-        false,
+        look > 0,
         |cv, frame, size| {
             if find(cv, frame, "variants.servantSelect.detect")?.is_some() {
                 return Ok(InitialStockState::AlreadyInList(
@@ -989,7 +1117,16 @@ fn read_stock(
             let open = find(cv, frame, "targetSelected")?.ok_or(missing)?;
             Ok(InitialStockState::OpenList { size, open })
         },
-    )?;
+    );
+        look += 1;
+        match seen {
+            Err(_) if look < 8 => {
+                cancel.wait(Duration::from_millis(300));
+                cancel.check()?;
+            }
+            other => break other?,
+        }
+    };
     let (size, open) = match initial {
         InitialStockState::AlreadyInList(stock) => return Ok(stock),
         InitialStockState::OpenList { size, open } => (size, open),
@@ -1016,6 +1153,8 @@ fn read_stock(
     cancel.check()?;
     crate::touch::tap_humanized_with_cv(device, cv, size, open)?;
     wait_page(cv, "variants.servantSelect.detect")?;
+    // The title is known while the page is still dark, this button only in full light.
+    wait_page(cv, "closeTargetList")?;
     let stock = super::cn_nav::observe_with_recovery(
         app,
         cv,
@@ -1027,6 +1166,7 @@ fn read_stock(
     );
     // OCR can take seconds. Recheck the list and its close button on a fresh
     // frame before restoring the selected servant.
+    wait_page(cv, "closeTargetList")?;
     let (close_size, close_point) = super::cn_nav::observe_with_recovery(
         app,
         cv,
@@ -1052,6 +1192,60 @@ fn read_stock(
 #[cfg(test)]
 mod tests {
     use super::checked_level_pair;
+    #[test]
+    fn a_long_number_read_in_two_overlapping_halves_is_joined_only_by_a_second_reading() {
+        use super::{joins, numbers, pieces};
+        use crate::screen::OcrFragment;
+        let part = |text: &str, x: f64, w: f64| OcrFragment {
+            text: text.into(),
+            ocr_confidence: 0.94,
+            region: crate::screen::NormRect { x, y: 0.678, w, h: 0.044 },
+        };
+        // As read from the game on 2026-12-27, level 109 with 8,741,400 left.
+        let read = [part("8,741,", 0.537, 0.061), part("1,400", 0.582, 0.055)];
+        assert_eq!(numbers(&read).len(), 2);
+        let halves = pieces(&read).unwrap();
+        assert!(joins(&halves, 8_741_400));
+        for wrong in [87_411_400, 8_741, 1_400, 8_741_500, 9_741_400, 8_741_001_400] {
+            assert!(!joins(&halves, wrong), "{wrong}");
+        }
+        // Two numbers beside each other stay two numbers.
+        assert!(pieces(&[part("8,741", 0.50, 0.03), part("400", 0.55, 0.03)]).is_none());
+        // One piece needs a second reading that contains it.
+        let one = pieces(&[part("8,741,", 0.50, 0.09)]).unwrap();
+        assert!(joins(&one, 8_741_400) && !joins(&one, 9_741_400));
+        assert!(pieces(&[]).is_none());
+        // The price in the dialog, whose first half was a little less clear.
+        let mut unclear = part("367,", 0.570, 0.030);
+        unclear.ocr_confidence = 0.87;
+        let price = pieces(&[unclear, part("7,200", 0.595, 0.058)]).unwrap();
+        assert!(joins(&price, 367_200) && !joins(&price, 3_677_200) && !joins(&price, 7_200));
+        assert!(pieces(&[part("Lv8", 0.50, 0.06), part("400", 0.55, 0.03)]).is_none());
+    }
+
+    #[test]
+    fn a_piece_of_the_remaining_exp_is_never_taken_for_all_of_it() {
+        use super::{ends_at, OcrFragment};
+        let part = |text: &str, x: f64, w: f64| OcrFragment {
+            text: text.into(),
+            ocr_confidence: 0.99,
+            region: crate::screen::NormRect { x, y: 0.68, w, h: 0.04 },
+        };
+        let edge = 610. / 960.;
+        // Readings of the same page on 2026-12-27, a tight box and a wider one.
+        assert_eq!(ends_at(&[part("11", 0.575, 0.0193)], edge, 110), None);
+        let whole = part("20,311,500", 0.5281, 0.1078);
+        assert_eq!(ends_at(&[whole.clone()], edge, 110), Some(20_311_500));
+        assert_eq!(crate::commands::automation::level_experience(110), 20_311_500);
+        let label = part("升级剩余", 0.463, 0.044);
+        assert_eq!(ends_at(&[label, whole.clone()], edge, 110), Some(20_311_500));
+        // More than the level has, halves, and a cut-off end.
+        assert_eq!(ends_at(&[whole], edge, 50), None);
+        let halves = [part("6,797,", 0.539, 0.0594), part("7,400", 0.584, 0.0515)];
+        assert_eq!(ends_at(&halves, edge, 110), None);
+        assert_eq!(ends_at(&[part("20,311,", 0.5281, 0.1078)], edge, 110), None);
+    }
+
     #[test]
     fn inconsistent_readings_cannot_silently_lower_a_servants_level() {
         assert_eq!(checked_level_pair(Some((60, 110)), Some("109/110")), None);

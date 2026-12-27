@@ -302,6 +302,27 @@ pub(super) fn story_ap_ceiling(policy: StoryApPolicy, catalog_ap: Option<u32>) -
     }
 }
 
+/// Names what was read, so that a report shows whether the price is too high or
+/// the reading is wrong.
+fn unclear_price(label: &str, row: &StoryQuestRow, ceiling: u32) -> String {
+    let mut seen = row.ap_observed.clone();
+    seen.extend(row.ap);
+    seen.sort_unstable();
+    seen.dedup();
+    let list = seen.iter().map(u32::to_string).collect::<Vec<_>>().join("、");
+    if !row.ap_conflict && seen.len() == 1 && seen[0] > ceiling {
+        return format!("关卡「{label}」读到 {list} AP，超过上限 {ceiling} AP，已安全暂停，请核对关卡");
+    }
+    let read = if seen.is_empty() {
+        "没有读到完整数字".into()
+    } else {
+        format!("读到 {list}")
+    };
+    format!(
+        "关卡「{label}」费用没读准（{read}，上限 {ceiling} AP），已安全暂停，没有进入关卡；请重新核对，仍不行请把关卡列表截图和诊断包一起反馈"
+    )
+}
+
 pub(super) fn validate_story_row_eligible(
     row: &StoryQuestRow,
     policy: StoryApPolicy,
@@ -337,7 +358,7 @@ fn validate_story_row(
     }
     let ceiling = story_ap_ceiling(policy, catalog_ap);
     if row.ap_conflict || row.ap_observed.iter().any(|&ap| ap > ceiling || row.ap != Some(ap)) {
-        return Err(format!("关卡「{label}」费用读数冲突、未核实或超出上限，已安全暂停，请重新核对"));
+        return Err(unclear_price(&label, row, ceiling));
     }
     match row.ap {
         Some(0) => {}

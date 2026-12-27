@@ -240,6 +240,7 @@ enum Scenario {
     LoadingFlicker,
     CancelDuringOcr,
     OcrError,
+    SupportGone,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -507,6 +508,7 @@ impl ObservationPort for Device {
             | Scenario::LoadingFlicker
             | Scenario::Story
             | Scenario::AfterAttack
+            | Scenario::SupportGone
             | Scenario::RecoverAfterSix => true,
         };
         Ok(OcrRegionResult {
@@ -528,6 +530,8 @@ impl ObservationPort for Device {
                 vec![body(text)]
             } else if let Some(x) = self.support_button_x {
                 vec![body("助战信息已更新"), button("确认", x)]
+            } else if matches!(self.scenario, Scenario::SupportGone) {
+                support_gone::real_notice()
             } else if visible {
                 dialog()
             } else {
@@ -618,6 +622,8 @@ impl TouchBackend for Device {
                         .map_or(1080, |(p, _)| p.height as u32),
                 )
             );
+        } else if matches!(self.scenario, Scenario::SupportGone) {
+            assert_eq!((x, y), Point::new(0.4995, 0.783).to_physical(1920, 1080));
         } else if self.screens.is_none() {
             assert_eq!(
                 (x, y),
@@ -653,6 +659,15 @@ fn run_scenario(
     server: Server,
     loading: bool,
 ) -> (RunnerState, Trace, Duration) {
+    run_prepared(scenario, server, loading, |_| {})
+}
+
+fn run_prepared(
+    scenario: Scenario,
+    server: Server,
+    loading: bool,
+    prepare: impl FnOnce(&mut Runner),
+) -> (RunnerState, Trace, Duration) {
     let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Starting, Some(1));
     let project = crate::commands::projects::new_project("test".into(), false, Default::default());
     let mut config = RunConfig::from_project(&project);
@@ -684,6 +699,7 @@ fn run_scenario(
             at: start,
         });
     }
+    prepare(&mut runner);
     runner.run();
     let state = run.state.lock().unwrap().clone();
     let observations = Arc::into_inner(trace).unwrap().into_inner().unwrap();
@@ -999,6 +1015,78 @@ fn support_notice_rechecks_before_tapping_and_stops_at_five() {
         .handle_support_unavailable(Screen::Unknown, Screen::SupportSelect, 2, &mut count)
         .is_err());
     assert_eq!(trace.lock().unwrap().taps.len(), 5);
+}
+
+/// 2026-12-27 10:03: the team page had been open since the day before. The run
+/// looked at this notice for 90 seconds and then reported a loading timeout.
+#[test]
+fn an_expired_support_is_closed_once_and_never_waits_for_the_battle() {
+    for loading in [false, true] {
+        let (state, trace, elapsed) =
+            run_prepared(Scenario::SupportGone, Server::Cn, loading, |r| {
+                r.support_selected = true;
+            });
+        assert_eq!(trace.taps.len(), 1, "{loading}");
+        assert!(elapsed < Duration::from_secs(6), "{loading} {elapsed:?}");
+        assert!(
+            matches!(&state, RunnerState::Error { message }
+                if message.contains("助战已失效") && message.contains("重新进入关卡")),
+            "{state:?}"
+        );
+        let (_, trace, _) = run_prepared(Scenario::SupportGone, Server::Jp, loading, |r| {
+            r.support_selected = true;
+        });
+        assert!(trace.taps.is_empty());
+    }
+}
+
+#[test]
+fn an_expired_support_hands_a_bound_task_back_instead_of_failing() {
+    for stop in [false, true] {
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
+        let project =
+            crate::commands::projects::new_project("test".into(), false, Default::default());
+        let mut config = RunConfig::from_project(&project);
+        config.maintenance_id = Some("task".into());
+        let device = Device::new(Scenario::SupportGone, &run);
+        let mut runner = Runner::offline(
+            config,
+            vec![],
+            &run,
+            device.clock.clone(),
+            Box::new(device.clone()),
+            Box::new(device),
+        );
+        runner.server = Server::Cn;
+        runner.set_bond_route(Some(
+            serde_json::from_value(serde_json::json!({
+                "questId": 701, "ap": 40, "title": "测试", "token": "bound", "ember": false,
+                "serial": "sim", "enteredAt": 1
+            }))
+            .unwrap(),
+        ));
+        run.stop_after_current.store(stop, Ordering::Relaxed);
+        runner.touch.observe(Screen::Unknown);
+        assert_eq!(
+            runner.handle_support_gone(Screen::Unknown, &mut None).unwrap(),
+            NetworkRetryAction::Tapped
+        );
+        let state = run.state.lock().unwrap().clone();
+        assert_eq!(state == RunnerState::Finished, !stop, "{state:?}");
+    }
+}
+
+/// 2026-12-27 08:53, v0.40.8: a slow PC was still showing the loading tip and
+/// the raid opening 52 seconds after the support had been picked.
+#[test]
+fn a_battle_entered_from_the_support_page_gets_the_full_loading_time() {
+    for (selected, seconds) in [(false, 25), (true, 90)] {
+        let (state, _, elapsed) = run_prepared(Scenario::OcrError, Server::Cn, false, |r| {
+            r.support_selected = selected;
+        });
+        assert!(matches!(state, RunnerState::Error { .. }));
+        assert_eq!(elapsed, Duration::from_secs(seconds), "{selected}");
+    }
 }
 
 #[test]

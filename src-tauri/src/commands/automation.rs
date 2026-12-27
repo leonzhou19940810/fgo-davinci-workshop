@@ -378,6 +378,7 @@ pub(crate) fn stop_all_for_profile(app: &crate::ProfileApp) {
     crate::scheduler::stop_for_profile(app);
     cn_chapter_clear::stop_for_profile(app);
     cn_ember_workflow::stop_for_profile(app);
+    cn_servant_feed::stop_for_profile(app);
     let _ = stop_enhancement_automation(app.command_state());
     let _ = stop_craft_essence_enhancement_automation(app.command_state());
     let _ = stop_friend_point_summon_automation(app.command_state());
@@ -415,6 +416,9 @@ pub(crate) use cn_chapter_clear::*;
 pub(crate) mod cn_chapter;
 pub(crate) use cn_chapter::*;
 mod cn_ember_workflow;
+mod cn_feed;
+pub(crate) mod cn_servant_feed;
+pub(crate) use cn_servant_feed::*;
 pub(crate) use cn_ember_workflow::*;
 pub(crate) mod cn_activity;
 mod cn_activity_start;

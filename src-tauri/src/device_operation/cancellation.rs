@@ -49,6 +49,14 @@ impl OperationCancellation {
         }))
     }
 
+    /// For one operation of a task that already holds this device, including the
+    /// lock against other windows. It can use no other device.
+    pub(super) fn on_held_device(serial: &str) -> Self {
+        let signal = Signal::default();
+        signal.state.lock_or_recover().device = Some(serial.into());
+        Self(Arc::new(signal))
+    }
+
     pub(super) fn acquire_lease_guard(&self) -> DeviceLeaseGuard {
         let mut state = self.0.state.lock_or_recover();
         state.lease_holders += 1;

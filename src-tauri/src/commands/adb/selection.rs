@@ -76,9 +76,15 @@ pub(super) fn persist_auto_selected_serial(
     let Some(serial) = serial else {
         return Ok(());
     };
-    let changed = update_selected_serial(state, serial, Some(expected_revision), |next| {
-        save_adb_device_settings(app, next)
-    })?;
+    // A device that drops out for a moment must not hand the feeding to another.
+    let changed = app
+        .state::<crate::commands::automation::ServantFeedStore>()
+        .while_idle(|| {
+            update_selected_serial(state, serial, Some(expected_revision), |next| {
+                save_adb_device_settings(app, next)
+            })
+        })
+        .unwrap_or(Ok(false))?;
     if changed {
         let _ = app.emit("packet-capture-context-changed", ());
         crate::commands::emulator::clear_other_override(app);

@@ -77,6 +77,7 @@ pub(super) fn task() -> MaintenanceTask {
         restock_requested: true,
         purchase: None,
         last_enhance_at: None,
+        support_gone: None,
         pending_digest_batch: None,
         rotation_record: None,
         pending_successors: BTreeMap::new(),
@@ -796,7 +797,7 @@ fn whitelisted_fifteen_routes_to_formation_even_without_regular_rotation() {
         t.observed_bond(name, level, true, |_| Ok(Default::default()))
             .unwrap()
     };
-    assert_eq!(observe("阿拉什", 15), BondHandling::Rotate);
+    assert_eq!(observe("阿拉什", 15), BondHandling::Successor);
     assert_eq!(observe("阿拉什", 14), BondHandling::Dreamfire(16));
     assert_eq!(observe("斯巴达克斯", 14), BondHandling::Ordinary);
 }
@@ -1066,6 +1067,9 @@ fn planned_successor() -> MaintenanceTask {
             source_bond: rotation::BondGauge { level: 15, cap: 15 },
             candidate_bond: rotation::BondGauge { level: 9, cap: 10 },
             equipment_advice: None,
+            drop_essence: false,
+            candidate_cost: None,
+            spare_after: None,
         },
         before_signatures: vec![vec![0]; 12],
     };
@@ -1567,4 +1571,29 @@ fn raid_zero_pods_does_not_inherit_optional_chapter_restock() {
         assert_eq!(checkpoint_pods(&config, Some(&raid), repeat), 0);
     }
     assert_eq!(required_pods(&config, None), 1);
+}
+
+#[test]
+fn an_expired_support_returns_to_the_quest_a_limited_number_of_times() {
+    let mut s = task();
+    s.summary.completed_runs = 15;
+    assert!(!s.returns_from_refused_start());
+    for _ in 0..3 {
+        s.count_support_gone().unwrap();
+        assert!(s.returns_from_refused_start());
+    }
+    assert!(s.count_support_gone().unwrap_err().contains("失效助战"));
+    // A finished battle in between proves that the way back works.
+    s.summary.completed_runs = 16;
+    assert!(!s.returns_from_refused_start());
+    s.count_support_gone().unwrap();
+    assert!(s.returns_from_refused_start());
+
+    let saved = serde_json::to_value(&s).unwrap();
+    let restored: MaintenanceTask = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(restored.support_gone, s.support_gone);
+    let mut old = saved;
+    old.as_object_mut().unwrap().remove("supportGone");
+    let old: MaintenanceTask = serde_json::from_value(old).unwrap();
+    assert!(old.support_gone.is_none());
 }

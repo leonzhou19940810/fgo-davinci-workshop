@@ -9,6 +9,7 @@ pub(super) struct NetworkRetry {
     attempts: u8,
     probe_after_miss: Option<Instant>,
     cooldown_until: Option<Instant>,
+    pub(super) support_gone_probe_at: Option<Instant>,
 }
 
 impl NetworkRetry {
@@ -258,6 +259,14 @@ impl Runner {
                         || matches!(observation, BattleFlowEvent::BattleLoadObserved { elapsed, .. }
                         if elapsed >= Duration::from_secs(3)))
                         && self.handle_network_retry(screen, retry)?
+                            != click_firewall::NetworkRetryAction::NoMatch
+                    {
+                        return Ok(Some(POLL_INTERVAL));
+                    }
+                    if matches!(observation, BattleFlowEvent::BattleLoadObserved { elapsed, .. }
+                        if elapsed >= Duration::from_secs(3))
+                        && !retry.cooling_down(self.clock.now())
+                        && self.handle_support_gone(screen, &mut retry.support_gone_probe_at)?
                             != click_firewall::NetworkRetryAction::NoMatch
                     {
                         return Ok(Some(POLL_INTERVAL));

@@ -350,6 +350,8 @@ pub(crate) fn get_selected_adb_device(
     state.lock_or_recover().selected_adb_serial.clone()
 }
 
+const FEEDING_KEEPS_DEVICE: &str = "正在强化从者，请先停止再切换设备";
+
 #[tauri::command]
 pub(crate) async fn select_adb_device(
     app: crate::ProfileApp,
@@ -360,6 +362,13 @@ pub(crate) async fn select_adb_device(
     let serial = serial.trim().to_string();
     if serial.is_empty() {
         return Err("设备 serial 不能为空".into());
+    }
+    // Feeding reads its result after each batch. It must stay on one device.
+    if app
+        .state::<crate::commands::automation::ServantFeedStore>()
+        .is_running()
+    {
+        return Err(FEEDING_KEEPS_DEVICE.into());
     }
     let _work = app.state::<ProfileWork>().reserve_io()?;
     let adb_path = adb::resolve_adb_path(&app);
@@ -379,9 +388,14 @@ pub(crate) async fn select_adb_device(
     }
     let chapters = app.state::<crate::commands::automation::ChapterClearWorkflowStore>();
     let changed = chapters.select_device(&app, || {
-        update_selected_serial(&state, &serial, None, |next| {
-            save_adb_device_settings(&app, next)
-        })
+        // Checked again here. Feeding may have started during the ADB query.
+        app.state::<crate::commands::automation::ServantFeedStore>()
+            .while_idle(|| {
+                update_selected_serial(&state, &serial, None, |next| {
+                    save_adb_device_settings(&app, next)
+                })
+            })
+            .unwrap_or_else(|| Err(FEEDING_KEEPS_DEVICE.into()))
     })?;
     crate::scheduler::device_changed(&app);
     if changed {
@@ -559,6 +573,9 @@ pub(super) fn ensure_workflows_idle(app: &crate::ProfileApp) -> Result<(), Strin
         .is_running()
         || app
             .state::<crate::commands::automation::EmberWorkflowStore>()
+            .is_running()
+        || app
+            .state::<crate::commands::automation::ServantFeedStore>()
             .is_running()
     {
         return Err("章节或养成任务运行中，请先停止任务后重试".into());

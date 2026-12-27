@@ -50,19 +50,20 @@ describe("HomePage", () => {
     vi.mocked(invoke).mockImplementation(original);
   });
 
-  it("only opens the servant enhancement menu on request and can retry on failure", async () => {
-    const navigate = vi.fn().mockRejectedValueOnce("未识别到下一步").mockResolvedValueOnce(undefined);
+  it("opens the servant enhancement dialog without touching the game", async () => {
+    const navigate = vi.fn();
     const startCe = vi.fn();
+    vi.mocked(invoke).mockImplementation(async (command, args) => command === "get_cn_servant_feed"
+      ? {
+        stage: "idle", message: "", batches: 0, cards: 0, qp: 0, goal: 120, needs: null, useGrails: false, grails: 0, grailNeeds: null,
+        policy: { enabled: true, targets: [], preserveFiveStar: false, maxBatches: 5, maxTriggers: 10, minQpReserve: 0 },
+      }
+      : original(command, args));
     const user = userEvent.setup();
     renderHome({ onNavigateEnhancement: navigate, onOpenCraftEssenceEnhancement: startCe });
-    const button = screen.getByRole("button", { name: "前往从者强化" });
-    expect(await screen.findByText("空闲中")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "从者强化" }));
+    expect(await screen.findByRole("dialog", { name: "从者强化" })).toBeVisible();
     expect(navigate).not.toHaveBeenCalled();
-    await user.click(button);
-    expect(await screen.findByText("未识别到下一步")).toBeVisible();
-    await user.click(button);
-    expect(await screen.findByText("已到达游戏内从者强化页")).toBeVisible();
-    expect(navigate).toHaveBeenCalledTimes(2);
     expect(startCe).not.toHaveBeenCalled();
   });
 
@@ -260,7 +261,7 @@ describe("HomePage", () => {
     expect(onOpenChaldea).toHaveBeenCalledOnce();
     const tools = within(screen.getByRole("region", { name: "更多工坊工具" }));
     expect(tools.getAllByRole("button").map(button => button.textContent)).toEqual([
-      "种火规划", "礼装强化", "友情点召唤", "奖池抽取", "强化任务", "幕间物语", "前往从者强化", "梦火", "羁绊计算", "数据抓取",
+      "种火规划", "礼装强化", "友情点召唤", "奖池抽取", "强化任务", "幕间物语", "从者强化", "梦火", "羁绊计算", "数据抓取",
     ]);
     await user.click(tools.getByRole("button", { name: "羁绊计算" }));
     expect(onOpenBondCalculator).toHaveBeenCalledOnce();

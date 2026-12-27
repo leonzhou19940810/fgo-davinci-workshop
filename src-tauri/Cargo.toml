@@ -1,6 +1,6 @@
 [package]
 name = "mash"
-version = "0.40.8"
+version = "0.40.9"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -47,7 +47,7 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 schemars = "1"
 subtle = "2"
-tokio = { version = "1", features = ["macros", "net", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 tracing-opentelemetry = { version = "0.34", default-features = false }

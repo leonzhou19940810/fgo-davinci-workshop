@@ -16,6 +16,7 @@ export interface RotationCandidate {
   bondLevel: number | null;
   bondCap: number | null;
   owned: boolean | null;
+  cost?: number | null;
 }
 
 export interface BattleMaintenanceSettings {
@@ -25,7 +26,7 @@ export interface BattleMaintenanceSettings {
   inventoryEnhance?: InventoryEnhanceSettings;
   recommendationBaseBond: number;
   rotationOptions: {
-    slots: { slotId: string; slotIndex: number; servantId: number | null; name: string; lockedReason: string | null }[];
+    slots: { slotId: string; slotIndex: number; servantId: number | null; name: string; cost?: number | null; lockedReason: string | null }[];
     candidates: RotationCandidate[];
     snapshotCapturedAt: number | null;
     warning: string | null;

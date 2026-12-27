@@ -231,7 +231,19 @@ impl Runner {
                 max_level,
             } => (level_up, max_level),
         };
-        let handled_by_rotation = matches!(handling, Ok(BondHandling::Rotate));
+        // Without a bound quest there is no way back to the formation, so the
+        // bench cannot step in and the ordinary stop settings decide. A recorded
+        // successor still has to be checked there, so that run pauses instead.
+        let wants_bench = matches!(
+            handling,
+            Ok(BondHandling::Rotate | BondHandling::RecheckTeam)
+        );
+        let no_way_back = wants_bench && self.bond_route.is_none();
+        let handled_by_rotation = match handling {
+            Ok(BondHandling::Successor) => true,
+            Ok(BondHandling::Rotate) => !no_way_back,
+            _ => false,
+        };
         if let (Some(read), Ok(BondHandling::Dreamfire(id))) = (read, &handling) {
             self.completed_mission_runs = self.completed_mission_runs.saturating_add(1);
             self.emit_run_progress();
@@ -290,7 +302,9 @@ impl Runner {
                 let name = read
                     .and_then(|r| r.servant_name_matched.as_deref())
                     .unwrap_or("从者");
-                let next = if level < 15 && self.server == Server::Cn {
+                let next = if no_way_back {
+                    "这次没选关卡，不能自动换候补。请在「运行设置」选好关卡再开始"
+                } else if level < 15 && self.server == Server::Cn {
                     "可从达·芬奇工房主页打开「梦火」，核对可开放的从者与所需道具"
                 } else if level < 15 {
                     "请在游戏内核对羁绊上限，再决定是否使用梦火或换人"
@@ -320,10 +334,22 @@ impl Runner {
                         }
                     }
                 }
-                "从者羁绊已达到停止等级"
+                if no_way_back {
+                    "从者满绊，没选关卡不能自动换候补"
+                } else {
+                    "从者羁绊已达到停止等级"
+                }
             }
             BondResultStopAction::Continue => {
-                if self.may_repeat_after(self.completed_mission_runs.saturating_add(1)) {
+                if !self.may_repeat_after(self.completed_mission_runs.saturating_add(1)) {
+                    return false;
+                }
+                if no_way_back {
+                    self.emit_warn(
+                        "BattleResultBond",
+                        "这次没选关卡，不能返回编队换候补，用当前队伍继续刷",
+                    );
+                } else {
                     let recheck = matches!(handling, Ok(BondHandling::RecheckTeam));
                     self.maintenance_rotation_due |= handled_by_rotation || recheck;
                     if recheck {

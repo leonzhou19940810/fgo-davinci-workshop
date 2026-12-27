@@ -86,6 +86,16 @@ it("offers the full-bond stop beside automatic lanterns and warns about unticked
   expect(update).not.toHaveBeenCalled();
 });
 
+it("shows the cost of each substitute and marks those that would exceed the seat", async () => {
+  settings.rotation.enabled = true;
+  settings.rotationOptions.slots[0].cost = 4;
+  settings.rotationOptions.candidates.forEach((c, i) => { c.cost = [4, 12][i]; });
+  render();
+  expect(await screen.findByText(/从者甲 · Cost 4/)).toBeVisible();
+  expect(screen.getByText("· Cost 4")).toBeVisible();
+  expect(screen.getByText("· Cost 12，比原从者高，放不下时会先卸下本位礼装")).toBeVisible();
+});
+
 it("states the limits in force before anyone edits them, right below the servants", async () => {
   settings.autoDreamfire = { ...settings.autoDreamfire!, enabled: true, whitelistServantIds: [1] };
   render();

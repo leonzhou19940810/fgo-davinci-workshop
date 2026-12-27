@@ -494,7 +494,7 @@ impl Runner {
         if self.maintenance_rotation_due {
             if self.bond_route.is_none() {
                 return Err(
-                    "原任务未绑定关卡，无法自动返回同关；请从关卡资料绑定后重新开始".into(),
+                    "这次没选关卡，不能返回编队换候补。请在「运行设置」选好关卡再开始".into(),
                 );
             }
             return self.handoff_after_settlement();

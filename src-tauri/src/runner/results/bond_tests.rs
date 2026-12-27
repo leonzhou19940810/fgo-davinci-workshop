@@ -138,6 +138,14 @@ fn rotation_runner(target: Option<u32>) -> Runner {
     offline(config)
 }
 
+fn bound_quest() -> crate::commands::automation::cn_bond_workflow::BondRoute {
+    serde_json::from_value(serde_json::json!({
+        "questId": 94150841, "ap": 40, "title": "原关", "ember": false,
+        "serial": "sim", "enteredAt": 1, "token": "bound"
+    }))
+    .unwrap()
+}
+
 fn before_coins() -> BondLevelUpReadResult {
     serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -147,7 +155,7 @@ fn before_coins() -> BondLevelUpReadResult {
 }
 
 #[test]
-fn nine_without_coins_retries_then_requires_team_check_instead_of_repeat() {
+fn nine_without_coins_retries_then_keeps_the_party_without_a_bound_quest() {
     let mut runner = rotation_runner(Some(9));
     let mut calls = 0;
     let read = runner
@@ -161,28 +169,77 @@ fn nine_without_coins_retries_then_requires_team_check_instead_of_repeat() {
     let handling = runner.maintenance_bond_handling(&read);
     assert_eq!(handling, Ok(BondHandling::RecheckTeam));
     assert!(!runner.apply_bond_result(Some(&read), handling));
+    // A manual start has no route back to the formation. Farm on as it is.
+    assert!(!runner.maintenance_rotation_due);
+    let mut next = 0;
+    runner
+        .finish_regular_result(
+            |_| {
+                next += 1;
+                Ok(true)
+            },
+            |_| panic!("there is no quest to return to"),
+        )
+        .unwrap();
+    assert_eq!((runner.completed_mission_runs, next), (1, 1));
+    assert_eq!(*runner.state.lock_or_recover(), RunnerState::Running);
+}
+
+#[test]
+fn a_recorded_successor_pauses_without_a_bound_quest() {
+    let mut runner = rotation_runner(None);
+    let read = BondLevelUpReadResult {
+        bond_level_after: Some(15),
+        servant_name_matched: Some("阿拉什".into()),
+        ..before_coins()
+    };
+    assert!(!runner.apply_bond_result(Some(&read), Ok(BondHandling::Successor)));
     assert!(runner.maintenance_rotation_due);
-    // A manual start has no safe return route. The real continue handler
-    // must count this fight and pause without tapping repeat.
-    runner.handle_battle_result_continue().unwrap();
-    assert!(!runner.maintenance_team_checked);
+    runner
+        .finish_regular_result(
+            |_| panic!("the seat has not been checked"),
+            |_| panic!("there is no quest to return to"),
+        )
+        .unwrap();
     assert_eq!(runner.completed_mission_runs, 1);
     assert!(
         matches!(&*runner.state.lock_or_recover(), RunnerState::Error { message }
-        if message.contains("未绑定关卡"))
+        if message.contains("没选关卡"))
     );
+}
+
+#[test]
+fn a_full_bond_without_a_bound_quest_follows_the_stop_setting() {
+    // The run of 2026-12-26: battle 18 ended in an error at bond 11.
+    for (stop, bound) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut runner = rotation_runner(None);
+        runner.config.stop_on_bond_max_level = stop;
+        if bound {
+            runner.set_bond_route(Some(bound_quest()));
+        }
+        let read = BondLevelUpReadResult {
+            bond_level_after: Some(11),
+            servant_name_matched: Some("阿拉什".into()),
+            ..before_coins()
+        };
+        let ended = runner.apply_bond_result(Some(&read), Ok(BondHandling::Rotate));
+        assert_eq!(ended, stop && !bound);
+        assert_eq!(runner.maintenance_rotation_due, bound);
+        let reason = runner.progress.lock_or_recover().stop_reason;
+        assert_eq!(reason.is_some_and(|r| r.contains("没选关卡")), ended);
+        let expected = if ended {
+            RunnerState::Finished
+        } else {
+            RunnerState::Running
+        };
+        assert_eq!(*runner.state.lock_or_recover(), expected);
+    }
 }
 
 #[test]
 fn nine_without_coins_returns_to_bound_formation_without_repeating() {
     let mut runner = rotation_runner(Some(9));
-    runner.set_bond_route(Some(
-        serde_json::from_value(serde_json::json!({
-            "questId": 94150841, "ap": 40, "title": "原关", "ember": false,
-            "serial": "sim", "enteredAt": 1, "token": "bound"
-        }))
-        .unwrap(),
-    ));
+    runner.set_bond_route(Some(bound_quest()));
     let read = runner
         .read_bond_reward(|_| Ok(before_coins()))
         .unwrap()
@@ -249,6 +306,7 @@ fn missing_name_respects_custom_targets_caps_and_stop_settings() {
         (None, 10, true),
     ] {
         let mut runner = rotation_runner(target);
+        runner.set_bond_route(Some(bound_quest()));
         runner.config.stop_on_bond_max_level = true;
         let mut calls = 0;
         let read = runner

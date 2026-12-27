@@ -71,6 +71,17 @@ pub(crate) struct BattleMaintenanceSummary {
     pub can_retry: bool,
 }
 
+/// The game refused a start because the chosen support no longer exists. It
+/// has gone back to the terminal, after the daily reset with a login bonus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SupportGone {
+    completed_runs: u32,
+    times: u32,
+}
+
+const SUPPORT_GONE_LIMIT: u32 = 3;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MaintenanceTask {
@@ -87,6 +98,8 @@ struct MaintenanceTask {
     purchase: Option<PurchaseQuote>,
     #[serde(default)]
     last_enhance_at: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    support_gone: Option<SupportGone>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_digest_batch: Option<enhance::PendingBatch>,
     #[serde(default)]
@@ -298,6 +311,7 @@ pub(super) fn prepare_run(
         route,
         purchase: None,
         last_enhance_at: None,
+        support_gone: None,
         pending_digest_batch: None,
         rotation_record: None,
         pending_successors: BTreeMap::new(),
@@ -715,6 +729,31 @@ fn subtract_recovery(config: &mut RunConfig, usage: &crate::runner::BattleRunApR
 }
 
 impl MaintenanceTask {
+    /// A support may expire again, but not one after another without a battle.
+    fn count_support_gone(&mut self) -> Result<(), String> {
+        let completed_runs = self.summary.completed_runs;
+        let times = self
+            .support_gone
+            .filter(|gone| gone.completed_runs == completed_runs)
+            .map_or(1, |gone| gone.times + 1);
+        if times > SUPPORT_GONE_LIMIT {
+            return Err(format!(
+                "连续 {SUPPORT_GONE_LIMIT} 次选到失效助战，请刷新助战列表后重试"
+            ));
+        }
+        self.support_gone = Some(SupportGone {
+            completed_runs,
+            times,
+        });
+        Ok(())
+    }
+
+    /// Loading the terminal after a refused start is a new login.
+    fn returns_from_refused_start(&self) -> bool {
+        self.support_gone
+            .is_some_and(|gone| gone.completed_runs == self.summary.completed_runs)
+    }
+
     fn record_progress(
         &mut self,
         config: &RunConfig,
@@ -757,7 +796,7 @@ pub(crate) fn request_restock(
     completed: u32,
     usage: &crate::runner::BattleRunApRecoveryUsage,
 ) -> Result<(), String> {
-    request_gap(app, config, completed, usage, true)
+    request_gap(app, config, completed, usage, Gap::Restock)
 }
 
 /// A replacement was submitted but its result has not been confirmed.
@@ -771,7 +810,24 @@ pub(crate) fn request_rotation(
     completed: u32,
     usage: &crate::runner::BattleRunApRecoveryUsage,
 ) -> Result<(), String> {
-    request_gap(app, config, completed, usage, false)
+    request_gap(app, config, completed, usage, Gap::Rotation)
+}
+
+/// The start was refused, so nothing was spent. Enter the same quest again.
+pub(crate) fn request_reentry(
+    app: &crate::ProfileApp,
+    config: &RunConfig,
+    completed: u32,
+    usage: &crate::runner::BattleRunApRecoveryUsage,
+) -> Result<(), String> {
+    request_gap(app, config, completed, usage, Gap::SupportGone)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gap {
+    Restock,
+    Rotation,
+    SupportGone,
 }
 
 fn request_gap(
@@ -779,7 +835,7 @@ fn request_gap(
     config: &RunConfig,
     completed: u32,
     usage: &crate::runner::BattleRunApRecoveryUsage,
-    restock: bool,
+    gap: Gap,
 ) -> Result<(), String> {
     let id = config
         .maintenance_id
@@ -797,12 +853,15 @@ fn request_gap(
             return Err("原定刷本场数已完成".into());
         }
         s.record_progress(config, completed, usage);
+        if gap == Gap::SupportGone {
+            s.count_support_gone()?;
+        }
         s.summary.phase = MaintenancePhase::RestockPending;
-        s.restock_requested = restock;
-        s.summary.message = if restock {
-            "风暴罐不足，准备按本次预算补购"
-        } else {
-            "结算后返回同关编队确认，核对满绊候补"
+        s.restock_requested = gap == Gap::Restock;
+        s.summary.message = match gap {
+            Gap::Restock => "风暴罐不足，准备按本次预算补购",
+            Gap::Rotation => "结算后返回同关编队确认，核对满绊候补",
+            Gap::SupportGone => "助战已失效，正在重新进入原关卡",
         }
         .into();
         save(app, s)
@@ -1027,6 +1086,8 @@ pub(crate) fn cancel_cn_battle_maintenance(
 pub(crate) enum BondHandling {
     Dreamfire(u32),
     Rotate,
+    /// A listed servant reached 15 and the seat is on record for a successor.
+    Successor,
     RecheckTeam,
     Ordinary,
 }
@@ -1258,7 +1319,7 @@ impl MaintenanceTask {
                     self.pending_successors.insert(slot.id.clone(), id);
                     self.recheck_successors(protected_slots)?;
                 }
-                return Ok(BondHandling::Rotate);
+                return Ok(BondHandling::Successor);
             }
             let (individual, total) = self.dreamfire_counts(id);
             if (10..15).contains(&level)

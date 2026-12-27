@@ -24,6 +24,8 @@ import type { LotteryDrawStatus } from "../../types/lotteryDraw";
 import type { Server } from "../../types/server";
 import { useAccountResourceCounts } from "../battle/useAccountResourceCounts";
 import { EmberPlanDialog } from "../quests/EmberPlanDialog";
+import { ServantFeedDialog } from "./ServantFeedDialog";
+import { useServantFeed } from "./useServantFeed";
 import { POLL_INTERVAL_MS, type AdbStatus } from "../status/statusBarTypes";
 
 interface HomePageProps {
@@ -90,6 +92,8 @@ export function HomePage({
   accountSnapshot = null,
 }: HomePageProps) {
   const [emberPlanOpen, setEmberPlanOpen] = useState(false);
+  const [feedOpen, setFeedOpen] = useState(false);
+  const servantFeed = useServantFeed(!!onNavigateEnhancement);
   const [navigating, setNavigating] = useState(false);
   const [navigationError, setNavigationError] = useState(false);
   const [navigationMessage, setNavigationMessage] = useState("");
@@ -293,9 +297,8 @@ export function HomePage({
               {cn && showRankUpQuest && <button type="button" onClick={onOpenRankUpQuest}><LightningBoltIcon />强化任务</button>}
               {onOpenInterlude && <button type="button" onClick={onOpenInterlude}><BookmarkIcon />幕间物语</button>}
               {onNavigateEnhancement && (
-                <button type="button" disabled={navigating}
-                  onClick={() => void navigate(onNavigateEnhancement, "已到达游戏内从者强化页")}>
-                  <PlusCircledIcon />前往从者强化
+                <button type="button" onClick={() => setFeedOpen(true)}>
+                  <PlusCircledIcon />{servantFeed.feed?.stage === "running" ? "从者强化中…" : "从者强化"}
                 </button>
               )}
               {onNavigateBond && (
@@ -308,6 +311,9 @@ export function HomePage({
               <button type="button" onClick={onOpenPacketCapture}><GlobeIcon />数据抓取</button>
             </div>
             {guideError && <InlineError message={guideError} />}
+            {(servantFeed.feed?.stage === "running" || servantFeed.feed?.stage === "needsCheck") && !feedOpen && (
+              <Text as="div" size="2" role="status">{servantFeed.feed.message}</Text>
+            )}
             {navigationMessage && (navigationError
               ? <InlineError message={navigationMessage} />
               : <Text as="div" size="2" role="status">{navigationMessage}</Text>
@@ -378,6 +384,17 @@ export function HomePage({
           onContinue={onContinueEmber}
           accountSnapshot={account}
           onOpenChaldea={onOpenChaldea}
+        />
+      )}
+
+      {onNavigateEnhancement && (
+        <ServantFeedDialog
+          open={feedOpen}
+          onOpenChange={setFeedOpen}
+          feed={servantFeed.feed}
+          onFeed={servantFeed.setFeed}
+          loadError={servantFeed.error}
+          onOpenPage={onNavigateEnhancement}
         />
       )}
 

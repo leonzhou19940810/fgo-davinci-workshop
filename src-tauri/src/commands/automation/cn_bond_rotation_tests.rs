@@ -547,12 +547,12 @@ fn support_and_every_ce_are_preserved_during_readback() {
     let a = vec![vec![50; 432]; 12];
     let mut b = a.clone();
     b[0] = vec![190; 432];
-    assert!(game::unchanged(&a, &b, 0));
+    assert!(game::unchanged(&a, &b, &[0]));
     b[2] = vec![190; 432];
-    assert!(!game::unchanged(&a, &b, 0));
+    assert!(!game::unchanged(&a, &b, &[0]));
     b = a.clone();
     b[6] = vec![190; 432];
-    assert!(!game::unchanged(&a, &b, 0));
+    assert!(!game::unchanged(&a, &b, &[0]));
 }
 
 #[test]
@@ -904,4 +904,251 @@ fn only_an_authorized_fifteen_cap_can_hand_off_a_fixed_seat() {
     .is_err());
     policy.enabled = false;
     assert_eq!(pick(15, 15, &policy, &empty).unwrap(), None);
+}
+
+#[test]
+fn a_substitute_of_equal_cost_goes_first_and_a_dearer_one_never_fits() {
+    // The team of 2026-12-26: seats of cost 4, 16 and 3 shared one list.
+    let costs = BTreeMap::from([
+        (294, 3),
+        (367, 12),
+        (320, 12),
+        (158, 12),
+        (76, 16),
+        (32, 7),
+    ]);
+    let cost = |id: u32| costs.get(&id).copied();
+    let list = || vec![367, 320, 158, 76, 32];
+    let seat = |servant, spare| {
+        Some(SeatCost {
+            servant,
+            spare,
+            essence: 0,
+        })
+    };
+    assert_eq!(by_cost(seat(3, 2), list(), cost), (vec![], list()));
+    assert_eq!(
+        by_cost(seat(16, 0), list(), cost),
+        (vec![76, 367, 320, 158, 32], vec![])
+    );
+    // Room in the party counts, but only after what costs nothing extra.
+    assert_eq!(
+        by_cost(seat(7, 5), vec![367, 294, 76, 32], cost),
+        (vec![32, 294, 367], vec![76])
+    );
+    // An unknown cost is left to the game, after everything that surely fits.
+    assert_eq!(
+        by_cost(seat(7, 0), vec![999, 294, 76], cost),
+        (vec![294, 999], vec![76])
+    );
+    assert_eq!(by_cost(None, list(), cost), (list(), vec![]));
+
+    // Seat 6 printed 3+12 in a party of 115/117. Without its essence there is
+    // room for 17, and what needs no removal still goes first.
+    let seat = SeatCost {
+        servant: 3,
+        spare: 2,
+        essence: 12,
+    };
+    let fits: Vec<_> = [3, 1, 5, 12, 17, 18, 28].map(|c| seat.fit(c)).into();
+    use CostFit::*;
+    assert_eq!(
+        fits,
+        [Equal, Cheaper, Spare, WithoutEssence, WithoutEssence, Over, Over]
+    );
+    assert_eq!(by_cost(Some(seat), list(), cost), (list(), vec![]));
+}
+
+#[test]
+fn the_selector_prints_the_cost_including_an_essence_the_servant_brings() {
+    let page: Value = serde_json::from_str(include_str!("fixtures/party-edit-cn.json")).unwrap();
+    let rows = |key: &str| -> Vec<crate::screen::OcrFragment> {
+        serde_json::from_value(page[key].clone()).unwrap()
+    };
+    let cards = game::cards(&rows("cards"));
+    // The digit of the last card was not read, so the catalog has to answer.
+    let mut costs: Vec<_> = cards.iter().map(|c| c.cost).collect();
+    assert_eq!(costs.pop(), Some(None));
+    assert_eq!(
+        costs,
+        [28, 28, 28, 28, 28, 28, 28, 28, 28, 3, 12].map(Some)
+    );
+    // The edit page after the essence of seat 6 came off.
+    assert!(game::has_title(&rows("editTitle"), "队伍编制"));
+    assert_eq!(
+        game::seat_cost(&rows("total"), &rows("band"), 5),
+        Some(SeatCost {
+            servant: 3,
+            spare: 14,
+            essence: 0
+        })
+    );
+}
+
+#[test]
+fn a_swap_that_gives_up_the_essence_changes_only_that_seat() {
+    let mut p = project();
+    let mut plan = plan();
+    let index = plan.slot_index as usize;
+    p.slots[index].craft_essence_id = Some(2020);
+    p.slots[index].craft_essence_ids = vec![2020];
+    let kept = apply_plan(&p, &plan).unwrap();
+    assert_eq!(kept.slots[index].craft_essence_id, Some(2020));
+    plan.drop_essence = true;
+    let next = apply_plan(&p, &plan).unwrap();
+    assert_eq!(next.slots[index].servant_id, Some(plan.new_servant_id));
+    assert_eq!(next.slots[index].craft_essence_id, None);
+    assert!(next.slots[index].craft_essence_ids.is_empty());
+    for (i, slot) in next.slots.iter().enumerate().filter(|(i, _)| *i != index) {
+        assert_eq!(
+            serde_json::to_value(slot).unwrap(),
+            serde_json::to_value(&p.slots[i]).unwrap()
+        );
+    }
+    // Records written before this field still load.
+    let mut old = serde_json::to_value(&plan).unwrap();
+    old.as_object_mut().unwrap().remove("dropEssence");
+    assert!(!serde_json::from_value::<RotationPlan>(old).unwrap().drop_essence);
+}
+
+#[test]
+fn the_party_page_gives_the_cost_of_a_seat_and_what_is_left() {
+    // Read from the page where the swap stopped on 2026-12-26 23:45.
+    let page: Value = serde_json::from_str(include_str!("fixtures/party-cost-cn.json")).unwrap();
+    let rows = |key: &str| -> Vec<crate::screen::OcrFragment> {
+        serde_json::from_value(page[key].clone()).unwrap()
+    };
+    let (mut total, band) = (rows("total"), rows("band"));
+    let costs: Vec<_> = (0..6)
+        .map(|i| game::seat_cost(&total, &band, i).unwrap())
+        .collect();
+    assert!(costs.iter().all(|c| c.spare == 2));
+    assert_eq!(
+        costs.iter().map(|c| c.servant).collect::<Vec<_>>(),
+        [16, 16, 0, 4, 16, 3]
+    );
+    assert_eq!(
+        costs.iter().map(|c| c.essence).collect::<Vec<_>>(),
+        [12, 12, 0, 12, 12, 12]
+    );
+    let number = total.iter_mut().find(|r| r.text.contains('/')).unwrap();
+    for unclear in ["115", "120/117", "115/"] {
+        number.text = unclear.into();
+        let total = std::slice::from_ref(&*number);
+        assert_eq!(game::seat_cost(total, &band, 5), None, "{unclear}");
+    }
+    assert_eq!(game::seat_cost(&rows("total"), &[], 5), None);
+}
+
+#[test]
+fn essences_shown_in_turn_do_not_count_as_a_changed_party() {
+    let mut p = project();
+    p.slots = (0..6)
+        .map(|i| {
+            serde_json::from_value(serde_json::json!({"id":format!("s{i}"), "servantId":i + 2,
+                "type":if i == 2 { "support" } else { "servant" }, "ownedGrandMode":i == 0}))
+            .unwrap()
+        })
+        .collect();
+    let skip = game::cycling_strips(&p);
+    assert_eq!(skip, [6, 8]);
+    let before = vec![vec![50; 432]; 12];
+    for index in 0..12 {
+        let mut after = before.clone();
+        after[index] = vec![190; 432];
+        assert_eq!(game::unchanged(&before, &after, &skip), skip.contains(&index));
+    }
+}
+
+#[test]
+fn the_printed_cost_decides_whether_an_essence_has_to_go() {
+    let bond = || BondGauge { level: 5, cap: 10 };
+    let catalog = |id: u32| BTreeMap::from([(1, 16), (2, 12), (3, 12), (4, 28)]).get(&id).copied();
+    let run = |seat, ids: &[u32], printed: &[(u32, u32)]| {
+        let mut looked = Vec::new();
+        let picked = game::pick(
+            Some(seat),
+            ids.iter().map(|id| (*id, None)),
+            catalog,
+            |id| {
+                looked.push(id);
+                let cost = printed.iter().find(|(i, _)| *i == id).map(|(_, c)| *c);
+                Ok(Some((bond(), cost)))
+            },
+        )
+        .unwrap();
+        (picked.0.map(|p| (p.id, p.drop_essence)), picked.1, looked)
+    };
+    let seat = SeatCost {
+        servant: 16,
+        spare: 2,
+        essence: 12,
+    };
+    // The first brings its own essence. The second leaves the seat as it is.
+    assert_eq!(
+        run(seat, &[1, 2], &[(1, 28), (2, 12)]),
+        (Some((2, false)), vec![], vec![1, 2])
+    );
+    assert_eq!(run(seat, &[1], &[(1, 28)]).0, Some((1, true)));
+    // Seat 6 of 2026-12-26: the first of the list is enough, the list is not
+    // searched again for others that need the same.
+    let six = SeatCost {
+        servant: 3,
+        spare: 2,
+        essence: 12,
+    };
+    assert_eq!(
+        run(six, &[2, 3], &[(2, 12), (3, 12)]),
+        (Some((2, true)), vec![], vec![2])
+    );
+    // With room to spare, a cheaper one still beats a servant whose own essence
+    // uses that room up, and an unread card counts as the catalog says.
+    let roomy = SeatCost {
+        servant: 16,
+        spare: 12,
+        essence: 12,
+    };
+    assert_eq!(
+        run(roomy, &[1, 2, 3], &[(1, 28), (2, 12)]),
+        (Some((2, false)), vec![], vec![1, 2])
+    );
+    assert_eq!(run(roomy, &[1], &[(1, 28)]).0, Some((1, false)));
+    assert_eq!(run(six, &[1], &[]).0, Some((1, true)));
+    // A fixed essence leaves only the spare cost.
+    let fixed = SeatCost { essence: 0, ..six };
+    assert_eq!(
+        run(fixed, &[2, 4], &[(2, 12)]),
+        (None, vec![2, 4], vec![2, 4])
+    );
+}
+
+#[test]
+fn a_fixed_essence_also_holds_for_a_level_15_successor() {
+    let p = project();
+    let mut plan = plan();
+    plan.drop_essence = true;
+    let mut settings = settings();
+    let config = |settings: &BondRotationSettings| {
+        let mut config = crate::runner::RunConfig::from_project(&p);
+        config.bond_rotation = Some(settings.clone());
+        config
+    };
+    let check = |settings: &BondRotationSettings| {
+        let mut saved = p.clone();
+        saved.bond_rotation = Some(settings.clone());
+        validate_planned_replacement(
+            &p,
+            &plan,
+            &config(settings),
+            &saved,
+            &BTreeSet::new(),
+            |_| Ok(true),
+        )
+    };
+    settings.fixed_ce_slot_ids = vec![plan.slot_id.clone()];
+    assert!(!keeps_essence(&settings, &plan.slot_id));
+    assert_eq!(check(&settings), Ok(()));
+    settings.auto_fill = true;
+    assert!(keeps_essence(&settings, &plan.slot_id));
+    assert!(check(&settings).unwrap_err().contains("礼装已固定"));
 }

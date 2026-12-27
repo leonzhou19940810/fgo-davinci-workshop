@@ -391,9 +391,15 @@ impl ChapterRotationState {
 
     pub(super) fn commit(&mut self, project: Project, count: u32) -> Result<(), String> {
         if count == 0 {
-            if self.record.is_some() {
+            if self
+                .record
+                .as_ref()
+                .is_some_and(|r| r.phase == RotationPhase::Verified)
+            {
                 return Err("换人结果待核对".into());
             }
+            // The adapter saw the old party on the confirmation page.
+            self.record = None;
             self.full_scan = false;
             self.due_slots.clear();
         } else {

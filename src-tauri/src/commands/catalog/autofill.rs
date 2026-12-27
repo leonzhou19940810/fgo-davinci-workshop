@@ -188,6 +188,13 @@ pub(crate) fn planner_catalog() -> Result<Arc<PlannerCatalog>, String> {
     })
 }
 
+/// None when the asset pack has no cost, or the cost depends on the form.
+pub(crate) fn cn_servant_cost(id: u32) -> Option<u32> {
+    let catalog = planner_catalog().ok()?;
+    let servant = catalog.servants.values().find(|s| s.collection_no == id)?;
+    servant.facts(Server::Cn, &[], 0).cost
+}
+
 fn trait_ids(v: &Value) -> Option<Vec<u32>> {
     v.as_array()?
         .iter()

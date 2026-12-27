@@ -10,7 +10,7 @@ use uuid::Uuid;
 mod cancellation;
 mod shared;
 pub(crate) use cancellation::{CancellationLink, DeviceLeaseGuard, OperationCancellation};
-use shared::SharedDevices;
+use shared::{SharedDeviceLease, SharedDevices};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AutomationKind {
@@ -103,9 +103,17 @@ struct ActiveOperation {
     cancellation: OperationCancellation,
 }
 
+#[derive(Debug)]
+struct Held {
+    id: u64,
+    operation: DeviceOperation,
+    serial: String,
+}
+
 #[derive(Debug, Default)]
 struct Ownership {
     active: Option<ActiveOperation>,
+    held: Option<Held>,
     interrupted_capture: Option<InterruptedCapture>,
     stopping: bool,
     closing: bool,
@@ -194,10 +202,44 @@ impl DeviceOperationCoordinator {
         if let Some(current) = &state.active {
             return Err(ReserveError::Busy(current.operation));
         }
+        if let Some(held) = &state.held {
+            if current_hold() != Some(held.id) {
+                return Err(ReserveError::Busy(held.operation));
+            }
+        }
         if state.capturing || state.interrupted_capture.is_some() {
             return Err(ReserveError::Capturing);
         }
         Ok(self.lease(&mut state, operation))
+    }
+
+    /// Keeps the device for a task made of several operations. Between them no
+    /// other operation can start, in this window or in another one. Those of the
+    /// task run inside `DeviceHold::run`.
+    pub(crate) fn hold(
+        &self,
+        operation: DeviceOperation,
+        serial: &str,
+    ) -> Result<DeviceHold, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        // The short lease proves that nothing else is running.
+        let _lease = self.reserve(operation)?;
+        let device = self
+            .devices
+            .as_ref()
+            .map(|devices| devices.reserve_device(serial))
+            .transpose()?;
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.shared.state.lock_or_recover().held = Some(Held {
+            id,
+            operation,
+            serial: serial.into(),
+        });
+        Ok(DeviceHold {
+            coordinator: self.clone(),
+            id,
+            _device: device,
+        })
     }
 
     pub(crate) fn share_game_generation(&self, generation: &GameOperationGeneration) {
@@ -216,7 +258,10 @@ impl DeviceOperationCoordinator {
         if matches!(operation, DeviceOperation::NavigateMenus | DeviceOperation::Automation(_)) {
             self.game_counter().fetch_add(1, Ordering::AcqRel);
         }
-        let cancellation = OperationCancellation::with_devices(self.devices.clone());
+        let cancellation = match &state.held {
+            Some(held) => OperationCancellation::on_held_device(&held.serial),
+            None => OperationCancellation::with_devices(self.devices.clone()),
+        };
         let lease_guard = cancellation.acquire_lease_guard();
         state.active = Some(ActiveOperation {
             operation,
@@ -298,7 +343,10 @@ impl DeviceOperationCoordinator {
             None if state.capturing || state.interrupted_capture.is_some() => {
                 Err("当前账号正在抓包，请先停止抓包".into())
             }
-            None => Ok(()),
+            None => match &state.held {
+                Some(held) if current_hold() != Some(held.id) => Err(held.operation.busy_message()),
+                _ => Ok(()),
+            },
         }
     }
 
@@ -328,6 +376,7 @@ impl DeviceOperationCoordinator {
     pub(crate) fn is_drained(&self) -> bool {
         let state = self.shared.state.lock_or_recover();
         state.active.is_none()
+            && state.held.is_none()
             && state.interrupted_capture.is_none()
             && !state.stopping
             && !state.capturing
@@ -360,6 +409,44 @@ impl DeviceOperationCoordinator {
             .active
             .as_ref()
             .map(|active| active.operation)
+    }
+}
+
+tokio::task_local! {
+    static HOLD: u64;
+}
+
+pub(crate) fn current_hold() -> Option<u64> {
+    HOLD.try_with(|id| *id).ok()
+}
+
+/// Carries a hold into a blocking worker, which does not inherit it.
+pub(crate) fn with_hold<T>(hold: Option<u64>, work: impl FnOnce() -> T) -> T {
+    match hold {
+        Some(id) => HOLD.sync_scope(id, work),
+        None => work(),
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct DeviceHold {
+    coordinator: DeviceOperationCoordinator,
+    id: u64,
+    _device: Option<SharedDeviceLease>,
+}
+
+impl DeviceHold {
+    pub(crate) async fn run<F: std::future::Future>(&self, work: F) -> F::Output {
+        HOLD.scope(self.id, work).await
+    }
+}
+
+impl Drop for DeviceHold {
+    fn drop(&mut self) {
+        let mut state = self.coordinator.shared.state.lock_or_recover();
+        if state.held.as_ref().is_some_and(|held| held.id == self.id) {
+            state.held = None;
+        }
     }
 }
 
@@ -450,6 +537,77 @@ mod cancellation_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hold_keeps_the_device_between_the_operations_of_one_task() {
+        let coordinator = DeviceOperationCoordinator::default();
+        let feeding = DeviceOperation::Automation(AutomationKind::ServantEnhancement);
+        let battle = DeviceOperation::Automation(AutomationKind::Battle);
+        {
+            let _running = coordinator.reserve(battle).unwrap();
+            assert!(coordinator.hold(feeding, "sim").unwrap_err().contains("战斗"));
+        }
+        let hold = coordinator.hold(feeding, "sim").unwrap();
+        assert!(coordinator.hold(feeding, "sim").is_err());
+        assert_eq!(
+            coordinator.reserve_typed(battle).unwrap_err(),
+            ReserveError::Busy(feeding)
+        );
+        assert!(coordinator.require_idle().unwrap_err().contains("从者强化"));
+        assert!(!coordinator.is_drained());
+        tauri::async_runtime::block_on(hold.run(async {
+            for _ in 0..2 {
+                let lease = coordinator.reserve(DeviceOperation::NavigateMenus).unwrap();
+                assert!(coordinator.reserve(battle).is_err());
+                drop(lease);
+                coordinator.require_idle().unwrap();
+            }
+            // A blocking worker needs the hold handed over.
+            let (inner, id) = (coordinator.clone(), current_hold());
+            tauri::async_runtime::spawn_blocking(move || {
+                assert!(inner.reserve(DeviceOperation::NavigateMenus).is_err());
+                with_hold(id, || {
+                    drop(inner.reserve(DeviceOperation::NavigateMenus).unwrap());
+                });
+            })
+            .await
+            .unwrap();
+        }));
+        assert!(coordinator.reserve(battle).is_err());
+        drop(hold);
+        assert!(coordinator.is_drained());
+        assert!(coordinator.reserve(battle).is_ok());
+    }
+
+    #[test]
+    fn a_hold_also_keeps_other_windows_off_the_same_device() {
+        let root = tempfile::tempdir().unwrap();
+        let window = || {
+            DeviceOperationCoordinator::for_profile(root.path(), Uuid::new_v4())
+                .with_distinct_test_devices()
+        };
+        let (first, second) = (window(), window());
+        let feeding = DeviceOperation::Automation(AutomationKind::ServantEnhancement);
+        let battle = DeviceOperation::Automation(AutomationKind::Battle);
+        let hold = first.hold(feeding, "same").unwrap();
+        let other = second.reserve(battle).unwrap();
+        assert!(other.bind_device("same").is_err(), "between two batches");
+        assert!(other.bind_device("free").is_ok());
+        drop(other);
+        assert!(second.hold(feeding, "same").is_err());
+        tauri::async_runtime::block_on(hold.run(async {
+            let lease = first.reserve(DeviceOperation::NavigateMenus).unwrap();
+            lease.bind_device("same").unwrap();
+            assert_eq!(lease.cancellation().device().as_deref(), Some("same"));
+            assert!(lease.bind_device("free").is_err(), "never another device");
+        }));
+        drop(hold);
+        let other = second.reserve(battle).unwrap();
+        other.bind_device("same").unwrap();
+        // A refused hold leaves nothing behind.
+        assert!(first.hold(feeding, "same").is_err());
+        first.require_idle().unwrap();
+    }
 
     #[test]
     fn typed_reservation_reports_the_owner_and_preserves_immediate_public_errors() {

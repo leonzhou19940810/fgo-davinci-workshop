@@ -1845,6 +1845,26 @@ mod story_mode_tests {
     }
 
     #[test]
+    fn an_unclear_price_names_the_numbers_and_never_lets_the_quest_start() {
+        use super::super::{story_phase::validate_story_row_eligible, StoryApPolicy};
+        let policy = StoryApPolicy::NaturalAp { max_ap_per_phase: Some(40), reserve: 0 };
+        for (ap, conflict, observed, parts) in [
+            (None, true, vec![10, 5], ["费用没读准", "读到 5、10", "上限 40 AP"]),
+            (Some(5), false, vec![5, 10], ["费用没读准", "读到 5、10", "诊断包"]),
+            (None, true, vec![], ["费用没读准", "没有读到完整数字", "没有进入关卡"]),
+            (Some(41), false, vec![41], ["读到 41 AP", "超过上限 40 AP", "请核对关卡"]),
+        ] {
+            let mut row = make_row("龙之魔女", ap, 0, 2, false, false);
+            row.ap_conflict = conflict;
+            row.ap_observed = observed;
+            let reason = validate_story_row_eligible(&row, policy, None).unwrap_err();
+            for part in parts {
+                assert!(reason.contains(part), "{reason}");
+            }
+        }
+    }
+
+    #[test]
     fn item_cost_wire_defaults_and_unknown_ap_stay_distinct() {
         let row = make_row("未知关卡", None, 0, 1, false, false);
         let mut json = serde_json::to_value(&row).unwrap();

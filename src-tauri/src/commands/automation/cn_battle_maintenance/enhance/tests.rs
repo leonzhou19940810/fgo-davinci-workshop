@@ -51,7 +51,8 @@ impl Default for Fake {
         }
     }
 }
-impl Game for Fake {
+impl FeedGame for Fake {
+    type Task = MaintenanceTask;
     fn check(&self, task: &MaintenanceTask) -> Result<(), String> {
         if self.stop_at == "stop" && task.pending_digest_batch.is_some() {
             Err("stopped".into())
@@ -63,7 +64,12 @@ impl Game for Fake {
         self.restored.push(t.servant.clone());
         Ok(())
     }
-    fn prepare(&mut self, t: &EmberTarget, _preserve: bool) -> Result<Option<EmberBatch>, String> {
+    fn prepare(
+        &mut self,
+        t: &EmberTarget,
+        goal: u32,
+        _: bool,
+    ) -> Result<Option<EmberBatch>, String> {
         if self.cards.is_empty() {
             return Ok(None);
         }
@@ -73,7 +79,7 @@ impl Game for Fake {
             current: t.current,
             cap: t.cap,
             remaining: t.remaining,
-            goal: t.cap,
+            goal,
             experience: 500,
             qp: 100,
             badges: vec![vec![10; 144]; stars.len()],
@@ -88,29 +94,34 @@ impl Game for Fake {
     fn balance(&mut self, _: &EmberBatch, _: u64) -> Result<u64, String> {
         Ok(self.held)
     }
-    fn persist(&mut self, s: &MaintenanceTask) -> Result<(), String> {
-        if self.stop_at == "write" || (self.stop_at == "after" && !s.summary.needs_verification) {
-            return Err("disk".into());
-        }
-        let data = serde_json::to_vec(s).unwrap();
-        self.saved = Some(serde_json::from_slice(&data).unwrap());
-        Ok(())
+    fn withdraw(&mut self, task: &mut MaintenanceTask) -> Result<(), String> {
+        withdraw(task);
+        self.persist(task)
     }
-    fn submit(&mut self, intent: &PendingBatch) -> Result<(), String> {
+    fn submit(&mut self, intent: &PendingBatch) -> Result<Submitted, String> {
         let saved = self.saved.as_ref().unwrap();
         assert_eq!(saved.summary.phase, MaintenancePhase::Paused);
         assert!(saved.summary.needs_verification);
         let receipt = saved.pending_digest_batch.as_ref().unwrap();
         assert_eq!(receipt.batch.stars, intent.batch.stars);
         assert_eq!(receipt.held, self.held);
+        if self.stop_at == "not sent" {
+            return Ok(Submitted::NotSent("未识别按钮".into()));
+        }
         self.submissions.push(intent.batch.stars[0]);
         self.held -= intent.batch.qp;
         if self.stop_at == "tap" {
             return Err("uncertain".into());
         }
-        Ok(())
+        Ok(Submitted::Confirmed)
     }
-    fn readback(&mut self, t: &EmberTarget) -> Result<EmberTarget, String> {
+    fn readback(
+        &mut self,
+        t: &EmberTarget,
+        _: u32,
+        payment: Payment,
+        _: &EmberBatch,
+    ) -> Result<EmberReadback, String> {
         let mut next = t.clone();
         if self.stop_at != "no-progress" {
             next.current += 1;
@@ -124,7 +135,21 @@ impl Game for Fake {
         if self.stop_at == "cleared" {
             next.hp = None;
         }
-        Ok(next)
+        Ok(EmberReadback {
+            target: next,
+            spent: payment.spent(self.held, false),
+            ready: None,
+        })
+    }
+}
+impl Game for Fake {
+    fn persist(&mut self, s: &MaintenanceTask) -> Result<(), String> {
+        if self.stop_at == "write" || (self.stop_at == "after" && !s.summary.needs_verification) {
+            return Err("disk".into());
+        }
+        let data = serde_json::to_vec(s).unwrap();
+        self.saved = Some(serde_json::from_slice(&data).unwrap());
+        Ok(())
     }
     fn renew(&mut self, i: usize, _: &EmberTarget, _: &EmberTarget) -> Result<(), String> {
         if self.stop_at == "replace" {
@@ -300,4 +325,19 @@ fn same_progress_is_fused_even_across_restart_but_next_battle_can_trigger() {
     disk.summary.completed_runs += 1;
     assert!(stage(&mut disk).is_ok());
     assert_eq!(disk.summary.enhance_triggers, 2);
+}
+
+#[test]
+fn a_batch_that_was_not_confirmed_leaves_no_receipt() {
+    let mut t = eligible();
+    stage(&mut t).unwrap();
+    let mut game = Fake {
+        stop_at: "not sent",
+        ..Default::default()
+    };
+    assert!(drive(&mut t, &mut game).is_err());
+    let disk = game.saved.clone().unwrap();
+    assert!(game.submissions.is_empty());
+    assert!(disk.pending_digest_batch.is_none() && !disk.summary.needs_verification);
+    assert_eq!(disk.summary.enhanced_batches, 0);
 }

@@ -6,6 +6,7 @@ use crate::touch::TouchTiming;
 use crate::screen::{ConfirmFailure, OcrFragment};
 
 mod network_retry;
+mod support_gone;
 mod support_unavailable;
 pub(super) use network_retry::NetworkRetryAction;
 

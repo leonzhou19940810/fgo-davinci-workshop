@@ -182,6 +182,18 @@ pub(crate) const SAFE_MODAL_REGISTRY: &[SafeModalRule] = &[
         min_button_conf: 0.90,
         forbid_other_actions: true,
     },
+    // Opens over the terminal on the first login of a day. It only lists what
+    // has already been put into the present box.
+    SafeModalRule {
+        id: "cn_login_bonus_close",
+        action: SafeModalAction::DismissSafeNotice,
+        title_or_body_any: &["连续登录奖励"],
+        button_label: "关闭",
+        button_area: STORY_INFO_MODAL_BUTTON_AREA,
+        min_text_conf: 0.85,
+        min_button_conf: 0.90,
+        forbid_other_actions: true,
+    },
     SafeModalRule {
         id: "cn_optional_calendar_reminder_cancel",
         action: SafeModalAction::DismissOptionalCancel,

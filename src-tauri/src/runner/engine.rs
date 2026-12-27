@@ -336,7 +336,10 @@ impl Runner {
                     .is_none()
                 {
                     observe_unknown(&mut unknown_count, &mut unknown_since, self.clock.now());
-                } else if matches!(*self.state.lock_or_recover(), RunnerState::Error { .. }) {
+                } else if matches!(
+                    *self.state.lock_or_recover(),
+                    RunnerState::Finished | RunnerState::Error { .. }
+                ) {
                     return Ok(None);
                 }
                 battle_step!(
@@ -521,7 +524,10 @@ impl Runner {
 
             if let Some(delay) = self.handle_battle_load_screen(screen, &mut network_retry)? {
                 if self.is_cancelled()
-                    || matches!(*self.state.lock_or_recover(), RunnerState::Error { .. })
+                    || matches!(
+                        *self.state.lock_or_recover(),
+                        RunnerState::Finished | RunnerState::Error { .. }
+                    )
                 {
                     return Ok(None);
                 }
@@ -763,6 +769,11 @@ impl Runner {
                     if self.battle.awaiting_attack_resolution() {
                         budget = budget.max(ATTACK_ANIMATION_ALLOWANCE);
                     }
+                    // A repeat or a raid goes from the support page straight into
+                    // the battle. It loads as long as one started from the team page.
+                    if self.support_selected {
+                        budget = budget.max(BATTLE_LOAD_ALLOWANCE);
+                    }
                     if unknown_count >= 2 {
                         let mut action = self.handle_network_retry(screen, &mut network_retry)?;
                         if action == NetworkRetryAction::NoMatch {
@@ -772,6 +783,18 @@ impl Runner {
                                 unknown_count,
                                 &mut support_dismissals,
                             )?;
+                        }
+                        if action == NetworkRetryAction::NoMatch
+                            && self.support_selected
+                            && !network_retry.cooling_down(self.clock.now())
+                        {
+                            action = self.handle_support_gone(
+                                screen,
+                                &mut network_retry.support_gone_probe_at,
+                            )?;
+                            if action == NetworkRetryAction::Tapped {
+                                return Ok(None);
+                            }
                         }
                         if action != NetworkRetryAction::NoMatch {
                             if action == NetworkRetryAction::Tapped {

@@ -63,6 +63,101 @@ fn read(cv: &mut SidecarClient, frame: &Path, area: [f64; 4]) -> Result<Vec<OcrF
         .fragments)
 }
 
+/// The map can need close to 20 seconds after a battle. Until then the screen
+/// shows no menu and no text, which navigation takes for an unknown page.
+const MAP_RELOAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// A refused start logs in again. On 2026-12-27 that took 50 seconds, with
+/// loading tips that carry text of their own.
+const RELOGIN_TIMEOUT: Duration = Duration::from_secs(150);
+
+#[derive(Default)]
+pub(super) struct MapReload {
+    relogin: bool,
+    readable: u8,
+    menu: u8,
+    looks: u8,
+}
+
+impl MapReload {
+    pub(super) fn new(relogin: bool) -> Self {
+        Self {
+            relogin,
+            ..Self::default()
+        }
+    }
+
+    /// Text without the menu may be a fading result, or a page that navigation
+    /// can leave by itself. Only a page that stays is handed over. After a new
+    /// login only the terminal counts, and a login bonus may still open on it.
+    pub(super) fn over(&mut self, menu: bool, readable: bool, waited: Duration) -> bool {
+        self.readable = if readable { self.readable + 1 } else { 0 };
+        self.menu = if menu { self.menu + 1 } else { 0 };
+        if self.relogin {
+            // The bonus can hide both the menu and the title. Look for it now
+            // and then, whatever else is readable.
+            self.looks += 1;
+            return self.menu >= 4 || self.looks >= 8 || waited >= RELOGIN_TIMEOUT;
+        }
+        menu || self.readable >= 3 || waited >= MAP_RELOAD_TIMEOUT
+    }
+}
+
+/// Closes only registered read-only notices, such as the login bonus of a new
+/// day. A timeout is left to navigation, which says what it sees.
+pub(in crate::commands::automation) fn wait_for_map_after_battle(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    relogin: bool,
+) -> Result<(), String> {
+    let start = Instant::now();
+    let mut reload = MapReload::new(relogin);
+    let mut closed = 0_u8;
+    loop {
+        cancel.check()?;
+        let mut look = || {
+            capture_frame(cv, device, frame, cancel)?;
+            if cv
+                .find_element_by_name(Some(frame), "Enhancement", "terminalMenu")?
+                .found
+            {
+                return Ok::<_, String>((true, true));
+            }
+            let text = |rows: Vec<OcrFragment>| {
+                rows.iter()
+                    .any(|r| r.ocr_confidence >= 0.85 && !r.text.trim().is_empty())
+            };
+            Ok((
+                false,
+                text(read(cv, frame, BUTTON_AREA)?)
+                    || text(read(cv, frame, [0.47, 0., 0.53, 0.12])?),
+            ))
+        };
+        // One dropped frame or reading says nothing about the page.
+        let (menu, readable) = look().unwrap_or((false, false));
+        if reload.over(menu, readable, start.elapsed()) {
+            cancel.check()?;
+            // Navigation repeats this check and reports a dialog it must not close.
+            let notice = (menu || readable || relogin)
+                && closed < 3
+                && input_size_for_frame(device, frame)
+                    .and_then(|size| {
+                        dismiss_safe_cn_modal_if_present(cv, frame, device, cancel, size)
+                    })
+                    .unwrap_or(false);
+            // A loading tip can stay readable for long. It is not the terminal.
+            let loading = relogin && !menu && start.elapsed() < RELOGIN_TIMEOUT;
+            if !notice && !loading {
+                return cancel.check();
+            }
+            closed += u8::from(notice);
+            reload = MapReload::new(relogin);
+        }
+        cancel.wait(Duration::from_millis(500));
+    }
+}
+
 const MAP_OCR_CONTEXT: &str = "章节地图 OCR: ";
 const MAP_RETRY_OVERLAY: &str = "复核地图时出现弹窗";
 const MAP_RETRY_MODAL_ERROR: &str = "未能确认地图无弹窗";

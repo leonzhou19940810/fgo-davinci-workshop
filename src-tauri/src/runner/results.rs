@@ -274,7 +274,7 @@ impl Runner {
                 self.fail_action(
                     "BattleMaintenance",
                     "返回编队核对候补",
-                    "原任务未绑定关卡，无法自动返回同关；请从关卡资料绑定后重新开始".into(),
+                    "这次没选关卡，不能返回编队换候补。请在「运行设置」选好关卡再开始".into(),
                 );
                 return Ok(());
             }

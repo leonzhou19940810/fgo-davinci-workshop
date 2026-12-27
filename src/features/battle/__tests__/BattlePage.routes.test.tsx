@@ -97,6 +97,30 @@ describe("explicit quest route binding", () => {
     expect(args).not.toHaveProperty("routeToken");
   });
 
+  it.each([[true, false, true], [true, true, false], [false, false, false]])(
+    "warns before a start that cannot change servants: rotation=%s bound=%s", async (enabled, bound, warns) => {
+      vi.mocked(invoke).mockImplementation(async cmd => cmd === "get_pending_bond_route" && bound ? route : null);
+      renderBattlePage({ ...PROJECT, bondRotation: { enabled, slots: [] } }, undefined, null, "CN");
+      await waitFor(() => expect(screen.getByRole("button", { name: bound ? "开始「剑之戴冠战」" : "开始任务" })).toBeEnabled());
+      expect(screen.queryAllByText(/没选关卡，有人满绊时不能自动换候补/)).toHaveLength(warns ? 1 : 0);
+    });
+
+  it("also warns when only a level 15 successor is set, but not while the route is unknown", async () => {
+    const autoDreamfire = { enabled: true, whitelistServantIds: [16], replacements: [37], maxPerServant: 1, maxPerTask: 1, minLanternsReserve: 0, minQpReserve: 0 };
+    let fail = true;
+    vi.mocked(invoke).mockImplementation(async cmd => {
+      if (cmd === "get_pending_bond_route" && fail) throw new Error("读取失败");
+      return null;
+    });
+    const user = userEvent.setup();
+    renderBattlePage({ ...PROJECT, autoDreamfire }, undefined, null, "CN");
+    await screen.findByText("关卡绑定读取失败");
+    expect(screen.queryByText(/没选关卡，有人满绊时/)).not.toBeInTheDocument();
+    fail = false;
+    await user.click(screen.getByRole("button", { name: "重新读取" }));
+    expect(await screen.findByText(/没选关卡，有人满绊时/)).toBeInTheDocument();
+  });
+
   it("missing route information leaves a normal unbound start available", async () => {
     const user = userEvent.setup();
     mockProjectCommands();

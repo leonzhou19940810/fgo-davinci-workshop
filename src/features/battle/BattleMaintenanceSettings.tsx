@@ -12,6 +12,12 @@ import { SectionHeading } from "../../components/common/SectionHeading";
 import type { AutoDreamfireSettings, Project } from "../../types/project";
 import type { BattleMaintenanceSettings as Settings } from "../../types/battleMaintenance";
 
+function CostNote({ cost, limit }: { cost?: number | null; limit?: number | null }) {
+  if (cost == null) return null;
+  const over = limit != null && cost > limit;
+  return <Text size="1" color={over ? "amber" : "gray"}> · Cost {cost}{over && "，比原从者高，放不下时会先卸下本位礼装"}</Text>;
+}
+
 export function BattleMaintenanceSettings({ project, disabled, onUpdate, onCommand, onSavingChange }: {
   project: Project;
   disabled: boolean;
@@ -177,27 +183,28 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onComma
                     </Flex></Text>)}
               </Flex>)}
           </> : <>
-          <Text size="1" color="gray">保留礼装，按顺序换入未达目标且未满绊的候补。推荐按每场基础羁绊 {settings.recommendationBaseBond} 点估算收益，一键推荐合并后最多保留 5 名合格候补。</Text>
+          <Text size="1" color="gray">先换同 Cost 的候补，再换更低的，同类按下面的顺序。都没有时先用全队剩余的 Cost，还不够就卸下本位礼装再换。只换未达目标且未满绊的。推荐按每场基础羁绊 {settings.recommendationBaseBond} 点估算收益，一键推荐合并后最多保留 5 名合格候补。</Text>
           {settings.rotationOptions.warning && <Text size="1" color="gray">{settings.rotationOptions.warning}</Text>}
           <TextField.Root aria-label="搜索轮换候补" placeholder="搜索候补从者" value={search} disabled={blocked} onChange={e => setSearch(e.target.value)} />
           {settings.rotationOptions.slots.map(slot => {
             const candidates = settings.rotation.slots.find(s => s.slotId === slot.slotId)?.candidates ?? [];
             return <Flex key={slot.slotId} direction="column" gap="2" py="2" style={{ borderBottom: "1px solid var(--gray-5)" }}>
               <Flex align="center" justify="between" gap="3" wrap="wrap">
-                <Text size="2" weight="medium">{String(slot.slotIndex + 1).padStart(2, "0")} · {slot.name}</Text>
+                <Text size="2" weight="medium">{String(slot.slotIndex + 1).padStart(2, "0")} · {slot.name}{slot.cost != null && ` · Cost ${slot.cost}`}</Text>
                 {slot.lockedReason ? <Text size="1" color="gray">{slot.lockedReason}</Text> : <Select.Root value="" disabled={blocked}
                   onValueChange={value => void changeCandidates(slot.slotId, { candidateIds: [Number(value)] })}>
                   <Select.Trigger placeholder="添加候补" aria-label={`为${slot.slotIndex + 1}号位添加候补`} />
                   <Select.Content position="popper">
                     {settings.rotationOptions.candidates.filter(c => !candidates.includes(c.servantId) && (!search || `${c.name} ${c.className} ${c.servantId}`.toLowerCase().includes(search.toLowerCase())))
-                      .map(c => <Select.Item key={c.servantId} value={String(c.servantId)}>{c.name} · {c.className}{c.bondLevel != null ? ` · 绊${c.bondLevel}` : ""}{c.owned === true ? " · 已持有" : ""}</Select.Item>)}
+                      .map(c => <Select.Item key={c.servantId} value={String(c.servantId)}>{c.name} · {c.className}{c.cost != null ? ` · Cost ${c.cost}` : ""}{c.bondLevel != null ? ` · 绊${c.bondLevel}` : ""}{c.owned === true ? " · 已持有" : ""}</Select.Item>)}
                   </Select.Content>
                 </Select.Root>}
               </Flex>
               {!slot.lockedReason && <Box><Button size="1" variant="soft" disabled={blocked}
                 onClick={() => void changeCandidates(slot.slotId, { strategy: "efficiency", limit: 5 })}>一键按收益推荐候补</Button></Box>}
               {candidates.map((id, index) => <Flex key={id} align="center" gap="2" wrap="wrap">
-                <Text size="2" style={{ flex: "1 1 140px" }}>{index + 1}. {settings.rotationOptions.candidates.find(c => c.servantId === id)?.name ?? `从者 ${id}`}</Text>
+                <Text size="2" style={{ flex: "1 1 140px" }}>{index + 1}. {settings.rotationOptions.candidates.find(c => c.servantId === id)?.name ?? `从者 ${id}`}
+                  <CostNote cost={settings.rotationOptions.candidates.find(c => c.servantId === id)?.cost} limit={slot.cost} /></Text>
                 <Button size="1" variant="ghost" aria-label={`上移${id}`} disabled={blocked || index === 0 || !!slot.lockedReason} onClick={() => void changeCandidates(slot.slotId, { edit: { moveUp: id } })}><ArrowUpIcon /></Button>
                 <Button size="1" variant="ghost" aria-label={`下移${id}`} disabled={blocked || index === candidates.length - 1 || !!slot.lockedReason} onClick={() => void changeCandidates(slot.slotId, { edit: { moveDown: id } })}><ArrowDownIcon /></Button>
                 <Button size="1" variant="ghost" color="gray" aria-label={`移除候补${id}`} disabled={blocked} onClick={() => void changeCandidates(slot.slotId, { edit: { remove: id } })}><Cross2Icon /></Button>
@@ -244,7 +251,7 @@ export function BattleMaintenanceSettings({ project, disabled, onUpdate, onComma
             <Select.Content position="popper">
               {settings.rotationOptions.candidates.filter(c => c.servantId > 1 && !replacements.includes(c.servantId)
                 && !owned.some(slot => slot.servantId === c.servantId)).map(c =>
-                  <Select.Item key={c.servantId} value={String(c.servantId)}>{c.name} · {c.className}{c.bondLevel != null ? ` · 绊${c.bondLevel}` : ""}</Select.Item>)}
+                  <Select.Item key={c.servantId} value={String(c.servantId)}>{c.name} · {c.className}{c.cost != null ? ` · Cost ${c.cost}` : ""}{c.bondLevel != null ? ` · 绊${c.bondLevel}` : ""}</Select.Item>)}
             </Select.Content>
           </Select.Root>
           {replacements.map((id, index) => <Flex key={id} align="center" gap="2">

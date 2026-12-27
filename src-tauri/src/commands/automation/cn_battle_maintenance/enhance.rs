@@ -1,17 +1,12 @@
 //! CN inventory relief is a separate transaction after releasing the Battle
 //! lease. Only a desktop run with a verified return route may request it.
 use super::*;
+pub(super) use crate::commands::automation::cn_feed::PendingBatch;
+use crate::commands::automation::cn_feed::{
+    feed_batch, next_target, out_of_stock, Fed, FeedDevice, FeedGame, Submitted,
+};
 use crate::models::{EmberTarget, InventoryEnhanceSettings};
 use std::sync::atomic::AtomicBool;
-use tauri::async_runtime::block_on;
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct PendingBatch {
-    index: usize,
-    batch: EmberBatch,
-    held: u64,
-}
 
 fn authorization(task: &MaintenanceTask) -> Result<&InventoryEnhanceSettings, String> {
     let c = &task.config;
@@ -121,24 +116,21 @@ pub(super) fn stage_and_save(
     result
 }
 
-trait Game {
-    fn check(&self, task: &MaintenanceTask) -> Result<(), String>;
-    fn restore(&mut self, target: &EmberTarget) -> Result<(), String>;
-    fn prepare(
-        &mut self,
-        target: &EmberTarget,
-        preserve: bool,
-    ) -> Result<Option<EmberBatch>, String>;
-    fn balance(&mut self, batch: &EmberBatch, reserve: u64) -> Result<u64, String>;
+trait Game: FeedGame<Task = MaintenanceTask> {
     fn persist(&mut self, task: &MaintenanceTask) -> Result<(), String>;
-    fn submit(&mut self, intent: &PendingBatch) -> Result<(), String>;
-    fn readback(&mut self, previous: &EmberTarget) -> Result<EmberTarget, String>;
     fn renew(
         &mut self,
         index: usize,
         previous: &EmberTarget,
         next: &EmberTarget,
     ) -> Result<(), String>;
+}
+
+/// Back to the state before the receipt of a batch that was not sent.
+fn withdraw(task: &mut MaintenanceTask) {
+    task.pending_digest_batch = None;
+    task.summary.needs_verification = false;
+    task.summary.phase = MaintenancePhase::EnhancePending;
 }
 
 fn drive(task: &mut MaintenanceTask, game: &mut impl Game) -> Result<(), String> {
@@ -151,57 +143,36 @@ fn drive(task: &mut MaintenanceTask, game: &mut impl Game) -> Result<(), String>
         return Err("没有本轮的满仓强化请求，不会重复提交".into());
     }
     let mut selected = None;
+    // Filled in by the game after the last batch.
+    let mut ready = None;
     for batch_no in 0..policy.max_batches {
         game.check(task)?;
-        let (index, target) = authorization(task)?
-            .targets
-            .iter()
-            .enumerate()
-            .find(|(_, t)| t.current < t.cap)
-            .map(|(i, t)| (i, t.clone()))
+        let (index, target) = next_target(authorization(task)?, u32::MAX)
             .ok_or("所有目标均已到达当前等级上限，请更新满仓强化队列")?;
-        if selected != Some(index) {
-            game.restore(&target)?;
-            selected = Some(index);
-        }
-        game.check(task)?;
-        let Some(batch) = game.prepare(&target, policy.preserve_five_star)? else {
+        let fed = feed_batch(
+            game,
+            task,
+            (index, &target),
+            target.cap,
+            &policy,
+            selected != Some(index),
+            &mut ready,
+            |game, task, intent| {
+                task.summary.phase = MaintenancePhase::Paused;
+                task.summary.message =
+                    format!("{} 的强化结果待核对，不会自动重复提交", intent.batch.servant);
+                task.summary.needs_verification = true;
+                task.pending_digest_batch = Some(intent.clone());
+                game.persist(task)
+            },
+        )?;
+        selected = Some(index);
+        let Some(Fed { next, cards, qp }) = fed else {
             if batch_no == 0 {
-                return Err(if policy.preserve_five_star {
-                    "没有可用的四星种火，已保留五星种火"
-                } else {
-                    "没有可用的四星或五星种火，请手动清理从者背包"
-                }
-                .into());
+                return Err(out_of_stock(policy.preserve_five_star).into());
             }
             break;
         };
-        if !target.matches_batch(&batch)
-            || batch.goal != target.cap
-            || !(1..=20).contains(&batch.stars.len())
-            || batch.experience == 0
-            || !batch
-                .stars
-                .iter()
-                .all(|&n| n == 4 || (!policy.preserve_five_star && n == 5))
-            || batch.stars.iter().any(|&n| n != batch.stars[0])
-        {
-            return Err("从者、素材星级或数量与授权不符，未提交强化".into());
-        }
-        let held = game.balance(&batch, policy.min_qp_reserve)?;
-        check_balance(held, batch.qp, policy.min_qp_reserve)?;
-        game.check(task)?;
-        let intent = PendingBatch { index, batch, held };
-        task.summary.phase = MaintenancePhase::Paused;
-        task.summary.message = format!("{} 的强化结果待核对，不会自动重复提交", target.servant);
-        task.summary.needs_verification = true;
-        task.pending_digest_batch = Some(intent.clone());
-        game.persist(task)?;
-        game.check(task)?;
-        game.submit(&intent)?;
-        game.check(task)?;
-        let next = cn_ember_workflow::verified_readback(&target, game.readback(&target)?)?;
-        game.check(task)?;
         let mut updated = task.clone();
         let local = updated
             .project
@@ -216,8 +187,8 @@ fn drive(task: &mut MaintenanceTask, game: &mut impl Game) -> Result<(), String>
         summary.enhanced_batches = summary.enhanced_batches.saturating_add(1);
         summary.enhanced_cards = summary
             .enhanced_cards
-            .saturating_add(intent.batch.stars.len() as u64);
-        summary.enhanced_qp = summary.enhanced_qp.saturating_add(intent.batch.qp);
+            .saturating_add(cards);
+        summary.enhanced_qp = summary.enhanced_qp.saturating_add(qp);
         summary.phase = MaintenancePhase::EnhancePending;
         summary.message = format!(
             "已强化 {} 至 Lv.{}，本轮已核对 {} 批",
@@ -245,15 +216,15 @@ fn drive(task: &mut MaintenanceTask, game: &mut impl Game) -> Result<(), String>
 struct Native<'a> {
     app: &'a crate::ProfileApp,
     run: &'a Arc<BattleRunHandle>,
-    stop: Arc<AtomicBool>,
-    serial: String,
+    device: FeedDevice,
     project_id: String,
 }
-impl Game for Native<'_> {
+impl FeedGame for Native<'_> {
+    type Task = MaintenanceTask;
     fn check(&self, task: &MaintenanceTask) -> Result<(), String> {
         runtime::check_run(self.app, self.run)?;
-        if self.stop.load(Ordering::Acquire)
-            || selected_serial(self.app)? != self.serial
+        if self.device.stop.load(Ordering::Acquire)
+            || selected_serial(self.app)? != self.device.serial
             || self.run.team_verification.lock_or_recover().run_id() != task.run_id
             || *self.app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn
         {
@@ -269,39 +240,37 @@ impl Game for Native<'_> {
         Ok(())
     }
     fn restore(&mut self, target: &EmberTarget) -> Result<(), String> {
-        let level = block_on(restore_cn_ember_target(
-            self.app.clone(),
-            target.clone(),
-            self.stop.clone(),
-        ))?;
-        if level.current != target.current
-            || level.cap != target.cap
-            || level.remaining != Some(target.remaining)
-        {
-            return Err("强化目标等级或经验已变化，请重新记录".into());
-        }
-        Ok(())
+        self.device.restore(target)
     }
-    fn prepare(&mut self, t: &EmberTarget, preserve: bool) -> Result<Option<EmberBatch>, String> {
-        block_on(prepare_inventory_batch(
-            self.app.clone(),
-            t.cap,
-            InventorySelection {
-                serial: self.serial.clone(),
-                preserve_five_star: preserve,
-                cancelled: self.stop.clone(),
-            },
-        ))
+    fn prepare(
+        &mut self,
+        _: &EmberTarget,
+        goal: u32,
+        preserve: bool,
+    ) -> Result<Option<EmberBatch>, String> {
+        self.device.prepare(goal, preserve)
     }
     fn balance(&mut self, batch: &EmberBatch, reserve: u64) -> Result<u64, String> {
-        block_on(verify_inventory_balance(
-            self.app.clone(),
-            batch.clone(),
-            self.serial.clone(),
-            reserve,
-            self.stop.clone(),
-        ))
+        self.device.balance(batch, reserve)
     }
+    fn withdraw(&mut self, task: &mut MaintenanceTask) -> Result<(), String> {
+        withdraw(task);
+        self.persist(task)
+    }
+    fn submit(&mut self, intent: &PendingBatch) -> Result<Submitted, String> {
+        self.device.submit(intent)
+    }
+    fn readback(
+        &mut self,
+        previous: &EmberTarget,
+        goal: u32,
+        payment: Payment,
+        sent: &EmberBatch,
+    ) -> Result<EmberReadback, String> {
+        self.device.readback(previous, goal, payment, sent)
+    }
+}
+impl Game for Native<'_> {
     fn persist(&mut self, task: &MaintenanceTask) -> Result<(), String> {
         save(self.app, task)?;
         emit_automation_status(
@@ -311,23 +280,6 @@ impl Game for Native<'_> {
             &task.summary.message,
         );
         Ok(())
-    }
-    fn submit(&mut self, intent: &PendingBatch) -> Result<(), String> {
-        block_on(apply_verified_batch(
-            self.app.clone(),
-            intent.batch.clone(),
-            self.stop.clone(),
-            Some((self.serial.clone(), intent.held)),
-        ))?;
-        Ok(())
-    }
-    fn readback(&mut self, t: &EmberTarget) -> Result<EmberTarget, String> {
-        block_on(read_cn_ember_after_batch(
-            self.app.clone(),
-            t.clone(),
-            t.cap,
-            self.stop.clone(),
-        ))
     }
     fn renew(&mut self, index: usize, old: &EmberTarget, next: &EmberTarget) -> Result<(), String> {
         crate::commands::projects::renew_inventory_target(
@@ -349,8 +301,13 @@ pub(super) fn execute(
         let mut game = Native {
             app,
             run,
-            stop,
-            serial: task.serial.clone(),
+            device: FeedDevice {
+                app: app.clone(),
+                serial: task.serial.clone(),
+                stop: stop.clone(),
+                commit_stop: stop,
+                hold: None,
+            },
             project_id: task.project.id.clone(),
         };
         drive(task, &mut game)

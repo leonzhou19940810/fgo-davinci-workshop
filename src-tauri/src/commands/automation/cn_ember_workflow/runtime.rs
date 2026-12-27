@@ -76,7 +76,9 @@ impl Continuation for DeviceContinuation {
         prepare_cn_ember_batch_limited(self.app.clone(), goal, max_cards).await
     }
     async fn readback(&mut self, target: EmberTarget, goal: u32) -> Result<EmberTarget, String> {
-        read_cn_ember_after_batch(self.app.clone(), target, goal, self.stop()).await
+        read_cn_ember_after_batch(self.app.clone(), target, goal, None, self.stop())
+            .await
+            .map(|read| read.target)
     }
     async fn refill(&mut self, workflow: EmberWorkflow) -> Result<FarmOutcome, String> {
         self.snapshot()?;

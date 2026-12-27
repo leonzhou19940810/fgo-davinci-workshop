@@ -1,4 +1,6 @@
 use super::*;
+use crate::commands::automation::cn_bond_rotation::{by_cost, SeatCost};
+use crate::commands::catalog::autofill::cn_servant_cost;
 use crate::{
     bond_team_autofill::{
         bond_tables as tables,
@@ -413,7 +415,20 @@ pub(crate) async fn apply_suggested_bond_rotation_candidates(
                     &bonuses.unwrap_or_default(),
                     target_bond_level,
                 )?;
-                Ok(rows.into_iter().map(|r| r.collection_no).collect())
+                let ids = rows.into_iter().map(|r| r.collection_no).collect();
+                let old = project
+                    .slots
+                    .iter()
+                    .find(|s| s.id == slot_id)
+                    .and_then(|s| s.servant_id);
+                Ok(match old {
+                    // Dearer ones stay last. The cost limit may leave room.
+                    Some(old) => {
+                        let (fits, over) = by_cost(SeatCost::of(old), ids, cn_servant_cost);
+                        [fits, over].concat()
+                    }
+                    None => ids,
+                })
             },
         )
     })

@@ -52,51 +52,6 @@ impl Pixels {
         let start = (y * self.width + x) * self.channels;
         &self.data[start..start + 3]
     }
-    fn signature(&self) -> PageSignature {
-        let mut values = Vec::with_capacity(70 * 38 * 3);
-        for row in 0..38 {
-            for col in 0..70 {
-                let x = ((50. + col as f64 * 10.) / 960. * self.width as f64) as usize;
-                let y = ((140. + row as f64 * 10.) / 540. * self.height as f64) as usize;
-                values.extend_from_slice(self.rgb(x, y));
-            }
-        }
-        let mut scroll = Vec::new();
-        for row in 145..535 {
-            let white = (755..764)
-                .filter(|col| {
-                    let x = (*col as f64 / 960. * self.width as f64) as usize;
-                    let y = (row as f64 / 540. * self.height as f64) as usize;
-                    self.rgb(x, y).iter().all(|v| *v > 217)
-                })
-                .count();
-            if white >= 6 {
-                scroll.push(row);
-            }
-        }
-        PageSignature {
-            pixels: values,
-            scroll: scroll.first().zip(scroll.last()).map(|(a, b)| (*a, *b)),
-        }
-    }
-}
-#[derive(Default)]
-pub(crate) struct PageSignature {
-    pixels: Vec<u8>,
-    scroll: Option<(usize, usize)>,
-}
-pub(crate) fn same_list_page(first: &PageSignature, second: &PageSignature) -> bool {
-    first.scroll == second.scroll && same_page(&first.pixels, &second.pixels)
-}
-fn same_page(first: &[u8], second: &[u8]) -> bool {
-    !first.is_empty()
-        && first.len() == second.len()
-        && first
-            .iter()
-            .zip(second)
-            .map(|(a, b)| a.abs_diff(*b) as usize)
-            .sum::<usize>()
-            <= first.len() * 3
 }
 fn crop_thumbnail(frame: &Path, point: Point) -> Result<Vec<u8>, String> {
     let image = Pixels::read(frame)?;
@@ -135,34 +90,78 @@ fn crop_thumbnail(frame: &Path, point: Point) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
+/// Counts the cards that look like the recorded one while the list is turned.
 #[derive(Default)]
-pub(crate) struct CandidateTrack {
-    pub(crate) count: usize,
+struct ListAudit {
+    count: usize,
     last: Option<Point>,
 }
-impl CandidateTrack {
-    pub(crate) fn observe(&mut self, hits: &[Point]) -> Result<(), String> {
+impl ListAudit {
+    /// `shift` is how far the page has moved up since the last one, on 540 lines.
+    fn observe(&mut self, hits: &[Point], shift: usize) -> Result<(), String> {
         if hits.len() > 1 {
             return Err("存在多个相同卡片候选，请核对目标从者后重试".into());
         }
-        if let Some(point) = hits.first().copied() {
-            // A downward scan moves one card upward through successive frames.
-            // A newly entering card starts lower or in a different column.
-            if self
-                .last
-                .is_none_or(|last| (point.x - last.x).abs() > 0.06 || point.y > last.y + 0.012)
-            {
+        let hit = hits.first().copied();
+        if let Some(point) = hit {
+            let same = self.last.is_some_and(|last| {
+                let expected = last.y - shift as f64 / 540.;
+                (point.x - last.x).abs() < 0.06 && (point.y - expected).abs() < 0.03
+            });
+            if !same {
                 self.count += 1;
             }
             if self.count > 1 {
                 return Err("列表中存在多个相同卡片候选，无法自动确定原来的从者".into());
             }
-            self.last = Some(point);
-        } else {
-            self.last = None;
         }
+        self.last = hit;
         Ok(())
     }
+}
+
+const CARD: (f64, f64) = (128. / 960., 136. / 540.);
+/// No two cards are closer than this, in any card size.
+const APART: (f64, f64) = (60. / 960., 60. / 540.);
+
+/// Up to two places where `find` sees the card. The picture is higher than the
+/// row pitch of smaller cards, so only its middle is kept free of a second hit.
+fn separate_hits(
+    area: crate::screen::NormRect,
+    mut find: impl FnMut(crate::screen::NormRect) -> Result<Option<Point>, String>,
+) -> Result<Vec<Point>, String> {
+    let ((w, h), (dx, dy)) = (CARD, APART);
+    let mut regions = vec![area];
+    let mut hits: Vec<Point> = Vec::new();
+    while let Some(r) = regions.pop() {
+        if r.w + 1e-6 < w || r.h + 1e-6 < h {
+            continue;
+        }
+        let Some(hit) = find(r)? else {
+            continue;
+        };
+        hits.push(hit);
+        if hits.len() > 1 {
+            break;
+        }
+        let (right, bottom) = (r.x + r.w, r.y + r.h);
+        let mut add = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            let (x0, y0) = (x0.max(r.x), y0.max(r.y));
+            regions.push(crate::screen::NormRect {
+                x: x0,
+                y: y0,
+                w: x1.min(right) - x0,
+                h: y1.min(bottom) - y0,
+            });
+        };
+        let (left_of, right_of) = (hit.x - dx + w / 2., hit.x + dx - w / 2.);
+        add(r.x, r.y, left_of, bottom);
+        add(right_of, r.y, right, bottom);
+        let (from, to) = (hit.x - dx - w / 2., hit.x + dx + w / 2.);
+        add(from, r.y, to, hit.y - dy + h / 2.);
+        add(from, hit.y + dy - h / 2., to, bottom);
+    }
+    Ok(hits)
 }
 
 fn candidates(
@@ -171,65 +170,18 @@ fn candidates(
     template: &Path,
     size: (u32, u32),
 ) -> Result<Vec<Point>, String> {
-    let (tw, th) = (128. / 960., 136. / 540.);
-    let mut regions = vec![rect(49, 132, 746, 530)];
-    let mut hits = Vec::new();
-    while let Some(region) = regions.pop() {
-        if region.w + 1e-6 < tw || region.h + 1e-6 < th {
-            continue;
-        }
-        let Some(hit) = cv.find_masked_region(
-            frame,
-            template,
-            region,
-            (
-                (tw * size.0 as f64).round() as u32,
-                (th * size.1 as f64).round() as u32,
-            ),
-            0.95,
-        )?
-        else {
-            continue;
-        };
-        hits.push(Point::new(hit.x, hit.y));
-        if hits.len() > 1 {
-            break;
-        }
-        let left = hit.x - tw / 2.;
-        let right = hit.x + tw / 2.;
-        let top = hit.y - th / 2.;
-        let bottom = hit.y + th / 2.;
-        regions.extend([
-            crate::screen::NormRect {
-                x: region.x,
-                y: region.y,
-                w: left - region.x,
-                h: region.h,
-            },
-            crate::screen::NormRect {
-                x: right,
-                y: region.y,
-                w: region.x + region.w - right,
-                h: region.h,
-            },
-            crate::screen::NormRect {
-                x: left,
-                y: region.y,
-                w: tw,
-                h: top - region.y,
-            },
-            crate::screen::NormRect {
-                x: left,
-                y: bottom,
-                w: tw,
-                h: region.y + region.h - bottom,
-            },
-        ]);
-    }
-    Ok(hits)
+    let pixels = (
+        (CARD.0 * size.0 as f64).round() as u32,
+        (CARD.1 * size.1 as f64).round() as u32,
+    );
+    separate_hits(rect(49, 132, 746, 530), |region| {
+        Ok(cv
+            .find_masked_region(frame, template, region, pixels, 0.95)?
+            .map(|hit| Point::new(hit.x, hit.y)))
+    })
 }
 
-fn label(cv: &mut SidecarClient, frame: &Path, text: &str) -> Result<Option<Point>, String> {
+pub(super) fn label(cv: &mut SidecarClient, frame: &Path, text: &str) -> Result<Option<Point>, String> {
     let rows = cv.ocr_region(Some(frame), rect(49, 132, 745, 530))?;
     let mut hits = rows
         .fragments
@@ -245,6 +197,11 @@ fn label(cv: &mut SidecarClient, frame: &Path, text: &str) -> Result<Option<Poin
         f.region.x + f.region.w / 2.,
         f.region.y + f.region.h / 2.,
     )))
+}
+
+/// Whether a label printed on a card belongs to the card with this centre.
+fn on_card(mark: Point, card: Point) -> bool {
+    (mark.x - card.x).abs() < 0.04 && (0. ..0.13).contains(&(mark.y - card.y))
 }
 
 struct TargetReading {
@@ -319,11 +276,12 @@ fn settled_reading(
 }
 
 /// Portraits are matched and recorded on large cards. Reports whether the size changed.
-fn show_large_cards(
+pub(super) fn show_large_cards(
     cv: &mut SidecarClient,
     frame: &Path,
     device: &adb::Adb,
     cancel: &OperationCancellation,
+    page: &str,
 ) -> Result<bool, String> {
     use crate::commands::automation::cn_nav;
     let mut changed = false;
@@ -332,14 +290,10 @@ fn show_large_cards(
         |cv| {
             cn_nav::capture_fresh_frame(cv, device, frame, cancel)?;
             if !cv
-                .find_element_by_name(
-                    Some(frame),
-                    "ServantEnhancement",
-                    "variants.servantSelect.detect",
-                )?
+                .find_element_by_name(Some(frame), "ServantEnhancement", page)?
                 .found
             {
-                return Err("从者列表已变化，请重新选择。".into());
+                return Err("列表已变化，请重新选择。".into());
             }
             card_size_tiles(frame)
         },
@@ -354,7 +308,7 @@ fn show_large_cards(
     )?;
     // Faces on smaller cards can fall short of the match threshold.
     if matches!(card_size_tiles(frame)?, Some(3 | 4)) {
-        return Err("未能切换到大图，请在游戏的从者列表点左下角按钮切到最大卡片后重试。".into());
+        return Err("未能切换到大图，请在游戏的列表页点左下角按钮切到最大卡片后重试。".into());
     }
     Ok(changed)
 }
@@ -375,17 +329,19 @@ fn capture_target(
     let mut m = Menu::new(cv, frame, device, cancel)?;
     m.tap_element("emptyMaterial")?;
     m.wait("materialGrid", 6)?;
-    let servant = m.servant_name()?;
+    let servant = m.settled(|m| m.servant_name())?;
     m.follow("closeTargetList", "variants.main.detect")?;
     m.follow("targetSelected", "variants.servantSelect.detect")?;
-    if show_large_cards(cv, frame, device, cancel)? {
+    if show_large_cards(cv, frame, device, cancel, "variants.servantSelect.detect")? {
         // Changing the size scrolls the list. Opening it again shows the selected card.
         let mut m = Menu::new(cv, frame, device, cancel)?;
         m.follow("closeTargetList", "variants.main.detect")?;
         m.follow("targetSelected", "variants.servantSelect.detect")?;
     }
-    let selected =
-        label(cv, frame, "卸除")?.ok_or("未识别所选从者标记，请在列表显示所选从者后重试")?;
+    let selected = Menu::new(cv, frame, device, cancel)?.settled(|m| {
+        m.labelled("卸除")?
+            .ok_or_else(|| "未识别所选从者标记，请在列表显示所选从者后重试".into())
+    })?;
     let thumbnail = crop_thumbnail(frame, selected)?;
     let mut m = Menu::new(cv, frame, device, cancel)?;
     m.follow("closeTargetList", "variants.main.detect")?;
@@ -418,15 +374,12 @@ pub(super) async fn capture_linked(
     .await
 }
 
-/// A copy that comes into full view must meet the first one still in view, or
-/// `CandidateTrack` would take both for one card. Smaller cards stand closer than the
-/// recorded picture is high, so one of two neighbours stays hidden for longer.
-fn swipe_reach(tiles: Option<usize>) -> f64 {
-    if tiles == Some(2) {
-        0.23
-    } else {
-        0.14
-    }
+fn matches_record(now: &TargetReading, target: &EmberTarget) -> bool {
+    same_portrait(&now.portrait, &target.portrait)
+        && (now.level.current, now.level.cap, now.level.remaining)
+            == (target.current, target.cap, Some(target.remaining))
+        && Some(now.hp) == target.hp
+        && Some(now.attack) == target.attack
 }
 
 /// Looks through the list in its present card size. None if the card is not there.
@@ -438,89 +391,96 @@ fn select_recorded(
     target: &EmberTarget,
     template: &Path,
 ) -> Result<Option<SelectedServantLevel>, String> {
-    let bytes = std::fs::read(frame).map_err(|e| e.to_string())?;
-    let size = png::Decoder::new(bytes.as_slice())
-        .read_info()
-        .map_err(|e| e.to_string())?
-        .info()
-        .size();
-    let input = input_size_for_taps(device.screen_size(), size);
-    // Reach the top first. Then audit every visible candidate before selecting.
-    let mut previous = PageSignature::default();
-    let mut phase = 0;
-    let mut track = CandidateTrack::default();
-    for _ in 0..1600 {
-        crate::commands::automation::cn_nav::capture_frame(cv, device, frame, cancel)?;
+    let page = |cv: &mut SidecarClient| {
+        // Past either end the list springs back. Until 2026-12-27 such a page was
+        // compared too early, so the top never seemed to be reached.
+        let page = scan::settled_page(
+            || {
+                crate::commands::automation::cn_nav::capture_fresh_frame(cv, device, frame, cancel)?;
+                list_page_signature(frame)
+            },
+            || cancel.wait(Duration::from_millis(90)),
+        )?;
         if Menu::new(cv, frame, device, cancel)?
             .find("variants.servantSelect.detect")?
             .is_none()
         {
             return Err("从者列表已变化".into());
         }
-        let state = Pixels::read(frame)?.signature();
-        let stopped = same_list_page(&state, &previous);
-        if stopped {
-            if phase == 0 {
-                phase = 1;
-                previous = PageSignature::default();
-                continue;
-            }
-            if phase == 1 {
-                if track.count == 0 {
-                    break;
-                }
-                phase = 2;
-                previous = PageSignature::default();
-                continue;
-            }
+        Ok::<_, String>(page)
+    };
+    let bytes = std::fs::read(frame).map_err(|e| e.to_string())?;
+    let size = png::Decoder::new(bytes.as_slice())
+        .read_info()
+        .map_err(|e| e.to_string())?
+        .info()
+        .size();
+    let stuck = |_| "从者列表未能翻页，请重试。".to_owned();
+
+    // Two copies fed alike have equal numbers throughout, so nothing on the
+    // enhancement page tells them apart. Only one such card may be in the list.
+    let mut list = scan::BondScan::default();
+    let mut audit = ListAudit::default();
+    let mut complete = false;
+    let mut selected = false;
+    for _ in 0..400 {
+        let now = page(cv)?;
+        let shift = list.previous.as_ref().map_or(0, |p| p.shift_to(&now));
+        let down = list.going_down;
+        if list.arrive(now).map_err(stuck)? {
+            complete = true;
             break;
         }
-        let hits = if phase == 0 {
-            vec![]
-        } else {
-            candidates(cv, frame, template, size)?
-        };
-        if phase == 1 {
-            track.observe(&hits)?;
-        }
-        if phase == 2 {
-            if hits.len() > 1 {
-                return Err("目标候选已变化，请重新核对".into());
-            }
+        if list.going_down {
+            let hits = candidates(cv, frame, template, size)?;
+            audit.observe(&hits, if down { shift } else { 0 })?;
             if let Some(point) = hits.first() {
-                Menu::new(cv, frame, device, cancel)?.tap(*point)?;
-                let mut m = Menu::new(cv, frame, device, cancel)?;
-                m.wait("variants.main.detect", 6)?;
-                m.clear_autofill(|| false)?;
-                let now = settled_target(cv, frame, device, cancel)?;
-                let level = now.level;
-                if !same_portrait(&now.portrait, &target.portrait)
-                    || (level.current, level.cap, level.remaining)
-                        != (target.current, target.cap, Some(target.remaining))
-                    || Some(now.hp) != target.hp
-                    || Some(now.attack) != target.attack
-                {
-                    return Err(
-                        "候选从者的卡面、等级、经验、生命或攻击与原对象不符，请核对".into()
-                    );
-                }
-                return Ok(Some(level));
+                selected |= label(cv, frame, "卸除")?.is_some_and(|mark| on_card(mark, *point));
             }
         }
-        previous = state;
-        let reach = swipe_reach(card_size_tiles(frame)?);
-        let top = Point::new(0.45, 0.5 - reach / 2.).to_physical(input.0, input.1);
-        let bottom = Point::new(0.45, 0.5 + reach / 2.).to_physical(input.0, input.1);
-        let (from, to) = if phase == 1 {
-            (bottom, top)
-        } else {
-            (top, bottom)
-        };
-        cancel.check()?;
-        crate::touch::swipe_settled_with_cv(device, cv, input, from, to, 450, 240)?;
-        cancel.wait(Duration::from_millis(450));
+        scan::swipe_page(cv, frame, device, cancel, list.going_down)?;
     }
-    Ok(None)
+    if !complete {
+        return Err("从者列表过长，未能核对完".into());
+    }
+    if audit.count == 0 {
+        return Ok(None);
+    }
+    let accept = |cv: &mut SidecarClient| {
+        let mut m = Menu::new(cv, frame, device, cancel)?;
+        m.wait("variants.main.detect", 6)?;
+        m.clear_autofill(|| false)?;
+        let now = settled_target(cv, frame, device, cancel)?;
+        if !matches_record(&now, target) {
+            return Err("候选从者的卡面、等级、经验、生命或攻击与原对象不符，请核对".into());
+        }
+        Ok::<_, String>(Some(now.level))
+    };
+    if selected {
+        // It is the servant already on the page. Tapping it would take it out.
+        Menu::new(cv, frame, device, cancel)?.follow("closeTargetList", "variants.main.detect")?;
+        return accept(cv);
+    }
+
+    // Back up from the end to the one card that was counted.
+    let mut list = scan::BondScan::default();
+    for _ in 0..400 {
+        let now = page(cv)?;
+        let ended = list.arrive(now).map_err(stuck)?;
+        let hits = candidates(cv, frame, template, size)?;
+        if hits.len() > 1 {
+            return Err("存在多个相同卡片候选，请核对目标从者后重试".into());
+        }
+        if let Some(point) = hits.first() {
+            Menu::new(cv, frame, device, cancel)?.tap(*point)?;
+            return accept(cv);
+        }
+        if ended {
+            return Ok(None);
+        }
+        scan::swipe_page(cv, frame, device, cancel, list.going_down)?;
+    }
+    Err("从者列表过长，未能核对完".into())
 }
 
 pub(crate) async fn restore_cn_ember_target(
@@ -546,10 +506,8 @@ pub(crate) async fn restore_cn_ember_target(
         }
         let mut m = Menu::new(cv, frame, device, cancel)?;
         if m.find("targetSelected")?.is_some() {
-            if cv.find_ember_materials(frame, "tray")?.empty != Some(20) {
-                return Err("强化栏已有素材，请先核对当前选择".into());
-            }
-            Menu::new(cv, frame, device, cancel)?.tap_element("targetSelected")?;
+            m.clear_own_autofill()?;
+            m.tap_element("targetSelected")?;
         } else if m.find("variants.servantSelect.detect")?.is_none() {
             m.tap(Point::new(0.15, 0.53))?;
         }
@@ -581,41 +539,78 @@ pub(crate) async fn restore_cn_ember_target(
 mod tests {
     use super::*;
     #[test]
-    fn identical_card_on_a_later_page_is_ambiguous() {
-        let mut tracker = CandidateTrack::default();
-        tracker.observe(&[Point::new(0.3, 0.7)]).unwrap();
-        tracker.observe(&[Point::new(0.3, 0.55)]).unwrap();
-        tracker.observe(&[Point::new(0.3, 0.4)]).unwrap();
-        assert_eq!(tracker.count, 1);
-        assert!(tracker.observe(&[Point::new(0.3, 0.7)]).is_err());
-        assert!(CandidateTrack::default()
-            .observe(&[Point::new(0.3, 0.4), Point::new(0.45, 0.4)])
-            .is_err());
-        let mut across_gap = CandidateTrack::default();
-        across_gap.observe(&[Point::new(0.3, 0.6)]).unwrap();
-        across_gap.observe(&[]).unwrap();
-        assert!(across_gap.observe(&[Point::new(0.3, 0.6)]).is_err());
+    fn a_card_is_counted_once_while_the_list_turns_and_a_copy_is_noticed() {
+        // Rows of large cards are 151 lines apart, pages move by 227.
+        let page = |tops: &[f64], step: f64| -> Vec<Point> {
+            tops.iter()
+                .map(|top| top - step * 227.)
+                .filter(|top| (132. ..=394.).contains(top))
+                .map(|top| Point::new(0.3, (top + 68.) / 540.))
+                .collect()
+        };
+        for row in 0..12 {
+            let top = 140. + f64::from(row) * 151.;
+            let mut audit = ListAudit::default();
+            for step in 0..9 {
+                let shift = if step == 0 { 0 } else { 227 };
+                audit.observe(&page(&[top], f64::from(step)), shift).unwrap();
+            }
+            assert_eq!(audit.count, 1, "row {row}");
+            for other in 0..12 {
+                if other == row {
+                    continue;
+                }
+                let twin = 140. + f64::from(other) * 151.;
+                let mut audit = ListAudit::default();
+                let noticed = (0..9).any(|step| {
+                    let shift = if step == 0 { 0 } else { 227 };
+                    audit
+                        .observe(&page(&[top.min(twin), top.max(twin)], f64::from(step)), shift)
+                        .is_err()
+                });
+                assert!(noticed, "{row} and {other}");
+            }
+        }
+        // A copy in another column, and a page that did not move at all.
+        let mut audit = ListAudit::default();
+        audit.observe(&[Point::new(0.3, 0.7)], 0).unwrap();
+        audit.observe(&[Point::new(0.3, 0.7)], 0).unwrap();
+        assert!(audit.observe(&[Point::new(0.45, 0.28)], 227).is_err());
     }
+
     #[test]
     fn two_equal_neighbours_are_noticed_in_every_card_size() {
-        // Row pitch in pixels of a 540 pixel screen, and the button's tiles.
-        for (pitch, tiles) in [(143., Some(2)), (122., Some(3)), (106., Some(4)), (106., None)] {
-            for start in 0..124 {
-                let mut track = CandidateTrack::default();
-                let mut noticed = false;
-                for step in 0..12 {
-                    let top = 540. + start as f64 - step as f64 * swipe_reach(tiles) * 540.;
-                    // `candidates` finds a card only in full view and apart from others.
-                    let mut hits: Vec<Point> = vec![];
-                    for y in [top, top + pitch] {
-                        let clear = hits.last().is_none_or(|p| y - (p.y * 540. - 68.) >= 136.);
-                        if y >= 132. && y + 136. <= 530. && clear {
-                            hits.push(Point::new(0.3, (y + 68.) / 540.));
+        // Pitch of rows and columns on a 960 x 540 screen, for each card size.
+        for (row, column) in [(151., 133.), (143., 133.), (122., 110.), (106., 90.)] {
+            for (dx, dy) in [(0., row), (column, 0.), (column, row), (-column, row)] {
+                for start in 0..240 {
+                    let mut audit = ListAudit::default();
+                    let mut noticed = false;
+                    for step in 0..6 {
+                        let y = 560. + f64::from(start) - f64::from(step) * 227.;
+                        let cards = [(300., y), (300. + dx, y + dy)];
+                        // The game shows the best match in the searched area.
+                        let hits = separate_hits(rect(49, 132, 746, 530), |r| {
+                            Ok(cards
+                                .iter()
+                                .map(|(x, y)| (x / 960., y / 540.))
+                                .find(|(x, y)| {
+                                    *x >= r.x - 1e-9
+                                        && *y >= r.y - 1e-9
+                                        && x + CARD.0 <= r.x + r.w + 1e-9
+                                        && y + CARD.1 <= r.y + r.h + 1e-9
+                                })
+                                .map(|(x, y)| Point::new(x + CARD.0 / 2., y + CARD.1 / 2.)))
+                        })
+                        .unwrap();
+                        let shift = if step == 0 { 0 } else { 227 };
+                        noticed |= audit.observe(&hits, shift).is_err();
+                        if noticed {
+                            break;
                         }
                     }
-                    noticed |= track.observe(&hits).is_err();
+                    assert!(noticed, "{row} {dx} {dy} from {start}");
                 }
-                assert!(noticed, "{tiles:?} from {start}");
             }
         }
     }
@@ -650,23 +645,15 @@ mod tests {
     }
 
     #[test]
-    fn equal_level_text_does_not_make_different_portrait_pages_equal() {
-        assert!(same_page(&[80; 100], &[81; 100]));
-        let mut other = vec![80; 100];
-        other[20..50].fill(200);
-        assert!(!same_page(&[80; 100], &other));
-        assert!(!same_page(&[], &[]));
-        assert!(!same_list_page(
-            &PageSignature {
-                pixels: vec![80; 100],
-                scroll: Some((145, 160))
-            },
-            &PageSignature {
-                pixels: vec![80; 100],
-                scroll: Some((146, 161))
-            }
-        ));
+    fn the_removal_label_marks_only_its_own_card() {
+        let card = Point::new(0.431, 0.72);
+        assert!(on_card(Point::new(0.43, 0.80), card));
+        // The neighbours, and the card in the row below.
+        for mark in [(0.577, 0.80), (0.285, 0.80), (0.431, 0.52), (0.431, 1.08)] {
+            assert!(!on_card(Point::new(mark.0, mark.1), card), "{mark:?}");
+        }
     }
+
     #[test]
     fn dreamfire_pages_tell_blinking_labels_from_a_real_move() {
         // `noise` changes that many of 1000 samples by the full counted amount.

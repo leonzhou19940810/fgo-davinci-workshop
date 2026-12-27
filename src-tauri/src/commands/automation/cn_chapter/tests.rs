@@ -6136,3 +6136,38 @@ fn a_missing_menu_says_what_was_on_screen_and_how_close_it_came() {
     assert!(error.contains("只读到「战斗结果、返回」，菜单按钮相似度 0.84"), "{error}");
     assert_eq!(super::routing::without_menu(0., &[]), "没有读到菜单文字，菜单按钮相似度 0.00");
 }
+
+#[test]
+fn a_return_after_a_battle_waits_for_the_map_instead_of_eight_empty_looks() {
+    use super::runtime::MapReload;
+    use std::time::Duration;
+    // The run of 2026-12-26 22:49 gave up after 13 seconds without any text.
+    let mut reload = MapReload::default();
+    assert!(!reload.over(false, true, Duration::ZERO));
+    for look in 1..40 {
+        assert!(!reload.over(false, false, Duration::from_millis(500 * look)));
+    }
+    assert!(reload.over(true, true, Duration::from_secs(20)));
+
+    // A support or team page stays readable and has its own way back.
+    let mut page = MapReload::default();
+    let over: Vec<_> = (0..3)
+        .map(|_| page.over(false, true, Duration::ZERO))
+        .collect();
+    assert_eq!(over, [false, false, true]);
+    assert!(MapReload::default().over(false, false, Duration::from_secs(60)));
+
+    // 2026-12-27 10:04: a refused start loads for 50 seconds and shows tips.
+    let mut relogin = MapReload::new(true);
+    for look in 0..7 {
+        assert!(!relogin.over(false, look % 2 == 0, Duration::from_secs(look)));
+    }
+    // Time to look for a bonus that covers the page. Nothing is handed over.
+    assert!(relogin.over(false, false, Duration::from_secs(8)));
+    let mut terminal = MapReload::new(true);
+    for _ in 0..3 {
+        assert!(!terminal.over(true, true, Duration::from_secs(91)));
+    }
+    assert!(terminal.over(true, true, Duration::from_secs(92)));
+    assert!(MapReload::new(true).over(false, false, Duration::from_secs(150)));
+}

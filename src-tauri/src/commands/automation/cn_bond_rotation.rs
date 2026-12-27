@@ -1,7 +1,7 @@
 //! Snapshots rank candidates. Only fresh game gauges authorize a rotation.
 use crate::sync_util::MutexExt;
 use crate::chaldea_account::{AccountSnapshot, AccountStore, CardKind};
-use crate::commands::catalog::servants_data;
+use crate::commands::catalog::{autofill::cn_servant_cost, servants_data};
 use crate::models::{BondRotationSettings, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -52,6 +52,14 @@ pub(crate) struct RotationPlan {
     pub candidate_bond: BondGauge,
     #[serde(default)]
     pub equipment_advice: Option<String>,
+    /// The substitute only fits once this seat gives up its own essence.
+    #[serde(default)]
+    pub drop_essence: bool,
+    /// Printed on the chosen card, and what the party has left afterwards.
+    #[serde(default)]
+    pub candidate_cost: Option<u32>,
+    #[serde(default)]
+    pub spare_after: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -78,6 +86,7 @@ pub(crate) struct RotationSlotOption {
     pub slot_index: u32,
     pub servant_id: Option<u32>,
     pub name: String,
+    pub cost: Option<u32>,
     pub locked_reason: Option<String>,
 }
 #[derive(Clone, Debug, Serialize)]
@@ -90,6 +99,7 @@ pub(crate) struct RotationCandidateOption {
     /// A login record does not reliably define every special servant's cap.
     pub bond_cap: Option<u64>,
     pub owned: Option<bool>,
+    pub cost: Option<u32>,
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -492,6 +502,7 @@ pub(crate) fn rotation_options(
                 bond_level,
                 bond_cap: None,
                 owned,
+                cost: cn_servant_cost(s.id),
             }
         })
         .collect();
@@ -514,6 +525,7 @@ pub(crate) fn rotation_options(
                         "未选从者".into()
                     }
                 }),
+            cost: s.servant_id.and_then(cn_servant_cost),
             locked_reason: slot_lock_reason(project, i, &protected),
         })
         .collect();
@@ -571,6 +583,66 @@ fn validate_rotation_slots(
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SeatCost {
+    pub servant: u32,
+    /// What the whole party may still add.
+    pub spare: u32,
+    /// Freed when the seat gives up its own essence.
+    pub essence: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CostFit {
+    Equal,
+    Cheaper,
+    Spare,
+    WithoutEssence,
+    Unknown,
+    Over,
+}
+
+impl SeatCost {
+    /// Away from the game, assume a party at its limit.
+    pub(crate) fn of(servant: u32) -> Option<Self> {
+        cn_servant_cost(servant).map(|servant| Self {
+            servant,
+            spare: 0,
+            essence: 0,
+        })
+    }
+
+    pub(crate) fn fit(self, cost: u32) -> CostFit {
+        let room = self.servant + self.spare;
+        match cost {
+            _ if cost == self.servant => CostFit::Equal,
+            _ if cost < self.servant => CostFit::Cheaper,
+            _ if cost <= room => CostFit::Spare,
+            _ if cost <= room + self.essence => CostFit::WithoutEssence,
+            _ => CostFit::Over,
+        }
+    }
+}
+
+/// The owner's order: equal cost first, then cheaper, then what the party still
+/// has room for, then a swap that gives up the essence of the seat. What cannot
+/// be compared goes last. The list decides within each group. The second list
+/// is too dear.
+pub(crate) fn by_cost(
+    seat: Option<SeatCost>,
+    ids: Vec<u32>,
+    cost: impl Fn(u32) -> Option<u32>,
+) -> (Vec<u32>, Vec<u32>) {
+    let fit = |id: &u32| match (seat, cost(*id)) {
+        (Some(seat), Some(cost)) => seat.fit(cost),
+        _ => CostFit::Unknown,
+    };
+    let (mut fits, over): (Vec<_>, Vec<_>) =
+        ids.into_iter().partition(|id| fit(id) != CostFit::Over);
+    fits.sort_by_key(fit);
+    (fits, over)
 }
 
 /// Input gauges must be freshly read on the device. Never pass login snapshot
@@ -631,6 +703,9 @@ pub(crate) fn plan_rotations(
             source_bond: source.clone(),
             candidate_bond: next.1,
             equipment_advice: None,
+            drop_essence: false,
+            candidate_cost: None,
+            spare_after: None,
         });
     }
     Ok(plans)
@@ -655,6 +730,11 @@ pub(crate) fn apply_plan(project: &Project, plan: &RotationPlan) -> Result<Proje
     }
     slot.servant_id = Some(plan.new_servant_id);
     slot.servant_variant_key = None;
+    if plan.drop_essence {
+        slot.craft_essence_id = None;
+        slot.craft_essence_ids.clear();
+        slot.owned_craft_essence_mlb = None;
+    }
     Ok(next)
 }
 
@@ -778,6 +858,13 @@ fn ordinary_selection(
         .map(|e| Selection::Listed(e.candidates.clone()))
 }
 
+/// A fixed essence holds for every way of filling the seat.
+fn keeps_essence(settings: &BondRotationSettings, slot_id: &str) -> bool {
+    settings.enabled
+        && settings.auto_fill
+        && settings.fixed_ce_slot_ids.iter().any(|id| id == slot_id)
+}
+
 /// Validate an untouched plan without opening the selector. The task owns
 /// the formation and authorization, while saved settings can revoke a candidate.
 pub(super) fn validate_planned_replacement(
@@ -794,6 +881,14 @@ pub(super) fn validate_planned_replacement(
     let defaults = BondRotationSettings::default();
     let settings = config.bond_rotation.as_ref().unwrap_or(&defaults);
     validate_settings(project, settings, protected)?;
+    if plan.drop_essence
+        && [Some(settings), saved.bond_rotation.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|s| keeps_essence(s, &plan.slot_id))
+    {
+        return Err(format!("{} 号位的礼装已固定，不能卸下", index + 1));
+    }
     let choice = selection_for_slot(
         project,
         index,
