@@ -56,6 +56,30 @@ def test_cn_navigation_buttons_are_specific_to_their_menu(width):
 
 
 @pytest.mark.parametrize("width", [1280, 1920, 2560])
+def test_cn_craft_essence_entry_and_page(width):
+    resources = ROOT / "src-tauri/resources/servers"
+    cv._load_config(str(resources / "shared/cv.json"))
+    cv._load_config(str(resources / "cn/cv.json"), merge=True)
+    cv._load_templates(str(resources / "shared/templates"), key_prefix="shared")
+    cv._load_templates(str(resources / "cn/templates"), append=True)
+    page = ("icon_enhancement_result", "element_enhancement_ce_stripe")
+    for name, has_entry, has_page in [
+        ("menu", False, False), ("menu_campaign", True, False), ("craft_essence", False, True),
+        ("terminal", False, False), ("open_menu", False, False), ("main", False, False),
+        ("list", False, False), ("selected_low", False, False), ("bond-scroll1", False, False),
+    ]:
+        frame = read_image(str(Path(__file__).parent / "test_data/cn_enhancement" / f"{name}.png"))
+        frame = cv2.resize(frame, (width, width * 9 // 16))
+        entry = cv._find_element_by_name(frame, "Enhancement", "craftEssenceEntry")
+        assert entry["found"] == has_entry, (name, entry["score"])
+        found = [cv._find_element_by_name(frame, "CraftEssenceEnhancement", key)["found"] for key in page]
+        assert all(found) == has_page, (name, found)
+        if has_entry:
+            dimmed = cv2.convertScaleAbs(frame, alpha=0.52)
+            assert not cv._find_element_by_name(dimmed, "Enhancement", "craftEssenceEntry")["found"]
+
+
+@pytest.mark.parametrize("width", [1280, 1920, 2560])
 def test_cn_selected_level_requires_an_active_target(width):
     assets = ROOT / "src-tauri/resources/servers/cn"
     cv._load_config(str(assets / "cv.json"))

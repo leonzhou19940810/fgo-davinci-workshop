@@ -208,6 +208,7 @@ impl Saved {
     pub(super) fn can_confirm_unread_ap(&self) -> bool {
         let w = &self.workflow;
         w.stage == ChapterClearStage::Paused
+            && w.mode == ChapterClearMode::StoryPush
             && matches!(w.story_policy(), StoryApPolicy::NaturalAp { .. })
             && !self.needs_manual_confirmation()
             && !w.paused_in_battle
@@ -415,7 +416,7 @@ fn validate_story_row(
         }
         Some(ap) => {
             return Err(format!(
-                "关卡「{label}」当前消耗 {ap} AP，已安全暂停；仅推进 0 AP 剧情关卡"
+                "关卡「{label}」当前消耗 {ap} AP，已安全暂停；本次只推 0 AP 剧情关卡，要打请重新开始并勾选「照常消耗体力」"
             ));
         }
         None if confirmed_unread && ceiling > 0 && matches!(policy, StoryApPolicy::NaturalAp { .. }) => {}
@@ -567,6 +568,7 @@ pub(super) fn verified_map_tap(
     Ok(b)
 }
 
+#[cfg(test)]
 pub(super) fn select_next_story_row(
     view: &StoryQuestListView,
     active_title: Option<&str>,
@@ -1214,7 +1216,7 @@ impl Saved {
         let cost = self
             .story_phase_ap
             .or_else(|| self.workflow.next_story_ap())
-            .unwrap_or(40);
+            .unwrap_or_else(|| story_ap_ceiling(self.workflow.story_policy(), None));
         let reserve = match self.workflow.story_policy() {
             StoryApPolicy::NaturalAp { reserve, .. } => reserve,
             _ => 0,
@@ -1242,7 +1244,7 @@ impl Saved {
             return true;
         }
         self.migrate_story_apple_count();
-        if self.allows_story_apples() {
+        if self.allows_apples() {
             let (Some(quest), Some(progress), Some(total)) =
                 (self.workflow.current_quest_id, row.progress, row.total)
             else {
@@ -1295,14 +1297,28 @@ impl Saved {
         true
     }
 
-    pub(super) fn allows_story_apples(&self) -> bool {
-        self.workflow.mode == ChapterClearMode::StoryPush
-            && self.workflow.allow_apple_recovery
+    pub(super) fn allows_apples(&self) -> bool {
+        self.workflow.allow_apple_recovery
             && !self.config.scheduler_zero_spend
-            && matches!(
-                self.workflow.story_policy(),
-                StoryApPolicy::NaturalAp { .. }
-            )
+            && match self.workflow.mode {
+                ChapterClearMode::StoryPush
+                | ChapterClearMode::StoryList
+                | ChapterClearMode::StoryChapter => matches!(
+                    self.workflow.story_policy(),
+                    StoryApPolicy::NaturalAp { .. }
+                ),
+                ChapterClearMode::Free | ChapterClearMode::FreeQueue => {
+                    self.workflow.allow_natural_ap
+                }
+            }
+    }
+
+    pub(super) fn free_refill_route(&mut self, key: super::StoryApplePhase) -> StoryPhaseRoute {
+        self.migrate_story_apple_count();
+        let mut route = StoryPhaseRoute::for_chapter(false);
+        route.apple_phase = Some(key);
+        route.apples_used = self.story_apple_count(key);
+        route
     }
 
     fn retire_verified_story_phase(&mut self, route: &StoryPhaseRoute) {
@@ -1324,7 +1340,7 @@ impl Saved {
         // A special quest override changes the formation, not the authorized fruit budget.
         self.story_phase_apple_key = route.apple_phase;
         base.story_push_allow_apple_recovery =
-            route.apple_phase.is_some() && self.allows_story_apples() && !base.scheduler_zero_spend;
+            route.apple_phase.is_some() && self.allows_apples() && !base.scheduler_zero_spend;
         if base.story_push_allow_apple_recovery {
             base.ap_recovery_items = self.config.ap_recovery_items.clone();
             base.ap_recovery_limits = self
@@ -1341,7 +1357,7 @@ impl Saved {
 
     fn wait_after_recovery(&mut self) {
         self.wait_for_ap(None);
-        if self.allows_story_apples() {
+        if self.allows_apples() {
             let reason = "已配置苹果已用完或达到上限，已切换为等待自然回体";
             self.workflow.message = reason.into();
             if let Some(wait) = &mut self.workflow.waiting_ap {
@@ -1351,18 +1367,26 @@ impl Saved {
     }
 
     fn story_recovery_step(&mut self, route: &mut StoryPhaseRoute) -> Option<RunConfig> {
+        let config = self.apple_step_config(route);
+        if config.is_none() {
+            self.wait_after_recovery();
+        }
+        config
+    }
+
+    /// None once this phase or the whole run has no apple left to spend.
+    pub(super) fn apple_step_config(&mut self, route: &mut StoryPhaseRoute) -> Option<RunConfig> {
         let mut config = self.story_battle_config(self.config.clone(), false, route);
         if config.ap_recovery_items.is_empty()
             || route.apples_used >= crate::runner::STORY_APPLE_ATTEMPT_LIMIT
         {
-            self.wait_after_recovery();
             return None;
         }
         config.story_recovery_only = true;
         Some(config)
     }
 
-    fn finish_story_recovery(
+    pub(super) fn finish_story_recovery(
         &mut self,
         route: &mut StoryPhaseRoute,
         outcome: &BattleOutcome,
@@ -1388,7 +1412,7 @@ impl Saved {
         true
     }
 
-    fn account_story_recovery(
+    pub(super) fn account_story_recovery(
         &mut self,
         route: &mut StoryPhaseRoute,
         outcome: &BattleOutcome,
@@ -1404,7 +1428,7 @@ impl Saved {
         if let Some(key) = route.apple_phase {
             route.apples_used = self.record_story_apples(key, route.apples_used);
         }
-        if self.workflow.mode == ChapterClearMode::StoryPush {
+        if self.workflow.waits_for_ap() {
             if let Some(reason) = outcome.error_message.as_deref().or_else(|| {
                 outcome.story_ap_recovery.as_ref().and_then(StoryApRecoveryOutcome::pause_reason)
             }) {
@@ -1412,7 +1436,7 @@ impl Saved {
                 return false;
             }
             let depleted = matches!(outcome.story_ap_recovery, Some(StoryApRecoveryOutcome::DepletedOrLimitReached));
-            let disabled = !self.allows_story_apples()
+            let disabled = !self.allows_apples()
                 && matches!(outcome.story_ap_recovery, Some(StoryApRecoveryOutcome::Disabled));
             if (depleted || disabled) && outcome.finished && !outcome.manually_stopped()
                 && outcome.completed == 0 && !outcome.reached_settlement
@@ -1432,7 +1456,7 @@ impl Saved {
     }
 
     fn observed_ap_recovery(&mut self, capped: bool) {
-        if self.workflow.mode == ChapterClearMode::StoryPush && (!self.allows_story_apples() || capped) {
+        if self.workflow.waits_for_ap() && (!self.allows_apples() || capped) {
             self.wait_after_recovery();
         } else {
             pause(self, "出现 AP 恢复弹窗，已安全暂停，绝不消耗苹果或圣晶石".into());
@@ -1542,7 +1566,7 @@ pub(super) async fn drive_story_list_with_confirmation(
         saved.workflow.message = if push {
             "正在扫描当前地图的主线剧情关卡"
         } else {
-            "正在扫描当前画面的 0 AP 剧情关卡"
+            "正在扫描当前画面的剧情关卡"
         }
         .into();
         port.save(saved)?;
@@ -1589,15 +1613,13 @@ pub(super) async fn drive_story_list_with_confirmation(
                     return port.save(saved);
                 }
             }
-        } else if push {
+        } else {
             select_story_row_with_policy(
                 &view,
                 active_title.as_deref(),
                 &visited_scrolls,
                 saved.workflow.story_policy(),
             )
-        } else {
-            select_next_story_row(&view, active_title.as_deref(), &visited_scrolls)
         };
         if view.map_action.is_some()
             && (!matches!(decision, StoryListDecision::Enter(_))
@@ -1625,12 +1647,13 @@ pub(super) async fn drive_story_list_with_confirmation(
             }
             explored.push(point);
             saved.workflow.message = format!("核对 0 AP 与道具消耗后打开「{}」", next.label);
+            let policy = saved.workflow.story_policy();
             port.save(saved)?;
             let after = port.advance_map(next).await?;
             let has_battle = after
                 .rows
                 .iter()
-                .any(|r| validate_story_row_eligible(r, StoryApPolicy::ZeroOnly, None).is_ok());
+                .any(|r| validate_story_row_eligible(r, policy, None).is_ok());
             if next.kind == StoryMapKind::SonarCell
                 && !has_battle
                 && after.map_action.is_none()
@@ -1647,7 +1670,7 @@ pub(super) async fn drive_story_list_with_confirmation(
                 let mut paused = port.read()?;
                 pause(
                     &mut paused,
-                    "大奥房间无明确未清 0 AP 节点，可能有御铃行灯消耗、死路或机关，请手动核对"
+                    "大奥房间无明确可推进的未清节点，可能有御铃行灯消耗、死路或机关，请手动核对"
                         .into(),
                 );
                 return port.save(paused);
@@ -1744,9 +1767,9 @@ pub(super) async fn drive_story_list_with_confirmation(
                 saved.workflow.message = if push {
                     "当前地图未发现更多可推进的主线关卡".into()
                 } else if saved.workflow.quests.is_empty() {
-                    "当前没有可推进的未通关主线物语 0 AP 剧情关卡".into()
+                    "当前没有可推进的未通关主线物语剧情关卡".into()
                 } else {
-                    "主线物语可推进的 0 AP 剧情关卡已全部完成".into()
+                    "主线物语可推进的剧情关卡已全部完成".into()
                 };
                 return port.save(saved);
             }

@@ -174,7 +174,7 @@ impl Runner {
         if self.config.story_recovery_only {
             // Quest entry hands off a single verified refill, never the next screen.
             if self.detect_run_screen()? != Screen::APRecovery {
-                return Err("未能再次核对主线 AP 回复弹窗，已暂停".into());
+                return Err("未能再次核对 AP 回复弹窗，已暂停".into());
             }
             self.handle_ap_recovery()?;
             return Ok(None);

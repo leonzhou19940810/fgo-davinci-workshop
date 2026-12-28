@@ -41,7 +41,32 @@ enum Page {
 enum Destination {
     Servant,
     Bond,
+    CraftEssence,
 }
+
+impl Destination {
+    /// The row to tap in the enhancement menu, for pages below the servant one.
+    fn menu_entry(self) -> Option<&'static str> {
+        match self {
+            Self::Servant => None,
+            Self::Bond => Some("bondEntry"),
+            Self::CraftEssence => Some("craftEssenceEntry"),
+        }
+    }
+}
+
+/// Every page the pellet runner goes on from by itself. The list also stands behind
+/// its filter and order dialogs.
+const CRAFT_ESSENCE_PAGES: [&str; 8] = [
+    "button_enhancement_ce_select_ce_mark",
+    "button_enhancement_ce_lock_mode_active",
+    "dialog_enhancement_ce_recommend_material",
+    "dialog_enhancement_ce_recommend_empty",
+    "dialog_enhancement_ce_enhanced_material_warning",
+    "dialog_enhancement_ce_confirm",
+    "dialog_enhancement_ce_confirm_compact",
+    "text_exp_overflow",
+];
 
 /// The bottom menu is also visible on the summon page and underneath
 /// recovery dialogs. Check foreground evidence before interpreting controls.
@@ -353,7 +378,20 @@ fn resolve_page(
     terminal_notice: bool,
     locate: &mut impl FnMut(&str, &str) -> Result<Option<Point>, String>,
 ) -> Result<Option<(Page, Point)>, String> {
-    if destination == Destination::Bond {
+    if destination == Destination::CraftEssence {
+        const SCREEN: &str = "CraftEssenceEnhancement";
+        if let Some(title) = locate(SCREEN, "icon_enhancement_result")? {
+            if locate(SCREEN, "element_enhancement_ce_stripe")?.is_some() {
+                return Ok(Some((Page::Arrived, title)));
+            }
+        }
+        for key in CRAFT_ESSENCE_PAGES {
+            if let Some(point) = locate(SCREEN, key)? {
+                return Ok(Some((Page::Arrived, point)));
+            }
+        }
+    }
+    if let Some(entry_key) = destination.menu_entry() {
         if locate("ServantEnhancement", "detect")?.is_some() {
             if locate("ServantEnhancement", "variants.servantSelect.detect")?.is_some() {
                 if let Some(point) = locate("ServantEnhancement", "closeTargetList")? {
@@ -368,7 +406,7 @@ fn resolve_page(
                 }
             }
         }
-        if locate("Enhancement", "bondTitle")?.is_some() {
+        if destination == Destination::Bond && locate("Enhancement", "bondTitle")?.is_some() {
             if let Some(list) = locate("Enhancement", "bondSelect")? {
                 return Ok(Some((Page::Arrived, list)));
             }
@@ -385,7 +423,7 @@ fn resolve_page(
             if locate("ServantEnhancement", "closeTargetList")?.is_some()
                 && locate("Enhancement", "terminalMenu")?.is_some()
             {
-                if let Some(entry) = locate("Enhancement", "bondEntry")? {
+                if let Some(entry) = locate("Enhancement", entry_key)? {
                     return Ok(Some((Page::EnhancementMenu, entry)));
                 }
                 let step = if locate("Enhancement", "servantEntry")?.is_some() {
@@ -436,8 +474,9 @@ fn navigation_observation(
     need_fresh: bool,
     mut read: impl FnMut(bool) -> Result<MenuObservation, String>,
 ) -> Result<MenuObservation, String> {
-    let first = read(need_fresh || destination == Destination::Bond)?;
-    if destination == Destination::Bond {
+    let twice = destination.menu_entry().is_some();
+    let first = read(need_fresh || twice)?;
+    if twice {
         if let Some((page, point)) = first.1 {
             if page != Page::Arrived {
                 let (size, next) = read(true)?;
@@ -458,7 +497,7 @@ fn navigation_observation(
 fn navigate<T>(
     app: crate::ProfileApp,
     selected: Option<String>,
-    lease: DeviceOperationLease,
+    lease: &DeviceOperationLease,
     destination: Destination,
     on_arrival: impl FnOnce(
         &mut SidecarClient,
@@ -547,6 +586,22 @@ pub(super) async fn open_cn_bond_limit_linked(
     open_cn_enhancement_page(app, Destination::Bond, cancel).await
 }
 
+/// Walks to the craft essence page for a task that already holds the device. Pages the
+/// task goes on from by itself are left as they are.
+pub(super) fn open_cn_craft_essence_enhancement(
+    app: &crate::ProfileApp,
+    selected: Option<String>,
+    lease: &DeviceOperationLease,
+) -> Result<(), String> {
+    navigate(
+        app.clone(),
+        selected,
+        lease,
+        Destination::CraftEssence,
+        |_, _, _, _| Ok(()),
+    )
+}
+
 async fn open_cn_enhancement_page(
     app: crate::ProfileApp,
     destination: Destination,
@@ -567,7 +622,7 @@ async fn open_cn_enhancement_page(
         crate::device_operation::CancellationLink::new(external_cancel, lease.cancellation());
     lease.cancellation().check()?;
     tauri::async_runtime::spawn_blocking(move || {
-        navigate(app, selected, lease, destination, |_, _, _, _| Ok(()))
+        navigate(app, selected, &lease, destination, |_, _, _, _| Ok(()))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1751,6 +1806,49 @@ mod entry_tests {
             ) == Some(Page::Arrived)
         );
     }
+    #[test]
+    fn pellets_are_reached_from_the_terminal_the_menu_and_the_servant_page() {
+        let to = Destination::CraftEssence;
+        let terminal = [("Enhancement", "terminalTitle"), ("Enhancement", "terminalMenu")];
+        assert!(page(&terminal, to) == Some(Page::Terminal));
+        let open = [("Enhancement", "terminalTitle"), ("Enhancement", "terminalEnhance")];
+        assert!(page(&open, to) == Some(Page::TerminalMenu));
+        // The bottom menu is there on the summon page too.
+        assert!(page(&terminal[1..], to).is_none());
+        let menu = [
+            ("Enhancement", "synthesisMenuTitle"),
+            ("ServantEnhancement", "closeTargetList"),
+            ("Enhancement", "terminalMenu"),
+            ("Enhancement", "servantEntry"),
+            ("Enhancement", "craftEssenceEntry"),
+        ];
+        assert!(page(&menu, to) == Some(Page::EnhancementMenu));
+        assert!(page(&menu[..4], to) == Some(Page::ScrollToBond));
+        assert!(page(&menu[..3], to) == Some(Page::ScrollToStart));
+        let servant = [
+            ("ServantEnhancement", "detect"),
+            ("ServantEnhancement", "variants.main.detect"),
+            ("ServantEnhancement", "backToEnhancementMenu"),
+        ];
+        assert!(page(&servant, to) == Some(Page::ReturnFromServant));
+    }
+
+    #[test]
+    fn a_pellet_task_is_taken_up_where_it_stands() {
+        const SCREEN: &str = "CraftEssenceEnhancement";
+        let to = Destination::CraftEssence;
+        let main = [
+            (SCREEN, "icon_enhancement_result"),
+            (SCREEN, "element_enhancement_ce_stripe"),
+        ];
+        assert!(page(&main, to) == Some(Page::Arrived));
+        // The servant page has the same icon.
+        assert!(page(&main[..1], to).is_none());
+        for key in CRAFT_ESSENCE_PAGES {
+            assert!(page(&[(SCREEN, key)], to) == Some(Page::Arrived), "{key}");
+        }
+    }
+
     #[test]
     fn dream_entry_does_not_tap_a_back_button_on_an_unidentified_page() {
         assert!(page(

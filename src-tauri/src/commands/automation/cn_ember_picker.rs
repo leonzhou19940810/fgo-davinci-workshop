@@ -199,7 +199,7 @@ pub(crate) async fn pick_cn_ember_target(
         navigate(
             app,
             selection.serial,
-            lease,
+            &lease,
             Destination::Servant,
             |cv, frame, device, cancel| {
                 let game = Selector {

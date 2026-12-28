@@ -101,7 +101,7 @@ fn projects_all_domains_without_secrets_or_instance_coalescing() {
             "PRIVATE-UID",
             "PRIVATE-ACCOUNT",
             "usk",
-            "userLogin",
+            "token",
             "appuid",
             "script",
         ] {

@@ -1194,6 +1194,7 @@ async fn run_task_once(
                             chapter_id,
                             task.config.start_from_quest_id,
                             None,
+                            false,
                             Some(&dispatch),
                         )
                         .await
@@ -1205,6 +1206,7 @@ async fn run_task_once(
                             task.config.chapter_id,
                             task.config.chapter_label.clone(),
                             None,
+                            false,
                             Some(&dispatch),
                         )
                         .await

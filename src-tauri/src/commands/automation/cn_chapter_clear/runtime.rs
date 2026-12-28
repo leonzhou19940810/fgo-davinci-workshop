@@ -13,9 +13,9 @@ use crate::commands::automation::{
     battle::start_battle_with_attempt,
     cn_bond_workflow,
     cn_chapter::{
-        enter_cn_chapter_clear_quest, enter_probed_card, locate_cn_story_chapter_quest,
+        enter_cn_chapter_clear_quest, enter_probed_card, entry_after_refill, locate_cn_story_chapter_quest,
         open_cn_main_interlude_story_list, probe_cn_chapter_quest_typed, ChapterQuestObservation,
-        LocatedCard, NavError,
+        CardEntry, LocatedCard, NavError,
     },
     cn_enhancement_entry::{with_cn_menu_linked, with_cn_menu_session, CnMenuSession},
     input_size_for_taps, BattleCompletion, BattleStart,
@@ -444,7 +444,14 @@ impl Port for DevicePort {
         self.card = Some(card);
         Ok(view)
     }
-    async fn enter(&mut self, quest_id: u32, expected_ap: u32) -> Result<ChapterQuestObservation, String> {
+    async fn wait_for_card(&mut self) {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    }
+    async fn enter(
+        &mut self,
+        quest_id: u32,
+        expected_ap: u32,
+    ) -> Result<(ChapterQuestObservation, CardEntry), String> {
         self.checked()?;
         let cancel = self.cancel_handle();
         if let Some(card) = self
@@ -455,7 +462,26 @@ impl Port for DevicePort {
             return enter_probed_card(&mut self.session, self.app.clone(), card, expected_ap, cancel).await;
         }
         self.release_navigation();
-        enter_cn_chapter_clear_quest(self.app.clone(), quest_id, expected_ap, cancel).await
+        enter_cn_chapter_clear_quest(self.app.clone(), quest_id, expected_ap, cancel)
+            .await
+            .map(|view| (view, CardEntry::Arrived))
+    }
+    async fn refill(&mut self, config: RunConfig) -> Result<BattleOutcome, String> {
+        self.release_navigation();
+        self.refill_on_device(config).await
+    }
+    async fn after_refill(
+        &mut self,
+        view: &ChapterQuestObservation,
+        ap: u32,
+    ) -> Result<Option<CardEntry>, String> {
+        self.checked()?;
+        let cancel = self.cancel_handle();
+        entry_after_refill(&mut self.session, self.app.clone(), view, ap, cancel).await
+    }
+    async fn dismiss_ap_prompt(&mut self) -> Result<(), String> {
+        self.release_navigation();
+        self.dismiss_waiting_ap().await
     }
     async fn battle(
         &mut self,
@@ -600,16 +626,15 @@ impl ChapterClearWorkflowStore {
 // A later frame cannot establish why a previous operation failed.
 pub(super) fn finish_drive(
     port: &mut impl Port,
-    mode: ChapterClearMode,
     result: Result<(), String>,
 ) -> Result<bool, String> {
     port.release_navigation();
     result?;
-    Ok(mode == ChapterClearMode::StoryPush
-        && port.read().is_ok_and(|saved| {
-            saved.workflow.stage == super::ChapterClearStage::WaitingAp
-                && !saved.workflow.awaiting_manual_confirmation
-        }))
+    Ok(port.read().is_ok_and(|saved| {
+        saved.workflow.waits_for_ap()
+            && saved.workflow.stage == super::ChapterClearStage::WaitingAp
+            && !saved.workflow.awaiting_manual_confirmation
+    }))
 }
 
 pub(super) fn launch(app: crate::ProfileApp, id: String, generation: u64) {
@@ -710,7 +735,7 @@ pub(super) fn launch_manual(
             }
         };
         let paused_by_manual_stop = port.paused_by_manual_stop;
-        let result = finish_drive(&mut port, mode, result);
+        let result = finish_drive(&mut port, result);
         if !paused_by_manual_stop && matches!(result, Ok(true)) {
             let _ = port.dismiss_waiting_ap().await;
         }

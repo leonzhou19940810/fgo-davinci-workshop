@@ -185,6 +185,8 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "apply_suggested_bond_rotation_candidates":
       return mockBondCommand(cmd, args) as T;
     case "get_chaldea_workspace":
+    case "get_year_review":
+    case "save_year_review":
     case "sync_chaldea":
     case "cancel_chaldea_sync":
     case "run_startup_migration":

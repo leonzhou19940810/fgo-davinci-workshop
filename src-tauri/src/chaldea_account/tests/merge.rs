@@ -198,7 +198,7 @@ fn cn_success_with_empty_failure_and_root_sibling_cache_imports_all_domains() {
         assert_eq!(saved.cards.len(), 6);
         assert_eq!(saved.items.len(), 2);
         assert_eq!(saved.grand_servants[0].level, Some(100));
-        assert_eq!(saved.sections.len(), 11);
+        assert_eq!(saved.sections.len(), 14);
         assert!(saved.sections.iter().all(|section| section.complete));
         assert!(saved.warnings.is_empty());
         let reopened = AccountStore::new(root.path().into())

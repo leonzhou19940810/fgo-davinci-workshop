@@ -653,12 +653,13 @@ function App({
                   teamName: activeProject.name,
                   supportPinned: activeProject.supportServantId != null,
                   bondRotationSummary: activeProject.bondRotation,
-                  start: async (chapterId, allowNaturalAp) => invoke<ChapterClearWorkflow>("start_cn_chapter_clear_workflow", { projectId: await savedTeamId(), chapterId, allowNaturalAp }),
+                  start: async (chapterId, { allowNaturalAp, allowAppleRecovery }) => invoke<ChapterClearWorkflow>("start_cn_chapter_clear_workflow", { projectId: await savedTeamId(), chapterId, allowNaturalAp, allowAppleRecovery }),
                   startQueue: async (options) => invoke<ChapterClearWorkflow>("start_cn_chapter_clear_queue_workflow", {
                     projectId: await savedTeamId(),
                     chapterIds: options.chapterIds,
                     ignoreLedger: options.ignoreLedger ?? false,
                     allowNaturalAp: options.allowNaturalAp,
+                    allowAppleRecovery: options.allowAppleRecovery,
                   }),
                   startStoryPush: async (options) => invoke<ChapterClearWorkflow>("start_cn_main_story_push_workflow", {
                     projectId: await savedTeamId(),
@@ -674,12 +675,16 @@ function App({
                     chapterId: options?.chapterId ?? null,
                     chapterName: options?.chapterName ?? null,
                     pauseOnSpecialQuests: options?.pauseOnSpecialQuests ?? false,
+                    allowNaturalAp: options?.allowNaturalAp === true,
+                    allowAppleRecovery: options?.allowAppleRecovery === true,
                   }),
                   startStoryChapter: async (options) => invoke<ChapterClearWorkflow>("start_cn_story_chapter_workflow", {
                     projectId: await savedTeamId(),
                     chapterId: options.chapterId,
                     startFromQuestId: options.startFromQuestId ?? null,
                     questTeamOverrides: options.questTeamOverrides ?? null,
+                    allowNaturalAp: options.allowNaturalAp === true,
+                    allowAppleRecovery: options.allowAppleRecovery === true,
                   }),
                 } : undefined}
                 farm={activeProject && !activeProject.advancedMode ? {

@@ -12,6 +12,8 @@ import { openExternalUrl } from "../../tauri";
 import wechatImage from "../../../src-tauri/resources/images/sponsorship/wechat.png";
 import alipayImage from "../../../src-tauri/resources/images/sponsorship/alipay.png";
 
+const CHALDEA_REPO_URL = "https://github.com/chaldea-center/chaldea";
+
 export function SupportAuthorDialog() {
   const [showUpstreamQr, setShowUpstreamQr] = useState(false);
   const hasForkQr = Boolean(
@@ -176,6 +178,19 @@ export function SupportAuthorDialog() {
               </figure>
             </div>
           )}
+          <Flex align="center" justify="between" gap="2" wrap="wrap" mt="3">
+            <Text as="p" size="1" color="gray" my="0">
+              年度总结的统计思路参考了 Chaldea（AGPL-3.0），感谢 chaldea-center 开源。
+            </Text>
+            <Button
+              type="button"
+              size="1"
+              variant="ghost"
+              onClick={() => void openExternalUrl(CHALDEA_REPO_URL).catch(console.error)}
+            >
+              Chaldea 项目 <ExternalLinkIcon />
+            </Button>
+          </Flex>
         </section>
       </Dialog.Content>
     </Dialog.Root>

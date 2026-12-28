@@ -34,6 +34,9 @@ struct Saved {
     source: SyncSource,
     tables: BTreeMap<String, TableState>,
     warnings: Vec<String>,
+    /// The first and last state seen of each year; the game keeps running totals.
+    #[serde(default)]
+    year_marks: year_review::YearMarks,
 }
 
 pub(crate) struct AccountStore {
@@ -89,6 +92,29 @@ impl AccountStore {
         ))
     }
 
+    /// Everything the year review counts from; None until a sync brought the
+    /// summon records of this server.
+    pub(crate) fn year_records(
+        &self,
+        server: Server,
+    ) -> Result<Option<year_review::Records>, String> {
+        let Some(saved) = self.load()? else {
+            return Ok(None);
+        };
+        if saved.server != server || !saved.tables.contains_key("userGacha") {
+            return Ok(None);
+        }
+        let login: Vec<year_review::Login> = rows(&saved, "userLogin")?;
+        Ok(Some(year_review::Records {
+            gachas: rows(&saved, "userGacha")?,
+            pickups: rows(&saved, "userGachaPickupCollateral")?,
+            state: year_state(&saved.tables),
+            login_days: login.into_iter().find_map(|row| row.login_days),
+            marks: saved.year_marks.clone(),
+            snapshot: snapshot(&saved)?,
+        }))
+    }
+
     /// The parser never returns arbitrary response fields. The only persisted
     /// JSON values below are its explicit business-field allowlist.
     pub(crate) fn import_snapshot(
@@ -134,7 +160,12 @@ impl AccountStore {
                     "本账号配置已绑定另一位御主或服务器；请新建账号配置后同步，原资料未变".into(),
                 );
             }
-            if previous.source.capture_id == metadata.capture_id {
+            // A save written before a table was kept takes it from the same capture.
+            let has_new_table = parsed
+                .patches
+                .iter()
+                .any(|patch| !previous.tables.contains_key(&patch.table));
+            if previous.source.capture_id == metadata.capture_id && !has_new_table {
                 return snapshot(previous).map(Some);
             }
             if metadata.captured_at < previous.source.captured_at {
@@ -145,6 +176,7 @@ impl AccountStore {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "系统时间无效")?
             .as_millis() as u64;
+        let before = current.as_ref().and_then(|saved| year_state(&saved.tables));
         let mut next = current.unwrap_or_else(|| Saved {
             schema_version: 1,
             revision: 0,
@@ -158,6 +190,7 @@ impl AccountStore {
             },
             tables: BTreeMap::new(),
             warnings: vec![],
+            year_marks: Default::default(),
         });
         next.revision = next
             .revision
@@ -223,6 +256,7 @@ impl AccountStore {
             synced_at,
             captured_at_trusted,
         };
+        next.year_marks.pass(server, before, year_state(&next.tables));
         let result = snapshot(&next)?;
         write_json_atomic(
             &self.root.join("chaldea-account.json"),
@@ -231,6 +265,53 @@ impl AccountStore {
         )?;
         Ok(Some(result))
     }
+}
+
+/// What a year review counts from, dated by its oldest table: a sync that brought
+/// only some tables must not pass the others off as current.
+fn year_state(tables: &BTreeMap<String, TableState>) -> Option<year_review::State> {
+    let mut captured_at = u64::MAX;
+    for name in ["userGacha", "userSvtCollection", "userQuest"] {
+        let table = tables
+            .get(name)
+            .filter(|table| table.complete && table.complete_trusted)?;
+        captured_at = captured_at.min(table.captured_at?);
+    }
+    let rows = |table: &str| tables.get(table).into_iter().flat_map(|table| &table.rows);
+    let column = |table: &str, field: &str| -> BTreeMap<u32, u64> {
+        rows(table)
+            .filter_map(|(key, row)| Some((key.parse().ok()?, row.get(field)?.as_u64()?)))
+            .collect()
+    };
+    let copies = column("userSvtCollection", "copiesObtained");
+    // A missing count is not zero: subtracting it would make old copies new.
+    if copies.len() != tables["userSvtCollection"].rows.len() {
+        return None;
+    }
+    let mut clears = column("userQuest", "clearCount");
+    clears.retain(|quest, _| year_review::counts_quest(*quest));
+    let paid = column("userSvtCoin", "createdAt");
+    let updated = column("userSvtCoin", "updatedAt");
+    Some(year_review::State {
+        captured_at,
+        copies,
+        pulls: column("userGacha", "pulls"),
+        pickups: column("userGachaPickupCollateral", "obtained"),
+        clears,
+        // Coins tell servants from the craft essences sharing the table.
+        cards: rows("userSvt")
+            .chain(rows("userSvtStorage"))
+            .filter_map(|(_, row)| {
+                let svt_id = u32::try_from(row.get("svtId")?.as_u64()?).ok()?;
+                let created_at = row.get("createdAt")?.as_u64()?;
+                paid.contains_key(&svt_id).then_some((svt_id, created_at))
+            })
+            .collect(),
+        coins: paid
+            .iter()
+            .map(|(id, first)| (*id, *first, updated.get(id).copied().unwrap_or(*first)))
+            .collect(),
+    })
 }
 
 fn enrich(table: &str, row: &mut Map<String, Value>, catalog: &AccountCatalog) {

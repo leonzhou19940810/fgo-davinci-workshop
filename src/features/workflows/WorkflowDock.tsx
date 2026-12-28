@@ -5,6 +5,7 @@ import { invoke, listen } from "../../tauri";
 import { dismissibleItems, schedulerToken, type CnActiveWorkflows as ActiveWorkflows } from "../../types/activeWorkflows";
 import type { DreamfireReceipt } from "../../types/battleMaintenance";
 import { chapterCanDiscard, chapterCanResume, chapterPauseActions, type ChapterClearStage } from "../../types/chapterClear";
+import { freeQuestApLabel } from "../quests/freeQuestAp";
 import { StoryPushSafety, StoryPushStatus } from "../quests/StoryPushStatus";
 import { formatInvokeError } from "../../utils/formatInvokeError";
 
@@ -557,9 +558,9 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                 <Text size="2" weight="bold">
                   {storyPush ? "主线推进"
                     : chapterClear.mode === "storyChapter" ? "主线物语自动推进"
-                    : chapterClear.mode === "storyList" ? "主线物语 0 AP"
+                    : chapterClear.mode === "storyList" ? "主线物语"
                     : chapterClear.mode === "freeQueue"
-                      ? `多章 ${chapterClear.allowNaturalAp ? "自然体" : "0 AP"} 首通 · 第 ${(chapterClear.currentChapterIndex ?? 0) + 1}/${chapterClear.chapters?.length || chapterClear.queuedChapterIds?.length || 1} 章`
+                      ? `多章${chapterClear.allowNaturalAp ? "" : " 0 AP "}首通 · 第 ${(chapterClear.currentChapterIndex ?? 0) + 1}/${chapterClear.chapters?.length || chapterClear.queuedChapterIds?.length || 1} 章`
                       : "自由关首通"} · {chapterClear.chapterName}
                 </Text>
                 <Text size="1" color="gray">
@@ -579,9 +580,7 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                 </Text>
                 {storyPush ? <StoryPushSafety allowAppleRecovery={chapterClear.allowAppleRecovery} /> : (
                   <Badge size="1" color="teal" variant="soft">
-                    {chapterClear.mode === "storyList" || chapterClear.mode === "storyChapter"
-                      ? "0 AP · 禁石 · 禁令咒 · 禁苹果"
-                      : chapterClear.allowNaturalAp ? "自然体 · 禁苹果/石/令咒" : "0 AP · 禁石 · 禁令咒 · 禁苹果/茶壶/风暴罐"}
+                    {`${freeQuestApLabel(chapterClear.allowNaturalAp === true, chapterClear.allowAppleRecovery === true)} · 禁石 · 禁令咒 · 禁茶壶/风暴罐`}
                   </Badge>
                 )}
               </Flex>

@@ -35,7 +35,7 @@ export const forkAttribution: ForkAttributionConfig = {
   forkTutorialVideoUrl: "https://www.bilibili.com/video/BV1ixCyzLEsg",
   maintainerLabel: "Leon",
   maintainerNote:
-    "达·芬奇工房（DaVinci）基于开源项目 Mash（MIT 协议）二次开发，重点增强国服第 2 部第 1 章～奏章Ⅳ 14 章 178 关 0 AP 自由关卡首通连清、主线物语 0 AP 剧情清理、LB7 九层地图自动切层与 Alas 式排程控制体验。",
+    "达·芬奇工房（DaVinci）基于开源项目 Mash（MIT 协议）二次开发，重点增强国服第 2 部第 1 章～奏章Ⅳ 14 章 178 关自由关卡首通连清、主线物语剧情推进、LB7 九层地图自动切层与 Alas 式排程控制体验。",
   maintainerWechatQr: forkWechatQr,
   maintainerAlipayQr: forkAlipayQr,
   upstreamName: "Mash",

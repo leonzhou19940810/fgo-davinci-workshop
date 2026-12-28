@@ -94,6 +94,26 @@ pub(crate) fn start_craft_essence_enhancement_automation(
             "ce-enhancement",
             move || {
                 let automation_lease = automation_lease;
+                emit_ce_enhancement_status(&app, &state, "", "正在前往概念礼装强化页…");
+                let opened = {
+                    let _link = crate::device_operation::CancellationLink::new(
+                        Some(cancel.clone()),
+                        automation_lease.cancellation(),
+                    );
+                    cn_enhancement_entry::open_cn_craft_essence_enhancement(
+                        &app,
+                        selected_adb_serial.clone(),
+                        &automation_lease,
+                    )
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    stop_ce_enhancement_start(&app, &state);
+                    return;
+                }
+                if let Err(message) = opened {
+                    fail_ce_enhancement_start(&app, &state, message);
+                    return;
+                }
                 let Some(AutomationSession {
                     adb: adb_dev,
                     sidecar,

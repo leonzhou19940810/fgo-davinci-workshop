@@ -16,7 +16,7 @@ mod tests;
 use free_card::{chapter_quest, chapter_quest_typed};
 use interlude_list::open_main_interlude_story_list;
 use story_map::locate_story_chapter_quest;
-pub(super) use free_card::{enter_probed_card, LocatedCard};
+pub(super) use free_card::{enter_probed_card, entry_after_refill, CardEntry, LocatedCard};
 pub(super) use map_view::wait_for_map_after_battle;
 pub(crate) use terminal_return::return_to_terminal;
 
@@ -217,12 +217,13 @@ pub(crate) async fn open_current_story_map(
     app: crate::ProfileApp,
     cancel: Arc<AtomicBool>,
 ) -> Result<Option<crate::screen::StoryQuestListView>, String> {
-    interlude_list::open_main_interlude_story_list(app, Some(cancel), true).await
+    interlude_list::open_main_interlude_story_list(app, Some(cancel), true, 0).await
 }
 
 pub(crate) async fn open_cn_main_interlude_story_list(
     app: crate::ProfileApp,
+    max_ap: u32,
     cancel: Arc<AtomicBool>,
 ) -> Result<Option<crate::screen::StoryQuestListView>, String> {
-    open_main_interlude_story_list(app, Some(cancel), false).await
+    open_main_interlude_story_list(app, Some(cancel), false, max_ap).await
 }

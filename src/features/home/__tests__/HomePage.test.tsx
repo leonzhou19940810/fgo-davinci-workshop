@@ -67,6 +67,18 @@ describe("HomePage", () => {
     expect(startCe).not.toHaveBeenCalled();
   });
 
+  it.each(["CN", "JP", "TW"] as const)("opens the year review from the %s home page and leads on to the sync", async server => {
+    vi.mocked(invoke).mockImplementation(async (command, args) => command === "get_year_review"
+      ? { status: "needsSync" } : original(command, args));
+    const sync = vi.fn();
+    const user = userEvent.setup();
+    renderHome({ server, onOpenChaldea: sync });
+    await user.click(within(screen.getByRole("navigation", { name: "快捷启动" })).getByRole("button", { name: "星之年鉴" }));
+    const dialog = await screen.findByRole("dialog", { name: "星之年鉴" });
+    await user.click(await within(dialog).findByRole("button", { name: "去同步" }));
+    expect(sync).toHaveBeenCalledOnce();
+  });
+
   it("opens only the CN bond target list when the dream lantern entry is clicked", async () => {
     const bond = vi.fn().mockResolvedValue(undefined);
     const enhance = vi.fn();
@@ -101,7 +113,7 @@ describe("HomePage", () => {
     expect(screen.getByText("第 2 部第 1 章 → 奏章Ⅳ · 173 关")).toBeVisible();
     expect(screen.getByRole("progressbar", { name: "首通进度" })).toHaveValue(16);
     expect(screen.getByRole("heading", { name: "推图" })).toBeVisible();
-    expect(screen.getByText("禁苹果 · 禁石 · 禁令咒")).toBeVisible();
+    expect(screen.getByText("禁石 · 禁令咒")).toBeVisible();
     expect(screen.getByText("当前队伍 · 周回一队")).toBeVisible();
     expect(screen.getAllByLabelText("已完成")).toHaveLength(2);
     expect(screen.getByText("待确认")).toBeVisible();
@@ -238,7 +250,7 @@ describe("HomePage", () => {
     expect(screen.getByText("连接模拟器")).toBeVisible();
   });
 
-  it("routes the three CN quick launches, account sync and the full workshop tool row", async () => {
+  it("routes the CN quick launches, account sync and the full workshop tool row", async () => {
     const onOpenChaldea = vi.fn();
     const onOpenQuestGuide = vi.fn();
     const onOpenBondCalculator = vi.fn();
@@ -251,9 +263,9 @@ describe("HomePage", () => {
       onOpenEmberQuests: vi.fn(), onOpenChaldea, onOpenQuestGuide, onOpenBondCalculator,
     });
     const quick = within(screen.getByRole("navigation", { name: "快捷启动" })).getAllByRole("button");
-    expect(quick.map(button => button.getAttribute("aria-label"))).toEqual(["编队出击", "自动排程", "国服关卡资料与种火"]);
+    expect(quick.map(button => button.getAttribute("aria-label"))).toEqual(["编队出击", "自动排程", "国服关卡资料与种火", "星之年鉴"]);
     expect(quick[0]).toHaveTextContent("周回");
-    for (const button of quick) await user.click(button);
+    for (const button of quick.slice(0, 3)) await user.click(button);
     expect(onOpenTeam).toHaveBeenCalledOnce();
     expect(onOpenScheduler).toHaveBeenCalledOnce();
     expect(onOpenQuestGuide).toHaveBeenCalledOnce();

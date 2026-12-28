@@ -446,28 +446,81 @@ async fn scan(path: PathBuf, shared: Arc<tokio::sync::Mutex<NoticeState>>) {
         error.or_else(|| incomplete.then(|| "部分公告暂时无法读取，已保留缓存；可稍后刷新".into()));
     state.running = false;
 }
+const HOUR: Duration = Duration::from_secs(3600);
+const DAY_MS: i64 = 86_400_000;
+
+fn cache_path(app: &tauri::AppHandle) -> PathBuf {
+    crate::paths::app_data_dir(app).join("important-notices/cn-v2.json")
+}
+
+impl NoticeState {
+    fn load(&mut self, path: &Path) {
+        if self.archive.is_none() {
+            self.archive =
+                Some(crate::storage::read_json_or_default(path, "重要公告缓存").unwrap_or_default());
+        }
+    }
+
+    fn rested(&self) -> bool {
+        self.last_started.is_none_or(|t| t.elapsed() >= HOUR)
+    }
+
+    /// Once a day, and again an hour after a check that failed. The first reading of
+    /// all the history stays with the player, who may not play on the CN server.
+    fn daily_check_due(&self, now: i64) -> bool {
+        let Some(archive) = self.archive.as_ref().filter(|a| !a.articles.is_empty()) else {
+            return false;
+        };
+        !self.running
+            && self.rested()
+            // A clock set back must not stop the checks.
+            && archive
+                .checked_at
+                .is_none_or(|at| !(0..DAY_MS).contains(&(now - at)))
+    }
+
+    fn begin(&mut self) {
+        self.running = true;
+        self.incomplete = false;
+        self.message = None;
+        self.last_started = Some(Instant::now());
+    }
+}
+
+/// Runs for as long as the app does. The time of the last check is on disk, so a
+/// restart neither repeats a check nor skips one.
+pub(crate) async fn check_daily(app: tauri::AppHandle) {
+    let shared = Arc::clone(&tauri::Manager::state::<NoticeCache>(&app).0);
+    let path = cache_path(&app);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    loop {
+        let due = {
+            let mut state = shared.lock().await;
+            state.load(&path);
+            let due = state.daily_check_due(Utc::now().timestamp_millis());
+            if due {
+                state.begin();
+            }
+            due
+        };
+        if due {
+            scan(path.clone(), Arc::clone(&shared)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(600)).await;
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn get_cn_ap_notices(
     app: crate::ProfileApp,
     cache: tauri::State<'_, NoticeCache>,
     refresh: bool,
 ) -> Result<NoticeFeed, String> {
-    let path = crate::paths::app_data_dir(&app).join("important-notices/cn-v2.json");
+    let path = cache_path(&app);
     let mut state = cache.0.lock().await;
-    if state.archive.is_none() {
-        state.archive =
-            Some(crate::storage::read_json_or_default(&path, "重要公告缓存").unwrap_or_default());
-    }
-    if !state.running
-        && (refresh
-            || state
-                .last_started
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3600)))
-    {
-        state.running = true;
-        state.incomplete = false;
-        state.message = None;
-        state.last_started = Some(Instant::now());
+    state.load(&path);
+    if !state.running && (refresh || state.rested()) {
+        state.begin();
         tauri::async_runtime::spawn(scan(path, Arc::clone(&cache.0)));
     }
     let archive = state.archive.as_ref().unwrap();
@@ -660,6 +713,39 @@ mod tests {
         let restored: Archive = crate::storage::read_json_or_default(&path, "公告测试").unwrap();
         assert_eq!(project(&restored, at("2026-12-03T09:00:00+08:00")).len(), 4);
         assert!(project(&restored, at("2026-12-20T14:00:00+08:00")).is_empty());
+    }
+    #[test]
+    fn checks_once_a_day_and_retries_an_hour_after_a_failure() {
+        let now = at("2026-12-28T20:00:00+08:00");
+        let checked = |at: Option<i64>| NoticeState {
+            archive: Some(Archive {
+                checked_at: at,
+                ..archive(vec![])
+            }),
+            ..Default::default()
+        };
+        assert!(!checked(Some(now - DAY_MS + 1)).daily_check_due(now));
+        assert!(checked(Some(now - DAY_MS)).daily_check_due(now));
+        assert!(checked(None).daily_check_due(now));
+        assert!(checked(Some(now + DAY_MS)).daily_check_due(now));
+
+        let mut state = checked(Some(now - 16 * DAY_MS));
+        state.begin();
+        assert!(!state.daily_check_due(now), "already reading");
+        state.running = false;
+        assert!(!state.daily_check_due(now), "failed a moment ago");
+        if let Some(earlier) = Instant::now().checked_sub(HOUR) {
+            state.last_started = Some(earlier);
+            assert!(state.daily_check_due(now));
+        }
+    }
+    #[test]
+    fn never_reads_the_whole_history_before_the_player_opened_the_notices() {
+        let now = at("2026-12-28T20:00:00+08:00");
+        assert!(!NoticeState::default().daily_check_due(now));
+        let mut state = NoticeState::default();
+        state.load(Path::new("/nonexistent/cn-v2.json"));
+        assert!(!state.daily_check_due(now));
     }
     #[tokio::test]
     #[ignore = "reads the live official publisher API"]

@@ -26,6 +26,10 @@ pub(super) enum InterludePage {
     Other,
 }
 
+/// Shown after eight looks without 返回, 管理室 or 关闭: the game is elsewhere, so
+/// waiting longer cannot help.
+pub(super) const NOT_ON_A_MAP: &str = "没有看到主线地图。主线推进只推当前打开的那张地图，请先在游戏里进入要推的章节地图，再点「重新核对并继续」。如果已经在地图上，请截图并导出诊断包反馈";
+
 // The archive and ordinary spots share the top-left close button. Identify
 // banners before attempting to read rows, including after pre-battle Back.
 pub(super) fn interlude_page(
@@ -54,7 +58,7 @@ pub(super) fn interlude_page(
     }
 }
 
-/// Automatically advance to the next 0 AP Main Interlude story quest list:
+/// Automatically advance to the next Main Interlude story quest list:
 /// 1. If already on a chapter map (or inside a finished spot list of that map)
 ///    whose map shows the floating gold `下一个` story arrow, tap that spot
 ///    directly without leaving the chapter.
@@ -65,6 +69,7 @@ pub(super) async fn open_main_interlude_story_list(
     app: crate::ProfileApp,
     external_cancel: Option<Arc<AtomicBool>>,
     current_map_only: bool,
+    max_ap: u32,
 ) -> Result<Option<crate::screen::StoryQuestListView>, String> {
     with_cn_menu_linked(
         app,
@@ -73,7 +78,7 @@ pub(super) async fn open_main_interlude_story_list(
             let size = input_size_for_frame(device, frame)?;
 
             let mut in_archive = false;
-            let search = if current_map_only { SpotSearch::CurrentMap } else { SpotSearch::ZeroAp };
+            let search = if current_map_only { SpotSearch::CurrentMap } else { SpotSearch::Interlude(max_ap) };
             // Phase 0: Check current chapter map first (closing a finished spot list once if needed).
             // First abort immediately on any AP-recovery or defeat/continue screen before any input.
             abort_if_dangerous_resource_screen(cv, frame)?;
@@ -82,7 +87,7 @@ pub(super) async fn open_main_interlude_story_list(
                 let buttons = if current_map_only {
                     let buttons = read_settled_map_buttons(cv, frame, device, cancel, 8)?;
                     if map_hud(&buttons) == MapHud::Transition && unique_label(&buttons, "关闭").is_none() {
-                        return Err("当前地图转场未稳定，请等待画面稳定后点「重新核对并继续」".into());
+                        return Err(NOT_ON_A_MAP.into());
                     }
                     buttons
                 } else {
@@ -348,7 +353,7 @@ pub(super) async fn open_main_interlude_story_list(
                         .is_some()
                     && !is_non_story_activity_chrome(&header, || cv.read_cn_story_list(frame))?
                 {
-                    if let Some(view) = try_open_next_map_spot(cv, frame, device, cancel, size, 6, SpotSearch::ZeroAp)?
+                    if let Some(view) = try_open_next_map_spot(cv, frame, device, cancel, size, 6, SpotSearch::Interlude(max_ap))?
                     {
                         return Ok(Some(view));
                     }
@@ -471,7 +476,7 @@ pub(super) async fn open_main_interlude_story_list(
                     if !opened_view.point_gate_text.is_empty() || has_uncleared_story_row(&opened_view) {
                         return Ok(Some(opened_view));
                     }
-                    if let Some(view) = try_open_next_map_spot(cv, frame, device, cancel, size, 14, SpotSearch::ZeroAp)?
+                    if let Some(view) = try_open_next_map_spot(cv, frame, device, cancel, size, 14, SpotSearch::Interlude(max_ap))?
                     {
                         return Ok(Some(view));
                     }

@@ -21,29 +21,42 @@ struct Metadata {
     #[serde(default)]
     status_ups: Vec<Ember>,
 }
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
 }
 
-fn download(client: &reqwest::blocking::Client, url: &str) -> Result<serde_json::Value, String> {
+pub(super) fn client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// One public Atlas export; `what` names it in errors.
+pub(super) fn download(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    what: &str,
+) -> Result<serde_json::Value, String> {
     let response = client
         .get(url)
         .send()
-        .map_err(|_| "标准道具资料连接失败")?
+        .map_err(|_| format!("{what}连接失败"))?
         .error_for_status()
-        .map_err(|_| "标准道具资料服务暂不可用")?;
+        .map_err(|_| format!("{what}服务暂不可用"))?;
     let mut bytes = Vec::new();
     response
         .take(24 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| "读取标准道具资料失败")?;
+        .map_err(|_| format!("读取{what}失败"))?;
     if bytes.len() > 24 * 1024 * 1024 {
-        return Err("标准道具资料超出大小限制".into());
+        return Err(format!("{what}超出大小限制"));
     }
-    serde_json::from_slice(&bytes).map_err(|_| "标准道具资料格式无效".into())
+    serde_json::from_slice(&bytes).map_err(|_| format!("{what}格式无效"))
 }
 fn parse(items: serde_json::Value, servants: serde_json::Value) -> Result<Metadata, String> {
     let mut result = Metadata::default();
@@ -97,19 +110,17 @@ pub(crate) fn enrich(
         || now().saturating_sub(cached.updated) > 7 * 86400
     {
         let fetched = (|| {
-            let client = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|e| e.to_string())?;
+            let client = client()?;
             parse(
                 download(
                     &client,
                     &format!("https://api.atlasacademy.io/export/{region}/nice_item.json"),
+                    "标准道具资料",
                 )?,
                 download(
                     &client,
                     &format!("https://api.atlasacademy.io/export/{region}/basic_svt.json"),
+                    "标准道具资料",
                 )?,
             )
         })();

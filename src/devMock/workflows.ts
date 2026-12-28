@@ -2,6 +2,7 @@ import { preview } from "./bondCalculator";
 import { dismissibleItems, type CnActiveWorkflows, type DismissWorkflowDockItem } from "../types/activeWorkflows";
 import type { ServantFeed } from "../types/servantFeed";
 import type { ChaldeaWorkspace } from "../types/chaldeaAccount";
+import type { YearReviewResult } from "../types/yearReview";
 import type { EnhancementChoices } from "../types/emberWorkflow";
 import type { SchedulerPolicyPatch, SchedulerState, SchedulerTaskConfig, SchedulerTaskPatch } from "../types/scheduler";
 import type { InvokeArgs } from "./shared";
@@ -186,10 +187,39 @@ function mockWebhookUrl(raw: string): string | null {
   return url;
 }
 
+/** 星之年鉴样例：.context/year/data.js 的数据；立绘用一小块纯色 PNG，冠位里留几个空框。 */
+const devYearPortrait = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAKCAIAAAAcmWhZAAAAEUlEQVR4nGOw8uqBI4aB4AAAvsgqgUHQVdQAAAAASUVORK5CYII=";
+const devYearReview: YearReviewResult = {
+  status: "ready",
+  review: {
+    year: 2026, years: 10, name: "模拟御主", level: 170, joined: { year: 2016, month: 10, day: 1 }, loginDays: 3001,
+    pulls: 2400, fiveStars: 30, luck: { rate: 0.77, grade: "酋长" },
+    lifePulls: 20100, lifeFiveStars: 201, lifeLuck: { rate: 0.92, grade: "非酋" },
+    banners: [
+      { name: "Ｕ－奥尔加玛丽", pulls: 479, got: 6, portrait: devYearPortrait },
+      { name: "宫本武藏（剑士）", pulls: 341, got: 3, portrait: devYearPortrait },
+      { name: "太公望", pulls: 330, got: 1, portrait: devYearPortrait },
+      { name: "河上彦斋", pulls: 275, got: 2, portrait: devYearPortrait },
+    ],
+    questsLifetime: true, grandTotal: 1779,
+    grand: [["剑士", 295], ["弓兵", 83], ["枪兵", 141], ["骑兵", 218], ["魔术师", 70], ["暗匿者", 157], ["狂战士", 438], ["此处", 55], ["彼方", 322]]
+      .map(([label, count], index) => ({ label: String(label), count: Number(count), portrait: index % 3 === 2 ? null : devYearPortrait })),
+    pillarTotal: 701,
+    pillars: [["大蛇·冻土", 215], ["Ｍ·光谱", 182], ["类星体·创世记", 130], ["麦哲伦·星路", 116], ["马亚尔·永恒", 57], ["旋涡·剃刀", 1]]
+      .map(([name, count]) => ({ name: String(name), count: Number(count) })),
+    roster: { owned: 366, fiveStars: 116, level120: 12, level100: 18, bond10: 90, bond15: 9 },
+    capturedAt: Date.UTC(2026, 11, 28, 4),
+  },
+};
+
 export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Promise<T> {
   switch (cmd) {
     case "get_chaldea_workspace":
       return { active: false, phase: "idle", message: "", warnings: [], compatibility: null, snapshot: preview.snapshot } satisfies ChaldeaWorkspace as T;
+    case "get_year_review":
+      return clone(devYearReview) as T;
+    case "save_year_review":
+      return (typeof args.png === "string" && args.png ? "/dev/Downloads/星之年鉴.png" : null) as T;
     case "sync_chaldea":
     case "cancel_chaldea_sync":
       throw new Error("请在达·芬奇工房桌面端连接模拟器后同步迦勒底");
@@ -251,7 +281,7 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
             questCount: 8,
             quartzTotal: 7,
             autoRouteMode: "gateList",
-            gimmickNote: "迦勒底之门单列表剧情关，支持全自动队列或当前列表 0 AP 推进",
+            gimmickNote: "迦勒底之门单列表剧情关，支持全自动队列或当前列表推进",
           },
           {
             id: 9135,
@@ -275,7 +305,7 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
             questCount: 34,
             quartzTotal: 34,
             autoRouteMode: "listOnly",
-            gimmickNote: "迷宫格需手动选路，仅列圣晶石节点；打开房间列表后可自动推 0 AP 剧情",
+            gimmickNote: "迷宫格需手动选路，仅列圣晶石节点；打开房间列表后可自动推剧情",
           },
         ],
         updated: 1796680000,
@@ -296,7 +326,7 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
           chapterId: 9136,
           chapterName: "德川回天迷宫 大奥",
           autoRouteMode: "listOnly",
-          gimmickNote: "迷宫格需手动选路，仅列圣晶石节点；打开房间列表后可自动推 0 AP 剧情",
+          gimmickNote: "迷宫格需手动选路，仅列圣晶石节点；打开房间列表后可自动推剧情",
           quartzTotal: 34,
           quests: [
             { questId: 94071902, name: "第一幕 「德川的邀请」", spot: "御锭口", phaseCount: 3, rewardCount: 1, recommendLv: 80, noBattle: false, noContinue: false },
@@ -307,7 +337,7 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
         chapterId: id,
         chapterName: id === 8354 ? "圣诞节2018（冥界的圣诞快乐）" : "非灵长生存圈 通古斯卡·圣域",
         autoRouteMode: id === 8354 ? "gateList" : "singleMap",
-        gimmickNote: id === 8354 ? "迦勒底之门单列表剧情关，支持全自动队列或当前列表 0 AP 推进" : "单图多地点主线剧情（已排除 40 AP 讨伐战），支持全自动跨地点寻路",
+        gimmickNote: id === 8354 ? "迦勒底之门单列表剧情关，支持全自动队列或当前列表推进" : "单图多地点主线剧情（已排除 40 AP 讨伐战），支持全自动跨地点寻路",
         quartzTotal: 15,
         quests: [
           { questId: 94071002, name: "第1节 Beyond the walls of the world", spot: "Storm Border", phaseCount: 1, rewardCount: 1, recommendLv: 1, noBattle: true, noContinue: false },

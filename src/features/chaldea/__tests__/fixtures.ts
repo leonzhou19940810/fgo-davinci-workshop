@@ -1,3 +1,4 @@
+import type { YearReview } from "../../../types/yearReview";
 import type { ChaldeaAccountSnapshot, ChaldeaOwnedCard, ChaldeaWorkspace } from "../../../types/chaldeaAccount";
 
 export const card: ChaldeaOwnedCard = {
@@ -22,3 +23,13 @@ export const snapshot: ChaldeaAccountSnapshot = {
   mysticCodes: [{ instanceId: "mc-1", equipId: 1, level: 10, exp: null }], quests: [], warnings: [],
 };
 export const idle: ChaldeaWorkspace = { active: false, phase: "idle", message: "", warnings: [], compatibility: null, snapshot: null };
+export const yearReview: YearReview = {
+  year: 2026, years: 10, name: "模拟御主", level: 170, joined: { year: 2016, month: 10, day: 1 }, loginDays: 3001,
+  pulls: 2400, fiveStars: 30, luck: { rate: 0.77, grade: "酋长" }, lifePulls: 20100, lifeFiveStars: 201, lifeLuck: { rate: 0.92, grade: "非酋" },
+  banners: [{ name: "Ｕ－奥尔加玛丽", pulls: 479, got: 6, portrait: null }, { name: "太公望", pulls: 330, got: 0, portrait: "data:image/png;base64,AAAA" }],
+  questsLifetime: false, grandTotal: 1779, grand: [{ label: "剑士", count: 295, portrait: null }, { label: "弓兵", count: 1484, portrait: null }],
+  pillarTotal: 701,
+  pillars: [["大蛇·冻土", 215], ["Ｍ·光谱", 182], ["类星体·创世记", 130], ["麦哲伦·星路", 116], ["马亚尔·永恒", 57], ["旋涡·剃刀", 1]].map(([name, count]) => ({ name: String(name), count: Number(count) })),
+  roster: { owned: 366, fiveStars: 116, level120: 12, level100: 18, bond10: 90, bond15: 9 },
+  capturedAt: Date.UTC(2026, 11, 27, 16, 30),
+};

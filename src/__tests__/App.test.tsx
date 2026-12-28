@@ -309,6 +309,10 @@ describe("App active project restore", () => {
     await user.click(clear);
     expect(screen.getByRole("tab", { name: "推图", selected: true })).toBeVisible();
     expectSelection();
+    await user.click(screen.getByRole("button", { name: /开始多章连清/ }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_cn_chapter_clear_queue_workflow", {
+      projectId: "project-1", chapterIds: [1, 3], ignoreLedger: true, allowNaturalAp: true, allowAppleRecovery: false,
+    }));
   });
 
   it("opens basic settings from the top bar and restores the overview on close", async () => {

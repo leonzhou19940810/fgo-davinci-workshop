@@ -283,9 +283,10 @@ export interface ChapterClearStart {
   teamName: string;
   supportPinned?: boolean;
   bondRotationSummary?: Readonly<Pick<import("./project").BondRotationSettings, "enabled" | "autoFill">> | null;
-  start: (chapterId: number, allowNaturalAp: boolean) => Promise<ChapterClearWorkflow>;
+  start: (chapterId: number, options: { allowNaturalAp: boolean; allowAppleRecovery: boolean }) => Promise<ChapterClearWorkflow>;
   startQueue?: (options: {
     allowNaturalAp: boolean;
+    allowAppleRecovery: boolean;
     chapterIds: number[];
     ignoreLedger?: boolean;
   }) => Promise<ChapterClearWorkflow>;
@@ -294,10 +295,14 @@ export interface ChapterClearStart {
     chapterId?: number;
     chapterName?: string;
     pauseOnSpecialQuests?: boolean;
+    allowNaturalAp?: boolean;
+    allowAppleRecovery?: boolean;
   }) => Promise<ChapterClearWorkflow>;
   startStoryChapter?: (options: {
     chapterId: number;
     startFromQuestId?: number | null;
     questTeamOverrides?: Record<number, string>;
+    allowNaturalAp?: boolean;
+    allowAppleRecovery?: boolean;
   }) => Promise<ChapterClearWorkflow>;
 }

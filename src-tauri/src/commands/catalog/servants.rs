@@ -292,6 +292,16 @@ fn variant_recognition_names(
     names
 }
 
+/// Servants the CN server released after the installed assets were made: those
+/// still carry the Japanese name. A translated asset pack takes over by itself.
+fn released_cn_name(atlas_id: u32, name_cn: &str, name_jp: &str) -> Option<String> {
+    let name = match atlas_id {
+        106500 => "领主洛格雷斯",
+        _ => return None,
+    };
+    (name_cn == name_jp).then(|| name.into())
+}
+
 pub(crate) fn servants_data() -> Result<Arc<Vec<ServantInfo>>, String> {
     servants_data_for_server(Server::Jp)
 }
@@ -348,8 +358,9 @@ pub(crate) fn servants_data_for_server(server: Server) -> Result<Arc<Vec<Servant
                     } else {
                         string_field(s, &["nameCN", "name_cn"])
                     }?;
-                    let name_cn_server = string_field(s, &["nameCNServer", "name_cn_server"]);
                     let name_jp = string_field(s, &["nameJP", "name_jp"]).or_else(|| name_tw.clone())?;
+                    let name_cn_server = string_field(s, &["nameCNServer", "name_cn_server"])
+                        .or_else(|| released_cn_name(atlas_id, &name_cn, &name_jp));
                     let name_en = string_field(s, &["nameEN", "name_en", "name"]).unwrap_or_default();
                     let name_other = string_field(s, &["nameOther", "name_other"]);
                     let over_write_servant_names = servant_name_aliases(s);
@@ -554,4 +565,17 @@ pub(crate) fn selectable_servants_for_server(
             .cloned()
             .collect())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::released_cn_name;
+
+    #[test]
+    fn a_released_name_steps_aside_for_a_translated_asset_pack() {
+        let jp = "ロード・ログレス";
+        assert_eq!(released_cn_name(106500, jp, jp).as_deref(), Some("领主洛格雷斯"));
+        assert_eq!(released_cn_name(106500, "官方译名", jp), None);
+        assert_eq!(released_cn_name(505900, "花咲翁", "花咲翁"), None);
+    }
 }

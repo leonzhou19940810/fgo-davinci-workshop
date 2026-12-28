@@ -34,6 +34,7 @@
       },
       "elements": {
         "synthesisMenuTitle": {"template": "enhancement/synthesisMenuTitle", "region": {"x": 0.88, "y": 0, "w": 0.12, "h": 0.13}, "templateReferenceWidth": 1920, "minimumLumaRatio": 0.84, "threshold": 0.9},
+        "craftEssenceEntry": {"template": "enhancement/craftEssenceEntry", "region": {"x": 0.58, "y": 0.12, "w": 0.38, "h": 0.77}, "templateReferenceWidth": 1920, "minimumLumaRatio": 0.84, "threshold": 0.9},
         "bondEntry": {"template": "enhancement/bondEntry", "region": {"x": 0.58, "y": 0.12, "w": 0.38, "h": 0.77}, "templateReferenceWidth": 1920, "minimumLumaRatio": 0.84, "threshold": 0.9},
         "bondTitle": {"template": "enhancement/bondTitle", "region": {"x": 0.62, "y": 0, "w": 0.38, "h": 0.12}, "templateReferenceWidth": 1920, "minimumLumaRatio": 0.84, "threshold": 0.9},
         "bondEmpty": {"template": "enhancement/bondEmpty", "region": {"x": 0.015, "y": 0.66, "w": 0.28, "h": 0.23}, "templateReferenceWidth": 1920, "minimumLumaRatio": 0.84, "threshold": 0.9},

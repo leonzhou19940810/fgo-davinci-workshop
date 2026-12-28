@@ -216,6 +216,26 @@ pub(crate) fn get_servant_portrait_path(
     Ok(picked.map(|path| path.to_string_lossy().into_owned()))
 }
 
+/// The portrait chosen in the app, else the last of the four ascension arts.
+pub(super) fn saved_portrait_path<'a>(
+    app: &crate::ProfileApp,
+    servant_id: u32,
+    variants: &mut dyn Iterator<Item = &'a ServantInfo>,
+) -> Option<PathBuf> {
+    let servant_dir = resolve_servant_assets_dir(app)?.join(servant_id.to_string());
+    let settings = app.state::<Mutex<AppUiSettings>>();
+    let settings: &Mutex<AppUiSettings> = &settings;
+    variants
+        .filter_map(|variant| saved_portrait_id(settings, Some(&variant.variant_key)))
+        .find_map(|id| pick_portrait_by_id_in(&servant_dir, id))
+        .or_else(|| {
+            (1..=4)
+                .rev()
+                .find_map(|id| pick_portrait_by_id_in(&servant_dir, id))
+        })
+        .or_else(|| pick_portrait_in(&servant_dir))
+}
+
 #[derive(serde::Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PortraitOption {

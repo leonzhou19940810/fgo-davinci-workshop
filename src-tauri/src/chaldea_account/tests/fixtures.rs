@@ -57,7 +57,10 @@ fn complete() -> Value {
     "userSvtGrand":[{"grandGraphId":7,"userSvtId":"900719925474099312345","svtId":100100,"lv":100,"skillLv1":10,"treasureDeviceLv":2,"equipTarget1":{"userSvtId":"3","svtId":9400010,"lv":80,"limitCount":4,"secret":"DO-NOT-STORE"},"equipTarget2":null,"grandSvt":1,"script":{"secret":"DO-NOT-STORE"}}],
     "userItem":[{"itemId":6503,"num":"145"},{"itemId":101,"num":0}],
     "userEquip":[{"id":20,"equipId":4,"lv":10,"exp":123}],
-    "userQuest":[{"questId":93040401,"questPhase":3,"clearNum":1,"challengeNum":3,"status":3}]
+    "userQuest":[{"questId":93040401,"questPhase":3,"clearNum":1,"challengeNum":3,"status":3}],
+    "userGacha":[{"gachaId":"5003387","num":"479","createdAt":"1785296276"}],
+    "userGachaPickupCollateral":[{"gachaPickupCollateralGroupId":"942","getNum":"6","createdAt":"1785296276"}],
+    "userLogin":[{"userId":"90071992547409931","totalLoginCount":"3218","token":"DO-NOT-STORE"}]
 },"userLogin":[{"token":"DO-NOT-STORE"}]}}}]})
 }
 fn update(table: &str, rows: Value) -> String {

@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { renderWithTheme } from "../../../test/renderWithTheme";
 import { invoke, listen } from "../../../tauri";
+import type { BattleApRecoveryItem } from "../../../types/project";
 import type {
   ChapterClearPlan,
   ChapterClearWorkflow,
@@ -40,7 +41,7 @@ const mainInterludes: MainInterludeCatalog = {
       questCount: 8,
       quartzTotal: 7,
       autoRouteMode: "gateList",
-      gimmickNote: "迦勒底之门单列表剧情关，支持全自动队列或当前列表 0 AP 推进",
+      gimmickNote: "迦勒底之门单列表剧情关，支持全自动队列或当前列表推进",
     },
     {
       id: 9136,
@@ -48,7 +49,7 @@ const mainInterludes: MainInterludeCatalog = {
       questCount: 34,
       quartzTotal: 34,
       autoRouteMode: "listOnly",
-      gimmickNote: "迷宫格需手动选路，仅列圣晶石节点；打开房间列表后可自动推 0 AP 剧情",
+      gimmickNote: "迷宫格需手动选路，仅列圣晶石节点；打开房间列表后可自动推剧情",
     },
   ],
   updated: 1,
@@ -187,18 +188,48 @@ function starter() {
   };
 }
 
-it("requires an explicit natural AP opt-in and keeps resource safeguards visible", async () => {
-  const user = userEvent.setup(), start = starter();
+it("spends AP by default and follows the team's apples until the player opts out", async () => {
+  const user = userEvent.setup();
+  const start = { ...starter(), apRecoveryItems: ["rainbow", "gold", "copper"] as BattleApRecoveryItem[] };
   renderWithTheme(<ChapterClearPanel start={start} />);
   await openFreeQuests();
   await screen.findByText("月球之巅");
-  const toggle = screen.getByRole("checkbox", { name: "允许使用自然体力清理非 0 AP 自由关" });
-  expect(toggle).not.toBeChecked();
-  await user.click(toggle);
-  expect(screen.getByText("自然体 · 禁苹果/石/令咒")).toBeVisible();
-  expect(screen.getByText("禁茶壶/风暴罐")).toBeVisible();
-  await user.click(screen.getByRole("button", { name: /开始 自然体 首通清理/ }));
-  expect(start.start).toHaveBeenCalledExactlyOnceWith(404, true);
+  const spend = screen.getByRole("checkbox", { name: "照常消耗体力" });
+  const apples = screen.getByRole("checkbox", { name: "体力不足时自动吃苹果" });
+  expect(spend).toBeChecked();
+  expect(apples).toBeChecked();
+  expect(screen.getByText(/的设置使用：黄金果实、赤铜果实，.*不会用圣晶石/)).toBeVisible();
+  expect(screen.getByText("消耗体力 · 自动吃苹果")).toBeVisible();
+  expect(screen.getByText("禁石 · 禁令咒 · 禁茶壶/风暴罐")).toBeVisible();
+
+  await user.click(apples);
+  expect(screen.getByText("消耗体力 · 不吃苹果")).toBeVisible();
+  await user.click(apples);
+  await user.click(screen.getByRole("button", { name: "用「预配置队伍」开始首通清理" }));
+  expect(start.start).toHaveBeenCalledExactlyOnceWith(404, { allowNaturalAp: true, allowAppleRecovery: true });
+});
+
+it("cannot promise apples that the team has not configured, and never eats them in 0 AP mode", async () => {
+  const user = userEvent.setup();
+  const plain = { ...starter(), apRecoveryItems: ["rainbow"] as BattleApRecoveryItem[] };
+  const { unmount } = renderWithTheme(<ChapterClearPanel start={plain} />);
+  await openFreeQuests();
+  await screen.findByText("月球之巅");
+  const apples = screen.getByRole("checkbox", { name: "体力不足时自动吃苹果" });
+  expect(apples).toBeDisabled();
+  expect(apples).not.toBeChecked();
+  expect(screen.getByText(/当前队伍没有设置苹果/)).toBeVisible();
+  unmount();
+
+  const start = { ...starter(), apRecoveryItems: ["gold"] as BattleApRecoveryItem[] };
+  renderWithTheme(<ChapterClearPanel start={start} />);
+  await openFreeQuests();
+  await screen.findByText("月球之巅");
+  await user.click(screen.getByRole("checkbox", { name: "照常消耗体力" }));
+  expect(screen.queryByRole("checkbox", { name: "体力不足时自动吃苹果" })).toBeNull();
+  expect(screen.getByText("只打 0 AP")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "用「预配置队伍」开始 0 AP 首通清理" }));
+  expect(start.start).toHaveBeenCalledExactlyOnceWith(404, { allowNaturalAp: false, allowAppleRecovery: false });
 });
 
 it("prioritizes Ordeal Call III and starts only after an explicit click with the configured team", async () => {
@@ -210,8 +241,8 @@ it("prioritizes Ordeal Call III and starts only after an explicit click with the
   expect(screen.getAllByText("待核对")).toHaveLength(3);
   expect(screen.queryByText("首通完成")).not.toBeInTheDocument();
   expect(start.start).not.toHaveBeenCalled();
-  await user.click(screen.getByRole("button", { name: "用「预配置队伍」开始 0 AP 首通清理" }));
-  expect(start.start).toHaveBeenCalledExactlyOnceWith(404, false);
+  await user.click(screen.getByRole("button", { name: "用「预配置队伍」开始首通清理" }));
+  expect(start.start).toHaveBeenCalledExactlyOnceWith(404, { allowNaturalAp: true, allowAppleRecovery: false });
   expect(await screen.findByText("正在核对关卡")).toBeVisible();
   expect(screen.getByRole("button", { name: "停止清理" })).toBeEnabled();
   expect(screen.getByRole("combobox", { name: "首通章节" })).toBeDisabled();
@@ -300,7 +331,7 @@ it("keeps failed reads retryable without suggesting the chapter is finished", as
   await openFreeQuests();
   expect(await screen.findByRole("alert")).toHaveTextContent("章节读取失败：网络未连接");
   expect(screen.queryByText("清理完成")).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: /开始 0 AP 首通清理/ })).toBeDisabled();
+  expect(screen.getByRole("button", { name: /开始首通清理/ })).toBeDisabled();
   failed = false;
   await user.click(screen.getByRole("button", { name: "刷新清单与进度" }));
   expect(await screen.findByText("月球之巅")).toBeVisible();
@@ -436,7 +467,7 @@ it("switches to Main Interlude 0 AP story mode, previews whitelisted chapters, s
   expect(await screen.findByText("月球之巅")).toBeVisible();
   expect(screen.getByText("离线包 2026.12.08")).toBeVisible();
 
-  await user.click(screen.getByRole("radio", { name: "主线物语 0 AP" }));
+  await user.click(screen.getByRole("radio", { name: "主线物语" }));
   expect(await screen.findByText("圣诞节2018（冥界的圣诞快乐）")).toBeVisible();
   expect(screen.getByText("德川回天迷宫 大奥")).toBeVisible();
   // Stale data pack (>14d) shows non-blocking badge without disabling start buttons.
@@ -448,7 +479,7 @@ it("switches to Main Interlude 0 AP story mode, previews whitelisted chapters, s
   await user.click(screen.getAllByRole("button", { name: "查看清单" })[1]);
   expect(await screen.findByText("第一幕 「德川的邀请」")).toBeVisible();
   expect(screen.queryByRole("button", { name: /全自动章节推进/ })).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "用「预配置队伍」开始当前列表 0 AP 剧情推进" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "用「预配置队伍」开始当前列表剧情推进" })).toBeEnabled();
 
   // Auto-routable chapter (8354 Christmas) shows metadata tags + mid-chapter start selector + both buttons.
   await user.click(screen.getByRole("combobox", { name: "主线物语参考章节" }));
@@ -464,6 +495,8 @@ it("switches to Main Interlude 0 AP story mode, previews whitelisted chapters, s
   expect(start.startStoryChapter).toHaveBeenCalledExactlyOnceWith({
     chapterId: 8354,
     startFromQuestId: 94046908,
+    allowNaturalAp: true,
+    allowAppleRecovery: false,
   });
   expect(await screen.findByText("正在自动寻路并核对主线物语进度")).toBeVisible();
   expect(screen.getByText("已完成 0 节 · 已跳过 1 节 · 共 2 节")).toBeVisible();
@@ -489,19 +522,20 @@ it("labels special story quests, lets players assign per-quest teams or pause be
   await openFreeQuests();
   await screen.findByText("月球之巅");
   // Both free-quest (`chapter_clear`) and story (`story_clear`) modes forbid Command Spells.
-  expect(screen.getByText("0 AP · 禁石 · 禁令咒")).toBeVisible();
-  expect(screen.getByText("禁苹果/茶壶/风暴罐")).toBeVisible();
+  expect(screen.getByText("禁石 · 禁令咒 · 禁茶壶/风暴罐")).toBeVisible();
 
-  await user.click(screen.getByRole("radio", { name: "主线物语 0 AP" }));
+  await user.click(screen.getByRole("radio", { name: "主线物语" }));
   await screen.findByText("圣诞节2018（冥界的圣诞快乐）");
 
   // Toggle pause-on-special-quests in StoryList mode and verify payload.
   await user.click(screen.getByRole("checkbox", { name: /当前列表遇特殊\/高难关先暂停选队/ }));
-  await user.click(screen.getByRole("button", { name: "用「预配置队伍」开始当前列表 0 AP 剧情推进" }));
+  await user.click(screen.getByRole("button", { name: "用「预配置队伍」开始当前列表剧情推进" }));
   expect(start.startStoryList).toHaveBeenCalledWith({
     chapterId: 0,
     chapterName: "当前主线物语剧情列表",
     pauseOnSpecialQuests: true,
+    allowNaturalAp: true,
+    allowAppleRecovery: false,
   });
 
   // Pause the story workflow on a special quest and verify team switch dropdown on resume (excludes advancedMode grand team).
@@ -534,7 +568,7 @@ it("labels special story quests, lets players assign per-quest teams or pause be
   };
   await act(async () => listeners.get("cn-chapter-clear-workflow")?.());
   expect(await screen.findByText("特殊关卡")).toBeVisible();
-  expect(screen.getByText("0 AP · 禁石 · 禁令咒 · 禁苹果")).toBeVisible();
+  expect(screen.getByText("只打 0 AP")).toBeVisible();
   expect(screen.getByRole("button", { name: "导出脱敏诊断包" })).toBeEnabled();
   await user.click(screen.getByRole("combobox", { name: "继续时切换队伍" }));
   expect(screen.queryByRole("option", { name: /术冠/ })).not.toBeInTheDocument();
@@ -557,6 +591,8 @@ it("labels special story quests, lets players assign per-quest teams or pause be
     chapterId: 8354,
     startFromQuestId: null,
     questTeamOverrides: { 94046908: "boss-1" },
+    allowNaturalAp: true,
+    allowAppleRecovery: false,
   });
 });
 
@@ -668,7 +704,7 @@ it("displays Chaldea/Atlas battle intel (Break bars, classes, traits, CN restric
 
   // Pre-bundled battle intel flags Lv.50 forced-support Dubai boss as special in ChapterClearPanel
   await user.click(screen.getByRole("tab", { name: "推图" }));
-  await user.click(screen.getByRole("radio", { name: "主线物语 0 AP" }));
+  await user.click(screen.getByRole("radio", { name: "主线物语" }));
   await user.click((await screen.findAllByRole("button", { name: "查看清单" }))[0]);
   expect(await screen.findByText("特殊关卡 · 固定助战")).toBeVisible();
   expect(screen.getByText("Break 2管")).toBeVisible();
@@ -777,12 +813,13 @@ it("supports one-click Part 2 to OC4 multi-chapter queue selection, grouped prog
   const presetBtn = await screen.findByRole("button", { name: /一键勾选 第2部 第1章 → 奏章Ⅳ/ });
   await user.click(presetBtn);
   await user.click(screen.getByRole("checkbox", { name: /忽略已领台账/ }));
-  const launchBtn = screen.getByRole("button", { name: /开始多章 0 AP 连清（14 章 · 178 关）/ });
+  const launchBtn = screen.getByRole("button", { name: /开始多章连清（14 章 · 178 关）/ });
   await user.click(launchBtn);
   expect(startQueue).toHaveBeenCalledWith({
     chapterIds: preset.chapterIds,
     ignoreLedger: true,
-    allowNaturalAp: false,
+    allowNaturalAp: true,
+    allowAppleRecovery: false,
   });
 
   expect(await screen.findByText(/第 2\/2 章 · 第2部 第5.5章 地狱界曼荼罗 平安京/)).toBeVisible();
@@ -790,7 +827,7 @@ it("supports one-click Part 2 to OC4 multi-chapter queue selection, grouped prog
   expect(screen.getByText("非 0 AP 跳过")).toBeVisible();
 
   await user.click(screen.getByRole("button", { name: "仅重试跳过关卡（1）" }));
-  expect(invoke).toHaveBeenCalledWith("retry_skipped_cn_chapter_clear_workflow", { workflowId: "queue-1" });
+  expect(invoke).toHaveBeenCalledWith("retry_skipped_cn_chapter_clear_workflow", { workflowId: "queue-1", allowNaturalAp: true, allowAppleRecovery: false });
 });
 
 it("uses startQueue even when only 1 chapter is checked in the custom multi-chapter picker", async () => {
@@ -825,10 +862,9 @@ it("uses startQueue even when only 1 chapter is checked in the custom multi-chap
   // Dropdown defaults to 404; open custom picker and check ONLY 301 -> must invoke startQueue([301]), NOT start(404)!
   await user.click(await screen.findByRole("button", { name: "自定义多章勾选" }));
   await user.click(screen.getByRole("checkbox", { name: /Lostbelt No\.1 永久冻土帝国/ }));
-  await user.click(screen.getByRole("checkbox", { name: "允许使用自然体力清理非 0 AP 自由关" }));
-  await user.click(screen.getByRole("button", { name: /开始多章 自然体 连清（1 章 · 14 关）/ }));
+  await user.click(screen.getByRole("button", { name: /开始多章连清（1 章 · 14 关）/ }));
 
-  expect(startQueue).toHaveBeenCalledWith({ chapterIds: [301], ignoreLedger: false, allowNaturalAp: true });
+  expect(startQueue).toHaveBeenCalledWith({ chapterIds: [301], ignoreLedger: false, allowNaturalAp: true, allowAppleRecovery: false });
   expect(startSingle).not.toHaveBeenCalled();
 });
 
@@ -841,7 +877,7 @@ it("retries only eligible single-chapter skips, excluding previously claimed rew
   renderWithTheme(<ChapterClearPanel />);
   await openFreeQuests();
   await userEvent.setup().click(await screen.findByRole("button", { name: "仅重试跳过关卡（1）" }));
-  expect(invoke).toHaveBeenCalledWith("retry_skipped_cn_chapter_clear_workflow", { workflowId: "clear-1" });
+  expect(invoke).toHaveBeenCalledWith("retry_skipped_cn_chapter_clear_workflow", { workflowId: "clear-1", allowNaturalAp: true, allowAppleRecovery: false });
   expect(await screen.findByText("仅核对锁定关卡")).toBeVisible();
   expect(screen.queryByRole("button", { name: /仅重试跳过关卡/ })).toBeNull();
 });
@@ -855,7 +891,7 @@ it.each([
   renderWithTheme(<ChapterClearPanel start={{ ...starter(), bondRotationSummary: { enabled, autoFill } }} />);
   await openFreeQuests();
   expect(await screen.findByText(`满绊换人：${label}`)).toBeInTheDocument();
-  await user.click(screen.getByRole("radio", { name: "主线物语 0 AP" }));
+  await user.click(screen.getByRole("radio", { name: "主线物语" }));
   expect(screen.queryByText(/满绊换人/)).not.toBeInTheDocument();
 });
 
@@ -897,7 +933,7 @@ it.each(["light", "dark"] as const)("keeps a stopped selection locked until veri
   await user.click(await screen.findByRole("button", { name: "停止清理" }));
   const resume = await screen.findByRole("button", { name: "重新核对并继续" });
   expect(locked).toHaveBeenLastCalledWith(true);
-  expect(screen.queryByRole("button", { name: /开始 0 AP 首通清理/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /首通清理/ })).toBeNull();
   expect(screen.queryByRole("button", { name: "不换人继续" })).toBeNull();
   expect(screen.queryByRole("button", { name: "停止清理" })).toBeNull();
   expect(screen.getByRole("button", { name: "取消并清除任务" })).toBeEnabled();
@@ -914,7 +950,7 @@ it("allows explicit discard when all quests finished before a pending swap could
   };
   renderWithTheme(<ChapterClearPanel start={starter()} />);
   const cancel = await screen.findByRole("button", { name: "取消并清除任务" });
-  expect(screen.queryByRole("button", { name: /开始 0 AP 首通清理/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /首通清理/ })).toBeNull();
   await userEvent.setup().click(cancel);
   expect(invoke).toHaveBeenCalledWith("cancel_cn_chapter_clear_workflow", { workflowId: initial.id });
 });
@@ -983,7 +1019,7 @@ it("offers skipping the current chapter on a paused multi-chapter freeQueue and 
       { questId: 30702, chapterId: 307, chapterName: "平安京", title: "中川附近", spot: "贵族宅邸", status: "pending", completedRuns: 0, message: "待读取" },
       { questId: 30801, chapterId: 308, chapterName: "阿瓦隆", title: "康沃尔", spot: "康沃尔", status: "pending", completedRuns: 0, message: "待读取" },
     ],
-    message: "连续 3 关确认非 0 AP，疑似 0 AP 活动已结束或尚未开启，已暂停以防误跳",
+    message: "连续 3 关确认非 0 AP，当前没有首通 0 AP 活动，已暂停。要继续请重新开始并勾选「照常消耗体力」",
   };
   state = structuredClone(baseFreeQueue);
   const user = userEvent.setup();
@@ -1010,7 +1046,7 @@ it("separates the three modes and only permits manual progression for LB7", asyn
   renderWithTheme(<ChapterClearPanel start={start} />);
   const tabs = screen.getAllByRole("radio");
   expect(tabs).toHaveLength(3);
-  ["主线推进", "主线物语 0 AP", "自由关首通"].forEach((name, i) => expect(tabs[i]).toHaveAccessibleName(name));
+  ["主线推进", "主线物语", "自由关首通"].forEach((name, i) => expect(tabs[i]).toHaveAccessibleName(name));
   expect(screen.getByText("消耗自然体力")).toBeVisible();
   expect(screen.getByText("禁苹果 · 禁石 · 禁令咒")).toBeVisible();
   expect(screen.queryByText(/^0 AP/)).toBeNull();
@@ -1024,11 +1060,12 @@ it("separates the three modes and only permits manual progression for LB7", asyn
   expect(screen.getByText("涉及特殊远征与昼夜机制")).toBeVisible();
   expect(screen.getByRole("button", { name: /开始主线推进/ })).toBeDisabled();
   expect(invoke).not.toHaveBeenCalledWith("get_cn_main_story_plan", expect.anything());
-  await user.click(screen.getByRole("radio", { name: "主线物语 0 AP" }));
-  expect(screen.getByText("0 AP · 禁石 · 禁令咒 · 禁苹果")).toBeVisible();
+  await user.click(screen.getByRole("radio", { name: "主线物语" }));
+  expect(screen.getByRole("checkbox", { name: "照常消耗体力" })).toBeChecked();
+  expect(screen.getByText(/平时每个阶段 5 AP/)).toBeVisible();
   expect(screen.queryByText("消耗自然体力")).toBeNull();
   await openFreeQuests();
-  expect(screen.getByRole("checkbox", { name: /允许使用自然体力/ })).not.toBeChecked();
+  expect(screen.getByRole("checkbox", { name: "照常消耗体力" })).toBeChecked();
   expect(start.startStoryPush).not.toHaveBeenCalled();
 });
 
@@ -1173,8 +1210,8 @@ it("clears the old starting section and overrides when switching to a quick push
 });
 
 it.each([
-  ["free", "自由关首通"], ["freeQueue", "自由关首通"], ["storyList", "主线物语 0 AP"],
-  ["storyChapter", "主线物语 0 AP"], ["storyPush", "主线推进"],
+  ["free", "自由关首通"], ["freeQueue", "自由关首通"], ["storyList", "主线物语"],
+  ["storyChapter", "主线物语"], ["storyPush", "主线推进"],
 ] as const)("restores the %s workflow to its own tab", async (mode, tab) => {
   renderWithTheme(<ChapterClearPanel start={starter()} />);
   await openFreeQuests();

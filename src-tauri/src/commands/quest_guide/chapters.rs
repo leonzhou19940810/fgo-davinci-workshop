@@ -85,7 +85,7 @@ const MAIN_INTERLUDE_SPECS: &[MainInterludeSpec] = &[
         include_event: true,
         only_quartz_milestones: false,
         auto_route_mode: MainInterludeRouteMode::GateList,
-        gimmick_note: "迦勒底之门单列表剧情关，支持全自动队列或当前列表 0 AP 推进",
+        gimmick_note: "迦勒底之门单列表剧情关，支持全自动队列或当前列表推进",
     },
     MainInterludeSpec {
         chapter_id: 9135,
@@ -117,7 +117,7 @@ const MAIN_INTERLUDE_SPECS: &[MainInterludeSpec] = &[
         include_event: false,
         only_quartz_milestones: false,
         auto_route_mode: MainInterludeRouteMode::ListOnly,
-        gimmick_note: "仅推进已开放的 0 AP 剧情关。点数不足时请用左上角声呐扫描「+」格子或清理探查点，再重新核对并继续",
+        gimmick_note: "仅推进已开放的剧情关。点数不足时请用左上角声呐扫描「+」格子或清理探查点，再重新核对并继续",
     },
     MainInterludeSpec {
         chapter_id: 9136,
@@ -125,7 +125,7 @@ const MAIN_INTERLUDE_SPECS: &[MainInterludeSpec] = &[
         include_event: false,
         only_quartz_milestones: true,
         auto_route_mode: MainInterludeRouteMode::ListOnly,
-        gimmick_note: "迷宫格需手动选路，仅列圣晶石节点；打开房间列表后可自动推 0 AP 剧情",
+        gimmick_note: "迷宫格需手动选路，仅列圣晶石节点；打开房间列表后可自动推剧情",
     },
 ];
 

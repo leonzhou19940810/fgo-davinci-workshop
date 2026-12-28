@@ -81,7 +81,6 @@ pub(in crate::commands::automation::cn_chapter_clear) fn verified_story_tap(
     policy: StoryApPolicy,
     catalog_ap: Option<u32>,
 ) -> Result<(Point, u32), String> {
-    validate_story_row_eligible(expected, policy, catalog_ap)?;
     if policy != StoryApPolicy::ZeroOnly
         && super::super::story_phase::blocked_story_push_view(
             live,
@@ -94,8 +93,20 @@ pub(in crate::commands::automation::cn_chapter_clear) fn verified_story_tap(
             ),
         )
     {
+        validate_story_row_eligible(expected, policy, catalog_ap)?;
         return Err("当前地图标题不清或涉及机关、非主线关卡、LB7，未点击剧情关卡".into());
     }
+    verified_row_tap(expected, live, policy, catalog_ap)
+}
+
+/// Main Interlude maps carry gates and mechanisms of their own, so only the row counts.
+fn verified_row_tap(
+    expected: &StoryQuestRow,
+    live: &StoryQuestListView,
+    policy: StoryApPolicy,
+    catalog_ap: Option<u32>,
+) -> Result<(Point, u32), String> {
+    validate_story_row_eligible(expected, policy, catalog_ap)?;
     if let Some(action) = &live.map_action {
         return Err(format!(
             "地图状态已变化（{}），未点击剧情关卡",
@@ -127,7 +138,12 @@ pub(in crate::commands::automation::cn_chapter_clear) fn verified_story_entry(
         return Ok((fresh.tap, fresh.ap));
     }
     let policy = workflow.story_policy();
-    verified_story_tap(expected, live, policy, catalog_ap)
+    let verified = if workflow.mode == ChapterClearMode::StoryPush {
+        verified_story_tap(expected, live, policy, catalog_ap)
+    } else {
+        verified_row_tap(expected, live, policy, catalog_ap)
+    };
+    verified
         .map(|(tap, ap)| (tap, Some(ap)))
         .map_err(|reason| {
             if let Some(offer) = find_matching_story_row(&live.rows, expected)
@@ -397,14 +413,20 @@ impl StoryPort for DevicePort {
     async fn auto_locate_story_list(&mut self) -> Result<Option<StoryQuestListView>, String> {
         self.checked()?;
         let cancel = self.cancel_handle();
-        if self.checked()?.workflow.mode == ChapterClearMode::StoryPush {
+        let workflow = self.checked()?.workflow;
+        if workflow.mode == ChapterClearMode::StoryPush {
             return crate::commands::automation::cn_chapter::open_current_story_map(
                 self.app.clone(),
                 cancel,
             )
             .await;
         }
-        open_cn_main_interlude_story_list(self.app.clone(), cancel).await
+        open_cn_main_interlude_story_list(
+            self.app.clone(),
+            workflow.interlude_ap_ceiling(),
+            cancel,
+        )
+        .await
     }
     async fn scroll_list_down(&mut self) -> Result<(), String> {
         self.checked()?;
@@ -619,14 +641,52 @@ impl StoryPort for DevicePort {
         config: RunConfig,
         attempt: String,
     ) -> Result<BattleOutcome, String> {
+        let expected = {
+            let store = self.app.state::<ChapterClearWorkflowStore>();
+            let state = store.0.lock_or_recover();
+            state.story_device.clone()
+        };
+        let Some(expected) = expected else {
+            self.checked()?;
+            return self.run_battle_inner(config, attempt, None).await;
+        };
+        self.battle_on_device(config, attempt, expected).await
+    }
+}
+
+impl DevicePort {
+    /// The free queue binds no device for its whole run. An apple must still be
+    /// eaten on the device whose dialog was read.
+    pub(super) async fn refill_on_device(
+        &mut self,
+        config: RunConfig,
+    ) -> Result<BattleOutcome, String> {
+        let saved = self.checked()?;
+        let expected = {
+            let settings = self.app.state::<Mutex<AdbDeviceSettings>>();
+            let settings = settings.lock_or_recover();
+            super::super::StoryDevice::manual(&saved, settings.selection_revision, &settings)?
+        };
+        let app = self.app.clone();
+        let store = app.state::<ChapterClearWorkflowStore>();
+        store.0.lock_or_recover().bind_refill_device(self.generation, Some(expected.clone()));
+        let outcome = self
+            .battle_on_device(config, uuid::Uuid::new_v4().to_string(), expected)
+            .await;
+        store.0.lock_or_recover().bind_refill_device(self.generation, None);
+        outcome
+    }
+
+    async fn battle_on_device(
+        &mut self,
+        config: RunConfig,
+        attempt: String,
+        expected: super::super::StoryDevice,
+    ) -> Result<BattleOutcome, String> {
         use std::future::{poll_fn, Future};
         let saved = self.checked()?;
         let app = self.app.clone();
         let store = app.state::<ChapterClearWorkflowStore>();
-        let expected = store.0.lock_or_recover().story_device.clone();
-        let Some(expected) = expected else {
-            return self.run_battle_inner(config, attempt, None).await;
-        };
         let chapter = self.cancel_handle();
         let mut battle = std::pin::pin!(self.run_battle_inner(config, attempt, None));
         // The launcher captures the selected serial and installs the battle handle
@@ -820,6 +880,50 @@ mod tests {
             .unwrap();
         assert!(control.cancel_changed_story_device(&settings));
         assert!(!unrelated.cancellation().is_cancelled());
+    }
+
+    #[test]
+    fn selecting_another_device_cancels_a_free_quest_refill() {
+        use super::super::super::{workflow, Control};
+        use crate::runner::{BattleRunHandle, RunnerState};
+        let project =
+            crate::commands::projects::new_project("首通".into(), false, Default::default());
+        let saved = workflow::new_story_list_saved(
+            RunConfig::from_project(&project),
+            0,
+            "首通".into(),
+            Some("A".into()),
+        );
+        let settings = Mutex::new(AdbDeviceSettings {
+            selected_adb_serial: Some("A".into()),
+            selection_revision: 7,
+            ..Default::default()
+        });
+        let device = StoryDevice::manual(&saved, 7, &settings.lock_or_recover()).unwrap();
+        for bound in [true, false] {
+            settings.lock_or_recover().selected_adb_serial = Some("A".into());
+            settings.lock_or_recover().selection_revision = 7;
+            let run = Arc::new(BattleRunHandle::new(
+                uuid::Uuid::nil(),
+                RunnerState::Running,
+                Some(1),
+            ));
+            let mut control = Control {
+                working: true,
+                generation: 3,
+                current: Some(saved.clone()),
+                battle: Some(run.clone()),
+                ..Default::default()
+            };
+            control.bind_refill_device(3, Some(device.clone()));
+            // A late clean-up of an older run must not unbind this one.
+            control.bind_refill_device(if bound { 2 } else { 3 }, None);
+            settings.lock_or_recover().selected_adb_serial = Some("B".into());
+            settings.lock_or_recover().selection_revision = 8;
+            assert_eq!(control.cancel_changed_story_device(&settings), bound);
+            assert_eq!(run.cancel.load(Ordering::Acquire), bound);
+            assert_eq!(control.cancel.load(Ordering::Acquire), bound);
+        }
     }
 
     #[test]

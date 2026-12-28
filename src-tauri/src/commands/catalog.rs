@@ -17,6 +17,8 @@ mod account;
 pub(crate) use account::account_catalog;
 mod account_metadata;
 pub(crate) use account_metadata::enrich as enrich_account_metadata;
+mod year_review_facts;
+pub(crate) use year_review_facts::{gacha_facts, servant_facts, year_review_portrait};
 
 pub(crate) mod autofill;
 mod data;

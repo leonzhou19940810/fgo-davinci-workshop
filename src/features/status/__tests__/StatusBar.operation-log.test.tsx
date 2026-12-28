@@ -61,6 +61,8 @@ describe("StatusBar", () => {
     expect(screen.getByText(/Mash 仍在持续开发中/)).toBeInTheDocument();
     expect(screen.getByText("Mash · ZaiZheTingDun")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /上游开源仓库/ })).toBeInTheDocument();
+    expect(screen.getByText("年度总结的统计思路参考了 Chaldea（AGPL-3.0），感谢 chaldea-center 开源。")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Chaldea 项目/ })).toBeInTheDocument();
 
     // Upstream QR codes stay collapsed by default until explicitly expanded.
     expect(screen.queryByAltText("微信支持作者二维码")).not.toBeInTheDocument();

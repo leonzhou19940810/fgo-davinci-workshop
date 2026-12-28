@@ -43,9 +43,12 @@ pnpm module test 05        # 只跑这个方框的测试
 | 打完回到地图后读不清 | 06 关卡导航 | `src-tauri/src/commands/automation/cn_chapter/map_view.rs` | 报错「地图画面或输入映射已变化」等 | `cargo test --manifest-path src-tauri/Cargo.toml map_reload` |
 | 弹窗没关掉，或不敢关 | 06 关卡导航 | `src-tauri/src/commands/automation/cn_nav/modal_registry.rs` | 报错里写的弹窗文字 | `cargo test --manifest-path src-tauri/Cargo.toml modal_registry` |
 | 推图换人后，编队没跟着变 | 07 主线推图 | `src-tauri/src/commands/automation/cn_chapter_clear/rotation.rs` | chapter-clear-workflow.json 里的 unfollowed | `cargo test --manifest-path src-tauri/Cargo.toml a_swap_written_to_the_saved_team` |
+| 奏章被认成虚数海图 | 07 主线推图 | `src-tauri/src/commands/automation/cn_chapter/story_map.rs` | 提示「虚数海图未确认…」 | `cargo test --manifest-path src-tauri/Cargo.toml ordeal_call_one_is_not` |
+| 自由关打完两场，最后一场自己停住 | 07 主线推图 | `src-tauri/src/commands/automation/cn_chapter_clear/workflow/queue.rs` | chapter-clear-workflow.json 里的 message 和 observedRemaining | `cargo test --manifest-path src-tauri/Cargo.toml last_battle` |
 | 主线暂停后不能继续 | 07 主线推图 | `src-tauri/src/commands/automation/cn_chapter_clear.rs` | chapter-clear-workflow.json 里的 message | `cargo test --manifest-path src-tauri/Cargo.toml unread_ap_confirmation_is_bound` |
 | 费用读不清，或读对了还停 | 07 主线推图 | `src-tauri/src/commands/automation/cn_chapter_clear/story_phase.rs` | 提示里「读到 X，上限 Y」 | `cargo test --manifest-path src-tauri/Cargo.toml a_price_in_passing_light_is_read_again` |
 | 体力不够时没等或没吃苹果 | 07 主线推图 | `src-tauri/src/commands/automation/cn_chapter_clear/runtime/story_port.rs` | chapter-clear-workflow.json 里的 apPolicy | `cargo test --manifest-path src-tauri/Cargo.toml natural_ap_pauses_on_recovery` |
+| 自由关首通不吃苹果，或 0 AP 活动结束后全被跳过 | 07 主线推图 | `src-tauri/src/commands/automation/cn_chapter_clear/workflow/refill.rs` | chapter-clear-workflow.json 里的 allowNaturalAp 和 allowAppleRecovery | `cargo test --manifest-path src-tauri/Cargo.toml free_apples` |
 | 满绊没停 | 08 满绊与续刷 | `src-tauri/src/runner/results/bond.rs` | 来源为 BattleResultBond 的日志 | `cargo test --manifest-path src-tauri/Cargo.toml a_full_bond_without_a_bound_quest` |
 | 满绊没换候补 | 08 满绊与续刷 | `src-tauri/src/commands/automation/cn_bond_rotation.rs` | battle-maintenance.json 里的 rotationRecord | `cargo test --manifest-path src-tauri/Cargo.toml only_current_cap_triggers_rotation` |
 | 换人太慢，或在列表里找不到人 | 08 满绊与续刷 | `src-tauri/src/commands/automation/cn_bond_rotation_game.rs` | battle-maintenance.json 里的 rotationRecord | `cargo test --manifest-path src-tauri/Cargo.toml a_full_walk_covers_the_list_once` |
@@ -59,6 +62,7 @@ pnpm module test 05        # 只跑这个方框的测试
 | 种火补刷完不强化 | 09 从者强化 | `src-tauri/src/commands/automation/cn_ember_workflow/runtime.rs` | ember-workflow.json 里的阶段 | `cargo test --manifest-path src-tauri/Cargo.toml multiple_batches_and_refills` |
 | 种火规划算得不对 | 09 从者强化 | `src/features/quests/EmberPlanDialog.tsx` | 规划窗口里读到的库存和倍率 | `pnpm exec vitest run src/features/quests/__tests__/Planning.test.tsx` |
 | 背包满了没自动强化 | 09 从者强化 | `src-tauri/src/runner/results/inventory_full.rs` | 「仓库容量不足」 | `cargo test --manifest-path src-tauri/Cargo.toml inventory_full` |
+| 做丸子时提示无法识别当前页面 | 10 礼装与抽取 | `src-tauri/src/commands/automation/cn_enhancement_entry.rs` | 「正在前往概念礼装强化页」之后停在哪一页 | `cargo test --manifest-path src-tauri/Cargo.toml pellets_are_reached_from_the_terminal` |
 | 礼装选错素材 | 10 礼装与抽取 | `src-tauri/src/craft_essence_enhancement_runner/material_selection.rs` | 礼装强化页的运行状态 | `cargo test --manifest-path src-tauri/Cargo.toml bomb_policy_uses_first_safe_candidate` |
 | 每日友情召唤没执行 | 10 礼装与抽取 | `src-tauri/src/commands/automation/cn_daily_friend_summon.rs` | scheduler.json 里的执行结果 | `cargo test --manifest-path src-tauri/Cargo.toml low_resolution_at_entry_or_after_recovery` |
 | 奖池点的位置不对 | 10 礼装与抽取 | `src-tauri/src/commands/automation/lottery_draw/position.rs` | lottery-draw-position.json | `cargo test --manifest-path src-tauri/Cargo.toml saved_position_is_reloaded` |
@@ -66,6 +70,7 @@ pnpm module test 05        # 只跑这个方框的测试
 | 任务栏显示不对 | 11 排程与通知 | `src-tauri/src/commands/automation/cn_active_workflows.rs` | 各任务自己的 json 文件 | `pnpm exec vitest run src/features/workflows/__tests__/WorkflowDock.test.tsx` |
 | 通知没收到 | 11 排程与通知 | `src-tauri/src/webhook.rs` | scheduler.json 里的通知设置 | `cargo test --manifest-path src-tauri/Cargo.toml webhook` |
 | 余量不对，或同步没更新 | 12 迦勒底同步 | `src-tauri/src/commands/packet_capture/chaldea.rs` | chaldea-account.json 里的时间 | `cargo test --manifest-path src-tauri/Cargo.toml standard_ids_keep_zero_distinct` |
+| 星之年鉴的抽数或五星不对 | 12 迦勒底同步 | `src-tauri/src/chaldea_account/year_review.rs` | chaldea-account.json 里的 userGacha、userGachaPickupCollateral | `cargo test --manifest-path src-tauri/Cargo.toml a_copy_fused_into_an_old_servant_is_still_counted` |
 | 手机授权或证书装不上 | 12 迦勒底同步 | `src-tauri/src/packet_capture/certificate.rs` | 抓包页的提示 | `cargo test --manifest-path src-tauri/Cargo.toml packet_capture::certificate` |
 | 设备连着却说占用 | 13 设备与点击 | `src-tauri/src/device_operation.rs` | 状态栏里的设备，device-locks 文件夹 | `cargo test --manifest-path src-tauri/Cargo.toml a_hold_also_keeps_other_windows` |
 | 点击没反应 | 13 设备与点击 | `src-tauri/src/touch/mod.rs` | 日志里的 [touch] backend selected | `cargo test --manifest-path src-tauri/Cargo.toml persisted_adb_choice_disables_scrcpy` |
@@ -159,7 +164,7 @@ pnpm module test 05        # 只跑这个方框的测试
 
 - 入口：`start_cn_chapter_clear_workflow`、`start_cn_chapter_clear_queue_workflow`、`start_cn_main_story_push_workflow`、`resume_cn_chapter_clear_workflow`
 - 自己的存档：`chapter-clear-workflow.json`、`chapter-clear-attempt.json`、`first-clear-ledger.json`
-- 文件：`src/features/quests/ChapterClearPanel.tsx`、`src/features/quests/MainStoryFields.tsx`、`src/features/quests/StoryPushStatus.tsx`、`src/features/quests/useMainStory.ts`、`src/features/quests/__tests__/ChapterClearPanel.test.tsx`、`src/types/chapterClear.ts`、`src-tauri/src/commands/automation/cn_chapter_clear*`、`src-tauri/src/automation_sim/`、`sidecar/cv-code/mash_cv/cn_story_quest.py`、`sidecar/cv-code/tests/test_cn_story_quest.py`
+- 文件：`src/features/quests/ChapterClearPanel.tsx`、`src/features/quests/FreeQuestApFields.tsx`、`src/features/quests/freeQuestAp.ts`、`src/features/quests/MainStoryFields.tsx`、`src/features/quests/StoryPushStatus.tsx`、`src/features/quests/useMainStory.ts`、`src/features/quests/__tests__/ChapterClearPanel.test.tsx`、`src/types/chapterClear.ts`、`src-tauri/src/commands/automation/cn_chapter_clear*`、`src-tauri/src/automation_sim/`、`sidecar/cv-code/mash_cv/cn_story_quest.py`、`sidecar/cv-code/tests/test_cn_story_quest.py`
 - 测试：`pnpm module test 07`
 
 ### 08 满绊与续刷
@@ -202,9 +207,9 @@ pnpm module test 05        # 只跑这个方框的测试
 
 抓包、导入登录资料、账号快照和余量显示。
 
-- 入口：`start_packet_capture`、`import_manual_capture_file`、`sync_chaldea`、`get_chaldea_workspace`、`get_account_resource_counts`
+- 入口：`start_packet_capture`、`import_manual_capture_file`、`sync_chaldea`、`get_chaldea_workspace`、`get_account_resource_counts`、`get_year_review`
 - 自己的存档：`chaldea-account.json`
-- 文件：`src/features/packet-capture/`、`src/features/chaldea/`、`src/features/battle/AccountResourceSnapshot.tsx`、`src/features/battle/useAccountResourceCounts.ts`、`src/features/battle/__tests__/useAccountResourceCounts.test.tsx`、`src/styles/chaldea.css`、`src/styles/packet-capture.css`、`src/types/accountResources.ts`、`src/types/chaldeaAccount.ts`、`src/types/packetCapture.ts`、`src-tauri/src/commands/packet_capture*`、`src-tauri/src/packet_capture/`、`src-tauri/src/chaldea_account/`
+- 文件：`src/features/packet-capture/`、`src/features/chaldea/`、`src/features/battle/AccountResourceSnapshot.tsx`、`src/features/battle/useAccountResourceCounts.ts`、`src/features/battle/__tests__/useAccountResourceCounts.test.tsx`、`src/styles/chaldea.css`、`src/styles/packet-capture.css`、`src/types/accountResources.ts`、`src/types/chaldeaAccount.ts`、`src/types/yearReview.ts`、`src/types/packetCapture.ts`、`src-tauri/src/commands/packet_capture*`、`src-tauri/src/packet_capture/`、`src-tauri/src/chaldea_account/`
 - 测试：`pnpm module test 12`
 
 ### 13 设备与点击

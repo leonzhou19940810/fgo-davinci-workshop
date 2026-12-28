@@ -49,7 +49,7 @@ function GroupedMaterialCards({ rows, emptyLabel }: { rows: GroupedCardSummary[]
   </table>;
 }
 
-const labels: Record<string, string> = { userGame: "御主", userItem: "道具", userSvt: "持有卡片", userSvtStorage: "灵基保管室", userSvtCollection: "从者记录", userSvtAppendPassiveSkill: "附加技能解锁", userSvtAppendPassiveSkillLv: "附加技能等级", userSvtCoin: "从者硬币", userSvtGrand: "冠位", userEquip: "御主礼装", userQuest: "关卡进度" };
+const labels: Record<string, string> = { userGame: "御主", userItem: "道具", userSvt: "持有卡片", userSvtStorage: "灵基保管室", userSvtCollection: "从者记录", userSvtAppendPassiveSkill: "附加技能解锁", userSvtAppendPassiveSkillLv: "附加技能等级", userSvtCoin: "从者硬币", userSvtGrand: "冠位", userEquip: "御主礼装", userQuest: "关卡进度", userGacha: "召唤次数", userGachaPickupCollateral: "推荐召唤", userLogin: "登录天数" };
 const domains = { servants: "持有从者", essences: "概念礼装", embers: "种火", statusUps: "芙芙", items: "道具", bond: "羁绊", grand: "冠位", unknown: "未分类" };
 
 function groupMaterialCards(cards: ChaldeaOwnedCard[], kind: "ember" | "statusUp"): GroupedCardSummary[] {

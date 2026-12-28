@@ -4,6 +4,7 @@
 mod parse;
 mod resources;
 mod store;
+pub(crate) mod year_review;
 pub(crate) use resources::AccountResourceCounts;
 pub(crate) use store::AccountStore;
 
@@ -66,6 +67,9 @@ pub(crate) struct MasterInfo {
     pub mana: Option<u64>,
     pub rare_prism: Option<u64>,
     pub friend_code: Option<String>,
+    /// Seconds since epoch, like every date the game sends.
+    #[serde(default, skip_serializing)]
+    pub created_at: Option<u64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

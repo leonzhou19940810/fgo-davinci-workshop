@@ -7,7 +7,7 @@ use super::{
     interrupted, ChapterClearMode, ChapterClearQuestStatus, ChapterClearSkipReason,
     ChapterClearStage, Saved,
 };
-use crate::commands::automation::cn_chapter::{ChapterQuestObservation, NavError};
+use crate::commands::automation::cn_chapter::{CardEntry, ChapterQuestObservation, NavError};
 use crate::commands::quest_guide::ChapterClearPlan;
 use crate::commands::quest_guide::ChapterClearQuest;
 use crate::runner::RunConfig;
@@ -22,8 +22,18 @@ struct SimQuest {
     unknown: bool,
 }
 mod bond_rotation;
+mod free_apples;
 
 struct Simulation {
+    /// AP from one apple, in the order they are eaten. The last one repeats.
+    apple_ap: Vec<u32>,
+    refill_returns_to_list: bool,
+    refill_error: Option<String>,
+    /// The runner could not name the page behind the dialog.
+    refill_unnamed: bool,
+    refill_stays_open: bool,
+    refills: Vec<RunConfig>,
+    ap_prompt_open: bool,
     rotation: bond_rotation::Game,
     claimed: Vec<u32>,
     coordinator: crate::device_operation::DeviceOperationCoordinator,
@@ -48,6 +58,12 @@ struct Simulation {
     fatal_diagnosis_after: Option<u32>,
     stop_after: bool,
     no_progress: bool,
+    /// Looks after each battle that still show the card from before it.
+    late_card: u32,
+    /// The late card has no readable progress at all.
+    late_card_blank: bool,
+    late_looks: u32,
+    card_waits: u32,
     disconnect_after_win: bool,
     probe_error: Option<NavError>,
     entered_ap: Option<u32>,
@@ -99,6 +115,13 @@ impl Simulation {
             .collect();
         let saved = new_saved(config, plan, Some("test-device".into()));
         Self {
+            apple_ap: vec![100],
+            refill_returns_to_list: false,
+            refill_error: None,
+            refill_unnamed: false,
+            refill_stays_open: false,
+            refills: vec![],
+            ap_prompt_open: false,
             rotation: Default::default(),
             claimed: vec![],
             coordinator: Default::default(),
@@ -123,6 +146,10 @@ impl Simulation {
             fatal_diagnosis_after: None,
             stop_after: false,
             no_progress: false,
+            late_card: 0,
+            late_card_blank: false,
+            late_looks: 0,
+            card_waits: 0,
             disconnect_after_win: false,
             probe_error: None,
             entered_ap: None,
@@ -215,9 +242,19 @@ impl Port for Simulation {
             self.navigation = Some(self.coordinator.reserve(
                 crate::device_operation::DeviceOperation::NavigateMenus)?);
         }
-        Ok(self.observation(id))
+        let mut view = self.observation(id);
+        if self.late_looks > 0 {
+            self.late_looks -= 1;
+            view.progress = view.progress.map(|n| n - 1).filter(|_| !self.late_card_blank);
+            view.total = view.total.filter(|_| !self.late_card_blank);
+            view.reward_claimed = Some(false);
+        }
+        Ok(view)
     }
-    async fn enter(&mut self, id: u32, expected_ap: u32) -> Result<ChapterQuestObservation, String> {
+    async fn wait_for_card(&mut self) {
+        self.card_waits += 1;
+    }
+    async fn enter(&mut self, id: u32, expected_ap: u32) -> Result<(ChapterQuestObservation, CardEntry), String> {
         assert!(self.navigation.is_some(), "probe and entry must share ownership");
         if let Some(ap) = self.entered_ap {
             self.actual.get_mut(&id).unwrap().ap = ap;
@@ -237,14 +274,61 @@ impl Port for Simulation {
         if observation.ap != Some(expected_ap) {
             return Err("AP 已变化".into());
         }
-        if self.ap < expected_ap {
-            use crate::commands::automation::cn_nav::{arbitrate_cn_modal, CnModalDecision};
-            let popup = arbitrate_cn_modal(Some(crate::screen::Screen::APRecovery), &[], &[], &[], &[]);
-            if let CnModalDecision::PauseDanger { reason, .. } = popup {
-                return Err(reason);
-            }
+        assert!(!self.ap_prompt_open, "the AP dialog still covers the list");
+        self.ap_prompt_open = self.ap < expected_ap;
+        let entry = if self.ap_prompt_open { CardEntry::OutOfAp } else { CardEntry::Arrived };
+        Ok((observation, entry))
+    }
+    async fn refill(&mut self, config: RunConfig) -> Result<BattleOutcome, String> {
+        use crate::runner::StoryApRecoveryOutcome::*;
+        self.coordinator.require_idle().expect("the refill needs the device");
+        assert!(self.ap_prompt_open && config.story_recovery_only && config.story_clear);
+        self.refills.push(config);
+        let mut usage = crate::runner::BattleRunApRecoveryUsage::default();
+        let spent = self.apples > 0 && self.refill_error.is_none();
+        if spent {
+            let index = (self.refills.len() - 1).min(self.apple_ap.len() - 1);
+            self.apples -= 1;
+            self.ap += self.apple_ap[index];
+            self.ap_prompt_open = false;
+            usage.gold = 1;
         }
-        Ok(observation)
+        Ok(BattleOutcome {
+            ap_recovery_usage: usage,
+            story_ap_recovery: match (&self.refill_error, spent) {
+                (None, true) if self.refill_unnamed => Some(UncertainOutcome),
+                (Some(_), _) => None,
+                (None, true) => Some(ConsumedAndClosed),
+                (None, false) => Some(DepletedOrLimitReached),
+            },
+            bond_observations: vec![],
+            team_verification_skipped: false,
+            returned_to_map: false,
+            reached_settlement: false,
+            attempt_id: "refill".into(),
+            finished: self.refill_error.is_none() && !self.refill_unnamed,
+            completed: 0,
+            cancelled: false,
+            stop_after: false,
+            error_message: self.refill_error.clone().or_else(|| {
+                self.refill_unnamed.then(|| UncertainOutcome.pause_reason().unwrap().into())
+            }),
+        })
+    }
+    async fn after_refill(
+        &mut self,
+        _view: &ChapterQuestObservation,
+        ap: u32,
+    ) -> Result<Option<CardEntry>, String> {
+        if self.refill_returns_to_list {
+            return Ok(None);
+        }
+        self.ap_prompt_open = self.ap < ap || self.refill_stays_open;
+        Ok(Some(if self.ap_prompt_open { CardEntry::OutOfAp } else { CardEntry::Arrived }))
+    }
+    async fn dismiss_ap_prompt(&mut self) -> Result<(), String> {
+        self.ap_prompt_open = false;
+        Ok(())
     }
     async fn battle(
         &mut self,
@@ -289,6 +373,7 @@ impl Port for Simulation {
             self.ap -= q.ap;
             assert!(q.progress < q.total);
             q.progress += 1;
+            self.late_looks = self.late_card;
             if q.progress == q.total {
                 self.quartz += 1;
             }
@@ -578,7 +663,8 @@ async fn natural_ap_pauses_on_recovery_and_keeps_the_policy_across_reload() {
     sim.ap = 25;
     sim.execute().await;
     assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
-    assert!(sim.saved.workflow.message.contains("AP 恢复"));
+    assert!(sim.saved.workflow.message.contains("体力不足"));
+    assert!(sim.refills.is_empty() && !sim.ap_prompt_open);
     assert_eq!(
         (
             sim.battle_calls,
@@ -631,7 +717,7 @@ fn only_an_explicit_wait_releases_the_menu_for_ap_cleanup() {
         sim.navigation = Some(sim.coordinator.reserve(NavigateMenus).unwrap());
         assert!(sim.coordinator.reserve(NavigateMenus).is_err());
         assert_eq!(
-            super::runtime::finish_drive(&mut sim, ChapterClearMode::StoryPush, Ok(())),
+            super::runtime::finish_drive(&mut sim, Ok(())),
             Ok(cleanup)
         );
         let _fresh = sim.coordinator.reserve(NavigateMenus).unwrap();
@@ -645,7 +731,7 @@ fn outer_recheck_never_converts_apple_failure_or_uncertainty_into_natural_wait()
     sim.saved.enable_story_push(None, None);
     pause(&mut sim.saved, "识别失败".into());
     assert_eq!(
-        super::runtime::finish_drive(&mut sim, ChapterClearMode::StoryPush, Ok(())),
+        super::runtime::finish_drive(&mut sim, Ok(())),
         Ok(false)
     );
     assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
@@ -1162,6 +1248,30 @@ async fn disconnected_reward_and_restart_do_not_replay_the_finished_quest() {
     assert_eq!(sim.quartz, 13);
 }
 #[tokio::test]
+async fn a_card_that_shows_the_last_battle_late_does_not_stop_the_quest() {
+    for (late, blank) in [(1, false), (2, false), (1, true), (2, true)] {
+        let mut sim = Simulation::new(2);
+        (sim.late_card, sim.late_card_blank) = (late, blank);
+        sim.execute().await;
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed, "{late} {blank}");
+        // Two parts and three parts: each one fought once and counted once.
+        assert_eq!((sim.battle_calls, sim.saved.workflow.battle_runs), (5, 5));
+        assert_eq!(sim.card_waits, 5 * late);
+    }
+}
+
+#[tokio::test]
+async fn a_card_that_never_shows_the_last_battle_still_stops_before_another() {
+    for blank in [false, true] {
+        let mut sim = Simulation::new(1);
+        (sim.late_card, sim.late_card_blank) = (99, blank);
+        sim.execute().await;
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        assert_eq!((sim.battle_calls, sim.card_waits), (1, 2), "{blank}");
+    }
+}
+
+#[tokio::test]
 async fn no_progress_after_reported_success_pauses_instead_of_looping() {
     let mut sim = Simulation::new(1);
     sim.no_progress = true;
@@ -1470,7 +1580,11 @@ mod story_mode_tests {
                         "quick map must respect its AP cap"
                     );
                 } else {
-                    assert_eq!(target.ap, Some(0), "must never tap non-0 AP row");
+                    let ceiling = self.saved.workflow.interlude_ap_ceiling();
+                    assert!(
+                        target.ap.is_some_and(|ap| ap <= ceiling),
+                        "must never tap above the chosen AP ceiling"
+                    );
                 }
                 assert!(!target.item_cost, "must never tap an item-cost row");
                 assert!(!target.is_free_quest, "must never tap Free Quest row");
@@ -1754,7 +1868,7 @@ mod story_mode_tests {
             assert!(map_view.point_gate_text.is_empty());
             // The same handoff runs after probing 下一个 / an orange badge and
             // when the spot is already open during the map settling polls.
-            let kept = map_view.clone().into_story_map_list().expect("must keep item list");
+            let kept = map_view.clone().into_story_map_list(0).expect("must keep item list");
             for initial in [vec![], vec![cleared.clone()]] {
                 let mut sim = StorySim::new(initial, vec![]);
                 sim.relocated_batches = vec![kept.rows.clone()];
@@ -1769,10 +1883,10 @@ mod story_mode_tests {
             }
             let mut done = map_view.clone();
             done.rows[0].cleared = Some(true);
-            assert!(done.into_story_map_list().is_none());
+            assert!(done.into_story_map_list(0).is_none());
             let mut free = map_view;
             free.rows[0].is_free_quest = true;
-            assert!(free.into_story_map_list().is_none());
+            assert!(free.into_story_map_list(0).is_none());
             let mut mixed = StorySim::new(vec![
                 make_row("另一关", Some(5), 0, 1, false, false), item.clone()
             ], vec![]);
@@ -1833,7 +1947,7 @@ mod story_mode_tests {
             );
             view.at_bottom = at_bottom;
             sim.stalled_scroll = !at_bottom;
-            sim.relocated_batches = vec![view.into_story_map_list().unwrap().rows];
+            sim.relocated_batches = vec![view.into_story_map_list(0).unwrap().rows];
             drive_story_list(&mut sim).await.unwrap();
             assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
             assert!(sim.saved.workflow.message.contains("当前 AP"));
@@ -3334,6 +3448,97 @@ mod story_mode_tests {
         sim
     }
 
+    fn interlude(ap: u32, spend: bool, apples: bool) -> StorySim {
+        use crate::runner::ApRecoveryItem::*;
+        let mut sim = StorySim::new(
+            vec![make_row("第1节 雪降冥界", Some(ap), 0, 2, false, false)],
+            vec![true; 2],
+        );
+        sim.saved.config.ap_recovery_items = vec![Rainbow, Gold];
+        sim.saved.config.story_push_allow_apple_recovery = apples;
+        super::super::prepare_story_apples(&mut sim.saved.config, false).unwrap();
+        sim.saved.choose_interlude_spending(spend);
+        sim
+    }
+
+    #[tokio::test]
+    async fn main_interlude_spends_its_five_ap_only_when_chosen() {
+        let mut paid = interlude(5, true, false);
+        drive_story_list(&mut paid).await.unwrap();
+        assert_eq!(paid.saved.workflow.stage, ChapterClearStage::Completed);
+        assert_eq!((paid.battle_calls, paid.apples, paid.quartz), (2, 10, 50));
+
+        let mut zero = interlude(5, false, true);
+        assert!(!zero.saved.allows_apples());
+        drive_story_list(&mut zero).await.unwrap();
+        assert_eq!(zero.saved.workflow.stage, ChapterClearStage::Paused);
+        assert_eq!((zero.taps, zero.battle_calls), (0, 0));
+
+        // The 40 AP raids share the map with the story.
+        let mut raid = interlude(40, true, true);
+        drive_story_list(&mut raid).await.unwrap();
+        assert_eq!(raid.saved.workflow.stage, ChapterClearStage::Paused);
+        assert_eq!((raid.taps, raid.battle_calls, raid.apples), (0, 0, 10));
+    }
+
+    #[tokio::test]
+    async fn main_interlude_short_on_ap_eats_an_apple_or_waits() {
+        for apples in [true, false] {
+            let mut sim = interlude(5, true, apples);
+            sim.inject_ap_recovery = true;
+            drive_story_list(&mut sim).await.unwrap();
+            // The simulated runner also eats one when a battle starts.
+            let eaten = 10 - sim.apples;
+            assert_eq!(sim.saved.ap_recovery_usage.gold, eaten);
+            assert_eq!(eaten > 0, apples);
+            if apples {
+                assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+            } else {
+                assert_eq!(sim.saved.workflow.stage, ChapterClearStage::WaitingAp);
+                assert_eq!(sim.saved.workflow.waiting_ap.as_ref().unwrap().needed_ap, 5);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn main_interlude_opened_on_the_ap_dialog_waits_for_five_ap() {
+        let mut list = interlude(5, true, false);
+        list.startup = StoryStartupCheck::ApRecovery;
+        drive_story_list(&mut list).await.unwrap();
+        let mut chapter = StoryChapterSim::new(Default::default(), vec![], Some(94071004));
+        chapter.saved.choose_interlude_spending(true);
+        chapter.startup = Ok(StoryStartupCheck::ApRecovery);
+        super::super::story_phase::drive_story_chapter(&mut chapter)
+            .await
+            .unwrap();
+        for saved in [list.saved, chapter.saved] {
+            assert_eq!(saved.workflow.stage, ChapterClearStage::WaitingAp);
+            assert_eq!(saved.workflow.waiting_ap.unwrap().needed_ap, 5);
+        }
+    }
+
+    #[tokio::test]
+    async fn main_interlude_chapter_spends_ap_and_never_offers_a_forced_entry() {
+        let row = |ap| make_row("第3节 追求永恒者", ap, 0, 1, false, false);
+        let mut sim =
+            StoryChapterSim::new([(94071004, vec![row(Some(5))])].into(), vec![], Some(94071004));
+        sim.saved.choose_interlude_spending(true);
+        super::super::story_phase::drive_story_chapter(&mut sim)
+            .await
+            .unwrap();
+        assert_eq!(sim.taps, 1);
+
+        let mut unread =
+            StoryChapterSim::new([(94071004, vec![row(None)])].into(), vec![], Some(94071004));
+        unread.saved.choose_interlude_spending(true);
+        super::super::story_phase::drive_story_chapter(&mut unread)
+            .await
+            .unwrap();
+        assert_eq!(unread.taps, 0);
+        assert_eq!(unread.saved.workflow.stage, ChapterClearStage::Paused);
+        assert!(!unread.saved.can_confirm_unread_ap());
+    }
+
     #[test]
     fn apple_entry_rejects_empty_and_quartz_and_scheduler_cannot_inherit_permission() {
         use crate::runner::{apple_only_recovery_items, ApRecoveryItem::*};
@@ -3457,7 +3662,7 @@ mod story_mode_tests {
             }
             assert_eq!(
                 decision.unwrap_err(),
-                ConfirmFailure::Rejected("主线推进已停止".into())
+                ConfirmFailure::Rejected("推图已停止".into())
             );
             assert_eq!(stop.join().unwrap().stage, ChapterClearStage::Stopped);
         });
@@ -3776,7 +3981,7 @@ mod story_mode_tests {
                 sim.saved.config.scheduler_zero_spend = scheduled;
                 sim.saved
                     .enable_story_push(None, scheduled.then_some((50, 1)));
-                assert!(!sim.saved.allows_story_apples());
+                assert!(!sim.saved.allows_apples());
                 sim.post_tap_error = Some(message.into());
                 let result = drive_story_list(&mut sim).await;
                 assert_eq!(sim.taps, 1);
@@ -3788,7 +3993,7 @@ mod story_mode_tests {
                     Ok(StoryStartupCheck::ApRecovery)
                 );
                 let reason =
-                    finish_drive(&mut port, ChapterClearMode::StoryPush, result).unwrap_err();
+                    finish_drive(&mut port, result).unwrap_err();
                 pause(&mut port.saved, reason);
                 assert_eq!(port.saved.workflow.stage, ChapterClearStage::Paused);
                 assert_eq!(port.saved.workflow.message, message);
@@ -3858,7 +4063,7 @@ mod story_mode_tests {
                 let mut port = super::Simulation::new(1);
                 port.saved = sim.saved;
                 let reason =
-                    finish_drive(&mut port, ChapterClearMode::StoryPush, result).unwrap_err();
+                    finish_drive(&mut port, result).unwrap_err();
                 pause(&mut port.saved, reason);
                 assert_eq!(port.saved.workflow.stage, ChapterClearStage::Paused);
                 assert_eq!(port.saved.workflow.message, message);
@@ -4099,10 +4304,6 @@ mod story_mode_tests {
         let mut chapter =
             StoryChapterSim::new([(94071004, vec![row])].into(), vec![], Some(94071004));
         chapter.saved.workflow.allow_natural_ap = true;
-        chapter.saved.workflow.ap_policy = super::super::StoryApPolicy::NaturalAp {
-            max_ap_per_phase: None,
-            reserve: 0,
-        };
         super::super::story_phase::drive_story_chapter(&mut chapter)
             .await
             .unwrap();
@@ -5445,12 +5646,12 @@ mod free_queue_tests {
             self.probed_ids.push(quest_id);
             self.obs_for(quest_id)
         }
-        async fn enter(&mut self, quest_id: u32, expected_ap: u32) -> Result<ChapterQuestObservation, String> {
+        async fn enter(&mut self, quest_id: u32, expected_ap: u32) -> Result<(ChapterQuestObservation, CardEntry), String> {
             let obs = self.obs_for(quest_id).map_err(NavError::into_message)?;
             eligible(&obs, self.saved.workflow.allow_natural_ap)?;
             assert_eq!(obs.ap, Some(expected_ap));
             self.entered_ids.push(quest_id);
-            Ok(obs)
+            Ok((obs, CardEntry::Arrived))
         }
         async fn battle(
             &mut self,

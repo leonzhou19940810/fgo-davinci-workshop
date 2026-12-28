@@ -5644,7 +5644,7 @@ fn prebattle_return_scans_the_second_page_and_requires_confirmed_close() {
         );
         let mut second = story_spot_page("第15节 散热大公", false, false, 0, false);
         second.at_bottom = true;
-        let found = search_spot_pages(first.clone(), SpotSearch::ZeroAp, || {
+        let found = search_spot_pages(first.clone(), SpotSearch::Interlude(0), || {
             Ok(Some(second.clone()))
         })
         .unwrap()
@@ -5652,7 +5652,7 @@ fn prebattle_return_scans_the_second_page_and_requires_confirmed_close() {
         assert_eq!(found.rows, second.rows);
         second.rows[0].cleared = Some(true);
         assert!(
-            search_spot_pages(first.clone(), SpotSearch::ZeroAp, || Ok(Some(
+            search_spot_pages(first.clone(), SpotSearch::Interlude(0), || Ok(Some(
                 second.clone()
             )))
             .unwrap()
@@ -5664,7 +5664,7 @@ fn prebattle_return_scans_the_second_page_and_requires_confirmed_close() {
             interlude_page(&[], &close, &[], false, || Ok(first.clone())).unwrap(),
             InterludePage::Spot
         );
-        assert!(search_spot_pages(first, SpotSearch::ZeroAp, || panic!("unreadable")).is_err());
+        assert!(search_spot_pages(first, SpotSearch::Interlude(0), || panic!("unreadable")).is_err());
     }
     assert_eq!(
         interlude_page(&[fragment("御主任务")], &close, &[], false, || panic!(
@@ -5682,7 +5682,7 @@ fn unknown_ap_on_last_page_is_returned_before_exhaustion() {
     let mut unknown = story_spot_page("费用不明", false, false, 0, false);
     unknown.rows[0].ap = None;
     unknown.at_bottom = true;
-    let result = search_spot_pages(first, SpotSearch::ZeroAp, || Ok(Some(unknown.clone())))
+    let result = search_spot_pages(first, SpotSearch::Interlude(0), || Ok(Some(unknown.clone())))
         .unwrap()
         .unwrap();
     assert_eq!(result.rows, unknown.rows);
@@ -5696,7 +5696,7 @@ fn unknown_ap_before_a_free_quest_page_is_never_scrolled_past() {
     let mut last = story_spot_page("自由关卡", true, false, 15, false);
     last.at_bottom = true;
     let mut swipes = 0;
-    let page = search_spot_pages(unknown.clone(), SpotSearch::ZeroAp, || {
+    let page = search_spot_pages(unknown.clone(), SpotSearch::Interlude(0), || {
         swipes += 1;
         Ok(Some(last.clone()))
     })
@@ -5714,7 +5714,7 @@ fn next_spot_search_scrolls_mixed_pages_and_never_reopens_exhausted_coordinates(
     let cleared = page("上一节", false, true, 0, false);
     let titles = ["第15节 散热大公".to_owned()];
     for (search, ap) in [
-        (SpotSearch::ZeroAp, 0),
+        (SpotSearch::Interlude(0), 0),
         (SpotSearch::CurrentMap, 15),
         (SpotSearch::Catalog(&titles), 15),
     ] {
@@ -5734,19 +5734,19 @@ fn next_spot_search_scrolls_mixed_pages_and_never_reopens_exhausted_coordinates(
     }
     let paid = page("收费关卡", false, false, 20, false);
     let item = page("道具关卡", false, false, 0, true);
-    let guarded = search_spot_pages(paid, SpotSearch::ZeroAp, || Ok(Some(item.clone())))
+    let guarded = search_spot_pages(paid, SpotSearch::Interlude(0), || Ok(Some(item.clone())))
         .unwrap()
         .unwrap();
     assert!(guarded.rows[0].item_cost);
     let mut attempts = 0;
-    assert!(search_spot_pages(free.clone(), SpotSearch::ZeroAp, || {
+    assert!(search_spot_pages(free.clone(), SpotSearch::Interlude(0), || {
         attempts += 1;
         Ok(Some(free.clone()))
     })
     .is_err());
     assert_eq!(attempts, 2);
     let mut cycle = [cleared.clone(), free.clone()].into_iter();
-    assert!(search_spot_pages(free.clone(), SpotSearch::ZeroAp, || {
+    assert!(search_spot_pages(free.clone(), SpotSearch::Interlude(0), || {
         Ok(Some(
             cycle
                 .next()
@@ -5755,7 +5755,7 @@ fn next_spot_search_scrolls_mixed_pages_and_never_reopens_exhausted_coordinates(
     })
     .is_err());
     let mut swipes = 0;
-    assert!(search_spot_pages(free.clone(), SpotSearch::ZeroAp, || {
+    assert!(search_spot_pages(free.clone(), SpotSearch::Interlude(0), || {
         swipes += 1;
         assert!(swipes <= 10);
         Ok(Some(page(
@@ -5782,13 +5782,13 @@ fn next_spot_search_scrolls_mixed_pages_and_never_reopens_exhausted_coordinates(
     let mut bottom = free.clone();
     bottom.at_bottom = true;
     assert!(
-        search_spot_pages(bottom.clone(), SpotSearch::ZeroAp, || panic!("at bottom"))
+        search_spot_pages(bottom.clone(), SpotSearch::Interlude(0), || panic!("at bottom"))
             .unwrap()
             .is_none()
     );
     bottom.rows.clear();
-    assert!(search_spot_pages(bottom, SpotSearch::ZeroAp, || panic!("unreadable")).is_err());
-    assert!(search_spot_pages(free, SpotSearch::ZeroAp, || Ok(None)).is_err());
+    assert!(search_spot_pages(bottom, SpotSearch::Interlude(0), || panic!("unreadable")).is_err());
+    assert!(search_spot_pages(free, SpotSearch::Interlude(0), || Ok(None)).is_err());
 }
 
 #[test]
@@ -5892,6 +5892,30 @@ fn globe_fallback_rechecks_the_last_frame_before_a_second_tap() {
 }
 
 #[test]
+fn ordeal_call_one_is_not_the_imaginary_sea() {
+    use super::story_map::is_imaginary_sea;
+    let header = |texts: &[&str]| texts.iter().map(|t| fragment(t)).collect::<Vec<_>>();
+    for map in [
+        &["虚数罗针内界", "平面之月"][..],
+        &["虚数罗针内界"],
+        &["虚数罗計内界"],
+        &["奏章Ⅰ", "虚数", "平面之月"],
+        &["幸福累计都市 迪拜"],
+        &[],
+    ] {
+        assert!(!is_imaginary_sea(&header(map)), "{map:?}");
+    }
+    for sea in [
+        &["凹型虚数怪理", "幻想海沟"][..],
+        &["虚数大海战 幻想急航"],
+        &["幻想急航"],
+        &["凹型虚数"],
+    ] {
+        assert!(is_imaginary_sea(&header(sea)), "{sea:?}");
+    }
+}
+
+#[test]
 fn globe_child_timeout_is_not_an_empty_search() {
     use super::story_map::{search_map_layers, MapPass};
     let result = search_map_layers(|child| {
@@ -5906,11 +5930,11 @@ fn globe_child_timeout_is_not_an_empty_search() {
 #[test]
 fn zero_ap_map_tutorial_restores_close_and_guarded_forward_only() {
     use super::story_map::{map_tutorial_allowed, map_tutorial_target, SpotSearch};
-    assert!(map_tutorial_allowed(SpotSearch::ZeroAp, &[]));
+    assert!(map_tutorial_allowed(SpotSearch::Interlude(0), &[]));
     assert!(!map_tutorial_allowed(SpotSearch::CurrentMap, &[]));
     assert!(!map_tutorial_allowed(SpotSearch::Catalog(&[]), &[]));
     for labels in [vec![fragment("管理室"), fragment("返回")], vec![fragment("关闭")]] {
-        assert!(!map_tutorial_allowed(SpotSearch::ZeroAp, &labels));
+        assert!(!map_tutorial_allowed(SpotSearch::Interlude(0), &labels));
     }
     let close = Point::new(0.96, 0.06);
     let forward = fragment("前进");
@@ -6171,4 +6195,37 @@ fn a_return_after_a_battle_waits_for_the_map_instead_of_eight_empty_looks() {
     }
     assert!(terminal.over(true, true, Duration::from_secs(92)));
     assert!(MapReload::new(true).over(false, false, Duration::from_secs(150)));
+}
+
+#[test]
+fn entry_reports_a_shortage_only_after_two_dialog_frames() {
+    use super::free_card::{CardEntry, EntryWatch};
+    use crate::commands::automation::cn_nav::{CnDangerKind, CnModalDecision};
+    let short = || CnModalDecision::PauseDanger {
+        kind: CnDangerKind::ApRecovery,
+        reason: "出现 AP 恢复弹窗".into(),
+    };
+    let mut watch = EntryWatch::default();
+    assert_eq!(watch.next(CnModalDecision::None, false), Ok(None));
+    assert_eq!(watch.next(short(), false), Ok(None));
+    // A refill dialog fading out over the support list.
+    assert_eq!(watch.next(CnModalDecision::None, true), Ok(Some(CardEntry::Arrived)));
+    assert_eq!(watch.next(short(), false), Ok(None));
+    assert_eq!(watch.next(short(), false), Ok(Some(CardEntry::OutOfAp)));
+    let revive = CnModalDecision::PauseDanger {
+        kind: CnDangerKind::DefeatOrRevive,
+        reason: "败北".into(),
+    };
+    assert_eq!(EntryWatch::default().next(revive, true), Err("败北".into()));
+}
+
+#[test]
+fn interlude_search_finds_five_ap_stories_but_not_forty_ap_raids() {
+    use super::story_map::{search_spot_pages, SpotSearch};
+    for (ap, max_ap, found) in [(5, 0, false), (0, 0, true), (5, 5, true), (40, 5, false)] {
+        let mut page = story_spot_page("第1节", false, false, ap, false);
+        page.at_bottom = true;
+        let result = search_spot_pages(page, SpotSearch::Interlude(max_ap), || panic!("at bottom"));
+        assert_eq!(result.unwrap().is_some(), found, "{ap} AP, ceiling {max_ap}");
+    }
 }

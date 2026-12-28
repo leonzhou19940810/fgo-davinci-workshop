@@ -141,6 +141,7 @@ pub fn run() {
             app.manage(commands::automation::WorkflowDockDismissalStore::default());
             app.manage(profiles::windows::ProfileWindows::default());
             commands::catalog::initialize_catalogs(app.handle());
+            tauri::async_runtime::spawn(commands::ap_notices::check_daily(app.handle().clone()));
             platform::configure_app_menu(app)?;
             if let Err(error) = refresh_asset_protocol_scope(app.handle()) {
                 tracing::warn!("启动时无法授权资源图片目录：{error}");
@@ -307,6 +308,8 @@ pub fn run() {
             commands::packet_capture::sync_chaldea,
             commands::packet_capture::get_chaldea_workspace,
             commands::packet_capture::get_account_resource_counts,
+            commands::packet_capture::year_review::get_year_review,
+            commands::packet_capture::year_review::save_year_review,
             commands::packet_capture::cancel_chaldea_sync,
             commands::packet_capture::get_packet_capture_authorization,
             commands::packet_capture::submit_packet_capture_api_key,

@@ -1,7 +1,7 @@
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
-pub(super) const TABLES: [&str; 11] = [
+pub(super) const TABLES: [&str; 14] = [
     "userGame",
     "userSvt",
     "userSvtStorage",
@@ -13,6 +13,9 @@ pub(super) const TABLES: [&str; 11] = [
     "userItem",
     "userEquip",
     "userQuest",
+    "userGacha",
+    "userGachaPickupCollateral",
+    "userLogin",
 ];
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -173,6 +176,11 @@ fn row(table: &str, value: &Value, mode: Mode) -> Result<(String, Value), ()> {
         "userSvtGrand" => standard(source, &mut out, "grandGraphId", "graphId", true)?,
         "userItem" => standard(source, &mut out, "itemId", "itemId", true)?,
         "userQuest" => standard(source, &mut out, "questId", "questId", true)?,
+        "userGacha" => standard(source, &mut out, "gachaId", "gachaId", true)?,
+        "userGachaPickupCollateral" => {
+            standard(source, &mut out, "gachaPickupCollateralGroupId", "groupId", true)?
+        }
+        "userLogin" => instance(source, &mut out, "userId", "accountId", true)?,
         _ => standard(source, &mut out, "svtId", "svtId", true)?,
     };
     if mode == Mode::Delete {
@@ -200,6 +208,7 @@ fn row(table: &str, value: &Value, mode: Mode) -> Result<(String, Value), ()> {
                 ("stone", "stone"),
                 ("mana", "mana"),
                 ("rarePri", "rarePrism"),
+                ("createdAt", "createdAt"),
             ]);
         }
         "userSvt" | "userSvtStorage" => {
@@ -230,6 +239,7 @@ fn row(table: &str, value: &Value, mode: Mode) -> Result<(String, Value), ()> {
                 ("atk", "atk"),
                 ("adjustHp", "adjustHp"),
                 ("adjustAtk", "adjustAtk"),
+                ("createdAt", "createdAt"),
             ]);
         }
         "userSvtCollection" => fields.extend([
@@ -260,7 +270,16 @@ fn row(table: &str, value: &Value, mode: Mode) -> Result<(String, Value), ()> {
                 return Err(());
             }
             fields.push(("num", "quantity"));
+            if table == "userSvtCoin" {
+                fields.extend([("createdAt", "createdAt"), ("updatedAt", "updatedAt")]);
+            }
         }
+        // Only counts and dates; the login row also carries session fields.
+        "userGacha" => fields.extend([("num", "pulls"), ("createdAt", "createdAt")]),
+        "userGachaPickupCollateral" => {
+            fields.extend([("getNum", "obtained"), ("createdAt", "createdAt")])
+        }
+        "userLogin" => fields.push(("totalLoginCount", "loginDays")),
         "userEquip" => {
             standard(
                 source,

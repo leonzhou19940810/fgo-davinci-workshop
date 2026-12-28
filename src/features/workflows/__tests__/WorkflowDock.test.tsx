@@ -426,8 +426,8 @@ describe("WorkflowDock", () => {
     const region = await screen.findByRole("region", { name: "推图进度" });
     expect(region).toHaveTextContent("奏章Ⅲ");
     expect(region).toHaveTextContent("待你确认");
-    expect(region).toHaveTextContent(allowNaturalAp ? "自然体 · 禁苹果/石/令咒" : "0 AP · 禁石 · 禁令咒 · 禁苹果/茶壶/风暴罐");
-    expect(region).not.toHaveTextContent(allowNaturalAp ? "0 AP" : "自然体");
+    expect(region).toHaveTextContent(allowNaturalAp ? "消耗体力 · 不吃苹果 · 禁石" : "只打 0 AP · 禁石 · 禁令咒 · 禁茶壶/风暴罐");
+    expect(region).not.toHaveTextContent(allowNaturalAp ? "0 AP" : "消耗体力");
     await user.click(screen.getByRole("button", { name: "查看清单" }));
     expect(onOpenChapterClear).toHaveBeenCalledOnce();
     await user.click(screen.getByRole("button", { name: "重新核对并继续" }));
@@ -457,7 +457,7 @@ describe("WorkflowDock", () => {
 
     renderWithTheme(<WorkflowDock />);
     const region = await screen.findByRole("region", { name: "推图进度" });
-    expect(region).toHaveTextContent("主线物语 0 AP · 圣诞节2018（冥界的圣诞快乐）");
+    expect(region).toHaveTextContent("主线物语 · 圣诞节2018（冥界的圣诞快乐）");
     expect(region).toHaveTextContent("已完成 3 节 · 累计 2 场战斗");
   });
 

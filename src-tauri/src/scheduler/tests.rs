@@ -351,7 +351,7 @@ fn free_queue_readiness_resume_matching_and_activity_end_defer_without_breaker()
         "skippedQuests": 3,
         "totalQuests": 38,
         "battleRuns": 0,
-        "message": "连续 3 关确认非 0 AP，疑似 0 AP 活动已结束或尚未开启，已暂停以防误跳"
+        "message": "连续 3 关确认非 0 AP，当前没有首通 0 AP 活动，已暂停。要继续请重新开始并勾选「照常消耗体力」"
     }))
     .unwrap();
     // Exact bound workflow + matching mode/team/chapters/ignoreLedger -> resumable.

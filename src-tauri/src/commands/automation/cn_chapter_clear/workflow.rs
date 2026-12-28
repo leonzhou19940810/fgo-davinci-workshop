@@ -4,7 +4,7 @@ use super::{
     ChapterClearQuestProgress, ChapterClearQuestStatus, ChapterClearSkipReason, ChapterClearStage,
     ChapterClearWorkflow, RetryResumeSnapshot, Saved, SPECIAL_QUEST_PAUSE_TOKEN,
 };
-use crate::commands::automation::cn_chapter::{ChapterQuestObservation, NavError};
+use crate::commands::automation::cn_chapter::{CardEntry, ChapterQuestObservation, NavError};
 use crate::commands::quest_guide::{ChapterClearPlan, MainInterludePlan, MainInterludeRouteMode};
 use crate::runner::RunConfig;
 use std::collections::{BTreeMap, HashSet};
@@ -14,6 +14,7 @@ const CONSECUTIVE_NOT_ZERO_AP_LIMIT: u32 = 3;
 mod plans;
 mod progress;
 mod queue;
+mod refill;
 
 pub(super) use plans::*;
 pub(super) use progress::*;
@@ -95,7 +96,7 @@ pub(super) fn eligible(
 ) -> Result<(), String> {
     if observation.ap.is_none() || (!allow_natural_ap && observation.ap != Some(0)) {
         return Err(match observation.ap {
-            Some(ap) => format!("此关当前消耗 {ap} AP，已暂停；只清理 0 AP 首通关卡"),
+            Some(ap) => format!("此关当前消耗 {ap} AP，已暂停。要打这类关卡，请重新开始并勾选「照常消耗体力」"),
             None => "未读清当前 AP，请核对后重试".into(),
         });
     }
@@ -246,7 +247,27 @@ pub(super) trait Port {
         quest_id: u32,
         settle: bool,
     ) -> Result<ChapterQuestObservation, NavError>;
-    async fn enter(&mut self, quest_id: u32, expected_ap: u32) -> Result<ChapterQuestObservation, String>;
+    async fn enter(
+        &mut self,
+        quest_id: u32,
+        expected_ap: u32,
+    ) -> Result<(ChapterQuestObservation, CardEntry), String>;
+    /// Gives the quest list time to show the battle that was just won.
+    async fn wait_for_card(&mut self) {}
+    /// Eats at most one apple from the AP dialog left open by `enter`.
+    async fn refill(&mut self, _config: RunConfig) -> Result<BattleOutcome, String> {
+        Err("当前流程不支持自动吃苹果".into())
+    }
+    async fn after_refill(
+        &mut self,
+        _view: &ChapterQuestObservation,
+        _ap: u32,
+    ) -> Result<Option<CardEntry>, String> {
+        Ok(None)
+    }
+    async fn dismiss_ap_prompt(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     async fn battle(&mut self, config: RunConfig, attempt: String)
         -> Result<BattleOutcome, String>;
 }

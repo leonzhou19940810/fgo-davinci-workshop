@@ -54,6 +54,7 @@ export function ApNoticePopover() {
       </Flex>
       <Text as="p" size="1" color="gray">AP 优惠 · 强化经验 · 成功率加成</Text>
       <Text as="p" role="status" size="1" color="gray">{error || feed?.message || (feed?.loading ? `正在回溯历史公告 · 已检查 ${feed.scannedArticles} 篇` : busy && !feed ? "正在读取公告…" : `已检查 ${feed?.scannedArticles ?? 0} 篇${feed?.historyComplete ? " · 历史检索完成" : ""}`)}</Text>
+      {feed?.checkedAt != null && <Text as="p" size="1" color="gray">上次更新 {new Date(feed.checkedAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false })} · 软件开着时每天自动更新</Text>}
       </header>
       <div className="ap-notice-body">
       {active.map(renderItem)}

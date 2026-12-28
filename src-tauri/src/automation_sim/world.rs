@@ -1,4 +1,5 @@
 use super::*;
+use crate::commands::automation::cn_chapter::CardEntry;
 
 pub(super) struct SimWorld {
     pub rig: Arc<Mutex<Rig>>,
@@ -190,7 +191,7 @@ impl Port for SimWorld {
         }
         Ok(obs)
     }
-    async fn enter(&mut self, id: u32, expected_ap: u32) -> Result<ChapterQuestObservation, String> {
+    async fn enter(&mut self, id: u32, expected_ap: u32) -> Result<(ChapterQuestObservation, CardEntry), String> {
         assert!(self.navigation.is_some());
         let mut rig = self.rig.lock_or_recover();
         let now = rig.step();
@@ -200,7 +201,7 @@ impl Port for SimWorld {
         assert_eq!(obs.ap, Some(expected_ap));
         rig.oracle.enter(id, now);
         rig.game.enter(id, event, now);
-        Ok(obs)
+        Ok((obs, CardEntry::Arrived))
     }
     async fn battle(
         &mut self,

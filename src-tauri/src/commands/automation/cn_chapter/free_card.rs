@@ -1,5 +1,5 @@
 //! Find a free quest in an open listing, verify its card and enter it.
-use super::map_view::{abort_if_dangerous_resource_screen, ocr_timeout, read};
+use super::map_view::{abort_if_dangerous_resource_screen, check_resource_modal, ocr_timeout, read};
 use super::runtime::{open_chapter_spot_listing};
 use crate::adb;
 use crate::commands::automation::cn_bond_workflow;
@@ -8,14 +8,17 @@ use crate::commands::automation::cn_daily::{
     quest_row_reading, quest_row_with_numeric_ap_reading,
 };
 use crate::commands::automation::cn_enhancement_entry::{CnMenuSession, with_cn_menu_session};
-use crate::commands::automation::cn_nav::{observe_with_recovery, observe_with_recovery_checked};
+use crate::commands::automation::cn_nav::{
+    CnDangerKind, CnModalDecision, observe_with_recovery, observe_with_recovery_checked, probe_cn_modal,
+};
 use crate::commands::quest_guide::{QuestGuideCache, chapter_map_for};
 use crate::device_operation::OperationCancellation;
-use crate::screen::{OcrFragment, Point, SidecarClient};
+use crate::screen::look::{Look, Patience, none_if_absent, watch_page};
+use crate::screen::{OcrFragment, Point, Screen, SidecarClient};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use super::{ChapterQuestObservation, NavError};
 use super::readings::{
     ChapterCatalog, canonical, resolve_free_card_title, spot_label,
@@ -104,6 +107,21 @@ fn read_free_card(
     ))
 }
 
+/// What the game showed after the quest card was tapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::commands::automation) enum CardEntry {
+    Arrived,
+    OutOfAp,
+}
+
+const ENTRY: Patience = Patience {
+    time: Duration::from_secs(12),
+    looks: 1,
+    pause: Duration::from_millis(450),
+};
+const OUT_OF_AP: &str = "体力不足，已停在 AP 恢复弹窗，未使用苹果或圣晶石";
+const NO_SUPPORT_LIST: &str = "已点选一次原关卡，未读到助战列表。请核对游戏画面及自然 AP";
+
 fn enter_card(
     app: &crate::ProfileApp,
     cv: &mut SidecarClient,
@@ -112,23 +130,82 @@ fn enter_card(
     cancel: &OperationCancellation,
     card: &LocatedCard,
     external_cancel: Option<&AtomicBool>,
-) -> Result<(), String> {
+) -> Result<CardEntry, String> {
     cancel.check()?;
     if external_cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err("章节清理已停止".into());
     }
     crate::touch::tap_humanized_with_cv(device, cv, card.size, card.point)?;
-    let deadline = Instant::now() + Duration::from_secs(12);
-    while Instant::now() < deadline {
-        cancel.wait(Duration::from_millis(450));
-        if observe_with_recovery(app, cv, device, cancel, frame, true, |cv, frame, _| {
-            abort_if_dangerous_resource_screen(cv, frame)?;
-            Ok(cv.detect(Some(frame))? == crate::screen::Screen::SupportSelect)
-        })? {
-            return cancel.check();
+    wait_for_entry(app, cv, frame, device, cancel)?.ok_or_else(|| NO_SUPPORT_LIST.into())
+}
+
+/// One frame of a closing dialog is not evidence of a new shortage.
+#[derive(Default)]
+pub(super) struct EntryWatch {
+    ap_dialog_seen: bool,
+}
+
+impl EntryWatch {
+    pub(super) fn next(
+        &mut self,
+        modal: CnModalDecision,
+        support_list: bool,
+    ) -> Result<Option<CardEntry>, String> {
+        if matches!(
+            modal,
+            CnModalDecision::PauseDanger { kind: CnDangerKind::ApRecovery, .. }
+        ) {
+            return Ok(std::mem::replace(&mut self.ap_dialog_seen, true)
+                .then_some(CardEntry::OutOfAp));
         }
+        self.ap_dialog_seen = false;
+        check_resource_modal(modal)?;
+        Ok(support_list.then_some(CardEntry::Arrived))
     }
-    Err("已点选一次原关卡，未读到助战列表。请核对游戏画面及自然 AP".into())
+}
+
+/// Only watches. None means neither page appeared in time.
+fn wait_for_entry(
+    app: &crate::ProfileApp,
+    cv: &mut SidecarClient,
+    frame: &Path,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+) -> Result<Option<CardEntry>, String> {
+    let mut watch = EntryWatch::default();
+    cancel.wait(ENTRY.pause);
+    none_if_absent(watch_page(ENTRY, |_| {
+        cancel.check()?;
+        let (modal, support_list) =
+            observe_with_recovery(app, cv, device, cancel, frame, true, |cv, frame, _| {
+                let modal = probe_cn_modal(cv, frame, None)?;
+                Ok((modal, cv.detect(Some(frame))? == Screen::SupportSelect))
+            })?;
+        cancel.check()?;
+        Ok(watch
+            .next(modal, support_list)?
+            .map_or_else(|| Look::NotYet(String::new()), Look::Seen))
+    }))
+}
+
+/// The game continues into the tapped quest once the refill dialog closes.
+/// None hands control back to the quest list for a fresh check.
+pub(in crate::commands::automation) async fn entry_after_refill(
+    session: &mut Option<CnMenuSession>,
+    app: crate::ProfileApp,
+    view: &ChapterQuestObservation,
+    ap: u32,
+    stop: Arc<AtomicBool>,
+) -> Result<Option<CardEntry>, String> {
+    let nav_app = app.clone();
+    let entry = with_cn_menu_session(session, app.clone(), Some(stop), move |cv, frame, device, cancel| {
+        wait_for_entry(&nav_app, cv, frame, device, cancel)
+    })
+    .await?;
+    if entry == Some(CardEntry::Arrived) {
+        cn_bond_workflow::remember_route(&app, view.quest_id, ap, &view.title, false)?;
+    }
+    Ok(entry)
 }
 
 pub(super) struct LiveCardCheck {
@@ -311,12 +388,12 @@ pub(in crate::commands::automation) async fn enter_probed_card(
     mut card: LocatedCard,
     expected_ap: u32,
     stop: Arc<AtomicBool>,
-) -> Result<ChapterQuestObservation, String> {
+) -> Result<(ChapterQuestObservation, CardEntry), String> {
     if session.is_none() {
         return Err("本次定位会话已结束，请重新核对关卡".into());
     }
     let nav_app = app.clone();
-    let view = with_cn_menu_session(
+    let (view, entry) = with_cn_menu_session(
         session,
         app.clone(),
         Some(stop.clone()),
@@ -375,13 +452,15 @@ pub(in crate::commands::automation) async fn enter_probed_card(
                     cancel.check()
                 },
             )?;
-            enter_card(&nav_app, cv, frame, device, cancel, &card, Some(&stop))?;
-            Ok(card.view)
+            let entry = enter_card(&nav_app, cv, frame, device, cancel, &card, Some(&stop))?;
+            Ok((card.view, entry))
         },
     )
     .await?;
-    cn_bond_workflow::remember_route(&app, view.quest_id, expected_ap, &view.title, false)?;
-    Ok(view)
+    if entry == CardEntry::Arrived {
+        cn_bond_workflow::remember_route(&app, view.quest_id, expected_ap, &view.title, false)?;
+    }
+    Ok((view, entry))
 }
 
 pub(super) fn same_zero_ap_card(point: Point, row: Option<(Point, Option<u32>)>) -> bool {
@@ -623,7 +702,11 @@ pub(super) async fn chapter_quest_typed(
                         "游戏中的 AP 与原关卡记录不一致，请重新核对后运行".into(),
                     )));
                 }
-                enter_card(&nav_app, cv, frame, device, cancel, &card, external_cancel.as_deref())?;
+                if enter_card(&nav_app, cv, frame, device, cancel, &card, external_cancel.as_deref())?
+                    == CardEntry::OutOfAp
+                {
+                    return Err(OUT_OF_AP.into());
+                }
             }
             Ok(Ok(card))
         },

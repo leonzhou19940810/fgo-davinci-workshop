@@ -270,6 +270,13 @@
   box-shadow: 0 4px 16px rgb(var(--mash-accent-rgb) / .105);
 }
 .home-quick:active { background: var(--mash-color-surface-subtle); }
+.home-almanac {
+  background: linear-gradient(135deg, var(--workshop-gold-soft), var(--workshop-gold-border)), var(--mash-color-surface-default);
+  border-color: var(--workshop-gold);
+}
+.home-almanac > svg:first-child { color: var(--workshop-gold); }
+.home-almanac :is(strong, span), .home-almanac > svg:nth-child(2) { color: var(--workshop-gold-ink); }
+.home-almanac:hover { border-color: var(--workshop-gold-ink); }
 
 .home-tools, .home-ledger { padding: 14px 18px; }
 .tools-heading, .ledger-heading { justify-content: space-between; }

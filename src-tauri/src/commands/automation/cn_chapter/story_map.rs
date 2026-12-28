@@ -228,14 +228,14 @@ impl crate::screen::StoryQuestListView {
                 .any(|r| pending_story_row(r) && (r.item_cost || r.ap.is_none()))
     }
 
-    fn has_zero_ap_story(&self) -> bool {
+    fn has_story_within(&self, max_ap: u32) -> bool {
         self.rows
             .iter()
-            .any(|r| pending_story_row(r) && r.ap == Some(0))
+            .any(|r| pending_story_row(r) && r.ap.is_some_and(|ap| ap <= max_ap))
     }
 
-    pub(in crate::commands::automation) fn into_story_map_list(self) -> Option<Self> {
-        (self.has_story_gate_or_cost() || self.has_zero_ap_story()).then_some(self)
+    pub(in crate::commands::automation) fn into_story_map_list(self, max_ap: u32) -> Option<Self> {
+        (self.has_story_gate_or_cost() || self.has_story_within(max_ap)).then_some(self)
     }
 }
 
@@ -304,7 +304,8 @@ pub(super) fn dismiss_story_info_modal_if_present(
 
 #[derive(Clone, Copy)]
 pub(super) enum SpotSearch<'a> {
-    ZeroAp,
+    /// Main Interlude spots with a story that costs at most this much AP.
+    Interlude(u32),
     CurrentMap,
     Catalog(&'a [String]),
 }
@@ -322,7 +323,7 @@ pub(super) fn search_spot_pages(
             return Ok(Some(view));
         }
         let found = match search {
-            SpotSearch::ZeroAp => view.has_zero_ap_story(),
+            SpotSearch::Interlude(max_ap) => view.has_story_within(max_ap),
             SpotSearch::CurrentMap => {
                 super::super::cn_chapter_clear::blocked_story_push_view(&view, true)
                     || has_uncleared_story_row(&view)
@@ -484,6 +485,15 @@ pub(super) fn search_map_layers(
     Err("白纸化地球地图层级反复变化，请手动核对".into())
 }
 
+/// The sonar map of 虚数大海战 has cells instead of spots. 奏章Ⅰ 虚数罗针内界 is an
+/// ordinary map that shares only the word 虚数, so its own words rule the sea out.
+pub(super) fn is_imaginary_sea(header: &[OcrFragment]) -> bool {
+    let title: String = header.iter().map(|r| canonical(&r.text)).collect();
+    let has = |words: &[&str]| words.iter().any(|word| title.contains(word));
+    has(&["幻想急航", "幻想海沟", "虚数大海战", "虚数怪理"])
+        || (title.contains("虚数") && !has(&["罗针", "内界", "平面", "之月", "奏章"]))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MapHud {
     Globe,
@@ -627,7 +637,7 @@ pub(super) fn probe_map_spot_candidate(
 }
 
 /// If the current frame is an open chapter map, locate and open the next
-/// playable 0 AP story / side-story spot:
+/// playable story / side-story spot:
 /// 1. Wait for a stable map HUD before processing markers or info modals.
 /// 2. Probe the floating gold `下一个` spot and any orange `(1)/(2)` spot badges
 ///    on the current viewport. Return item-cost rows for a manual pause.
@@ -652,10 +662,10 @@ pub(super) fn try_open_next_map_spot(
     })
 }
 
-// Only the zero-cost interlude route handles tutorial overlays here. During
+// Only the interlude route handles tutorial overlays here. During
 // a globe zoom an overlapping or duplicated map label is never a tap target.
 pub(super) fn map_tutorial_allowed(search: SpotSearch<'_>, buttons: &[OcrFragment]) -> bool {
-    matches!(search, SpotSearch::ZeroAp)
+    matches!(search, SpotSearch::Interlude(_))
         && !buttons.iter().any(|r| matches!(canonical(&r.text).as_str(), "返回" | "管理室" | "关闭"))
 }
 
@@ -817,17 +827,17 @@ fn search_map_layer(
                     r.ocr_confidence >= 0.90
                         && (r.text.contains("大奥") || r.text.contains("德川回天迷宫"))
                 });
-                if ooku
-                    || header
-                        .iter()
-                        .any(|r| r.text.contains("虚数") || r.text.contains("幻想急航"))
-                {
+                if ooku || is_imaginary_sea(&header) {
                     let view = cv.read_cn_story_list(frame).map_err(|e| e.to_string())?;
-                    if let Some(view) = view.into_story_map_list() {
+                    let max_ap = match search {
+                        SpotSearch::Interlude(max_ap) => max_ap,
+                        SpotSearch::CurrentMap | SpotSearch::Catalog(_) => 0,
+                    };
+                    if let Some(view) = view.into_story_map_list(max_ap) {
                         return Ok(MapPass::Finished(Some(view)));
                     }
                     if !ooku {
-                        return Err("虚数海图未确认无消耗声呐格或 0 AP 探查关，请手动核对".into());
+                        return Err("虚数海图未确认无消耗声呐格或可推进的探查关，请手动核对".into());
                     }
                     // An orange badge alone proves neither the room's price
                     // nor the absence of a route choice. Do not probe it.
@@ -843,7 +853,7 @@ fn search_map_layer(
             for badge in marker
                 .spot_badges
                 .iter()
-                .filter(|_| matches!(search, SpotSearch::ZeroAp))
+                .filter(|_| matches!(search, SpotSearch::Interlude(_)))
             {
                 let dup = candidates.iter().any(|(_, cx, cy)| {
                     (*cx - badge.tap_x).abs() < 0.065 && (*cy - badge.tap_y).abs() < 0.085

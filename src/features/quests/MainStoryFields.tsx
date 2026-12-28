@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { Badge, Box, Checkbox, Flex, Select, Switch, Text } from "@radix-ui/themes";
 import { InlineError } from "../../components/common/InlineError";
-import { AP_RECOVERY_OPTIONS } from "../battle/battleRecoveryOptions";
+import { teamApples } from "./freeQuestAp";
 import type { ChapterClearStart, MainStoryEra } from "../../types/chapterClear";
 import type { useMainStory } from "./useMainStory";
 
@@ -38,8 +38,7 @@ export function MainStoryFields({
     ? "已开启：将忽略当前队伍的 3T 指令，每回合自动开可用技能并宝具优先（快速续推暂停换队会替换默认队伍并沿用此开关）"
     : "已开启：将忽略默认队伍的 3T 指令，每回合自动开可用技能并宝具优先（特殊关卡自选队伍仍按该队伍流程出击）";
   const manual = chapter?.routeMode === "manualOnly";
-  const apples = AP_RECOVERY_OPTIONS.filter(({ value }) =>
-    value !== "rainbow" && team?.apRecoveryItems?.includes(value)).map(({ label }) => label);
+  const apples = teamApples(team);
   const Toggle = scheduled ? Switch : Checkbox;
   const startId = draft.startFromQuestId;
   const menuClass = scheduled ? "scheduler-select-menu" : "quest-story-menu";

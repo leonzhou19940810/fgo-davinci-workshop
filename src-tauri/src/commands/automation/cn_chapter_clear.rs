@@ -382,6 +382,8 @@ struct Control {
     generation: u64,
 }
 
+const INTERLUDE_AP: u32 = 5;
+
 // Quest ID, completed phases, total phases. JSON object keys must be strings.
 type StoryApplePhase = (u32, u32, u32);
 
@@ -390,6 +392,29 @@ fn apple_phase_key((quest, progress, total): StoryApplePhase) -> String {
 }
 
 impl Saved {
+    /// The switches shown next to the retry button decide. Apples can only be
+    /// withdrawn here, because the run keeps the team it was authorized with.
+    fn choose_retry_spending(&mut self, natural_ap: bool, apples: bool) {
+        self.workflow.allow_natural_ap = natural_ap;
+        self.workflow.allow_apple_recovery &= natural_ap && apples;
+    }
+
+    /// Main Interlude stories cost 5 AP each outside a campaign. The same maps also
+    /// list 40 AP raids, which the ceiling keeps out.
+    fn choose_interlude_spending(&mut self, spend_ap: bool) {
+        self.workflow.allow_natural_ap = spend_ap;
+        self.workflow.allow_apple_recovery =
+            spend_ap && self.config.story_push_allow_apple_recovery;
+        self.workflow.ap_policy = if spend_ap {
+            StoryApPolicy::NaturalAp {
+                max_ap_per_phase: Some(INTERLUDE_AP),
+                reserve: 0,
+            }
+        } else {
+            StoryApPolicy::ZeroOnly
+        };
+    }
+
     fn migrate_story_apple_count(&mut self) {
         if let (Some(key), Some(used)) = (
             self.story_phase_apple_key,
@@ -429,10 +454,34 @@ pub(crate) fn reserve_story_apple(
 ) -> Result<(), ConfirmFailure> {
     let store = app.state::<ChapterClearWorkflowStore>();
     let mut control = store.0.lock_or_recover();
-    control.reserve_story_apple_at(&path(app), run_cancel, item, submit)
+    let settings = app.state::<Mutex<AdbDeviceSettings>>();
+    control.reserve_story_apple_on_device(&path(app), &settings, run_cancel, item, submit)
 }
 
 impl Control {
+    /// The selection is stored before its stop signal can take this lock, so read
+    /// it once more after the last look at the dialog.
+    fn reserve_story_apple_on_device(
+        &mut self,
+        file: &std::path::Path,
+        settings: &Mutex<AdbDeviceSettings>,
+        run_cancel: &Arc<AtomicBool>,
+        item: crate::runner::ApRecoveryItem,
+        submit: impl FnOnce() -> Result<(), ConfirmFailure>,
+    ) -> Result<(), ConfirmFailure> {
+        let bound = self.story_device.clone();
+        let serial = self.current.as_ref().and_then(|s| s.serial.clone());
+        self.reserve_story_apple_at(file, run_cancel, item, || {
+            submit()?;
+            match bound {
+                Some(device) => device
+                    .check(&settings.lock_or_recover(), serial.as_deref())
+                    .map_err(ConfirmFailure::Rejected),
+                None => Ok(()),
+            }
+        })
+    }
+
     fn reserve_story_apple_at(
         &mut self,
         file: &std::path::Path,
@@ -449,12 +498,12 @@ impl Control {
                 .as_ref()
                 .is_some_and(|run| Arc::ptr_eq(&run.cancel, run_cancel))
         {
-            return Err("主线推进已停止或战斗已变化".into());
+            return Err("推图已停止或战斗已变化".into());
         }
         let mut saved = self
             .current
             .as_ref()
-            .filter(|s| s.allows_story_apples())
+            .filter(|s| s.allows_apples())
             .ok_or("当前任务未授权自动吃苹果")?
             .clone();
         if !crate::runner::apple_only_recovery_items(&saved.config.ap_recovery_items)
@@ -471,10 +520,10 @@ impl Control {
         let key = saved
             .story_phase_apple_key
             .filter(|(quest, _, _)| Some(*quest) == saved.workflow.current_quest_id)
-            .ok_or("当前主线阶段未核对或苹果已达上限")?;
+            .ok_or("当前关卡阶段未核对或苹果已达上限")?;
         let used = saved.story_apple_count(key);
         if used >= crate::runner::STORY_APPLE_ATTEMPT_LIMIT {
-            return Err("当前主线阶段未核对或苹果已达上限".into());
+            return Err("当前关卡阶段未核对或苹果已达上限".into());
         }
         saved.record_story_apples(key, used + 1);
         saved.ap_recovery_usage.increment(item);
@@ -483,7 +532,7 @@ impl Control {
         // the latest frame. Commit dispatch here, not on receipt from ADB.
         let decision = submit().and_then(|()| {
             if self.cancel.load(Ordering::Acquire) || run_cancel.load(Ordering::Acquire) {
-                return Err("主线推进已停止".into());
+                return Err("推图已停止".into());
             }
             Ok(())
         });
@@ -516,10 +565,25 @@ impl ChapterClearWorkflow {
         self.stage = ChapterClearStage::Scanning;
     }
 
+    pub(crate) fn interlude_ap_ceiling(&self) -> u32 {
+        match self.story_policy() {
+            StoryApPolicy::ZeroOnly => 0,
+            StoryApPolicy::NaturalAp { .. } => INTERLUDE_AP,
+        }
+    }
+
+    /// A story run that may spend AP waits for more. A 0 AP run only pauses.
+    fn waits_for_ap(&self) -> bool {
+        self.mode == ChapterClearMode::StoryPush
+            || matches!(self.story_policy(), StoryApPolicy::NaturalAp { .. })
+    }
+
     fn story_policy(&self) -> StoryApPolicy {
         match self.mode {
-            ChapterClearMode::StoryPush => self.ap_policy,
-            _ => StoryApPolicy::ZeroOnly,
+            ChapterClearMode::StoryPush
+            | ChapterClearMode::StoryList
+            | ChapterClearMode::StoryChapter => self.ap_policy,
+            ChapterClearMode::Free | ChapterClearMode::FreeQueue => StoryApPolicy::ZeroOnly,
         }
     }
 
@@ -952,6 +1016,13 @@ impl Control {
         Ok(())
     }
 
+    /// Only while an apple may be eaten. Selecting another device cancels it.
+    fn bind_refill_device(&mut self, generation: u64, device: Option<StoryDevice>) {
+        if self.generation == generation {
+            self.story_device = device;
+        }
+    }
+
     fn cancel_changed_story_device(&self, settings: &Mutex<AdbDeviceSettings>) -> bool {
         let Some(expected) = self.story_device.as_ref().filter(|_| self.working) else {
             return false;
@@ -1348,8 +1419,11 @@ pub(crate) async fn start_cn_chapter_clear_workflow(
     project_id: String,
     chapter_id: u32,
     allow_natural_ap: Option<bool>,
+    allow_apple_recovery: Option<bool>,
 ) -> Result<ChapterClearWorkflow, String> {
-    let config = RunConfig::from_project(&saved_project(&app, &project_id)?);
+    let mut config = RunConfig::from_project(&saved_project(&app, &project_id)?);
+    config.story_push_allow_apple_recovery =
+        allow_natural_ap == Some(true) && allow_apple_recovery == Some(true);
     begin_chapter_clear(app, cache, config, chapter_id, allow_natural_ap, None).await
 }
 
@@ -1361,6 +1435,8 @@ pub(crate) async fn begin_chapter_clear(
     allow_natural_ap: Option<bool>,
     dispatch: Option<&ChapterDispatch>,
 ) -> Result<ChapterClearWorkflow, String> {
+    let mut config = config;
+    prepare_story_apples(&mut config, dispatch.is_some())?;
     if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
         return Err("章节首通清理使用国服关卡".into());
     }
@@ -1386,6 +1462,7 @@ pub(crate) async fn begin_chapter_clear(
     saved.bond_rotation = Some(rotation);
     sync_workflow_flags(&mut saved);
     saved.workflow.allow_natural_ap = allow_natural_ap.unwrap_or_default();
+    saved.workflow.allow_apple_recovery = saved.config.story_push_allow_apple_recovery;
     preflight_free_queue(&app, &cache, &mut saved).await;
     let workflow = saved.workflow.clone();
     let generation = {
@@ -1410,8 +1487,11 @@ pub(crate) async fn start_cn_chapter_clear_queue_workflow(
     chapter_ids: Vec<u32>,
     ignore_ledger: Option<bool>,
     allow_natural_ap: Option<bool>,
+    allow_apple_recovery: Option<bool>,
 ) -> Result<ChapterClearWorkflow, String> {
-    let config = RunConfig::from_project(&saved_project(&app, &project_id)?);
+    let mut config = RunConfig::from_project(&saved_project(&app, &project_id)?);
+    config.story_push_allow_apple_recovery =
+        allow_natural_ap == Some(true) && allow_apple_recovery == Some(true);
     begin_chapter_clear_queue(
         app,
         cache,
@@ -1433,6 +1513,8 @@ pub(crate) async fn begin_chapter_clear_queue(
     allow_natural_ap: Option<bool>,
     dispatch: Option<&ChapterDispatch>,
 ) -> Result<ChapterClearWorkflow, String> {
+    let mut config = config;
+    prepare_story_apples(&mut config, dispatch.is_some())?;
     if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
         return Err("章节首通清理使用国服关卡".into());
     }
@@ -1464,6 +1546,7 @@ pub(crate) async fn begin_chapter_clear_queue(
     saved.bond_rotation = Some(rotation);
     sync_workflow_flags(&mut saved);
     saved.workflow.allow_natural_ap = allow_natural_ap.unwrap_or_default();
+    saved.workflow.allow_apple_recovery = saved.config.story_push_allow_apple_recovery;
     preflight_free_queue(&app, &cache, &mut saved).await;
     let workflow = saved.workflow.clone();
     let generation = {
@@ -1484,6 +1567,8 @@ pub(crate) async fn begin_chapter_clear_queue(
 pub(crate) fn retry_skipped_cn_chapter_clear_workflow(
     app: crate::ProfileApp,
     workflow_id: String,
+    allow_natural_ap: bool,
+    allow_apple_recovery: bool,
 ) -> Result<ChapterClearWorkflow, String> {
     app.state::<DeviceOperationCoordinator>().require_idle()?;
     let (workflow, generation) = {
@@ -1517,6 +1602,7 @@ pub(crate) fn retry_skipped_cn_chapter_clear_workflow(
         if saved.rotation_blocked().is_some() || saved.needs_rotation_verification() {
             return Err("请先处理满绊换人提示，再重试跳过关卡".into());
         }
+        saved.choose_retry_spending(allow_natural_ap, allow_apple_recovery);
         saved.begin_skipped_retry()?;
         saved.sync_project_config(&app, true)?;
         refresh_counts(&mut saved.workflow);
@@ -1545,14 +1631,19 @@ pub(crate) async fn start_cn_story_list_workflow(
     chapter_id: Option<u32>,
     chapter_name: Option<String>,
     pause_on_special_quests: Option<bool>,
+    allow_natural_ap: Option<bool>,
+    allow_apple_recovery: Option<bool>,
 ) -> Result<ChapterClearWorkflow, String> {
-    let config = RunConfig::from_project(&saved_project(&app, &project_id)?);
+    let mut config = RunConfig::from_project(&saved_project(&app, &project_id)?);
+    config.story_push_allow_apple_recovery =
+        allow_natural_ap == Some(true) && allow_apple_recovery == Some(true);
     begin_story_list(
         app,
         config,
         chapter_id,
         chapter_name,
         pause_on_special_quests,
+        allow_natural_ap == Some(true),
         None,
     )
     .await
@@ -1586,10 +1677,13 @@ pub(crate) async fn begin_story_list(
     chapter_id: Option<u32>,
     chapter_name: Option<String>,
     pause_on_special_quests: Option<bool>,
+    spend_ap: bool,
     dispatch: Option<&ChapterDispatch>,
 ) -> Result<ChapterClearWorkflow, String> {
+    let mut config = config;
+    prepare_story_apples(&mut config, dispatch.is_some())?;
     if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
-        return Err("主线物语 0 AP 剧情推进仅支持国服".into());
+        return Err("主线物语剧情推进仅支持国服".into());
     }
     let project = read_projects(&app)?
         .into_iter()
@@ -1614,6 +1708,7 @@ pub(crate) async fn begin_story_list(
         .unwrap_or_else(|| "当前主线物语剧情列表".into());
     let mut saved = new_story_list_saved(config, chapter_id.unwrap_or(0), label, serial);
     saved.pause_on_special_quests = pause_on_special_quests.unwrap_or(false);
+    saved.choose_interlude_spending(spend_ap);
     let workflow = saved.workflow.clone();
     let generation = begin_story_worker(&app, saved, dispatch, revision)?;
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
@@ -1629,8 +1724,12 @@ pub(crate) async fn start_cn_story_chapter_workflow(
     chapter_id: u32,
     start_from_quest_id: Option<u32>,
     quest_team_overrides: Option<BTreeMap<u32, String>>,
+    allow_natural_ap: Option<bool>,
+    allow_apple_recovery: Option<bool>,
 ) -> Result<ChapterClearWorkflow, String> {
-    let config = RunConfig::from_project(&saved_project(&app, &project_id)?);
+    let mut config = RunConfig::from_project(&saved_project(&app, &project_id)?);
+    config.story_push_allow_apple_recovery =
+        allow_natural_ap == Some(true) && allow_apple_recovery == Some(true);
     begin_story_chapter(
         app,
         cache,
@@ -1638,6 +1737,7 @@ pub(crate) async fn start_cn_story_chapter_workflow(
         chapter_id,
         start_from_quest_id,
         quest_team_overrides,
+        allow_natural_ap == Some(true),
         None,
     )
     .await
@@ -1650,8 +1750,11 @@ pub(crate) async fn begin_story_chapter(
     chapter_id: u32,
     start_from_quest_id: Option<u32>,
     quest_team_overrides: Option<BTreeMap<u32, String>>,
+    spend_ap: bool,
     dispatch: Option<&ChapterDispatch>,
 ) -> Result<ChapterClearWorkflow, String> {
+    let mut config = config;
+    prepare_story_apples(&mut config, dispatch.is_some())?;
     if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
         return Err("主线物语全自动章节推进仅支持国服".into());
     }
@@ -1668,7 +1771,7 @@ pub(crate) async fn begin_story_chapter(
         .state::<Mutex<AdbDeviceSettings>>()
         .lock_or_recover()
         .selection_revision;
-    let saved = new_story_chapter_saved(
+    let mut saved = new_story_chapter_saved(
         config,
         plan,
         start_from_quest_id,
@@ -1676,6 +1779,7 @@ pub(crate) async fn begin_story_chapter(
         overrides,
         &team_names,
     )?;
+    saved.choose_interlude_spending(spend_ap);
     let workflow = saved.workflow.clone();
     let generation = begin_story_worker(&app, saved, dispatch, revision)?;
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
@@ -1754,7 +1858,7 @@ fn prepare_story_apples(config: &mut RunConfig, scheduled: bool) -> Result<(), S
         config.ap_recovery_items =
             crate::runner::apple_only_recovery_items(&config.ap_recovery_items);
         if config.ap_recovery_items.is_empty() {
-            return Err("已开启主线推进自动吃苹果，但当前队伍未配置可用的苹果（金/银/青铜/赤铜）；请先在「编队出击」中为该队伍配置苹果（不会使用圣晶石），或取消勾选自动吃苹果。".into());
+            return Err("已开启自动吃苹果，但当前队伍未配置可用的苹果（金/银/青铜/赤铜）；请先在「编队出击」中为该队伍配置苹果（不会使用圣晶石），或取消勾选自动吃苹果。".into());
         }
     } else {
         config.ap_recovery_items.clear();
@@ -2076,7 +2180,7 @@ fn resume_manual(
             return Err("上次换人结果待核对，请先用原队伍核对后再改队或切换队伍".into());
         }
         let universal = saved.config.story_universal_auto;
-        let authorized_apples = saved.allows_story_apples().then(|| {
+        let authorized_apples = saved.allows_apples().then(|| {
             (
                 saved.config.ap_recovery_items.clone(),
                 saved.config.ap_recovery_limits,
@@ -2138,10 +2242,11 @@ fn resume_manual(
         if saved.workflow.mode == ChapterClearMode::StoryPush {
             crate::commands::quest_guide::validate_story_push_chapter(saved.workflow.chapter_id)?;
             saved.config.story_universal_auto = universal;
-            if let Some((items, limits)) = authorized_apples {
-                saved.config.ap_recovery_items = items;
-                saved.config.ap_recovery_limits = limits;
-            }
+        }
+        // A free quest reloads its team below and keeps the authorization there.
+        if let Some((items, limits)) = authorized_apples {
+            saved.config.ap_recovery_items = items;
+            saved.config.ap_recovery_limits = limits;
         }
         saved.workflow.waiting_ap = None;
         saved.sync_project_config(&app, !matches!(action, ManualAction::WithoutRotation))?;

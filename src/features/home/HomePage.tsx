@@ -4,7 +4,7 @@ import {
   ArrowRightIcon, BarChartIcon, BookmarkIcon, CalendarIcon, CheckIcon, ChevronDownIcon,
   ChevronRightIcon, Cross1Icon, CubeIcon, FileTextIcon, GlobeIcon, LayersIcon,
   LightningBoltIcon, LockClosedIcon, MagicWandIcon, MixIcon, PersonIcon, PlusCircledIcon,
-  ReaderIcon, RocketIcon, StarIcon, TokensIcon, UpdateIcon,
+  ReaderIcon, RocketIcon, StarFilledIcon, StarIcon, TokensIcon, UpdateIcon,
 } from "@radix-ui/react-icons";
 import companionImage from "../../assets/davinci-companion.webp";
 import goldFruitImage from "../../../src-tauri/resources/images/item_fruit_golden.png";
@@ -23,6 +23,7 @@ import type { EmberContinuationDraft } from "../../types/emberWorkflow";
 import type { LotteryDrawStatus } from "../../types/lotteryDraw";
 import type { Server } from "../../types/server";
 import { useAccountResourceCounts } from "../battle/useAccountResourceCounts";
+import { YearReviewDialog } from "../chaldea/YearReviewDialog";
 import { EmberPlanDialog } from "../quests/EmberPlanDialog";
 import { ServantFeedDialog } from "./ServantFeedDialog";
 import { useServantFeed } from "./useServantFeed";
@@ -248,7 +249,7 @@ export function HomePage({
             <Astrolabe />
             <div className="mission-heading">
               <h1>{cn ? "推图" : "当前编队 · 自动出击"}</h1>
-              {cn && <span className="mission-safety"><LockClosedIcon />禁苹果 · 禁石 · 禁令咒</span>}
+              {cn && <span className="mission-safety"><LockClosedIcon />禁石 · 禁令咒</span>}
             </div>
             {cn ? (
               <>
@@ -280,6 +281,11 @@ export function HomePage({
             {cn && onOpenQuestGuide
               ? <QuickLaunch icon={<ReaderIcon />} title="国服关卡资料与种火" detail="查询掉落与选关" onClick={onOpenQuestGuide} />
               : onOpenChaldea && <QuickLaunch icon={<UpdateIcon />} title="迦勒底同步" detail="更新账号与道具" onClick={onOpenChaldea} />}
+            <YearReviewDialog onOpenSync={onOpenChaldea} trigger={
+              <button type="button" className="workshop-glass home-quick home-almanac" aria-label="星之年鉴">
+                <StarFilledIcon /><ChevronRightIcon /><strong>星之年鉴</strong><span title="年度召唤与战绩">年度召唤与战绩</span>
+              </button>
+            } />
           </nav>
 
           <section className="workshop-glass home-tools" aria-label="更多工坊工具">

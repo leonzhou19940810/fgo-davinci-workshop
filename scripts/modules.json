@@ -461,6 +461,8 @@
       ],
       "files": [
         "src/features/quests/ChapterClearPanel.tsx",
+        "src/features/quests/FreeQuestApFields.tsx",
+        "src/features/quests/freeQuestAp.ts",
         "src/features/quests/MainStoryFields.tsx",
         "src/features/quests/StoryPushStatus.tsx",
         "src/features/quests/useMainStory.ts",
@@ -479,6 +481,18 @@
           "test": "rust:a_swap_written_to_the_saved_team"
         },
         {
+          "says": "奏章被认成虚数海图",
+          "file": "src-tauri/src/commands/automation/cn_chapter/story_map.rs",
+          "trace": "提示「虚数海图未确认…」",
+          "test": "rust:ordeal_call_one_is_not"
+        },
+        {
+          "says": "自由关打完两场，最后一场自己停住",
+          "file": "src-tauri/src/commands/automation/cn_chapter_clear/workflow/queue.rs",
+          "trace": "chapter-clear-workflow.json 里的 message 和 observedRemaining",
+          "test": "rust:last_battle"
+        },
+        {
           "says": "主线暂停后不能继续",
           "file": "src-tauri/src/commands/automation/cn_chapter_clear.rs",
           "trace": "chapter-clear-workflow.json 里的 message",
@@ -495,6 +509,12 @@
           "file": "src-tauri/src/commands/automation/cn_chapter_clear/runtime/story_port.rs",
           "trace": "chapter-clear-workflow.json 里的 apPolicy",
           "test": "rust:natural_ap_pauses_on_recovery"
+        },
+        {
+          "says": "自由关首通不吃苹果，或 0 AP 活动结束后全被跳过",
+          "file": "src-tauri/src/commands/automation/cn_chapter_clear/workflow/refill.rs",
+          "trace": "chapter-clear-workflow.json 里的 allowNaturalAp 和 allowAppleRecovery",
+          "test": "rust:free_apples"
         }
       ]
     },
@@ -703,6 +723,12 @@
       ],
       "symptoms": [
         {
+          "says": "做丸子时提示无法识别当前页面",
+          "file": "src-tauri/src/commands/automation/cn_enhancement_entry.rs",
+          "trace": "「正在前往概念礼装强化页」之后停在哪一页",
+          "test": "rust:pellets_are_reached_from_the_terminal"
+        },
+        {
           "says": "礼装选错素材",
           "file": "src-tauri/src/craft_essence_enhancement_runner/material_selection.rs",
           "trace": "礼装强化页的运行状态",
@@ -784,7 +810,8 @@
         "import_manual_capture_file",
         "sync_chaldea",
         "get_chaldea_workspace",
-        "get_account_resource_counts"
+        "get_account_resource_counts",
+        "get_year_review"
       ],
       "owns": [
         "chaldea-account.json"
@@ -799,6 +826,7 @@
         "src/styles/packet-capture.css",
         "src/types/accountResources.ts",
         "src/types/chaldeaAccount.ts",
+        "src/types/yearReview.ts",
         "src/types/packetCapture.ts",
         "src-tauri/src/commands/packet_capture*",
         "src-tauri/src/packet_capture/",
@@ -810,6 +838,12 @@
           "file": "src-tauri/src/commands/packet_capture/chaldea.rs",
           "trace": "chaldea-account.json 里的时间",
           "test": "rust:standard_ids_keep_zero_distinct"
+        },
+        {
+          "says": "星之年鉴的抽数或五星不对",
+          "file": "src-tauri/src/chaldea_account/year_review.rs",
+          "trace": "chaldea-account.json 里的 userGacha、userGachaPickupCollateral",
+          "test": "rust:a_copy_fused_into_an_old_servant_is_still_counted"
         },
         {
           "says": "手机授权或证书装不上",

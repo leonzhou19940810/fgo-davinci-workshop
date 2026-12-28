@@ -17,6 +17,7 @@ it("shows historical conditions, source and preserves data when refresh fails", 
   await user.click(screen.getByRole("button", { name: "重要公告" }));
   expect(await screen.findByText(item.scope)).toBeVisible();
   expect(screen.getByText("已检查 234 篇 · 历史检索完成")).toBeVisible();
+  expect(screen.getByText(/上次更新 .+ · 软件开着时每天自动更新/)).toBeVisible();
   await user.click(screen.getByText("适用条件"));
   expect(screen.getByText(item.details[0])).toBeVisible();
   await user.click(screen.getByRole("button", { name: `查看原文：${item.title}` }));

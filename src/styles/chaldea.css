@@ -93,3 +93,15 @@
 @media (max-width: 850px) {
   .bond-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* 星之年鉴：预览区只放长图本身；长图自带深色星空底，外框用主题变量跟随深浅色。 */
+.year-review-dialog { position: relative; display: flex; flex-direction: column; gap: 12px; max-height: calc(100vh - 48px); }
+.year-review-dialog .rt-DialogTitle { margin-bottom: 0; }
+.year-review-close { position: absolute; top: 16px; right: 16px; }
+.year-review-placeholder { min-height: 160px; margin: 0; padding: 24px 0; color: var(--gray-12); }
+.year-review-preview { position: relative; min-height: 240px; max-height: min(64vh, 680px); overflow-y: auto; border: 1px solid var(--gray-a6); border-radius: var(--radius-3); background: var(--gray-a3); }
+.year-review-canvas { display: block; width: 100%; height: auto; }
+.year-review-preview[data-state="drawing"] .year-review-canvas { visibility: hidden; }
+.year-review-drawing { position: absolute; inset: 0; color: var(--gray-11); }
+.year-review-actions { flex-wrap: wrap; }
+.year-review-saved { flex: 1; min-width: 0; overflow-wrap: anywhere; }

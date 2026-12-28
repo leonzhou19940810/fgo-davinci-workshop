@@ -1,4 +1,6 @@
+use super::refill::{refill_for_entry, Refill};
 use super::*;
+use crate::commands::automation::cn_chapter::CardEntry;
 
 impl ChapterClearWorkflow {
     // new_free_queue_saved pre-skips ledger hits before drive_queue can navigate.
@@ -137,10 +139,14 @@ fn skip_locked_spot(
     skip_chapter
 }
 
+/// Extra read-only looks at a card that does not show the last battle yet.
+const EXTRA_CARD_LOOKS: u32 = 2;
+
 async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
     let mut locked_spots = HashSet::new();
     let mut last_chapter = None;
     let mut single_locked = false;
+    let mut looks_left = EXTRA_CARD_LOOKS;
     loop {
         let mut saved = port.read()?;
         // The selector only runs before Start. A blocked scan or outstanding
@@ -433,6 +439,7 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
             reset_not_zero_ap_streak(&mut saved);
             saved.workflow.paused_by_activity_end = false;
             port.record_claimed(quest_id);
+            looks_left = EXTRA_CARD_LOOKS;
             refresh_counts(&mut saved.workflow);
             if saved.after_verified_progress() {
                 return port.save(saved);
@@ -456,6 +463,21 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
                     return port.save(saved);
                 }
             }
+        }
+        // The list can come back before the game has moved the progress on, or
+        // while a mark on it still shines. Looking again enters nothing and
+        // spends nothing; only a card that stays the same is a reason to stop.
+        let price_allowed = observation
+            .ap
+            .is_some_and(|ap| ap == 0 || saved.workflow.allow_natural_ap);
+        if looks_left > 0
+            && price_allowed
+            && (saved.awaiting_verification || remaining(&observation).is_none())
+        {
+            looks_left -= 1;
+            port.save(saved)?;
+            port.wait_for_card().await;
+            continue;
         }
         if let Err(error) = eligible(&observation, saved.workflow.allow_natural_ap) {
             // A new unknown/paid reading invalidates any stale authorization,
@@ -503,7 +525,7 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
                             .or(Some(quest_id));
                         saved.workflow.stage = ChapterClearStage::Paused;
                         saved.workflow.message =
-                            "连续 3 关确认非 0 AP，疑似 0 AP 活动已结束或尚未开启，已暂停以防误跳"
+                            "连续 3 关确认非 0 AP，当前没有首通 0 AP 活动，已暂停。要继续请重新开始并勾选「照常消耗体力」"
                                 .into();
                         refresh_counts(&mut saved.workflow);
                         sync_workflow_flags(&mut saved);
@@ -531,6 +553,7 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
         }
         reset_not_zero_ap_streak(&mut saved);
         saved.workflow.paused_by_activity_end = false;
+        looks_left = EXTRA_CARD_LOOKS;
         saved.workflow.stage = ChapterClearStage::Entering;
         let ap = observation.ap.ok_or("未读清当前 AP")?;
         saved.workflow.message = format!("进入「{}」的 {ap} AP 首通阶段", observation.title);
@@ -539,7 +562,14 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
         saved.prior = None;
         saved.attempt_id = None;
         port.save(saved)?;
-        let entered = port.enter(quest_id, ap).await?;
+        let (entered, entry) = port.enter(quest_id, ap).await?;
+        if entry == CardEntry::OutOfAp {
+            match refill_for_entry(port, &entered, ap).await? {
+                Refill::Arrived => {}
+                Refill::Relist => continue,
+                Refill::Halted => return Ok(()),
+            }
+        }
         saved = port.read()?;
         eligible(&entered, saved.workflow.allow_natural_ap)?;
         if entered.ap != observation.ap {

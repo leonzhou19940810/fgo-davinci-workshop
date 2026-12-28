@@ -520,6 +520,11 @@ impl Saved {
             self.skip_team_verification = false;
             self.bond_rotation = Some(latest);
         }
+        // Another team, or an edited one, never widens what this run may eat.
+        if self.allows_apples() {
+            config.ap_recovery_items = std::mem::take(&mut self.config.ap_recovery_items);
+            config.ap_recovery_limits = self.config.ap_recovery_limits;
+        }
         self.config = config;
         Ok(())
     }
