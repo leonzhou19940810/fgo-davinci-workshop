@@ -1,14 +1,11 @@
-"""Bond level-up screen and servant identity recognition.
-
-Runtime services are imported inside readers to keep the protocol facade
-responsible for the single template/config/OCR/stream lifecycle.
-"""
+"""Bond level-up screen and servant identity recognition."""
 
 from typing import Optional
 import difflib
 import numpy as np
 import re
 import unicodedata
+from mash_cv import runtime as _runtime
 from mash_cv import recognition_geometry as _recognition_geometry
 from mash_cv import support_text as _support_text
 from mash_cv import template_matching as _template_matching
@@ -19,12 +16,9 @@ BOND_LEVEL_DIGIT_THRESHOLD = 0.85
 BOND_LEVEL_DIGIT_SCORE_MARGIN = 0.12
 BOND_LEVEL_DIGIT_MIN_HEIGHT = 0.04
 BOND_LEVEL_SERVANT_MATCH_THRESHOLD = 0.72
-BOND_LEVEL_TEMPLATE_SCALES = (1.0, 1.4, 1.8, 2.0, 2.2, 2.4, 2.5, 2.6, 2.8, 3.0)
 
 
 def _bond_level_read_config() -> Optional[dict]:
-    from mash_cv import cv as _runtime
-
     screen = _runtime.config.get("screens", {}).get(BOND_LEVEL_UP_SCREEN)
     if not isinstance(screen, dict):
         return None
@@ -33,8 +27,6 @@ def _bond_level_read_config() -> Optional[dict]:
 
 
 def _bond_level_digit_candidates(img: np.ndarray, region: dict) -> tuple[list[dict], list[int]]:
-    from mash_cv import cv as _runtime
-
     refs: list[tuple[int, np.ndarray]] = []
     missing: list[int] = []
     for digit in range(10):
@@ -56,7 +48,7 @@ def _bond_level_digit_candidates(img: np.ndarray, region: dict) -> tuple[list[di
                 tmpl,
                 search_region,
                 BOND_LEVEL_DIGIT_THRESHOLD,
-                scales=BOND_LEVEL_TEMPLATE_SCALES,
+                scales=_template_matching.BOND_LEVEL_TEMPLATE_SCALES,
             )
             if not match["found"]:
                 continue
@@ -175,8 +167,6 @@ def _extract_bond_servant_name(row_text: str, keywords: list[str]) -> str:
 
 
 def _bond_servant_names(servant: dict, name_field: str) -> list[str]:
-    from mash_cv import cv as _runtime
-
     fields = {
         "nameCN": ("nameCNServer", "name_cn_server", "nameCN", "name_cn"),
         "nameJP": ("nameJP", "name_jp"),
@@ -205,8 +195,6 @@ def _bond_servant_names(servant: dict, name_field: str) -> list[str]:
 
 
 def _best_servant_match(candidate_text: str, name_field: str) -> dict:
-    from mash_cv import cv as _runtime
-
     catalog = _runtime._load_servant_catalog()
     unmatched = {"name": "", "id": None, "collectionNo": None, "score": 0.0}
     best = unmatched
@@ -252,8 +240,6 @@ def _best_servant_match(candidate_text: str, name_field: str) -> dict:
 
 
 def _read_bond_level_up(img: np.ndarray, debug: bool = False) -> dict:
-    from mash_cv import cv as _runtime
-
     read = _bond_level_read_config()
     diag: dict = {"failReason": None}
     if read is None:

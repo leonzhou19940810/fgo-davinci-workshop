@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 import pytest
 import mash_cv
+from mash_cv import runtime
 from mash_cv.cv import TemplateLoadError
 from .cv_test_support import (
     _PROD_CN_TEMPLATES_DIR,
@@ -455,12 +456,10 @@ class TestGrandBondDecorationIcons:
         cv2.imwrite(str(asset_path), asset)
 
         # Synthetic Grand-link marker inside the bondNp search window.
-        from mash_cv import cv
-
         marker = np.zeros((18, 18), dtype=np.uint8)
         cv2.line(marker, (2, 2), (15, 15), 255, 3)
         cv2.line(marker, (15, 2), (2, 15), 255, 3)
-        cv.templates[CE_GRAND_BOND_NP_TEMPLATE] = marker
+        runtime.templates[CE_GRAND_BOND_NP_TEMPLATE] = marker
         marker_bgr = cv2.cvtColor(marker, cv2.COLOR_GRAY2BGR)
         img[sy + 2 : sy + 20, sx + 2 : sx + 20] = marker_bgr
 

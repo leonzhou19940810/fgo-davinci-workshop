@@ -1,14 +1,11 @@
-"""Command card status, identity assembly and presentation detection.
-
-Runtime services are imported inside readers to keep the protocol facade
-responsible for the single template/config/OCR/stream lifecycle.
-"""
+"""Command card status, identity assembly and presentation detection."""
 
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 import cv2
 import numpy as np
 import os
+from mash_cv import runtime as _runtime
 from mash_cv import battle_digits as _battle_digits
 from mash_cv.command_codes import match_command_codes
 from mash_cv import recognition_geometry as _recognition_geometry
@@ -72,8 +69,6 @@ def _command_card_is_stunned(
     region: dict,
 ) -> bool:
     """Whether any shared unable-to-act marker appears in ``region``."""
-    from mash_cv import cv as _runtime
-
     for template_key in COMMAND_CARD_STUN_TEMPLATE_KEYS:
         tmpl = _runtime._get_template(template_key)
         if _template_matching._score_template_region(
@@ -133,8 +128,6 @@ def _find_command_cards(
     visualize empty slots / debug low scores. ``servantId`` is only set
     when a face match cleared ``face_threshold`` and assets were provided.
     """
-    from mash_cv import cv as _runtime
-
     h, w = img.shape[:2]
     if h == 0 or w == 0 or not card_regions:
         return {"cards": []}

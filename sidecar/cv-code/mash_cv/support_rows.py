@@ -1,13 +1,10 @@
-"""Support name/NP text crops and servant/NP level reading.
-
-Runtime services are imported inside readers to keep the protocol facade
-responsible for the single template/config/OCR/stream lifecycle.
-"""
+"""Support name/NP text crops and servant/NP level reading."""
 
 from typing import Any
 from typing import Optional
 import cv2
 import numpy as np
+from mash_cv import runtime as _runtime
 import re
 import unicodedata
 from mash_cv.support_layout import (
@@ -304,8 +301,6 @@ def _support_extract_servant_level_with_hint(
     Returns ``(level, non_level_metric_hint)`` where ``non_level_metric_hint``
     is ``"atk"`` or ``"hp"`` when FGO's sort order displays ATK/HP instead of Lv.
     """
-    from mash_cv import cv as _runtime
-
     ocr = _runtime._get_ocr()
     if ocr is None:
         return None, None

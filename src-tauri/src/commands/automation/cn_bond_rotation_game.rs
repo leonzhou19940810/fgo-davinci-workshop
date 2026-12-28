@@ -1,5 +1,6 @@
 //! CN six-column formation selector. Uses the existing OCR and portrait matcher;
 //! never enters a quest, spends an item or opens the Dream Lantern screen.
+use crate::screen::look::{none_if_absent, watch_page, Look, Patience, Steady, PAGE};
 use super::*;
 use crate::adb::Adb;
 use crate::commands::automation::cn_enhancement_entry::{
@@ -300,21 +301,14 @@ fn differing_seats(issues: &[crate::runner::TeamCheckIssue]) -> String {
     seats.join("，")
 }
 
+/// `ready` takes its own frames. An error of it ends the wait. See `screen::look`.
 fn wait_for_page(
     mut ready: impl FnMut() -> Result<bool, String>,
     timeout_message: &str,
 ) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + Duration::from_millis(4500);
-    loop {
-        if ready()? {
-            return Ok(());
-        }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(timeout_message.into());
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(300)));
-    }
+    // The time decides here. Many callers read the whole party in one look.
+    let patience = Patience { looks: 2, ..PAGE };
+    watch_page(patience, |_| Ok(Look::when(ready()?, (), timeout_message)))
 }
 
 struct Native<'a> {
@@ -433,37 +427,35 @@ impl Native<'_> {
             ces.as_deref(),
             crate::Server::Cn,
         )?;
-        let deadline = std::time::Instant::now() + patience;
-        let mut differences;
-        loop {
+        let chapter_clear = self.chapter_clear;
+        let differs = |seats: &str| {
+            if chapter_clear {
+                format!("游戏内编队与所选队伍不一致，无法自动换人。{seats}。请核对从者和礼装后重新核对并继续")
+            } else {
+                format!("游戏编队与任务的从者／礼装不一致，未继续出击。{seats}")
+            }
+        };
+        let looks = Patience {
+            time: patience,
+            looks: 3,
+            pause: Duration::from_millis(180),
+        };
+        let mut reason = "请停在队伍确认页核对轮换结果".to_owned();
+        watch_page(looks, |number| {
+            // Only a frame of the team page can say anything about the party.
+            if number > 0 {
+                self.refresh()?;
+                if !self.team_page()? {
+                    return Ok(Look::NotYet(reason.clone()));
+                }
+            }
             let (issues, _) = self
                 .cv
                 .verify_team_slots(&self.frame, &plan.formation)
                 .map_err(|e| e.to_string())?;
-            if issues.is_empty() {
-                return Ok(());
-            }
-            differences = differing_seats(&issues);
-            // Only a frame of the team page can say anything about the party.
-            let mut on_page = false;
-            while !on_page && std::time::Instant::now() < deadline {
-                (self.cancel)()?;
-                std::thread::sleep(Duration::from_millis(180));
-                self.refresh()?;
-                on_page = self.team_page()?;
-            }
-            if !on_page {
-                break;
-            }
-        }
-        if self.chapter_clear {
-            return Err(format!(
-                "游戏内编队与所选队伍不一致，无法自动换人。{differences}。请核对从者和礼装后重新核对并继续"
-            ));
-        }
-        Err(format!(
-            "游戏编队与任务的从者／礼装不一致，未继续出击。{differences}"
-        ))
+            reason = differs(&differing_seats(&issues));
+            Ok(Look::when(issues.is_empty(), (), &reason))
+        })
     }
     fn capture_baseline(&mut self) -> Result<(), String> {
         self.refresh()?;
@@ -515,15 +507,13 @@ impl Native<'_> {
 
     /// A fading page can hide the numbers for a moment.
     fn read_seat_cost(&mut self, index: usize) -> Result<Option<SeatCost>, String> {
-        for _ in 0..3 {
-            if let Some(seat) = self.seat_cost(index) {
-                return Ok(Some(seat));
+        // The numbers may be missing for good. That is an answer as well.
+        none_if_absent(watch_page(PAGE, |number| {
+            if number > 0 {
+                self.refresh()?;
             }
-            (self.cancel)()?;
-            std::thread::sleep(Duration::from_millis(180));
-            self.refresh()?;
-        }
-        Ok(self.seat_cost(index))
+            Ok(self.seat_cost(index).map_or(Look::NotYet(String::new()), Look::Seen))
+        }))
     }
 
     fn verify_returned_team(
@@ -902,25 +892,27 @@ impl Native<'_> {
     /// two frames in a row agree on the bond. Clear cards were read on 2026-12-27
     /// at 0.946 of 0.94 and 0.942 of 0.93, too close to search the whole list for.
     fn active_card(&mut self, id: u32) -> Result<Option<Card>, String> {
-        let mut last: Option<Card> = None;
-        for look in 0..8 {
-            if look > 0 {
-                (self.cancel)()?;
-                std::thread::sleep(Duration::from_millis(250));
+        const OWN_CARD: Patience = Patience {
+            time: Duration::from_secs(2),
+            looks: 8,
+            pause: Duration::from_millis(250),
+        };
+        let mut steady = Steady::default();
+        none_if_absent(watch_page(OWN_CARD, |number| {
+            if number > 0 {
                 self.refresh()?;
             }
             self.require_selector()?;
             let frame = self.frame.clone();
             let mut hits = self.matches_above(&frame, id, true, 0.80, 0.85)?;
-            let now = if hits.len() == 1 { hits.pop() } else { None };
-            if let (Some(before), Some(card)) = (&last, &now) {
-                if before.bond == card.bond {
-                    return Ok(now);
+            Ok(match (hits.pop(), hits.is_empty()) {
+                (Some(card), true) => steady.accept(card, |a: &Card, b| a.bond == b.bond, ""),
+                _ => {
+                    steady.forget();
+                    Look::NotYet(String::new())
                 }
-            }
-            last = now;
-        }
-        Ok(None)
+            })
+        }))
     }
     fn find_card(&mut self, id: u32, selected: bool) -> Result<Option<Card>, String> {
         if selected {

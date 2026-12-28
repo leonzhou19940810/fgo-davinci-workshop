@@ -3,10 +3,13 @@
 //! Process lifecycle and transport live in `client`; individual CV requests
 //! live in `operations`. Callers continue to use the stable exports here.
 
+mod cjk_variants;
 mod client;
 mod error;
 mod input;
+pub(crate) mod look;
 mod ocr_stats;
+pub(crate) mod ocr_text;
 mod operations;
 mod protocol;
 mod recognition_diagnostics;

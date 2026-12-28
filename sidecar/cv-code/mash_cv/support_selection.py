@@ -1,11 +1,8 @@
-"""Support candidate selection and diagnostics.
-
-Runtime services are imported inside readers to keep the protocol facade
-responsible for the single template/config/OCR/stream lifecycle.
-"""
+"""Support candidate selection and diagnostics."""
 
 from typing import Optional
 import numpy as np
+from mash_cv import runtime as _runtime
 from mash_cv import recognition_geometry as _recognition_geometry
 from mash_cv import support_anchors as _support_anchors
 from mash_cv import support_rows as _support_rows
@@ -47,8 +44,6 @@ def _find_supports(
     its threshold, plus the raw fragment count) so the debug UI can show
     misses as well as hits.
     """
-    from mash_cv import cv as _runtime
-
     expected_name_candidates = _support_text._expected_names_or_single(expected_name, expected_names)
     normalized_expected_names = {
         _support_text._normalize_jp_text(name) for name in expected_name_candidates if name

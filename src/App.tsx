@@ -18,7 +18,6 @@ import { useProjectWorkspace } from "./features/app/useProjectWorkspace";
 import { BattlePage } from "./features/battle/BattlePage";
 import { StormPodPopover } from "./features/battle/StormPodPopover";
 import { TeamVerificationDialog } from "./features/battle/TeamVerificationDialog";
-import { buildProjectRunConfig } from "./features/battle/projectRunConfig";
 import { useChaldeaAccountSnapshot } from "./features/chaldea/useChaldeaAccountSnapshot";
 import { DeviceResolutionDialog } from "./features/device-resolution/DeviceResolutionDialog";
 import { HomePage } from "./features/home/HomePage";
@@ -68,6 +67,7 @@ import {
   type BattleStartPanel,
   type SkillEditorLayout
 } from "./types/appUiSettings";
+import type { RunRequest } from "./types/automation";
 import type { PendingBattleRoute } from "./types/battleRoute";
 import {
   isBattleRunActive,
@@ -314,7 +314,7 @@ function App({
     handleReorderProjectGroups,
     handleReorderProjectsInGroup,
     handleSaveProjectThreshold,
-    handleSlotsChange,
+    handleFormationChange,
     handleUpdateOwnedGrandSlot,
     handleUpdateProject,
     loadProjects,
@@ -475,14 +475,11 @@ function App({
     [activeProject, handleUpdateProject],
   );
 
-  const loadFreshChapterConfig = useCallback(async () => {
+  /** The backend reads the team from disk, so edits still on their way are saved first. */
+  const savedTeamId = useCallback(async () => {
     if (!activeProject) throw new Error("请先选择队伍");
     await beforeFormationShare(activeProject.id);
-    const saved = (await invoke<Project[]>("list_projects")).find(
-      (project) => project.id === activeProject.id,
-    );
-    if (!saved) throw new Error("队伍已不存在，请重新选择队伍");
-    return buildProjectRunConfig(saved);
+    return activeProject.id;
   }, [activeProject, beforeFormationShare]);
 
   if (setupChecking) {
@@ -656,15 +653,15 @@ function App({
                   teamName: activeProject.name,
                   supportPinned: activeProject.supportServantId != null,
                   bondRotationSummary: activeProject.bondRotation,
-                  start: async (chapterId, allowNaturalAp) => invoke<ChapterClearWorkflow>("start_cn_chapter_clear_workflow", { config: await loadFreshChapterConfig(), chapterId, allowNaturalAp }),
+                  start: async (chapterId, allowNaturalAp) => invoke<ChapterClearWorkflow>("start_cn_chapter_clear_workflow", { projectId: await savedTeamId(), chapterId, allowNaturalAp }),
                   startQueue: async (options) => invoke<ChapterClearWorkflow>("start_cn_chapter_clear_queue_workflow", {
-                    config: await loadFreshChapterConfig(),
+                    projectId: await savedTeamId(),
                     chapterIds: options.chapterIds,
                     ignoreLedger: options.ignoreLedger ?? false,
                     allowNaturalAp: options.allowNaturalAp,
                   }),
                   startStoryPush: async (options) => invoke<ChapterClearWorkflow>("start_cn_main_story_push_workflow", {
-                    config: await loadFreshChapterConfig(),
+                    projectId: await savedTeamId(),
                     chapterId: options.chapterId,
                     startFromQuestId: options.startFromQuestId ?? null,
                     questTeamOverrides: options.questTeamOverrides ?? {},
@@ -673,13 +670,13 @@ function App({
                     allowAppleRecovery: options.allowAppleRecovery === true,
                   }),
                   startStoryList: async (options) => invoke<ChapterClearWorkflow>("start_cn_story_list_workflow", {
-                    config: await loadFreshChapterConfig(),
+                    projectId: await savedTeamId(),
                     chapterId: options?.chapterId ?? null,
                     chapterName: options?.chapterName ?? null,
                     pauseOnSpecialQuests: options?.pauseOnSpecialQuests ?? false,
                   }),
                   startStoryChapter: async (options) => invoke<ChapterClearWorkflow>("start_cn_story_chapter_workflow", {
-                    config: await loadFreshChapterConfig(),
+                    projectId: await savedTeamId(),
                     chapterId: options.chapterId,
                     startFromQuestId: options.startFromQuestId ?? null,
                     questTeamOverrides: options.questTeamOverrides ?? null,
@@ -690,12 +687,11 @@ function App({
                   continuation: emberContinuation,
                   clearContinuation: () => setEmberContinuation(undefined),
                   start: async (questId, expectedAp, runs, budget) => {
-                    const config = buildProjectRunConfig({ ...activeProject, useTeapot: false, useStormPod: false, stormPodRestock: null, bondRotation: null },
-                      { maxMissionRuns: runs, repeatMission: false, apRecoveryItems: [] });
+                    const projectId = await savedTeamId();
                     if (emberContinuation) {
                       handleBattleAutomationStart(runs);
                       try {
-                        await invoke("start_cn_ember_workflow", { config, questId, expectedAp, runs, ...emberContinuation, budget: budget ?? null });
+                        await invoke("start_cn_ember_workflow", { projectId, questId, expectedAp, runs, ...emberContinuation, budget: budget ?? null });
                         setEmberContinuation(undefined);
                         setView("battle");
                       } catch (error) { handleBattleAutomationStartFailed(); throw error; }
@@ -706,7 +702,8 @@ function App({
                     if (!route || route.questId !== questId) throw new Error("刚定位的种火关卡已变化，请重新开始");
                     handleBattleAutomationStart(runs);
                     try {
-                      await invoke("start_automation", { config, routeToken: route.token });
+                      const request: RunRequest = { projectId, farmRuns: runs };
+                      await invoke("start_automation", { request, routeToken: route.token });
                       setView("battle");
                     } catch (error) { handleBattleAutomationStartFailed(); throw error; }
                   },
@@ -728,6 +725,7 @@ function App({
               />
             ) : (view === "rankUpQuest" && featureToggles.rankUpQuest) || view === "interlude" ? (
               <RankUpQuestPage
+                waitForProject={waitForProject}
                 onNavigationLockChange={setTaskBusy}
                 {...sharedProjectBarProps}
                 key={view}
@@ -885,7 +883,7 @@ function App({
                           servants={servants}
                           craftEssences={craftEssences}
                           slots={slots}
-                          onSlotsChange={handleSlotsChange}
+                          onFormationChange={handleFormationChange}
                           onDeleteSlotServant={handleDeleteSlotServant}
                           activeProject={activeProject}
                           grandClassDefinitions={grandClassDefinitions}

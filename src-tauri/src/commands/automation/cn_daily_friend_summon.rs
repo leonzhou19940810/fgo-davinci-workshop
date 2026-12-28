@@ -1,11 +1,7 @@
 //! CN scheduler P50. Only two inputs can advance a summon: the verified free
 //! button and the independently verified daily confirmation on the next frame.
-// The scheduler is outside commands::stream's visibility. Use the same
-// startup validator and diagnostics without exposing that private module.
-#[path = "../stream.rs"]
-mod stream;
-
 use crate::adb::Adb;
+use crate::commands::stream::validate_stream_resolution;
 use crate::commands::automation::{cn_enhancement_entry::with_cn_menu_linked, cn_nav};
 use crate::device_operation::OperationCancellation;
 use crate::scheduler::SchedulerStore;
@@ -74,7 +70,7 @@ struct Label {
 impl From<OcrFragment> for Label {
     fn from(row: OcrFragment) -> Self {
         let r = row.region;
-        let text = cn_nav::normalize_cjk_ocr_variants(&row.text)
+        let text = crate::screen::ocr_text::normalize_cjk_ocr_variants(&row.text)
             .chars()
             .map(|c| match c {
                 '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
@@ -433,7 +429,7 @@ impl Session for LiveSession<'_> {
         let (frame, size) = match observation {
             Ok(accepted) => accepted,
             Err(dimensions) => {
-                stream::validate_stream_resolution(self.app, self.cv, self.device, dimensions)?;
+                validate_stream_resolution(self.app, self.cv, self.device, dimensions)?;
                 return Err(crate::stream_resolution_error(dimensions.0, dimensions.1));
             }
         };
@@ -473,7 +469,7 @@ pub(crate) async fn run_daily_free_friend_summon(
         move |cv, path, device, lease_cancel| {
             // Covers both a newly started stream and a matching cached stream.
             if let Some(dimensions) = cv.stream_size() {
-                stream::validate_stream_resolution(&app, cv, device, dimensions)?;
+                validate_stream_resolution(&app, cv, device, dimensions)?;
             }
             run(&mut LiveSession {
                 app: &app,

@@ -16,7 +16,8 @@ import type {
   RankUpQuestMode,
 } from "../../types/rankUpQuest";
 import { isAutomationTerminal, type AutomationStatus } from "../../types/automation";
-import { buildProjectRunConfig } from "../battle/projectRunConfig";
+import type { RunRequest } from "../../types/automation";
+import type { Project } from "../../types/project";
 
 interface AutomationEvent {
   status: AutomationStatus;
@@ -25,6 +26,7 @@ interface AutomationEvent {
 }
 
 interface RankUpQuestPageProps extends Omit<ComponentProps<typeof ProjectBar>, "disabled" | "headerStyle"> {
+  waitForProject: (projectId: string) => Promise<Project>;
   server: Server | null;
   interlude?: boolean;
   onBack: () => void;
@@ -49,6 +51,7 @@ export function RankUpQuestPage(props: RankUpQuestPageProps) {
 }
 
 function RankUpQuestServerPage({
+  waitForProject,
   server,
   interlude = false,
   projects,
@@ -119,11 +122,24 @@ function RankUpQuestServerPage({
       });
   }, [interlude]);
 
+  /** Set only while the team is being saved, before the backend knows of the start. */
+  const pendingStart = useRef<{ cancelled: boolean } | null>(null);
+  const handleStop = useCallback(() => {
+    if (pendingStart.current) {
+      pendingStart.current.cancelled = true;
+      pendingStart.current = null;
+      setRunning(false);
+      return;
+    }
+    void invoke("stop_automation");
+  }, []);
+
   const handleStart = useCallback(() => {
     if (!selectedProject || !canUseServer) return;
     if (mode === "single" && (!capture || !selectedCandidateId)) return;
+    const usesQuartz = selectedProject.apRecoveryItems?.includes("rainbow") ?? false;
     if (
-      selectedProject.apRecoveryItems?.includes("rainbow") &&
+      usesQuartz &&
       !window.confirm(`当前队伍允许使用圣晶石恢复行动力。确认开始${title}自动化？`)
     ) {
       return;
@@ -132,24 +148,32 @@ function RankUpQuestServerPage({
     setError(null);
     setRunning(true);
     setCurrentScreen("");
-    onAutomationStart?.();
-    const config = buildProjectRunConfig(selectedProject, {
-      repeatMission: false,
-      maxMissionRuns: null,
-    });
-    invoke(interlude ? "start_interlude_automation" : "start_rank_up_quest_automation", {
-      config,
-      workflow: {
-        mode,
-        captureId: mode === "single" ? capture?.captureId ?? null : null,
-        candidateId: mode === "single" ? selectedCandidateId : null,
-      },
+    const request: RunRequest = { projectId: selectedProject.id, quartzConfirmed: usesQuartz };
+    // The backend reads the team from disk, so an edit still on its way comes first.
+    const start = { cancelled: false };
+    pendingStart.current = start;
+    let launched = false;
+    waitForProject(selectedProject.id).then(() => {
+      if (start.cancelled) return;
+      pendingStart.current = null;
+      launched = true;
+      onAutomationStart?.();
+      return invoke(interlude ? "start_interlude_automation" : "start_rank_up_quest_automation", {
+        request,
+        workflow: {
+          mode,
+          captureId: mode === "single" ? capture?.captureId ?? null : null,
+          candidateId: mode === "single" ? selectedCandidateId : null,
+        },
+      });
     }).catch((value) => {
+      if (start.cancelled) return;
+      pendingStart.current = null;
       const message = `启动失败: ${String(value)}`;
       setError(message);
       setRunning(false);
       onLogEntry?.(message);
-      onAutomationStartFailed?.();
+      if (launched) onAutomationStartFailed?.();
     });
   }, [
     capture,
@@ -162,6 +186,7 @@ function RankUpQuestServerPage({
     selectedCandidateId,
     selectedProject,
     title,
+    waitForProject,
   ]);
 
   const canStart =
@@ -270,7 +295,7 @@ function RankUpQuestServerPage({
           {statusMessage}
         </FooterNote>
         <TaskActionButton label={running ? "停止" : `开始${title}`} running={running} disabled={!running && !canStart}
-          onClick={running ? () => void invoke("stop_automation") : handleStart} />
+          onClick={running ? handleStop : handleStart} />
       </Flex>
     </main>
   );

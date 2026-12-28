@@ -173,6 +173,28 @@ pub(crate) fn deduplicate_devices(
     unique_boot_devices(devices, selected, ids)
 }
 
+/// Recheck a glyph lost in the encoded stream on the original display PNG.
+/// Display lookup and screencap share the caller's remaining observation time.
+pub(crate) fn capture_original_frame_until(
+    device: &Adb,
+    frame: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    let bytes = device.screenshot_png_until(cancel, deadline)?;
+    write_png_frame(frame, &bytes).map(|_| ())
+}
+
+pub(crate) fn write_png_frame(frame: &Path, bytes: &[u8]) -> Result<(u32, u32), String> {
+    let size = png::Decoder::new(bytes)
+        .read_info()
+        .map_err(|e| e.to_string())?
+        .info()
+        .size();
+    std::fs::write(frame, bytes).map_err(|e| e.to_string())?;
+    Ok(size)
+}
+
 #[derive(Clone)]
 pub struct Adb {
     adb_path: PathBuf,

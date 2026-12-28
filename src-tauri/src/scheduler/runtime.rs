@@ -17,7 +17,8 @@ use super::model::{
 };
 use super::{persist_and_emit, SchedulerStore};
 use crate::commands::automation::{
-    self, cn_activity, cn_bond_workflow, cn_chapter, cn_chapter_clear, cn_enhancement_entry,
+    self, cn_activity, cn_bond_workflow, cn_chapter, check_scheduled_commands, cn_chapter_clear,
+    cn_terminal_hud::{read_live_terminal_hud, selected_device},
     start_battle_with_completion, BattleCompletion, BattleStart, ChapterClearMode,
     ChapterClearStage, ChapterClearWorkflow, ChapterClearWorkflowStore,
 };
@@ -26,9 +27,8 @@ use crate::commands::quest_guide::{
     activity_quest_for, resolve_cn_activity_quest_rollover, ActivityQuestRollover, QuestGuideCache,
 };
 use crate::device_operation::{DeviceOperationCoordinator, OperationCancellation};
-use crate::models::{Action, AdvancedAction};
 use crate::runner::{
-    advanced_turn_actions, uses_advanced_strategy_flow, RunConfig, RunnerHandle, RunnerState,
+    RunConfig, RunnerHandle, RunnerState,
 };
 use crate::server::Server;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,41 +53,6 @@ impl SchedulerStore {
     }
 }
 
-pub(crate) async fn read_live_terminal_hud(
-    app: crate::ProfileApp,
-    cancel: Option<Arc<AtomicBool>>,
-) -> Result<TerminalHudSnapshot, String> {
-    crate::commands::adb::resolve_effective_adb_serial(&app).await;
-    let (selected, revision) = super::selected_device(&app);
-    let reader = app.clone();
-    let (reading, serial) = cn_enhancement_entry::with_cn_menu_linked(
-        app.clone(),
-        cancel,
-        move |cv, frame, device, op_cancel| {
-            use crate::commands::settings::storm_pods::{observe, PodEvidence};
-            op_cancel.check()?;
-            let serial = device.serial().ok_or("无法核实终端设备")?;
-            if selected.as_deref() != Some(serial) {
-                return Err("设备已切换，请重新读取终端体力".into());
-            }
-            let hud = cv.read_cn_terminal_hud(frame).map_err(|e| e.to_string())?;
-            if let Some(evidence) = PodEvidence::from_hud(&hud) {
-                observe(&reader, serial, evidence);
-            }
-            Ok((hud, serial.to_owned()))
-        },
-    )
-    .await?;
-    if super::selected_device(&app) != (Some(serial.clone()), revision) {
-        return Err("设备已切换，请重新读取终端体力".into());
-    }
-    Ok(TerminalHudSnapshot::from_reading(
-        reading,
-        chrono::Utc::now().timestamp(),
-        serial,
-        revision,
-    ))
-}
 
 pub(super) fn friend_summon_outcome(result: Result<DailyResult, String>, now: i64) -> TaskOutcome {
     match result {
@@ -393,35 +358,6 @@ pub(super) fn verified_activity_route(
     Ok((route.token, route.ap, activity.storm_pods))
 }
 
-// AP recovery policy does not cover command spells scripted as battle actions.
-// Read the same normalized turns and active advanced branch as the battle starter.
-pub(crate) fn check_scheduled_commands(snapshot: &ConfigExportEntry) -> Result<(), String> {
-    let is_spell = |action: &Action| matches!(action, Action::CommandSpell { .. });
-    let uses_spell = snapshot
-        .battle_scenes
-        .iter()
-        .flat_map(|scene| &scene.turns)
-        .any(|turn| turn.preparation_actions.iter().any(is_spell))
-        || snapshot.advanced_battle_scenes.iter().any(|scene| {
-            if uses_advanced_strategy_flow(scene) {
-                scene.control_actions.iter().any(is_spell)
-                    || (0..scene.turns.len().max(1)).any(|i| {
-                        advanced_turn_actions(scene, i)
-                            .is_some_and(|actions| actions.iter().any(is_spell))
-                    })
-            } else {
-                scene
-                    .rules
-                    .iter()
-                    .flat_map(|rule| &rule.actions)
-                    .any(|action| matches!(action, AdvancedAction::CommandSpell { .. }))
-            }
-        });
-    if uses_spell {
-        return Err("队伍指令包含令咒，请移除令咒指令或更换队伍后重新启动调度".into());
-    }
-    Ok(())
-}
 
 pub(super) struct BattleResult {
     pub completed: u32,
@@ -670,12 +606,12 @@ async fn return_between_tasks(
     cancel: &Arc<AtomicBool>,
     bound: (Option<String>, u64),
 ) -> Result<(), String> {
-    if cancel.load(Ordering::Acquire) || bound.0.is_none() || super::selected_device(app) != bound {
+    if cancel.load(Ordering::Acquire) || bound.0.is_none() || selected_device(app) != bound {
         return Ok(());
     }
     let result = cn_chapter::return_to_terminal(app.clone(), cancel.clone(), bound.clone()).await;
     // Switching devices may also interrupt acquisition of the menu lease.
-    if result.is_err() && super::selected_device(app) != bound {
+    if result.is_err() && selected_device(app) != bound {
         return Ok(());
     }
     result
@@ -1103,7 +1039,7 @@ async fn run_task_once(
                 } else {
                     snapshot.story_hud(now).cloned()
                 };
-                let (serial, revision) = super::selected_device(app);
+                let (serial, revision) = selected_device(app);
                 let ap = fresh
                     .as_ref()
                     .filter(|hud| {
@@ -1601,7 +1537,7 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
                     let should_exit = run
                         .settle(
                             settlement,
-                            || super::selected_device(&app),
+                            || selected_device(&app),
                             |state| persist_and_emit(&app, state),
                             || return_between_tasks(&app, &cancel, bound),
                         )

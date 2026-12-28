@@ -84,22 +84,8 @@ export class ProjectSaveQueue {
 
   command: ProjectCommand = (id, keys, run) => this.serialize(id, keys, run);
 
-  /** The scene writes stay inside the same barrier even after the backend
-   * accepted the formation. A failed scene write must not revert that reply. */
-  formation(id: string, keys: OperationKeys, plan: (latest: Project) => {
-    fields: Pick<Project, "slots" | "grandCardStrategy" | "grandServants">;
-    relocate: () => Promise<void>;
-  }) {
-    let relocate: (() => Promise<void>) | undefined;
-    return this.serialize(id, keys, latest => {
-      const update = plan(latest);
-      relocate = update.relocate;
-      return this.persist({ ...latest, ...update.fields });
-    }, undefined, () => relocate!());
-  }
-
   private serialize(id: string, keys: OperationKeys, run: (latest: Project) => Promise<Project>,
-    edit?: ProjectChange, after?: () => Promise<void>): Promise<Project> {
+    edit?: ProjectChange): Promise<Project> {
     const prior = this.tails.get(id);
     const entry: PendingEdit = { edit };
     const pending = this.pending.get(id) ?? new Set<PendingEdit>();
@@ -114,7 +100,6 @@ export class ProjectSaveQueue {
         if (saved.id !== id) throw new Error("保存返回了其他队伍，请重新读取。");
         this.changed.set(id, ++this.revision);
         this.acknowledged = this.acknowledged.map(p => p.id === id ? saved : p);
-        if (after) await after();
         const failures = this.failures.get(id);
         for (const field of fields) failures?.delete(field);
         if (!failures?.size) this.failures.delete(id);

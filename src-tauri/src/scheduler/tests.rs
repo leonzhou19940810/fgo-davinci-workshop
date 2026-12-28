@@ -741,7 +741,7 @@ fn activity_start_requires_matching_entered_route_and_preserves_discounted_recei
 
 #[test]
 fn scheduled_commands_block_spells_in_ordinary_grand_and_legacy_turns() {
-    use super::runtime::check_scheduled_commands;
+    use crate::commands::automation::check_scheduled_commands;
     use crate::commands::projects::ConfigExportEntry;
     use serde_json::json;
     let spell =

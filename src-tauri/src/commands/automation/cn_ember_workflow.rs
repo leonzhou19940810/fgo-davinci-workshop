@@ -104,7 +104,7 @@ pub(super) fn continuation_start(
         return Ok(BattleStart::Desktop(config));
     }
     let snapshot = read_snapshot(&config.project_id)?;
-    crate::scheduler::check_scheduled_commands(&snapshot)?;
+    crate::commands::automation::check_scheduled_commands(&snapshot)?;
     if snapshot.project.advanced_mode {
         validate_grand_lineup(&mut config)?;
     }
@@ -157,11 +157,15 @@ fn interrupt_on_reload(workflow: &mut EmberWorkflow) -> bool {
     workflow.message = "上次流程已中断，请核对游戏中的库存与结果后重新开始".into();
     true
 }
-fn profile_path(root: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn journal_path(root: &std::path::Path) -> std::path::PathBuf {
     root.join("ember-workflow.json")
 }
 fn path(app: &crate::ProfileApp) -> std::path::PathBuf {
-    profile_path(&crate::paths::profile_data_dir(app))
+    journal_path(&crate::paths::profile_data_dir(app))
+}
+/// The saved journal as it is, without the recovery that `load` does.
+pub(super) fn read_dock_history(root: &std::path::Path) -> Result<Option<EmberWorkflow>, String> {
+    read_json_or_default(&journal_path(root), "种火流程")
 }
 fn update(
     app: &crate::ProfileApp,
@@ -245,7 +249,7 @@ pub(crate) fn get_cn_ember_workflow(
 pub(crate) async fn start_cn_ember_workflow(
     app: crate::ProfileApp,
     cache: tauri::State<'_, crate::commands::quest_guide::QuestGuideCache>,
-    mut config: RunConfig,
+    project_id: String,
     quest_id: u32,
     expected_ap: u32,
     runs: u32,
@@ -259,13 +263,11 @@ pub(crate) async fn start_cn_ember_workflow(
     if goal <= target.current {
         return Err("目标等级应高于当前等级".into());
     }
-    let project = read_projects(&app)?
-        .into_iter()
-        .find(|p| p.id == config.project_id)
-        .ok_or("未找到补刷队伍")?;
+    let project = saved_project(&app, &project_id)?;
     if project.advanced_mode {
         return Err("请为种火补刷选择普通队伍".into());
     }
+    let mut config = RunConfig::for_farm(&project, runs);
     let serial = app
         .state::<Mutex<AdbDeviceSettings>>()
         .lock_or_recover()
@@ -315,14 +317,7 @@ pub(crate) async fn start_cn_ember_workflow(
         enter_cn_ember_quest(app.clone(), cache, quest_id, expected_ap).await?;
         let route_token = farming_route_token(&app, quest_id)?;
         check(&app, &id)?;
-        config.max_mission_runs = Some(runs);
         config.repeat_mission = true;
-        config.ap_recovery_items.clear();
-        config.use_teapot = false;
-        config.use_storm_pod = false;
-        config.activity_quest = None;
-        config.storm_pod_restock = None;
-        config.bond_rotation = None;
         update(&app, &id, |w| {
             w.stage = EmberStage::Farming;
             w.message = "补刷完成后将返回原从者".into();

@@ -2,7 +2,7 @@
 
 use crate::sync_util::MutexExt;
 use crate::commands::quest_guide::{activity_quest_for, ActivityQuest, QuestGuideCache};
-use crate::commands::settings::AdbDeviceSettings;
+use crate::commands::automation::cn_terminal_hud::{read_live_terminal_hud, selected_device};
 use crate::server::Server;
 use crate::storage::{read_json_or_default, write_json_atomic};
 use std::path::PathBuf;
@@ -34,7 +34,6 @@ pub(crate) use model::{
     PolicyPatch, SchedulerDockSummary, SchedulerPhase, SchedulerState, TaskPatch, TaskStatus,
     TerminalHudSnapshot,
 };
-pub(crate) use runtime::{check_scheduled_commands, read_live_terminal_hud};
 
 #[derive(Default)]
 struct Control {
@@ -49,18 +48,14 @@ struct Control {
 #[derive(Default)]
 pub(crate) struct SchedulerStore(Mutex<Control>);
 
-fn state_path(app: &crate::ProfileApp) -> PathBuf {
-    crate::paths::profile_data_dir(app).join("scheduler.json")
+pub(crate) fn journal_path(root: &std::path::Path) -> PathBuf {
+    root.join("scheduler.json")
 }
 
-fn selected_device(app: &crate::ProfileApp) -> (Option<String>, u64) {
-    let settings = app.state::<Mutex<AdbDeviceSettings>>();
-    let settings = settings.lock_or_recover();
-    (
-        settings.selected_adb_serial.clone(),
-        settings.selection_revision,
-    )
+fn state_path(app: &crate::ProfileApp) -> PathBuf {
+    journal_path(&crate::paths::profile_data_dir(app))
 }
+
 
 fn sync_device(app: &crate::ProfileApp, state: &mut SchedulerState) {
     let (serial, revision) = selected_device(app);
@@ -514,7 +509,7 @@ pub(crate) fn run_cn_scheduler_task_now(
 pub(crate) async fn probe_cn_terminal_hud(
     app: crate::ProfileApp,
 ) -> Result<TerminalHudSnapshot, String> {
-    let hud = runtime::read_live_terminal_hud(app.clone(), None).await?;
+    let hud = read_live_terminal_hud(app.clone(), None).await?;
     let store = app.state::<SchedulerStore>();
     let mut ctrl = store.0.lock_or_recover();
     ensure_loaded(&app, &mut ctrl)?;

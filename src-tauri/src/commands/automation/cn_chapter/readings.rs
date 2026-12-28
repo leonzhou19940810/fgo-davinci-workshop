@@ -14,7 +14,7 @@ pub(super) fn canonical(text: &str) -> String {
         .replace('Ⅵ', "VI")
         .replace('Ⅶ', "VII")
         .replace('Ⅷ', "VIII");
-    crate::commands::automation::cn_nav::canonical_alnum(&normalized)
+    crate::screen::ocr_text::canonical_alnum(&normalized)
 }
 
 /// Whole-token match so ASCII/Roman prefixes like `奏章I` or `OrdealCallI`

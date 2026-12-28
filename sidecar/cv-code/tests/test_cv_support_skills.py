@@ -1,5 +1,6 @@
 """CV regression tests: support skills; exercised through the public facade."""
 
+from mash_cv import runtime
 from mash_cv import support_scores as _support_scores
 from mash_cv import support_skills as _support_skills
 import json
@@ -97,10 +98,10 @@ def test_support_skill_details_from_habetrot_screenshot(monkeypatch):
         assert result["supports"][0]["skillLevels"] == [1, 10, 1]
 
         row_region = result["supports"][0]["rowRegion"]
-        get_ocr = cv._get_ocr
-        monkeypatch.setattr(cv, "_get_ocr", lambda: None)
+        get_ocr = runtime._get_ocr
+        monkeypatch.setattr(runtime, "_get_ocr", lambda: None)
         panel, skill_levels, append_levels = cv._support_extract_skill_details(scaled, row_region)
-        monkeypatch.setattr(cv, "_get_ocr", get_ocr)
+        monkeypatch.setattr(runtime, "_get_ocr", get_ocr)
         assert panel == "owned"
         assert skill_levels == [1, 10, 1]
         assert append_levels == []
@@ -347,12 +348,12 @@ def test_support_skill_details_reads_merged_ten_contours_without_ocr(monkeypatch
         assert row["skillLevels"] == [10, 10, 10]
         assert row["appendSkillLevels"] == []
 
-        get_ocr = cv._get_ocr
-        monkeypatch.setattr(cv, "_get_ocr", lambda: None)
+        get_ocr = runtime._get_ocr
+        monkeypatch.setattr(runtime, "_get_ocr", lambda: None)
         panel, skill_levels, append_levels = cv._support_extract_skill_details(
             img, row["rowRegion"]
         )
-        monkeypatch.setattr(cv, "_get_ocr", get_ocr)
+        monkeypatch.setattr(runtime, "_get_ocr", get_ocr)
         assert panel == "owned"
         assert skill_levels == [10, 10, 10]
         assert append_levels == []

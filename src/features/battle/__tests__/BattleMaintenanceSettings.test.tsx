@@ -1,7 +1,6 @@
 import { ProjectSaveQueue } from "../../projects/projectSaveQueue";
 import { beforeEach, expect, it, vi } from "vitest";
 import { Theme } from "@radix-ui/themes";
-import { buildProjectRunConfig } from "../projectRunConfig";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithTheme } from "../../../test/renderWithTheme";
@@ -216,8 +215,6 @@ it.each(["light", "dark"] as const)("only authorizes individually selected owned
   expect(screen.getByLabelText("QP 最低保留（点）")).toHaveValue(50000000);
   await user.click(own);
   await waitFor(() => expect(settings.autoDreamfire.whitelistServantIds).toEqual([7]));
-  expect(buildProjectRunConfig(update.mock.calls[update.mock.calls.length - 1][0]).autoDreamfire).toEqual(settings.autoDreamfire);
-  expect(buildProjectRunConfig(project).autoDreamfire).toBeNull();
   const quota = screen.getByLabelText("本任务上限（1～10）");
   await user.clear(quota);
   await user.type(quota, "3");
@@ -327,9 +324,9 @@ function sampleTarget(servant: string) {
     hp: 1800, attack: 1400, portrait: Array<number>(360).fill(3), thumbnail: [1,2,3] };
 }
 
-it("keeps inventory off by default and gates the local target queue on explicit desktop opt-in", async () => {
+it("keeps inventory off by default and explains the limits once it is switched on", async () => {
   const user = userEvent.setup();
-  const update = render();
+  render();
   const toggle = await screen.findByRole("switch", { name: "从者背包满时自动强化" });
   expect(toggle).not.toBeChecked();
   expect(screen.queryByRole("button",{ name: "记录当前强化页的从者" })).toBeNull();
@@ -341,12 +338,6 @@ it("keeps inventory off by default and gates the local target queue on explicit 
   expect(screen.getByLabelText("强化后至少保留 QP")).toHaveValue(5_000_000);
   expect(screen.getByText(/先使用 4★ 猛火/)).toBeVisible();
   expect(screen.getByText(/自动排程遇到满仓会暂停/)).toBeVisible();
-  const enabled = { ...update.mock.calls[0][0], inventoryEnhance: { ...settings.inventoryEnhance!, targets: [sampleTarget("甲")] } };
-  expect(buildProjectRunConfig(enabled)).not.toHaveProperty("inventoryEnhance");
-  const start = buildProjectRunConfig(enabled,{ inventoryEnhance: true });
-  expect(start.inventoryEnhance).toBe(true);
-  expect(JSON.stringify(start)).not.toContain("portrait");
-  expect(buildProjectRunConfig(project,{ inventoryEnhance: true }).inventoryEnhance).toBeUndefined();
 });
 
 it("captures only the chosen targets, safeguards their device and prevents reordering data loss", async () => {

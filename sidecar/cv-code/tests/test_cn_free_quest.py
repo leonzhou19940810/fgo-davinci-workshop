@@ -4,7 +4,8 @@ import json
 import cv2
 import numpy as np
 import pytest
-from mash_cv.cn_free_quest import read_cn_free_quest, _template
+from mash_cv.cn_free_quest import read_cn_free_quest
+from mash_cv.cn_quest_cost import _template
 
 DATA = Path(__file__).with_name("test_data") / "cn_free_quest"
 TITLE = {"x": .6, "y": 207/1080, "w": .07, "h": 34/1080}

@@ -7,8 +7,9 @@ from typing import Any
 
 import cv2
 
-from .cv import _match_template_region, _read_template_image, TemplateLoadError
 from .host.io import read_image
+from .runtime import TemplateLoadError, _read_template_image
+from .template_matching import _match_template_region
 
 
 def _build_padded_roi(region: dict, pad_x: float, pad_y: float) -> dict:

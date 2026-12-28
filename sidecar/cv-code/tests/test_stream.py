@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 import pytest
 
-from mash_cv import cv
+from mash_cv import cv, runtime
 from mash_cv import stream as stream_module
 from mash_cv import stream_startup
 from mash_cv.stream import ScrcpyStream, _adb_base, _is_tcp_serial
@@ -936,7 +936,7 @@ def _cn_confirmation_reader(monkeypatch, width):
     from .cv_test_support import _load_cn_support_select_assets
 
     _load_cn_support_select_assets()
-    monkeypatch.setattr(cv, "_current_server", "CN")
+    monkeypatch.setattr(runtime, "_current_server", "CN")
     folder = Path(__file__).with_name("test_data") / "screenshots"
 
     def read(name):

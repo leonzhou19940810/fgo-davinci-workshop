@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 import mash_cv
+from mash_cv import runtime
 from mash_cv import cv as cv_module
 
 
@@ -21,15 +22,15 @@ def _clear_cv_template_state():
     """Keep production config/template mutations isolated from other modules."""
     mash_cv.templates.clear()
     mash_cv._set_config({"screens": {}})
-    cv_module.static_template_keys.clear()
-    cv_module.template_dirs.clear()
-    cv_module.templates_dir = None
+    runtime.static_template_keys.clear()
+    runtime.template_dirs.clear()
+    runtime.templates_dir = None
     yield
     mash_cv.templates.clear()
     mash_cv._set_config({"screens": {}})
-    cv_module.static_template_keys.clear()
-    cv_module.template_dirs.clear()
-    cv_module.templates_dir = None
+    runtime.static_template_keys.clear()
+    runtime.template_dirs.clear()
+    runtime.templates_dir = None
 
 
 def _load_cn_resources():
@@ -121,7 +122,7 @@ def test_friend_point_summon_elements_use_padded_roi_across_resolutions(
 ):
     _load_cn_resources()
     spec = cv_module._find_named_target(
-        cv_module.config["screens"]["FriendPointSummon"],
+        runtime.config["screens"]["FriendPointSummon"],
         element,
     )
     assert spec is not None

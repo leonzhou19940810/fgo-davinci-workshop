@@ -71,6 +71,8 @@ sidecar/cv-runtime/               # Independently versioned native runtime
 scripts/{macos,windows,shared}/   # Platform entry points and shared release helpers
 ```
 
+Every code file belongs to one of 16 modules listed in `scripts/modules.json`. Start there instead of reading through the code: `pnpm module 找不到助战` names the first file to open, `pnpm module <file>` its owner and `pnpm module test 05` runs the tests of one module. A new file has to be added to the list (`pnpm module check`). The full map is `docs/module-map.md`.
+
 ## Tech Stack
 
 | Layer             | Choice                                                |

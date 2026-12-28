@@ -1,14 +1,11 @@
-"""Screen detection and named element probes.
-
-Runtime services are imported inside readers to keep the protocol facade
-responsible for the single template/config/OCR/stream lifecycle.
-"""
+"""Screen detection and named element probes."""
 
 from mash_cv.recognition_diagnostics import begin_candidate
 from typing import Optional
 import cv2
 import numpy as np
 import re
+from mash_cv import runtime as _runtime
 from mash_cv import template_matching as _template_matching
 from mash_cv.battle_layout import (
     ORDER_CHANGE_SELECTION_GLOW_LUMA,
@@ -140,8 +137,6 @@ def _probe_skill_use_dialog(
     dialog_threshold: float,
     confirm_region: dict,
 ) -> dict:
-    from mash_cv import cv as _runtime
-
     tmpl = _runtime._get_template(template_key)
 
     match = _template_matching._match_template_region(
@@ -177,8 +172,6 @@ def _find_element(
     require_ap_recovery_enabled: bool = False,
     template_reference_width: Optional[float] = None,
 ) -> dict:
-    from mash_cv import cv as _runtime
-
     tmpl = _runtime._get_template(template_key)
     result = _template_matching._match_template_region(
         img,
@@ -205,8 +198,6 @@ def _find_all_template_matches(
     template_reference_width: Optional[float] = None,
 ) -> list[dict]:
     """Return vertically distinct matches for one static UI label."""
-    from mash_cv import cv as _runtime
-
     tmpl = _runtime._get_template(template_key)
     tmpl = _template_matching._scale_static_template_for_image(tmpl, img, template_key, template_reference_width)
     h, w = img.shape[:2]
@@ -297,8 +288,6 @@ def _find_element_by_name(
     screen_name: str,
     element_name: str,
 ) -> dict:
-    from mash_cv import cv as _runtime
-
     screen = _runtime.config.get("screens", {}).get(screen_name)
     if not screen:
         return {"found": False, "error": f"unknown screen: {screen_name}"}
@@ -342,8 +331,6 @@ def _match_template_options(img: np.ndarray, rule: dict, threshold: float) -> di
 
 
 def _match_element_template(img: np.ndarray, element: dict) -> dict:
-    from mash_cv import cv as _runtime
-
     template_key = element.get("template")
     if not template_key:
         return {"found": False, "error": "element missing 'template'"}
@@ -422,8 +409,6 @@ def _detect_screen(
     img: np.ndarray,
     screen_names: Optional[list[str]] = None,
 ) -> dict:
-    from mash_cv import cv as _runtime
-
     best_name = "Unknown"
     best_score = 0.0
     best_priority = 0

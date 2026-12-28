@@ -5,7 +5,7 @@ from pathlib import Path
 import cv2
 import pytest
 
-from mash_cv import cv
+from mash_cv import cv, runtime
 
 
 DATA = Path(__file__).with_name("test_data")
@@ -22,13 +22,13 @@ def jp_assets():
     cv._load_config(str(RESOURCES / "shared/cv.json"))
     cv._load_config(str(RESOURCES / "jp/cv.json"), merge=True)
     yield
-    cv.templates.clear()
-    cv.template_masks.clear()
-    cv.static_template_keys.clear()
-    cv.template_dirs.clear()
-    cv._template_source_paths.clear()
-    cv.templates_dir = None
-    cv.config = {"screens": {}}
+    runtime.templates.clear()
+    runtime.template_masks.clear()
+    runtime.static_template_keys.clear()
+    runtime.template_dirs.clear()
+    runtime._template_source_paths.clear()
+    runtime.templates_dir = None
+    runtime.config = {"screens": {}}
 
 
 def screenshot(filename, size):

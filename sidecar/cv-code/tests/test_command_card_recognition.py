@@ -7,7 +7,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pytest
-from mash_cv import cv
+from mash_cv import cv, runtime
 
 
 @pytest.mark.parametrize("size", [(1920, 1080), (2560, 1440)])
@@ -100,7 +100,7 @@ def test_reports_faces_in_slot_order_with_or_without_critical_chance(monkeypatch
     monkeypatch.setattr(_servant_faces, "_ensure_icon_color_sigs", lambda _: None)
     monkeypatch.setattr(_battle_cards, "_command_card_is_stunned", lambda *args: False)
     monkeypatch.setattr(_servant_faces, "_classify_suit_in_slot", lambda *args: None)
-    monkeypatch.setattr(cv, "_get_template", lambda _: None)
+    monkeypatch.setattr(runtime, "_get_template", lambda _: None)
     monkeypatch.setattr(cv.os, "cpu_count", lambda: 3)
 
     candidates = [1, 2, 3, 4, 5]

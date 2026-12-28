@@ -2,7 +2,7 @@
 //! The ordinary dialog check would request another OCR frame, so do its
 //! resource checks here on the same full-area read that supplies the target.
 use super::*;
-use crate::commands::automation::cn_nav::normalize_cjk_ocr_variants;
+use crate::screen::ocr_text::normalize_cjk_ocr_variants;
 use crate::screen::OcrFragment;
 
 pub(super) const FORBIDDEN: &[&str] = &[

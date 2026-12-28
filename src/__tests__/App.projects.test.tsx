@@ -17,7 +17,8 @@ import { renderWithTheme } from "../test/renderWithTheme";
 import { createInitialProjectSlots } from "../features/team/projectSlots";
 import { MASH } from "../features/team/__tests__/helpers/ContentGridFixtures";
 
-import type { Project } from "../types/project";
+import { changeSlots } from "../devMock/projects";
+import type { FormationChange, Project } from "../types/project";
 
 
 
@@ -100,9 +101,15 @@ describe("App active project restore", () => {
         if (cmd === "get_craft_essence_picker_data") return {
           craftEssences: catalog, recommendedIds: [1, 2, 3], bonusDetails: {},
         };
-        if (cmd === "load_advanced_battle_scenes" || cmd === "load_battle_scenes") return [];
-        if (cmd !== "update_project") return original(cmd, args);
-        const project = (args as { project: Project }).project;
+        if (cmd !== "update_project" && cmd !== "change_formation") return original(cmd, args);
+        let project: Project;
+        if (cmd === "change_formation") {
+          const { projectId, change } = args as { projectId: string; change: FormationChange };
+          const current = persisted.get(projectId)!;
+          project = { ...current, slots: changeSlots(current.slots, change) };
+        } else {
+          project = (args as { project: Project }).project;
+        }
         writes.push(project);
         if (writes.length === 1) {
           await first;
@@ -240,11 +247,11 @@ describe("App active project restore", () => {
       await user.click(await screen.findByRole("menuitem", { name: "删除" }));
       await user.click(await screen.findByRole("button", { name: "确认" }));
       const mutations = () => vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)
-        .filter(cmd => cmd === "update_project" || cmd === "delete_slot_servant");
-      expect(mutations()).toEqual(["update_project"]);
+        .filter(cmd => cmd === "change_formation" || cmd === "delete_slot_servant");
+      expect(mutations()).toEqual(["change_formation"]);
       await finishFirst();
       await waitFor(() => expect(screen.queryByText("玛修")).toBeNull());
-      expect(mutations()).toEqual(["update_project", "update_project", "delete_slot_servant"]);
+      expect(mutations()).toEqual(["change_formation", "change_formation", "delete_slot_servant"]);
       const saved = persisted.get("project-1")!;
       expect(saved.slots[0].servantId).toBeNull();
       expect(saved.slots[2]).toMatchObject({ craftEssenceIds: [1, 2], craftEssenceMlbRequired: false });

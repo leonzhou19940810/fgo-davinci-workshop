@@ -303,8 +303,8 @@ pub(crate) async fn install_capture_certificate(
 #[tauri::command]
 pub(crate) fn get_packet_capture_authorization(
     authorization: crate::ProfileState<packet_capture::AuthorizationStore>,
-) -> Option<packet_capture::AuthorizationPrompt> {
-    authorization.prompt()
+) -> Result<Option<packet_capture::AuthorizationPrompt>, String> {
+    Ok(authorization.prompt())
 }
 
 #[tauri::command]

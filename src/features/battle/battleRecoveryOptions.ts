@@ -53,6 +53,8 @@ export const AP_RECOVERY_OPTIONS: {
     },
   ];
 
+export const MAX_AP_RECOVERY_LIMIT = 4_294_967_295;
+
 export const EMPTY_AP_RECOVERY_ITEMS: BattleApRecoveryItem[] = [];
 
 export const UNLIMITED_AP_RECOVERY_LIMITS: BattleApRecoveryLimits = {

@@ -5,8 +5,7 @@ import type {
   BattleRepeatMode,
   Project
 } from "../../types/project";
-import { MAX_AP_RECOVERY_LIMIT } from "./BattlePage";
-import { AP_RECOVERY_OPTIONS, UNLIMITED_AP_RECOVERY_LIMITS } from "./battleRecoveryOptions";
+import { AP_RECOVERY_OPTIONS, MAX_AP_RECOVERY_LIMIT, UNLIMITED_AP_RECOVERY_LIMITS } from "./battleRecoveryOptions";
 
 export interface BattleProjectDraft {
   projectId: string;

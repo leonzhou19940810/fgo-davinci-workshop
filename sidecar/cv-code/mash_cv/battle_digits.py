@@ -1,8 +1,4 @@
-"""Battle progress, turn and critical digit recognition.
-
-Runtime services are imported inside readers to keep the protocol facade
-responsible for the single template/config/OCR/stream lifecycle.
-"""
+"""Battle progress, turn and critical digit recognition."""
 
 from mash_cv.battle_digit_policy import decode_battle_progress
 from mash_cv.battle_digit_policy import select_recognition
@@ -14,6 +10,7 @@ from mash_cv.sequence_classifier import get_sequence_classifier
 from typing import Optional
 import cv2
 import numpy as np
+from mash_cv import runtime as _runtime
 from mash_cv import level_digits as _level_digits
 from mash_cv import template_matching as _template_matching
 from mash_cv.battle_layout import (
@@ -43,14 +40,12 @@ def _load_crit_digit_templates(
     prefix: str, suffix: str
 ) -> list[tuple[int, np.ndarray, Optional[np.ndarray]]]:
     """Load all 10 required crit-digit templates with their alpha masks."""
-    from mash_cv import cv as _runtime
-
     refs: list[tuple[int, np.ndarray, Optional[np.ndarray]]] = []
     for digit in range(10):
         key = _level_digits._digit_template_key(digit, prefix, suffix)
         tmpl = _runtime._get_template(key)
         mask: Optional[np.ndarray] = None
-        path = _template_matching._template_path_for_key(key)
+        path = _runtime._template_path_for_key(key)
         if path:
             raw = _runtime._read_template_image(path, cv2.IMREAD_UNCHANGED)
             if raw.ndim == 3 and raw.shape[2] == 4:
@@ -202,8 +197,6 @@ def _read_battle_scene_legacy(
     ``failReason`` enum so callers can render a precise root cause without
     having to mirror the threshold constants).
     """
-    from mash_cv import cv as _runtime
-
     diag: dict = {
         "region": dict(region),
         "labelTemplateLoaded": False,
@@ -594,8 +587,6 @@ def _format_optional_scene(value: Optional[tuple[int, int]]) -> str:
 def _read_battle_scene_digit(
     img: np.ndarray, region: dict, debug: bool = False
 ) -> dict:
-    from mash_cv import cv as _runtime
-
     if _runtime._digit_recognition_mode == "disabled":
         return _read_battle_scene_legacy(img, region, debug)
 
@@ -632,8 +623,6 @@ def _read_battle_scene_digit(
 def _read_battle_scene(
     img: np.ndarray, region: dict, debug: bool = False
 ) -> dict:
-    from mash_cv import cv as _runtime
-
     if _runtime._sequence_recognition_mode == "disabled":
         return _read_battle_scene_digit(img, region, debug)
 

@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from mash_cv import cv
+from mash_cv import cv, runtime
 
 
 def test_freeze_pins_one_frame_until_clear_and_never_reuses_stale_frames(monkeypatch):
@@ -46,7 +46,7 @@ def test_uhd_ocr_limits_long_side_and_maps_rounded_roi_axes(monkeypatch, width, 
         assert max(h, w) == 1280
         return [([[0, 0], [w, 0], [w, h], [0, h]], "ⅠⅡⅢⅣⅤⅥⅦⅧ AP 0 风暴罐 3", .98)], None
 
-    monkeypatch.setattr(cv, "_get_ocr", lambda: recognize)
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: recognize)
     region = dict(x=.18, y=.10, w=.64, h=.78)
     frame = np.zeros((height, width, 3), np.uint8)
     frame[height // 2, width // 2] = 255
@@ -61,7 +61,7 @@ def test_small_cost_line_preserves_requested_2x_scale(monkeypatch, width):
         assert image.shape[:2] == (80, 2 * width)
         return [], None
 
-    monkeypatch.setattr(cv, "_get_ocr", lambda: recognize)
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: recognize)
     frame = np.zeros((40, width, 3), np.uint8)
     frame[20, 10] = 255
     cv._ocr_region(frame, dict(x=0, y=0, w=1, h=1), scale=2)

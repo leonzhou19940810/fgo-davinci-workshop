@@ -28,33 +28,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-mod cjk_variants;
 pub(crate) mod modal_registry;
 
 const STREAM_CAPTURE_WAIT_SECS: f64 = 1.5;
 const FRESH_STREAM_CAPTURE_WAIT_SECS: f64 = 0.45;
-
-pub(crate) fn normalize_cjk_ocr_variants(text: &str) -> String {
-    text.chars()
-        .map(cjk_variants::normalize_cjk_ocr_variant)
-        .collect()
-}
-
-pub(crate) fn fold_full_width(c: char) -> char {
-    match c {
-        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap(),
-        '\u{3000}' => ' ',
-        _ => c,
-    }
-}
-
-pub(crate) fn canonical_alnum(text: &str) -> String {
-    text.chars()
-        .map(fold_full_width)
-        .filter(|c| c.is_alphanumeric())
-        .map(cjk_variants::normalize_cjk_ocr_variant)
-        .collect()
-}
 
 pub(crate) fn rect(x: f64, y: f64, w: f64, h: f64) -> NormRect {
     NormRect { x, y, w, h }
@@ -455,7 +432,7 @@ fn capture_adb_frame(
     cancel: &OperationCancellation,
 ) -> Result<(u32, u32), String> {
     cancel.check()?;
-    write_adb_frame(frame, &device.screenshot_png()?)
+    adb::write_png_frame(frame, &device.screenshot_png()?)
 }
 
 // Call only after the input has been submitted. The frame last read by OCR
@@ -515,28 +492,6 @@ pub(super) fn refresh_after_input(
         return Err("返回终端时画面连接中断".into());
     }
     Ok(())
-}
-
-/// Recheck a glyph lost in the encoded stream on the original display PNG.
-/// Display lookup and screencap share the caller's remaining observation time.
-pub(crate) fn capture_original_frame_until(
-    device: &adb::Adb,
-    frame: &Path,
-    cancel: &std::sync::atomic::AtomicBool,
-    deadline: Instant,
-) -> Result<(), String> {
-    let bytes = device.screenshot_png_until(cancel, deadline)?;
-    write_adb_frame(frame, &bytes).map(|_| ())
-}
-
-fn write_adb_frame(frame: &Path, bytes: &[u8]) -> Result<(u32, u32), String> {
-    let size = png::Decoder::new(bytes)
-        .read_info()
-        .map_err(|e| e.to_string())?
-        .info()
-        .size();
-    std::fs::write(frame, bytes).map_err(|e| e.to_string())?;
-    Ok(size)
 }
 
 /// Capture one consistent lossless PNG snapshot into `frame`.

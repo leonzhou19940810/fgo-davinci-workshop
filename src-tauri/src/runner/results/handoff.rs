@@ -725,14 +725,7 @@ impl Runner {
         self.maintenance_team_checked = false;
         // The game has already left settlement. Request the same durable
         // rotation handoff without clicking Continue's close button.
-        if let Some(app) = self.io.app() {
-            crate::commands::automation::cn_battle_maintenance::request_rotation(
-                app,
-                &self.config,
-                self.completed_mission_runs,
-                &self.ap_recovery_usage,
-            )?;
-        }
+        self.hand_over(crate::runner::maintenance::Handover::Rotation)?;
         self.transition_lifecycle(RunnerLifecycleEvent::Finished);
         Ok(GuardedPoll::Stop(Some((
             "BattleMaintenance",

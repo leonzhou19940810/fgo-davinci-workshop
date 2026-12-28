@@ -1,23 +1,14 @@
 //! Support craft-essence configuration, search geometry, and verification diagnostics.
 
 use super::*;
+use crate::models::{grand_support_ce_limit, support_ce_list, SUPPORT_CE_LIMIT};
 
 pub(crate) fn ordinary_support_ce_ids(config: &RunConfig) -> Vec<u32> {
-    let mut ids = Vec::new();
-    for id in config
-        .support_craft_essence_ids
-        .iter()
-        .copied()
-        .chain(config.support_craft_essence_id)
-    {
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-        if ids.len() == 10 {
-            break;
-        }
-    }
-    ids
+    support_ce_list(
+        &config.support_craft_essence_ids,
+        config.support_craft_essence_id,
+        SUPPORT_CE_LIMIT,
+    )
 }
 
 pub(crate) fn grand_ce_mlb_required(flags: [bool; 3], slot: usize) -> bool {
@@ -26,21 +17,11 @@ pub(crate) fn grand_ce_mlb_required(flags: [bool; 3], slot: usize) -> bool {
 }
 
 pub(crate) fn grand_support_ce_ids(config: &RunConfig, index: usize) -> Vec<u32> {
-    let limit = if index == 1 { 1 } else { 10 };
-    let mut ids = Vec::new();
-    for id in config.support_grand_craft_essence_id_lists[index]
-        .iter()
-        .copied()
-        .chain(config.support_grand_craft_essence_ids[index])
-    {
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-        if ids.len() == limit {
-            break;
-        }
-    }
-    ids
+    support_ce_list(
+        &config.support_grand_craft_essence_id_lists[index],
+        config.support_grand_craft_essence_ids[index],
+        grand_support_ce_limit(index),
+    )
 }
 
 /// Ordinary support CE thumbnails occupy a narrow strip at the lower-left

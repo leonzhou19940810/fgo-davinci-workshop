@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from mash_cv import runtime
+
 
 @pytest.mark.parametrize("action,options", [
     ("read_cn_free_quest", {"titleRegion": {"y": .2, "h": .03}}),
@@ -40,7 +42,7 @@ def test_safety_timeout_recycles_without_reusing_stale_frame(monkeypatch, action
     client = ocr_client.OcrWorkerClient("CN", idle_timeout_seconds=0)
     monkeypatch.setattr(ocr_client, "_WorkerProcess", Worker)
     monkeypatch.setattr(cv, "_load_frame", lambda _: (frame, None))
-    monkeypatch.setattr(cv, "_get_ocr", lambda: client)
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: client)
     with pytest.raises(TimeoutError, match="within 22s"):
         cv._dispatch_command(action, options)
     assert attempts == closed == [1]
@@ -65,7 +67,7 @@ def test_chapter_map_timeout_does_not_return_empty_success_or_relax_cost_checks(
 
     monkeypatch.setattr(client, "_request", fail)
     monkeypatch.setattr(cv, "_load_frame", lambda _: (frame, None))
-    monkeypatch.setattr(cv, "_get_ocr", lambda: client)
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: client)
     for options in ({"chapterMap": True}, {}, {"minScore": 0.0}, {"completeActivityTitles": True}):
         with pytest.raises(RuntimeError, match="OCR worker did not answer"):
             cv._dispatch_command("ocr_region", options)

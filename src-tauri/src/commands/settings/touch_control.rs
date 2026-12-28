@@ -42,8 +42,8 @@ pub(crate) fn load_touch_control_settings(
 #[tauri::command]
 pub(crate) fn get_touch_control_mode(
     state: crate::ProfileState<TouchControlSettingsState>,
-) -> TouchControlMode {
-    state.0.lock_or_recover().mode
+) -> Result<TouchControlMode, String> {
+    Ok(state.0.lock_or_recover().mode)
 }
 
 #[tauri::command]

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { deriveTurnPartyMembers } from "../partyLineupSimulation";
+import { deriveMembersAfterAttackCards, deriveTurnPartyMembers } from "../partyLineupSimulation";
 import { toPartyMembers } from "../partyMembers";
 import { ALTRIA, ARASH, makeScene, MASH, MERLIN } from "./helpers/partyServantsFixtures";
 
@@ -23,3 +23,14 @@ it.each(["normal", "critical", "advanced", undefined] as const)(
     expect(next[3].servant).toEqual(normal ? null : ALTRIA);
   }
 );
+
+it("lets the member named by an NP card act, wherever the member stands now", () => {
+  const members = [MERLIN, ARASH, MASH, ALTRIA].map((servant, index) => (
+    { memberId: `slot-${index}`, servant, isSupport: false }
+  ));
+  const after = (memberId: string) =>
+    deriveMembersAfterAttackCards(members, [{ card: "servant_1_np", memberId }]).map(m => m.servant);
+  expect(after("slot-1").slice(0, 3)).toEqual([MERLIN, ALTRIA, MASH]);
+  // Off the front row the written position decides, as in the runner.
+  expect(after("slot-3")).toEqual(members.map(m => m.servant));
+});

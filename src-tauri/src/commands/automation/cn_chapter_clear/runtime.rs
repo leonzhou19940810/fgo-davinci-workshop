@@ -7,7 +7,7 @@ use super::story_phase::{
     StoryPhaseObservation, StoryPhaseRoute, StoryPort, StoryStartupCheck,
 };
 use super::workflow::{drive, pause, refresh_counts, sync_workflow_flags, BattleOutcome, Port};
-use super::{path, ChapterClearMode, ChapterClearWorkflowStore, RetreatAuthorization, Saved};
+use super::{attempt_path, path, ChapterClearMode, ChapterClearWorkflowStore, RetreatAuthorization, Saved};
 use crate::automation_error::AutomationResultExt;
 use crate::commands::automation::{
     battle::start_battle_with_attempt,
@@ -86,7 +86,7 @@ impl Drop for DevicePort {
 }
 impl DevicePort {
     fn checkpoints(&self) -> CheckpointStore {
-        CheckpointStore::File(path(&self.app).with_file_name("chapter-clear-attempt.json"))
+        CheckpointStore::File(attempt_path(&path(&self.app)))
     }
 
     fn selection_revision(&self) -> u64 {

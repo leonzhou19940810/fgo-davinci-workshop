@@ -2,6 +2,7 @@ import type { OperationKeys, ProjectPatch } from "../projects/projectSaveQueue";
 import type { ChaldeaAccountSnapshot } from "../../types/chaldeaAccount";
 import type { CraftEssence } from "../../types/craftEssence";
 import type {
+  FormationChange,
   GrandClassDefinition,
   OwnedGrandSlotChange,
   Project
@@ -13,7 +14,7 @@ export interface ContentGridProps {
   servants: Servant[];
   craftEssences: CraftEssence[];
   slots: SlotItem[];
-  onSlotsChange: (keys: OperationKeys, change: (latest: SlotItem[]) => SlotItem[]) => void;
+  onFormationChange: (keys: OperationKeys, change: (latest: SlotItem[]) => FormationChange) => void;
   /**
    * Active project, the source of truth for the pinned support servant.
    * When `null`, the support slot still renders but selecting a servant

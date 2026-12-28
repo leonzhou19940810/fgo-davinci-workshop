@@ -611,3 +611,29 @@ fn story_universal_auto_keeps_team_and_support_and_uses_np_first_every_turn() {
         );
     }
 }
+
+#[test]
+fn support_requirements_of_the_team_reach_the_run() {
+    let mut project =
+        crate::commands::projects::new_project("助战".into(), false, Default::default());
+    project.support_servant_id = Some(444);
+    project.support_servant_variant_key = Some("444:1".into());
+    project.support_star_map_score_min = Some(62);
+    project.support_grand_star_map_score_min = Some(16);
+    project.support_noble_phantasm_level_min = Some(2);
+    project.support_skill_level_mins = [Some(10), None, Some(9)];
+    project.support_append_skill_level_mins = [None, Some(10), None, None, Some(6)];
+    let run = RunConfig::from_project(&crate::commands::projects::normalize_project(project));
+    assert_eq!(run.support_servant_id, Some(444));
+    assert_eq!(run.support_servant_variant_key.as_deref(), Some("444:1"));
+    assert_eq!(run.support_star_map_score_min, Some(62));
+    assert_eq!(run.support_grand_star_map_score_min, Some(16));
+    assert_eq!(run.support_noble_phantasm_level_min, Some(2));
+    assert_eq!(run.support_skill_level_mins, [Some(10), None, Some(9)]);
+    assert_eq!(
+        run.support_append_skill_level_mins,
+        [None, Some(10), None, None, Some(6)]
+    );
+    assert!(!run.stop_on_five_star_ce_drop);
+    assert_eq!(run.five_star_ce_drop_target_count, 1);
+}

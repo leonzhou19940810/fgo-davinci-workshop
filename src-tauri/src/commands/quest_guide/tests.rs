@@ -872,7 +872,7 @@ fn bundled_final_raid_excludes_empty_historical_titles_from_picker_and_lookup() 
     assert!(visible
         .iter()
         .filter(|q| q.kind == "raid")
-        .all(|q| { !crate::commands::automation::cn_nav::canonical_alnum(&q.title).is_empty() }));
+        .all(|q| { !crate::screen::ocr_text::canonical_alnum(&q.title).is_empty() }));
     for id in 4000801..=4000848 {
         let q = activity_by_id(&guide, id, opened).unwrap();
         assert_eq!(

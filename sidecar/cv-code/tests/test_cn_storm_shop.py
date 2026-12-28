@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 import pytest
 
-from mash_cv import cv
+from mash_cv import cv, runtime
 from mash_cv.host.io import read_image
 
 
@@ -37,7 +37,7 @@ def production_region(title_y):
 
 @pytest.fixture(scope="module", autouse=True)
 def cn_ocr():
-    prior = cv._current_server
+    prior = runtime._current_server
     cv._set_server("CN")
     yield
     cv._release_ocr("storm-shop-test-complete")

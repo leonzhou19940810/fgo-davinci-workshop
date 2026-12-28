@@ -1,0 +1,41 @@
+{
+  "path attributes": {
+    "commands/automation/cn_bond_game.rs": 2,
+    "commands/automation/cn_bond_rotation.rs": 1,
+    "commands/automation/cn_bond_workflow.rs": 1,
+    "commands/automation/cn_ember_target.rs": 1,
+    "commands/automation/cn_enhancement_entry.rs": 4,
+    "commands/catalog/summaries.rs": 1,
+    "scheduler/runtime.rs": 1
+  },
+  "wildcard re-exports": {
+    "commands/assets.rs": 3,
+    "commands/automation.rs": 15,
+    "commands/automation/cn_battle_maintenance.rs": 1,
+    "commands/automation/cn_chapter_clear/runtime.rs": 1,
+    "commands/automation/cn_chapter_clear/workflow.rs": 2,
+    "commands/automation/cn_ember_target.rs": 1,
+    "commands/automation/cn_enhancement_entry.rs": 3,
+    "commands/automation/lottery_draw.rs": 1,
+    "commands/catalog.rs": 11,
+    "commands/catalog/craft_essence_picker.rs": 1,
+    "commands/catalog/metadata.rs": 1,
+    "commands/debug.rs": 5,
+    "commands/packet_capture.rs": 1,
+    "commands/projects.rs": 11,
+    "commands/runtime.rs": 5,
+    "commands/settings.rs": 2,
+    "lib.rs": 6,
+    "models.rs": 2,
+    "recognition_diagnostics/mod.rs": 2,
+    "runner/actions.rs": 1,
+    "runner/attack.rs": 3,
+    "runner/engine.rs": 1,
+    "runner/grand.rs": 2,
+    "runner/mod.rs": 10,
+    "runner/party.rs": 3,
+    "runner/results.rs": 5,
+    "runner/support.rs": 4,
+    "screen.rs": 1
+  }
+}

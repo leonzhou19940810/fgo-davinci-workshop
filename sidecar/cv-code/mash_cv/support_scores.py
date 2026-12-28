@@ -1,13 +1,10 @@
-"""Support skill-panel geometry and star-map score reading.
-
-Runtime services are imported inside readers to keep the protocol facade
-responsible for the single template/config/OCR/stream lifecycle.
-"""
+"""Support skill-panel geometry and star-map score reading."""
 
 from typing import Optional
 import cv2
 import numpy as np
 import re
+from mash_cv import runtime as _runtime
 from mash_cv import support_anchors as _support_anchors
 from mash_cv import support_rows as _support_rows
 from mash_cv.support_layout import (
@@ -125,8 +122,6 @@ def _support_read_grand_score_segments(
 
 def _support_read_score_info(img: np.ndarray, row_anchor: dict) -> dict:
     """Read the concrete support score(s) projected from a row button anchor."""
-    from mash_cv import cv as _runtime
-
     region = _support_score_anchor_from_row_anchor(row_anchor)
     crop = _support_rows._support_crop(img, region)
     info = {

@@ -45,6 +45,27 @@ pub(crate) fn action_frontline_available(ids: &[Option<u32>; 6], action: &Action
     }
 }
 
+/// The position a card is pressed at now. It was written for the lineup at that
+/// time; the member may stand elsewhere since the team was rearranged. A card
+/// without a member on the front row keeps its written position.
+pub(crate) fn attack_card_for_members(
+    card: &AttackCard,
+    members: &[Option<PartyMemberRuntime>],
+) -> AttackCard {
+    let mut card = card.clone();
+    let position = card.member_id.as_deref().and_then(|id| {
+        members
+            .iter()
+            .take(3)
+            .position(|m| m.as_ref().is_some_and(|m| m.member_id.as_deref() == Some(id)))
+    });
+    let kind = card.card.as_deref().and_then(parse_priority_card).map(|(_, kind)| kind);
+    if let (Some(position), Some(kind)) = (position, kind) {
+        card.card = Some(format!("servant_{}_{kind}", position + 1));
+    }
+    card
+}
+
 pub(crate) fn resolve_available_member_action(
     members: &[Option<PartyMemberRuntime>; 6],
     original_members: &[Option<PartyMemberRuntime>; 6],

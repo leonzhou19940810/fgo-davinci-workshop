@@ -139,7 +139,7 @@ pub(super) fn result_point(
 }
 
 pub(super) fn canonical(text: &str) -> String {
-    crate::commands::automation::cn_nav::canonical_alnum(text)
+    crate::screen::ocr_text::canonical_alnum(text)
 }
 
 pub(super) fn matched_name(actual: &str, expected: &str, allowed_ids: &[u32]) -> bool {

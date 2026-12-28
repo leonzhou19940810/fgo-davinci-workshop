@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 import pytest
 import mash_cv
+from mash_cv import runtime
 from mash_cv.cv import TemplateLoadError
 from .cv_test_support import (
     _ce_enhancement_fixture,
@@ -97,7 +98,7 @@ def test_recognize_ce_cell_levels_requires_complete_confident_known_levels(monke
             assert all(crop.size for crop in crops)
             return reads, 0.01
 
-    monkeypatch.setattr(mash_cv.cv, "_get_ocr", FakeOCR)
+    monkeypatch.setattr(runtime, "_get_ocr", FakeOCR)
     cells = [{"region": {"x": 0.1, "y": 0.2, "w": 0.1, "h": 0.2}}] * len(reads)
     assert mash_cv.cv._recognize_ce_cell_levels(
         np.zeros((1080, 1920, 3), dtype=np.uint8), cells
@@ -115,7 +116,7 @@ def test_recognize_ce_cell_levels_preserves_detector_fallback(monkeypatch, mode)
                 raise RuntimeError("worker failed")
             return [], 0.01
 
-    monkeypatch.setattr(mash_cv.cv, "_get_ocr", lambda: None if mode == "missing" else FakeOCR())
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: None if mode == "missing" else FakeOCR())
     cells = [{"region": {"x": 0.1, "y": 0.2, "w": 0.1, "h": 0.2}}]
     assert mash_cv.cv._recognize_ce_cell_levels(
         np.zeros((1080, 1920, 3), dtype=np.uint8), cells

@@ -5,27 +5,23 @@ import {
   type BattleStartPanel,
   type SkillEditorLayout
 } from "../../types/appUiSettings";
-import type { AdvancedBattleScene, BattleScene } from "../../types/command";
 import type { CraftEssence } from "../../types/craftEssence";
 import type {
+  FormationChange,
   GrandClass,
   GrandClassDefinition,
   OwnedGrandSlotChange,
   Project,
   ProjectCatalog,
-  ProjectSlot,
 } from "../../types/project";
 import type { Servant } from "../../types/servant";
-import { relocateGrandCardStrategySlots, relocateGrandServants } from "../advanced/grandRuleSlots";
 import type { ProjectSaveQueue, OperationKeys } from "../projects/projectSaveQueue";
 import type { ThresholdKey } from "../settings/recognitionSettingsModel";
 import type { SlotItem } from "../team/ContentGrid";
 import {
   derivePartyLineup,
   derivePartyMembers,
-  derivePartyServants,
-  relocateAdvancedBattleSceneMembers,
-  relocateBattleSceneMembers
+  derivePartyServants
 } from "../team/partyServants";
 import { createInitialProjectSlots } from "../team/projectSlots";
 
@@ -185,7 +181,7 @@ export function useProjectWorkspace({
             : s.craftEssenceId != null
               ? [s.craftEssenceId]
               : []
-          ).slice(0, 10)
+          )
         )
       );
       const slotCraftEssences = craftEssenceIds
@@ -210,88 +206,17 @@ export function useProjectWorkspace({
   }, [servants, craftEssences]);
   const slots = useMemo(() => slotsForProject(activeProject), [activeProject, slotsForProject]);
 
-  // Read the formation only when its turn comes. The project save and scene
-  // relocation belong to the same queued operation, with no nested enqueue.
-  const handleSlotsChange = useCallback((keys: OperationKeys, change: (current: SlotItem[]) => SlotItem[]) => {
+  // Read the formation only when its turn comes, so a queued edit builds on the
+  // one before it.
+  const handleFormationChange = useCallback((
+    keys: OperationKeys, change: (current: SlotItem[]) => FormationChange,
+  ) => {
     if (activeProjectId == null) return;
-    void projectWrites.formation(activeProjectId, keys, latest => {
-      const current = slotsForProject(latest);
-      const next = change(current);
-      const projectSlots = next.map((s) => {
-        const original = latest.slots.find(slot => slot.id === s.id);
-        const previous = current.find(slot => slot.id === s.id);
-        if (original && previous === s) return original;
-        const updated: ProjectSlot = original ? { ...original } : { id: s.id, type: s.type, servantId: null };
-        if (s.servant !== previous?.servant) {
-          updated.servantId = s.servant?.id ?? null;
-          updated.servantVariantKey = s.servant?.variantKey ?? null;
-        }
-        // Only a list edit supplies a new ID array. Neither the filtered
-        // catalog nor an MLB-only edit should rewrite even legacy ID fields.
-        if (s.craftEssenceIds && s.craftEssenceIds !== previous?.craftEssenceIds) {
-          updated.craftEssenceId = s.craftEssenceIds[0] ?? null;
-          updated.craftEssenceIds = s.craftEssenceIds;
-          updated.craftEssenceMultiSelect = s.type === "support" && s.craftEssenceIds.length > 1;
-        }
-        if (s.craftEssenceMlbRequired !== previous?.craftEssenceMlbRequired) {
-          updated.craftEssenceMlbRequired = s.craftEssenceMlbRequired;
-        }
-        return updated;
-      });
-      const grandCardStrategy = latest.grandCardStrategy
-        ? relocateGrandCardStrategySlots(
-          latest.grandCardStrategy,
-          next,
-          latest.supportServantId
-        )
-        : latest.grandCardStrategy;
-      const grandServants = relocateGrandServants(
-        latest.grandServants,
-        next,
-        latest.supportServantId
-      );
-      const previousPartyMembers = derivePartyMembers(current, latest, servants);
-      const nextPartyMembers = derivePartyMembers(
-        next, { ...latest, slots: projectSlots }, servants
-      );
-      return {
-        fields: { slots: projectSlots, grandCardStrategy, grandServants },
-        relocate: async () => {
-          const results = await Promise.allSettled([
-            invoke<AdvancedBattleScene[]>("load_advanced_battle_scenes", { projectId: latest.id })
-              .then((scenes) => {
-                if (scenes.length === 0) return;
-                return invoke("save_advanced_battle_scenes", {
-                  projectId: latest.id,
-                  scenes: scenes.map((scene) => {
-                    const relocated = relocateAdvancedBattleSceneMembers(scene, previousPartyMembers, nextPartyMembers);
-                    return {
-                      ...relocated,
-                      turns: relocated.turns?.map(turn => ({
-                        ...turn,
-                        grandCardStrategy: relocateGrandCardStrategySlots(
-                          turn.grandCardStrategy, next, latest.supportServantId
-                        ),
-                      })),
-                    };
-                  }),
-                });
-              }),
-            invoke<BattleScene[]>("load_battle_scenes", { projectId: latest.id })
-              .then((scenes) => {
-                if (scenes.length === 0) return;
-                return invoke("save_battle_scenes", {
-                  projectId: latest.id,
-                  scenes: scenes.map((scene) => relocateBattleSceneMembers(scene, previousPartyMembers, nextPartyMembers)),
-                });
-              }),
-          ]);
-          const failed = results.find((result) => result.status === "rejected");
-          if (failed?.status === "rejected") throw failed.reason;
-        },
-      };
-    }).catch(console.error);
-  }, [activeProjectId, projectWrites, servants, slotsForProject]);
+    void projectWrites.command(activeProjectId, keys, latest =>
+      invoke<Project>("change_formation", {
+        projectId: latest.id, change: change(slotsForProject(latest)),
+      })).catch(console.error);
+  }, [activeProjectId, projectWrites, slotsForProject]);
 
   const partyServants = useMemo(
     () => derivePartyServants(slots, activeProject, servants),
@@ -432,6 +357,7 @@ export function useProjectWorkspace({
     handleDeleteProjectGroup,
     handleDeleteSlotServant,
     handleDuplicateProject,
+    handleFormationChange,
     handleMoveProjectToGroup,
     handleProjectSelect,
     handleRenameProject,
@@ -439,7 +365,6 @@ export function useProjectWorkspace({
     handleReorderProjectGroups,
     handleReorderProjectsInGroup,
     handleSaveProjectThreshold,
-    handleSlotsChange,
     handleUpdateOwnedGrandSlot,
     handleUpdateProject,
     loadProjects,

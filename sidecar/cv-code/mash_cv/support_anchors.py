@@ -1,12 +1,9 @@
-"""Support row, confirmation-button and grand-badge anchors.
-
-Runtime services are imported inside readers to keep the protocol facade
-responsible for the single template/config/OCR/stream lifecycle.
-"""
+"""Support row, confirmation-button and grand-badge anchors."""
 
 from typing import Optional
 import cv2
 import numpy as np
+from mash_cv import runtime as _runtime
 from mash_cv import template_matching as _template_matching
 from mash_cv.support_layout import (
     SUPPORT_CONFIRM_BUTTON_MAX_ASPECT,
@@ -175,8 +172,6 @@ def _pick_confirm_button_anchor_for_row(
 
 def _support_find_confirm_button_template_anchors(img: np.ndarray) -> list[dict]:
     """Locate the right-side "助战编队确认" buttons by template match."""
-    from mash_cv import cv as _runtime
-
     tmpl = _runtime._get_template(SUPPORT_CONFIRM_BUTTON_TEMPLATE)
     h, w = img.shape[:2]
     if h == 0 or w == 0:
@@ -382,8 +377,6 @@ def _support_grand_badge_scores_per_anchor(
     Only this fixed row position can establish Grand visibility; a
     matching icon elsewhere on the screen is not sufficient.
     """
-    from mash_cv import cv as _runtime
-
     h, w = img.shape[:2]
     scores: list[Optional[float]] = [None] * len(button_anchors)
     if h == 0 or w == 0 or not button_anchors:

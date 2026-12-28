@@ -130,7 +130,7 @@ impl ProfileRuntime {
             chaldea_sync: Arc::default(),
             diagnostic_logs: Arc::default(),
             diagnostics: Arc::default(),
-            projects: Arc::new(projects::ProjectStoreLock::new(work.clone())),
+            projects: Arc::new(projects::ProjectStoreLock::new(root.clone(), work.clone())),
             formation_share: Arc::default(),
             cancel_resources: Arc::default(),
             work,

@@ -51,7 +51,8 @@ pub(super) fn bond_foreground_danger(rows: &[OcrFragment]) -> bool {
 
 /// Names the evidence with a fixed word, never with text read from the screen.
 fn bond_danger_word(rows: &[OcrFragment]) -> Option<&'static str> {
-    use super::cn_nav::{canonical_alnum, modal_registry};
+    use super::cn_nav::modal_registry;
+    use crate::screen::ocr_text::canonical_alnum;
     use crate::runner::{
         contains_ap_recovery_prompt, contains_explicit_revive_prompt, inventory_full,
         shows_master_level_up,
@@ -121,7 +122,7 @@ fn unsafe_page(word: &str) -> String {
 /// Farming a raid returns to its map, not to the terminal. The map has the same
 /// bottom menu and AP timer, but a 关闭 button where the terminal shows 通知.
 fn raid_map(rows: &[OcrFragment]) -> bool {
-    use super::cn_nav::canonical_alnum;
+    use crate::screen::ocr_text::canonical_alnum;
     let seen = |label: &str, x: std::ops::Range<f64>| {
         rows.iter().any(|r| {
             let b = r.region;
@@ -149,7 +150,7 @@ impl BondFrame {
 // Only a verified terminal can own these HUD labels. Keep whole words and
 // punctuation so a cost question or a summon button cannot match a menu tab.
 fn terminal_hud(row: &OcrFragment, page: Page) -> bool {
-    use super::cn_nav::{fold_full_width, normalize_cjk_ocr_variants};
+    use crate::screen::ocr_text::{fold_full_width, normalize_cjk_ocr_variants};
     use std::sync::LazyLock;
     static TIMER: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"^(?:完全回复剩余|距离下一次回复剩余)[0-9]+:?[0-9]{2}(?::?[0-9]{2})?$")
@@ -183,7 +184,7 @@ fn terminal_hud(row: &OcrFragment, page: Page) -> bool {
 // and the complete dated banner. Never exempt an entire rectangle, an
 // isolated title or any summon / purchase button in front of the banner.
 fn remove_terminal_banner(rows: &mut Vec<OcrFragment>) {
-    use super::cn_nav::canonical_alnum;
+    use crate::screen::ocr_text::canonical_alnum;
     use std::sync::LazyLock;
     static EXCHANGE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
@@ -250,7 +251,7 @@ pub(super) fn read_bond_frame(cv: &mut SidecarClient, frame: &Path) -> Result<Bo
             (0.85..=1.).contains(&r.ocr_confidence)
                 && at.x + at.w / 2. < 0.14
                 && at.y + at.h / 2. < 0.12
-                && super::cn_nav::canonical_alnum(&r.text) == "通知"
+                && crate::screen::ocr_text::canonical_alnum(&r.text) == "通知"
         });
         locate_page(cv, frame, Destination::Bond, notice || raid_map(&rows))?
     } else {
@@ -269,14 +270,14 @@ pub(super) fn read_bond_frame(cv: &mut SidecarClient, frame: &Path) -> Result<Bo
         r.region.y < 0.12
             && r.region.x > 0.60
             && matches!(
-                super::cn_nav::canonical_alnum(&r.text).as_str(),
+                crate::screen::ocr_text::canonical_alnum(&r.text).as_str(),
                 "达芬奇工房" | "Shop"
             )
     }) {
         return Err(unsafe_page("达芬奇工房"));
     }
     if rows.iter().any(|r| {
-        let s = super::cn_nav::canonical_alnum(&r.text);
+        let s = crate::screen::ocr_text::canonical_alnum(&r.text);
         (s == "关闭" && r.region.y > 0.15)
             || matches!(s.as_str(), "连续出击" | "请点击游戏界面" | "牵绊等级提升")
     }) {
@@ -325,7 +326,7 @@ fn verified_bond_selector_header(rows: &[crate::screen::OcrFragment], luma: f64)
         rows.iter().any(|row| {
             let r = row.region;
             (0.92..=1.).contains(&row.ocr_confidence)
-                && super::cn_nav::canonical_alnum(&row.text) == text
+                && crate::screen::ocr_text::canonical_alnum(&row.text) == text
                 && (r.x + r.w / 2. - 0.265).abs() < 0.045
                 && (r.y + r.h / 2. - y).abs() < 0.015
         })

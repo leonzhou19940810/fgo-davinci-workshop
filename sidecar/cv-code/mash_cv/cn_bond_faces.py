@@ -4,6 +4,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from . import runtime
 from .host.io import read_image
 
 
@@ -77,11 +78,10 @@ def _unavailable(frame, hit):
     b, g, r = cv2.split(card[band])
     if not uncovered and np.mean((r > 165) & (g > 110) & (b < 110) & (r > g)) > .06:
         return False
-    from . import cv
     # Read only the rare same-face candidate without the gold overlay.
     # Some sort orders show cost instead of bond, so require a complete pair.
     crop = cv2.resize(card, (320, 320), interpolation=cv2.INTER_CUBIC)
-    rows = cv._ocr_region(crop, dict(x=0, y=0, w=1, h=.78))["fragments"]
+    rows = runtime._ocr_region(crop, dict(x=0, y=0, w=1, h=.78))["fragments"]
     text = "".join(row["text"].replace(" ", "") for row in rows)
     if "可以开放" in text:
         return False

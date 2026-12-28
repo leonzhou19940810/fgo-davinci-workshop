@@ -2,6 +2,9 @@
 
 use crate::sync_util::MutexExt;
 use super::*;
+use crate::commands::projects::ConfigExportEntry;
+use crate::models::{Action, AdvancedAction};
+use crate::runner::{advanced_turn_actions, uses_advanced_strategy_flow};
 
 pub(super) fn resolve_effective_verify_skill_activation(
     chapter_clear: bool,
@@ -15,6 +18,36 @@ pub(super) fn apply_team_verification_setting(
     recognition_settings: &RecognitionSettings,
 ) {
     config.skip_static_team_verification = recognition_settings.skip_team_verification;
+}
+
+// AP recovery policy does not cover command spells scripted as battle actions.
+// Read the same normalized turns and active advanced branch as the battle starter.
+pub(crate) fn check_scheduled_commands(snapshot: &ConfigExportEntry) -> Result<(), String> {
+    let is_spell = |action: &Action| matches!(action, Action::CommandSpell { .. });
+    let uses_spell = snapshot
+        .battle_scenes
+        .iter()
+        .flat_map(|scene| &scene.turns)
+        .any(|turn| turn.preparation_actions.iter().any(is_spell))
+        || snapshot.advanced_battle_scenes.iter().any(|scene| {
+            if uses_advanced_strategy_flow(scene) {
+                scene.control_actions.iter().any(is_spell)
+                    || (0..scene.turns.len().max(1)).any(|i| {
+                        advanced_turn_actions(scene, i)
+                            .is_some_and(|actions| actions.iter().any(is_spell))
+                    })
+            } else {
+                scene
+                    .rules
+                    .iter()
+                    .flat_map(|rule| &rule.actions)
+                    .any(|action| matches!(action, AdvancedAction::CommandSpell { .. }))
+            }
+        });
+    if uses_spell {
+        return Err("队伍指令包含令咒，请移除令咒指令或更换队伍后重新启动调度".into());
+    }
+    Ok(())
 }
 
 pub(super) enum RunInstallation {

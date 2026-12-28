@@ -335,7 +335,7 @@ fn saved_team_verification_decision_round_trips_independently_of_battle_config()
 }
 
 mod cn_active_workflows {
-    use super::super::{load_at, ChapterClearWorkflow, ChapterClearWorkflowStore, CHAPTER_JOURNAL};
+    use super::super::{journal_path, load_at, ChapterClearWorkflow, ChapterClearWorkflowStore};
     use super::*;
     use crate::commands::automation::{
         CnActiveWorkflows, DismissWorkflowDockItem, WorkflowDockDismissalStore,
@@ -351,7 +351,7 @@ mod cn_active_workflows {
                 root,
                 || {
                     let mut state = super::super::Control::default();
-                    load_at(&root.join(CHAPTER_JOURNAL), &mut state)?;
+                    load_at(&journal_path(root), &mut state)?;
                     Ok(CnActiveWorkflows {
                         chapter_clear: state.view(),
                         ..Default::default()
@@ -370,7 +370,7 @@ mod cn_active_workflows {
             let mut sim = Simulation::new(1);
             sim.saved.workflow.stage = stage;
             let root = sim.disk.path();
-            let file = root.join(CHAPTER_JOURNAL);
+            let file = journal_path(root);
             write_json_atomic(&file, &sim.saved, "test").unwrap();
             let before = std::fs::read(&file).unwrap();
             let runtime = ChapterClearWorkflowStore::default();
@@ -393,7 +393,7 @@ mod cn_active_workflows {
     async fn retry_finishing_between_polls_rejects_the_previous_execution_token() {
         let mut sim = Simulation::new(1);
         let root = sim.disk.path().to_owned();
-        let file = root.join(CHAPTER_JOURNAL);
+        let file = journal_path(&root);
         sim.saved.workflow.stage = ChapterClearStage::Completed;
         sim.saved.workflow.quests[0].status = ChapterClearQuestStatus::Skipped;
         sim.saved.workflow.quests[0].skip_reason = Some(ChapterClearSkipReason::Locked);

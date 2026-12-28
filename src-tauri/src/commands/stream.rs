@@ -4,7 +4,7 @@ use crate::{adb::Adb, recognition_diagnostics, screen::SidecarClient};
 
 /// Reject unsupported streams after attempting to preserve startup evidence.
 /// Diagnostic and cleanup errors must not replace the resolution error.
-pub(super) fn validate_stream_resolution(
+pub(crate) fn validate_stream_resolution(
     app: &crate::ProfileApp,
     client: &mut SidecarClient,
     adb: &Adb,

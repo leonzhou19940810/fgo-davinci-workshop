@@ -3,7 +3,7 @@
 //! nothing. `use_cn_grail` sends exactly the offer that was read.
 //!
 //! Every page and text here was recorded on 2026-12-27, Lv.110/110 to 110/112.
-use super::batch::{same_name, same_portrait, settled_match, Menu};
+use super::batch::{same_name, same_portrait, Menu};
 use super::*;
 use crate::screen::NormRect;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -234,17 +234,13 @@ pub(crate) async fn offer_cn_grail(
             return Err("强化设备已变化，请重新核对".into());
         }
         let mut m = Menu::new(cv, frame, device, cancel)?;
-        let ready = settled_match(
-            &mut m,
-            |m| {
-                let level = m.level()?;
-                Ok(((level.current, level.cap) == (target.current, target.cap)
-                    && same_portrait(&m.cards("tray")?.portrait, &target.portrait)
-                    && m.shows(TO_GRAIL, "前往圣杯转临")?)
-                .then_some(()))
-            },
-            Menu::pause,
-        )?;
+        let ready = m.matching(|m| {
+            let level = m.level()?;
+            Ok(((level.current, level.cap) == (target.current, target.cap)
+                && same_portrait(&m.cards("tray")?.portrait, &target.portrait)
+                && m.shows(TO_GRAIL, "前往圣杯转临")?)
+            .then_some(()))
+        })?;
         if ready.is_none() {
             return Ok(GrailOffer::Blocked(
                 "强化页没有「前往圣杯转临」，可能还没完成最终再临，或不能使用圣杯".into(),
@@ -252,11 +248,7 @@ pub(crate) async fn offer_cn_grail(
         }
         m.tap(centre(TO_GRAIL))?;
         m.pause()?;
-        let step = settled_match(
-            &mut m,
-            |m| m.grail_page(&target.servant, target.cap),
-            Menu::pause,
-        )?
+        let step = m.matching(|m| m.grail_page(&target.servant, target.cap))?
         .ok_or("圣杯转临页未能读清，未使用圣杯，请在游戏里核对")?;
         if let Err(reason) = check_offer(&step, reserve) {
             // The next servant is looked for from the enhancement page.
@@ -303,31 +295,25 @@ async fn send_grail(
             return Err("强化设备已变化，未使用圣杯".into());
         }
         let mut m = Menu::new(cv, frame, device, cancel)?;
-        settled_match(
-            &mut m,
-            |m| {
-                Ok((m.grail_page(&servant.servant, wanted.level)?.as_ref() == Some(&wanted)
-                    && m.is_servant(&servant)?
-                    && reads_as(&m.rows(START)?, ["强化", "強化"]))
-                .then_some(()))
-            },
-            Menu::pause,
-        )?
+        m.matching(|m| {
+            Ok((m.grail_page(&servant.servant, wanted.level)?.as_ref() == Some(&wanted)
+                && m.is_servant(&servant)?
+                && reads_as(&m.rows(START)?, ["强化", "強化"]))
+            .then_some(()))
+        })?
         .ok_or("圣杯转临页已变化，未使用圣杯，请重新开始")?;
         m.tap(centre(START))?;
         m.pause()?;
-        let asked = settled_match(
-            &mut m,
-            |m| {
-                let question: String =
-                    m.rows(QUESTION)?.iter().map(|f| f.text.trim()).collect();
-                if !question.contains("是否进行") || !question.contains("圣杯转临") {
-                    return Ok(None);
-                }
-                let price = m.quote(&DIALOG)?.map(|(grails, coins, qp, held)| {
-                    let (coins, coins_held) = coins.unwrap_or_default();
-                    (grails, coins, coins_held, qp, held)
-                });
+        let asked = m.matching(|m| {
+            let question: String =
+                m.rows(QUESTION)?.iter().map(|f| f.text.trim()).collect();
+            if !question.contains("是否进行") || !question.contains("圣杯转临") {
+                return Ok(None);
+            }
+            let price = m.quote(&DIALOG)?.map(|(grails, coins, qp, held)| {
+                let (coins, coins_held) = coins.unwrap_or_default();
+                (grails, coins, coins_held, qp, held)
+        });
                 let yes = reads_as(&m.rows(YES)?, ["决定", "決定"]);
                 let same = price
                     == Some((
@@ -338,9 +324,7 @@ async fn send_grail(
                         wanted.qp_held,
                     ));
                 Ok((same && yes && m.is_servant(&servant)? && m.name_begins(&servant)? && m.shows(NO, "取消")?).then_some(()))
-            },
-            Menu::pause,
-        )?;
+            })?;
         if asked.is_none() {
             return Err("圣杯转临的确认框与预览不符，未使用圣杯，请在游戏里取消".into());
         }
@@ -372,17 +356,12 @@ async fn send_grail(
         m.wait("variants.main.detect", 12)?;
         m.wait_a_moment(600)?;
         m.refresh()?;
-        settled_match(
-            &mut m,
-            |m| {
-                m.clear_autofill(|| false)?;
-                let level = m.level()?;
-                Ok(((level.current, level.cap) == (wanted.level, wanted.next_cap)
-                    && level.remaining.is_some())
-                .then_some(()))
-            },
-            Menu::pause,
-        )?
+        m.matching_cleared(|| false, |m| {
+            let level = m.level()?;
+            Ok(((level.current, level.cap) == (wanted.level, wanted.next_cap)
+                && level.remaining.is_some())
+            .then_some(()))
+        })?
         .ok_or(unread)?;
         Ok(())
     })

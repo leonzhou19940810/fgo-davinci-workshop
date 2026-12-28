@@ -10,9 +10,7 @@ use super::routing::{
     ChapterRoute, ListingAction, ListingRoute, ListingScroll, ListingScrollAction, MenuObservation,
     PanAction, PanPlanner, RouteAction,
 };
-use super::runtime::{
-    read_chapter_header, verify_map_after_pan, OpenListingOutcome, MAP_BODY_AREA,
-};
+use super::map_view::{read_chapter_header, verify_map_after_pan, OpenListingOutcome, MAP_BODY_AREA};
 use super::{ChapterQuestObservation, NavError};
 use crate::commands::quest_map::{ChapterMap, MapQuest, MapSpot};
 use crate::screen::{NormRect, OcrFragment, Point, TerminalBannerBadge};
@@ -1312,7 +1310,7 @@ fn split_lb7_post_tap_verification_reports_the_wrong_spot() {
     let (map, rows) = lb7_cornfield();
     let close = Point::new(0.06, 0.04);
     assert_eq!(
-        super::runtime::verify_open_listing(
+        super::map_view::verify_open_listing(
             &map,
             "玉米地",
             &["玉米地".into()],
@@ -1629,7 +1627,7 @@ fn real_main_interlude_screen_with_empty_header_is_recognized_and_routes_dubai_a
     ];
     let close = vec![fragment("关闭")];
 
-    use super::runtime::{interlude_page, InterludePage};
+    use super::interlude_list::{interlude_page, InterludePage};
     assert_eq!(
         interlude_page(&[], &close, &banners, false, || panic!(
             "archive must bypass spot scan"
@@ -3295,7 +3293,8 @@ fn lb5_bottom_band_spot_hud_filtering_and_sunken_locked_island() {
 
 #[test]
 fn fresh_resource_dialog_blocks_even_an_unchanged_zero_ap_card() {
-    use super::runtime::{check_resource_modal, same_zero_ap_card};
+    use super::free_card::same_zero_ap_card;
+    use super::map_view::check_resource_modal;
     use crate::commands::automation::cn_nav::arbitrate_cn_modal;
     use crate::screen::{Point, Screen};
     let point = Point::new(0.70, 0.31);
@@ -3311,7 +3310,7 @@ fn fresh_resource_dialog_blocks_even_an_unchanged_zero_ap_card() {
 
 #[test]
 fn probed_card_reuse_rejects_changed_position_price_and_unknown_price() {
-    use super::runtime::{same_ap_card, same_zero_ap_card};
+    use super::free_card::{same_ap_card, same_zero_ap_card};
     use crate::screen::Point;
     let point = Point::new(0.70, 0.31);
     assert!(same_zero_ap_card(point, Some((point, Some(0)))));
@@ -3363,7 +3362,7 @@ fn menu_obscures_tunguska_badge_until_the_third_row_scrolls_up() {
 #[test]
 fn short_location_requires_a_unique_name_on_a_confirmed_listing() {
     let close = Point::new(0.05, 0.06);
-    use super::runtime::verify_open_listing;
+    use super::map_view::verify_open_listing;
     let mut map = target_map();
     map.spots = vec![MapSpot {
         id: 1,
@@ -3524,7 +3523,7 @@ fn split_plaque_requires_adjacent_confident_fragments_and_one_known_spot() {
 #[test]
 fn listing_deduplicates_the_same_plaque_and_stops_at_the_first_readable_crop() {
     use super::readings::{listing_plaque, ListingPlaque};
-    use super::runtime::read_listing_plaque;
+    use super::map_view::read_listing_plaque;
     let mut map = oc3_sample_map();
     map.spots[0].name = "风穴冰窟".into();
     let names = ["锚点".to_owned()];
@@ -3562,7 +3561,7 @@ fn listing_deduplicates_the_same_plaque_and_stops_at_the_first_readable_crop() {
 
 #[test]
 fn wrong_icon_drawer_closes_once_before_one_verified_label_tap() {
-    use super::runtime::{open_spot_at, verify_open_listing};
+    use super::map_view::{open_spot_at, verify_open_listing};
     let mut map = oc3_sample_map();
     map.spots[0].name = "风穴冰窟".into();
     let target = Point::new(0.45, 0.56);
@@ -3626,7 +3625,7 @@ fn wrong_icon_drawer_closes_once_before_one_verified_label_tap() {
 
 #[test]
 fn only_last_confirmed_drawer_read_can_widen_the_plaque_area() {
-    use super::runtime::{read_listing_plaque, verify_open_listing};
+    use super::map_view::{read_listing_plaque, verify_open_listing};
     let mut map = target_map();
     map.spots.push(MapSpot {
         id: 2,
@@ -3756,8 +3755,8 @@ fn measured_card(
     previous: Point,
     point: Result<Point, String>,
     expected_ap: u32,
-) -> super::runtime::LiveCardCheck {
-    use super::runtime::{same_ap_card, same_zero_ap_card, LiveCardCheck};
+) -> super::free_card::LiveCardCheck {
+    use super::free_card::{same_ap_card, same_zero_ap_card, LiveCardCheck};
     let measurement = point.map(|point| {
         let row = Some((point, live.ap));
         let settled = if expected_ap == 0 {
@@ -3772,7 +3771,7 @@ fn measured_card(
 
 #[test]
 fn live_entry_uses_latest_verified_center_after_the_drawer_settles() {
-    use super::runtime::verify_probed_card;
+    use super::free_card::verify_probed_card;
     let probe = Point::new(0.78, 0.45);
     for ap in [0, 21] {
         let mut view = probed_free_quest();
@@ -3811,7 +3810,7 @@ fn live_entry_uses_latest_verified_center_after_the_drawer_settles() {
 
 #[test]
 fn live_entry_rejects_unsettled_or_out_of_bounds_drawer_even_on_matching_ap() {
-    use super::runtime::verify_probed_card;
+    use super::free_card::verify_probed_card;
     let view = probed_free_quest();
     let probe = Point::new(0.74, 0.45);
     for frames in [
@@ -3853,7 +3852,7 @@ fn live_entry_rejects_unsettled_or_out_of_bounds_drawer_even_on_matching_ap() {
 
 #[test]
 fn live_entry_stops_immediately_on_unsafe_evidence_while_settling() {
-    use super::runtime::verify_probed_card;
+    use super::free_card::verify_probed_card;
     use crate::commands::automation::cn_daily::ApReading;
     let view = probed_free_quest();
     for (danger, reason) in [
@@ -3905,7 +3904,8 @@ fn live_entry_stops_immediately_on_unsafe_evidence_while_settling() {
 
 #[test]
 fn live_entry_retries_only_read_failures_and_layout_or_progress_jitter() {
-    use super::runtime::{check_resource_modal, verify_probed_card};
+    use super::free_card::verify_probed_card;
+    use super::map_view::check_resource_modal;
     use crate::commands::automation::cn_nav::{CnDangerKind, CnModalDecision};
     let view = probed_free_quest();
     let probe = Point::new(0.72, 0.45);
@@ -3981,7 +3981,7 @@ fn live_entry_retries_only_read_failures_and_layout_or_progress_jitter() {
 
 #[test]
 fn free_card_probe_rereads_transient_missing_crystal_or_reward_and_stops_on_confirmed_rejection() {
-    use super::runtime::{settle_probed_free_card, FreeCardGuard};
+    use super::free_card::{settle_probed_free_card, FreeCardGuard};
     use crate::commands::automation::cn_daily::ApReading;
 
     // 1. Transient missing crystal glint / reward on frame 1 settles on frame 2.
@@ -4139,7 +4139,7 @@ fn free_card_probe_rereads_transient_missing_crystal_or_reward_and_stops_on_conf
 
 #[test]
 fn live_entry_never_retries_or_taps_after_conflicting_ap() {
-    use super::runtime::verify_probed_card;
+    use super::free_card::verify_probed_card;
     use crate::commands::automation::cn_daily::{merge_free_quest_ap, ApReading};
     use crate::commands::automation::cn_nav::observe_with_recovery_core;
     use std::cell::Cell;
@@ -4209,7 +4209,7 @@ fn live_entry_never_retries_or_taps_after_conflicting_ap() {
 
 #[test]
 fn confirmed_free_card_rejections_survive_unfreeze_failure_without_recovery_or_clicks() {
-    use super::runtime::{verify_probed_card, FreeCardGuard, LiveCardCheck};
+    use super::free_card::{verify_probed_card, FreeCardGuard, LiveCardCheck};
     use crate::commands::automation::cn_daily::ApReading;
     use crate::commands::automation::cn_nav::observe_with_recovery_core;
     use std::cell::Cell;
@@ -4287,7 +4287,7 @@ fn confirmed_free_card_rejections_survive_unfreeze_failure_without_recovery_or_c
 
 #[test]
 fn intact_probe_preserves_claimed_or_paid_evidence_for_queue_accounting() {
-    use super::runtime::FreeCardGuard;
+    use super::free_card::FreeCardGuard;
     use crate::commands::automation::cn_daily::ApReading;
     for (ap, claimed) in [(22, false), (0, true)] {
         let guard = FreeCardGuard::new(None);
@@ -4304,7 +4304,7 @@ fn intact_probe_preserves_claimed_or_paid_evidence_for_queue_accounting() {
 
 #[test]
 fn danger_modal_and_reward_conflict_survive_unfreeze_failure_without_sidecar_recovery() {
-    use super::runtime::{verify_probed_card, FreeCardGuard, LiveCardCheck};
+    use super::free_card::{verify_probed_card, FreeCardGuard, LiveCardCheck};
     use crate::commands::automation::cn_nav::observe_with_recovery_core;
     use std::cell::Cell;
 
@@ -4610,7 +4610,7 @@ fn final_chapter_header() -> [OcrFragment; 2] {
 #[test]
 fn raid_final_chapter_header_identifies_the_map_without_spot_evidence() {
     use super::readings::ChapterCatalog;
-    use super::runtime::other_chapter_visible;
+    use super::map_view::other_chapter_visible;
     let maps = bundled_chapter_maps();
     let map = maps
         .iter()
@@ -4775,7 +4775,8 @@ fn final_chapter_banner_prefers_the_chinese_body_below_the_lostbelt_header() {
 
 #[test]
 fn raid_navigation_ends_at_verified_spot_even_when_only_decisive_battle_remains() {
-    use super::runtime::{raid_spot_target, verify_open_listing};
+    use super::map_view::verify_open_listing;
+    use super::runtime::raid_spot_target;
     use crate::commands::automation::cn_activity::{raid_list, RaidList};
     let maps = bundled_chapter_maps();
     let map = maps
@@ -4807,7 +4808,7 @@ fn raid_navigation_ends_at_verified_spot_even_when_only_decisive_battle_remains(
 #[test]
 fn bundled_pseudo_singularities_distinguish_seraph_from_numbered_chapters() {
     use super::readings::ChapterCatalog;
-    use super::runtime::other_chapter_visible;
+    use super::map_view::other_chapter_visible;
     let maps = bundled_chapter_maps();
     let seraph = maps
         .iter()
@@ -4847,7 +4848,7 @@ fn bundled_pseudo_singularities_distinguish_seraph_from_numbered_chapters() {
 #[test]
 fn bundled_chapter_headers_never_reject_their_own_map() {
     use super::readings::ChapterCatalog;
-    use super::runtime::other_chapter_visible;
+    use super::map_view::other_chapter_visible;
     let maps = bundled_chapter_maps();
     // Only the competitor spot sets depend on the target. All maps share the headers.
     let catalog = ChapterCatalog::new(&maps, &maps[0]);
@@ -4868,7 +4869,7 @@ fn bundled_chapter_headers_never_reject_their_own_map() {
 fn top_band_plaque_never_reaches_an_icon_or_label_tap() {
     for (y, expected) in [(MAP_BODY_AREA[1] - 0.001, 0), (MAP_BODY_AREA[1], 1)] {
         let mut taps = 0;
-        let result = super::runtime::open_spot_at(
+        let result = super::map_view::open_spot_at(
             &mut taps,
             "迪拜云溪港",
             Point::new(0.49, y),
@@ -4890,7 +4891,7 @@ const FIRST_TIMEOUT: &str =
 
 #[test]
 fn story_activity_probe_timeout_stops_before_any_more_frame_reads_or_input() {
-    use super::runtime::is_non_story_activity_chrome;
+    use super::story_map::is_non_story_activity_chrome;
 
     // Both the initial map check and the archive approach can have an
     // inconclusive header. Only a successful list read can rule out an activity.
@@ -4931,7 +4932,7 @@ fn story_activity_probe_timeout_stops_before_any_more_frame_reads_or_input() {
 #[test]
 fn lb2_map_timeout_discards_the_failed_frame_and_rechecks_the_chapter() {
     use super::readings::ChapterCatalog;
-    use super::runtime::{reread_map_spots, retry_map_frame};
+    use super::map_view::{reread_map_spots, retry_map_frame};
     let maps = bundled_chapter_maps();
     let map = maps.iter().find(|m| m.war == "Lostbelt No.2").unwrap();
     let catalog = ChapterCatalog::new(&maps, map);
@@ -4976,7 +4977,7 @@ fn lb2_map_timeout_discards_the_failed_frame_and_rechecks_the_chapter() {
 
 #[test]
 fn map_timeout_retries_once_without_swallowing_cancellation_or_modal_failures() {
-    use super::runtime::retry_map_frame;
+    use super::map_view::retry_map_frame;
     let timeout = format!("章节地图 OCR: {WORKER_TIMEOUT}");
     let current_timeout = format!("章节地图 OCR: {FIRST_TIMEOUT}");
     for (error, expected) in [
@@ -5026,7 +5027,7 @@ fn map_timeout_retries_once_without_swallowing_cancellation_or_modal_failures() 
 
 #[test]
 fn live_ap_timeout_never_authorizes_entry_even_if_probe_was_zero() {
-    use super::runtime::verify_probed_card;
+    use super::free_card::verify_probed_card;
     let card = probed_free_quest();
     for error in [
         WORKER_TIMEOUT,
@@ -5047,7 +5048,7 @@ fn live_ap_timeout_never_authorizes_entry_even_if_probe_was_zero() {
 
 #[test]
 fn map_recapture_compares_pixels_live_display_and_input_mapping_separately() {
-    use super::runtime::MapFrames;
+    use super::map_view::MapFrames;
     use crate::commands::automation::cn_nav::{
         CnModalDecision,
         FrameCapture::{Adb, Scrcpy},
@@ -5114,7 +5115,8 @@ fn map_recapture_compares_pixels_live_display_and_input_mapping_separately() {
 #[test]
 fn map_timeout_then_unfreeze_failure_checks_restarted_frame_before_any_input() {
     use super::readings::ChapterCatalog;
-    use super::runtime::{retry_map_frame, scan_map_spots, story_spot_fallback, MapFrames};
+    use super::map_view::{retry_map_frame, scan_map_spots, MapFrames};
+    use super::story_map::story_spot_fallback;
     use crate::commands::automation::cn_nav::{
         observe_with_recovery_core, CnDangerKind, CnModalDecision, FrameCapture,
     };
@@ -5249,7 +5251,8 @@ fn map_timeout_then_unfreeze_failure_checks_restarted_frame_before_any_input() {
 
 #[test]
 fn story_push_stops_when_restarted_map_modal_rescan_fails() {
-    use super::runtime::{read_map_body, story_spot_fallback, MapFrames};
+    use super::map_view::{read_map_body, MapFrames};
+    use super::story_map::story_spot_fallback;
     use crate::commands::automation::cn_nav::{resolve_cn_modal_with_safety_rescan, FrameCapture};
 
     let map = target_map();
@@ -5322,7 +5325,7 @@ fn ordinary_story_map_miss_still_tries_the_next_spot_only_in_story_push() {
     for story_push in [true, false] {
         let mut searches = 0;
         let result =
-            super::runtime::story_spot_fallback("找不到地点".into(), story_push, || {
+            super::story_map::story_spot_fallback("找不到地点".into(), story_push, || {
                 searches += 1;
                 Ok(None)
             });
@@ -5405,7 +5408,7 @@ fn after_pan_recovers_on_the_first_clear_frame_after_recv_timeout() {
 #[test]
 fn tunguska_9135_after_pan_accepts_its_own_title_but_rejects_another_chapter() {
     use super::readings::ChapterCatalog;
-    use super::runtime::observe_map_after_pan;
+    use super::map_view::observe_map_after_pan;
     let maps = bundled_chapter_maps();
     let map = maps
         .iter()
@@ -5439,7 +5442,7 @@ fn tunguska_9135_after_pan_accepts_its_own_title_but_rejects_another_chapter() {
         .contains("其他章节"));
     let mut normalized = map.clone();
     normalized.long_name = "非灵长生存圈 通古斯卡圣域".into();
-    assert!(!super::runtime::other_chapter_visible(
+    assert!(!super::map_view::other_chapter_visible(
         &[fragment(&map.long_name)],
         &normalized,
         &catalog
@@ -5449,7 +5452,7 @@ fn tunguska_9135_after_pan_accepts_its_own_title_but_rejects_another_chapter() {
 #[test]
 fn oc3_after_pan_recovers_full_edge_anchors_and_pans_away_from_master_hud() {
     use super::readings::ChapterCatalog;
-    use super::runtime::{other_chapter_visible, read_map_body};
+    use super::map_view::{other_chapter_visible, read_map_body};
     let maps = bundled_chapter_maps();
     let map = maps
         .iter()
@@ -5628,9 +5631,8 @@ fn story_spot_page(
 
 #[test]
 fn prebattle_return_scans_the_second_page_and_requires_confirmed_close() {
-    use super::runtime::{
-        interlude_page, search_spot_pages, verify_spot_closed, InterludePage, SpotSearch,
-    };
+    use super::interlude_list::{interlude_page, InterludePage};
+    use super::story_map::{search_spot_pages, verify_spot_closed, SpotSearch};
     let close = [fragment("关闭")];
     for mut first in [
         story_spot_page("自由关卡", true, false, 15, false),
@@ -5675,7 +5677,7 @@ fn prebattle_return_scans_the_second_page_and_requires_confirmed_close() {
 
 #[test]
 fn unknown_ap_on_last_page_is_returned_before_exhaustion() {
-    use super::runtime::{search_spot_pages, SpotSearch};
+    use super::story_map::{search_spot_pages, SpotSearch};
     let first = story_spot_page("上一节", false, true, 0, false);
     let mut unknown = story_spot_page("费用不明", false, false, 0, false);
     unknown.rows[0].ap = None;
@@ -5688,7 +5690,7 @@ fn unknown_ap_on_last_page_is_returned_before_exhaustion() {
 
 #[test]
 fn unknown_ap_before_a_free_quest_page_is_never_scrolled_past() {
-    use super::runtime::{search_spot_pages, SpotSearch};
+    use super::story_map::{search_spot_pages, SpotSearch};
     let mut unknown = story_spot_page("费用不明", false, false, 0, false);
     unknown.rows[0].ap = None;
     let mut last = story_spot_page("自由关卡", true, false, 15, false);
@@ -5706,7 +5708,7 @@ fn unknown_ap_before_a_free_quest_page_is_never_scrolled_past() {
 
 #[test]
 fn next_spot_search_scrolls_mixed_pages_and_never_reopens_exhausted_coordinates() {
-    use super::runtime::{search_spot_pages, SpotSearch};
+    use super::story_map::{search_spot_pages, SpotSearch};
     let page = story_spot_page;
     let free = page("自由关卡", true, false, 15, false);
     let cleared = page("上一节", false, true, 0, false);
@@ -5791,7 +5793,7 @@ fn next_spot_search_scrolls_mixed_pages_and_never_reopens_exhausted_coordinates(
 
 #[test]
 fn same_screen_coordinates_are_unique_only_within_a_map_viewport() {
-    use super::runtime::ViewportProbes;
+    use super::story_map::ViewportProbes;
     for x in [0.35, 0.351] {
         let mut viewport = ViewportProbes::default();
         assert!(viewport.unprobed("橙标地点", x, 0.45));
@@ -5803,7 +5805,7 @@ fn same_screen_coordinates_are_unique_only_within_a_map_viewport() {
 
 #[test]
 fn swallowed_close_or_modal_never_confirms_map_return() {
-    use super::runtime::{returned_to_story_map, verify_spot_closed};
+    use super::story_map::{returned_to_story_map, verify_spot_closed};
     let back = [fragment("返回")];
     assert!(returned_to_story_map(&back, true, false, false));
     assert!(!returned_to_story_map(&back, true, false, true));
@@ -5850,13 +5852,13 @@ fn next_marker(point: Point, fallback_y: f64) -> crate::screen::MapNextMarkerRes
     }
 }
 
-fn stable_probe_point(probe: super::runtime::SpotProbe, target: Point) -> Result<Option<Point>, String> {
+fn stable_probe_point(probe: super::story_map::SpotProbe, target: Point) -> Result<Option<Point>, String> {
     probe.resolve("下一个", target, || Ok(next_marker(target, 0.77)))
 }
 
 #[test]
 fn globe_fallback_rechecks_the_last_frame_before_a_second_tap() {
-    use super::runtime::probe_map_spot_candidate;
+    use super::story_map::probe_map_spot_candidate;
     let globe = vec![fragment("管理室")];
     let original = Point::new(0.35, 0.43);
     for (found, fresh_x, may_tap) in [(false, 0.35, false), (true, 0.72, false), (true, 0.355, true)] {
@@ -5891,7 +5893,7 @@ fn globe_fallback_rechecks_the_last_frame_before_a_second_tap() {
 
 #[test]
 fn globe_child_timeout_is_not_an_empty_search() {
-    use super::runtime::{search_map_layers, MapPass};
+    use super::story_map::{search_map_layers, MapPass};
     let result = search_map_layers(|child| {
         Ok(if child { MapPass::Unsettled } else { MapPass::Descend })
     });
@@ -5903,7 +5905,7 @@ fn globe_child_timeout_is_not_an_empty_search() {
 
 #[test]
 fn zero_ap_map_tutorial_restores_close_and_guarded_forward_only() {
-    use super::runtime::{map_tutorial_allowed, map_tutorial_target, SpotSearch};
+    use super::story_map::{map_tutorial_allowed, map_tutorial_target, SpotSearch};
     assert!(map_tutorial_allowed(SpotSearch::ZeroAp, &[]));
     assert!(!map_tutorial_allowed(SpotSearch::CurrentMap, &[]));
     assert!(!map_tutorial_allowed(SpotSearch::Catalog(&[]), &[]));
@@ -5921,9 +5923,7 @@ fn zero_ap_map_tutorial_restores_close_and_guarded_forward_only() {
 
 #[test]
 fn globe_next_descends_once_and_uses_only_the_child_marker_after_loading() {
-    use super::runtime::{
-        probe_map_spot_candidate, search_map_layers, search_spot_pages, MapPass, SpotSearch,
-    };
+    use super::story_map::{probe_map_spot_candidate, search_map_layers, search_spot_pages, MapPass, SpotSearch};
     let mut taps = Vec::new();
     let mut frames = [
         vec![fragment("管理室")],
@@ -5965,7 +5965,7 @@ fn globe_next_descends_once_and_uses_only_the_child_marker_after_loading() {
 
 #[test]
 fn globe_next_stalls_or_returns_to_globe_without_replaying_child_coordinates() {
-    use super::runtime::{probe_map_spot_candidate, search_map_layers, MapPass};
+    use super::story_map::{probe_map_spot_candidate, search_map_layers, MapPass};
     let globe = [fragment("管理室")];
     let back = [fragment("返回")];
     let point = Point::new(0.35, 0.43);
@@ -6004,7 +6004,8 @@ fn globe_next_stalls_or_returns_to_globe_without_replaying_child_coordinates() {
 
 #[test]
 fn globe_next_guards_every_poll_and_keeps_direct_list_and_ordinary_map_routes() {
-    use super::runtime::{check_resource_modal, probe_map_spot_candidate};
+    use super::map_view::check_resource_modal;
+    use super::story_map::probe_map_spot_candidate;
     use crate::commands::automation::cn_nav::arbitrate_cn_modal;
     let globe = [fragment("管理室")];
     let back = [fragment("返回")];
@@ -6067,7 +6068,7 @@ fn globe_next_guards_every_poll_and_keeps_direct_list_and_ordinary_map_routes() 
 
 #[test]
 fn globe_next_unstable_hud_waits_for_fresh_marker_and_never_reuses_fallback() {
-    use super::runtime::{map_hud, probe_map_spot_candidate, settle_map_buttons, MapHud};
+    use super::story_map::{map_hud, probe_map_spot_candidate, settle_map_buttons, MapHud};
     let back = vec![fragment("返回")];
     let globe = vec![fragment("管理室")];
     let overlap = vec![fragment("管理室"), fragment("返回")];
@@ -6111,7 +6112,7 @@ fn globe_next_unstable_hud_waits_for_fresh_marker_and_never_reuses_fallback() {
 
 #[test]
 fn ordinary_map_fallback_requires_the_same_fresh_marker() {
-    use super::runtime::refreshed_fallback;
+    use super::story_map::refreshed_fallback;
     let point = Point::new(0.71, 0.51);
     let mut marker: crate::screen::MapNextMarkerResult = serde_json::from_value(serde_json::json!({
         "found": true, "score": 0.99, "markerX": 0.71, "markerY": 0.48,
@@ -6139,7 +6140,7 @@ fn a_missing_menu_says_what_was_on_screen_and_how_close_it_came() {
 
 #[test]
 fn a_return_after_a_battle_waits_for_the_map_instead_of_eight_empty_looks() {
-    use super::runtime::MapReload;
+    use super::map_view::MapReload;
     use std::time::Duration;
     // The run of 2026-12-26 22:49 gave up after 13 seconds without any text.
     let mut reload = MapReload::default();

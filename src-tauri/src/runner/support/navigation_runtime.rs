@@ -781,7 +781,7 @@ fn is_cn_npc_support_marker(f: &crate::screen::OcrFragment) -> bool {
     if !(0.88..=1.).contains(&f.ocr_confidence) {
         return false;
     }
-    let compact = crate::commands::automation::cn_nav::canonical_alnum(&f.text);
+    let compact = crate::screen::ocr_text::canonical_alnum(&f.text);
     let upper = compact.to_ascii_uppercase();
     upper == "NPC"
         || compact.contains("剧情助战")
@@ -872,12 +872,12 @@ pub(crate) fn has_cn_story_npc_support_evidence(fragments: &[crate::screen::OcrF
     // high confidence. Relative login times still require the right column.
     let text = fragments
         .iter()
-        .map(|f| crate::commands::automation::cn_nav::canonical_alnum(&f.text))
+        .map(|f| crate::screen::ocr_text::canonical_alnum(&f.text))
         .collect::<String>();
     let right = fragments
         .iter()
         .filter(|f| f.region.x >= 0.68 && f.ocr_confidence >= 0.75)
-        .map(|f| crate::commands::automation::cn_nav::canonical_alnum(&f.text))
+        .map(|f| crate::screen::ocr_text::canonical_alnum(&f.text))
         .collect::<String>();
     !["最后登录", "好友", "关注", "跟随", "助战编队确认"]
         .iter()
@@ -921,7 +921,7 @@ fn panel_cue(f: &crate::screen::OcrFragment) -> Option<f64> {
     {
         return None;
     }
-    let text = crate::commands::automation::cn_nav::canonical_alnum(&f.text);
+    let text = crate::screen::ocr_text::canonical_alnum(&f.text);
     (text.contains("从者") || text.contains("宝具")).then_some(cy)
 }
 
@@ -933,7 +933,7 @@ fn guest_page(
     at_top: bool,
     at_end: bool,
 ) -> Option<GuestPage> {
-    use crate::commands::automation::cn_nav::canonical_alnum;
+    use crate::screen::ocr_text::canonical_alnum;
     if !has_cn_story_npc_support_evidence(labels) || (at_top && at_end) {
         return None;
     }

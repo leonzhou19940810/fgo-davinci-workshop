@@ -21,7 +21,7 @@ pub(super) fn area(x: f64, y: f64, w: f64, h: f64) -> NormRect {
     crate::commands::automation::cn_nav::rect(x, y, w, h)
 }
 pub(super) fn canonical(text: &str) -> String {
-    crate::commands::automation::cn_nav::canonical_alnum(text)
+    crate::screen::ocr_text::canonical_alnum(text)
 }
 pub(super) fn inside(row: &OcrFragment, bounds: NormRect) -> bool {
     let x = row.region.x + row.region.w / 2.;

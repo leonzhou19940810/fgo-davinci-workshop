@@ -260,22 +260,76 @@ pub(crate) fn effective_recognition_settings(
     }
 }
 
+/// What a start page sends: the team, and what the player agreed to for this run.
+/// Everything else comes from the saved team.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RunRequest {
+    project_id: String,
+    #[serde(default)]
+    quartz_confirmed: bool,
+    /// Farm the route found just before, this many times.
+    #[serde(default)]
+    farm_runs: Option<u32>,
+}
+
+impl RunRequest {
+    fn project(&self, app: &crate::ProfileApp) -> Result<crate::models::Project, String> {
+        saved_project(app, &self.project_id)
+    }
+
+    /// The battle page, or farming from the quest guide.
+    fn battle(&self, project: &crate::models::Project, server: Server) -> RunConfig {
+        if let Some(runs) = self.farm_runs {
+            return RunConfig::for_farm(project, runs);
+        }
+        let mut config = RunConfig::for_player(project, self.quartz_confirmed);
+        config.inventory_enhance = server == Server::Cn
+            && project
+                .inventory_enhance
+                .as_ref()
+                .is_some_and(|settings| settings.enabled);
+        config
+    }
+
+    /// Rank-up quests and interludes run once per quest, whatever the team repeats.
+    fn quest_list(&self, project: &crate::models::Project) -> RunConfig {
+        let mut config = RunConfig::for_player(project, self.quartz_confirmed);
+        config.repeat_mission = false;
+        config.max_mission_runs = None;
+        config
+    }
+}
+
+pub(crate) fn saved_project(
+    app: &crate::ProfileApp,
+    project_id: &str,
+) -> Result<crate::models::Project, String> {
+    read_projects(app)?
+        .into_iter()
+        .find(|project| project.id == project_id)
+        .ok_or_else(|| "队伍已不存在，请重新选择队伍".into())
+}
+
 #[tauri::command]
 pub(crate) fn start_automation(
     app: crate::ProfileApp,
-    config: RunConfig,
+    request: RunRequest,
     route_token: Option<String>,
 ) -> Result<(), String> {
+    let server = *app.state::<Mutex<Server>>().lock_or_recover();
+    let config = request.battle(&request.project(&app)?, server);
     start_battle_with_completion(&app, BattleStart::Desktop(config), None, route_token).map(|_| ())
 }
 
 #[tauri::command]
 pub(crate) fn start_rank_up_quest_automation(
     app: crate::ProfileApp,
-    mut config: RunConfig,
+    request: RunRequest,
     workflow: RankUpQuestStartRequest,
     capture_state: crate::ProfileState<RankUpQuestCaptureState>,
 ) -> Result<(), String> {
+    let mut config = request.quest_list(&request.project(&app)?);
     let server = *app.state::<Mutex<Server>>().lock_or_recover();
     apply_rank_up_quest_workflow(&mut config, workflow, &capture_state, server)?;
     start_battle(&app, BattleStart::Desktop(config)).map(|_| ())
@@ -284,10 +338,11 @@ pub(crate) fn start_rank_up_quest_automation(
 #[tauri::command]
 pub(crate) fn start_interlude_automation(
     app: crate::ProfileApp,
-    mut config: RunConfig,
+    request: RunRequest,
     workflow: RankUpQuestStartRequest,
     capture_state: crate::ProfileState<super::interlude::InterludeCaptureState>,
 ) -> Result<(), String> {
+    let mut config = request.quest_list(&request.project(&app)?);
     let server = *app.state::<Mutex<Server>>().lock_or_recover();
     super::interlude::apply_interlude_workflow(&mut config, workflow, &capture_state, server)?;
     start_battle(&app, BattleStart::Desktop(config)).map(|_| ())
@@ -320,7 +375,7 @@ pub(crate) fn start_battle(app: &crate::ProfileApp, start: BattleStart) -> Resul
 }
 
 mod battle;
-pub(crate) use battle::start_battle_with_completion;
+pub(crate) use battle::{check_scheduled_commands, start_battle_with_completion};
 
 #[tauri::command]
 pub(crate) fn get_team_verification(
@@ -398,11 +453,11 @@ pub(crate) fn stop_automation_after_current(
 #[tauri::command]
 pub(crate) fn get_automation_status(
     handle_state: crate::ProfileState<Mutex<RunnerHandle>>,
-) -> RunnerState {
+) -> Result<RunnerState, String> {
     let handle = handle_state.lock_or_recover();
     let run = &handle.current;
     let state = run.state.lock_or_recover().clone();
-    state
+    Ok(state)
 }
 
 mod cn_active_workflows;
@@ -412,10 +467,11 @@ pub(crate) use cn_battle_maintenance::*;
 pub(crate) mod cn_bond_rotation;
 pub(crate) mod cn_chapter_clear;
 pub(crate) mod cn_storm_pod_shop;
+pub(crate) mod cn_terminal_hud;
 pub(crate) use cn_chapter_clear::*;
 pub(crate) mod cn_chapter;
 pub(crate) use cn_chapter::*;
-mod cn_ember_workflow;
+pub(crate) mod cn_ember_workflow;
 mod cn_feed;
 pub(crate) mod cn_servant_feed;
 pub(crate) use cn_servant_feed::*;

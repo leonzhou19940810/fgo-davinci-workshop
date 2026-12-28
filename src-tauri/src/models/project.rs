@@ -635,6 +635,32 @@ pub struct Project {
     pub ap_recovery_limits: ApRecoveryLimits,
 }
 
+/// How many craft essences a support may be searched by. The middle Grand seat
+/// holds the bond essence and takes one.
+pub(crate) const SUPPORT_CE_LIMIT: usize = 10;
+
+pub(crate) fn grand_support_ce_limit(index: usize) -> usize {
+    if index == 1 {
+        1
+    } else {
+        SUPPORT_CE_LIMIT
+    }
+}
+
+/// The saved list, then the single id older files have instead, without repeats.
+pub(crate) fn support_ce_list(saved: &[u32], legacy: Option<u32>, limit: usize) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for id in saved.iter().copied().chain(legacy) {
+        if ids.len() == limit {
+            break;
+        }
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 /// User-defined, one-level grouping for projects. Project execution data stays
 /// in `projects.json`; this catalog only owns organization and display order.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]

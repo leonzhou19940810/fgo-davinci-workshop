@@ -5,7 +5,7 @@ from pathlib import Path
 import cv2
 import pytest
 
-from mash_cv import cv
+from mash_cv import cv, runtime
 
 
 RESOURCES = Path(__file__).resolve().parents[3] / "src-tauri/resources/servers"
@@ -14,14 +14,14 @@ FRAMES = Path(__file__).with_name("test_data") / "tw"
 
 @pytest.fixture(autouse=True)
 def taiwan_templates(monkeypatch):
-    monkeypatch.setattr(cv, "templates", {})
-    monkeypatch.setattr(cv, "template_masks", {})
-    monkeypatch.setattr(cv, "static_template_keys", set())
-    monkeypatch.setattr(cv, "template_dirs", [])
-    monkeypatch.setattr(cv, "templates_dir", None)
-    monkeypatch.setattr(cv, "_template_source_paths", {})
-    monkeypatch.setattr(cv, "_icon_color_sig", {})
-    monkeypatch.setattr(cv, "config", {})
+    monkeypatch.setattr(runtime, "templates", {})
+    monkeypatch.setattr(runtime, "template_masks", {})
+    monkeypatch.setattr(runtime, "static_template_keys", set())
+    monkeypatch.setattr(runtime, "template_dirs", [])
+    monkeypatch.setattr(runtime, "templates_dir", None)
+    monkeypatch.setattr(runtime, "_template_source_paths", {})
+    monkeypatch.setattr(runtime, "_icon_color_sig", {})
+    monkeypatch.setattr(runtime, "config", {})
     cv._load_templates(str(RESOURCES / "shared/templates"), key_prefix="shared")
     cv._load_templates(str(RESOURCES / "tw/templates"), append=True)
     cv._load_config(str(RESOURCES / "shared/cv.json"))

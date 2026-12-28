@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 import pytest
 import mash_cv
+from mash_cv import runtime
 from mash_cv.cv import TemplateLoadError
 from .cv_test_support import (
     _ce_enhancement_fixture,
@@ -93,7 +94,7 @@ def test_read_craft_essence_main_reads_non_five_star_target():
 
 def test_read_craft_essence_main_reads_one_star_base(monkeypatch):
     monkeypatch.setattr(
-        mash_cv.cv,
+        runtime,
         "_ocr_region",
         lambda _img, _region, **_kwargs: {
             "fragments": [{"text": "等级1/10", "ocrConfidence": 0.99}],
@@ -112,7 +113,7 @@ def test_read_craft_essence_main_reads_one_star_base(monkeypatch):
 
 def test_read_craft_essence_main_recovers_split_repeated_level_ocr(monkeypatch):
     monkeypatch.setattr(
-        mash_cv.cv,
+        runtime,
         "_ocr_region",
         lambda _img, _region, **_kwargs: {
             "fragments": [
@@ -145,7 +146,7 @@ def test_read_craft_essence_main_retries_incomplete_ocr_with_upscale(
             "fullText": text,
         }
 
-    monkeypatch.setattr(mash_cv.cv, "_ocr_region", fake_ocr)
+    monkeypatch.setattr(runtime, "_ocr_region", fake_ocr)
 
     result = mash_cv._read_craft_essence_main_target(
         np.zeros((1080, 1920, 3), dtype=np.uint8)
@@ -169,7 +170,7 @@ def test_read_craft_essence_main_reports_cap_from_incomplete_upscaled_reads(
             "fullText": "120",
         }
 
-    monkeypatch.setattr(mash_cv.cv, "_ocr_region", fake_ocr)
+    monkeypatch.setattr(runtime, "_ocr_region", fake_ocr)
 
     result = mash_cv._read_craft_essence_main_target(
         np.zeros((1080, 1920, 3), dtype=np.uint8)
@@ -186,7 +187,7 @@ def test_read_craft_essence_main_reports_cap_from_split_ocr_tokens(
     monkeypatch,
 ):
     monkeypatch.setattr(
-        mash_cv.cv,
+        runtime,
         "_ocr_region",
         lambda _img, _region, **_kwargs: {
             "fragments": [
@@ -217,7 +218,7 @@ def test_read_craft_essence_main_rejects_ambiguous_cap_only_evidence(
             "fullText": text,
         }
 
-    monkeypatch.setattr(mash_cv.cv, "_ocr_region", fake_ocr)
+    monkeypatch.setattr(runtime, "_ocr_region", fake_ocr)
 
     result = mash_cv._read_craft_essence_main_target(
         np.zeros((1080, 1920, 3), dtype=np.uint8)
@@ -230,7 +231,7 @@ def test_read_craft_essence_main_rejects_ambiguous_cap_only_evidence(
 
 def test_read_craft_essence_main_rejects_unknown_cap(monkeypatch):
     monkeypatch.setattr(
-        mash_cv.cv,
+        runtime,
         "_ocr_region",
         lambda _img, _region, **_kwargs: {
             "fragments": [{"text": "等级1/99", "ocrConfidence": 0.99}],

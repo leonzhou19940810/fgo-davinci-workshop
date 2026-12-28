@@ -4,8 +4,8 @@
 
 | 流程 | 区服 | 文档 |
 | --- | --- | --- |
-| 战斗及幕间物语 | JP / CN | [战斗自动化](battle-automation.md) |
-| 从者强化 | JP | [从者强化](enhancement-automation.md) |
+| 战斗及幕间物语 | 战斗 JP / CN / TW，幕间 JP / CN | [战斗自动化](battle-automation.md) |
+| 从者强化 | JP；国服用首页「从者强化」，是另一套流程 | [从者强化](enhancement-automation.md) |
 | 礼装强化与丸子制作 | CN | [概念礼装强化](craft-essence-enhancement-automation.md) |
 | 友情点召唤 | CN | [友情点召唤](friend-point-summon-automation.md) |
 | 奖池抽取 | 取决于游戏按钮布局 | [奖池抽取](lottery-draw.md) |
@@ -35,7 +35,7 @@
 
 `Screen` 是 CV 识别到的基础页面，`variant` 是同页的不同视图，`element` 表示按钮或状态探针。流程状态还包括等待加载、动作提交等事实，与画面分类分开管理；图中的动作节点不一定对应 `Screen` 枚举。
 
-配置来自 `src-tauri/resources/servers/{shared,jp,cn}/cv.json`，模板规则见 [CV 资源](../../src-tauri/resources/README.md)。任务只探测本流程需要的画面；完整的 PNG 解码、随包文件清单和配置引用检查由用户执行“自检”。
+配置来自 `src-tauri/resources/servers/{shared,jp,cn,tw}/cv.json`，模板规则见 [CV 资源](../../src-tauri/resources/README.md)。任务只探测本流程需要的画面；完整的 PNG 解码、随包文件清单和配置引用检查由用户执行“自检”。
 
 - 模板分数不足：按未匹配处理，允许该流程规定的等待或恢复。
 - 模板缺失或损坏：立即进入 `Error`，停止识别与触摸，不走坐标兜底；失败的 sidecar 不再缓存。

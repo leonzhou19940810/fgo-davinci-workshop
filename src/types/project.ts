@@ -34,6 +34,13 @@ export interface ProjectSlot {
   ownedGrandCraftEssenceMlb?: boolean | null;
 }
 
+/** One change to the lineup. The backend moves the commands along and saves both. */
+export type FormationChange =
+  | { type: "move"; slotId: string; overSlotId: string }
+  | { type: "servant"; slotId: string; servantId: number; servantVariantKey: string | null }
+  | { type: "craftEssences"; slotId: string; craftEssenceIds: number[]; mlbRequired?: boolean }
+  | { type: "mlbRequired"; slotId: string; required: boolean };
+
 export type OwnedGrandSlotChange =
   | { type: "mode"; enabled: boolean }
   | { type: "bondCraftEssence" | "grandCraftEssence"; craftEssenceId: number | null };

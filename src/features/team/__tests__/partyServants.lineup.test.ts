@@ -140,7 +140,9 @@ describe("deriveScenePartyServants", () => {
               target: null,
               orderChange: {
                 front: "servant_1",
+                frontServantId: ALTRIA.id,
                 back: "servant_4",
+                backServantId: MASH.id,
               },
             },
           ],

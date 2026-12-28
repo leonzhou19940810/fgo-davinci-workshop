@@ -1089,10 +1089,60 @@ impl ChapterClearWorkflowStore {
     }
 }
 
-const CHAPTER_JOURNAL: &str = "chapter-clear-workflow.json";
+fn journal_path(root: &std::path::Path) -> PathBuf {
+    root.join("chapter-clear-workflow.json")
+}
 
 fn path(app: &crate::ProfileApp) -> PathBuf {
-    crate::paths::profile_data_dir(app).join(CHAPTER_JOURNAL)
+    journal_path(&crate::paths::profile_data_dir(app))
+}
+
+/// The battle that was entered last is recorded beside the journal.
+fn attempt_path(journal: &std::path::Path) -> PathBuf {
+    journal.with_file_name("chapter-clear-attempt.json")
+}
+
+/// What a diagnostic export says about the chapter. The journal is read as plain
+/// JSON, so one this version cannot load is still exported.
+pub(crate) fn diagnostic_snapshot(
+    root: &std::path::Path,
+    settings: &serde_json::Value,
+    read: impl Fn(&std::path::Path) -> serde_json::Value,
+) -> serde_json::Value {
+    use serde_json::{json, Value};
+    let chapter = read(&journal_path(root));
+    let snapshot = |saved: &Value| {
+        let wf = &saved["workflow"];
+        if wf.is_null() {
+            return Value::Null;
+        }
+        let current = wf["quests"]
+            .as_array()
+            .and_then(|quests| quests.iter().find(|q| q["questId"] == wf["currentQuestId"]))
+            .unwrap_or(&Value::Null);
+        let pod = saved["serial"]
+            .as_str()
+            .or_else(|| settings["selectedAdbSerial"].as_str())
+            .and_then(|serial| settings["stormPods"].get(serial))
+            .unwrap_or(&Value::Null);
+        json!({
+            "mode": wf["mode"].as_str().unwrap_or("free"),
+            "apPolicy": wf.get("apPolicy").cloned().unwrap_or_else(|| json!({"kind": "zeroOnly"})),
+            "waitingAp": wf["waitingAp"],
+            "chapterId": wf["chapterId"],
+            "currentQuestId": wf["currentQuestId"],
+            "currentQuestTitle": current["title"],
+            "catalogAp": current["catalogAp"],
+            "observedPhaseAp": saved["storyPhaseAp"],
+            "stormPodUnlock": pod["state"].as_str().unwrap_or("unknown"),
+            "stormPodSource": pod["source"],
+        })
+    };
+    json!({
+        "chapterDiagnostics": snapshot(&chapter),
+        "waitingStoryDiagnostics": snapshot(&chapter["waitingStory"]),
+        "chapterClear": chapter,
+    })
 }
 
 // Read only the active journal and its rotation receipt, without recovery or
@@ -1107,7 +1157,7 @@ pub(super) fn read_dock_history(
         bond_rotation: Option<ChapterRotationState>,
     }
     let saved =
-        read_json_or_default::<Option<Journal>>(&root.join(CHAPTER_JOURNAL), "章节首通流程")?;
+        read_json_or_default::<Option<Journal>>(&journal_path(root), "章节首通流程")?;
     Ok(saved
         .filter(|s| {
             !s.bond_rotation
@@ -1131,10 +1181,9 @@ pub(super) fn matches_pending_bond_route(
     ap: u32,
     title: &str,
 ) -> bool {
-    let Ok(Some(saved)) = read_json_or_default::<Option<Saved>>(
-        &root.join("chapter-clear-workflow.json"),
-        "章节首通流程",
-    ) else {
+    let Ok(Some(saved)) =
+        read_json_or_default::<Option<Saved>>(&journal_path(root), "章节首通流程")
+    else {
         return false;
     };
     saved.bond_rotation.is_none()
@@ -1174,6 +1223,36 @@ fn interrupted(saved: &mut Saved) -> bool {
 }
 fn load(app: &crate::ProfileApp, state: &mut Control) -> Result<(), String> {
     load_at(&path(app), state)
+}
+
+/// The app may have closed between a swap and saving it to the team. Settle that
+/// before the teams are shown: once the player can edit them, putting the old
+/// servant back would look like a swap that was never saved.
+pub(crate) fn settle_saved_swaps(app: &crate::ProfileApp) {
+    let store = app.state::<ChapterClearWorkflowStore>();
+    let mut state = store.0.lock_or_recover();
+    if let Err(error) = settle_at_start(app, &mut state) {
+        // The chapter page reports an unreadable workflow by itself.
+        eprintln!("[rotation] 启动时未能核对推图换人：{error}");
+    }
+}
+
+fn settle_at_start(app: &crate::ProfileApp, state: &mut Control) -> Result<(), String> {
+    // Another page may have read the workflow already. Only a running one
+    // settles its swaps itself.
+    if state.working {
+        return Ok(());
+    }
+    load(app, state)?;
+    if state
+        .current
+        .as_mut()
+        .and_then(|saved| saved.bond_rotation.as_mut())
+        .is_some_and(|rotation| rotation.settle(app))
+    {
+        write_json_atomic(&path(app), &state.current, "章节首通流程")?;
+    }
+    Ok(())
 }
 
 fn load_at(file: &std::path::Path, state: &mut Control) -> Result<(), String> {
@@ -1266,10 +1345,11 @@ fn predict_locked(
 pub(crate) async fn start_cn_chapter_clear_workflow(
     app: crate::ProfileApp,
     cache: tauri::State<'_, QuestGuideCache>,
-    config: RunConfig,
+    project_id: String,
     chapter_id: u32,
     allow_natural_ap: Option<bool>,
 ) -> Result<ChapterClearWorkflow, String> {
+    let config = RunConfig::from_project(&saved_project(&app, &project_id)?);
     begin_chapter_clear(app, cache, config, chapter_id, allow_natural_ap, None).await
 }
 
@@ -1326,11 +1406,12 @@ pub(crate) async fn begin_chapter_clear(
 pub(crate) async fn start_cn_chapter_clear_queue_workflow(
     app: crate::ProfileApp,
     cache: tauri::State<'_, QuestGuideCache>,
-    config: RunConfig,
+    project_id: String,
     chapter_ids: Vec<u32>,
     ignore_ledger: Option<bool>,
     allow_natural_ap: Option<bool>,
 ) -> Result<ChapterClearWorkflow, String> {
+    let config = RunConfig::from_project(&saved_project(&app, &project_id)?);
     begin_chapter_clear_queue(
         app,
         cache,
@@ -1460,11 +1541,12 @@ pub(crate) fn retry_skipped_cn_chapter_clear_workflow(
 #[tauri::command]
 pub(crate) async fn start_cn_story_list_workflow(
     app: crate::ProfileApp,
-    config: RunConfig,
+    project_id: String,
     chapter_id: Option<u32>,
     chapter_name: Option<String>,
     pause_on_special_quests: Option<bool>,
 ) -> Result<ChapterClearWorkflow, String> {
+    let config = RunConfig::from_project(&saved_project(&app, &project_id)?);
     begin_story_list(
         app,
         config,
@@ -1543,11 +1625,12 @@ pub(crate) async fn begin_story_list(
 pub(crate) async fn start_cn_story_chapter_workflow(
     app: crate::ProfileApp,
     cache: tauri::State<'_, QuestGuideCache>,
-    config: RunConfig,
+    project_id: String,
     chapter_id: u32,
     start_from_quest_id: Option<u32>,
     quest_team_overrides: Option<BTreeMap<u32, String>>,
 ) -> Result<ChapterClearWorkflow, String> {
+    let config = RunConfig::from_project(&saved_project(&app, &project_id)?);
     begin_story_chapter(
         app,
         cache,
@@ -1629,11 +1712,16 @@ fn validate_story_teams(
     Ok(team_names)
 }
 
+/// How the main story is pushed when nobody chose. The scheduled task starts from
+/// the same two.
+pub(crate) const STORY_PUSH_UNIVERSAL_AUTO: bool = false;
+pub(crate) const STORY_PUSH_PAUSES_ON_SPECIAL: bool = true;
+
 #[tauri::command]
 pub(crate) async fn start_cn_main_story_push_workflow(
     app: crate::ProfileApp,
     cache: tauri::State<'_, QuestGuideCache>,
-    mut config: RunConfig,
+    project_id: String,
     chapter_id: u32,
     start_from_quest_id: Option<u32>,
     quest_team_overrides: Option<BTreeMap<u32, String>>,
@@ -1641,9 +1729,9 @@ pub(crate) async fn start_cn_main_story_push_workflow(
     story_universal_auto: Option<bool>,
     allow_apple_recovery: Option<bool>,
 ) -> Result<ChapterClearWorkflow, String> {
+    let mut config = RunConfig::from_project(&saved_project(&app, &project_id)?);
     config.story_push_allow_apple_recovery = allow_apple_recovery.unwrap_or(false);
-    config.story_universal_auto = story_universal_auto
-        .unwrap_or_else(|| crate::scheduler::model::TaskConfig::story_push().story_universal_auto);
+    config.story_universal_auto = story_universal_auto.unwrap_or(STORY_PUSH_UNIVERSAL_AUTO);
     start_story_push(
         app,
         cache,
@@ -1750,8 +1838,7 @@ impl Saved {
         self.story_ap_balance = budget.map(|(ap, _)| ap);
         self.workflow.message = "正在核对主线进度与自然体消耗".into();
         self.pause_on_special_quests = pause_special
-            .or(crate::scheduler::model::TaskConfig::story_push().pause_on_special_quests)
-            .unwrap_or_default();
+            .unwrap_or(STORY_PUSH_PAUSES_ON_SPECIAL);
     }
 }
 
@@ -1864,7 +1951,7 @@ fn resume_manual(
     let hud = if needs_read {
         // Keep the synchronous startup caller and run IPC on the async command pool.
         tokio::task::block_in_place(|| {
-            tauri::async_runtime::block_on(crate::scheduler::read_live_terminal_hud(
+            tauri::async_runtime::block_on(super::cn_terminal_hud::read_live_terminal_hud(
                 app.clone(),
                 None,
             ))
@@ -2226,8 +2313,7 @@ fn discard_saved(
     {
         return Err("章节清理已完成".into());
     }
-    let attempt = file.with_file_name("chapter-clear-attempt.json");
-    if let Err(e) = std::fs::remove_file(attempt) {
+    if let Err(e) = std::fs::remove_file(attempt_path(file)) {
         if e.kind() != std::io::ErrorKind::NotFound {
             return Err(format!("清除章节临时记录失败：{e}"));
         }

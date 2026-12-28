@@ -140,10 +140,13 @@ fn pending_quest_for_device(prior: Option<&Receipt>, serial: Option<&str>) -> Op
         .map(|r| r.quest_id)
 }
 
+fn receipt_path(app: &crate::ProfileApp) -> std::path::PathBuf {
+    crate::paths::profile_data_dir(app).join("workflows/activity-entry.json")
+}
+
 pub(crate) fn pending_scheduled_quest(app: &crate::ProfileApp) -> Result<Option<u32>, String> {
     use crate::sync_util::MutexExt;
-    let path = crate::paths::profile_data_dir(app).join("workflows/activity-entry.json");
-    let prior: Option<Receipt> = read_json_or_default(&path, "活动入场回执")?;
+    let prior: Option<Receipt> = read_json_or_default(&receipt_path(app), "活动入场回执")?;
     let settings = app.state::<std::sync::Mutex<crate::commands::settings::AdbDeviceSettings>>();
     let settings = settings.lock_or_recover();
     Ok(pending_quest_for_device(

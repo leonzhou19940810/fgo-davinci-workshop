@@ -31,6 +31,7 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "create_project":
     case "duplicate_project":
     case "update_project":
+    case "change_formation":
     case "update_owned_grand_slot":
     case "list_team_autofill_sources":
     case "get_project_recognition_settings":

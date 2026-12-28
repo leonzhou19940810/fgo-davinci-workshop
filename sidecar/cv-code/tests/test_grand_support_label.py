@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 import mash_cv
-from mash_cv import cv
+from mash_cv import cv, runtime
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -19,12 +19,12 @@ SIZES = [(2560, 1440), (1920, 1080), (1280, 720)]
 @pytest.fixture(autouse=True)
 def grand_label_templates(monkeypatch):
     for name in ("templates", "template_masks", "_template_source_paths", "_icon_color_sig"):
-        monkeypatch.setattr(cv, name, {})
-    monkeypatch.setattr(mash_cv, "templates", cv.templates)
-    monkeypatch.setattr(mash_cv, "template_masks", cv.template_masks)
-    monkeypatch.setattr(cv, "static_template_keys", set())
-    monkeypatch.setattr(cv, "template_dirs", [])
-    monkeypatch.setattr(cv, "templates_dir", None)
+        monkeypatch.setattr(runtime, name, {})
+    assert mash_cv.templates is runtime.templates
+    assert mash_cv.template_masks is runtime.template_masks
+    monkeypatch.setattr(runtime, "static_template_keys", set())
+    monkeypatch.setattr(runtime, "template_dirs", [])
+    monkeypatch.setattr(runtime, "templates_dir", None)
     cv._load_templates(str(SERVERS / "shared/templates"), key_prefix="shared")
     cv._load_templates(str(SERVERS / "cn/templates"), append=True)
 
@@ -85,7 +85,7 @@ def test_icon_outside_the_projected_row_position_is_not_grand():
     image = capture("grand_support_bond.png", (2560, 1440))
     anchors = cv._support_find_confirm_button_anchors(image)
     erase_row_icons(image, anchors)
-    icon = cv.templates[cv.SUPPORT_GRAND_BADGE_TEMPLATE]
+    icon = runtime.templates[cv.SUPPORT_GRAND_BADGE_TEMPLATE]
     # Identical icon elsewhere in the same row must not validate the layout.
     image[603:653, 1000:1043] = icon[:, :, None]
     scores = cv._support_grand_badge_scores_per_anchor(image, anchors)

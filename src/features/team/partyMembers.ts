@@ -122,34 +122,6 @@ function resolveActionSlot(
   return index == null ? fallbackValue ?? null : `servant_${index + 1}`;
 }
 
-export function slotStringForMemberRef(
-  previousMembers: PartyMember[],
-  nextMembers: PartyMember[],
-  fallbackValue: string | null | undefined,
-  memberId: string | null | undefined,
-  servantId: number | null | undefined,
-  isSupport: boolean | null | undefined,
-  maxIndex: number
-): { value: string | null; memberId: string | null; servantId: number | null; isSupport: boolean } {
-  const fallbackRef = memberRefAt(previousMembers, fallbackValue);
-  const resolvedMemberId = memberId ?? fallbackRef.memberId;
-  const resolvedServantId = servantId ?? fallbackRef.servantId;
-  const resolvedIsSupport = isSupport ?? fallbackRef.isSupport;
-  const index = resolveMemberRefIndex(
-    nextMembers,
-    fallbackValue,
-    resolvedMemberId,
-    resolvedServantId,
-    resolvedIsSupport
-  );
-  return {
-    value: index != null && index < maxIndex ? `servant_${index + 1}` : fallbackValue ?? null,
-    memberId: resolvedMemberId,
-    servantId: resolvedServantId,
-    isSupport: resolvedIsSupport,
-  };
-}
-
 export function resolvePreparationAction(action: PreparationAction, members: PartyMember[]): PreparationAction {
   if (action.type === "servant") {
     return {

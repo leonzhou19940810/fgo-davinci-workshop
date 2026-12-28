@@ -50,6 +50,12 @@ export function checkImplementation(root) {
   }
   scanProjectWriters("src");
   requireCheck(writers === 1, "Expected exactly one queue-owned update_project IPC boundary.");
+  const ceLimits = [
+    rust("models/project").match(/SUPPORT_CE_LIMIT: usize = (\d+)/)?.[1],
+    read("src/features/team/supportCraftEssenceLimit.ts").match(/SUPPORT_CE_LIMIT = (\d+)/)?.[1],
+  ];
+  requireCheck(ceLimits[0] != null && ceLimits[0] === ceLimits[1],
+    "The craft essence pickers must allow exactly what the backend keeps.");
   const nav = rust("commands/automation/cn_nav");
   const memory = nav.split("fn observe_with_recovery<T>")[1]?.split("fn observe_core")[0] ?? "";
   requireCheck(!/\.screen_size\s*\(|"wm"\s*,\s*"size"/.test(nav) &&
@@ -67,7 +73,7 @@ export function checkImplementation(root) {
   const batch = read("sidecar/cv-code/mash_cv/cn_activity.py").split("def _verify_cost_batch")[1]?.split("def complete_cost_rows")[0] ?? "";
   requireCheck(/len\(nearby\) != 1[\s\S]+recognize\(crops\)[\s\S]+len\(readings\) != len\(crops\)[\s\S]+actual != expected[\s\S]+score >= \.88/.test(batch),
     "Batch recognition must only accept unambiguous, complete, agreeing cost crops.");
-  const chapter = rust("commands/automation/cn_chapter/runtime").split("fn enter_probed_card")[1]?.split("fn same_zero_ap_card")[0] ?? "";
+  const chapter = rust("commands/automation/cn_chapter/free_card").split("fn enter_probed_card")[1]?.split("fn same_zero_ap_card")[0] ?? "";
   requireCheck(!chapter.includes("fs::read(frame)") &&
     /observe_with_recovery[\s\S]+abort_if_dangerous_resource_screen[\s\S]+validate_free_entry\(&live\)[\s\S]+same_zero_ap_card[\s\S]+enter_card\(/.test(chapter),
     "Recheck live zero AP, resource prompts and card identity before entering the chapter.");
@@ -218,7 +224,7 @@ export function checkImplementation(root) {
     ["pidof zygote", "pidof zygote64", "pidof com.reqable.android", "pidof {package}", "/proc/$pid/root$trust_dir"].every(s => certificate.includes(s)) &&
     certificate.split('check_dir "$trust_dir"').length === 2,
     "B07: Android 14+ must check target process APEX namespaces without requiring the shell overlay.");
-  requireCheck(/\.\.\.turn\.advancedCardStrategy,\s*customRules:/.test(read("src/features/team/partyCommandRelocation.ts")),
+  requireCheck(rust("commands/projects/member_relocation_tests").includes('"avoidAdjacentSameServant": true'),
     "B08: party relocation must preserve per-turn card preferences.");
   const assets = rust("commands/assets");
   requireCheck(/IMAGE_DIRS: .* = \["servants", "ces", "mystic-codes", "icons"\]/.test(assets) &&
@@ -288,7 +294,8 @@ export function checkImplementation(root) {
     /ticket\.origin == BondTicketOrigin::Ordinary[\s\S]*return Ok\(false\);[\s\S]*ticket\.legacy_chapter_suspect = true/.test(bondCapture) &&
     read("src/features/workflows/WorkflowDock.tsx").includes("&& !bondIsLegacySuspect"),
     "Bond ticket provenance must use managed state, clear suspects only after write success, and separate Ordinary from LegacyUnknown.");
-  const freeRuntime = rust("commands/automation/cn_chapter/runtime");
+  const chapterRuntime = rust("commands/automation/cn_chapter/runtime");
+  const freeRuntime = rust("commands/automation/cn_chapter/free_card");
   requireCheck(/guard\.record_danger\(abort_if_dangerous_resource_screen\(/.test(freeRuntime) &&
     /if progress\.reward_conflict\s*\{\s*guard\.record_reward_conflict\(\)\?;/.test(freeRuntime) &&
     read("sidecar/cv-code/mash_cv/cn_free_quest.py").includes('"rewardConflict": False'),
@@ -304,7 +311,7 @@ export function checkImplementation(root) {
   const chapterTests = rust("commands/automation/cn_chapter/tests");
   requireCheck(/let has_top_left_control =[\s\S]*if has_top_left_control[\s\S]*RouteAction::Arrived[\s\S]*self\.unsettled_ui_frames < 8/.test(chapterRouting) &&
     /self\.button_waits \+= 1;\s*if self\.button_waits < 6 \{\s*return Ok\(ListingAction::Wait\);/.test(chapterRouting) &&
-    /RouteAction::Wait => \{\s*need_fresh = true;\s*\}/.test(freeRuntime) &&
+    /RouteAction::Wait => \{\s*need_fresh = true;\s*\}/.test(chapterRuntime) &&
     chapterTests.includes("fn chapter_entry_waits_for_top_left_control_slide_in_before_arriving_or_failing"),
     "Chapter entry routing must wait for top-left control slide-in, require a fresh frame after RouteAction::Wait, and keep ListingRoute bounded.");
   requireCheck(/resolve_free_card_title\(&mut scratch, title\)/.test(chapterRouting) &&

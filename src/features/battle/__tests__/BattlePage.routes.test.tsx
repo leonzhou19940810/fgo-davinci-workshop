@@ -83,7 +83,7 @@ describe("explicit quest route binding", () => {
     renderBattlePage({ ...PROJECT, advancedMode, grandServants: [{ slotIndex: 0, npCard: "auto", priority: "damage" }], repeatMode: "count", repeatCount: 2 }, undefined, null, "CN");
     expect(await screen.findByText("本次关卡：剑之戴冠战")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "开始「剑之戴冠战」" }));
-    expect(invoke).toHaveBeenCalledWith("start_automation", { routeToken: route.token, config: expect.objectContaining({ projectId: PROJECT.id, maxMissionRuns: 2, grandServants: [{ slotIndex: 0, npCard: "auto", priority: "damage" }] }) });
+    expect(invoke).toHaveBeenCalledWith("start_automation", { routeToken: route.token, request: { projectId: PROJECT.id, quartzConfirmed: false } });
   });
 
   it("can start a manually chosen quest without inheriting the previous route", async () => {
@@ -92,7 +92,7 @@ describe("explicit quest route binding", () => {
     renderBattlePage(PROJECT, undefined, null, "CN");
     await user.click(await screen.findByRole("button", { name: "不关联此关卡" }));
     await user.click(screen.getByRole("button", { name: "开始任务" }));
-    expect(invoke).toHaveBeenCalledWith("start_automation", { config: expect.any(Object) });
+    expect(invoke).toHaveBeenCalledWith("start_automation", { request: { projectId: PROJECT.id, quartzConfirmed: false } });
     const args = vi.mocked(invoke).mock.calls.find(([cmd]) => cmd === "start_automation")?.[1];
     expect(args).not.toHaveProperty("routeToken");
   });
@@ -127,7 +127,7 @@ describe("explicit quest route binding", () => {
     renderBattlePage(PROJECT, undefined, null, "CN");
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("get_pending_bond_route"));
     await user.click(screen.getByRole("button", { name: "开始任务" }));
-    expect(invoke).toHaveBeenCalledWith("start_automation", { config: expect.any(Object) });
+    expect(invoke).toHaveBeenCalledWith("start_automation", { request: { projectId: PROJECT.id, quartzConfirmed: false } });
   });
 
   it("does not silently retry with a different token when the selected route changed", async () => {
@@ -182,7 +182,7 @@ describe("saved activity start", () => {
     await act(async () => { fireEvent.click(start); fireEvent.click(start); });
     const calls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "start_automation");
     expect(calls).toHaveLength(1);
-    expect(calls[0][1]).toEqual({ config: expect.objectContaining({ activityQuest: target, projectId: PROJECT.id }) });
+    expect(calls[0][1]).toEqual({ request: { projectId: PROJECT.id, quartzConfirmed: false } });
   });
 
   it("blocks old target while new selection is saving, and remains blocked after failure until retry", async () => {
@@ -202,7 +202,7 @@ describe("saved activity start", () => {
     await user.click(screen.getByRole("button", { name: "重试保存" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "开始任务" })).toBeEnabled());
     await user.click(screen.getByRole("button", { name: "开始任务" }));
-    expect(invoke).toHaveBeenCalledWith("start_automation", { config: expect.objectContaining({ activityQuest: { questId: 9002, ap: 40, stormPods: 1 } }) });
+    expect(invoke).toHaveBeenCalledWith("start_automation", { request: { projectId: PROJECT.id, quartzConfirmed: false } });
   });
 
   it("switches actual BattlePage projects without retaining a duplicate selection panel", async () => {
@@ -228,7 +228,7 @@ describe("saved activity start", () => {
     const start = await screen.findByRole("button", { name: "开始「此前关卡」" });
     await waitFor(() => expect(start).toBeEnabled());
     await userEvent.click(start);
-    expect(invoke).toHaveBeenCalledWith("start_automation", { routeToken: oldRoute.token, config: expect.objectContaining({ activityQuest: null }) });
+    expect(invoke).toHaveBeenCalledWith("start_automation", { routeToken: oldRoute.token, request: { projectId: PROJECT.id, quartzConfirmed: false } });
   });
 
   it("does not fall back to an older route when activity startup fails", async () => {

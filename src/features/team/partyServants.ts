@@ -17,12 +17,6 @@ export { resolveMemberRefIndex } from "./partyMembers";
 
 export { resolvePreparationAction } from "./partyMembers";
 
-export { relocatePreparationActionMembers } from "./partyCommandRelocation";
-
-export { relocateAdvancedBattleSceneMembers } from "./partyCommandRelocation";
-
-export { relocateBattleSceneMembers } from "./partyCommandRelocation";
-
 export { deriveMembersAfterPreparationActions } from "./partyLineupSimulation";
 
 export { deriveMembersAfterAttackCards } from "./partyLineupSimulation";

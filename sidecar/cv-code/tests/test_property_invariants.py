@@ -17,9 +17,9 @@ from hypothesis import given, settings, strategies as st
 
 from mash_cv.cache_utils import BoundedLruCache
 from mash_cv.cn_activity import _canonical as activity_canonical
+from mash_cv.cn_quest_cost import _parse_ap
 from mash_cv.cn_story_quest import (
     _detect_free_quest,
-    _parse_ap,
     find_cn_map_spot_badges,
 )
 from mash_cv.storm_stock import _parse_agreed_ratio

@@ -17,6 +17,7 @@ import numpy as np
 from PIL import Image
 import pytest
 
+from mash_cv import runtime
 from mash_cv import cn_activity, cn_free_quest, cn_story_quest, cv
 from mash_cv.host.io import read_image
 
@@ -76,20 +77,20 @@ def _extract_row_quantity(result: dict, label: str, *, min_conf: float = 0.88) -
 
 @pytest.fixture(scope="module")
 def real_cn_cv_env():
-    prior_server = cv._current_server
-    prior_ocr = cv._ocr_engine
-    prior_templates = dict(cv.templates)
-    prior_masks = dict(cv.template_masks)
-    prior_static_keys = set(cv.static_template_keys)
-    prior_template_dirs = list(cv.template_dirs)
-    prior_templates_dir = cv.templates_dir
-    prior_source_paths = dict(cv._template_source_paths)
-    prior_icon_sigs = dict(cv._icon_color_sig)
-    prior_config = cv.config
+    prior_server = runtime._current_server
+    prior_ocr = runtime._ocr_engine
+    prior_templates = dict(runtime.templates)
+    prior_masks = dict(runtime.template_masks)
+    prior_static_keys = set(runtime.static_template_keys)
+    prior_template_dirs = list(runtime.template_dirs)
+    prior_templates_dir = runtime.templates_dir
+    prior_source_paths = dict(runtime._template_source_paths)
+    prior_icon_sigs = dict(runtime._icon_color_sig)
+    prior_config = runtime.config
 
     try:
         # Isolate OCR instance created by this module without tearing down a pre-existing one.
-        cv._ocr_engine = None
+        runtime._ocr_engine = None
         cv._set_server("CN")
         cv._load_templates(str(REPO_ROOT / "src-tauri/resources/servers/shared/templates"))
         cv._load_templates(str(REPO_ROOT / "src-tauri/resources/servers/cn/templates"), append=True)
@@ -98,21 +99,21 @@ def real_cn_cv_env():
         yield
     finally:
         cv._release_ocr("real-feedback-regression-complete")
-        cv._ocr_engine = prior_ocr
-        cv._current_server = prior_server
-        cv.templates.clear()
-        cv.templates.update(prior_templates)
-        cv.template_masks.clear()
-        cv.template_masks.update(prior_masks)
-        cv.static_template_keys.clear()
-        cv.static_template_keys.update(prior_static_keys)
-        cv.template_dirs[:] = prior_template_dirs
-        cv.templates_dir = prior_templates_dir
-        cv._template_source_paths.clear()
-        cv._template_source_paths.update(prior_source_paths)
-        cv._icon_color_sig.clear()
-        cv._icon_color_sig.update(prior_icon_sigs)
-        cv.config = prior_config
+        runtime._ocr_engine = prior_ocr
+        runtime._current_server = prior_server
+        runtime.templates.clear()
+        runtime.templates.update(prior_templates)
+        runtime.template_masks.clear()
+        runtime.template_masks.update(prior_masks)
+        runtime.static_template_keys.clear()
+        runtime.static_template_keys.update(prior_static_keys)
+        runtime.template_dirs[:] = prior_template_dirs
+        runtime.templates_dir = prior_templates_dir
+        runtime._template_source_paths.clear()
+        runtime._template_source_paths.update(prior_source_paths)
+        runtime._icon_color_sig.clear()
+        runtime._icon_color_sig.update(prior_icon_sigs)
+        runtime.config = prior_config
 
 
 def _real_ocr(img: np.ndarray, region: dict, **kwargs) -> dict:
@@ -393,7 +394,7 @@ def test_ocr_region_min_score_zero_retains_low_confidence_danger_fragments(monke
             ]
             return ([r for r in rows if r[2] >= threshold], None)
 
-    monkeypatch.setattr(cv, "_get_ocr", lambda: _StubRapidOcr())
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: _StubRapidOcr())
     frame_path = tmp_path / "modal.png"
     frame = np.zeros((300, 400, 3), dtype=np.uint8)
     frame[10:40, 10:100] = 255

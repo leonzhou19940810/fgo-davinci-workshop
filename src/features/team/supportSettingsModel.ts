@@ -8,6 +8,7 @@ import type {
   SupportGrandCraftEssenceMlbRequired,
   SupportSkillLevelMins,
 } from "../../types/project";
+import { grandSupportCeLimit } from "./supportCraftEssenceLimit";
 
 export const EMPTY_SUPPORT_SKILL_LEVELS: SupportSkillLevelMins = [null, null, null];
 export const EMPTY_SUPPORT_APPEND_SKILL_LEVELS: SupportAppendSkillLevelMins = [
@@ -50,7 +51,7 @@ export function normalizeSupportGrandCraftEssenceIdLists(
       : legacyIds?.[index] != null
         ? [legacyIds[index]]
         : [];
-    const unique = Array.from(new Set(raw)).slice(0, index === 1 ? 1 : 10);
+    const unique = Array.from(new Set(raw)).slice(0, grandSupportCeLimit(index));
     return unique;
   }) as SupportGrandCraftEssenceIdLists;
 }

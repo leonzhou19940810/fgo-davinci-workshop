@@ -627,6 +627,9 @@ impl Runner {
                         return Ok(());
                     }
                     self.battle.executed_turn_key = Some(turn_key);
+                    if let Some(turn) = self.battle.known_turn() {
+                        self.battle.fought.begin(turn);
+                    }
                     self.battle.scene_config_used = true;
                 } else {
                     self.emit("Battle", "Turn 未变更，直接攻击");
@@ -1060,6 +1063,42 @@ mod skill_recovery_tests {
         assert!(near(taps[4], ATTACK_BUTTON));
         for (tap, pick) in taps[5..].iter().zip(picks) {
             assert!(matches!(pick, Pick::Card { point, .. } if near(*tap, point)));
+        }
+    }
+
+    /// The game refuses the noble phantasm in seat 1 and takes the one in seat 2.
+    #[test]
+    fn only_noble_phantasms_the_game_took_are_remembered() {
+        use serde_json::json;
+
+        for wave in [Some(1), None] {
+            let (mut r, _taps) = runner(false, vec![]);
+            let mut refused = [true, false].into_iter();
+            r.io = io::RunnerIo::Scripted(Box::new(SidecarClient::scripted(move |req| {
+                match req["cmd"].as_str().unwrap() {
+                    "ocr_region" => Ok(json!({"fragments": []})),
+                    "detect" => Ok(json!({"screen": "Attack"})),
+                    _ => Ok(json!({"ok": true, "found": refused.next().unwrap(), "x": 0.5, "y": 0.5,
+                        "score": 1.0, "region": {"x": 0.4, "y": 0.4, "w": 0.2, "h": 0.2}})),
+                }
+            })));
+            r.touch.observe(Screen::Attack);
+            r.transition_battle_flow(BattleFlowEvent::AttackScreenDetected);
+            let np = |slot| Pick::Np {
+                slot,
+                point: Point::new(0.3 + f64::from(slot) * 0.2, 0.3),
+                from_priority: "np".into(),
+            };
+            let cards: Vec<CommandCardMatch> = serde_json::from_value(json!([0, 1].map(|slot| json!({
+                "slot": slot, "suit": "a", "x": 0.2, "y": 0.7, "isStunned": false,
+                "cardRegion": {"x": 0.1, "y": 0.6, "w": 0.1, "h": 0.2},
+                "faceRegion": {"x": 0.1, "y": 0.6, "w": 0.1, "h": 0.1}
+            }))))
+            .unwrap();
+            r.battle.last_screen_scene = wave;
+            r.tap_picks("Attack", &[np(0), np(1)], &cards, &[None; 3]).unwrap();
+            // Taken over on the card screen, the wave is not known yet.
+            assert_eq!(r.battle.fought.pressed((0, 0)), wave.map(|_| [1].as_slice()));
         }
     }
 

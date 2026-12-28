@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 import pytest
 import mash_cv
+from mash_cv import runtime
 from mash_cv.cv import TemplateLoadError
 
 
@@ -25,26 +26,26 @@ def _clear_state():
     mash_cv._icon_color_sig.clear()
     from mash_cv import cv as _cv_module
     _cv_module._release_ocr()
-    _cv_module._current_server = "JP"
+    runtime._current_server = "JP"
     _cv_module._ce_template_cache.clear()
-    _cv_module._servant_catalog_cache = None
-    _cv_module.static_template_keys.clear()
-    _cv_module.template_dirs.clear()
-    _cv_module._template_source_paths.clear()
-    _cv_module.templates_dir = None
+    runtime._servant_catalog_cache = None
+    runtime.static_template_keys.clear()
+    runtime.template_dirs.clear()
+    runtime._template_source_paths.clear()
+    runtime.templates_dir = None
     yield
     mash_cv.templates.clear()
     mash_cv._set_config({"screens": {}})
     mash_cv._face_cache.clear()
     mash_cv._icon_color_sig.clear()
     _cv_module._ce_template_cache.clear()
-    _cv_module._servant_catalog_cache = None
-    _cv_module.static_template_keys.clear()
-    _cv_module.template_dirs.clear()
-    _cv_module._template_source_paths.clear()
-    _cv_module.templates_dir = None
+    runtime._servant_catalog_cache = None
+    runtime.static_template_keys.clear()
+    runtime.template_dirs.clear()
+    runtime._template_source_paths.clear()
+    runtime.templates_dir = None
     _cv_module._release_ocr()
-    _cv_module._current_server = "JP"
+    runtime._current_server = "JP"
 
 
 def _make_bgr_image(width: int, height: int, bgr=(0, 0, 0)) -> np.ndarray:
@@ -73,8 +74,7 @@ def _load_rank_up_quest_assets():
         template = cv2.imread(str(template_dir / filename), cv2.IMREAD_GRAYSCALE)
         assert template is not None
         mash_cv.templates[key] = template
-        from mash_cv import cv as cv_module
-        cv_module.static_template_keys.add(key)
+        runtime.static_template_keys.add(key)
 
 
 def _rank_up_quest_fixture(filename: str) -> np.ndarray:

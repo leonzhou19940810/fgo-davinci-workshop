@@ -1,6 +1,7 @@
 //! Persisted project compatibility and invariant normalization.
 
 use super::*;
+use crate::models::{grand_support_ce_limit, support_ce_list, SUPPORT_CE_LIMIT};
 use crate::runner::grand_strategy;
 
 pub(crate) fn normalize_project(mut project: Project) -> Project {
@@ -23,20 +24,11 @@ pub(crate) fn normalize_project(mut project: Project) -> Project {
         if slot.kind != "servant" || slot.servant_id.is_none() {
             slot.clear_owned_grand();
         }
-        let mut ids = Vec::new();
-        for id in slot
-            .craft_essence_ids
-            .iter()
-            .copied()
-            .chain(slot.craft_essence_id)
-        {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-            if ids.len() == 10 {
-                break;
-            }
-        }
+        let mut ids = support_ce_list(
+            &slot.craft_essence_ids,
+            slot.craft_essence_id,
+            SUPPORT_CE_LIMIT,
+        );
         if slot.kind != "support" || !slot.craft_essence_multi_select {
             ids.truncate(1);
             slot.craft_essence_multi_select = false;
@@ -45,22 +37,11 @@ pub(crate) fn normalize_project(mut project: Project) -> Project {
         slot.craft_essence_ids = ids;
     }
     for index in 0..3 {
-        let mut ids = Vec::new();
-        for id in project.support_grand_craft_essence_id_lists[index]
-            .iter()
-            .copied()
-            .chain(project.support_grand_craft_essence_ids[index])
-        {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-            if ids.len() == if index == 1 { 1 } else { 10 } {
-                break;
-            }
-        }
-        if index == 1 {
-            ids.truncate(1);
-        }
+        let ids = support_ce_list(
+            &project.support_grand_craft_essence_id_lists[index],
+            project.support_grand_craft_essence_ids[index],
+            grand_support_ce_limit(index),
+        );
         project.support_grand_craft_essence_ids[index] = ids.first().copied();
         project.support_grand_craft_essence_id_lists[index] = ids;
     }

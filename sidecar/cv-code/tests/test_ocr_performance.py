@@ -5,7 +5,7 @@ import threading
 import numpy as np
 import pytest
 
-from mash_cv import cv, ocr_client
+from mash_cv import cv, ocr_client, runtime
 from mash_cv.ocr_client import OcrWorkerClient
 
 
@@ -29,7 +29,7 @@ def test_dialog_cache_is_one_live_frame_and_one_input_epoch(monkeypatch):
             reads.append(text_score)
             return [], 0.2
 
-    monkeypatch.setattr(cv, "_get_ocr", Engine)
+    monkeypatch.setattr(runtime, "_get_ocr", Engine)
     cmd = dict(compactDialog=True, inputEpoch=0, region=dict(x=.12, y=.1, w=.76, h=.8))
     read = lambda **kw: cv._dispatch_command("ocr_region", {**cmd, **kw})
     assert not read().get("ocrCacheHit")
@@ -143,7 +143,7 @@ def test_real_compact_and_full_reads_keep_dialog_identity_and_limits(monkeypatch
             return engine.detect(crop, text_score=text_score), 0
 
     monkeypatch.setattr(detector, "session", capture)
-    monkeypatch.setattr(cv, "_get_ocr", Reader)
+    monkeypatch.setattr(runtime, "_get_ocr", Reader)
     data = Path(__file__).with_name("test_data")
     for kind in ("gold", "silver", "bronze", "copper", "saint_quartz", "enabled_row"):
         name = kind if kind == "enabled_row" else kind + "_dialog"
@@ -169,7 +169,7 @@ def test_hud_detector_limit_requires_explicit_narrow_non_safety_read(monkeypatch
         opts.append(kw)
         return {"fragments": [], "fullText": ""}
 
-    monkeypatch.setattr(cv, "_ocr_region", read)
+    monkeypatch.setattr(runtime, "_ocr_region", read)
     region = dict(x=0, y=0, w=0.8, h=0.16)
     hud = dict(type="max", side=1088)
     request = {"region": region, "detLimit": hud, "imagePath": "hud.png"}

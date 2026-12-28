@@ -124,10 +124,7 @@ impl Runner {
     }
 
     pub(super) fn may_repeat_after(&self, completed: u32) -> bool {
-        crate::commands::automation::cn_battle_maintenance::remaining_missions(
-            &self.config,
-            completed,
-        ) != Some(0)
+        self.config.remaining_missions(completed) != Some(0)
             && !self.should_stop_after_current()
             && !self.is_cancelled()
     }

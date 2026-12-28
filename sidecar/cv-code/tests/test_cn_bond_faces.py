@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 import pytest
 
-from mash_cv import cv
+from mash_cv import cv, runtime
 from mash_cv.cn_bond_faces import find_faces
 
 DATA = Path(__file__).parent / "test_data/cn_bond"
@@ -104,13 +104,13 @@ def test_dimmed_copy_needs_explicit_limit_and_uncertain_copy_remains(monkeypatch
     command = dict(faceTemplatePaths=[str(DATA / "16_4.png")])
     def labels(*texts):
         return {"fragments": [{"text": t, "ocrConfidence": .99} for t in texts]}
-    monkeypatch.setattr(cv, "_ocr_region", lambda *_: labels("已到达", "牵绊等级上限"))
+    monkeypatch.setattr(runtime, "_ocr_region", lambda *_: labels("已到达", "牵绊等级上限"))
     assert not find_faces(frame, command)["matches"]
     hit, = cv._find_enhancement_servant_grid(frame, dict(
         command, layout="cn_bond", checkBondEligibility=False))["matches"]
     assert hit["found"] and hit["score"] > .90
     for text in ["", "13/13", "可以开放"]:
-        monkeypatch.setattr(cv, "_ocr_region", lambda *_: labels(text))
+        monkeypatch.setattr(runtime, "_ocr_region", lambda *_: labels(text))
         assert len(find_faces(frame, command)["matches"]) == 1
 
 

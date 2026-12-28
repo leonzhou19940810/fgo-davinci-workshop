@@ -346,8 +346,8 @@ async fn poll_with_probe(
 #[tauri::command]
 pub(crate) fn get_selected_adb_device(
     state: crate::ProfileState<Mutex<AdbDeviceSettings>>,
-) -> Option<String> {
-    state.lock_or_recover().selected_adb_serial.clone()
+) -> Result<Option<String>, String> {
+    Ok(state.lock_or_recover().selected_adb_serial.clone())
 }
 
 const FEEDING_KEEPS_DEVICE: &str = "正在强化从者，请先停止再切换设备";

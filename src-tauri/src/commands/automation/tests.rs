@@ -164,3 +164,95 @@ fn effective_recognition_settings_project_overrides_skill_activation_verificatio
 
     assert!(!effective.verify_skill_activation);
 }
+
+fn requested_team() -> crate::models::Project {
+    use crate::runner::ApRecoveryItem::{Gold, Rainbow};
+    let mut project =
+        crate::commands::projects::new_project("周回".into(), false, Default::default());
+    project.repeat_mode = Some(crate::ProjectRepeatMode::Infinite);
+    project.ap_recovery_items = vec![Gold, Rainbow];
+    project.use_teapot = true;
+    project.use_storm_pod = true;
+    project.activity_quest = Some(crate::models::ActivityQuestTarget {
+        quest_id: 9001,
+        ap: 40,
+        storm_pods: 1,
+    });
+    project.bond_rotation = Some(crate::BondRotationSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    project.inventory_enhance = Some(crate::models::InventoryEnhanceSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    crate::commands::projects::normalize_project(project)
+}
+
+fn run_request(value: serde_json::Value) -> RunRequest {
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn a_start_page_names_the_team_and_cannot_send_run_settings() {
+    assert!(serde_json::from_value::<RunRequest>(serde_json::json!({
+        "projectId": "p", "apRecoveryItems": ["rainbow"]
+    }))
+    .is_err());
+    assert!(serde_json::from_value::<RunRequest>(serde_json::json!({})).is_err());
+}
+
+#[test]
+fn quartz_is_only_spent_on_a_run_the_player_confirmed_it_for() {
+    use crate::runner::ApRecoveryItem::{Gold, Rainbow};
+    let project = requested_team();
+    for (confirmed, expected) in [(false, vec![Gold]), (true, vec![Gold, Rainbow])] {
+        let request = run_request(serde_json::json!({
+            "projectId": project.id, "quartzConfirmed": confirmed
+        }));
+        assert_eq!(request.battle(&project, Server::Cn).ap_recovery_items, expected);
+        assert_eq!(request.quest_list(&project).ap_recovery_items, expected);
+    }
+}
+
+#[test]
+fn the_battle_page_runs_the_saved_team_as_it_is() {
+    let project = requested_team();
+    let request = run_request(serde_json::json!({ "projectId": project.id }));
+    let config = request.battle(&project, Server::Cn);
+    assert!(config.repeat_mission && config.use_teapot && config.use_storm_pod);
+    assert!(config.activity_quest.is_some() && config.rotates_bond_slots());
+    assert!(config.inventory_enhance);
+    // The full-inventory strengthening page exists on the CN server only.
+    assert!(!request.battle(&project, Server::Jp).inventory_enhance);
+    assert!(!request.quest_list(&project).inventory_enhance);
+}
+
+#[test]
+fn quest_lists_ignore_the_repeat_setting_of_the_team() {
+    let mut project = requested_team();
+    let request = run_request(serde_json::json!({ "projectId": project.id }));
+    for (mode, count) in [
+        (crate::ProjectRepeatMode::Infinite, None),
+        (crate::ProjectRepeatMode::Count, Some(7)),
+    ] {
+        project.repeat_mode = Some(mode);
+        project.repeat_count = count;
+        let config = request.quest_list(&project);
+        assert!(!config.repeat_mission && config.max_mission_runs.is_none());
+    }
+}
+
+#[test]
+fn farming_a_located_quest_spends_no_items_and_drops_the_saved_quest() {
+    let project = requested_team();
+    let request = run_request(serde_json::json!({
+        "projectId": project.id, "quartzConfirmed": true, "farmRuns": 5
+    }));
+    let config = request.battle(&project, Server::Cn);
+    assert_eq!(config.max_mission_runs, Some(5));
+    assert!(!config.repeat_mission && config.ap_recovery_items.is_empty());
+    assert!(!config.use_teapot && !config.use_storm_pod && !config.inventory_enhance);
+    // The route found just before is the quest, not the one saved with the team.
+    assert!(config.activity_quest.is_none() && !config.rotates_bond_slots());
+}

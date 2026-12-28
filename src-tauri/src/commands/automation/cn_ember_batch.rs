@@ -1,5 +1,6 @@
 //! Prepare a batch using the game's own EXP preview. Spending is a separate command.
 use super::*;
+use crate::screen::look::{none_if_absent, watch_page, Look, Patience, Steady, PAGE};
 use crate::screen::{EmberCardView, NormRect, OcrFragment};
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -64,17 +65,17 @@ impl<'a> Menu<'a> {
     }
 
     pub(super) fn wait(&mut self, element: &str, timeout: u64) -> Result<Point, String> {
-        let end = Instant::now() + Duration::from_secs(timeout);
-        loop {
+        let patience = Patience {
+            time: Duration::from_secs(timeout),
+            looks: 1,
+            pause: Duration::from_millis(240),
+        };
+        watch_page(patience, |_| {
             self.refresh()?;
-            if let Some(point) = self.find(element)? {
-                return Ok(point);
-            }
-            if Instant::now() >= end {
-                return Err(format!("未能核对游戏画面（{element}），请查看蓝叠"));
-            }
-            self.cancel.wait(Duration::from_millis(240));
-        }
+            Ok(Look::from_reading(self.find(element)?.ok_or_else(|| {
+                format!("未能核对游戏画面（{element}），请查看蓝叠")
+            })))
+        })
     }
 
     pub(super) fn tap(&self, p: Point) -> Result<(), String> {
@@ -231,22 +232,70 @@ impl<'a> Menu<'a> {
         self.cancel.check()
     }
 
-    /// Pages fade in and buttons pulse, so a reading that fails is taken again on new
-    /// frames for a few seconds. The last error counts. `read` must not tap.
+    /// Reads until it succeeds. `read` must not tap. See `screen::look`.
     pub(super) fn settled<T>(
         &mut self,
         mut read: impl FnMut(&mut Self) -> Result<T, String>,
     ) -> Result<T, String> {
-        settled_match(
+        watch_page(PAGE, |number| {
+            self.look_again(number)?;
+            Ok(Look::from_reading(read(self)))
+        })
+    }
+
+    /// Reads until the page matches in full. None if it was readable to the end but
+    /// never matched, so that the caller can say what was expected.
+    pub(super) fn matching<T>(
+        &mut self,
+        mut read: impl FnMut(&mut Self) -> Result<Option<T>, String>,
+    ) -> Result<Option<T>, String> {
+        let mut readable = false;
+        let seen = watch_page(PAGE, |number| {
+            self.look_again(number)?;
+            let look = read(self);
+            readable = matches!(look, Ok(None));
+            Ok(Look::from_reading(look.and_then(|seen| {
+                seen.ok_or_else(String::new)
+            })))
+        });
+        if readable {
+            return none_if_absent(seen);
+        }
+        seen.map(Some)
+    }
+
+    /// `matching` on a page where the game may fill the tray by itself, sometimes only
+    /// after the page was read. Clearing it taps, so that is done between the looks.
+    pub(super) fn matching_cleared<T>(
+        &mut self,
+        stopped: impl Fn() -> bool + Copy,
+        mut read: impl FnMut(&mut Self) -> Result<Option<T>, String>,
+    ) -> Result<Option<T>, String> {
+        clear_between(
             self,
-            |m| read(m).map(Some),
             |m| {
-                m.cancel.wait(Duration::from_millis(300));
                 m.cancel.check()?;
-                m.refresh()
+                m.refresh()?;
+                m.clear_autofill(stopped)
             },
-        )?
-        .ok_or_else(|| "未能核对游戏画面，请查看蓝叠".into())
+            // Cards can still come in after the clearing. Then clear once more.
+            |m| {
+                m.matching(|m| match m.cards("tray")?.empty {
+                    Some(20) => read(m),
+                    _ if stopped() => read(m),
+                    _ => Ok(None),
+                })
+            },
+        )
+    }
+
+    /// The first look takes the frame at hand, every later one a new frame.
+    fn look_again(&mut self, number: u32) -> Result<(), String> {
+        if number == 0 {
+            return Ok(());
+        }
+        self.cancel.check()?;
+        self.refresh()
     }
 
     /// Whether this area shows the label. Used before every tap in a dialog.
@@ -304,27 +353,29 @@ impl<'a> Menu<'a> {
     }
 
     fn wait_selected(&mut self, before: usize, previous_exp: u64) -> Result<u64, String> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            self.cancel.wait(Duration::from_millis(220));
+        const PICKED: Patience = Patience {
+            time: Duration::from_secs(5),
+            looks: 1,
+            pause: Duration::from_millis(220),
+        };
+        self.cancel.wait(PICKED.pause);
+        watch_page(PICKED, |_| {
             self.refresh()?;
             if self.find("materialGrid")?.is_none() {
                 return Err("素材选择页已关闭，请核对蓝叠".into());
             }
             let count = self.count()?;
-            if count == before + 1 {
-                if let Some(exp) = number_in(self.cv, self.frame, rect(851, 306, 947, 338))? {
-                    if exp > previous_exp {
-                        return Ok(exp);
-                    }
-                }
-            } else if count != before {
+            if count != before && count != before + 1 {
                 return Err("已选素材数发生变化，请核对蓝叠".into());
             }
-            if Instant::now() >= deadline {
-                return Err("点选后未能核对素材数及新增经验，请查看蓝叠".into());
+            let mut exp = None;
+            if count == before + 1 {
+                exp = number_in(self.cv, self.frame, rect(851, 306, 947, 338))?;
             }
-        }
+            Ok(Look::from_reading(exp.filter(|&exp| exp > previous_exp).ok_or_else(|| {
+                "点选后未能核对素材数及新增经验，请查看蓝叠".into()
+            })))
+        })
     }
 
     pub(super) fn cards(&mut self, area: &str) -> Result<EmberCardView, String> {
@@ -437,64 +488,70 @@ fn matches_batch(view: &EmberCardView, expected: &[u8], tray: bool) -> bool {
         && (!tray || view.empty == Some(20 - expected.len()))
 }
 
-/// The badges once two readings in a row agree. On 2026-12-27 they were recorded
-/// while the page was still fading in, and the same cards then passed for others.
-fn steady(last: &mut Option<Vec<Vec<u8>>>, now: Vec<Vec<u8>>) -> Option<Vec<Vec<u8>>> {
-    let same = last.as_ref().is_some_and(|last| same_badges(last, &now));
-    *last = Some(now.clone());
-    same.then_some(now)
-}
-
-fn verify_tray(menu: &mut Menu, batch: &EmberBatch) -> Result<Vec<Vec<u8>>, String> {
-    let mut last = None;
-    settled_match(
-        menu,
-        |menu| {
-            let target = selected_level(menu.cv, menu.frame)?;
-            let view = menu.cards("tray")?;
-            let same = (target.current, target.cap, target.remaining)
-                == (batch.current, batch.cap, Some(batch.remaining))
-                && same_portrait(&view.portrait, &batch.portrait)
-                && matches_batch(&view, &batch.stars, true)
-                && menu.number(TRAY_PRICE)? == batch.qp;
-            if !same {
-                last = None;
-                return Ok(None);
-            }
-            let badges: Vec<_> = view.cards.into_iter().map(|c| c.badge).collect();
-            // Once recorded, a single look that agrees with the record is enough.
-            Ok(match batch.badges.is_empty() {
-                true => steady(&mut last, badges),
-                false => same_badges(&batch.badges, &badges).then_some(badges),
-            })
-        },
-        |menu| {
-            menu.cancel.wait(Duration::from_millis(300));
-            menu.cancel.check()?;
-            menu.refresh()
-        },
-    )?
-    .ok_or_else(|| "强化对象、素材或 QP 已变化，请重新准备本批".into())
-}
-
-/// The page fades in after the material list closes, and is not complete at first.
-/// Looks again for a while. Only a reading that matches in full counts.
-pub(super) fn settled_match<C, T>(
+/// `look` says None while something is left to clear. Three rounds are enough for a
+/// tray that the game fills once more, and end a page that never becomes right.
+fn clear_between<C, T>(
     game: &mut C,
-    mut read: impl FnMut(&mut C) -> Result<Option<T>, String>,
-    mut again: impl FnMut(&mut C) -> Result<(), String>,
+    mut clear: impl FnMut(&mut C) -> Result<(), String>,
+    mut look: impl FnMut(&mut C) -> Result<Option<T>, String>,
 ) -> Result<Option<T>, String> {
     let mut last = Ok(None);
-    for look in 0..8 {
-        if look > 0 {
-            again(game)?;
-        }
-        last = read(game);
+    for _ in 0..3 {
+        last = clear(game).and_then(|()| look(game));
         if matches!(last, Ok(Some(_))) {
             break;
         }
     }
     last
+}
+
+/// The badges once two readings in a row agree. On 2026-12-27 they were recorded
+/// while the page was still fading in, and the same cards then passed for others.
+fn steady(last: &mut Steady<Vec<Vec<u8>>>, now: Vec<Vec<u8>>) -> Option<Vec<Vec<u8>>> {
+    match last.accept(now, |a, b| same_badges(a, b), "") {
+        Look::Seen(badges) => Some(badges),
+        Look::NotYet(_) => None,
+    }
+}
+
+fn verify_tray(menu: &mut Menu, batch: &EmberBatch) -> Result<Vec<Vec<u8>>, String> {
+    let mut last = Steady::default();
+    menu.matching(|menu| {
+        let seen = tray_of(menu, batch);
+        proven_badges(&mut last, &batch.badges, seen)
+    })?
+    .ok_or_else(|| "强化对象、素材或 QP 已变化，请重新准备本批".into())
+}
+
+fn proven_badges(
+    last: &mut Steady<Vec<Vec<u8>>>,
+    recorded: &[Vec<u8>],
+    seen: Result<Option<Vec<Vec<u8>>>, String>,
+) -> Result<Option<Vec<Vec<u8>>>, String> {
+    match seen {
+        // Once recorded, a single look that agrees with the record is enough.
+        Ok(Some(badges)) if !recorded.is_empty() => {
+            Ok(same_badges(recorded, &badges).then_some(badges))
+        }
+        Ok(Some(badges)) => Ok(steady(last, badges)),
+        // Two equal readings count only with nothing unreadable between them.
+        other => {
+            last.forget();
+            other
+        }
+    }
+}
+
+/// The badges in the tray if servant, cards and price are those of the batch.
+fn tray_of(menu: &mut Menu, batch: &EmberBatch) -> Result<Option<Vec<Vec<u8>>>, String> {
+    let target = selected_level(menu.cv, menu.frame)?;
+    let view = menu.cards("tray")?;
+    let same = (target.current, target.cap, target.remaining)
+        == (batch.current, batch.cap, Some(batch.remaining))
+        && same_portrait(&view.portrait, &batch.portrait)
+        && matches_batch(&view, &batch.stars, true)
+        && menu.number(TRAY_PRICE)? == batch.qp;
+    Ok(same.then(|| view.cards.into_iter().map(|c| c.badge).collect()))
 }
 
 const RECOMMEND: NormRect = NormRect { x: 0.80, y: 0.21, w: 0.10, h: 0.055 };
@@ -969,28 +1026,20 @@ pub(crate) async fn apply_verified_batch(
             m.tap_element("startSynthesis")?;
             m.wait("synthesisQuestion", 6)?;
             // The dialog fades in as well. Both the price and the cards must match.
-            settled_match(
-                &mut m,
-                |m| {
-                    let Some(cost) = m.find("synthesisCost")? else {
-                        return Ok(None);
-                    };
-                    let price = m.number(NormRect {
-                        x: cost.x + 0.08,
-                        y: cost.y - 0.034,
-                        w: 0.17,
-                        h: 0.068,
-                    })?;
+            m.matching(|m| {
+                let Some(cost) = m.find("synthesisCost")? else {
+                    return Ok(None);
+                };
+                let price = m.number(NormRect {
+                    x: cost.x + 0.08,
+                    y: cost.y - 0.034,
+                    w: 0.17,
+                    h: 0.068,
+            })?;
                     let same = price == batch.qp
                         && matches_batch(&m.cards("confirmation")?, &batch.stars, false);
                     Ok(same.then_some(()))
-                },
-                |m| {
-                    m.cancel.wait(Duration::from_millis(300));
-                    m.cancel.check()?;
-                    m.refresh()
-                },
-            )?
+                })?
             .ok_or("最终确认页中的素材或 QP 与预览不符，请手动核对")?;
             m.refresh()?;
             m.settled(|m| {
@@ -1102,98 +1151,89 @@ pub(crate) async fn read_cn_ember_after_batch(
         // 自动配置 fills the tray by itself. Its cards fade in with the page.
         let mut filled = None;
         if paid.is_some() {
-            let mut last = None;
+            let mut last = Steady::default();
             for _ in 0..10 {
                 m.cancel.wait(Duration::from_millis(150));
                 m.refresh()?;
                 let view = m.cards("tray")?;
                 let badges: Vec<_> = view.cards.iter().map(|c| c.badge.clone()).collect();
                 if badges.is_empty() {
-                    last = None;
+                    last.forget();
                 } else if let Some(badges) = steady(&mut last, badges) {
                     filled = Some(badges);
                     break;
                 }
             }
         }
-        let next = settled_match(
-            &mut m,
-            |m| {
-                if filled.is_none() {
-                    m.clear_autofill(stopped)?;
+        let read = |m: &mut Menu| {
+            let level = selected_level(m.cv, frame)?;
+            let view = m.cards("tray")?;
+            if !same_portrait(&view.portrait, &expected.portrait) {
+                return Ok(None);
+            }
+            let remaining = if level.current >= level.cap {
+                Some(0)
+            } else {
+                level.remaining
+            };
+            let hp = number_in(m.cv, frame, rect(170, 498, 260, 528))?;
+            let attack = number_in(m.cv, frame, rect(490, 391, 606, 418))?;
+            let (Some(remaining), Some(_), Some(_)) = (remaining, hp, attack) else {
+                return Ok(None);
+            };
+            let mut next = expected.clone();
+            next.current = level.current;
+            next.cap = level.cap;
+            next.remaining = remaining;
+            next.hp = hp;
+            next.attack = attack;
+            let mut read = EmberReadback {
+                target: next,
+                spent: None,
+                ready: None,
+            };
+            let Some((payment, sent)) = &paid else {
+                return Ok(Some(read));
+            };
+            let next = &read.target;
+            let Some(held) = m.maybe_number(HELD_QP)? else {
+                return Ok(None);
+            };
+            read.spent = payment.spent(held, next.current >= next.cap);
+            if read.spent.is_none() {
+                return Ok(None);
+            }
+            // A new level changes the price and the card in the list.
+            let same_level = (next.current, next.cap) == (expected.current, expected.cap);
+            let badges = view.cards.iter().map(|c| c.badge.clone()).collect::<Vec<_>>();
+            let steady = filled.as_ref().is_some_and(|f| same_badges(f, &badges));
+            if same_level && steady && next.current < goal && !stopped() {
+                let need = super::super::plan_cn_embers(
+                    next.current, goal, Some(next.remaining), 5, true, 0, None, None,
+                )?
+                .experience;
+                let price = m.maybe_number(TRAY_PRICE)?.unwrap_or(0);
+                if let Some(experience) = follows(sent, &view, price, need) {
+                    read.ready = Some(ReadyBatch {
+                        batch: EmberBatch {
+                            remaining: next.remaining,
+                            goal,
+                            experience,
+                            qp: price,
+                            stars: vec![sent.stars[0]; badges.len()],
+                            badges,
+                            ..sent.clone()
+                        },
+                        held,
+                    });
                 }
-                let level = selected_level(m.cv, frame)?;
-                let view = m.cards("tray")?;
-                if (filled.is_none() && view.empty != Some(20) && !stopped())
-                    || !same_portrait(&view.portrait, &expected.portrait)
-                {
-                    return Ok(None);
-                }
-                let remaining = if level.current >= level.cap {
-                    Some(0)
-                } else {
-                    level.remaining
-                };
-                let hp = number_in(m.cv, frame, rect(170, 498, 260, 528))?;
-                let attack = number_in(m.cv, frame, rect(490, 391, 606, 418))?;
-                let (Some(remaining), Some(_), Some(_)) = (remaining, hp, attack) else {
-                    return Ok(None);
-                };
-                let mut next = expected.clone();
-                next.current = level.current;
-                next.cap = level.cap;
-                next.remaining = remaining;
-                next.hp = hp;
-                next.attack = attack;
-                let mut read = EmberReadback {
-                    target: next,
-                    spent: None,
-                    ready: None,
-                };
-                let Some((payment, sent)) = &paid else {
-                    return Ok(Some(read));
-                };
-                let next = &read.target;
-                let Some(held) = m.maybe_number(HELD_QP)? else {
-                    return Ok(None);
-                };
-                read.spent = payment.spent(held, next.current >= next.cap);
-                if read.spent.is_none() {
-                    return Ok(None);
-                }
-                // A new level changes the price and the card in the list.
-                let same_level = (next.current, next.cap) == (expected.current, expected.cap);
-                let badges = view.cards.iter().map(|c| c.badge.clone()).collect::<Vec<_>>();
-                let steady = filled.as_ref().is_some_and(|f| same_badges(f, &badges));
-                if same_level && steady && next.current < goal && !stopped() {
-                    let need = super::super::plan_cn_embers(
-                        next.current, goal, Some(next.remaining), 5, true, 0, None, None,
-                    )?
-                    .experience;
-                    let price = m.maybe_number(TRAY_PRICE)?.unwrap_or(0);
-                    if let Some(experience) = follows(sent, &view, price, need) {
-                        read.ready = Some(ReadyBatch {
-                            batch: EmberBatch {
-                                remaining: next.remaining,
-                                goal,
-                                experience,
-                                qp: price,
-                                stars: vec![sent.stars[0]; badges.len()],
-                                badges,
-                                ..sent.clone()
-                            },
-                            held,
-                        });
-                    }
-                }
-                Ok(Some(read))
-            },
-            |m| {
-                m.cancel.wait(Duration::from_millis(300));
-                m.cancel.check()?;
-                m.refresh()
-            },
-        )?
+            }
+            Ok(Some(read))
+        };
+        let next = match filled {
+            Some(_) => m.matching(read)?,
+            None => m.matching_cleared(stopped, read)?,
+        }
         .ok_or("强化后的从者、素材栏或 QP 未能核对，请查看游戏结果")?;
         if next.ready.is_none() && !stopped() {
             m.clear_autofill(stopped)?;
@@ -1277,13 +1317,59 @@ mod tests {
     #[test]
     fn badges_are_recorded_only_after_the_page_has_faded_in() {
         let page = |light: u8| vec![vec![light; 144]; 20];
-        let mut last = None;
+        let mut last = Steady::default();
         let mut seen = [40, 90, 150, 200, 203].map(page).into_iter();
         let badges = seen.find_map(|now| steady(&mut last, now)).unwrap();
         assert_eq!(badges, page(203));
         // Other cards are still noticed.
         assert!(!same_badges(&badges, &page(150)));
-        assert!(steady(&mut None, page(200)).is_none());
+        assert!(steady(&mut Steady::default(), page(200)).is_none());
+    }
+
+    #[test]
+    fn a_tray_filled_after_the_clearing_is_cleared_once_more() {
+        // Cards per round that the game puts in between the clearing and the look.
+        let run = |late: [u32; 3], clear_fails: bool| {
+            let (mut tray, mut round) = (4, 0);
+            let seen = clear_between(
+                &mut (&mut tray, &mut round),
+                |(tray, round)| {
+                    **round += 1;
+                    if clear_fails && **round == 1 {
+                        return Err("未能清除".into());
+                    }
+                    **tray = 0;
+                    Ok(())
+                },
+                |(tray, round)| {
+                    **tray += late[**round - 1];
+                    Ok((**tray == 0).then_some(**round))
+                },
+            );
+            (seen, round)
+        };
+        assert_eq!(run([0, 0, 0], false), (Ok(Some(1)), 1));
+        assert_eq!(run([5, 0, 0], false), (Ok(Some(2)), 2));
+        assert_eq!(run([0, 0, 0], true), (Ok(Some(2)), 2));
+        // It never reports a page that is not clear, and it ends.
+        assert_eq!(run([5, 5, 5], false), (Ok(None), 3));
+    }
+
+    #[test]
+    fn an_unreadable_tray_between_two_equal_ones_proves_nothing() {
+        let page = || Ok(Some(vec![vec![200u8; 144]; 20]));
+        for between in [Ok(None), Err("未能读清 QP".to_owned())] {
+            let mut last = Steady::default();
+            assert_eq!(proven_badges(&mut last, &[], page()), Ok(None));
+            assert_eq!(proven_badges(&mut last, &[], between.clone()), between);
+            assert_eq!(proven_badges(&mut last, &[], page()), Ok(None));
+            assert!(proven_badges(&mut last, &[], page()).unwrap().is_some());
+        }
+        // Against the record one look is enough, and other cards never pass.
+        let recorded = page().unwrap().unwrap();
+        assert!(proven_badges(&mut Steady::default(), &recorded, page()).unwrap().is_some());
+        let other = Ok(Some(vec![vec![90u8; 144]; 20]));
+        assert_eq!(proven_badges(&mut Steady::default(), &recorded, other), Ok(None));
     }
 
     #[test]
@@ -1321,38 +1407,6 @@ mod tests {
         assert!(unused_notice(&notice));
         assert!(!unused_notice(&notice[..1]));
         assert!(!unused_notice(&[row("是否进行强化合成？", 1.0)]));
-    }
-
-    #[test]
-    fn a_page_that_is_fading_in_is_read_again_but_must_match_in_full() {
-        let look = |answers: Vec<Result<Option<u8>, String>>| {
-            let mut left = answers.into_iter();
-            let mut waits = 0;
-            let result = settled_match(
-                &mut left,
-                |left| left.next().unwrap_or(Ok(None)),
-                |_| {
-                    waits += 1;
-                    Ok(())
-                },
-            );
-            (result, waits)
-        };
-        assert_eq!(look(vec![Ok(Some(1))]), (Ok(Some(1)), 0));
-        // 2026-12-27 11:42: unreadable, then without the cards, then complete.
-        let fading = vec![Err("未能核对".into()), Ok(None), Ok(Some(2))];
-        assert_eq!(look(fading), (Ok(Some(2)), 2));
-        assert_eq!(look(vec![]), (Ok(None), 7));
-        let mut dead = 0;
-        let stopped = settled_match(
-            &mut dead,
-            |n| {
-                *n += 1;
-                Ok::<Option<u8>, String>(None)
-            },
-            |_| Err("操作已停止".into()),
-        );
-        assert_eq!((stopped, dead), (Err("操作已停止".into()), 1));
     }
 
     #[test]

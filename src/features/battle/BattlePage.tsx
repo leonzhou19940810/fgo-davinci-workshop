@@ -21,6 +21,7 @@ import { SectionHeading } from "../../components/common/SectionHeading";
 import { StopAfterRoundButton } from "../../components/common/StopAfterRoundButton";
 import { TaskActionButton } from "../../components/common/TaskActionButton";
 import { invoke } from "../../tauri";
+import type { RunRequest } from "../../types/automation";
 import type { PendingBattleRoute } from "../../types/battleRoute";
 import { isBattleRunActive, type BattleRunStatus } from "../../types/battleRunStatus";
 import type {
@@ -42,13 +43,10 @@ import { AccountResourceSnapshot } from "./AccountResourceSnapshot";
 import { ActivityQuestSettings, type ActivitySelectionState } from "./ActivityQuestSettings";
 import { BattleMaintenanceSettings } from "./BattleMaintenanceSettings";
 import { StormPodPopover } from "./StormPodPopover";
-import { AP_RECOVERY_OPTIONS, EMPTY_AP_RECOVERY_ITEMS, UNLIMITED_AP_RECOVERY_LIMITS } from "./battleRecoveryOptions";
+import { AP_RECOVERY_OPTIONS, EMPTY_AP_RECOVERY_ITEMS, MAX_AP_RECOVERY_LIMIT, UNLIMITED_AP_RECOVERY_LIMITS } from "./battleRecoveryOptions";
 import type { ProjectChange, ProjectCommand, ProjectPatch } from "../projects/projectSaveQueue";
 import { projectDraftFromProject } from "./battleRunDraft";
-import { buildProjectRunConfig } from "./projectRunConfig";
 import { resourceQuantity, useAccountResourceCounts } from "./useAccountResourceCounts";
-
-export const MAX_AP_RECOVERY_LIMIT = 4_294_967_295;
 
 const AP_RECOVERY_HELP_TEXT =
   "选中恢复道具后默认为无限使用；点击无限图标可设置本次运行的使用数量。某种道具达到上限后会继续尝试其他已选道具，全部达到上限后停止。已勾选的圣晶石始终最后使用。";
@@ -241,18 +239,11 @@ export function BattlePage({
         return;
       }
       const maxMissionRuns = latestDraft.repeatMode === "count" ? latestDraft.repeatCount : null;
-      const config = buildProjectRunConfig(latest, {
-        inventoryEnhance: server === "CN" && latest.inventoryEnhance?.enabled === true,
-        repeatMission: latestDraft.repeatMode === "infinite",
-        maxMissionRuns,
-        apRecoveryItems: latestDraft.apRecoveryItems,
-        apRecoveryOrder: latestDraft.apRecoveryOrder,
-        apRecoveryLimits: latestDraft.apRecoveryLimits,
-      });
+      const request: RunRequest = { projectId: latest.id, quartzConfirmed: confirmedRainbow };
       setRouteSnapshot(null);
       launched = true;
       onAutomationStart?.(maxMissionRuns);
-      await invoke("start_automation", { config, ...(selectedRoute ? { routeToken: selectedRoute.token } : {}) });
+      await invoke("start_automation", { request, ...(selectedRoute ? { routeToken: selectedRoute.token } : {}) });
     } catch (err) {
       setRouteSnapshot(null);
       setStartError({ message: String(err) });

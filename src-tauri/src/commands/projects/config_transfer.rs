@@ -116,7 +116,8 @@ pub(crate) fn load_battle_scenes_from_root(
     Ok(scenes)
 }
 
-pub(super) fn read_battle_scenes_snapshot(
+/// The stored commands as they are, without checking them against the team.
+pub(super) fn read_battle_scenes_file(
     root: &Path,
     project_id: &str,
 ) -> Result<(Vec<BattleScene>, Option<PathBuf>), String> {
@@ -132,21 +133,36 @@ pub(super) fn read_battle_scenes_snapshot(
         .into_iter()
         .map(BattleScene::normalize_turns)
         .collect::<Vec<_>>();
+    let legacy_path = (source == &legacy).then_some(legacy);
+    Ok((scenes, legacy_path))
+}
+
+pub(super) fn read_battle_scenes_snapshot(
+    root: &Path,
+    project_id: &str,
+) -> Result<(Vec<BattleScene>, Option<PathBuf>), String> {
+    let (scenes, legacy) = read_battle_scenes_file(root, project_id)?;
     let scenes = super::member_references::normalize_stored_member_metadata(
         root, project_id, scenes, false,
     )?;
-    let legacy_path = (source == &legacy).then_some(legacy);
-    Ok((scenes, legacy_path))
+    Ok((scenes, legacy))
+}
+
+pub(super) fn read_advanced_battle_scenes_file(
+    root: &Path,
+    project_id: &str,
+) -> Result<Vec<AdvancedBattleScene>, String> {
+    read_json_or_default(
+        &project_advanced_battle_scenes_path_in_root(root, project_id),
+        "高级指令配置",
+    )
 }
 
 pub(crate) fn load_advanced_battle_scenes_from_root(
     root: &Path,
     project_id: &str,
 ) -> Result<Vec<AdvancedBattleScene>, String> {
-    let scenes: Vec<AdvancedBattleScene> = read_json_or_default(
-        &project_advanced_battle_scenes_path_in_root(root, project_id),
-        "高级指令配置",
-    )?;
+    let scenes = read_advanced_battle_scenes_file(root, project_id)?;
     super::member_references::normalize_stored_member_metadata(root, project_id, scenes, true)
 }
 

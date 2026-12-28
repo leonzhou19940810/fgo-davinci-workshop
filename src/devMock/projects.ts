@@ -3,7 +3,7 @@ import type { ThresholdKey } from "../features/settings/recognitionSettingsModel
 import { createInitialProjectSlots } from "../features/team/projectSlots";
 import type { AdvancedBattleScene, BattleScene } from "../types/command";
 import type { ExportableConfigs } from "../types/dataManagement";
-import type { OwnedGrandSlotChange, Project } from "../types/project";
+import type { FormationChange, OwnedGrandSlotChange, Project, ProjectSlot } from "../types/project";
 import { recognitionSettings } from "./settings";
 import type { InvokeArgs } from "./shared";
 import { clone } from "./shared";
@@ -30,6 +30,38 @@ function createProject(name: string, advancedMode = false, grandClass = "saber")
     apRecoveryItems: [],
     slots: createInitialProjectSlots(),
   };
+}
+
+/** Browser stand-in for `change_formation`, without the command files. */
+export function changeSlots(slots: ProjectSlot[], change: FormationChange): ProjectSlot[] {
+  const next = clone(slots);
+  const index = next.findIndex(slot => slot.id === change.slotId);
+  const slot = next[index];
+  if (!slot) throw new Error("编队位置已变化，请重新选择");
+  switch (change.type) {
+    case "move":
+      next.splice(index, 1);
+      next.splice(slots.findIndex(item => item.id === change.overSlotId), 0, slot);
+      break;
+    case "servant":
+      if (slot.servantId !== change.servantId) {
+        slot.ownedGrandMode = undefined;
+        slot.ownedGrandBondCraftEssenceId = undefined;
+        slot.ownedGrandCraftEssenceId = undefined;
+      }
+      slot.servantId = change.servantId;
+      slot.servantVariantKey = change.servantVariantKey;
+      break;
+    case "craftEssences":
+      slot.craftEssenceId = change.craftEssenceIds[0] ?? null;
+      slot.craftEssenceIds = change.craftEssenceIds;
+      slot.craftEssenceMultiSelect = slot.type === "support" && change.craftEssenceIds.length > 1;
+      slot.craftEssenceMlbRequired = change.mlbRequired ?? slot.craftEssenceMlbRequired;
+      break;
+    case "mlbRequired":
+      slot.craftEssenceMlbRequired = change.required;
+  }
+  return next;
 }
 
 function removeProjectFromCatalog(projectId: string) {
@@ -238,14 +270,14 @@ export async function invokeProjectsMock<T>(cmd: string, args: InvokeArgs): Prom
     case "update_project": {
       const project = clone(args.project as Project);
       const previous = devState.projects.find((item) => item.id === project.id);
-      for (const slot of project.slots) {
-        if (slot.type !== "servant") continue;
-        const old = previous?.slots.find((item) => item.id === slot.id && item.servantId === slot.servantId);
-        slot.ownedGrandMode = old?.ownedGrandMode;
-        slot.ownedGrandBondCraftEssenceId = old?.ownedGrandBondCraftEssenceId;
-        slot.ownedGrandCraftEssenceId = old?.ownedGrandCraftEssenceId;
-      }
+      project.slots = clone(previous?.slots ?? project.slots);
       devState.projects = devState.projects.map((item) => (item.id === project.id ? clone(project) : item));
+      return clone(project) as T;
+    }
+    case "change_formation": {
+      const project = devState.projects.find((item) => item.id === args.projectId);
+      if (!project) throw new Error("队伍不存在，请重新选择");
+      project.slots = changeSlots(project.slots, args.change as FormationChange);
       return clone(project) as T;
     }
     case "update_owned_grand_slot": {

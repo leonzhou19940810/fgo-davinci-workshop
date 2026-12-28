@@ -6,7 +6,7 @@ use crate::commands::settings::NoblePhantasmDetectionMode;
 use crate::{ProjectRepeatMode, SupportClassFilterMode};
 
 // ---------------------------------------------------------------------------
-// Configuration (received from frontend)
+// Configuration (built here from the saved team; the frontend only names the team)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -529,6 +529,13 @@ impl RunConfig {
         !self.scheduler_zero_spend && !self.ap_recovery_items.is_empty()
     }
 
+    /// Runs still to do, counted from `completed`. `None` keeps repeating.
+    pub(crate) fn remaining_missions(&self, completed: u32) -> Option<u32> {
+        self.max_mission_runs
+            .or_else(|| (!self.repeat_mission).then_some(1))
+            .map(|n| n.saturating_sub(completed))
+    }
+
     pub(crate) fn handles_post_battle_bond(&self) -> bool {
         self.bond_rotation.as_ref().is_some_and(|s| s.enabled)
             || self
@@ -544,6 +551,34 @@ impl RunConfig {
             })
     }
 
+    /// A run the player started from a page of the app. Quartz is only spent after
+    /// the player confirmed it for this very run.
+    pub(crate) fn for_player(project: &crate::Project, quartz_confirmed: bool) -> Self {
+        let mut config = Self::from_project(project);
+        if !quartz_confirmed {
+            config
+                .ap_recovery_items
+                .retain(|item| *item != ApRecoveryItem::Rainbow);
+        }
+        config
+    }
+
+    /// Farming one chosen quest: the chosen number of runs on natural AP, without
+    /// the items and seat changes the team is set up with.
+    pub(crate) fn for_farm(project: &crate::Project, runs: u32) -> Self {
+        let mut config = Self::from_project(project);
+        config.repeat_mission = false;
+        config.max_mission_runs = Some(runs.max(1));
+        config.ap_recovery_items.clear();
+        config.use_teapot = false;
+        config.use_storm_pod = false;
+        config.activity_quest = None;
+        config.storm_pod_restock = None;
+        config.bond_rotation = None;
+        config
+    }
+
+    /// The only place where a saved team turns into run settings.
     pub(crate) fn from_project(project: &crate::Project) -> Self {
         let support = project
             .slots

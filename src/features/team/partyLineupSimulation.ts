@@ -6,7 +6,7 @@ import type {
 } from "../../types/command";
 import type { Servant } from "../../types/servant";
 import type { PartyMember } from "./partyMembers";
-import { parseServantPosition, partyMembersToServants, resolvePreparationAction, toPartyMembers } from "./partyMembers";
+import { parseServantPosition, partyMembersToServants, toPartyMembers } from "./partyMembers";
 
 type ChangeOrderRule = {
   servantId: number;
@@ -22,24 +22,31 @@ type ChangeOrderRule = {
 
 const CHANGE_ORDER_RULES = changeOrderRulesJson as ChangeOrderRule[];
 
+/** The support takes a place even when any servant may be borrowed. */
+function occupied(member: PartyMember | undefined): boolean {
+  return member != null && (member.servant != null || member.isSupport);
+}
+
+const EMPTY_MEMBER: PartyMember = { memberId: null, servant: null, isSupport: false };
+
 function compactBackline(members: PartyMember[]) {
   const backline = members
     .slice(3)
-    .filter((member) => Boolean(member.servant));
+    .filter(occupied);
   for (let i = 3; i < members.length; i += 1) {
-    members[i] = backline[i - 3] ?? { memberId: null, servant: null, isSupport: false };
+    members[i] = backline[i - 3] ?? { ...EMPTY_MEMBER };
   }
 }
 
 function removeAt(members: PartyMember[], index: number) {
-  if (index < 0 || index >= 3 || !members[index]?.servant) return;
-  const replacementIndex = members.findIndex((member, i) => i >= 3 && member.servant);
+  if (index < 0 || index >= 3 || !occupied(members[index])) return;
+  const replacementIndex = members.findIndex((member, i) => i >= 3 && occupied(member));
   members[index] =
     replacementIndex === -1
-      ? { memberId: null, servant: null, isSupport: false }
+      ? { ...EMPTY_MEMBER }
       : { ...members[replacementIndex] };
   if (replacementIndex !== -1) {
-    members[replacementIndex] = { memberId: null, servant: null, isSupport: false };
+    members[replacementIndex] = { ...EMPTY_MEMBER };
   }
   compactBackline(members);
 }
@@ -47,14 +54,14 @@ function removeAt(members: PartyMember[], index: number) {
 function withdrawToBack(members: PartyMember[], index: number) {
   if (index < 0 || index >= 3) return;
   const member = members[index];
-  if (!member?.servant) return;
-  if (members.slice(0, 3).filter((candidate) => candidate.servant).length < 2) return;
+  if (!occupied(member)) return;
+  if (members.slice(0, 3).filter(occupied).length < 2) return;
   compactBackline(members);
-  const replacementIndex = members.findIndex((candidate, i) => i >= 3 && candidate.servant);
+  const replacementIndex = members.findIndex((candidate, i) => i >= 3 && occupied(candidate));
   if (replacementIndex === -1) return;
   // Withdraw to the end of the reserve queue, preserving every member's identity.
   removeAt(members, index);
-  const tailIndex = members.findIndex((candidate, i) => i >= 3 && !candidate.servant);
+  const tailIndex = members.findIndex((candidate, i) => i >= 3 && !occupied(candidate));
   members[tailIndex] = { ...member };
 }
 
@@ -69,7 +76,7 @@ function applyRule(
   }
 
   if (rule.effect.type === "removeFirstAlly") {
-    const targetIndex = [0, 1, 2].find((i) => i !== sourceIndex && members[i]?.servant);
+    const targetIndex = [0, 1, 2].find((i) => i !== sourceIndex && occupied(members[i]));
     if (targetIndex != null) removeAt(members, targetIndex);
     return;
   }
@@ -77,59 +84,108 @@ function applyRule(
   withdrawToBack(members, sourceIndex);
 }
 
+interface WrittenMember {
+  value: string | null | undefined;
+  memberId?: string | null;
+  servantId?: number | null;
+  isSupport?: boolean | null;
+}
+
+/** Where the member an action names stands now: null when none is named, undefined when
+ * they are not in the row the action needs. The runner skips such an action
+ * (`current_slot_for_member_ref`). */
+function standingAt(
+  members: PartyMember[],
+  original: PartyMember[],
+  { value, memberId, servantId, isSupport }: WrittenMember,
+  row: "front" | "back" = "front",
+): number | null | undefined {
+  const inRow = (index: number) => (row === "front" ? index < 3 : index >= 3);
+  const byMember = memberId ? members.findIndex(member =>
+    occupied(member) && member.memberId === memberId) : -1;
+  const found = byMember >= 0 || servantId == null ? byMember : members.findIndex(member =>
+    member.servant?.id === servantId && member.isSupport === (isSupport === true));
+  if (found >= 0) return inRow(found) ? found : undefined;
+  if (value == null) return null;
+  // Written as a position only, or the servant has left the field.
+  const written = parseServantPosition(value);
+  if (written == null || !occupied(original[written])) return undefined;
+  const { memberId: id, servant, isSupport: support } = original[written];
+  const now = members.findIndex(member => occupied(member) && member.isSupport === support
+    && (id != null ? member.memberId === id : member.servant?.id === servant?.id));
+  const index = now >= 0 ? now : written;
+  return inRow(index) && occupied(members[index]) ? index : undefined;
+}
+
 function applyPreparationAction(
   members: PartyMember[],
+  original: PartyMember[],
   action: PreparationAction,
   timing: ChangeOrderRule["timing"] = "immediate"
 ) {
-  const resolvedAction = resolvePreparationAction(action, members);
+  if (action.type !== "servant" && !(action.type === "equipment" && action.orderChange)) return;
   if (timing === "endOfTurn" && action.type !== "servant") return;
+  const target = standingAt(members, original, {
+    value: action.target, memberId: action.targetMemberId,
+    servantId: action.targetServantId, isSupport: action.targetIsSupport,
+  });
+  if (target === undefined || (target != null && !members[target].servant)) return;
 
-  if (resolvedAction.type === "equipment" && resolvedAction.orderChange) {
-    const frontIndex = parseServantPosition(resolvedAction.orderChange.front);
-    const backIndex = parseServantPosition(resolvedAction.orderChange.back);
-    if (
-      frontIndex != null &&
-      backIndex != null &&
-      frontIndex < 3 &&
-      backIndex >= 3 &&
-      members[frontIndex]?.servant &&
-      members[backIndex]?.servant
-    ) {
-      [members[frontIndex], members[backIndex]] = [
-        { ...members[backIndex] },
-        { ...members[frontIndex] },
-      ];
+  if (action.type === "equipment") {
+    const change = action.orderChange!;
+    const front = standingAt(members, original, {
+      value: change.front, memberId: change.frontMemberId,
+      servantId: change.frontServantId, isSupport: change.frontIsSupport,
+    });
+    const back = standingAt(members, original, {
+      value: change.back, memberId: change.backMemberId,
+      servantId: change.backServantId, isSupport: change.backIsSupport,
+    }, "back");
+    if (front != null && back != null) {
+      [members[front], members[back]] = [{ ...members[back] }, { ...members[front] }];
     }
     return;
   }
 
-  if (resolvedAction.type !== "servant") return;
-  const sourceIndex = parseServantPosition(resolvedAction.servant);
-  if (sourceIndex == null || !resolvedAction.skill) return;
-  const servant = members[sourceIndex]?.servant;
-  if (!servant) return;
+  const sourceIndex = standingAt(members, original, {
+    value: action.servant, memberId: action.servantMemberId,
+    servantId: action.servantId, isSupport: action.servantIsSupport,
+  });
+  const servant = sourceIndex == null ? null : members[sourceIndex].servant;
+  if (sourceIndex == null || !servant || !action.skill) return;
   const rule = CHANGE_ORDER_RULES.find(
     (r) =>
       r.servantId === servant.id &&
       r.trigger.type === "servantSkill" &&
-      r.trigger.skill === resolvedAction.skill &&
+      r.trigger.skill === action.skill &&
       (r.timing ?? "immediate") === timing
   );
   if (rule) applyRule(members, sourceIndex, rule);
 }
 
+type NpUseCounts = Map<string | number, number>;
+
+interface LineupCard {
+  card: string | null | undefined;
+  memberId?: string | null;
+}
+
 function applyAttackCard(
   members: PartyMember[],
-  card: string | null | undefined,
-  npUseCounts: Map<number, number>
+  { card, memberId }: LineupCard,
+  npUseCounts: NpUseCounts
 ) {
-  const sourceIndex = parseServantPosition(card);
+  // The runner presses the card where its member stands now.
+  const current = memberId ? members.slice(0, 3).findIndex(member =>
+    occupied(member) && member.memberId === memberId) : -1;
+  const sourceIndex = current >= 0 ? current : parseServantPosition(card);
   if (sourceIndex == null || !card?.endsWith("_np")) return;
   const servant = members[sourceIndex]?.servant;
   if (!servant) return;
-  const nextCount = (npUseCounts.get(servant.id) ?? 0) + 1;
-  npUseCounts.set(servant.id, nextCount);
+  // Two copies of one servant count for themselves, as in the runner.
+  const counted = members[sourceIndex].memberId ?? servant.id;
+  const nextCount = (npUseCounts.get(counted) ?? 0) + 1;
+  npUseCounts.set(counted, nextCount);
   const rule = CHANGE_ORDER_RULES.find(
     (r) =>
       r.servantId === servant.id &&
@@ -148,19 +204,19 @@ export function deriveMembersAfterPreparationActions(
 ): PartyMember[] {
   const members = initialMembers.map((member) => ({ ...member }));
   for (const action of actions) {
-    applyPreparationAction(members, action);
+    applyPreparationAction(members, initialMembers, action);
   }
   return members;
 }
 
 export function deriveMembersAfterAttackCards(
   initialMembers: PartyMember[],
-  cards: ReadonlyArray<{ card: string | null | undefined }>
+  cards: ReadonlyArray<LineupCard>
 ): PartyMember[] {
   const members = initialMembers.map((member) => ({ ...member }));
-  const npUseCounts = new Map<number, number>();
+  const npUseCounts = new Map<string | number, number>();
   for (const card of cards) {
-    applyAttackCard(members, card.card, npUseCounts);
+    applyAttackCard(members, card, npUseCounts);
   }
   return members;
 }
@@ -207,13 +263,13 @@ export function deriveScenePartyMembers(
 ): PartyMember[][] {
   const members = initialMembers.map((member) => ({ ...member }));
   const sceneMembers: PartyMember[][] = [];
-  const npUseCounts = new Map<number, number>();
+  const npUseCounts = new Map<string | number, number>();
 
   for (const scene of scenes) {
     sceneMembers.push(members.map((member) => ({ ...member })));
 
     for (const turn of sceneTurns(scene)) {
-      applyTurnLineupChanges(members, turn, npUseCounts);
+      applyTurnLineupChanges(members, initialMembers, turn, npUseCounts);
     }
   }
 
@@ -227,7 +283,7 @@ export function deriveTurnPartyMembers(
   targetTurnIndex: number
 ): PartyMember[] {
   const members = initialMembers.map((member) => ({ ...member }));
-  const npUseCounts = new Map<number, number>();
+  const npUseCounts = new Map<string | number, number>();
 
   for (const [sceneIndex, scene] of scenes.entries()) {
     if (sceneIndex > targetSceneIndex) break;
@@ -236,7 +292,7 @@ export function deriveTurnPartyMembers(
       if (sceneIndex === targetSceneIndex && turnIndex >= targetTurnIndex) {
         return members.map((member) => ({ ...member }));
       }
-      applyTurnLineupChanges(members, turn, npUseCounts);
+      applyTurnLineupChanges(members, initialMembers, turn, npUseCounts);
     }
   }
 
@@ -260,20 +316,21 @@ function sceneTurns(scene: BattleScene): BattleTurn[] {
 
 function applyTurnLineupChanges(
   members: PartyMember[],
+  original: PartyMember[],
   turn: BattleTurn,
-  npUseCounts: Map<number, number>
+  npUseCounts: NpUseCounts
 ) {
   for (const action of turn.preparationActions ?? turn.servantActions) {
-    applyPreparationAction(members, action, "immediate");
+    applyPreparationAction(members, original, action, "immediate");
   }
 
   if ((turn.attackMode ?? "normal") === "normal") {
     for (const card of turn.attackPriority) {
-      applyAttackCard(members, card.card, npUseCounts);
+      applyAttackCard(members, card, npUseCounts);
     }
   }
 
   for (const action of turn.preparationActions ?? turn.servantActions) {
-    applyPreparationAction(members, action, "endOfTurn");
+    applyPreparationAction(members, original, action, "endOfTurn");
   }
 }

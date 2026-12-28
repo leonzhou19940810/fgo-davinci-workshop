@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 import pytest
 import mash_cv
+from mash_cv import runtime
 from mash_cv.cv import TemplateLoadError
 from .cv_test_support import (
     _clear_state,
@@ -116,7 +117,7 @@ class TestDetectScreen:
         if image.shape[1] != width:
             image = cv2.resize(image, (width, width * 9 // 16), interpolation=cv2.INTER_CUBIC)
         monkeypatch.setattr(
-            mash_cv.cv, "_ocr_region", lambda _img, _region: {"fragments": [], "fullText": ""}
+            runtime, "_ocr_region", lambda _img, _region: {"fragments": [], "fullText": ""}
         )
 
         detected = mash_cv._detect_screen(
@@ -247,10 +248,9 @@ class TestDetectScreen:
 
         mash_cv._load_templates(templates_dir)
         mash_cv._load_config(cv_json)
-        from mash_cv import cv as _cv_module
 
         monkeypatch.setattr(
-            _cv_module,
+            runtime,
             "_ocr_region",
             lambda _img, _region: {"fragments": [], "fullText": ""},
         )
@@ -260,7 +260,7 @@ class TestDetectScreen:
 
         result = mash_cv._read_bond_level_up(softened, debug=True)
 
-        anchor_threshold = _cv_module.config["screens"]["BattleResultBondLevelUp"]["read"][
+        anchor_threshold = runtime.config["screens"]["BattleResultBondLevelUp"]["read"][
             "anchor"
         ]["threshold"]
         assert result["ok"] is True, result.get("diagnostics")
@@ -303,7 +303,7 @@ class TestDetectScreen:
         img = cv2.imread(screenshot)
         assert img is not None
         monkeypatch.setattr(
-            mash_cv.cv,
+            runtime,
             "_ocr_region",
             lambda _img, _region: {"fragments": [], "fullText": ""},
         )
@@ -558,7 +558,7 @@ class TestDetectScreen:
 
 def test_bond_servant_match_prefers_exact_variant_over_perfect_substring(monkeypatch):
     from mash_cv import cv
-    monkeypatch.setattr(cv, "_load_servant_catalog", lambda: [
+    monkeypatch.setattr(runtime, "_load_servant_catalog", lambda: [
         {"nameCN": "贞德〔Alter〕", "id": 1},
         {"nameCN": "贞德·Alter·Santa·Lily", "id": 2},
     ])

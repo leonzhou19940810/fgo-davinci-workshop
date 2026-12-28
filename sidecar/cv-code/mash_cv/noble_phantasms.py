@@ -1,8 +1,4 @@
-"""Noble Phantasm card readiness and gauge recognition.
-
-Runtime services are imported inside readers to keep the protocol facade
-responsible for the single template/config/OCR/stream lifecycle.
-"""
+"""Noble Phantasm card readiness and gauge recognition."""
 
 from mash_cv.battle_digit_policy import compare_np_sequence
 from mash_cv.battle_digit_policy import decode_np_gauge
@@ -16,6 +12,7 @@ from typing import Optional
 import cv2
 import numpy as np
 import sys
+from mash_cv import runtime as _runtime
 from mash_cv import battle_digits as _battle_digits
 from mash_cv import recognition_geometry as _recognition_geometry
 from mash_cv.battle_layout import (
@@ -111,8 +108,6 @@ def _np_gauge_hundreds_slot_visible_model(
 def _np_gauge_hundreds_slot_visible(
     img: np.ndarray, region: dict
 ) -> Optional[bool]:
-    from mash_cv import cv as _runtime
-
     visible, _prediction, mismatch = _np_gauge_hundreds_slot_read(img, region)
     if mismatch is not None:
         raise _runtime.DigitRecognitionMismatch(mismatch)
@@ -122,8 +117,6 @@ def _np_gauge_hundreds_slot_visible(
 def _np_gauge_hundreds_slot_read(
     img: np.ndarray, region: dict
 ) -> tuple[Optional[bool], Optional[DigitPrediction], Optional[str]]:
-    from mash_cv import cv as _runtime
-
     legacy = _np_gauge_hundreds_slot_visible_legacy(img, region)
     if _runtime._digit_recognition_mode == "disabled":
         return legacy, None, None
@@ -234,8 +227,6 @@ def _find_noble_phantasms(
     also use the full percentage to populate ``gaugeHundredsVisible`` for
     pre-attack sampling, with fixed-slot recognition as the fallback.
     """
-    from mash_cv import cv as _runtime
-
     h, w = img.shape[:2]
     if h == 0 or w == 0 or not np_regions:
         return {"slots": [], "edgeThreshold": 0.0}

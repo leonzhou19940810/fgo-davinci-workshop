@@ -122,10 +122,24 @@ struct MaintenanceTask {
 
 const JOURNAL: &str = "battle-maintenance.json";
 
+fn journal_path(profile: &Path) -> PathBuf {
+    profile.join("workflows").join(JOURNAL)
+}
 fn path(app: &crate::ProfileApp) -> PathBuf {
-    crate::paths::profile_data_dir(app)
-        .join("workflows")
-        .join(JOURNAL)
+    journal_path(&crate::paths::profile_data_dir(app))
+}
+/// Only the summary, so a journal with an older task body still shows its card.
+pub(super) fn read_dock_history(
+    profile: &Path,
+) -> Result<Option<BattleMaintenanceSummary>, String> {
+    #[derive(Deserialize)]
+    struct Journal {
+        summary: BattleMaintenanceSummary,
+    }
+    Ok(
+        read_json_or_default::<Option<Journal>>(&journal_path(profile), "刷本补给与轮换")?
+            .map(|saved| saved.summary),
+    )
 }
 fn read(app: &crate::ProfileApp) -> Result<Option<MaintenanceTask>, String> {
     read_json_or_default(&path(app), "刷本补给与轮换")
@@ -287,7 +301,7 @@ pub(super) fn prepare_run(
             }
             .into(),
             completed_runs: 0,
-            remaining_runs: remaining_missions(config, 0),
+            remaining_runs: config.remaining_missions(0),
             purchased: 0,
             mana_prisms_spent: 0,
             purchase_limit: budget.map_or(0, |s| s.max_purchases),
@@ -743,13 +757,6 @@ pub(crate) fn checkpoint_pods(config: &RunConfig, route: Option<&BondRoute>, rep
     }
 }
 
-pub(crate) fn remaining_missions(config: &RunConfig, completed: u32) -> Option<u32> {
-    config
-        .max_mission_runs
-        .or_else(|| (!config.repeat_mission).then_some(1))
-        .map(|n| n.saturating_sub(completed))
-}
-
 fn subtract_recovery(config: &mut RunConfig, usage: &crate::runner::BattleRunApRecoveryUsage) {
     let limits = &mut config.ap_recovery_limits;
     limits.rainbow = limits.rainbow.map(|n| n.saturating_sub(usage.rainbow));
@@ -792,7 +799,7 @@ impl MaintenanceTask {
         usage: &crate::runner::BattleRunApRecoveryUsage,
     ) {
         self.summary.completed_runs = self.segment_base.saturating_add(completed);
-        self.summary.remaining_runs = remaining_missions(config, completed);
+        self.summary.remaining_runs = config.remaining_missions(completed);
         // A final checkpoint can follow a failed rotation. The journal may
         // already contain a newer successor list than this runner snapshot.
         let policy = self.config.auto_dreamfire.take();
@@ -879,7 +886,7 @@ fn request_gap(
         if s.route.is_none() {
             return Err("原任务未绑定关卡，无法自动返回同关；请从关卡资料绑定后重新开始".into());
         }
-        let remaining = remaining_missions(config, completed);
+        let remaining = config.remaining_missions(completed);
         if remaining == Some(0) {
             return Err("原定刷本场数已完成".into());
         }

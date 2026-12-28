@@ -30,5 +30,5 @@ pub(crate) mod rank_up_quest;
 pub(crate) mod resource_storage;
 pub(crate) mod runtime;
 pub(crate) mod settings;
-mod stream;
+pub(crate) mod stream;
 pub(crate) mod window_chrome;

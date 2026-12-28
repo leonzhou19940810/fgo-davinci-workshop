@@ -111,6 +111,7 @@ impl Runner {
             self.battle.current_scene_index,
             self.battle.current_turn_index,
             self.battle.executed_turn_key,
+            &self.battle.fought,
         );
         frontline_party_members(&full)
     }
@@ -123,6 +124,7 @@ impl Runner {
             self.battle.current_scene_index,
             self.battle.current_turn_index,
             self.battle.executed_turn_key,
+            &self.battle.fought,
         );
         let mut preparation_actions = Vec::new();
 

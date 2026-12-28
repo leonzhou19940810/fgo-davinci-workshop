@@ -249,15 +249,14 @@ pub(in crate::commands::automation) fn locate_raid_in_battle_session(
 pub(in crate::commands::automation) fn has_pending_ingress(
     app: &crate::ProfileApp,
 ) -> Result<bool, String> {
-    let path = crate::paths::profile_data_dir(app).join("workflows/activity-entry.json");
-    let receipt: Option<Receipt> = read_json_or_default(&path, "活动入场回执")?;
+    let receipt: Option<Receipt> = read_json_or_default(&receipt_path(app), "活动入场回执")?;
     Ok(receipt.is_some())
 }
 
 pub(super) fn open_entry(
     app: &crate::ProfileApp,
 ) -> Result<(std::path::PathBuf, std::fs::File, Option<Receipt>), String> {
-    let receipt_path = crate::paths::profile_data_dir(app).join("workflows/activity-entry.json");
+    let receipt_path = receipt_path(app);
     let lock = open_lock_file(&receipt_path.with_extension("lock")).map_err(|e| e.to_string())?;
     lock.try_lock().map_err(|_| "活动关卡定位正在执行")?;
     let prior = read_json_or_default(&receipt_path, "活动入场回执")?;

@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 import mash_cv
-from mash_cv import cv
+from mash_cv import cv, runtime
 
 ROOT = Path(__file__).resolve().parents[3]
 SCREENSHOTS = Path(__file__).parent / "test_data" / "screenshots"
@@ -16,10 +16,10 @@ SCREENSHOTS = Path(__file__).parent / "test_data" / "screenshots"
 
 @pytest.fixture(autouse=True)
 def scrollbar_config():
-    previous = cv.config
-    previous_templates = cv.templates.copy()
-    previous_static = cv.static_template_keys.copy()
-    previous_masks = cv.template_masks.copy()
+    previous = runtime.config
+    previous_templates = runtime.templates.copy()
+    previous_static = runtime.static_template_keys.copy()
+    previous_masks = runtime.template_masks.copy()
     config = json.loads((ROOT / "src-tauri/resources/servers/shared/cv.json").read_text())
     mash_cv._set_config(config)
     for stem in ("ui_scroll_bar_start", "ui_scroll_bar_end"):
@@ -27,17 +27,17 @@ def scrollbar_config():
         template, mask = cv._read_template_png(
             str(Path(__file__).parent / f"test_data/templates/shared/{stem}.png"), key,
         )
-        cv.templates[key] = template
-        cv.template_masks[key] = mask
-        cv.static_template_keys.add(key)
+        runtime.templates[key] = template
+        runtime.template_masks[key] = mask
+        runtime.static_template_keys.add(key)
     yield
     mash_cv._set_config(previous)
-    cv.templates.clear()
-    cv.templates.update(previous_templates)
-    cv.static_template_keys.clear()
-    cv.static_template_keys.update(previous_static)
-    cv.template_masks.clear()
-    cv.template_masks.update(previous_masks)
+    runtime.templates.clear()
+    runtime.templates.update(previous_templates)
+    runtime.static_template_keys.clear()
+    runtime.static_template_keys.update(previous_static)
+    runtime.template_masks.clear()
+    runtime.template_masks.update(previous_masks)
 
 
 def scrollbar_frame(fixture, size):
@@ -102,7 +102,7 @@ def test_shared_tips_ignore_rank_up_backgrounds_and_reject_a_missing_thumb(fixtu
     image = cv2.imread(str(SCREENSHOTS / "rank-up-quest" / fixture))
     image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
     # Exercise the production shared probes over the rank-up list's track.
-    elements = cv.config["screens"]["SupportSelect"]["variants"]["main"]["elements"]
+    elements = runtime.config["screens"]["SupportSelect"]["variants"]["main"]["elements"]
     for name in ("support_scroll_thumb_start", "support_scroll_thumb_end"):
         elements[name]["region"] = {"x": .94, "y": .12, "w": .06, "h": .72}
     upper = cv._find_element_by_name(image, "SupportSelect", "support_scroll_thumb_start")

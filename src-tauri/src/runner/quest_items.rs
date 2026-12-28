@@ -1,7 +1,7 @@
 //! Reconcile CN quest consumables before the runner enters the next battle.
 use super::prebattle::StoryFormationFrame;
 use super::*;
-use crate::commands::automation::cn_nav::capture_original_frame_until;
+use crate::adb::capture_original_frame_until;
 use crate::commands::settings::storm_pods::{self, PodEvidence, PodSource, PodUnlock};
 use crate::commands::settings::AdbDeviceSettings;
 use crate::screen::{NormRect, OcrFragment, QuestItems, TeapotState};

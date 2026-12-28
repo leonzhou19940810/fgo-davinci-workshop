@@ -505,7 +505,7 @@ fn navigate(
                             .iter()
                             .any(|f| {
                                 f.ocr_confidence >= 0.85
-                                    && super::cn_nav::canonical_alnum(&f.text) == "通知"
+                                    && crate::screen::ocr_text::canonical_alnum(&f.text) == "通知"
                             }))
                 {
                     Some(Menu::Terminal)

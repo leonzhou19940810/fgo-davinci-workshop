@@ -1,5 +1,6 @@
 """CV regression tests: noble phantasms; exercised through the public facade."""
 
+from mash_cv import runtime
 from mash_cv import battle_digits as _battle_digits
 from mash_cv import noble_phantasms as _noble_phantasms
 import json
@@ -32,7 +33,7 @@ class TestFindNoblePhantasms:
         from mash_cv import cv as _cv_module
         from mash_cv.digit_classifier import DigitPrediction
 
-        monkeypatch.setattr(_cv_module, "_digit_recognition_mode", "shadow")
+        monkeypatch.setattr(runtime, "_digit_recognition_mode", "shadow")
         monkeypatch.setattr(
             _noble_phantasms,
             "_np_gauge_hundreds_slot_visible_legacy",
@@ -71,7 +72,7 @@ class TestFindNoblePhantasms:
         from mash_cv import cv as _cv_module
         from mash_cv.digit_classifier import DigitPrediction
 
-        monkeypatch.setattr(_cv_module, "_digit_recognition_mode", "shadow")
+        monkeypatch.setattr(runtime, "_digit_recognition_mode", "shadow")
         monkeypatch.setattr(
             _noble_phantasms,
             "_np_gauge_hundreds_slot_visible_legacy",
@@ -128,7 +129,7 @@ class TestFindNoblePhantasms:
         from mash_cv import cv as _cv_module
         from mash_cv.digit_classifier import DigitPrediction
 
-        monkeypatch.setattr(_cv_module, "_digit_recognition_mode", "disabled")
+        monkeypatch.setattr(runtime, "_digit_recognition_mode", "disabled")
         monkeypatch.setattr(
             _noble_phantasms,
             "_np_gauge_hundreds_slot_visible_legacy",
@@ -168,7 +169,7 @@ class TestFindNoblePhantasms:
         from mash_cv import cv as _cv_module
         from mash_cv.digit_classifier import DigitPrediction
 
-        monkeypatch.setattr(_cv_module, "_digit_recognition_mode", "enabled")
+        monkeypatch.setattr(runtime, "_digit_recognition_mode", "enabled")
         monkeypatch.setattr(
             _battle_digits,
             "_predict_digit_in_region",

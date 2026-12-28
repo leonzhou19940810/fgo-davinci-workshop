@@ -124,6 +124,9 @@ jobs:
       - run: pnpm build
       - run: node --test scripts/__tests__/brand-copy-guard.test.mjs
       - run: node scripts/check-source-shape-guards.mjs
+      - run: node scripts/check-look-loops.mjs
+      - run: node scripts/check-boundaries.mjs
+      - run: node scripts/modules.mjs check
 
   build:
     name: Build ${{ matrix.platform }}

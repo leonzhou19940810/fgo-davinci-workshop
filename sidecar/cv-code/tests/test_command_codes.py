@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 import pytest
 
-from mash_cv import cv, command_codes
+from mash_cv import cv, command_codes, runtime
 
 
 SCREENSHOTS = Path(__file__).parent / "test_data/screenshots"
@@ -16,10 +16,10 @@ SHARED_TEMPLATES = Path(__file__).resolve().parents[3] / "src-tauri/resources/se
 @pytest.fixture(autouse=True)
 def card_templates(monkeypatch):
     for name in ("templates", "template_masks", "_template_source_paths", "_icon_color_sig"):
-        monkeypatch.setattr(cv, name, {})
-    monkeypatch.setattr(cv, "template_dirs", [])
-    monkeypatch.setattr(cv, "templates_dir", None)
-    monkeypatch.setattr(cv, "static_template_keys", set())
+        monkeypatch.setattr(runtime, name, {})
+    monkeypatch.setattr(runtime, "template_dirs", [])
+    monkeypatch.setattr(runtime, "templates_dir", None)
+    monkeypatch.setattr(runtime, "static_template_keys", set())
     cv._load_templates(str(SHARED_TEMPLATES / "battle"), key_prefix="shared/battle")
     cv._load_templates(str(SHARED_TEMPLATES.parents[1] / "jp/templates/battle"),
                        append=True, key_prefix="battle")

@@ -1,14 +1,10 @@
-"""Normalized template matching, scaling, masks and source lookup.
-
-Runtime services are imported inside readers to keep the protocol facade
-responsible for the single template/config/OCR/stream lifecycle.
-"""
+"""Normalized template matching, scaling and masks."""
 
 from mash_cv.recognition_diagnostics import record_match
 from typing import Optional
 import cv2
 import numpy as np
-import os
+from mash_cv import runtime as _runtime
 from mash_cv.battle_layout import (
     BATTLE_SPEED_TEMPLATE_KEYS,
     BATTLE_SPEED_TEMPLATE_REFERENCE_WIDTH,
@@ -16,9 +12,8 @@ from mash_cv.battle_layout import (
     COMMAND_CARD_STATUS_TEMPLATE_SCALES,
     STATIC_TEMPLATE_REFERENCE_WIDTH,
 )
-from mash_cv.bond_reading import (
-    BOND_LEVEL_TEMPLATE_SCALES,
-)
+
+BOND_LEVEL_TEMPLATE_SCALES = (1.0, 1.4, 1.8, 2.0, 2.2, 2.4, 2.5, 2.6, 2.8, 3.0)
 
 
 def _match_template_region(
@@ -89,8 +84,6 @@ def _score_template_region(
     template_reference_width: Optional[float] = None,
 ) -> dict:
     """Find the best template location and always return its normalized box."""
-    from mash_cv import cv as _runtime
-
     original_size = {"w": tmpl.shape[1], "h": tmpl.shape[0]}
     if len(tmpl.shape) == 3:
         tmpl = cv2.cvtColor(tmpl, cv2.COLOR_BGR2GRAY)
@@ -192,8 +185,6 @@ def _resize_template(tmpl: np.ndarray, size: dict | None) -> np.ndarray:
 
 
 def _effective_template_reference_width(template_key, template_reference_width=None):
-    from mash_cv import cv as _runtime
-
     if not template_key or template_key not in _runtime.static_template_keys:
         return None
     reference_width = template_reference_width
@@ -217,8 +208,6 @@ def _scale_static_template_for_image(
     template_reference_width: Optional[float] = None,
 ) -> np.ndarray:
     """Scale bundled templates from their configured reference width."""
-    from mash_cv import cv as _runtime
-
     if not template_key or template_key not in _runtime.static_template_keys:
         return tmpl
     frame_w = int(img.shape[1])
@@ -235,48 +224,6 @@ def _scale_static_template_for_image(
         return tmpl
     interpolation = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
     return cv2.resize(tmpl, (scaled_w, scaled_h), interpolation=interpolation)
-
-
-def _template_path_for_key(template_key: str) -> Optional[str]:
-    from mash_cv import cv as _runtime
-
-    if not _runtime.template_dirs:
-        return None
-    key = str(template_key).replace("\\", "/").strip("/")
-    if not key or key.startswith(".") or "/../" in f"/{key}/":
-        return None
-    for directory in reversed(_runtime.template_dirs):
-        path = os.path.normpath(os.path.join(directory, f"{key}.png"))
-        root = os.path.abspath(directory)
-        full = os.path.abspath(path)
-        if os.path.commonpath([root, full]) != root:
-            continue
-        if os.path.isfile(full):
-            return full
-    return None
-
-
-def _template_source_path_for_key(template_key: str) -> Optional[str]:
-    """Locate diagnostic source files without confusing logical keys with paths."""
-    from mash_cv import cv as _runtime
-
-    return _runtime._template_source_paths.get(template_key) or _template_path_for_key(template_key)
-
-
-def _template_load_error(
-    template_key: Optional[str] = None,
-    template_path: Optional[str] = None,
-) -> dict:
-    target = template_key or template_path or "unknown"
-    detail = f"template load failed: {target}"
-    if template_key and template_path:
-        detail += f" ({template_path})"
-    result = {"errorCode": "template_load_failed", "error": detail}
-    if template_key is not None:
-        result["templateKey"] = template_key
-    if template_path is not None:
-        result["templatePath"] = template_path
-    return result
 
 
 def _match_template_region_multiscale(

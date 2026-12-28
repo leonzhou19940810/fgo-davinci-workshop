@@ -17,7 +17,7 @@ pub(super) fn canonical(text: &str) -> String {
         .replace('Ⅵ', "VI")
         .replace('Ⅶ', "VII")
         .replace('Ⅷ', "VIII");
-    crate::commands::automation::cn_nav::canonical_alnum(&normalized)
+    crate::screen::ocr_text::canonical_alnum(&normalized)
 }
 pub(super) fn unique(rows: &[OcrFragment], text: &str, bounds: NormRect) -> Option<Point> {
     let expected = canonical(text);
@@ -134,7 +134,7 @@ pub(super) fn supplement_grand_class(
     Ok(())
 }
 pub(super) fn is_grand_list_row_text(text: &str) -> bool {
-    let normalized = crate::commands::automation::cn_nav::normalize_cjk_ocr_variants(text);
+    let normalized = crate::screen::ocr_text::normalize_cjk_ocr_variants(text);
     ["冠位钻研战", "冠位认定战", "冠位解放战"]
         .iter()
         .any(|prefix| {
@@ -230,7 +230,7 @@ fn is_valid_roman_tier(s: &str) -> bool {
 /// (`地`/`火`/`水`/`风`), or trailing bleed text returns `None` so fade-in OCR
 /// glitches wait as `Unreadable` rather than raising a false mismatch.
 fn parse_grand_quest_title(text: &str) -> Option<GrandQuestTitle> {
-    let normalized = crate::commands::automation::cn_nav::normalize_cjk_ocr_variants(text);
+    let normalized = crate::screen::ocr_text::normalize_cjk_ocr_variants(text);
     let trimmed = normalized.trim();
     let (kind, rest) = ["冠位钻研战", "冠位认定战", "冠位解放战"]
         .into_iter()
@@ -510,9 +510,9 @@ pub(crate) enum RaidList {
 // Keep punctuation: slashes distinguish counters from levels, and both
 // kinds of star are meaningful in the CN difficulty column.
 fn raid_compact_text(text: &str) -> String {
-    crate::commands::automation::cn_nav::normalize_cjk_ocr_variants(text)
+    crate::screen::ocr_text::normalize_cjk_ocr_variants(text)
         .chars()
-        .map(crate::commands::automation::cn_nav::fold_full_width)
+        .map(crate::screen::ocr_text::fold_full_width)
         .filter(|c| !c.is_whitespace())
         .collect()
 }

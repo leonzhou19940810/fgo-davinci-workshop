@@ -518,6 +518,7 @@ impl<'a> DraftParty<'a> {
             &mut self.members,
             &self.original_members,
             turn,
+            None,
             &mut self.np_use_counts,
         );
     }

@@ -31,6 +31,7 @@ pub(crate) fn ensure_default_project(
     app: crate::ProfileApp,
     state: crate::ProfileState<Mutex<AppUiSettings>>,
 ) -> Result<(), String> {
+    crate::commands::automation::cn_chapter_clear::settle_saved_swaps(&app);
     let _guard = app.state::<ProjectStoreLock>().inner().lock()?;
     let mut settings = state.lock().map_err(|error| error.to_string())?;
     ensure_default_project_from_root(&profile_data_dir(&app), &mut settings)

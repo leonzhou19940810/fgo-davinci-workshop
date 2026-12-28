@@ -232,24 +232,17 @@ pub fn debug_read_bond_level_up(
 pub fn debug_list_templates(
     app: crate::ProfileApp,
     server_state: crate::ProfileState<Mutex<Server>>,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let server = current_server(&server_state);
     let mut keys = Vec::new();
     for spec in resolve_template_dirs(&app, server) {
-        match collect_template_keys(
+        collect_template_keys(
             &spec.dir,
             &spec.dir,
             spec.key_prefix.as_deref().unwrap_or(""),
             &mut keys,
-        ) {
-            Ok(()) => {}
-            Err(e) => {
-                eprintln!(
-                    "[debug_list_templates] cannot read {}: {e}",
-                    spec.dir.display()
-                );
-            }
-        }
+        )
+        .map_err(|e| format!("无法读取模板目录 {}：{e}", spec.dir.display()))?;
     }
     keys.sort();
     keys.dedup();
@@ -257,7 +250,7 @@ pub fn debug_list_templates(
         "[debug_list_templates] {} template(s) for server={server}",
         keys.len(),
     );
-    keys
+    Ok(keys)
 }
 
 fn collect_template_keys(
@@ -385,8 +378,8 @@ pub fn debug_shutdown(debug_state: crate::ProfileState<DebugSidecar>) -> Result<
 /// for display in the debug UI. Returns static data — no device/sidecar
 /// interaction required.
 #[tauri::command]
-pub fn debug_get_runner_coordinates() -> runner::DebugCoordinates {
-    runner::debug_coordinates()
+pub fn debug_get_runner_coordinates() -> Result<runner::DebugCoordinates, String> {
+    Ok(runner::debug_coordinates())
 }
 
 /// Run the command-card detector against the most recent debug screenshot.
@@ -484,22 +477,15 @@ pub(crate) use support::*;
 /// ``card_servant_*.png`` file. The Debug UI uses this to populate the
 /// candidate-id picker without the user having to know what ships.
 #[tauri::command]
-pub fn debug_list_servant_assets(app: crate::ProfileApp) -> Vec<u32> {
-    let Some(dir) = resolve_servant_assets_dir(&app) else {
-        eprintln!("[debug_list_servant_assets] no assets dir resolved");
-        return Vec::new();
-    };
+pub fn debug_list_servant_assets(app: crate::ProfileApp) -> Result<Vec<u32>, String> {
+    let dir = resolve_servant_assets_dir(&app).ok_or("从者素材尚未安装，请先在资源管理下载")?;
+    list_servant_assets(&dir)
+}
+
+fn list_servant_assets(dir: &std::path::Path) -> Result<Vec<u32>, String> {
     let mut ids: Vec<u32> = Vec::new();
-    let entries = match fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!(
-                "[debug_list_servant_assets] cannot read {}: {e}",
-                dir.display()
-            );
-            return Vec::new();
-        }
-    };
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("无法读取从者素材目录 {}：{e}", dir.display()))?;
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_dir() {
@@ -535,7 +521,26 @@ pub fn debug_list_servant_assets(app: crate::ProfileApp) -> Vec<u32> {
         ids.len(),
         dir.display()
     );
-    ids
+    Ok(ids)
+}
+
+#[cfg(test)]
+mod asset_listing_tests {
+    use super::*;
+
+    /// An unreadable folder used to look exactly like an empty one.
+    #[test]
+    fn an_unreadable_folder_is_an_error_and_an_empty_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(list_servant_assets(dir.path()), Ok(Vec::new()));
+        let servant = dir.path().join("16");
+        fs::create_dir(&servant).unwrap();
+        fs::write(servant.join("card_servant_1.png"), b"").unwrap();
+        assert_eq!(list_servant_assets(dir.path()), Ok(vec![16]));
+        let missing = dir.path().join("missing");
+        assert!(list_servant_assets(&missing).unwrap_err().contains("missing"));
+        assert!(collect_template_keys(&missing, &missing, "", &mut Vec::new()).is_err());
+    }
 }
 
 /// Pre-warm the debug sidecar process so the first user interaction with the

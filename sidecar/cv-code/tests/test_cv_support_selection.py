@@ -1,5 +1,6 @@
 """CV regression tests: support selection; exercised through the public facade."""
 
+from mash_cv import runtime
 from mash_cv import support_anchors as _support_anchors
 from mash_cv import support_rows as _support_rows
 import json
@@ -39,7 +40,7 @@ def test_find_supports_matches_overwrite_name_alias_with_np_pair(monkeypatch):
             None,
         )
 
-    monkeypatch.setattr(cv, "_get_ocr", lambda: fake_ocr)
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: fake_ocr)
     monkeypatch.setattr(_support_anchors, "_support_find_confirm_button_anchors", lambda _img: [])
     monkeypatch.setattr(_support_anchors, "_support_grand_badge_scores_per_anchor", lambda _img, _anchors: None)
 
@@ -82,7 +83,7 @@ def test_find_supports_uses_anchor_row_recognition_without_full_detector(monkeyp
     img[281:397, 270:640] = (170, 140, 110)
     anchors = [{"x": 0.85, "y": 0.20, "w": 0.07, "h": 0.06}]
     ocr = FakeOcr()
-    monkeypatch.setattr(cv, "_get_ocr", lambda: ocr)
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: ocr)
     monkeypatch.setattr(
         _support_anchors, "_support_find_confirm_button_anchors", lambda _img: anchors
     )
@@ -253,7 +254,7 @@ def test_find_supports_falls_back_to_full_list_ocr_after_anchor_miss(monkeypatch
         return probe_panel(image, anchor_y)
 
     monkeypatch.setattr(_support_rows, "_support_text_panel_position", count_panel_probe)
-    monkeypatch.setattr(cv, "_get_ocr", lambda: ocr)
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: ocr)
     monkeypatch.setattr(
         _support_anchors, "_support_find_confirm_button_anchors", lambda _img: anchors
     )
@@ -289,7 +290,7 @@ def test_find_supports_name_only_fallback_uses_overwrite_name_alias(monkeypatch)
     def fake_ocr(_crop):
         return ([(box_name, "大いなる石像神", 0.98)], None)
 
-    monkeypatch.setattr(cv, "_get_ocr", lambda: fake_ocr)
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: fake_ocr)
     monkeypatch.setattr(_support_anchors, "_support_find_confirm_button_anchors", lambda _img: [])
     monkeypatch.setattr(_support_anchors, "_support_grand_badge_scores_per_anchor", lambda _img, _anchors: None)
 
@@ -332,7 +333,7 @@ def test_find_supports_requires_variant_np_for_same_name_siblings(
             fragments.append((box_np, observed_np, 0.97))
         return (fragments, None)
 
-    monkeypatch.setattr(cv, "_get_ocr", lambda: fake_ocr)
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: fake_ocr)
     monkeypatch.setattr(_support_anchors, "_support_find_confirm_button_anchors", lambda _img: [])
     monkeypatch.setattr(_support_anchors, "_support_grand_badge_scores_per_anchor", lambda _img, _anchors: None)
 
@@ -381,7 +382,7 @@ def test_find_supports_distinguishes_sibling_servant_variants(
     def fake_ocr(_crop):
         return ([(box_name, observed_name, 0.98)], None)
 
-    monkeypatch.setattr(cv, "_get_ocr", lambda: fake_ocr)
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: fake_ocr)
     monkeypatch.setattr(_support_anchors, "_support_find_confirm_button_anchors", lambda _img: [])
     monkeypatch.setattr(_support_anchors, "_support_grand_badge_scores_per_anchor", lambda _img, _anchors: None)
 
@@ -423,7 +424,7 @@ def test_find_supports_diagnostics_include_confirm_button_anchors(monkeypatch):
 
     # Force OCR off so we exercise the no-rows path (this is the path
     # the runner hits while scrolling for a yet-unseen servant).
-    monkeypatch.setattr(cv, "_get_ocr", lambda: None)
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: None)
 
     result = cv._find_supports(
         img,
@@ -450,7 +451,7 @@ def test_find_supports_confirm_button_anchors_empty_when_no_buttons(monkeypatch)
     _load_cn_support_templates()
     img = np.full((1440, 2560, 3), 96, dtype=np.uint8)
 
-    monkeypatch.setattr(cv, "_get_ocr", lambda: None)
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: None)
 
     result = cv._find_supports(
         img,
@@ -467,7 +468,7 @@ def test_find_supports_confirm_button_anchors_empty_when_no_buttons(monkeypatch)
 
 def test_grand_badge_scores_fail_when_required_icon_is_missing(monkeypatch):
     from mash_cv import cv
-    monkeypatch.setattr(cv, "templates", {})
+    monkeypatch.setattr(runtime, "templates", {})
     img = np.full((1440, 2560, 3), 96, dtype=np.uint8)
     anchors = [{"x": 0.85, "y": 0.43, "w": 0.07, "h": 0.06}]
     with pytest.raises(TemplateLoadError, match="icon_grand_craft_essence"):
@@ -491,7 +492,7 @@ def test_find_supports_surfaces_grand_section_diagnostics(monkeypatch):
 
     _load_cn_support_templates()
     img = cv2.imread(fixture, cv2.IMREAD_COLOR)
-    monkeypatch.setattr(cv, "_get_ocr", lambda: None)
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: None)
     result = cv._find_supports(
         img,
         cv.SUPPORT_LIST_REGION,

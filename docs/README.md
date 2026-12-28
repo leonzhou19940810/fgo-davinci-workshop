@@ -4,6 +4,7 @@
 
 ## 架构与开发
 
+- [模块地图](module-map.md)：出问题先看哪里、文件归谁、改完跑哪些测试。
 - [模块结构](module-structure.md)：代码目录、职责与扩展约定。
 - [Windows 开发](windows.md)：依赖、本地构建和 MuMu 画面采集排查。
 - [mash-cv](../sidecar/cv-code/README.md)：Python 环境、通信协议、测试与打包。

@@ -18,6 +18,7 @@ import type {
 } from "../../types/craftEssence";
 import type { SupportGrandBondCeMode } from "../../types/project";
 import { useCeCards } from "./contentGridAssets";
+import { SUPPORT_CE_LIMIT } from "./supportCraftEssenceLimit";
 import { useCraftEssencePickerData } from "./useCraftEssencePickerData";
 
 function BonusContent({ detail }: { detail: CraftEssenceBonusDetail }) {
@@ -50,7 +51,6 @@ interface CraftEssenceSelectDialogProps {
 const ROW_HEIGHT = 40;
 const OVERSCAN = 4;
 const VIEWPORT_H = 420;
-const MAX_SUPPORT_CES = 10;
 const RARITY_FILTER_OPTIONS = [null, 5, 4, 3, 2, 1] as const;
 
 const CATEGORY_FILTER_OPTIONS: {
@@ -147,7 +147,7 @@ function OpenCraftEssenceSelectDialog({
   const [pendingCes, setPendingCes] = useState<CraftEssence[] | null>(null);
   const [pendingMlbRequired, setPendingMlbRequired] = useState<boolean | null>(null);
   const existingCount = multiSelect?.existingCount ?? 0;
-  const canSelectMultiple = multiSelect && !grandBondOnly && existingCount < MAX_SUPPORT_CES;
+  const canSelectMultiple = multiSelect && !grandBondOnly && existingCount < SUPPORT_CE_LIMIT;
   const selectedCes = canSelectMultiple ? pendingCes : null;
   const selectedIds = useMemo(() => new Set(selectedCes?.map(ce => ce.id)), [selectedCes]);
   const totalCount = existingCount + selectedIds.size;
@@ -172,7 +172,7 @@ function OpenCraftEssenceSelectDialog({
   }, [craftEssences, recommendedIds, grandBondOnly, search, categoryFilter, rarityFilter, onlyOwned, ownedCeIds]);
   const disabledIdSet = useMemo(() => new Set(disabledIds), [disabledIds]);
   const isDisabled = useCallback(
-    (id: number) => disabledIdSet.has(id) || (totalCount >= MAX_SUPPORT_CES && !selectedIds.has(id)),
+    (id: number) => disabledIdSet.has(id) || (totalCount >= SUPPORT_CE_LIMIT && !selectedIds.has(id)),
     [disabledIdSet, totalCount, selectedIds]
   );
 
@@ -396,7 +396,7 @@ function OpenCraftEssenceSelectDialog({
                     setPendingMlbRequired(null);
                   }}
                 />
-                <Text size="2">多选礼装（最多 {MAX_SUPPORT_CES} 张）</Text>
+                <Text size="2">多选礼装（最多 {SUPPORT_CE_LIMIT} 张）</Text>
               </label>
             )}
             {onGrandBondCeModeChange && (
@@ -522,7 +522,7 @@ function OpenCraftEssenceSelectDialog({
         </div>
         {multiSelect && selectedCes && (
           <Flex mt="3" align="center" justify="between" gap="3">
-            <Text size="2" color="gray" aria-live="polite">已选 {totalCount}/{MAX_SUPPORT_CES} 张</Text>
+            <Text size="2" color="gray" aria-live="polite">已选 {totalCount}/{SUPPORT_CE_LIMIT} 张</Text>
             <Flex gap="2">
               <Dialog.Close>
                 <Button type="button" color="gray" variant="soft">取消</Button>

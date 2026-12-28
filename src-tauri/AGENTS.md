@@ -5,7 +5,7 @@
 ### Frontend ↔ Backend Communication
 
 - Use `invoke()` from `@tauri-apps/api/core` for all frontend-to-backend calls. Never use `fetch` or direct HTTP for IPC.
-- Define Tauri commands in `src-tauri/src/lib.rs` with `#[tauri::command]` and register them in `invoke_handler![...]`.
+- Define Tauri commands with `#[tauri::command]` in the domain module under `commands/` that owns them, and register them in `.invoke_handler(tauri::generate_handler![...])` in `src-tauri/src/lib.rs`.
 - Keep command functions small — delegate business logic to separate modules as the codebase grows.
 - Always return `Result<T, String>` (or a typed error) from commands so the frontend can handle failures gracefully.
 
@@ -22,7 +22,7 @@
 ### Security
 
 - Define capabilities in `src-tauri/capabilities/` with the minimum permissions needed. Avoid granting blanket permissions.
-- Set a proper CSP in `tauri.conf.json` for production builds (`"csp"` is currently `null`).
+- Production builds use the CSP in `tauri.conf.json`; the platform files must not replace it. A new remote host needs its own entry (quest maps load from `static.atlasacademy.io`). Radix adds `<style>` elements at runtime, so `style-src` allows inline styles and Tauri must not add a nonce there. `tauri dev` loads the page from Vite and does not apply it: check changes with a release build.
 - Never expose file system or shell access to the webview unless explicitly required and scoped.
 
 ### Type Safety Across the Boundary
@@ -47,9 +47,10 @@
 
 ## Device Automation
 
-- **Always jitter taps and swipes.** Every ADB tap / swipe issued by the runner must add a small random per-axis pixel offset (currently ±`TAP_JITTER_PX` in `src-tauri/src/runner/mod.rs`) before sending the coordinates to the device. Two consecutive runs of the same automation should never produce byte-identical input streams — exact, repeated coordinates are the easiest signal a game's anti-cheat can flag. The jitter must be applied at the lowest layer (`Runner::tap_at` / `swipe_at`) so callers can keep using clean normalized `Point` constants without worrying about it.
+- **Always jitter taps and swipes.** Every ADB tap / swipe issued by the runner must add a small random per-axis pixel offset (`jitter_offset` in `src-tauri/src/touch/mod.rs`) before sending the coordinates to the device. Two consecutive runs of the same automation should never produce byte-identical input streams — exact, repeated coordinates are the easiest signal a game's anti-cheat can flag. The jitter is applied at the lowest layer (`touch::build` and its helpers) so callers can keep using clean normalized `Point` constants without worrying about it.
 - **Pick jitter bounds that stay inside button hit-boxes.** A handful of pixels is enough; do not jitter so much that you risk missing the intended UI element on smaller resolutions.
 - **Keep state-machine docs in sync.** Any change to automation states, screen routing, template probes, screen `variants` in `cv.json`, or state transitions must update the matching document under `docs/state-machines/` in the same change. Battle runner changes belong in `docs/state-machines/battle-automation.md`; enhancement runner changes belong in `docs/state-machines/enhancement-automation.md`.
+- **Judge a game page through `screen/look.rs`.** One frame proves nothing except a full match: pages fade in and buttons pulse. Use `watch_page` with a `Patience`, `Steady` when nothing is known beforehand, and `none_if_absent` when "not there" is an answer. A look must not tap, because it may be repeated; clear or press between the looks (`Menu::matching_cleared`). `node scripts/check-look-loops.mjs` finds taps inside a look and counts the private waits that are left per file in `scripts/look-loops.json`; they may only become fewer (`--lower` takes over a lower number). Attack and skill timing, and the bounded price checks before a quest is entered, keep their own rules.
 - **Keep `cv.json` screen semantics strict.** `screen` indicates the current base screen. `variant` means a different view of that same base screen after taking action, while still remaining on that screen. `elements` are used for interaction targets or status probes. Do not encode status as a variant; for example `menuCollapsed`, `menuOpen`, dialog-open, actionable, and not-ready are statuses and must be represented by elements inside a variant. Every screen must define at least `variants.main`, even when it has no elements.
 
 ## Testing

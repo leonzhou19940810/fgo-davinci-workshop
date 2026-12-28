@@ -1,11 +1,8 @@
-"""Support craft essence artwork and decoration verification.
-
-Runtime services are imported inside readers to keep the protocol facade
-responsible for the single template/config/OCR/stream lifecycle.
-"""
+"""Support craft essence artwork and decoration verification."""
 
 import cv2
 import numpy as np
+from mash_cv import runtime as _runtime
 from mash_cv import recognition_geometry as _recognition_geometry
 from mash_cv import template_matching as _template_matching
 from mash_cv.cache_utils import BoundedLruCache
@@ -109,8 +106,6 @@ def _load_ce_template(
     the template matches the on-screen icon dimensions). Cached per
     ``(path, target_w, target_h)`` so repeated row checks pay the
     read/resize cost only once."""
-    from mash_cv import cv as _runtime
-
     key = (path, target_w, target_h)
     cached = _ce_template_cache.get(key)
     if cached is not None:
@@ -510,8 +505,6 @@ def _verify_ce_decoration_icon(
     threshold: float = CE_DECORATION_ICON_THRESHOLD,
 ) -> dict:
     """Match an optional CE decoration icon inside a CE-relative search box."""
-    from mash_cv import cv as _runtime
-
     abs_region = {
         "x": float(ce_region["x"]) + float(rel_region["x"]) * float(ce_region["w"]),
         "y": float(ce_region["y"]) + float(rel_region["y"]) * float(ce_region["h"]),

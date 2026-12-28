@@ -17,7 +17,8 @@ The Tauri development build reads Python source from this directory, using the i
 
 | Path | Purpose |
 | --- | --- |
-| `mash_cv/cv.py` | Stable command/API facade; owns template/config, OCR and stream lifecycles |
+| `mash_cv/cv.py` | Stable command/API facade; owns the stream lifecycle |
+| `mash_cv/runtime.py` | Shared template, config, server and OCR worker state |
 | `mash_cv/template_matching.py`, `screen_detection.py`, `recognition_geometry.py` | Shared template matching, screen probes and coordinates |
 | `mash_cv/battle_digits.py`, `level_digits.py` | Battle progress, critical/turn digits and level readers |
 | `mash_cv/battle_cards.py`, `noble_phantasms.py`, `servant_faces.py`, `battle_layout.py` | Cards, NP readiness, face/artwork caches and battle layout |

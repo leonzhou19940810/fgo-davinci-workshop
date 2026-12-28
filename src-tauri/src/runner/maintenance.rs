@@ -1,12 +1,38 @@
-//! Optional between-battle checks; ordinary tasks retain their existing path.
+//! Everything a battle asks of the workflow that sent it: restocking, changing
+//! seats, a full inventory, going back in, dreamfire and story apples. No other
+//! runner file calls a workflow. Ordinary tasks retain their existing path.
+use crate::screen::ConfirmFailure;
 use super::*;
 use crate::commands::automation::{
-    cn_battle_maintenance as maintenance, cn_bond_rotation as rotation, cn_storm_pod_shop as shop,
+    cn_battle_maintenance as maintenance, cn_bond_rotation as rotation, cn_bond_workflow,
+    cn_chapter_clear, cn_storm_pod_shop as shop,
 };
 
-use crate::commands::automation::cn_chapter_clear::ChapterRotationOwner;
+pub(crate) use crate::commands::automation::cn_battle_maintenance::BondHandling;
+pub(crate) use crate::commands::automation::cn_bond_workflow::BondRoute;
+pub(crate) use crate::commands::automation::cn_chapter_clear::ChapterRotationOwner;
 use crate::models::Project;
 use rotation::game::RotationCheck;
+
+/// Why this run ends here and the workflow has to act before the next battle.
+#[derive(Clone, Copy)]
+pub(super) enum Handover {
+    Restock,
+    Rotation,
+    InventoryFull,
+    /// The chosen support is gone and the game went back to the terminal.
+    Reentry,
+}
+
+/// Submit one story apple within what the chapter workflow allows.
+pub(super) fn reserve_story_apple(
+    app: &crate::ProfileApp,
+    run_cancel: &Arc<AtomicBool>,
+    item: ApRecoveryItem,
+    submit: impl FnOnce() -> Result<(), ConfirmFailure>,
+) -> Result<(), ConfirmFailure> {
+    cn_chapter_clear::reserve_story_apple(app, run_cancel, item, submit)
+}
 
 enum RotationOwner {
     Maintenance(String),
@@ -137,6 +163,45 @@ impl Runner {
         false
     }
 
+    /// Saves what is done and what is left, before the run ends. A replay without
+    /// an app has no workflow to tell.
+    pub(super) fn hand_over(&self, why: Handover) -> Result<(), String> {
+        let Some(app) = self.io.app() else { return Ok(()) };
+        let request = match why {
+            Handover::Restock => maintenance::request_restock,
+            Handover::Rotation => maintenance::request_rotation,
+            Handover::InventoryFull => maintenance::request_inventory_enhance,
+            Handover::Reentry => maintenance::request_reentry,
+        };
+        request(
+            app,
+            &self.config,
+            self.completed_mission_runs,
+            &self.ap_recovery_usage,
+        )
+    }
+
+    /// Leaves a dreamfire ticket for the servant at the cap. `authorized` is the one
+    /// the player listed for automatic dreamfire.
+    pub(super) fn hand_over_full_bond(
+        &self,
+        read: &BondLevelUpReadResult,
+        completed: u32,
+        authorized: Option<u32>,
+    ) -> Result<(), String> {
+        let Some(app) = self.io.app() else { return Ok(()) };
+        let route = self.bond_route.clone();
+        let (config, usage) = (&self.config, &self.ap_recovery_usage);
+        match authorized {
+            Some(id) => cn_bond_workflow::capture_auto_bond_stop(
+                app, config, completed, read, route, usage, id,
+            ),
+            None => {
+                cn_bond_workflow::capture_bond_stop(app, config, completed, read, route, usage)
+            }
+        }
+    }
+
     pub(crate) fn maintenance_checkpoint(&mut self) -> AutomationResult<()> {
         let Some(app) = self.io.app() else { return Ok(()); };
         maintenance::checkpoint(
@@ -151,9 +216,9 @@ impl Runner {
     pub(super) fn maintenance_bond_handling(
         &self,
         read: &BondLevelUpReadResult,
-    ) -> Result<maintenance::BondHandling, String> {
+    ) -> Result<BondHandling, String> {
         if self.config.chapter_clear {
-            return Ok(maintenance::BondHandling::Ordinary);
+            return Ok(BondHandling::Ordinary);
         }
         let Some(id) = self
             .config
@@ -161,13 +226,13 @@ impl Runner {
             .as_deref()
             .filter(|_| self.server == Server::Cn)
         else {
-            return Ok(maintenance::BondHandling::Ordinary);
+            return Ok(BondHandling::Ordinary);
         };
         if !self.config.handles_post_battle_bond() {
-            return Ok(maintenance::BondHandling::Ordinary);
+            return Ok(BondHandling::Ordinary);
         }
         let Some(level) = read.bond_level_after else {
-            return Ok(maintenance::BondHandling::Ordinary);
+            return Ok(BondHandling::Ordinary);
         };
         let Some(name) = read
             .servant_name_matched
@@ -184,9 +249,9 @@ impl Runner {
                 return Err("未能核对满绊从者，已暂停自动梦火".into());
             }
             return Ok(if needs_bond_name(self.server, &self.config, read) {
-                maintenance::BondHandling::RecheckTeam
+                BondHandling::RecheckTeam
             } else {
-                maintenance::BondHandling::Ordinary
+                BondHandling::Ordinary
             });
         };
         maintenance::bond_handling(
@@ -340,12 +405,7 @@ impl Runner {
         if self.is_cancelled() || self.should_stop_after_current() {
             return Ok(());
         }
-        if let Err(error) = maintenance::request_rotation(
-            self.app(),
-            &self.config,
-            self.completed_mission_runs,
-            &self.ap_recovery_usage,
-        ) {
+        if let Err(error) = self.hand_over(Handover::Rotation) {
             self.fail_action("BattleMaintenance", "返回编队核对候补", error);
             return Ok(());
         }
@@ -469,12 +529,7 @@ impl Runner {
             }
             self.clock.sleep(Duration::from_millis(250));
         }
-        if let Err(error) = maintenance::request_restock(
-            self.app(),
-            &self.config,
-            self.completed_mission_runs,
-            &self.ap_recovery_usage,
-        ) {
+        if let Err(error) = self.hand_over(Handover::Restock) {
             self.fail_action("BattleMaintenance", "保存补购任务", error);
             return Ok(true);
         }

@@ -119,7 +119,7 @@ describe("BattlePage", () => {
     if (hasRoute) await user.click(await screen.findByRole("button", { name: "不关联此关卡" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "开始任务" })).toBeEnabled());
     await user.click(screen.getByRole("button", { name: "开始任务" }));
-    expect(invoke).toHaveBeenCalledWith("start_automation", { config: expect.any(Object) });
+    expect(invoke).toHaveBeenCalledWith("start_automation", { request: { projectId: PROJECT.id, quartzConfirmed: false } });
   });
 
   it("does not mistake a rejected route read for a confirmed empty route", async () => {
@@ -157,24 +157,12 @@ describe("BattlePage", () => {
 
     await waitFor(() => {
       expect(invoke).toHaveBeenCalledWith("start_automation", {
-        config: expect.objectContaining({
-          projectId: "project-1",
-          repeatMission: false,
-          maxMissionRuns: 100,
-          apRecoveryOrder: "largeFirst",
-          apRecoveryItems: ["gold", "copper", "rainbow"],
-          apRecoveryLimits: expect.objectContaining({
-            gold: 2,
-            copper: null,
-            rainbow: 3,
-          }),
-          supportCraftEssenceIds: [1485],
-        }),
+        request: { projectId: "project-1", quartzConfirmed: true },
       });
     });
   });
 
-  it("persists small-first without changing the enabled items and passes it to the runner", async () => {
+  it("persists small-first without changing the enabled items before the run starts", async () => {
     const user = userEvent.setup();
     mockProjectCommands();
     renderBattlePage({ ...PROJECT, apRecoveryItems: ["silver", "copper"] });
@@ -186,7 +174,7 @@ describe("BattlePage", () => {
     }));
     await user.click(screen.getByRole("button", { name: "开始任务" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_automation", {
-      config: expect.objectContaining({ apRecoveryOrder: "smallFirst", apRecoveryItems: ["silver", "copper"] }),
+      request: { projectId: PROJECT.id, quartzConfirmed: false },
     }));
   });
 
@@ -298,7 +286,7 @@ it("disables AP order when no apples are checked and one-click selects all 4 app
 it("keeps cleared apples across rapid repeat-mode change before update_project resolves", async () => {
   const user = userEvent.setup();
   const pendingUpdates: Array<{ project: Project; resolve: () => void }> = [];
-  const startedConfigs: unknown[] = [];
+  const started: unknown[] = [];
   vi.mocked(invoke).mockImplementation((cmd, args) => {
     if (cmd === "update_project") {
       const project = (args as { project: Project }).project;
@@ -307,7 +295,7 @@ it("keeps cleared apples across rapid repeat-mode change before update_project r
       });
     }
     if (cmd === "start_automation") {
-      startedConfigs.push((args as { config: unknown }).config);
+      started.push(args);
       return Promise.resolve(null);
     }
     return Promise.resolve(null);
@@ -338,17 +326,14 @@ it("keeps cleared apples across rapid repeat-mode change before update_project r
   expect(screen.getByRole("checkbox", { name: /黄金果实/ })).not.toBeChecked();
 
   await user.click(screen.getByRole("button", { name: "开始任务" }));
-  await waitFor(() => expect(startedConfigs).toHaveLength(1));
-  expect(startedConfigs[0]).toMatchObject({
-    repeatMission: true,
-    apRecoveryItems: [],
-  });
+  await waitFor(() => expect(started).toHaveLength(1));
+  expect(started[0]).toEqual({ request: { projectId: PROJECT.id, quartzConfirmed: false } });
 });
 
 it("keeps unchecked Saint Quartz across rapid select-all-apples and priority switch before update_project resolves", async () => {
   const user = userEvent.setup();
   const pendingUpdates: Array<{ project: Project; resolve: () => void }> = [];
-  const startedConfigs: unknown[] = [];
+  const started: unknown[] = [];
   vi.mocked(invoke).mockImplementation((cmd, args) => {
     if (cmd === "update_project") {
       const project = (args as { project: Project }).project;
@@ -357,7 +342,7 @@ it("keeps unchecked Saint Quartz across rapid select-all-apples and priority swi
       });
     }
     if (cmd === "start_automation") {
-      startedConfigs.push((args as { config: unknown }).config);
+      started.push(args);
       return Promise.resolve(null);
     }
     return Promise.resolve(null);
@@ -393,9 +378,6 @@ it("keeps unchecked Saint Quartz across rapid select-all-apples and priority swi
 
   await user.click(screen.getByRole("button", { name: "开始任务" }));
   expect(screen.queryByRole("button", { name: "确认开始" })).not.toBeInTheDocument();
-  await waitFor(() => expect(startedConfigs).toHaveLength(1));
-  expect(startedConfigs[0]).toMatchObject({
-    apRecoveryItems: ["gold", "silver", "bronze", "copper"],
-    apRecoveryOrder: "smallFirst",
-  });
+  await waitFor(() => expect(started).toHaveLength(1));
+  expect(started[0]).toEqual({ request: { projectId: PROJECT.id, quartzConfirmed: false } });
 });

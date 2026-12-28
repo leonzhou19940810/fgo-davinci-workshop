@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 import pytest
 import mash_cv
+from mash_cv import runtime
 from mash_cv.cv import TemplateLoadError
 from .cv_test_support import (
     _clear_state,
@@ -32,7 +33,7 @@ class TestOcrRegion:
                 calls.append((crop.shape, text_score))
                 return [], 0
 
-        monkeypatch.setattr(cv, "_get_ocr", Worker)
+        monkeypatch.setattr(runtime, "_get_ocr", Worker)
         monkeypatch.setattr(cv, "_load_frame", lambda _: (frame, None))
         region = {"x": .025, "y": .115, "w": .95, "h": .835}
         cmd = {"region": region, "chapterMap": True}
@@ -66,9 +67,7 @@ class TestOcrRegion:
                     None,
                 )
 
-        from mash_cv import cv as _cv_module
-
-        monkeypatch.setattr(_cv_module, "_get_ocr", lambda: FakeOcr())
+        monkeypatch.setattr(runtime, "_get_ocr", lambda: FakeOcr())
         result = mash_cv._ocr_region(
             img, {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
         )
@@ -121,11 +120,10 @@ class TestSetServer:
     """
 
     def setup_method(self):
-        from mash_cv import cv as _cv_module
         # Pin to JP at the top of every test so case-by-case
         # transitions are easy to reason about.
-        _cv_module._current_server = "JP"
-        _cv_module._ocr_engine = None
+        runtime._current_server = "JP"
+        runtime._ocr_engine = None
 
     def test_set_server_to_cn_normalizes_and_resets_ocr(self):
         from mash_cv import cv as _cv_module
@@ -133,22 +131,22 @@ class TestSetServer:
         # Pretend an OCR engine was already built — flipping servers
         # must drop it so the next call rebuilds against the new model.
         sentinel = object()
-        _cv_module._ocr_engine = sentinel
+        runtime._ocr_engine = sentinel
 
         resp = _cv_module._set_server("cn")
         assert resp == {"ok": True, "server": "CN", "ocrReset": True}
-        assert _cv_module._current_server == "CN"
-        assert _cv_module._ocr_engine is None
+        assert runtime._current_server == "CN"
+        assert runtime._ocr_engine is None
 
     def test_set_server_no_op_keeps_ocr_cache(self):
         from mash_cv import cv as _cv_module
         sentinel = object()
-        _cv_module._ocr_engine = sentinel
+        runtime._ocr_engine = sentinel
 
         # Same server -> ocrReset=False, cached engine survives.
         resp = _cv_module._set_server("JP")
         assert resp == {"ok": True, "server": "JP", "ocrReset": False}
-        assert _cv_module._ocr_engine is sentinel
+        assert runtime._ocr_engine is sentinel
 
     def test_set_server_unknown_value_falls_back_to_jp(self):
         from mash_cv import cv as _cv_module
@@ -157,7 +155,7 @@ class TestSetServer:
         resp = _cv_module._set_server("us")
         assert resp["ok"] is True
         assert resp["server"] == "JP"
-        assert _cv_module._current_server == "JP"
+        assert runtime._current_server == "JP"
 
     def test_set_server_closes_worker_before_reset(self):
         from mash_cv import cv as _cv_module
@@ -169,20 +167,20 @@ class TestSetServer:
                 self.reason = reason
 
         worker = Worker()
-        _cv_module._ocr_engine = worker
+        runtime._ocr_engine = worker
 
         _cv_module._set_server("CN")
 
         assert worker.reason == "server-changed"
-        assert _cv_module._ocr_engine is None
+        assert runtime._ocr_engine is None
 
 
 @pytest.mark.parametrize("value", [0, 128, 255, (11, 21, 31)])
 def test_blank_region_skips_worker(monkeypatch, value):
     from mash_cv import cv
-    monkeypatch.setattr(cv, "_get_ocr", lambda: pytest.fail("unexpected OCR"))
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: pytest.fail("unexpected OCR"))
     image = np.full((50, 60, 3), value, np.uint8)
-    assert cv._ocr_region(image, cv.DEFAULT_REGION) == {"fragments": [], "fullText": ""}
+    assert cv._ocr_region(image, runtime.DEFAULT_REGION) == {"fragments": [], "fullText": ""}
 
 
 @pytest.mark.parametrize("contrast", [1, 7, 8])
@@ -195,9 +193,9 @@ def test_low_contrast_region_still_reaches_worker(monkeypatch, contrast, shape):
         calls.append(crop)
         return [], None
 
-    monkeypatch.setattr(cv, "_get_ocr", lambda: worker)
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: worker)
     image = np.full(shape, 100, np.uint8)
     image[15, 20] += contrast
-    cv._ocr_region(image, cv.DEFAULT_REGION)
+    cv._ocr_region(image, runtime.DEFAULT_REGION)
     assert len(calls) == 1
     np.testing.assert_array_equal(calls[0], image)

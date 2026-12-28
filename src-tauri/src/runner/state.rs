@@ -60,6 +60,9 @@ pub(crate) struct BattleState {
     /// Normal-mode turn config that has already had preparation actions
     /// executed. Advanced mode continues to use `executed_scene_index`.
     pub(crate) executed_turn_key: Option<(usize, usize)>,
+    /// What was really fought. A servant who leaves after their noble phantasm is
+    /// still there when it was not ready, and so is one whose turn never came.
+    pub(crate) fought: FoughtTurns,
     /// Whether we used the scene config (vs fallback) — drives card selection
     pub(crate) scene_config_used: bool,
     /// Consecutive command-card owner recognition failures across the current
@@ -125,6 +128,7 @@ impl BattleState {
             initial_hud_wait_started_at: None,
             executed_scene_index: None,
             executed_turn_key: None,
+            fought: FoughtTurns::default(),
             scene_config_used: false,
             command_card_owner_failure_count: 0,
             command_card_owner_fallback_to_full_party: false,
@@ -148,6 +152,13 @@ impl BattleState {
             story_support_waits: 0,
             story_in_run_support_modal_state: PrebattleSupportSelectionState::Idle,
         }
+    }
+
+    /// The turn being fought, once the HUD named the wave. A battle taken over on
+    /// the card screen may be in any wave, whatever the counters start with.
+    pub(crate) fn known_turn(&self) -> Option<(usize, usize)> {
+        self.last_screen_scene
+            .map(|_| (self.current_scene_index, self.current_turn_index))
     }
 
     pub(crate) fn transition(&mut self, event: BattleFlowEvent) -> BattleFlowTransition {

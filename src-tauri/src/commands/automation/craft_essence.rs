@@ -153,8 +153,8 @@ pub(crate) fn stop_craft_essence_enhancement_automation(
 #[tauri::command]
 pub(crate) fn get_craft_essence_enhancement_automation_status(
     handle_state: crate::ProfileState<Mutex<CraftEssenceEnhancementRunnerHandle>>,
-) -> CraftEssenceEnhancementRunnerState {
+) -> Result<CraftEssenceEnhancementRunnerState, String> {
     let handle = handle_state.lock_or_recover();
     let state = handle.state.lock_or_recover().clone();
-    state
+    Ok(state)
 }

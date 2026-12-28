@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 import pytest
 import mash_cv
+from mash_cv import runtime
 from mash_cv.cv import TemplateLoadError
 from .cv_test_support import (
     _PROD_CN_TEMPLATES_DIR,
@@ -304,7 +305,7 @@ class TestVerifySupportCE:
 
         mlb = np.zeros((16, 16), dtype=np.uint8)
         cv2.rectangle(mlb, (2, 2), (13, 13), 255, 2)
-        cv.templates[cv.CE_MLB_ICON_TEMPLATE] = mlb
+        runtime.templates[cv.CE_MLB_ICON_TEMPLATE] = mlb
         try:
             missing = _verify_support_ce(img, region, tmpl_path, 0.7, True)
             assert missing["passed"] is False, missing
@@ -334,7 +335,7 @@ class TestVerifySupportCE:
             assert too_strict["iconChecks"][0]["threshold"] == 1.01
             assert too_strict["iconChecks"][0]["passed"] is False
         finally:
-            cv.templates.pop(cv.CE_MLB_ICON_TEMPLATE, None)
+            runtime.templates.pop(cv.CE_MLB_ICON_TEMPLATE, None)
 
     def test_fails_when_template_mismatched(self, tmp_path):
         from mash_cv.cv import _verify_support_ce

@@ -1,5 +1,5 @@
 use super::*;
-use crate::commands::automation::cn_nav::canonical_alnum;
+use crate::screen::ocr_text::canonical_alnum;
 use crate::screen::OcrFragment;
 
 const SKILL_NOTICE_AREA: NormRect = NormRect {

@@ -1,6 +1,6 @@
 //! Dismiss only the single-button CN support replacement notice.
 use super::*;
-use crate::commands::automation::cn_nav::normalize_cjk_ocr_variants;
+use crate::screen::ocr_text::normalize_cjk_ocr_variants;
 use crate::screen::OcrFragment;
 
 fn dismiss_button(rows: &[OcrFragment]) -> Option<Point> {

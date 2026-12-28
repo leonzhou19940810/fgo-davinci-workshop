@@ -1,5 +1,7 @@
 # 模块结构
 
+想知道“出了问题看哪里”“这个文件归谁”“改完跑哪些测试”，先看[模块地图](module-map.md)，或运行 `pnpm module 找不到助战`。本文只写各层的组织约定。
+
 ## 前端：`src/`
 
 | 目录 / 文件 | 职责 |
@@ -48,7 +50,12 @@
 | `adb.rs` / `touch/` | ADB 通信和底层输入操作 |
 | `platform/` | 操作系统适配 |
 | `paths.rs` / `server.rs` | 路径与迁移、区服与分辨率校验 |
-| `resources/` | 通过 `include_str!` 编入程序的目录数据 |
+| `profiles/`、`storage.rs`、`operation_log.rs` | 账号窗口隔离、存档读写和操作日志 |
+| `device_operation/` | 同一台设备只让一个任务使用 |
+| `scheduler/`、`mcp/`、`webhook.rs` | 排程、对外接口和通知 |
+| `packet_capture/`、`chaldea_account/` | 抓包和账号快照 |
+| `recognition_diagnostics/` | 识别失败诊断的保存与导出 |
+| `resources/` | 仍编入程序的少量目录数据；从者、礼装等资料来自安装的素材包 |
 
 `src-tauri/resources/` 则是随应用打包的 CV 配置、模板、图片、运行时清单和 scrcpy server，详见[资源说明](../src-tauri/resources/README.md)。
 
@@ -58,7 +65,7 @@ Python 子进程负责 OpenCV / OCR 识别和 scrcpy 视频流处理，通过标
 
 ### 识别入口与领域算法
 
-`mash_cv/cv.py` 保留 JSON-line 协议，以及模板、当前配置、OCR worker、视频流的唯一生命周期。领域函数调用时获取当前服务，不能复制配置、缓存或创建另一个 OCR worker。旧包入口和命令签名保持兼容。
+`mash_cv/cv.py` 保留 JSON-line 协议和视频流；模板、当前配置、区服和唯一的 OCR worker 在 `mash_cv/runtime.py`。识别模块只引用 `runtime`，不引用 `cv`。领域函数调用时获取当前服务，不能复制配置、缓存或创建另一个 OCR worker。旧包入口和命令签名保持兼容。
 
 | 领域 | `mash_cv/` 中的模块 |
 | --- | --- |
@@ -68,7 +75,7 @@ Python 子进程负责 OpenCV / OCR 识别和 scrcpy 视频流处理，通过标
 | 助战技能、星图、礼装 | `support_skills.py`、`support_scores.py`、`support_ce.py` |
 | 强化与关卡 | `item_grid.py`、`ce_enhancement.py`、`quest_rows.py`、`bond_reading.py` |
 
-对应测试按 `test_cv_*` 领域拆开；运行整个 pytest 套件或 `mash_cv.run_tests.unit()`，不要只执行旧 `test_cv.py`。共享测试清理仅应用到原先那组测试，协议入口另有子进程验证。
+对应测试按 `test_cv_*` 领域拆开；请运行整个 pytest 套件。`mash_cv.run_tests.unit()` 只匹配 `test_cv*.py`，会漏掉大部分业务测试。共享测试清理仅应用到原先那组测试，协议入口另有子进程验证。
 
 ### 其他执行层大文件
 
@@ -107,12 +114,12 @@ Python 子进程负责 OpenCV / OCR 识别和 scrcpy 视频流处理，通过标
 | 编队、冠位与助战筛选 | `src/features/team/` | `src-tauri/src/commands/projects/`、`models/`、`runner/support/` |
 | 快捷战斗指令、回合与宝具 | `src/features/battle/`、`src/features/advanced/` | `src-tauri/src/runner/actions/`、`attack/`、`grand/` |
 | 风暴罐使用、自动购买和预算 | `src/features/battle/StormPodPopover.tsx` | `commands/automation/cn_battle_maintenance.rs`、`cn_storm_pod_shop.rs` |
-| 续刷进度、暂停后重试与停止 | `src/features/quests/BattleMaintenancePanel.tsx` | `commands/automation/cn_battle_maintenance.rs`、`runner/maintenance.rs` |
+| 续刷进度、暂停后重试与停止 | `src/features/workflows/WorkflowDock.tsx` | `commands/automation/cn_battle_maintenance.rs`、`runner/maintenance.rs` |
 | 满绊候补轮换 | `src/features/battle/BattleMaintenanceSettings.tsx` | `commands/automation/cn_bond_rotation.rs`、`cn_bond_rotation_game.rs` |
 | 账号快照余量 | `src/features/battle/useAccountResourceCounts.ts`、`AccountResourceSnapshot.tsx` | `chaldea_account/resources.rs`、`commands/packet_capture/chaldea.rs` |
 | 章节首通清理、地图和活动选关 | `src/features/quests/` 下 `ChapterClearPanel`、`QuestGuide`、`QuestMapDialog`、`ActivityQuestEntry` | `commands/automation/` 下 `cn_chapter`、`cn_chapter_clear`、`cn_activity`、`cn_activity_start` |
-| 种火规划与连续强化 | `src/features/quests/EmberPlanDialog.tsx`、`EmberWorkflowPanel.tsx` | `commands/automation/` 下 `ember_plan`、`cn_ember_workflow`、`cn_ember_batch`、`cn_ember_target` |
-| 梦火与返回原关续刷 | `src/features/quests/BondWorkflowPanel.tsx` | `commands/automation/cn_bond_workflow.rs`、`cn_bond_game.rs` |
+| 种火规划与连续强化 | 规划在 `src/features/quests/EmberPlanDialog.tsx`，审批在 `src/features/workflows/WorkflowDock.tsx` | `commands/automation/` 下 `ember_plan`、`cn_ember_workflow`、`cn_ember_batch`、`cn_ember_target` |
+| 梦火与返回原关续刷 | `src/features/workflows/WorkflowDock.tsx` | `commands/automation/cn_bond_workflow.rs`、`cn_bond_game.rs` |
 | 茶壶／风暴罐现场开关与持有量 | 以上道具设置只保存用户意图 | Python `mash_cv/teapot.py`、`storm_stock.py`；Rust `screen/operations.rs` |
 | 工作流进度条、操作日志布局 | `src/App.tsx` 的 `app-status-dock`、`src/styles/status-and-battle.css` | 不负责修改任务状态；任务命令由对应工作流模块负责 |
 
@@ -130,6 +137,7 @@ Python 子进程负责 OpenCV / OCR 识别和 scrcpy 视频流处理，通过标
 | `cn_storm_pod_shop/readings.rs` | OCR 片段、报价、确认框与到账核对的纯读取规则 |
 | `cn_storm_pod_shop/tests.rs` | 实际读数样本和模拟商店规则回归 |
 | `runner/maintenance.rs` | 战斗状态机与续刷流程的接入点，先核对现场库存再决定是否交给补购流程 |
+| `screen/look.rs` | 判断游戏页面的公共做法：看几次、隔多久、最后报哪个原因。编队轮换、梦火、喂种火、圣杯和冠位礼装核对都用它 |
 | `screen/operations.rs`、`screen/protocol.rs` | Rust 与 Python 之间的命令封装和结果类型校验 |
 | `mash_cv/storm_stock.py` | 仅从当前帧读取风暴罐数量；不决定是否购买，不维护库存账本 |
 
@@ -154,7 +162,7 @@ Python 子进程负责 OpenCV / OCR 识别和 scrcpy 视频流处理，通过标
 | 首通清理队列 | `cn_chapter_clear.rs` | 保存任务、挂起进度和取消绑定。`story_phase.rs` 负责费用策略和回体，`runtime/story_port.rs` 在提交前复核画面与取消信号。`workflow.rs` 负责逐关核对、单场运行与进度推进，`runtime.rs` 连接设备、奖励页和战斗结束回调 |
 | 跨章节导航 | `cn_chapter.rs` | 保留观察结果类型、三个命令及原导航接口；`readings.rs` 负责标题／地点／费用和地图几何，`routing.rs` 决定下一步，`runtime.rs` 执行实际页面读取与导航 |
 
-各目录的 `tests.rs` 保留原测试；种火另外保留 `simulation.rs`、`combined_simulation.rs` 的资源及跨流程模拟。`cn_bond_game.rs` 继续挂在梦火工作流的 `game` 模块路径下，移动实现不会改变外部调用路径。
+排程的文件在 `src-tauri/src/scheduler.rs` 和同名目录，不在上述前缀下。各目录的 `tests.rs` 保留原测试；种火另外保留 `simulation.rs`、`combined_simulation.rs` 的资源及跨流程模拟。`cn_bond_game.rs` 继续挂在梦火工作流的 `game` 模块路径下，移动实现不会改变外部调用路径。
 
 种火单批执行、目标从者核对和经验规划分别由已有 `cn_ember_batch.rs`、`cn_ember_target.rs`、`ember_plan.rs` 负责。共用关卡资料仍归 `quest_guide.rs`，羁绊候补轮换仍归 `cn_bond_rotation` 系列，不混入上述流程内部。
 
@@ -164,6 +172,7 @@ Python 子进程负责 OpenCV / OCR 识别和 scrcpy 视频流处理，通过标
 - 纯规则通过已有端口／设备接口接受模拟输入，不自行启动 ADB 或读取全局任务；实际页面操作放在 `runtime` 或原生适配模块。
 - 梦火与强化仍先保存提交状态，再确认资源消费，再核对结果。首通仍先保存入场意图，战后回读真实进度，不能把动作发送成功当作奖励到账。
 - 取消标记、工单锁、设备占用和每次异步返回后的身份核对保持原有作用范围；拆文件不改变执行顺序。
+- 战斗向工单提的要求（补购、换人、满仓强化、重新进关、梦火、剧情苹果）只经过 `runner/maintenance.rs`。
 - 跨流程桥接仍走原路径：梦火通过种火公开桥接函数恢复同一工作流，首通／补购通过原章节与活动导航接口返回；不直接依赖另一流程的内部子模块。
 
 ## 修改后的验证入口
@@ -174,6 +183,10 @@ Python 子进程负责 OpenCV / OCR 识别和 scrcpy 视频流处理，通过标
 - 连续强化、首通、梦火、活动和补购流程：直接运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml`、`poetry run pytest` 与 `pnpm build` 覆盖全量离线模拟回归（个人本地辅助目录 `dev-local/` 不纳入 Git 跟踪）。
 - 新增命令或 JSON 字段等跨层改动：三层测试都执行，同时核对类型和已保存配置的兼容性。
 - 测试从内联模块改成独立文件时，运行 `node --test scripts/__tests__/platform-boundaries.test.mjs`，确保平台边界检查仍扫描 `mod tests;` 后面的生产代码。
+
+## 边界检查
+
+`pnpm check:source-guards` 里的 `scripts/check-boundaries.mjs` 会拦住：战斗绕过 `runner/maintenance.rs` 调用工单、别的模块直接写存档文件名、页面之间循环导入、命令不返回 `Result`、正式包缺少或放宽内容安全策略。`#[path]` 和通配符重新导出按文件记在 `scripts/boundaries.json`，只许减少；减少后加 `--lower` 收下新数字。
 
 ## 扩展约定
 

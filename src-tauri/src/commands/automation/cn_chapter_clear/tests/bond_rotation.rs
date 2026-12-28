@@ -1112,3 +1112,57 @@ fn skip_current_chapter_advances_multi_chapter_queue_and_enforces_safety_guards(
     assert!(!sim.saved.workflow.paused_by_activity_end);
     assert_eq!(sim.saved.consecutive_not_zero_ap, 0);
 }
+
+/// The saved team as the next read of projects.json returns it.
+fn saved_after(p: &Project, swaps: &[(Project, Project)]) -> Project {
+    use crate::commands::projects::{follow_seats, read_projects_from_path, write_projects_to_path};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("projects.json");
+    let mut saved = p.clone();
+    for (before, after) in swaps {
+        assert!(follow_seats(&mut saved, before, after));
+    }
+    write_projects_to_path(&path, &[saved]).unwrap();
+    read_projects_from_path(&path).unwrap().remove(0)
+}
+
+#[test]
+fn a_swap_written_to_the_saved_team_is_not_taken_for_an_edit_by_the_player() {
+    let mut p = party(true);
+    p.bond_rotation.as_mut().unwrap().slots[1].candidates = vec![7];
+    let p = saved_after(&p, &[]);
+    let mut sim = setup(&p);
+    sim.rotation.full = true;
+    let config = single_battle_config(&sim.saved.config);
+    let s = sim.saved.bond_rotation.as_mut().unwrap();
+    sim.rotation.confirm(s, &config);
+    let after = s.runtime_project.clone();
+    assert_eq!(after.slots[1].servant_id, Some(7));
+    let followed = saved_after(&p, &[(p.clone(), after)]);
+    assert_eq!(followed.slots[1].servant_id, Some(7));
+    // Closed right after the swap, with the workflow saved but not yet the team,
+    // or with both saved but not yet settled.
+    let closed: ChapterRotationState =
+        serde_json::from_value(serde_json::to_value(&*s).unwrap()).unwrap();
+    for saved in [&p, &followed] {
+        let mut resumed = closed.clone();
+        assert!(!resumed.refresh(state(saved), true).unwrap());
+        assert_eq!(resumed.runtime_project.slots[1].servant_id, Some(7));
+        // The next swap is checked against the same team.
+        resumed.followed();
+        assert!(!resumed.refresh(state(&followed), true).unwrap());
+    }
+
+    let mut settled = closed.clone();
+    settled.followed();
+    let record = serde_json::to_value(&settled).unwrap();
+    assert!(record.get("unfollowed").is_none());
+    // From here on the old servant in that seat is the player's own choice.
+    assert!(settled.clone().refresh(state(&p), true).unwrap());
+    let mut edited = followed.clone();
+    edited.slots[0].servant_id = Some(9);
+    for mut open in [closed, settled] {
+        assert!(open.refresh(state(&edited), true).unwrap());
+        assert_eq!(open.runtime_project.slots[0].servant_id, Some(9));
+    }
+}

@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 import pytest
 import mash_cv
+from mash_cv import runtime
 from mash_cv.cv import TemplateLoadError
 from .cv_test_support import (
     _clear_state,
@@ -281,7 +282,7 @@ class TestDetectScreen:
                 # Reproduce simultaneous matches without changing the real AP
                 # title, slider controls, foreground icon or lower button.
                 image = foreground.copy()
-                detect = cv.config["screens"][base]["detect"]
+                detect = runtime.config["screens"][base]["detect"]
                 if capture:
                     background = read(capture)
                     for probe in detect.get("requiredTemplates") or detect.get("templateOptions") or [detect]:

@@ -92,20 +92,98 @@ pub(crate) fn normal_current_party_ids_from(
         current_scene_index,
         current_turn_index,
         executed_turn_key,
+        &FoughtTurns::default(),
     );
     let ids = party_member_ids(&full);
     [ids[0], ids[1], ids[2]]
+}
+
+type TurnKey = (usize, usize);
+
+/// The (scene, turn)s this battle really came to, and the front positions of the
+/// noble phantasms pressed in them. A wave cleared early leaves turns without either.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FoughtTurns {
+    begun: std::collections::BTreeSet<TurnKey>,
+    pressed: std::collections::BTreeMap<TurnKey, Vec<usize>>,
+}
+
+enum TurnRecord<'a> {
+    /// Before this run took the battle over: only the settings can tell.
+    Unknown,
+    NeverCame,
+    /// `None` when its skills were used but the cards were not picked here.
+    Fought(Option<&'a [usize]>),
+}
+
+impl FoughtTurns {
+    pub(crate) fn begin(&mut self, key: TurnKey) {
+        self.begun.insert(key);
+    }
+
+    /// A retried hand replaces the one that was not taken.
+    pub(crate) fn press(&mut self, key: TurnKey, positions: Vec<usize>) {
+        self.pressed.insert(key, positions);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pressed(&self, key: TurnKey) -> Option<&[usize]> {
+        self.pressed.get(&key).map(Vec::as_slice)
+    }
+
+    fn record(&self, key: TurnKey) -> TurnRecord<'_> {
+        let first = self.begun.first().into_iter().chain(self.pressed.keys().next()).min();
+        if let Some(pressed) = self.pressed.get(&key) {
+            TurnRecord::Fought(Some(pressed))
+        } else if self.begun.contains(&key) {
+            TurnRecord::Fought(None)
+        } else if first.is_some_and(|first| *first < key) {
+            TurnRecord::NeverCame
+        } else {
+            TurnRecord::Unknown
+        }
+    }
+
+    fn beyond(&self, scene: usize, configured: usize) -> impl Iterator<Item = (usize, &[usize])> {
+        self.pressed
+            .range((scene, configured)..(scene + 1, 0))
+            .map(|(key, pressed)| (key.1, pressed.as_slice()))
+    }
+}
+
+fn apply_pressed_nps(
+    members: &mut [Option<PartyMemberRuntime>; 6],
+    pressed: &[usize],
+    np_use_counts: &mut HashMap<PartyMemberRuntime, u32>,
+) {
+    // The positions were read from one screen. Someone may leave between two of
+    // the cards, so follow the member instead of the position.
+    let pressed: Vec<_> = pressed
+        .iter()
+        .filter_map(|index| members.get(*index).cloned().flatten())
+        .collect();
+    for member in pressed {
+        let now = members[..3].iter().position(|m| m.as_ref() == Some(&member));
+        if let Some(index) = now {
+            apply_np_member_lineup_change(members, index, np_use_counts);
+        }
+    }
 }
 
 pub(crate) fn apply_completed_turn_lineup_changes(
     members: &mut [Option<PartyMemberRuntime>; 6],
     original_members: &[Option<PartyMemberRuntime>; 6],
     turn: &BattleTurn,
+    pressed: Option<&[usize]>,
     np_use_counts: &mut HashMap<PartyMemberRuntime, u32>,
 ) {
-    if turn.attack_mode == AttackMode::Normal {
+    if let Some(pressed) = pressed {
+        apply_pressed_nps(members, pressed, np_use_counts);
+    } else if turn.attack_mode == AttackMode::Normal {
+        // Nobody saw the cards, as after taking over a running battle.
         for card in &turn.attack_priority {
-            apply_attack_card_member_lineup_change(members, card, np_use_counts);
+            let card = attack_card_for_members(card, members);
+            apply_attack_card_member_lineup_change(members, &card, np_use_counts);
         }
     }
     for action in turn_preparation_actions(turn) {
@@ -121,6 +199,7 @@ pub(crate) fn normal_current_party_members_from(
     current_scene_index: usize,
     current_turn_index: usize,
     executed_turn_key: Option<(usize, usize)>,
+    fought: &FoughtTurns,
 ) -> [Option<PartyMemberRuntime>; 6] {
     let original_members = members.clone();
     let mut np_use_counts: HashMap<PartyMemberRuntime, u32> = HashMap::new();
@@ -140,6 +219,11 @@ pub(crate) fn normal_current_party_members_from(
             if !prep_has_executed && !is_current_turn {
                 continue;
             }
+            let pressed = match fought.record((scene_index, turn_index)) {
+                TurnRecord::NeverCame if !is_current_turn => continue,
+                TurnRecord::Fought(pressed) => pressed,
+                _ => None,
+            };
 
             if prep_has_executed {
                 for action in turn_preparation_actions(turn) {
@@ -156,8 +240,15 @@ pub(crate) fn normal_current_party_members_from(
                     &mut members,
                     &original_members,
                     turn,
+                    pressed,
                     &mut np_use_counts,
                 );
+            }
+        }
+        // Turns fought beyond the configured ones have no settings to replay.
+        for (turn_index, pressed) in fought.beyond(scene_index, scene.turns.len()) {
+            if scene_index < current_scene_index || turn_index < current_turn_index {
+                apply_pressed_nps(&mut members, pressed, &mut np_use_counts);
             }
         }
         if scene_index == current_scene_index {

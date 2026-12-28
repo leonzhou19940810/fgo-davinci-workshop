@@ -1,4 +1,4 @@
-from mash_cv import cv as _cv_module
+from mash_cv import runtime as _runtime
 from mash_cv.cv import (
     DEFAULT_COMMAND_CARD_SLOTS,
     DEFAULT_NP_GAUGE_DIGIT_SLOT_REGIONS,
@@ -18,7 +18,6 @@ from mash_cv.cv import (
     _find_item_grid,
     _find_noble_phantasms,
     _get_template,
-    _icon_color_sig,
     _identify_servant_in_slot,
     _load_config,
     _load_templates,
@@ -38,18 +37,23 @@ from mash_cv.cv import (
     _slot_to_pixels,
     _suit_sample_bbox,
     main,
-    template_masks,
-    templates,
 )
+
+
+def __getattr__(name: str):
+    # Keep the package API live even when a template cache is replaced.
+    if name in {"templates", "template_masks", "_icon_color_sig"}:
+        return getattr(_runtime, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _set_config(new_config: dict) -> None:
     """Replace the module-level config (used by tests)."""
-    _cv_module.config = new_config
+    _runtime.config = new_config
 
 
 def _get_config() -> dict:
-    return _cv_module.config
+    return _runtime.config
 
 
 __all__ = [

@@ -1,7 +1,7 @@
 //! Bond result stop policy, readings and screenshots.
 
 use super::*;
-use crate::commands::automation::cn_battle_maintenance::BondHandling;
+use crate::runner::maintenance::BondHandling;
 use crate::runner::maintenance::needs_bond_name;
 
 #[cfg(test)]
@@ -251,15 +251,7 @@ impl Runner {
                 self.transition_lifecycle(RunnerLifecycleEvent::Finished);
                 return true;
             }
-            match crate::commands::automation::cn_bond_workflow::capture_auto_bond_stop(
-                self.app(),
-                &self.config,
-                self.completed_mission_runs,
-                read,
-                self.bond_route.clone(),
-                &self.ap_recovery_usage,
-                *id,
-            ) {
+            match self.hand_over_full_bond(read, self.completed_mission_runs, Some(*id)) {
                 Ok(()) => {
                     self.emit(
                         "BattleResultBond",
@@ -316,17 +308,9 @@ impl Runner {
                     &format!("{name}牵绊升至 {level}，已停止连战。{next}"),
                 );
                 if self.server == Server::Cn && level < 15 {
-                    if let (Some(read), Some(app)) = (read, self.io.app()) {
-                        if let Err(error) =
-                            crate::commands::automation::cn_bond_workflow::capture_bond_stop(
-                                app,
-                                &self.config,
-                                self.completed_mission_runs.saturating_add(1),
-                                read,
-                                self.bond_route.clone(),
-                                &self.ap_recovery_usage,
-                            )
-                        {
+                    if let Some(read) = read {
+                        let completed = self.completed_mission_runs.saturating_add(1);
+                        if let Err(error) = self.hand_over_full_bond(read, completed, None) {
                             self.emit_warn(
                                 "BattleResultBond",
                                 &format!("梦火续刷记录未保存：{error}"),

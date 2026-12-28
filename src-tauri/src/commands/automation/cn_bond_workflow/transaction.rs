@@ -315,7 +315,7 @@ pub(super) fn resume(
     if config.scheduler_zero_spend {
         // Check before any return navigation, including a paid activity entry.
         let snapshot = read_snapshot(&config.project_id)?;
-        crate::scheduler::check_scheduled_commands(&snapshot)?;
+        crate::commands::automation::check_scheduled_commands(&snapshot)?;
     }
     state.phase = BondPhase::Resuming;
     state.message = route

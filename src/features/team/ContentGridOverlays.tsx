@@ -7,6 +7,7 @@ import type {
   SupportGrandBondCeMode,
   SupportGrandCraftEssenceMlbRequired,
 } from "../../types/project";
+import { grandSupportCeLimit, SUPPORT_CE_LIMIT } from "./supportCraftEssenceLimit";
 
 interface CraftEssenceOverlayProps {
   craftEssence: CraftEssence | null;
@@ -138,7 +139,7 @@ export function CraftEssenceOverlay({
       )}
       {primary && (
         <>
-          {onAdd && selected.length < 10 && (
+          {onAdd && selected.length < SUPPORT_CE_LIMIT && (
             <button
               type="button"
               className="ce-overlay-add"
@@ -274,7 +275,7 @@ export function GrandCraftEssenceOverlay({
                 </span>
               </span>
             )}
-            {craftEssence && onAdd && index !== 1 && craftEssences.length < 10 && (
+            {craftEssence && onAdd && craftEssences.length < grandSupportCeLimit(index) && (
               <button
                 type="button"
                 className="grand-ce-slot-add"

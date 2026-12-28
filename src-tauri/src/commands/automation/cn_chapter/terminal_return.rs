@@ -3,7 +3,8 @@ use super::readings::{
     archive_number, canonical, chapter_matches, is_main_interlude_archive,
     map_spots_confirm_chapter, unique_label, world_header,
 };
-use super::runtime::{is_cn_terminal, MAP_BODY_AREA};
+use super::map_view::MAP_BODY_AREA;
+use super::runtime::is_cn_terminal;
 use crate::commands::automation::{
     cn_activity::is_grand_page,
     cn_daily::quest_row,

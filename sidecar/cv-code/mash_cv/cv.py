@@ -78,7 +78,6 @@ stream frame is used):
 
 import base64
 import difflib
-import hashlib
 import json
 import os
 import pathlib
@@ -89,8 +88,8 @@ import traceback
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from functools import lru_cache, partial
-from typing import TYPE_CHECKING, Any, Optional
+from functools import partial
+from typing import TYPE_CHECKING, Optional
 
 import cv2
 from mash_cv.ember_materials import find_ember_materials
@@ -115,7 +114,24 @@ from mash_cv.interlude import INTERLUDE_REFERENCE_WIDTH, find_interlude_rows
 from mash_cv.recognition_diagnostics import RecognitionDiagnostics, begin_candidate, record_match
 from mash_cv.sequence_classifier import SequencePrediction, get_sequence_classifier
 
-# Stable public facade: runtime state stays here; recognition domains own their algorithms.
+# Keep the callable facade for direct callers. Mutable state lives in runtime.
+from mash_cv import runtime as _runtime
+from mash_cv.runtime import (
+    DigitRecognitionMismatch,
+    TemplateLoadError,
+    _get_ocr,
+    _get_template,
+    _load_config,
+    _load_templates,
+    _read_template_image,
+    _read_template_png,
+    _release_ocr,
+    _set_digit_recognition_mode,
+    _set_sequence_recognition_mode,
+    _set_server,
+    _support_diagnostics_meta,
+    _template_source_path_for_key,
+)
 from mash_cv.battle_cards import (
     _command_card_support_icon_region_bbox,
     _command_card_stun_region_bbox,
@@ -207,7 +223,6 @@ from mash_cv.bond_reading import (
     BOND_LEVEL_DIGIT_SCORE_MARGIN,
     BOND_LEVEL_DIGIT_MIN_HEIGHT,
     BOND_LEVEL_SERVANT_MATCH_THRESHOLD,
-    BOND_LEVEL_TEMPLATE_SCALES,
     _bond_level_read_config,
     _bond_level_digit_candidates,
     _read_bond_level_after,
@@ -338,7 +353,6 @@ from mash_cv.screen_detection import (
 )
 from mash_cv.servant_faces import (
     _face_cache,
-    _icon_color_sig,
     _ensure_icon_color_sigs,
     _list_servant_face_files,
     _load_face_template_pair,
@@ -540,15 +554,13 @@ from mash_cv.support_text import (
     _support_np_can_pair_with_name,
 )
 from mash_cv.template_matching import (
+    BOND_LEVEL_TEMPLATE_SCALES,
     _match_template_region,
     _score_template_region,
     _crop_template,
     _resize_template,
     _effective_template_reference_width,
     _scale_static_template_for_image,
-    _template_path_for_key,
-    _template_source_path_for_key,
-    _template_load_error,
     _match_template_region_multiscale,
 )
 
@@ -562,247 +574,10 @@ if TYPE_CHECKING:
 
 recognition_diagnostics = RecognitionDiagnostics()
 
-templates: dict[str, np.ndarray] = {}
-# Per-template alpha mask. Only populated for templates whose source PNG has a
-# non-fully-opaque alpha channel (e.g. ``icon_mlb_mark``, ``icon_grand_bond_ce``,
-# ``icon_grand_bond_ce_np``). When present, ``_score_template_region`` passes
-# the mask to ``cv2.matchTemplate`` so transparent corners no longer count as
-# black pixels — that mismatch otherwise sinks the MLB-star score whenever the
-# star sits on a busy / non-dark background (e.g. character art).
-template_masks: dict[str, np.ndarray] = {}
-static_template_keys: set[str] = set()
-# Last directory passed to ``_load_templates``. Used by ``_ensure_icon_cache``
-# to re-read RGBA icons with their alpha mask preserved.
-templates_dir: Optional[str] = None
-template_dirs: list[str] = []
-# Exact source for each loaded key, including keyPrefix namespaces. Diagnostic
-# export must use the loader's mapping rather than rebuilding a path from a key.
-_template_source_paths: dict[str, str] = {}
-config: dict = {"screens": {}}
-_servant_catalog_cache: Optional[list[dict]] = None
 # Populated once start_stream succeeds. The stream module is imported lazily
 # inside _start_stream so commands that never touch live video don't load
 # PyAV's FFmpeg stack.
 stream: Optional["ScrcpyStream"] = None
-
-DIGIT_RECOGNITION_MODES = frozenset(("disabled", "enabled", "shadow"))
-_digit_recognition_mode = "disabled"
-_sequence_recognition_mode = "disabled"
-
-
-class DigitRecognitionMismatch(RuntimeError):
-    """Raised when shadow inference disagrees with the legacy reader."""
-
-
-def _set_digit_recognition_mode(mode: str) -> dict:
-    global _digit_recognition_mode
-    normalized = str(mode).strip().lower()
-    if normalized not in DIGIT_RECOGNITION_MODES:
-        return {"ok": False, "error": f"unsupported digit recognition mode: {mode}"}
-    if normalized != "disabled":
-        try:
-            get_digit_classifier()
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": f"failed to load digit classifier: {exc}"}
-    _digit_recognition_mode = normalized
-    return {"ok": True, "mode": normalized}
-
-
-def _set_sequence_recognition_mode(mode: str) -> dict:
-    global _sequence_recognition_mode
-    normalized = str(mode).strip().lower()
-    if normalized not in DIGIT_RECOGNITION_MODES:
-        return {"ok": False, "error": f"unsupported sequence recognition mode: {mode}"}
-    if normalized != "disabled":
-        try:
-            get_sequence_classifier()
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": f"failed to load sequence classifier: {exc}"}
-    _sequence_recognition_mode = normalized
-    return {"ok": True, "mode": normalized}
-
-DEFAULT_REGION = {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
-
-
-def _cv_code_fingerprint() -> str:
-    try:
-        with open(__file__, "rb") as fh:
-            return hashlib.sha256(fh.read()).hexdigest()[:12]
-    except OSError:
-        return "unknown"
-
-
-def _support_diagnostics_meta() -> dict:
-    return {
-        "cvFile": __file__,
-        "cvFingerprint": _cv_code_fingerprint(),
-        "supportSkillContourSplit": True,
-        "supportRowAnchorSearchRegion": dict(SUPPORT_ROW_ANCHOR_REGION),
-    }
-
-
-class TemplateLoadError(RuntimeError):
-    """A template required by the current runtime request cannot be loaded."""
-
-    def __init__(self, template_key: Optional[str] = None, template_path: Optional[str] = None):
-        self.response = _template_load_error(template_key, template_path)
-        super().__init__(self.response["error"])
-
-
-def _read_template_image(
-    path: str,
-    flags: int = cv2.IMREAD_UNCHANGED,
-    template_key: Optional[str] = None,
-) -> np.ndarray:
-    """Read a selected template. Missing/corrupt templates always fail."""
-    image = read_image(path, flags)
-    if image is None:
-        raise TemplateLoadError(template_key, path)
-    return image
-
-
-def _available_template_key(*keys: str) -> str:
-    """Resolve an explicitly supported alias before loading the selected key."""
-    return next((key for key in keys if key in templates or _template_path_for_key(key)), keys[0])
-
-
-def _get_template(template_key: str) -> np.ndarray:
-    tmpl = templates.get(template_key)
-    if tmpl is not None:
-        return tmpl
-    path = _template_path_for_key(template_key)
-    if path is None:
-        raise TemplateLoadError(template_key)
-    gray, mask = _read_template_png(path, template_key)
-    _template_source_paths[template_key] = path
-    templates[template_key] = gray
-    if mask is not None:
-        template_masks[template_key] = mask
-    static_template_keys.add(template_key)
-    return gray
-
-
-def _servants_json_path() -> Optional[str]:
-    env_path = os.environ.get("MASH_CV_SERVANTS_JSON_PATH")
-    if env_path and os.path.isfile(env_path):
-        return env_path
-    return None
-
-
-def _load_servant_catalog() -> list[dict]:
-    global _servant_catalog_cache
-    if _servant_catalog_cache is not None:
-        return _servant_catalog_cache
-    path = _servants_json_path()
-    if not path:
-        _servant_catalog_cache = []
-        return _servant_catalog_cache
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            loaded = json.load(f)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[mash-cv] failed to load servants.json: {exc}", file=sys.stderr)
-        _servant_catalog_cache = []
-        return _servant_catalog_cache
-    _servant_catalog_cache = loaded if isinstance(loaded, list) else []
-    return _servant_catalog_cache
-
-
-@lru_cache(maxsize=1)
-def _load_bond_identity_aliases() -> dict[tuple[int, int], list[str]]:
-    path = os.path.join(os.path.dirname(__file__), "assets", "servant_identity_aliases.json")
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError) as exc:
-        print(f"[mash-cv] failed to load servant identity aliases: {exc}", file=sys.stderr)
-        return {}
-    if not isinstance(data, dict) or data.get("schemaVersion") != 1:
-        return {}
-    entries = data.get("entries")
-    if not isinstance(entries, list):
-        return {}
-    aliases: dict[tuple[int, int], list[str]] = {}
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        identity = (entry.get("collectionNo"), entry.get("atlasId"))
-        if any(type(value) is not int or value <= 0 for value in identity):
-            continue
-        names = entry.get("cnNames")
-        if not isinstance(names, list):
-            continue
-        target = aliases.setdefault(identity, [])
-        for name in names:
-            if isinstance(name, str) and name.strip() and name.strip() not in target:
-                target.append(name.strip())
-    return aliases
-
-
-# ---------------------------------------------------------------------------
-# Support-select OCR detector
-# ---------------------------------------------------------------------------
-
-# Lazy proxy to a disposable OCR worker. RapidOCR/ONNX is never imported in
-# this long-running process; recycling the worker releases its native arenas.
-_ocr_engine: Any = None
-
-# Active game server. Drives which OCR model `_get_ocr()` pins.
-# Updated by the `set_server` REPL command (sent by the Rust side after
-# `load_templates` / `load_config`). Defaults to "JP" so older Rust
-# binaries that don't issue `set_server` keep their original behaviour.
-_current_server: str = "JP"
-
-
-def _set_server(server: str) -> dict:
-    """REPL handler for ``{"cmd":"set_server","server":"JP"|"CN"|"TW"}``.
-
-    Normalizes the value, drops the cached OCR engine so the next
-    ``find_supports`` rebuilds against the matching rec model, and
-    returns the resolved server in the response so the Rust side can log
-    what stuck. Unknown values are coerced to ``"JP"`` rather than
-    erroring — keeping the sidecar boot-resilient against a future Rust
-    binary sending a server token this build doesn't know about.
-    """
-    global _current_server, _ocr_engine
-    requested = (server or "").strip().upper()
-    resolved = requested if requested in ("JP", "CN", "TW") else "JP"
-    changed = resolved != _current_server
-    _current_server = resolved
-    if changed:
-        close = getattr(_ocr_engine, "close", None)
-        if callable(close):
-            close("server-changed")
-        _ocr_engine = None
-    print(
-        f"[mash-cv] set_server -> {resolved} (requested={requested!r}, "
-        f"ocr_reset={changed})",
-        file=sys.stderr,
-    )
-    return {"ok": True, "server": resolved, "ocrReset": changed}
-
-
-def _release_ocr(reason: str = "released") -> dict:
-    """Stop the disposable OCR worker while keeping stream/template state."""
-    global _ocr_engine
-    worker = _ocr_engine
-    _ocr_engine = None
-    close = getattr(worker, "close", None)
-    if callable(close):
-        close(reason)
-        return {"ok": True, "released": True}
-    return {"ok": True, "released": False}
-
-
-def _get_ocr() -> Optional[Any]:
-    """Return a lazy RapidOCR-compatible proxy backed by a child process."""
-    global _ocr_engine
-    if _ocr_engine is not None:
-        return _ocr_engine
-    from mash_cv.ocr_client import OcrWorkerClient
-
-    _ocr_engine = OcrWorkerClient(_current_server)
-    return _ocr_engine
 
 
 def _ocr_region(
@@ -827,7 +602,7 @@ def _ocr_region(
     if crop.size == 0 or np.all(crop == crop[0, 0]):
         return {"fragments": [], "fullText": ""}
 
-    ocr = _get_ocr()
+    ocr = _runtime._get_ocr()
     if ocr is None:
         return {
             "fragments": [],
@@ -883,115 +658,9 @@ def _ocr_region(
     return {"fragments": fragments, "fullText": "\n".join(texts)}
 
 
-# ---------------------------------------------------------------------------
-# Template / config loading
-# ---------------------------------------------------------------------------
-
-
-def _normalize_template_key_prefix(prefix: str) -> str:
-    prefix = str(prefix or "").replace("\\", "/").strip("/")
-    return f"{prefix}/" if prefix else ""
-
-
-def _load_templates(directory: str, append: bool = False, key_prefix: str = "") -> dict:
-    global templates_dir
-    key_prefix = _normalize_template_key_prefix(key_prefix)
-    if not append:
-        templates.clear()
-        template_masks.clear()
-        static_template_keys.clear()
-        template_dirs.clear()
-        _template_source_paths.clear()
-        _icon_color_sig.clear()
-    count = 0
-    if not os.path.isdir(directory):
-        raise TemplateLoadError(template_path=directory)
-    directory = os.path.abspath(directory)
-    for root, _, files in os.walk(directory):
-        for fname in files:
-            if not fname.lower().endswith(".png"):
-                continue
-            path = os.path.join(root, fname)
-            relative = os.path.relpath(path, directory).replace(os.sep, "/")
-            key = f"{key_prefix}{os.path.splitext(relative)[0]}"
-            gray, mask = _read_template_png(path, key)
-            _template_source_paths[key] = path
-            templates[key] = gray
-            if mask is not None:
-                template_masks[key] = mask
-            else:
-                template_masks.pop(key, None)
-            static_template_keys.add(key)
-            count += 1
-    templates_dir = directory
-    if directory in template_dirs:
-        template_dirs.remove(directory)
-    template_dirs.append(directory)
-    response = {"ok": True, "count": count}
-    if append:
-        response["append"] = True
-    if key_prefix:
-        response["keyPrefix"] = key_prefix
-    return response
-
-
-def _read_template_png(
-    path: str, template_key: Optional[str] = None,
-) -> tuple[np.ndarray, Optional[np.ndarray]]:
-    """Load a template PNG into a (grayscale, alpha_mask) pair.
-
-    The mask is returned only when the PNG's alpha channel has at least one
-    non-fully-opaque pixel — fully opaque alpha is equivalent to no mask, so
-    we save the memory and let callers run the cheaper unmasked path. The
-    grayscale matrix is BGR→GRAY of the colour channels (alpha is **not**
-    pre-multiplied into the gray, since pre-multiplication onto black is
-    exactly the bug we are working around — the transparent corners would
-    otherwise be baked into the template and dragged the score down for any
-    on-screen instance whose surroundings were not also black).
-    """
-    raw = _read_template_image(path, cv2.IMREAD_UNCHANGED, template_key)
-    if raw.ndim == 2:
-        return raw, None
-    if raw.ndim != 3:
-        raise TemplateLoadError(template_key, path)
-    if raw.shape[2] == 4:
-        bgr = raw[:, :, :3]
-        alpha = raw[:, :, 3]
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        mask = alpha if (alpha < 255).any() else None
-        return gray, mask
-    if raw.shape[2] == 3:
-        return cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY), None
-    raise TemplateLoadError(template_key, path)
-
-
-def _deep_merge_dict(base: dict, override: dict) -> dict:
-    merged = dict(base)
-    for key, value in override.items():
-        existing = merged.get(key)
-        if isinstance(existing, dict) and isinstance(value, dict):
-            merged[key] = _deep_merge_dict(existing, value)
-        else:
-            merged[key] = value
-    return merged
-
-
-def _load_config(path: str, merge: bool = False) -> dict:
-    global config
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            loaded = json.load(f)
-    except Exception as exc:
-        return {"ok": False, "error": f"failed to load config: {exc}"}
-    if merge:
-        config = _deep_merge_dict(config, loaded)
-    else:
-        config = loaded
-    screens = len(config.get("screens", {}))
-    response = {"ok": True, "screens": screens}
-    if merge:
-        response["merge"] = True
-    return response
+# Keep the OCR crop and scaling policy here for the source guard. Bind it
+# once so domain readers need no import of the REPL.
+_runtime._ocr_region = _ocr_region
 
 
 def _respond(obj: dict) -> None:
@@ -1501,7 +1170,7 @@ def _handle_find_region_command(cmd: dict) -> dict:
     return matcher(
         img,
         tmpl,
-        cmd.get("region", DEFAULT_REGION),
+        cmd.get("region", _runtime.DEFAULT_REGION),
         cmd.get("threshold", 0.8),
         **kwargs,
     )
@@ -1665,7 +1334,7 @@ def _compact_dialog(cmd: dict) -> dict:
     limit = {"type": "max", "side": 832}
     region = cmd["region"]
     if cmd.get("imagePath"):
-        return _with_frame(cmd, lambda img: _ocr_region(img, region, det_limit=limit))
+        return _with_frame(cmd, lambda img: _runtime._ocr_region(img, region, det_limit=limit))
     if stream is None:
         return {"error": "no frame available: stream not started"}
     if _frozen_snapshot is not None:
@@ -1680,11 +1349,11 @@ def _compact_dialog(cmd: dict) -> dict:
     epoch = cmd.get("inputEpoch")
     key = None
     if isinstance(frame, int) and frame > 0 and isinstance(epoch, int):
-        key = (_current_server, id(stream), frame, epoch, tuple(region[k] for k in "xywh"))
+        key = (_runtime._current_server, id(stream), frame, epoch, tuple(region[k] for k in "xywh"))
     if key is not None and _dialog_cache is not None and _dialog_cache[0] == key:
         return {**_dialog_cache[1], "ocrCacheHit": True}
     _dialog_cache = None
-    result = _ocr_region(img, region, det_limit=limit)
+    result = _runtime._ocr_region(img, region, det_limit=limit)
     if key is not None and "error" not in result:
         _dialog_cache = (key, result)
     return dict(result)
@@ -1698,7 +1367,7 @@ def _handle_ocr_region(cmd: dict) -> dict:
     def _run(img):
         # Only an explicit, narrow HUD read may opt into the 1088 detector.
         # Keep the ordinary-dialog budget private to its separate entry point.
-        region = cmd.get("region", DEFAULT_REGION)
+        region = cmd.get("region", _runtime.DEFAULT_REGION)
         limit = cmd.get("detLimit")
         hud = (limit == {"type": "max", "side": 1088}
                and isinstance(region, dict) and 0 < float(region.get("h", 1.0)) <= 0.20
@@ -1706,9 +1375,9 @@ def _handle_ocr_region(cmd: dict) -> dict:
                and cmd.get("minScore") is None)
         raw_min_score = cmd.get("minScore")
         min_score = float(raw_min_score) if raw_min_score is not None else None
-        result = _ocr_region(
+        result = _runtime._ocr_region(
             img,
-            cmd.get("region", DEFAULT_REGION),
+            cmd.get("region", _runtime.DEFAULT_REGION),
             scale=float(cmd.get("scale", 1.0)),
             min_score=min_score,
             chapter_map=cmd.get("chapterMap") is True and not cmd.get("completeActivityTitles"),
@@ -1716,10 +1385,10 @@ def _handle_ocr_region(cmd: dict) -> dict:
         )
         if cmd.get("completeActivityTitles", False):
             from .cn_activity import complete_cost_rows, complete_titles
-            recognize = getattr(_get_ocr(), "text_recognizer", None)
-            result = complete_titles(img, result, _ocr_region, target_title=cmd.get("targetTitle"),
+            recognize = getattr(_runtime._get_ocr(), "text_recognizer", None)
+            result = complete_titles(img, result, _runtime._ocr_region, target_title=cmd.get("targetTitle"),
                                      recognize_batch=recognize)
-            result = complete_cost_rows(img, result, _ocr_region, recognize)
+            result = complete_cost_rows(img, result, _runtime._ocr_region, recognize)
         return result
 
     return _with_frame(cmd, _run, {"fragments": [], "fullText": ""})
@@ -1735,14 +1404,14 @@ def _handle_recognize_owned_grand_ce(cmd: dict) -> dict:
             empty_templates = []
             for name in EMPTY_SLOT_NAMES:
                 try:
-                    empty_templates.append(_get_template(f"team_grand_ce/{name}"))
+                    empty_templates.append(_runtime._get_template(f"team_grand_ce/{name}"))
                 except TemplateLoadError:
                     empty_templates.append(None)
         return recognize_owned_grand_ce(
             img,
             slots,
-            _get_template("team_grand_ce/title"),
-            _get_template("shared/button_dialog"),
+            _runtime._get_template("team_grand_ce/title"),
+            _runtime._get_template("shared/button_dialog"),
             empty_templates,
         )
 
@@ -1756,7 +1425,7 @@ def _handle_verify_support_ce(cmd: dict) -> dict:
             return {"score": 0.0, "passed": False, "error": "missing 'templatePath'"}
         return _verify_support_ce(
             img,
-            cmd.get("region", DEFAULT_REGION),
+            cmd.get("region", _runtime.DEFAULT_REGION),
             template_path,
             float(cmd.get("threshold", 0.7)),
             bool(cmd.get("mlbRequired", False)),
@@ -1803,10 +1472,10 @@ def _handle_cn_story_list(cmd: dict) -> dict:
         from .cn_story_quest import read_cn_story_list
 
         find_el = partial(_find_element, template_reference_width=INTERLUDE_REFERENCE_WIDTH)
-        ocr = _get_ocr()
+        ocr = _runtime._get_ocr()
         text_rec = getattr(ocr, "text_recognizer", None) if ocr is not None else None
         with ocr_command_budget():
-            return read_cn_story_list(img, _ocr_region, find_el, text_rec)
+            return read_cn_story_list(img, _runtime._ocr_region, find_el, text_rec)
 
     return _with_frame(cmd, _run)
 
@@ -1835,7 +1504,7 @@ def _dispatch_command_inner(action: Optional[str], cmd: dict) -> dict:
             {"ok": True},
         )[1],
         "get_recognition_diagnostics": lambda c: recognition_diagnostics.export(
-            config, _template_source_path_for_key
+            _runtime.config, _template_source_path_for_key
         ),
         "load_templates": lambda c: _load_templates(
             c["dir"], bool(c.get("append", False)), str(c.get("keyPrefix", ""))
@@ -1852,7 +1521,7 @@ def _dispatch_command_inner(action: Optional[str], cmd: dict) -> dict:
         "stop_stream": lambda c: _stop_stream(),
         "release_ocr": lambda c: _release_ocr(),
         "recycle_ocr_if_due": lambda c: {
-            "ok": True, "recycled": _ocr_engine is not None and _ocr_engine.recycle_ocr_if_due()
+            "ok": True, "recycled": _runtime._ocr_engine is not None and _runtime._ocr_engine.recycle_ocr_if_due()
         },
         "get_frame": _get_frame,
         "detect": _handle_detect,
@@ -1861,7 +1530,7 @@ def _dispatch_command_inner(action: Optional[str], cmd: dict) -> dict:
             lambda img: _find_element(
                 img,
                 c["templateKey"],
-                c.get("region", DEFAULT_REGION),
+                c.get("region", _runtime.DEFAULT_REGION),
                 c.get("threshold", 0.8),
                 bool(c.get("requireApRecoveryEnabled", False)),
                 c.get("templateReferenceWidth"),
@@ -1884,21 +1553,21 @@ def _dispatch_command_inner(action: Optional[str], cmd: dict) -> dict:
         ),
         "read_region_luma": lambda c: _with_frame(
             c,
-            lambda img: _read_region_luma(img, c.get("region", DEFAULT_REGION)),
+            lambda img: _read_region_luma(img, c.get("region", _runtime.DEFAULT_REGION)),
             {"ok": False, "meanLuma": 0.0, "meanSaturation": 0.0, "meanValue": 0.0},
         ),
         "find_ember_materials": lambda c: _with_frame(
             c, lambda img: find_ember_materials(img, c["area"])
         ),
         "read_ember_stock": lambda c: _with_frame(
-            c, lambda img: read_ember_stock(img, _ocr_region)
+            c, lambda img: read_ember_stock(img, _runtime._ocr_region)
         ),
         "read_quest_items": _read_quest_items,
         "read_storm_stock": lambda c: _with_frame(
             c,
             lambda img: __import__(
                 "mash_cv.storm_stock", fromlist=["read_storm_stock"]
-            ).read_storm_stock(img, c.get("repeat") is True, _ocr_region, _get_ocr().text_recognizer),
+            ).read_storm_stock(img, c.get("repeat") is True, _runtime._ocr_region, _runtime._get_ocr().text_recognizer),
             lambda err: {"owned": None, "error": err or "frame unavailable"},
         ),
         "read_teapot": lambda c: _with_frame(c, read_teapot),
@@ -1919,16 +1588,16 @@ def _dispatch_command_inner(action: Optional[str], cmd: dict) -> dict:
             lambda img: _probe_skill_use_dialog(
                 img,
                 c["templateKey"],
-                c.get("dialogRegion", DEFAULT_REGION),
+                c.get("dialogRegion", _runtime.DEFAULT_REGION),
                 float(c.get("dialogThreshold", 0.8)),
-                c.get("confirmRegion", DEFAULT_REGION),
+                c.get("confirmRegion", _runtime.DEFAULT_REGION),
             ),
             {"found": False, "score": 0.0, "meanLuma": 0.0},
         ),
         "read_battle_scene": lambda c: _with_frame(
             c,
             lambda img: _read_battle_scene(
-                img, c.get("region", DEFAULT_REGION), debug=bool(c.get("debug", False))
+                img, c.get("region", _runtime.DEFAULT_REGION), debug=bool(c.get("debug", False))
             ),
             {"scene": None, "total": None},
         ),
@@ -1952,8 +1621,8 @@ def _dispatch_command_inner(action: Optional[str], cmd: dict) -> dict:
             ).read_cn_free_quest(
                 img,
                 c.get("titleRegion", {}),
-                _ocr_region,
-                getattr(_get_ocr(), "text_recognizer", None),
+                _runtime._ocr_region,
+                getattr(_runtime._get_ocr(), "text_recognizer", None),
             ),
         ),
         "read_cn_story_list": _handle_cn_story_list,
@@ -1967,7 +1636,7 @@ def _dispatch_command_inner(action: Optional[str], cmd: dict) -> dict:
             c,
             lambda img: __import__(
                 "mash_cv.cn_terminal_hud", fromlist=["read_cn_terminal_hud"]
-            ).read_cn_terminal_hud(img, _ocr_region, _find_element_by_name),
+            ).read_cn_terminal_hud(img, _runtime._ocr_region, _find_element_by_name),
         ),
         "find_cn_terminal_banner_badges": lambda c: _with_frame(
             c,
@@ -1986,7 +1655,7 @@ def _dispatch_command_inner(action: Optional[str], cmd: dict) -> dict:
             c,
             lambda img: _read_level_digits(
                 img,
-                c.get("region", DEFAULT_REGION),
+                c.get("region", _runtime.DEFAULT_REGION),
                 bool(c.get("debug", False)),
                 prefix=str(c.get("templatePrefix", LEVEL_DIGIT_TEMPLATE_PREFIX)),
                 suffix=str(c.get("templateSuffix", LEVEL_DIGIT_TEMPLATE_SUFFIX)),

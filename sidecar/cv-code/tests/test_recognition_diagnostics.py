@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 import pytest
 
-from mash_cv import cv
+from mash_cv import cv, runtime
 from mash_cv.recognition_diagnostics import RecognitionDiagnostics
 from mash_cv.stream import ScrcpyStream
 
@@ -16,13 +16,13 @@ from mash_cv.stream import ScrcpyStream
 def setup_classifier(monkeypatch):
     random = np.random.default_rng(42)
     template = random.integers(0, 255, (12, 12), dtype=np.uint8)
-    monkeypatch.setattr(cv, "templates", {"button": template})
-    monkeypatch.setattr(cv, "static_template_keys", set())
-    monkeypatch.setattr(cv, "template_dirs", [])
-    monkeypatch.setattr(cv, "_template_source_paths", {})
-    monkeypatch.setattr(cv, "templates_dir", None)
+    monkeypatch.setattr(runtime, "templates", {"button": template})
+    monkeypatch.setattr(runtime, "static_template_keys", set())
+    monkeypatch.setattr(runtime, "template_dirs", [])
+    monkeypatch.setattr(runtime, "_template_source_paths", {})
+    monkeypatch.setattr(runtime, "templates_dir", None)
     region = {"x": 0, "y": 0, "w": 1, "h": 1}
-    monkeypatch.setattr(cv, "config", {"screens": {"Battle": {"detect": {
+    monkeypatch.setattr(runtime, "config", {"screens": {"Battle": {"detect": {
         "template": "button", "region": region, "threshold": .99}}}})
     return template, region
 
@@ -74,7 +74,7 @@ def test_uncomputable_score_is_null_and_capture_is_automatic(setup_classifier):
 
 def test_missing_template_keeps_failure_frame_and_short_circuit_reasons(setup_classifier):
     _, region = setup_classifier
-    cv.config["screens"]["Battle"]["detect"] = {"requiredTemplates": [
+    runtime.config["screens"]["Battle"]["detect"] = {"requiredTemplates": [
         {"template": "missing", "region": region}, {"template": "button", "region": region}]}
     recorder = RecognitionDiagnostics()
     recorder.reset()
@@ -89,7 +89,7 @@ def test_missing_template_keeps_failure_frame_and_short_circuit_reasons(setup_cl
 
 def test_ordered_alternatives_keep_first_passing_option(setup_classifier):
     template, region = setup_classifier
-    cv.config["screens"]["Battle"]["detect"] = {"templateOptions": [
+    runtime.config["screens"]["Battle"]["detect"] = {"templateOptions": [
         {"template": "button", "threshold": .8}, {"template": "missing"}], "region": region}
     frame = np.zeros((50, 80, 3), np.uint8)
     frame[5:17, 6:18] = cv2.cvtColor(template, cv2.COLOR_GRAY2BGR)
@@ -125,7 +125,7 @@ def test_repl_returns_same_frame_png_and_echoes_request_id(setup_classifier, mon
     responses = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [r["id"] for r in responses] == [1, 2, 3]
     assert np.array_equal(decode_image(responses[-1]["samples"][-1]), frame)
-    assert responses[-1]["configuration"] == cv.config
+    assert responses[-1]["configuration"] == runtime.config
     assert responses[-1]["runtime"]["pythonVersion"]
     assert responses[-1]["templates"][0]["key"] == "button"
 
@@ -143,7 +143,7 @@ def test_no_frame_does_not_relabel_a_preceding_frame(setup_classifier):
 
 @pytest.mark.parametrize("width,height,expected_size", [(2560, 1440, 12), (1920, 1080, 9)])
 def test_scaled_template_dimensions_are_reported_at_reference_and_1080p(setup_classifier, width, height, expected_size):
-    cv.static_template_keys.add("button")
+    runtime.static_template_keys.add("button")
     recorder = RecognitionDiagnostics()
     recorder.detect(np.zeros((height, width, 3), np.uint8), {}, cv._detect_screen)
     probe = recorder.export()["samples"][-1]["candidates"][0]["probes"][0]
@@ -153,7 +153,7 @@ def test_scaled_template_dimensions_are_reported_at_reference_and_1080p(setup_cl
 
 
 def test_empty_search_region_has_no_match_score(setup_classifier):
-    cv.config["screens"]["Battle"]["detect"]["region"] = {"x": 2, "y": 2, "w": 1, "h": 1}
+    runtime.config["screens"]["Battle"]["detect"]["region"] = {"x": 2, "y": 2, "w": 1, "h": 1}
     recorder = RecognitionDiagnostics()
     recorder.detect(np.zeros((50, 80, 3), np.uint8), {}, cv._detect_screen)
     probe = recorder.export()["samples"][-1]["candidates"][0]["probes"][0]
@@ -174,7 +174,7 @@ def test_diagnostic_repl_exports_sources_for_shared_template_namespace(setup_cla
         cv2.imwrite(str(server / f"{key}.png"), 255 - template)
     cv._load_templates(str(shared), key_prefix="shared")
     cv._load_templates(str(server), append=True)
-    cv.config["screens"] = {key: {"detect": {"template": f"shared/{key}", "region": region}}
+    runtime.config["screens"] = {key: {"detect": {"template": f"shared/{key}", "region": region}}
                             for key in ("screen_support_select", "screen_team_party")}
     frame_path = tmp_path / "frame.png"
     cv2.imwrite(str(frame_path), np.zeros((50, 80, 3), np.uint8))

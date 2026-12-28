@@ -365,12 +365,12 @@ fn a_single_non_repeating_task_only_replenishes_one_run() {
     let mut state = task();
     state.config.max_mission_runs = None;
     state.config.repeat_mission = false;
-    state.summary.remaining_runs = remaining_missions(&state.config, 0);
+    state.summary.remaining_runs = state.config.remaining_missions(0);
     assert_eq!(state.summary.remaining_runs, Some(1));
     assert_eq!(purchase_quantity(&state, &quote()).unwrap(), 1);
-    assert_eq!(remaining_missions(&state.config, 1), Some(0));
+    assert_eq!(state.config.remaining_missions(1), Some(0));
     state.config.repeat_mission = true;
-    assert_eq!(remaining_missions(&state.config, 1), None);
+    assert_eq!(state.config.remaining_missions(1), None);
 }
 
 #[test]

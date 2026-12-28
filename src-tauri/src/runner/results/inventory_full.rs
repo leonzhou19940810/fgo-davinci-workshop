@@ -328,14 +328,7 @@ impl Runner {
         if self.is_cancelled() || self.should_stop_after_current() {
             return Ok(GuardedPoll::Stop(None));
         }
-        if let Some(app) = self.io.app() {
-            crate::commands::automation::cn_battle_maintenance::request_inventory_enhance(
-                app,
-                &self.config,
-                self.completed_mission_runs,
-                &self.ap_recovery_usage,
-            )?;
-        }
+        self.hand_over(crate::runner::maintenance::Handover::InventoryFull)?;
         self.inventory_check = None;
         self.transition_lifecycle(RunnerLifecycleEvent::Finished);
         Ok(GuardedPoll::Stop(Some((

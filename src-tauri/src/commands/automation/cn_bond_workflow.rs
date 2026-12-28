@@ -461,8 +461,14 @@ fn preserve_recovery_budget(
     limits.copper = limits.copper.map(|n| n.saturating_sub(usage.copper));
 }
 
+const JOURNAL: &str = "bond.json";
+
 fn path(app: &crate::ProfileApp) -> PathBuf {
-    root(app).join("bond.json")
+    root(app).join(JOURNAL)
+}
+/// The saved ticket as it is, without settling or closing it.
+pub(super) fn read_dock_history(profile: &Path) -> Result<Option<BondWorkflow>, String> {
+    read_json_or_default(&profile.join("workflows").join(JOURNAL), "梦火续刷")
 }
 fn save(path: &Path, state: &BondWorkflow) -> Result<(), String> {
     if state.resume_started {

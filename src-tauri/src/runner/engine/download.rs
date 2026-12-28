@@ -71,7 +71,7 @@ fn downloaded(rows: &[OcrFragment]) -> Option<String> {
     let texts: Vec<String> = rows
         .iter()
         .map(|r| {
-            crate::commands::automation::cn_nav::normalize_cjk_ocr_variants(&r.text)
+            crate::screen::ocr_text::normalize_cjk_ocr_variants(&r.text)
                 .chars()
                 .filter(|c| !c.is_whitespace())
                 .collect::<String>()

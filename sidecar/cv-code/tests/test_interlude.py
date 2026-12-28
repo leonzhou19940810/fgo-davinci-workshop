@@ -4,7 +4,7 @@ from pathlib import Path
 import cv2
 import pytest
 
-from mash_cv import cv
+from mash_cv import cv, runtime
 
 
 DATA = Path(__file__).with_name("test_data") / "screenshots" / "interlude"
@@ -17,9 +17,9 @@ def interlude_assets(monkeypatch, request):
     server = getattr(request, "param", "jp")
     for name in ("templates", "template_masks", "static_template_keys",
                  "template_dirs", "_template_source_paths"):
-        monkeypatch.setattr(cv, name, type(getattr(cv, name))())
-    monkeypatch.setattr(cv, "templates_dir", None)
-    monkeypatch.setattr(cv, "config", {"screens": {}})
+        monkeypatch.setattr(runtime, name, type(getattr(runtime, name))())
+    monkeypatch.setattr(runtime, "templates_dir", None)
+    monkeypatch.setattr(runtime, "config", {"screens": {}})
     cv._load_templates(str(RESOURCES / "shared/templates"), key_prefix="shared")
     cv._load_templates(str(RESOURCES / server / "templates"), append=True)
     cv._load_config(str(RESOURCES / "shared/cv.json"))
@@ -286,7 +286,7 @@ def test_cn_interlude_reuses_normal_battle_and_results(name, expected):
 
 @pytest.fixture
 def cn_return_ocr(request):
-    previous_server = cv._current_server
+    previous_server = runtime._current_server
     request.addfinalizer(lambda: cv._set_server(previous_server))
     cv._set_server("CN")
 

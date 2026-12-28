@@ -231,7 +231,7 @@ describe("App active project restore", () => {
     expect(await auto()).not.toBeChecked();
     await user.click(await screen.findByRole("button", { name: /开始主线推进/ }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_cn_main_story_push_workflow",
-      expect.objectContaining({ config: expect.objectContaining({ projectId: "project-2" }),
+      expect.objectContaining({ projectId: "project-2",
         chapterId: 0, startFromQuestId: null, questTeamOverrides: {}, storyUniversalAuto: false })));
     await switchTo("第二套", "第一套");
     expect(await chapter()).toHaveTextContent("终局特异点");
@@ -265,7 +265,7 @@ describe("App active project restore", () => {
     if (allowAppleRecovery) await user.click(screen.getByRole("checkbox", { name: /允许自动吃苹果/ }));
     await user.click(start);
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_cn_main_story_push_workflow", {
-      config: expect.objectContaining({ projectId: "project-1" }),
+      projectId: "project-1",
       chapterId: 0, startFromQuestId: null, questTeamOverrides: {}, allowAppleRecovery,
       storyUniversalAuto: false, pauseOnSpecialQuests: true,
     }));

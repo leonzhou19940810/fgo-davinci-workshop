@@ -143,7 +143,10 @@ impl Runner {
     ) -> AutomationResult<()> {
         #[cfg(dev)]
         let decision = battle_span!(self, "battle.card_decision").entered();
-        let priority = attack_priority_override.or_else(|| {
+        let configured: Option<Vec<_>> = if attack_priority_override.is_some() {
+            None
+        } else {
+            let members = self.normal_current_party_members();
             attack_priority_for_current_scene(
                 self.advanced_mode,
                 self.battle.scene_config_used,
@@ -151,7 +154,9 @@ impl Runner {
                 self.battle.current_scene_index,
                 self.battle.current_turn_index,
             )
-        });
+            .map(|cards| cards.iter().map(|c| attack_card_for_members(c, &members)).collect())
+        };
+        let priority = attack_priority_override.or(configured.as_deref());
         if priority.is_none() {
             self.emit("Attack", "场景未变更，按默认顺序补位");
         }
@@ -318,6 +323,16 @@ impl Runner {
             selected_count += 1;
         }
 
+        if let Some(turn) = self.battle.known_turn() {
+            let positions = submitted_picks
+                .iter()
+                .filter_map(|pick| match pick {
+                    Pick::Np { slot, .. } => Some(*slot as usize),
+                    Pick::Card { .. } => None,
+                })
+                .collect();
+            self.battle.fought.press(turn, positions);
+        }
         self.last_attack_plan = Some(AttackRetryPlan {
             picks: submitted_picks,
             cards: cards.to_vec(),
@@ -376,10 +391,9 @@ impl Runner {
         nps: &[NoblePhantasmMatch],
     ) -> Vec<Pick> {
         let prefer_crit = self.config.prefer_higher_critical_chance;
-        let overtime;
+        let members = self.normal_current_party_members();
         let priority = if self.is_story_clear_overtime_turn() {
-            overtime = story_generic_attack_priority("story_overtime");
-            Some(&overtime)
+            Some(story_generic_attack_priority("story_overtime"))
         } else {
             normal_turn_for_current_scene(
                 &self.scenes,
@@ -387,9 +401,14 @@ impl Runner {
                 self.battle.current_turn_index,
             )
             .filter(|t| !self.advanced_mode && t.attack_mode == AttackMode::Normal)
-            .map(|t| &t.attack_priority)
+            .map(|t| {
+                t.attack_priority
+                    .iter()
+                    .map(|card| attack_card_for_members(card, &members))
+                    .collect()
+            })
         };
-        if let Some(priority) = priority {
+        if let Some(priority) = &priority {
             let ready = priority
                 .iter()
                 .filter_map(|entry| parse_priority_card(entry.card.as_deref()?))
@@ -398,8 +417,7 @@ impl Runner {
                 });
             if ready {
                 // Recovery reopens the same turn, including any order changes.
-                let supports = self
-                    .normal_current_party_members()
+                let supports = members
                     .map(|member| member.is_some_and(|m| m.is_support));
                 return attack_picks(priority, cards, nps, party_ids, &supports, prefer_crit);
             }

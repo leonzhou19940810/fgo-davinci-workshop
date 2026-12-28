@@ -5,11 +5,17 @@ use super::team_verification::{
     GrandCeSlot, OwnedGrandCheckTarget, TeamCheckKind, TeamCheckResult,
 };
 use super::*;
+use crate::screen::look::{watch, Look, Patience};
 use crate::screen::{GrandCeArtwork, GrandCeObservation, OwnedGrandCeFrame};
 
 const SCREEN: &str = "TeamConfirm";
 const PAGE_WAIT: Duration = Duration::from_secs(3);
 const FRAME_POLL: Duration = Duration::from_millis(100);
+const POPUP: Patience = Patience {
+    time: PAGE_WAIT,
+    looks: 2,
+    pause: FRAME_POLL,
+};
 const CE_STRIP_Y: f64 = 0.665;
 
 #[derive(Default)]
@@ -265,30 +271,27 @@ impl Runner {
         member: &OwnedGrandCheckTarget,
         image_path: &Path,
     ) -> Result<[GrandCeObservation; 3], String> {
-        let deadline = self.clock.now() + PAGE_WAIT;
+        let clock = self.clock.clone();
         let mut last_slots = None;
-        let mut last_error = None;
-        while !self.is_cancelled() && self.clock.now() < deadline {
-            self.clock.sleep(FRAME_POLL);
+        // The dialog has just been asked for, so there is no frame at hand.
+        clock.sleep(FRAME_POLL);
+        let seen = watch(clock.as_ref(), POPUP, |_| {
             if self.is_cancelled() {
-                break;
+                return Err("编队核对已停止".into());
             }
-            let frame = self.probe_grand_ce_frame(image_path, Some(&member.slots));
-            match frame {
+            Ok(match self.probe_grand_ce_frame(image_path, Some(&member.slots)) {
                 Ok(OwnedGrandCeFrame {
                     slots: Some(slots), ..
-                }) => {
-                    if grand_ce_popup_ready(member, &slots) {
-                        return Ok(slots);
-                    }
-                    last_slots = Some(slots);
+                }) if grand_ce_popup_ready(member, &slots) => Look::Seen(slots),
+                Ok(frame) => {
+                    last_slots = frame.slots.or(last_slots.take());
+                    Look::NotYet("未识别到「概念礼装选择」弹窗".into())
                 }
-                Ok(_) => {}
-                Err(error) => last_error = Some(error),
-            }
-        }
-        last_slots
-            .ok_or_else(|| last_error.unwrap_or_else(|| "未识别到「概念礼装选择」弹窗".into()))
+                Err(error) => Look::NotYet(error),
+            })
+        });
+        // What the dialog showed last is reported seat by seat.
+        seen.or_else(|reason| last_slots.ok_or(reason))
     }
 
     fn restore_grand_ce_confirmation(&mut self, image_path: &Path) -> bool {

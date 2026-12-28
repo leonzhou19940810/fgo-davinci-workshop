@@ -39,8 +39,8 @@ pub(crate) fn update_app_ui_settings(
 #[tauri::command]
 pub(crate) fn get_active_project_id(
     state: crate::ProfileState<Mutex<AppUiSettings>>,
-) -> Option<String> {
-    state.lock_or_recover().active_project_id.clone()
+) -> Result<Option<String>, String> {
+    Ok(state.lock_or_recover().active_project_id.clone())
 }
 
 #[tauri::command]
@@ -56,12 +56,12 @@ pub(crate) fn set_active_project_id(
 }
 
 #[tauri::command]
-pub(crate) fn get_app_theme(state: crate::ProfileState<Mutex<AppUiSettings>>) -> Option<String> {
-    state
+pub(crate) fn get_app_theme(state: crate::ProfileState<Mutex<AppUiSettings>>) -> Result<Option<String>, String> {
+    Ok(state
         .lock_or_recover()
         .theme
         .clone()
-        .filter(|theme| theme == "light" || theme == "dark" || theme == "system")
+        .filter(|theme| theme == "light" || theme == "dark" || theme == "system"))
 }
 
 #[tauri::command]
@@ -101,8 +101,8 @@ pub(crate) fn set_app_color_theme(
 #[tauri::command]
 pub(crate) fn get_battle_start_panel(
     state: crate::ProfileState<Mutex<AppUiSettings>>,
-) -> crate::paths::BattleStartPanel {
-    state.lock_or_recover().battle_start_panel
+) -> Result<crate::paths::BattleStartPanel, String> {
+    Ok(state.lock_or_recover().battle_start_panel)
 }
 
 #[tauri::command]
@@ -161,8 +161,8 @@ pub(crate) fn update_servant_picker_settings(
 #[tauri::command]
 pub(crate) fn get_mystic_code_gender(
     state: crate::ProfileState<Mutex<AppUiSettings>>,
-) -> crate::paths::MysticCodeGender {
-    state.lock_or_recover().mystic_code_gender
+) -> Result<crate::paths::MysticCodeGender, String> {
+    Ok(state.lock_or_recover().mystic_code_gender)
 }
 
 #[tauri::command]
@@ -178,11 +178,11 @@ pub(crate) fn set_mystic_code_gender(
 }
 
 #[tauri::command]
-pub(crate) fn get_home_master_figure_id(state: crate::ProfileState<Mutex<AppUiSettings>>) -> u32 {
-    state
+pub(crate) fn get_home_master_figure_id(state: crate::ProfileState<Mutex<AppUiSettings>>) -> Result<u32, String> {
+    Ok(state
         .lock_or_recover()
         .home_master_figure_id
-        .unwrap_or(DEFAULT_HOME_MASTER_FIGURE_ID)
+        .unwrap_or(DEFAULT_HOME_MASTER_FIGURE_ID))
 }
 
 #[tauri::command]

@@ -63,13 +63,13 @@ describe("project save queue", () => {
     });
   });
 
-  it("drains every scene relocation and edits enqueued while sharing is waiting", async () => {
+  it("drains a formation change and edits enqueued while sharing is waiting", async () => {
     const gate = deferred(), later = deferred();
     const queue = create();
-    const one = queue.formation("p1", "formation", () => ({
-      fields: { slots: [{ id: "s1", type: "servant", servantId: 4 }] },
-      relocate: () => gate.promise,
-    }));
+    const one = queue.command("p1", "formation", async latest => {
+      await gate.promise;
+      return { ...latest, slots: [{ id: "s1", type: "servant", servantId: 4 }] };
+    });
     let finished = false;
     const shared = queue.wait("p1").then(p => { finished = true; return p; });
     const two = queue.command("p1", "name", async latest => { await later.promise; return { ...latest, name: "更新" }; });
@@ -118,15 +118,13 @@ describe("project save queue", () => {
     expect(queue.snapshot()[0].useTeapot).toBe(true);
   });
 
-  it("rejects a reply for a different team and keeps a successful lineup if its scene relocation fails", async () => {
+  it("rejects a reply for a different team and keeps the saved lineup when a formation change fails", async () => {
     const queue = create();
     await expect(queue.command("p1", "other", async () => second)).rejects.toThrow("其他队伍");
-    await expect(queue.formation("p1", "formation", () => ({
-      fields: { slots: [{ id: "s1", type: "servant", servantId: 4 }] },
-      relocate: async () => { throw new Error("场景未写入"); },
-    }))).rejects.toThrow("场景未写入");
+    await expect(queue.command("p1", "formation", async () => { throw new Error("编队未写入"); }))
+      .rejects.toThrow("编队未写入");
     await queue.patch("p1", "other", () => ({ name: "保留编队" }));
-    await expect(queue.wait("p1")).rejects.toThrow("场景未写入");
-    expect(queue.snapshot()[0]).toMatchObject({ name: "保留编队", slots: [{ servantId: 4 }] });
+    await expect(queue.wait("p1")).rejects.toThrow("编队未写入");
+    expect(queue.snapshot()[0]).toEqual({ ...first, name: "保留编队" });
   });
 });

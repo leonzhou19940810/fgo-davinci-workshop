@@ -3,22 +3,12 @@
 Catalog phases are deliberately not an input: these are observations of pixels.
 An absent reward or an unreadable progress strip never means cleared.
 """
-from functools import lru_cache
-from pathlib import Path
 import re
 
 import cv2
 import numpy as np
 
-from .host.io import read_image
-
-
-@lru_cache(maxsize=4)
-def _template(name):
-    image = read_image(str(Path(__file__).with_name("assets") / "cn_free_quest" / f"{name}.png"))
-    if image is None:
-        raise ValueError(f"missing free-quest template: {name}")
-    return image
+from .cn_quest_cost import _FIRST_ARROW_X, _template, _verify_ap
 
 
 def _glyph_state(image, name, x, y):
@@ -47,9 +37,6 @@ def _glyph_state(image, name, x, y):
     if muted_unfilled > .75:
         return False
     return None
-
-
-_FIRST_ARROW_X = 1355
 
 
 def _progress(image, row_top):
@@ -87,7 +74,6 @@ def read_cn_free_quest(image, title_region, recognize, text_recognizer=None):
     row_raw = [f for f in fragments if in_row(f)]
     confident = [f for f in confident if in_row(f)]
     ap_confident = [f for f in row_raw if f.get("ocrConfidence", 0) >= .88]
-    from .cn_story_quest import _verify_ap
     reading = _verify_ap(
         img,
         ap_confident,

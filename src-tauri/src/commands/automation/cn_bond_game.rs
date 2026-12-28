@@ -1,4 +1,5 @@
 //! Device adapter for the durable bond continuation. Every tap follows a screen read.
+use crate::screen::look::{watch_page, Look, Patience, PAGE};
 use crate::sync_util::MutexExt;
 #[path = "cn_bond_game/readings.rs"]
 mod readings;
@@ -180,8 +181,7 @@ fn name_in(rows: &[OcrFragment]) -> String {
         .collect()
 }
 
-/// Reads the preview on new frames for a few seconds before giving up. The page fades
-/// in, and a stream that has just started is blurred. The last error counts.
+/// Reads the preview until it is complete. See `screen::look`.
 fn settled_preview(
     cv: &mut SidecarClient,
     frame: &Path,
@@ -190,16 +190,18 @@ fn settled_preview(
     name: &str,
     allowed_ids: &[u32],
 ) -> Result<BondQuote, String> {
-    let mut last = preview_read(cv, frame, name, allowed_ids);
-    for _ in 0..8 {
-        if last.is_ok() {
-            break;
+    let patience = Patience {
+        looks: 9,
+        pause: Duration::from_millis(350),
+        ..PAGE
+    };
+    watch_page(patience, |number| {
+        if number > 0 {
+            cancel.check()?;
+            refresh(cv, frame, device, cancel)?;
         }
-        cancel.wait(Duration::from_millis(350));
-        refresh(cv, frame, device, cancel)?;
-        last = preview_read(cv, frame, name, allowed_ids);
-    }
-    last
+        Ok(Look::from_reading(preview_read(cv, frame, name, allowed_ids)))
+    })
 }
 
 /// The card of a bond essence has no title of its own. A tap the game ignored
@@ -514,7 +516,6 @@ fn settle(
         app,
         external,
         |cv, frame, device, cancel| {
-            use crate::commands::automation::cn_nav;
             use crate::screen::StreamFrameSaveOutcome;
             let end = Instant::now() + Duration::from_secs(35);
             let mut after_bond = false;
@@ -543,7 +544,7 @@ fn settle(
                             }
                         }
                         remaining(end)?;
-                        cn_nav::capture_original_frame_until(
+                        crate::adb::capture_original_frame_until(
                             device,
                             frame,
                             cancel.cancel_flag(),

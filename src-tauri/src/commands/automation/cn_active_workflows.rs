@@ -142,27 +142,19 @@ impl CnActiveWorkflows {
 // This path must never call a runtime getter. Loading a recoverable journal
 // before the app is ready would make profile shutdown treat it as a live run.
 fn read_history(root: &Path) -> Tokens {
-    #[derive(Deserialize)]
-    struct MaintenanceJournal {
-        summary: BattleMaintenanceSummary,
-    }
-
-    fn record<T: serde::de::DeserializeOwned>(path: PathBuf) -> Option<T> {
-        read_json_or_default::<Option<T>>(&path, "工作流历史").unwrap_or_else(|error| {
+    // One unreadable journal hides nothing but its own history.
+    fn record<T>(history: Result<Option<T>, String>) -> Option<T> {
+        history.unwrap_or_else(|error| {
             eprintln!("[workflow-dock] {error}");
             None
         })
     }
 
     CnActiveWorkflows {
-        ember: record(root.join("ember-workflow.json")),
-        bond: record(root.join("workflows/bond.json")),
-        maintenance: record::<MaintenanceJournal>(root.join("workflows/battle-maintenance.json"))
-            .map(|saved| saved.summary),
-        chapter_clear: super::cn_chapter_clear::read_dock_history(root).unwrap_or_else(|error| {
-            eprintln!("[workflow-dock] {error}");
-            None
-        }),
+        ember: record(super::cn_ember_workflow::read_dock_history(root)),
+        bond: record(super::cn_bond_workflow::read_dock_history(root)),
+        maintenance: record(super::cn_battle_maintenance::read_dock_history(root)),
+        chapter_clear: record(super::cn_chapter_clear::read_dock_history(root)),
         scheduler: None,
     }
     .dismissible(true)

@@ -366,7 +366,7 @@ impl Runner {
             .then(|| (self.app().clone(), self.cancel.clone()));
         self.confirm_ap_recovery_item(item.item, |quote, submit| {
             if let Some((app, cancel)) = &story {
-                crate::commands::automation::cn_chapter_clear::reserve_story_apple(
+                maintenance::reserve_story_apple(
                     app, cancel, quote.item, submit,
                 )
             } else {

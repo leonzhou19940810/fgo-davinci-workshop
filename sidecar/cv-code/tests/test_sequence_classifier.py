@@ -4,6 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
+from mash_cv import runtime
 from mash_cv import battle_digits
 from mash_cv import cv as mash_cv
 from mash_cv.digit_regions import (
@@ -27,8 +28,8 @@ def np_templates():
     directory = Path(__file__).resolve().parents[3] / "src-tauri/resources/servers/cn/templates"
     mash_cv._load_templates(str(directory))
     yield
-    mash_cv.templates.clear()
-    mash_cv.template_dirs.clear()
+    runtime.templates.clear()
+    runtime.template_dirs.clear()
 
 
 
@@ -82,20 +83,20 @@ def test_bundled_model_reads_battle_progress_at_native_and_stream_resolution():
 
 
 def test_sequence_mode_rejects_missing_model_without_changing_state(monkeypatch):
-    monkeypatch.setattr(mash_cv, "_sequence_recognition_mode", "disabled")
+    monkeypatch.setattr(runtime, "_sequence_recognition_mode", "disabled")
     monkeypatch.setattr(
-        mash_cv,
+        runtime,
         "get_sequence_classifier",
         lambda: (_ for _ in ()).throw(RuntimeError("model missing")),
     )
     result = mash_cv._set_sequence_recognition_mode("shadow")
     assert result["ok"] is False
     assert "model missing" in result["error"]
-    assert mash_cv._sequence_recognition_mode == "disabled"
+    assert runtime._sequence_recognition_mode == "disabled"
 
 
 def test_sequence_battle_scene_shadow_stops_on_disagreement(monkeypatch):
-    monkeypatch.setattr(mash_cv, "_sequence_recognition_mode", "shadow")
+    monkeypatch.setattr(runtime, "_sequence_recognition_mode", "shadow")
     monkeypatch.setattr(
         battle_digits,
         "_read_battle_scene_digit",
@@ -114,7 +115,7 @@ def test_sequence_battle_scene_shadow_stops_on_disagreement(monkeypatch):
 
 
 def test_sequence_battle_scene_requires_anchor_before_using_model(monkeypatch):
-    monkeypatch.setattr(mash_cv, "_sequence_recognition_mode", "enabled")
+    monkeypatch.setattr(runtime, "_sequence_recognition_mode", "enabled")
     monkeypatch.setattr(
         battle_digits,
         "_read_battle_scene_digit",
@@ -133,8 +134,8 @@ def test_sequence_battle_scene_requires_anchor_before_using_model(monkeypatch):
 def test_sequence_np_shadow_stops_on_full_number_disagreement(monkeypatch, np_templates):
     image = cv2.imread(str(SCREENSHOTS / "battle_np_gauge_cn_100_100_200.png"))
     assert image is not None
-    monkeypatch.setattr(mash_cv, "_sequence_recognition_mode", "shadow")
-    monkeypatch.setattr(mash_cv, "_digit_recognition_mode", "disabled")
+    monkeypatch.setattr(runtime, "_sequence_recognition_mode", "shadow")
+    monkeypatch.setattr(runtime, "_digit_recognition_mode", "disabled")
     monkeypatch.setattr(
         battle_digits, "_predict_sequence_in_region",
         lambda _image, _region: SequencePrediction("999", 0.99, True),
@@ -154,7 +155,7 @@ def test_sequence_np_shadow_stops_on_full_number_disagreement(monkeypatch, np_te
 def test_sequence_np_enabled_does_not_accept_blank_output(monkeypatch, np_templates):
     image = cv2.imread(str(SCREENSHOTS / "battle_np_gauge_cn_100_100_200.png"))
     assert image is not None
-    monkeypatch.setattr(mash_cv, "_sequence_recognition_mode", "enabled")
+    monkeypatch.setattr(runtime, "_sequence_recognition_mode", "enabled")
     monkeypatch.setattr(
         battle_digits, "_predict_sequence_in_region",
         lambda _image, _region: SequencePrediction("", 0.0, False),
@@ -171,7 +172,7 @@ def test_sequence_np_enabled_does_not_accept_blank_output(monkeypatch, np_templa
 def test_sequence_np_enabled_rejects_out_of_range_value(monkeypatch, np_templates):
     image = cv2.imread(str(SCREENSHOTS / "battle_np_gauge_cn_100_100_200.png"))
     assert image is not None
-    monkeypatch.setattr(mash_cv, "_sequence_recognition_mode", "enabled")
+    monkeypatch.setattr(runtime, "_sequence_recognition_mode", "enabled")
     monkeypatch.setattr(
         battle_digits,
         "_predict_sequence_in_region",
@@ -189,7 +190,7 @@ def test_sequence_np_enabled_rejects_out_of_range_value(monkeypatch, np_template
 def test_sequence_np_enabled_uses_complete_model_number(monkeypatch, np_templates):
     image = cv2.imread(str(SCREENSHOTS / "battle_np_gauge_cn_100_100_200.png"))
     assert image is not None
-    monkeypatch.setattr(mash_cv, "_sequence_recognition_mode", "enabled")
+    monkeypatch.setattr(runtime, "_sequence_recognition_mode", "enabled")
     result = mash_cv._find_noble_phantasms(
         image,
         list(mash_cv.DEFAULT_NP_GAUGE_DIGIT_REGIONS),
@@ -205,8 +206,8 @@ def test_sequence_np_enabled_uses_complete_model_number(monkeypatch, np_template
 def test_pre_attack_np_uses_sequence_with_debug_modes_disabled(monkeypatch, np_templates):
     image = cv2.imread(str(SCREENSHOTS / "battle_np_gauge_cn_dimmed_6_11_200.png"))
     assert image is not None
-    monkeypatch.setattr(mash_cv, "_digit_recognition_mode", "disabled")
-    monkeypatch.setattr(mash_cv, "_sequence_recognition_mode", "disabled")
+    monkeypatch.setattr(runtime, "_digit_recognition_mode", "disabled")
+    monkeypatch.setattr(runtime, "_sequence_recognition_mode", "disabled")
     card_regions = list(mash_cv.DEFAULT_NP_CARD_SLOTS)
 
     baseline = mash_cv._find_noble_phantasms(image, card_regions)
@@ -229,8 +230,8 @@ def test_pre_attack_np_falls_back_only_for_rejected_slot(
 ):
     image = cv2.imread(str(SCREENSHOTS / "battle_np_gauge_cn_100_100_200.png"))
     assert image is not None
-    monkeypatch.setattr(mash_cv, "_digit_recognition_mode", "disabled")
-    monkeypatch.setattr(mash_cv, "_sequence_recognition_mode", "disabled")
+    monkeypatch.setattr(runtime, "_digit_recognition_mode", "disabled")
+    monkeypatch.setattr(runtime, "_sequence_recognition_mode", "disabled")
     gauge_regions = BATTLE_SEQUENCE_REGIONS["np_gauge"]
     predictions = [
         SequencePrediction("60", 0.98, True),
@@ -252,8 +253,8 @@ def test_pre_attack_np_falls_back_only_for_rejected_slot(
 def test_pre_attack_np_falls_back_when_sequence_model_is_unavailable(monkeypatch, np_templates):
     image = cv2.imread(str(SCREENSHOTS / "battle_np_gauge_cn_dimmed_6_11_200.png"))
     assert image is not None
-    monkeypatch.setattr(mash_cv, "_digit_recognition_mode", "disabled")
-    monkeypatch.setattr(mash_cv, "_sequence_recognition_mode", "disabled")
+    monkeypatch.setattr(runtime, "_digit_recognition_mode", "disabled")
+    monkeypatch.setattr(runtime, "_sequence_recognition_mode", "disabled")
 
     def missing_model():
         raise FileNotFoundError("missing sequence model")
@@ -269,7 +270,7 @@ def test_pre_attack_np_falls_back_when_sequence_model_is_unavailable(monkeypatch
 def test_sequence_np_does_not_run_on_attack_card_read(monkeypatch, np_templates):
     image = cv2.imread(str(SCREENSHOTS / "battle_np_gauge_cn_100_100_200.png"))
     assert image is not None
-    monkeypatch.setattr(mash_cv, "_sequence_recognition_mode", "shadow")
+    monkeypatch.setattr(runtime, "_sequence_recognition_mode", "shadow")
     monkeypatch.setattr(
         battle_digits,
         "_predict_sequence_in_region",

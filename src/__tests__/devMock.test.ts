@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { invokeDevMock } from "../devMock";
-import type { GrandClassDefinition, Project, ProjectCatalog } from "../types/project";
+import { changeSlots } from "../devMock/projects";
+import { createInitialProjectSlots } from "../features/team/projectSlots";
+import type { FormationChange, GrandClassDefinition, Project, ProjectCatalog } from "../types/project";
 import type { CaptureHistoryState, PacketCaptureWorkspace } from "../types/packetCapture";
 
 it("loads the dev catalogs independently of the team bond preview and stacks duplicate copies", async () => {
@@ -42,21 +44,25 @@ it("clears the support servant and identity filters while preserving all equipme
     supportGrandMode: true, supportGrandCraftEssenceIds: [1, 2, 3],
     supportGrandCraftEssenceIdLists: [[1, 4], [2], [3, 5]],
     supportGrandCraftEssenceMlbRequired: [false, true, false], supportGrandBondCeMode: "bondNp",
-    slots: created.slots.map((slot, index) => ({
-      ...slot, servantId: index === 0 || slot.type === "support" ? 1 : null,
-      servantVariantKey: index === 0 || slot.type === "support" ? "1:1" : null, craftEssenceId: 1,
-      craftEssenceIds: [1, 4], craftEssenceMultiSelect: true, craftEssenceMlbRequired: false,
-    })),
   };
   try {
     await invokeDevMock("update_project", { project: configured });
+    const change = (value: FormationChange) =>
+      invokeDevMock<Project>("change_formation", { projectId: created.id, change: value });
+    await change({ type: "servant", slotId: created.slots[0].id, servantId: 1, servantVariantKey: "1:1" });
+    for (const { id: slotId } of created.slots) {
+      await change({ type: "craftEssences", slotId, craftEssenceIds: [1, 4], mlbRequired: false });
+    }
+    // A settings save from an older copy keeps the seats as they are now.
+    const equipped = await invokeDevMock<Project>("update_project", { project: configured });
+    expect(equipped.slots[0]).toMatchObject({ servantId: 1, craftEssenceIds: [1, 4], craftEssenceMlbRequired: false });
     const saved = await invokeDevMock<Project>("clear_support_servant", { projectId: created.id });
     expect(saved).toEqual({
       ...configured, supportServantId: null, supportServantVariantKey: null,
       supportServantLevelMin: null, supportNoblePhantasmLevelMin: null,
       supportStarMapScoreMin: null, supportGrandStarMapScoreMin: null,
       supportSkillLevelMins: [null, null, null], supportAppendSkillLevelMins: [null, null, null, null, null],
-      slots: configured.slots.map(slot => slot.type === "support" ? { ...slot, servantId: null, servantVariantKey: null } : slot),
+      slots: equipped.slots.map(slot => slot.type === "support" ? { ...slot, servantId: null, servantVariantKey: null } : slot),
     });
     const listed = await invokeDevMock<Project[]>("list_projects");
     expect(listed.find(project => project.id === created.id)).toEqual(saved);
@@ -193,4 +199,19 @@ it("drafts a pod target from the mock catalog without changing the saved schedul
   })).toMatchObject({ questId: null, questLabel: null, apCost: 40, minApToStart: 85, activityStormPods: null, minStormPods: 3 });
   await expect(invokeDevMock("draft_cn_scheduler_pod_target", { config, activityQuestId: 999 })).rejects.toThrow();
   expect(await invokeDevMock("get_cn_scheduler_snapshot")).toEqual(snapshot);
+});
+
+it("moves, replaces and equips seats like the backend, by seat id", () => {
+  const slots = createInitialProjectSlots();
+  const ids = slots.map(slot => slot.id);
+  const down = changeSlots(slots, { type: "move", slotId: ids[0], overSlotId: ids[2] });
+  expect(down.map(slot => slot.id)).toEqual([ids[1], ids[2], ids[0], ...ids.slice(3)]);
+  const up = changeSlots(down, { type: "move", slotId: ids[0], overSlotId: ids[1] });
+  expect(up).toEqual(slots);
+  const replaced = changeSlots(
+    slots.map(slot => slot.id === ids[0] ? { ...slot, servantId: 1, ownedGrandMode: true } : slot),
+    { type: "servant", slotId: ids[0], servantId: 2, servantVariantKey: "2" },
+  );
+  expect(replaced[0]).toMatchObject({ servantId: 2, servantVariantKey: "2", ownedGrandMode: undefined });
+  expect(() => changeSlots(slots, { type: "mlbRequired", slotId: "gone", required: true })).toThrow("已变化");
 });

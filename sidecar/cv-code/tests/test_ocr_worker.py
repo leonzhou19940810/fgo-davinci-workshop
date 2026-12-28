@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from mash_cv import cv
+from mash_cv import cv, runtime
 from mash_cv import ocr_client as ocr_client_module
 from mash_cv.ocr_client import OcrWorkerClient, _prepare_images
 from mash_cv.ocr_protocol import read_message, write_message
@@ -313,7 +313,7 @@ def test_only_timed_out_map_detection_uses_compact_retry(monkeypatch, failure, k
 
 
 def test_caught_ap_crop_timeout_invalidates_all_rows_of_the_same_command(monkeypatch):
-    from mash_cv.cn_story_quest import _verify_ap
+    from mash_cv.cn_quest_cost import _verify_ap
 
     attempts = []
 
@@ -324,7 +324,7 @@ def test_caught_ap_crop_timeout_invalidates_all_rows_of_the_same_command(monkeyp
     worker = SimpleNamespace(request=request)
     client = OcrWorkerClient("CN", idle_timeout_seconds=0)
     monkeypatch.setattr(client, "_ensure_worker", lambda **kwargs: worker)
-    monkeypatch.setattr(cv, "_get_ocr", lambda: client)
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: client)
     image = np.zeros((1080, 1920, 3), np.uint8)
     image[:, 1200:1220] = 255
     with pytest.raises(TimeoutError, match="within 22s"):
@@ -883,7 +883,7 @@ def test_worker_text_score_override_preserves_low_conf_danger_fragments_without_
             seen_scores.append(text_score)
             return ([([[0, 0], [10, 0], [10, 10], [0, 10]], "消耗道具", 0.35)], 0.0)
 
-    monkeypatch.setattr(cv, "_get_ocr", lambda: _CapturingOcr())
+    monkeypatch.setattr(runtime, "_get_ocr", lambda: _CapturingOcr())
     img[0, 0] = 255
     out_low = cv._ocr_region(img, {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}, min_score=0.30)
     out_default = cv._ocr_region(img, {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0})

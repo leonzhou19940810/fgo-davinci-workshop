@@ -1,6 +1,6 @@
 # 设备触控
 
-自动化通过 `src-tauri/src/touch/TouchBackend` 使用点击、滑动和滑动后停留。战斗、从者强化、礼装强化和友情点召唤共用工厂；坐标抖动仍由外层 `HumanizedTouch` 统一应用。
+自动化通过 `src-tauri/src/touch/mod.rs` 的 `TouchBackend` 使用点击、滑动和滑动后停留。战斗、从者强化、礼装强化和友情点召唤共用工厂；坐标抖动仍由外层 `HumanizedTouch` 统一应用。
 
 “游戏 → 基础设置 → 触控方式”可选择 scrcpy 或 ADB Input（旧版），选择由后端保存在 `touch_control_settings.json`，从下次任务启动生效；正在运行的手势不切换后端。选择 ADB Input 时仅使用原有 ADB 输入，并关闭新视频会话的 scrcpy 控制通道。切换偏好后，调试入口也会重新建立视频会话，避免复用旧控制方式。
 

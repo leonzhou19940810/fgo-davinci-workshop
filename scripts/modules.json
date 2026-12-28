@@ -1,0 +1,1188 @@
+{
+  "modules": [
+    {
+      "id": "01",
+      "name": "应用与账号",
+      "duty": "窗口、账号、设置、日志、公共界面零件，决定运行事件送到哪个窗口。",
+      "entries": [
+        "list_profiles",
+        "open_profile",
+        "get_server",
+        "set_server"
+      ],
+      "owns": [
+        "profiles.json",
+        "app_ui_settings.json",
+        "server_settings.json",
+        "recognition_settings.json",
+        "operation-log.jsonl"
+      ],
+      "files": [
+        "src/*",
+        "src/features/app/",
+        "src/features/home/",
+        "src/features/navigation/",
+        "src/features/profiles/",
+        "src/features/settings/",
+        "src/features/status/",
+        "src/features/window/",
+        "src/features/team/ApNoticePopover*",
+        "src/features/team/__tests__/ApNoticePopover*",
+        "src/styles/*",
+        "src/types/*",
+        "index.html",
+        "src-tauri/src/lib.rs",
+        "src-tauri/src/main.rs",
+        "src-tauri/src/models.rs",
+        "src-tauri/src/paths.rs",
+        "src-tauri/src/profiles*",
+        "src-tauri/src/storage.rs",
+        "src-tauri/src/sync_util.rs",
+        "src-tauri/src/telemetry.rs",
+        "src-tauri/src/operation_log.rs",
+        "src-tauri/src/automation_error.rs",
+        "src-tauri/src/property_invariants.rs",
+        "src-tauri/src/tests.rs",
+        "src-tauri/src/tests/fixtures.rs",
+        "src-tauri/src/tests/migration.rs",
+        "src-tauri/src/commands/mod.rs",
+        "src-tauri/src/commands/settings*",
+        "src-tauri/src/commands/window_chrome.rs",
+        "src-tauri/src/commands/ap_notices.rs",
+        "src-tauri/src/commands/fixtures/",
+        "src-tauri/src/platform/window_chrome.rs",
+        "src-tauri/src/platform/menu.rs",
+        "src-tauri/src/platform/updater.rs",
+        "src-tauri/src/platform/publisher.rs"
+      ],
+      "symptoms": [
+        {
+          "says": "好几个功能一起失效，或两个账号串了",
+          "file": "src-tauri/src/profiles/runtime.rs",
+          "trace": "profiles.json、窗口标题里的账号名",
+          "test": "rust:two_cn_profiles_and_a_jp_profile"
+        },
+        {
+          "says": "设置改了不保存",
+          "file": "src-tauri/src/commands/settings/persistence.rs",
+          "trace": "app_ui_settings.json、recognition_settings.json",
+          "test": "rust:generic_setting_update_keeps_memory_unchanged_when_persistence_fails"
+        },
+        {
+          "says": "应用内检查更新失败",
+          "file": "src-tauri/src/commands/settings/github_release.rs",
+          "trace": "update_check_settings.json",
+          "test": "web:src/features/settings/__tests__/applicationUpdate.test.ts"
+        }
+      ]
+    },
+    {
+      "id": "02",
+      "name": "编队与项目",
+      "duty": "队伍成员、礼装、保存、分享、自动配队和羁绊计算。",
+      "entries": [
+        "list_projects",
+        "update_project",
+        "create_project",
+        "preview_team_autofill",
+        "create_formation_share",
+        "import_formation_share"
+      ],
+      "owns": [
+        "projects.json",
+        "project_catalog.json"
+      ],
+      "files": [
+        "src/features/team/",
+        "src/features/projects/",
+        "src/features/app/useProjectWorkspace.ts",
+        "src/features/chaldea/BondCalculatorView.tsx",
+        "src/features/chaldea/__tests__/BondCalculatorView.test.tsx",
+        "src/styles/team/",
+        "src/styles/project.css",
+        "src/styles/formation-share.css",
+        "src/types/project.ts",
+        "src/types/formationShare.ts",
+        "src/types/bondAutofill.ts",
+        "src/types/bondCalculator.ts",
+        "src/devMock/projects.ts",
+        "src/devMock/bondCalculator.ts",
+        "src/__tests__/App.projects.test.tsx",
+        "src-tauri/src/commands/projects*",
+        "src-tauri/src/models/project.rs",
+        "src-tauri/src/formation_share/",
+        "src-tauri/src/bond_team_autofill/",
+        "src-tauri/src/tests/project*",
+        "src-tauri/src/tests/config_transfer.rs",
+        "src-tauri/src/tests/battle_serde.rs"
+      ],
+      "symptoms": [
+        {
+          "says": "编队拖不动，或保存失败",
+          "file": "src/features/projects/projectSaveQueue.ts",
+          "trace": "projects.json、页面上的保存失败提示",
+          "test": "web:src/features/projects/__tests__/projectSaveQueue.test.ts"
+        },
+        {
+          "says": "编队打不开，提示项目配置格式错误",
+          "file": "src-tauri/src/commands/projects.rs",
+          "trace": "projects.json，报错里写着第几行",
+          "test": "rust:teams_copied_from_the_original_mash_are_readable"
+        },
+        {
+          "says": "换位以后指令乱了",
+          "file": "src-tauri/src/commands/projects/formation.rs",
+          "trace": "projects.json 和两份战斗指令文件",
+          "test": "rust:commands::projects::formation"
+        },
+        {
+          "says": "分享码导入后少东西",
+          "file": "src-tauri/src/formation_share/wire.rs",
+          "trace": "导入后的提示",
+          "test": "rust:round_trip_preserves_owned_support"
+        }
+      ]
+    },
+    {
+      "id": "03",
+      "name": "战斗流程",
+      "duty": "从点开始到结算结束：启动、等加载、AP 回复、结算和停止。",
+      "entries": [
+        "start_automation",
+        "stop_automation",
+        "stop_automation_after_current",
+        "start_rank_up_quest_automation",
+        "start_interlude_automation"
+      ],
+      "owns": [
+        "battle_statistics.sqlite3"
+      ],
+      "files": [
+        "src/features/battle/BattlePage.tsx",
+        "src/features/battle/battleRunDraft.ts",
+        "src/features/battle/battleRecoveryOptions.ts",
+        "src/features/battle/__tests__/BattlePage*",
+        "src/features/battle/__tests__/helpers/BattlePageFixtures.tsx",
+        "src/features/rank-up-quest/",
+        "src/features/status/BattleRunStatusPanel.tsx",
+        "src/features/status/__tests__/BattleRunStatusPanel.test.tsx",
+        "src/styles/rank-up-quest.css",
+        "src/styles/run-settings/",
+        "src/styles/status-and-battle/run-settings.css",
+        "src/styles/command/workspace/run-settings*",
+        "src/types/automation.ts",
+        "src/types/battleRoute.ts",
+        "src/types/battleRunStatus.ts",
+        "src/types/rankUpQuest.ts",
+        "src/types/__tests__/",
+        "src-tauri/src/commands/automation.rs",
+        "src-tauri/src/commands/interlude.rs",
+        "src-tauri/src/commands/rank_up_quest.rs",
+        "src-tauri/src/commands/automation/battle.rs",
+        "src-tauri/src/commands/automation/startup.rs",
+        "src-tauri/src/commands/automation/tests.rs",
+        "src-tauri/src/runner/*",
+        "src-tauri/src/battle_statistics*",
+        "src-tauri/src/tests/battle_results.rs",
+        "sidecar/cv-code/mash_cv/interlude.py",
+        "sidecar/cv-code/tests/test_interlude.py",
+        "sidecar/cv-code/tests/test_rank_up_quest_jp.py"
+      ],
+      "symptoms": [
+        {
+          "says": "卡在加载，或进战斗慢就停",
+          "file": "src-tauri/src/runner/engine/battle.rs",
+          "trace": "操作日志里的「等待进入战斗页面」",
+          "test": "rust:battle_load_"
+        },
+        {
+          "says": "游戏在下载资源时停了",
+          "file": "src-tauri/src/runner/engine/download.rs",
+          "trace": "操作日志里的下载进度",
+          "test": "rust:download"
+        },
+        {
+          "says": "点开始没反应",
+          "file": "src-tauri/src/commands/automation/startup.rs",
+          "trace": "「正在连接 ADB」「正在启动视频流」",
+          "test": "rust:startup_results_dispatch"
+        },
+        {
+          "says": "AP 回复一直卡住",
+          "file": "src-tauri/src/runner/ap_recovery.rs",
+          "trace": "来源为 APRecovery 的日志",
+          "test": "rust:pending_ap_recovery_"
+        },
+        {
+          "says": "御主升级后停下",
+          "file": "src-tauri/src/runner/results/defeat_guard.rs",
+          "trace": "「检测到 AP 回复弹窗，已拦截」",
+          "test": "rust:a_real_ap_prompt_over_a_level_up_page"
+        }
+      ]
+    },
+    {
+      "id": "04",
+      "name": "技能与出卡",
+      "duty": "解释战斗指令，决定技能对象、宝具和三张攻击卡，维护换人后的位置。",
+      "entries": [
+        "load_command_editor",
+        "mutate_command_editor"
+      ],
+      "owns": [
+        "battle_scenes.json",
+        "advanced_battle_scenes.json"
+      ],
+      "files": [
+        "src/features/battle/",
+        "src/features/advanced/",
+        "src/styles/advanced-command*",
+        "src/styles/battle-scene*",
+        "src/styles/command/",
+        "src/types/command.ts",
+        "src/commandEditorDevMock.ts",
+        "src/__tests__/commandEditorDevMock.test.ts",
+        "src/components/common/AttackCard*",
+        "src/components/common/Command*",
+        "src/components/common/EnemyTarget*",
+        "src/components/common/Skill*",
+        "src/components/common/useAttackCardIcons.ts",
+        "src/components/common/__tests__/CommandSpell*",
+        "src/components/common/__tests__/EnemyTarget*",
+        "src/components/common/__tests__/SkillOption*",
+        "src-tauri/src/commands/projects/command_editor.rs",
+        "src-tauri/src/models/advanced.rs",
+        "src-tauri/src/runner/actions*",
+        "src-tauri/src/runner/attack*",
+        "src-tauri/src/runner/grand*",
+        "src-tauri/src/runner/party*",
+        "src-tauri/src/runner/tests/advanced_attack.rs",
+        "src-tauri/src/runner/tests/attack_observation.rs",
+        "src-tauri/src/runner/tests/critical_attack.rs",
+        "src-tauri/src/runner/tests/grand_*",
+        "src-tauri/src/runner/tests/lineup_replay.rs",
+        "src-tauri/src/runner/tests/noble_phantasm.rs",
+        "src-tauri/src/runner/tests/normal_*",
+        "src-tauri/src/runner/tests/party_identity.rs",
+        "src-tauri/src/runner/tests/skill_actions.rs",
+        "sidecar/cv-code/mash_cv/battle_*",
+        "sidecar/cv-code/mash_cv/noble_phantasms.py",
+        "sidecar/cv-code/mash_cv/command_codes.py",
+        "sidecar/cv-code/tests/test_battle_digit_policy.py",
+        "sidecar/cv-code/tests/test_command_*",
+        "sidecar/cv-code/tests/test_cv_battle_digits.py",
+        "sidecar/cv-code/tests/test_cv_command_cards.py",
+        "sidecar/cv-code/tests/test_cv_noble_phantasms.py",
+        "sidecar/cv-code/tests/test_masked_card_matching.py"
+      ],
+      "symptoms": [
+        {
+          "says": "技能点错人",
+          "file": "src-tauri/src/runner/party/resolution.rs",
+          "trace": "技能目标日志里的成员",
+          "test": "rust:normal_current_party_ids_apply_executed_order_change"
+        },
+        {
+          "says": "技能放了却说失败",
+          "file": "src-tauri/src/runner/actions/receipt.rs",
+          "trace": "「技能 N 执行失败」",
+          "test": "rust:actions::receipt"
+        },
+        {
+          "says": "宝具满了不放",
+          "file": "src-tauri/src/runner/attack/recognition.rs",
+          "trace": "日志里的「宝具就绪」",
+          "test": "cv:test_cv_noble_phantasms.py"
+        },
+        {
+          "says": "出卡顺序不对",
+          "file": "src-tauri/src/runner/attack/runtime.rs",
+          "trace": "日志里的「选择」和「补位」",
+          "test": "rust:normal_priority_skips_missing_chain_card"
+        }
+      ]
+    },
+    {
+      "id": "05",
+      "name": "助战与编队核对",
+      "duty": "找符合条件的助战，出击前核对队伍和礼装。",
+      "entries": [
+        "handle_support_select"
+      ],
+      "owns": [],
+      "files": [
+        "src-tauri/src/runner/support*",
+        "src-tauri/src/runner/team_verification*",
+        "src-tauri/src/runner/tests/support_*",
+        "src/features/battle/TeamVerificationDialog.tsx",
+        "src/features/battle/__tests__/TeamVerificationDialog.test.tsx",
+        "src/features/team/SupportSettingsDialog.tsx",
+        "src/features/team/supportSettingsModel.ts",
+        "src/features/team/supportCraftEssenceLimit.ts",
+        "src/features/team/__tests__/SupportSettingsDialog.test.tsx",
+        "src/features/team/__tests__/supportSettingsModel.test.ts",
+        "src/styles/team/support-settings.css",
+        "src/types/teamVerification.ts",
+        "sidecar/cv-code/mash_cv/support_*",
+        "sidecar/cv-code/mash_cv/team_verification.py",
+        "sidecar/cv-code/mash_cv/owned_grand_ce.py",
+        "sidecar/cv-code/tests/test_cv_support_*",
+        "sidecar/cv-code/tests/test_grand_support_label.py",
+        "sidecar/cv-code/tests/test_owned_grand_ce.py",
+        "sidecar/cv-code/tests/test_support_scrollbar.py",
+        "sidecar/cv-code/tests/test_team_verification.py"
+      ],
+      "symptoms": [
+        {
+          "says": "找不到助战",
+          "file": "src-tauri/src/runner/support/runtime.rs",
+          "trace": "日志里的「未找到从者」和候选",
+          "test": "cv:test_cv_support_selection.py"
+        },
+        {
+          "says": "明明有礼装却跳过",
+          "file": "src-tauri/src/runner/support/craft_essence.rs",
+          "trace": "助战设置里的礼装和满破条件",
+          "test": "rust:ordinary_support_ce_ids"
+        },
+        {
+          "says": "助战一直往下滑",
+          "file": "src-tauri/src/runner/support/navigation_runtime.rs",
+          "trace": "日志里的「滚动条」",
+          "test": "cv:test_support_scrollbar.py"
+        },
+        {
+          "says": "编队检查过不去",
+          "file": "src-tauri/src/runner/team_verification.rs",
+          "trace": "来源为 TeamConfirm 的匹配分数",
+          "test": "cv:test_team_verification.py"
+        }
+      ]
+    },
+    {
+      "id": "06",
+      "name": "关卡导航",
+      "duty": "地图、章节、活动列表和费用确认，把人带到要打的关。",
+      "entries": [
+        "search_cn_quests",
+        "get_cn_chapter_map",
+        "prepare_cn_activity_quest",
+        "enter_cn_activity_quest",
+        "locate_cn_chapter_quest"
+      ],
+      "owns": [
+        "workflows/activity-entry.json"
+      ],
+      "files": [
+        "src/features/quests/",
+        "src/features/battle/ActivityQuest*",
+        "src/features/battle/__tests__/ActivityQuestSettings.test.tsx",
+        "src/styles/quest-guide.css",
+        "src/types/questGuide.ts",
+        "src/types/activityQuest.ts",
+        "src-tauri/src/commands/quest_guide*",
+        "src-tauri/src/commands/quest_map.rs",
+        "src-tauri/src/commands/automation/cn_activity*",
+        "src-tauri/src/commands/automation/cn_chapter.rs",
+        "src-tauri/src/commands/automation/cn_chapter/",
+        "src-tauri/src/commands/automation/cn_terminal_hud.rs",
+        "src-tauri/src/commands/automation/cn_nav*",
+        "src-tauri/src/commands/automation/cn_daily.rs",
+        "sidecar/cv-code/mash_cv/cn_activity.py",
+        "sidecar/cv-code/mash_cv/cn_free_quest.py",
+        "sidecar/cv-code/mash_cv/cn_quest_cost.py",
+        "sidecar/cv-code/mash_cv/cn_terminal_hud.py",
+        "sidecar/cv-code/mash_cv/quest_rows.py",
+        "sidecar/cv-code/tests/test_cn_activity_*",
+        "sidecar/cv-code/tests/test_cn_free_quest.py",
+        "sidecar/cv-code/tests/test_cn_nav_frames.py",
+        "sidecar/cv-code/tests/test_cn_terminal_hud.py",
+        "sidecar/cv-code/tests/test_cv_quest_rows.py"
+      ],
+      "symptoms": [
+        {
+          "says": "活动进错难度",
+          "file": "src-tauri/src/commands/automation/cn_activity/readings.rs",
+          "trace": "workflows/activity-entry.json、费用预览",
+          "test": "cv:test_cn_activity_costs.py"
+        },
+        {
+          "says": "找不到章节地图",
+          "file": "src-tauri/src/commands/automation/cn_chapter/runtime.rs",
+          "trace": "开头为 [chapter route] 的日志",
+          "test": "rust:recorded_oc3_terminal"
+        },
+        {
+          "says": "自由关没读清体力，或没点进去",
+          "file": "src-tauri/src/commands/automation/cn_chapter/free_card.rs",
+          "trace": "报错里的关卡名和体力",
+          "test": "rust:free_card_title_merges_same_line"
+        },
+        {
+          "says": "地图上找不到下一个剧情地点",
+          "file": "src-tauri/src/commands/automation/cn_chapter/story_map.rs",
+          "trace": "报错里的地点名",
+          "test": "rust:next_spot_search_scrolls"
+        },
+        {
+          "says": "主线物语列表打不开",
+          "file": "src-tauri/src/commands/automation/cn_chapter/interlude_list.rs",
+          "trace": "报错里的页面名",
+          "test": "rust:interlude_page"
+        },
+        {
+          "says": "打完回到地图后读不清",
+          "file": "src-tauri/src/commands/automation/cn_chapter/map_view.rs",
+          "trace": "报错「地图画面或输入映射已变化」等",
+          "test": "rust:map_reload"
+        },
+        {
+          "says": "弹窗没关掉，或不敢关",
+          "file": "src-tauri/src/commands/automation/cn_nav/modal_registry.rs",
+          "trace": "报错里写的弹窗文字",
+          "test": "rust:modal_registry"
+        }
+      ]
+    },
+    {
+      "id": "07",
+      "name": "主线推图",
+      "duty": "首通、剧情推进、体力等待、暂停确认和重启恢复。",
+      "entries": [
+        "start_cn_chapter_clear_workflow",
+        "start_cn_chapter_clear_queue_workflow",
+        "start_cn_main_story_push_workflow",
+        "resume_cn_chapter_clear_workflow"
+      ],
+      "owns": [
+        "chapter-clear-workflow.json",
+        "chapter-clear-attempt.json",
+        "first-clear-ledger.json"
+      ],
+      "files": [
+        "src/features/quests/ChapterClearPanel.tsx",
+        "src/features/quests/MainStoryFields.tsx",
+        "src/features/quests/StoryPushStatus.tsx",
+        "src/features/quests/useMainStory.ts",
+        "src/features/quests/__tests__/ChapterClearPanel.test.tsx",
+        "src/types/chapterClear.ts",
+        "src-tauri/src/commands/automation/cn_chapter_clear*",
+        "src-tauri/src/automation_sim/",
+        "sidecar/cv-code/mash_cv/cn_story_quest.py",
+        "sidecar/cv-code/tests/test_cn_story_quest.py"
+      ],
+      "symptoms": [
+        {
+          "says": "推图换人后，编队没跟着变",
+          "file": "src-tauri/src/commands/automation/cn_chapter_clear/rotation.rs",
+          "trace": "chapter-clear-workflow.json 里的 unfollowed",
+          "test": "rust:a_swap_written_to_the_saved_team"
+        },
+        {
+          "says": "主线暂停后不能继续",
+          "file": "src-tauri/src/commands/automation/cn_chapter_clear.rs",
+          "trace": "chapter-clear-workflow.json 里的 message",
+          "test": "rust:unread_ap_confirmation_is_bound"
+        },
+        {
+          "says": "费用读不清，或读对了还停",
+          "file": "src-tauri/src/commands/automation/cn_chapter_clear/story_phase.rs",
+          "trace": "提示里「读到 X，上限 Y」",
+          "test": "rust:a_price_in_passing_light_is_read_again"
+        },
+        {
+          "says": "体力不够时没等或没吃苹果",
+          "file": "src-tauri/src/commands/automation/cn_chapter_clear/runtime/story_port.rs",
+          "trace": "chapter-clear-workflow.json 里的 apPolicy",
+          "test": "rust:natural_ap_pauses_on_recovery"
+        }
+      ]
+    },
+    {
+      "id": "08",
+      "name": "满绊与续刷",
+      "duty": "满绊换候补、自动梦火、补风暴罐、返回原关接着刷。",
+      "entries": [
+        "get_cn_battle_maintenance",
+        "retry_cn_battle_maintenance",
+        "prepare_cn_bond_workflow",
+        "apply_cn_bond_workflow",
+        "resume_cn_bond_workflow"
+      ],
+      "owns": [
+        "workflows/battle-maintenance.json",
+        "workflows/bond.json",
+        "workflows/last-quest.json"
+      ],
+      "files": [
+        "src/features/battle/BattleMaintenanceSettings.tsx",
+        "src/features/battle/BondCapStopSetting.tsx",
+        "src/features/battle/StormPodPopover.tsx",
+        "src/features/battle/__tests__/BattleMaintenanceSettings.test.tsx",
+        "src/features/battle/__tests__/StormPodPopover.test.tsx",
+        "src/types/battleMaintenance.ts",
+        "src/types/bondWorkflow.ts",
+        "src-tauri/src/commands/automation/cn_battle_maintenance*",
+        "src-tauri/src/commands/automation/cn_bond*",
+        "src-tauri/src/commands/automation/cn_storm_pod_shop*",
+        "src-tauri/src/commands/projects/battle_maintenance.rs",
+        "src-tauri/src/commands/settings/storm_pods.rs",
+        "src-tauri/src/runner/maintenance.rs",
+        "src-tauri/src/runner/results/bond*",
+        "src-tauri/src/runner/quest_items.rs",
+        "sidecar/cv-code/mash_cv/bond_reading.py",
+        "sidecar/cv-code/mash_cv/cn_bond_faces.py",
+        "sidecar/cv-code/mash_cv/storm_stock.py",
+        "sidecar/cv-code/mash_cv/teapot.py",
+        "sidecar/cv-code/tests/test_bond_servant_identity.py",
+        "sidecar/cv-code/tests/test_cn_bond_*",
+        "sidecar/cv-code/tests/test_cn_storm_shop.py",
+        "sidecar/cv-code/tests/test_cv_bond_screens.py",
+        "sidecar/cv-code/tests/test_storm_stock.py",
+        "sidecar/cv-code/tests/test_teapot.py"
+      ],
+      "symptoms": [
+        {
+          "says": "满绊没停",
+          "file": "src-tauri/src/runner/results/bond.rs",
+          "trace": "来源为 BattleResultBond 的日志",
+          "test": "rust:a_full_bond_without_a_bound_quest"
+        },
+        {
+          "says": "满绊没换候补",
+          "file": "src-tauri/src/commands/automation/cn_bond_rotation.rs",
+          "trace": "battle-maintenance.json 里的 rotationRecord",
+          "test": "rust:only_current_cap_triggers_rotation"
+        },
+        {
+          "says": "换人太慢，或在列表里找不到人",
+          "file": "src-tauri/src/commands/automation/cn_bond_rotation_game.rs",
+          "trace": "battle-maintenance.json 里的 rotationRecord",
+          "test": "rust:a_full_walk_covers_the_list_once"
+        },
+        {
+          "says": "编队没错却说不一致",
+          "file": "src-tauri/src/commands/automation/cn_bond_rotation_game.rs",
+          "trace": "提示里写的是第几位",
+          "test": "rust:a_different_party_is_reported_seat_by_seat"
+        },
+        {
+          "says": "羁绊升级页认不出是谁",
+          "file": "sidecar/cv-code/mash_cv/bond_reading.py",
+          "trace": "「未能核对满绊从者」",
+          "test": "cv:test_bond_servant_identity.py"
+        },
+        {
+          "says": "梦火用了却没继续",
+          "file": "src-tauri/src/commands/automation/cn_bond_workflow/runtime.rs",
+          "trace": "workflows/bond.json、last-quest.json",
+          "test": "rust:activity_identity_and_remaining_runs"
+        },
+        {
+          "says": "风暴罐有库存还要买",
+          "file": "src-tauri/src/commands/automation/cn_storm_pod_shop.rs",
+          "trace": "来源为 BattleMaintenance 的日志",
+          "test": "cv:test_storm_stock.py"
+        }
+      ]
+    },
+    {
+      "id": "09",
+      "name": "从者强化",
+      "duty": "喂种火、用圣杯、种火补刷、满仓自动强化。",
+      "entries": [
+        "start_enhancement_automation",
+        "start_cn_servant_feed",
+        "plan_cn_embers",
+        "start_cn_ember_workflow",
+        "approve_cn_ember_workflow"
+      ],
+      "owns": [
+        "ember-workflow.json",
+        "workflows/servant-feed.json"
+      ],
+      "files": [
+        "src/features/enhancement/",
+        "src/features/home/ServantFeedDialog.tsx",
+        "src/features/home/useServantFeed.ts",
+        "src/features/home/__tests__/ServantFeedDialog.test.tsx",
+        "src/features/quests/EmberPlanDialog.tsx",
+        "src/features/battle/InventoryEnhanceSettings.tsx",
+        "src/features/battle/inventoryEnhanceTarget.ts",
+        "src/types/emberPlan.ts",
+        "src/types/emberWorkflow.ts",
+        "src/types/servantFeed.ts",
+        "src/styles/status-and-battle/run-log-enhancement.css",
+        "src-tauri/src/enhancement_runner*",
+        "src-tauri/src/commands/automation/enhancement.rs",
+        "src-tauri/src/commands/automation/ember_plan.rs",
+        "src-tauri/src/commands/automation/cn_ember*",
+        "src-tauri/src/commands/automation/cn_feed.rs",
+        "src-tauri/src/commands/automation/cn_grail.rs",
+        "src-tauri/src/commands/automation/cn_servant_*",
+        "src-tauri/src/commands/automation/cn_enhancement_entry.rs",
+        "src-tauri/src/commands/automation/cn_battle_maintenance/enhance*",
+        "src-tauri/src/runner/results/inventory_full*",
+        "sidecar/cv-code/mash_cv/ember_*",
+        "sidecar/cv-code/mash_cv/item_grid.py",
+        "sidecar/cv-code/mash_cv/level_digits.py",
+        "sidecar/cv-code/tests/test_ember_*",
+        "sidecar/cv-code/tests/test_cn_enhancement_pages.py",
+        "sidecar/cv-code/tests/test_cv_item_grid.py"
+      ],
+      "symptoms": [
+        {
+          "says": "点从者强化没反应",
+          "file": "src-tauri/src/commands/automation/cn_servant_feed.rs",
+          "trace": "workflows/servant-feed.json",
+          "test": "web:src/features/home/__tests__/ServantFeedDialog.test.tsx"
+        },
+        {
+          "says": "种火喂一半停了",
+          "file": "src-tauri/src/commands/automation/cn_ember_batch.rs",
+          "trace": "停下时的提示",
+          "test": "rust:a_stop_finishes_the_batch"
+        },
+        {
+          "says": "圣杯没用上",
+          "file": "src-tauri/src/commands/automation/cn_grail.rs",
+          "trace": "停下时的提示",
+          "test": "rust:grail"
+        },
+        {
+          "says": "种火补刷完不强化",
+          "file": "src-tauri/src/commands/automation/cn_ember_workflow/runtime.rs",
+          "trace": "ember-workflow.json 里的阶段",
+          "test": "rust:multiple_batches_and_refills"
+        },
+        {
+          "says": "种火规划算得不对",
+          "file": "src/features/quests/EmberPlanDialog.tsx",
+          "trace": "规划窗口里读到的库存和倍率",
+          "test": "web:src/features/quests/__tests__/Planning.test.tsx"
+        },
+        {
+          "says": "背包满了没自动强化",
+          "file": "src-tauri/src/runner/results/inventory_full.rs",
+          "trace": "「仓库容量不足」",
+          "test": "rust:inventory_full"
+        }
+      ]
+    },
+    {
+      "id": "10",
+      "name": "礼装与抽取",
+      "duty": "礼装强化、友情召唤、奖池抽取三个独立工具。",
+      "entries": [
+        "start_craft_essence_enhancement_automation",
+        "start_friend_point_summon_automation",
+        "start_lottery_draw",
+        "run_daily_free_friend_summon"
+      ],
+      "owns": [
+        "lottery-draw-position.json"
+      ],
+      "files": [
+        "src/features/craft-essence-enhancement/",
+        "src/features/friend-point-summon/",
+        "src/features/lottery-draw/",
+        "src/styles/craft-essence-enhancement.css",
+        "src/styles/friend-point-summon.css",
+        "src/styles/lottery-draw.css",
+        "src/types/lotteryDraw.ts",
+        "src-tauri/src/craft_essence_enhancement_runner*",
+        "src-tauri/src/friend_point_summon_runner*",
+        "src-tauri/src/commands/automation/craft_essence.rs",
+        "src-tauri/src/commands/automation/friend_point.rs",
+        "src-tauri/src/commands/automation/lottery_draw*",
+        "src-tauri/src/commands/automation/cn_daily_friend_summon*",
+        "sidecar/cv-code/mash_cv/ce_enhancement.py",
+        "sidecar/cv-code/tests/test_ce_main_target.py",
+        "sidecar/cv-code/tests/test_cv_ce_*",
+        "sidecar/cv-code/tests/test_friend_point_summon.py"
+      ],
+      "symptoms": [
+        {
+          "says": "礼装选错素材",
+          "file": "src-tauri/src/craft_essence_enhancement_runner/material_selection.rs",
+          "trace": "礼装强化页的运行状态",
+          "test": "rust:bomb_policy_uses_first_safe_candidate"
+        },
+        {
+          "says": "每日友情召唤没执行",
+          "file": "src-tauri/src/commands/automation/cn_daily_friend_summon.rs",
+          "trace": "scheduler.json 里的执行结果",
+          "test": "rust:low_resolution_at_entry_or_after_recovery"
+        },
+        {
+          "says": "奖池点的位置不对",
+          "file": "src-tauri/src/commands/automation/lottery_draw/position.rs",
+          "trace": "lottery-draw-position.json",
+          "test": "rust:saved_position_is_reloaded"
+        }
+      ]
+    },
+    {
+      "id": "11",
+      "name": "排程与通知",
+      "duty": "什么时候跑哪个任务、任务怎么交接、任务栏、通知和 MCP。",
+      "entries": [
+        "start_cn_scheduler",
+        "run_cn_scheduler_task_now",
+        "get_cn_active_workflows",
+        "start_mcp_server",
+        "set_mcp_battle_permission"
+      ],
+      "owns": [
+        "scheduler.json",
+        "workflow-dock-dismissals.json",
+        "mcp-connection.json"
+      ],
+      "files": [
+        "src/features/scheduler/",
+        "src/features/workflows/",
+        "src/features/settings/SettingsMcpPage.tsx",
+        "src/features/settings/__tests__/SettingsMcpPage.test.tsx",
+        "src/styles/scheduler.css",
+        "src/styles/workflow-dock.css",
+        "src/types/scheduler.ts",
+        "src/types/activeWorkflows.ts",
+        "src/types/mcp.ts",
+        "src/devMock/workflows.ts",
+        "src-tauri/src/scheduler*",
+        "src-tauri/src/mcp/",
+        "src-tauri/src/webhook.rs",
+        "src-tauri/src/commands/automation/cn_active_workflows.rs"
+      ],
+      "symptoms": [
+        {
+          "says": "排程没跑",
+          "file": "src-tauri/src/scheduler/runtime.rs",
+          "trace": "scheduler.json 里的 logs",
+          "test": "rust:p25_migration_priority"
+        },
+        {
+          "says": "任务栏显示不对",
+          "file": "src-tauri/src/commands/automation/cn_active_workflows.rs",
+          "trace": "各任务自己的 json 文件",
+          "test": "web:src/features/workflows/__tests__/WorkflowDock.test.tsx"
+        },
+        {
+          "says": "通知没收到",
+          "file": "src-tauri/src/webhook.rs",
+          "trace": "scheduler.json 里的通知设置",
+          "test": "rust:webhook"
+        }
+      ]
+    },
+    {
+      "id": "12",
+      "name": "迦勒底同步",
+      "duty": "抓包、导入登录资料、账号快照和余量显示。",
+      "entries": [
+        "start_packet_capture",
+        "import_manual_capture_file",
+        "sync_chaldea",
+        "get_chaldea_workspace",
+        "get_account_resource_counts"
+      ],
+      "owns": [
+        "chaldea-account.json"
+      ],
+      "files": [
+        "src/features/packet-capture/",
+        "src/features/chaldea/",
+        "src/features/battle/AccountResourceSnapshot.tsx",
+        "src/features/battle/useAccountResourceCounts.ts",
+        "src/features/battle/__tests__/useAccountResourceCounts.test.tsx",
+        "src/styles/chaldea.css",
+        "src/styles/packet-capture.css",
+        "src/types/accountResources.ts",
+        "src/types/chaldeaAccount.ts",
+        "src/types/packetCapture.ts",
+        "src-tauri/src/commands/packet_capture*",
+        "src-tauri/src/packet_capture/",
+        "src-tauri/src/chaldea_account/"
+      ],
+      "symptoms": [
+        {
+          "says": "余量不对，或同步没更新",
+          "file": "src-tauri/src/commands/packet_capture/chaldea.rs",
+          "trace": "chaldea-account.json 里的时间",
+          "test": "rust:standard_ids_keep_zero_distinct"
+        },
+        {
+          "says": "手机授权或证书装不上",
+          "file": "src-tauri/src/packet_capture/certificate.rs",
+          "trace": "抓包页的提示",
+          "test": "rust:packet_capture::certificate"
+        }
+      ]
+    },
+    {
+      "id": "13",
+      "name": "设备与点击",
+      "duty": "连接模拟器、谁在占用设备、点击和滑动。",
+      "entries": [
+        "check_adb",
+        "select_adb_device",
+        "reset_device_resolution"
+      ],
+      "owns": [
+        "adb_settings.json",
+        "emulator_settings.json",
+        "touch_control_settings.json"
+      ],
+      "files": [
+        "src-tauri/src/adb*",
+        "src-tauri/src/device_operation*",
+        "src-tauri/src/touch/",
+        "src-tauri/src/platform/",
+        "src-tauri/src/commands/adb*",
+        "src-tauri/src/commands/emulator.rs",
+        "src-tauri/src/commands/stream.rs",
+        "src-tauri/src/commands/settings/touch_control.rs",
+        "src/features/device-resolution/",
+        "src/features/settings/TouchControlSetting.tsx",
+        "src/features/settings/__tests__/TouchControlSetting.test.tsx",
+        "src/features/status/BlackScreenWarning.tsx",
+        "src/features/status/EmulatorSelector.tsx",
+        "src/features/status/__tests__/EmulatorSelector.test.tsx",
+        "src/styles/status-and-battle/device-connection.css",
+        "src/types/deviceControl.ts",
+        "src/types/deviceResolution.ts",
+        "src/types/emulator.ts",
+        "src/devMock/devices.ts",
+        "src-tauri/tests/device_lock_multiprocess.rs"
+      ],
+      "symptoms": [
+        {
+          "says": "设备连着却说占用",
+          "file": "src-tauri/src/device_operation.rs",
+          "trace": "状态栏里的设备，device-locks 文件夹",
+          "test": "rust:a_hold_also_keeps_other_windows"
+        },
+        {
+          "says": "点击没反应",
+          "file": "src-tauri/src/touch/mod.rs",
+          "trace": "日志里的 [touch] backend selected",
+          "test": "rust:persisted_adb_choice_disables_scrcpy"
+        },
+        {
+          "says": "MuMu 连不上，或连错多开",
+          "file": "src-tauri/src/platform/mumu.rs",
+          "trace": "状态栏里的设备编号",
+          "test": "rust:platform::mumu"
+        }
+      ]
+    },
+    {
+      "id": "14",
+      "name": "看画面",
+      "duty": "截图、文字识别、视频流、判断画面稳定和识别诊断。",
+      "entries": [
+        "debug_capture",
+        "debug_find_supports"
+      ],
+      "owns": [],
+      "files": [
+        "src-tauri/src/screen*",
+        "src-tauri/src/recognition_diagnostics/",
+        "src-tauri/src/commands/debug*",
+        "src/features/debug/",
+        "src/features/settings/SettingsDebugPage.tsx",
+        "src/features/status/RecognitionDiagnostic*",
+        "src/features/status/__tests__/RecognitionDiagnosticActions.test.tsx",
+        "src/styles/debug.css",
+        "src/styles/status-and-battle/sponsorship-diagnostics.css",
+        "src/types/cv.ts",
+        "src/types/debug.ts",
+        "src/types/recognitionDiagnostics.ts",
+        "sidecar/cv-code/mash_cv/runtime.py",
+        "sidecar/cv-code/mash_cv/*",
+        "sidecar/cv-code/tests/*",
+        "scripts/check-look-loops.mjs",
+        "scripts/check-boundaries.mjs",
+        "scripts/__tests__/look-loops.test.mjs"
+      ],
+      "symptoms": [
+        {
+          "says": "画面没放完就误停",
+          "file": "src-tauri/src/screen/look.rs",
+          "trace": "停下时的提示，和当时的画面对照",
+          "test": "rust:screen::look"
+        },
+        {
+          "says": "黑屏，或识别一直超时",
+          "file": "src-tauri/src/screen/client.rs",
+          "trace": "sidecar response timeout",
+          "test": "cv:test_stream.py"
+        },
+        {
+          "says": "字读错",
+          "file": "sidecar/cv-code/mash_cv/ocr_worker.py",
+          "trace": "「识别失败诊断」导出的截图",
+          "test": "cv:test_cv_ocr.py"
+        },
+        {
+          "says": "找不到某个按钮或页面",
+          "file": "sidecar/cv-code/mash_cv/screen_detection.py",
+          "trace": "「识别失败诊断」里的分数",
+          "test": "cv:test_cv_screen_detection.py"
+        }
+      ]
+    },
+    {
+      "id": "15",
+      "name": "资料与资源",
+      "duty": "从者和礼装资料、素材包、识别运行环境的下载和安装。",
+      "entries": [
+        "get_servants",
+        "get_craft_essences",
+        "get_runtime_status",
+        "download_asset_bundles",
+        "set_resource_storage_root"
+      ],
+      "owns": [
+        "assets-version.json",
+        "runtime/runtime-version.json",
+        "storage_settings.json"
+      ],
+      "files": [
+        "src-tauri/src/commands/assets*",
+        "src-tauri/src/commands/catalog*",
+        "src-tauri/src/commands/download_util*",
+        "src-tauri/src/commands/resource_storage.rs",
+        "src-tauri/src/commands/runtime*",
+        "src-tauri/src/server.rs",
+        "src-tauri/src/platform/artifacts.rs",
+        "src-tauri/src/tests/asset*",
+        "src-tauri/src/tests/bundled_resources.rs",
+        "src-tauri/src/tests/catalog*",
+        "src-tauri/src/tests/runtime_installation.rs",
+        "src-tauri/src/tests/server.rs",
+        "src/features/setup/",
+        "src/features/settings/AssetBundleButton.tsx",
+        "src/features/settings/RuntimeBundleButton.tsx",
+        "src/features/settings/ResourceStorageSettings.tsx",
+        "src/features/settings/SettingsResource*",
+        "src/features/settings/SettingsDataManagementPage.tsx",
+        "src/features/settings/__tests__/AssetBundleButton.test.tsx",
+        "src/features/settings/__tests__/RuntimeBundleButton.test.tsx",
+        "src/features/settings/__tests__/SettingsDataManagementPage.test.tsx",
+        "src/features/settings/__tests__/SettingsPage.resources.test.tsx",
+        "src/types/assets.ts",
+        "src/types/craftEssence.ts",
+        "src/types/dataManagement.ts",
+        "src/types/mysticCode.ts",
+        "src/types/runtime.ts",
+        "src/types/servant.ts",
+        "src/types/server.ts",
+        "src/devMock/resources.ts",
+        "sidecar/cv-code/tests/test_catalog_resources.py"
+      ],
+      "symptoms": [
+        {
+          "says": "从者名字不对，或阶段改名认不出",
+          "file": "src-tauri/src/commands/catalog/metadata/identity.rs",
+          "trace": "sidecar/cv-code/mash_cv/assets/servant_identity_aliases.json",
+          "test": "rust:identity_tests"
+        },
+        {
+          "says": "缺头像或礼装图",
+          "file": "src-tauri/src/commands/catalog/portraits.rs",
+          "trace": "资源文件夹 assets",
+          "test": "rust:portraits"
+        },
+        {
+          "says": "素材包装不上",
+          "file": "src-tauri/src/commands/assets/import.rs",
+          "trace": "assets-version.json",
+          "test": "rust:install_asset_zip_base_replace"
+        },
+        {
+          "says": "识别组件装不上",
+          "file": "src-tauri/src/commands/runtime/install.rs",
+          "trace": "runtime/runtime-version.json",
+          "test": "rust:runtime_manifest_selects_platform_artifact"
+        }
+      ]
+    },
+    {
+      "id": "16",
+      "name": "打包与发布",
+      "duty": "安装包、更新清单、资源生产、识别模型训练和各种检查脚本。",
+      "entries": [],
+      "owns": [
+        "versions.toml"
+      ],
+      "files": [
+        "scripts/",
+        "tools/",
+        "src-tauri/build.rs",
+        "src-tauri/build_support.rs",
+        "src-tauri/windows/",
+        "sidecar/cv-runtime/",
+        "sidecar/cv-code/build_code.py",
+        "sidecar/cv-code/verify_code_release.py",
+        "sidecar/cv-code/tests/test_build_code.py",
+        "sidecar/cv-code/tests/test_verify_code_release.py",
+        "sidecar/cv-code/tests/test_slim_assets_pack.py",
+        "eslint.config.js",
+        "vite.config.ts"
+      ],
+      "symptoms": [
+        {
+          "says": "云端发布失败",
+          "file": "scripts/shared/davinci-release.mjs",
+          "trace": "GitHub 上 davinci-release 的日志",
+          "test": "node:scripts/__tests__/davinci-release.test.mjs"
+        },
+        {
+          "says": "更新包签名或清单不对",
+          "file": "scripts/shared/updater-manifest.mjs",
+          "trace": "app-latest 里的 latest.json",
+          "test": "node:scripts/__tests__/updater-manifest.test.mjs"
+        }
+      ]
+    }
+  ],
+  "shared": [
+    {
+      "what": "判断画面稳定",
+      "file": "src-tauri/src/screen/look.rs",
+      "owner": "14",
+      "users": [
+        "05",
+        "08",
+        "09"
+      ],
+      "note": "2026-12-27 起共用。战斗里的等待还没并进来，数量记在 scripts/look-loops.json，只许减少。"
+    },
+    {
+      "what": "战斗怎么开始（运行配置）",
+      "file": "src-tauri/src/runner/config.rs",
+      "owner": "03",
+      "users": [
+        "02",
+        "07",
+        "08",
+        "11"
+      ],
+      "note": "只有 from_project 把保存的队伍变成运行设置。页面只发队伍编号和本次确认（commands/automation.rs 的 RunRequest），加一个设置只改这里。"
+    },
+    {
+      "what": "换人后的位置和指令",
+      "file": "src-tauri/src/runner/party/replay.rs",
+      "owner": "04",
+      "users": [
+        "02"
+      ],
+      "note": "前端 partyLineupSimulation.ts 另有一套推演，两边读同一批样本 runner/tests/lineup_samples.json，改一边会让另一边的测试不过。"
+    },
+    {
+      "what": "助战礼装规则",
+      "file": "src-tauri/src/runner/support/craft_essence.rs",
+      "owner": "05",
+      "users": [
+        "02",
+        "03"
+      ],
+      "note": "张数和去重只在 models/project.rs 的 support_ce_list。页面上能选几张在 supportCraftEssenceLimit.ts，守卫检查会比对两边数字。"
+    },
+    {
+      "what": "打完一场之后做什么",
+      "file": "src-tauri/src/runner/maintenance.rs",
+      "owner": "08",
+      "users": [
+        "03",
+        "07",
+        "09",
+        "11"
+      ],
+      "note": "战斗只从这个文件向满绊、强化和主线提要求，别的 runner 文件不直接调用它们。"
+    },
+    {
+      "what": "喂一批种火",
+      "file": "src-tauri/src/commands/automation/cn_feed.rs",
+      "owner": "09",
+      "users": [
+        "08"
+      ],
+      "note": "满仓强化和首页强化共用。"
+    },
+    {
+      "what": "设备占用",
+      "file": "src-tauri/src/device_operation.rs",
+      "owner": "13",
+      "users": [
+        "03",
+        "09",
+        "10",
+        "12"
+      ],
+      "note": "同一时间只让一个任务用模拟器。"
+    },
+    {
+      "what": "点击与滑动",
+      "file": "src-tauri/src/touch/mod.rs",
+      "owner": "13",
+      "users": [
+        "03",
+        "09",
+        "10"
+      ],
+      "note": "随机偏移只在这里加。"
+    },
+    {
+      "what": "安全弹窗",
+      "file": "src-tauri/src/commands/automation/cn_nav/modal_registry.rs",
+      "owner": "06",
+      "users": [
+        "07",
+        "08",
+        "09",
+        "14"
+      ],
+      "note": "新的可关弹窗在这里登记，不要在各处单独写。"
+    },
+    {
+      "what": "文字识别进程",
+      "file": "sidecar/cv-code/mash_cv/ocr_client.py",
+      "owner": "14",
+      "users": [
+        "04",
+        "05",
+        "06",
+        "07",
+        "08",
+        "09",
+        "10"
+      ],
+      "note": "同一时间只用一个识别进程，换新的之前会先预热备用的。不要在别处另开。"
+    },
+    {
+      "what": "从者名字与同名处理",
+      "file": "src-tauri/src/commands/catalog/metadata/identity.rs",
+      "owner": "15",
+      "users": [
+        "02",
+        "05",
+        "08",
+        "09",
+        "14"
+      ],
+      "note": "同名从者按队伍里实际带的人对号。"
+    },
+    {
+      "what": "账号快照",
+      "file": "src-tauri/src/chaldea_account/store.rs",
+      "owner": "12",
+      "users": [
+        "02",
+        "03"
+      ],
+      "note": "只是上次同步的数据，不能当成游戏里的实时库存。"
+    }
+  ]
+}

@@ -60,9 +60,7 @@ fn read_optional_json_readonly(path: &Path) -> Value {
 }
 
 /// Strictly read-only snapshot of all persisted CN workflow & scheduler JSON files on disk:
-/// - `<profile>/chapter-clear-workflow.json` (`cn_chapter_clear`)
-/// - `<profile>/ember-workflow.json` (`cn_ember_workflow`)
-/// - `<profile>/scheduler.json` (`scheduler`)
+/// - the chapter, ember and scheduler journals, at the paths their owners name
 /// - `<profile>/workflows/*.json` (`battle-maintenance`, `bond`, `activity-entry`)
 /// Never invokes recovery/migration routines that mutate running state or create directories.
 pub(super) fn read_persisted_workflows_readonly(profile_dir: &Path) -> Value {
@@ -83,43 +81,18 @@ pub(super) fn read_persisted_workflows_readonly(profile_dir: &Path) -> Value {
         }
     }
 
-    let chapter = read_optional_json_readonly(&profile_dir.join("chapter-clear-workflow.json"));
     let settings = read_optional_json_readonly(&profile_dir.join("adb_settings.json"));
-    let snapshot = |saved: &Value| {
-        let wf = &saved["workflow"];
-        if wf.is_null() {
-            return Value::Null;
-        }
-        let current = wf["quests"]
-            .as_array()
-            .and_then(|quests| quests.iter().find(|q| q["questId"] == wf["currentQuestId"]))
-            .unwrap_or(&Value::Null);
-        let pod = saved["serial"]
-            .as_str()
-            .or_else(|| settings["selectedAdbSerial"].as_str())
-            .and_then(|serial| settings["stormPods"].get(serial))
-            .unwrap_or(&Value::Null);
-        json!({
-            "mode": wf["mode"].as_str().unwrap_or("free"),
-            "apPolicy": wf.get("apPolicy").cloned().unwrap_or_else(|| json!({"kind": "zeroOnly"})),
-            "waitingAp": wf["waitingAp"],
-            "chapterId": wf["chapterId"],
-            "currentQuestId": wf["currentQuestId"],
-            "currentQuestTitle": current["title"],
-            "catalogAp": current["catalogAp"],
-            "observedPhaseAp": saved["storyPhaseAp"],
-            "stormPodUnlock": pod["state"].as_str().unwrap_or("unknown"),
-            "stormPodSource": pod["source"],
-        })
-    };
-    json!({
-        "chapterDiagnostics": snapshot(&chapter),
-        "waitingStoryDiagnostics": snapshot(&chapter["waitingStory"]),
-        "chapterClear": chapter,
-        "ember": read_optional_json_readonly(&profile_dir.join("ember-workflow.json")),
-        "scheduler": read_optional_json_readonly(&profile_dir.join("scheduler.json")),
-        "workflows": workflows_map,
-    })
+    let mut state = crate::commands::automation::cn_chapter_clear::diagnostic_snapshot(
+        profile_dir,
+        &settings,
+        read_optional_json_readonly,
+    );
+    let ember = crate::commands::automation::cn_ember_workflow::journal_path(profile_dir);
+    state["ember"] = read_optional_json_readonly(&ember);
+    state["scheduler"] =
+        read_optional_json_readonly(&crate::scheduler::journal_path(profile_dir));
+    state["workflows"] = Value::Object(workflows_map);
+    state
 }
 
 /// Strictly read-only extraction of saved ADB serials from `<profile>/adb_settings.json`

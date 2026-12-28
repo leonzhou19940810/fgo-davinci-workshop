@@ -1,5 +1,6 @@
 """CV regression tests: battle digits; exercised through the public facade."""
 
+from mash_cv import runtime
 from mash_cv import battle_digits as _battle_digits
 import json
 import os
@@ -35,7 +36,7 @@ class TestReadBattleScene:
             if key not in mash_cv.templates:
                 path = os.path.join(_PROD_TEMPLATES_DIR, "digit", f"digit_{digit}.png")
                 mash_cv.templates[key], _ = cv_module._read_template_png(path)
-                cv_module.static_template_keys.add(key)
+                runtime.static_template_keys.add(key)
 
     def test_returns_none_when_anchor_missing(self):
         self._load_real_templates()
@@ -46,7 +47,7 @@ class TestReadBattleScene:
     def test_model_mode_returns_model_result(self, monkeypatch):
         from mash_cv import cv as _cv_module
 
-        monkeypatch.setattr(_cv_module, "_digit_recognition_mode", "enabled")
+        monkeypatch.setattr(runtime, "_digit_recognition_mode", "enabled")
         monkeypatch.setattr(
             _battle_digits,
             "_read_battle_scene_legacy",
@@ -71,7 +72,7 @@ class TestReadBattleScene:
     def test_shadow_mode_returns_error_when_model_disagrees(self, monkeypatch):
         from mash_cv import cv as _cv_module
 
-        monkeypatch.setattr(_cv_module, "_digit_recognition_mode", "shadow")
+        monkeypatch.setattr(runtime, "_digit_recognition_mode", "shadow")
         monkeypatch.setattr(
             _battle_digits,
             "_read_battle_scene_legacy",
@@ -103,10 +104,8 @@ class TestReadBattleScene:
         assert result == {"scene": 1, "total": 3}
 
     def test_battle_screenshot_reads_one_of_three_with_sequence_mode(self, monkeypatch):
-        from mash_cv import cv as _cv_module
-
         self._load_real_templates()
-        monkeypatch.setattr(_cv_module, "_sequence_recognition_mode", "enabled")
+        monkeypatch.setattr(runtime, "_sequence_recognition_mode", "enabled")
         img = cv2.imread(os.path.join(_TEST_SCREENSHOTS_DIR, "battle.png"))
         assert img is not None
         for frame in (img, cv2.resize(img, (1920, 1080), interpolation=cv2.INTER_AREA)):
@@ -269,18 +268,18 @@ class TestReadBattleScene:
     ):
         from mash_cv import cv as _cv_module
 
-        _cv_module.templates.clear()
+        runtime.templates.clear()
         _cv_module._load_templates(_PROD_CN_TEMPLATES_DIR)
         img = cv2.imread(os.path.join(_TEST_SCREENSHOTS_DIR, "battle_scene_cn.png"))
         assert img is not None
 
-        monkeypatch.setattr(_cv_module, "_digit_recognition_mode", "enabled")
+        monkeypatch.setattr(runtime, "_digit_recognition_mode", "enabled")
         assert _cv_module._read_battle_scene(img, BATTLE_SCENE_REGION) == {
             "scene": 2,
             "total": 3,
         }
 
-        monkeypatch.setattr(_cv_module, "_digit_recognition_mode", "shadow")
+        monkeypatch.setattr(runtime, "_digit_recognition_mode", "shadow")
         assert _cv_module._read_battle_scene(img, BATTLE_SCENE_REGION) == {
             "scene": 2,
             "total": 3,

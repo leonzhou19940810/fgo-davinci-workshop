@@ -1,5 +1,5 @@
 use super::*;
-use crate::commands::automation::cn_bond_workflow::BondRoute;
+use crate::runner::maintenance::BondRoute;
 use crate::runner::io::{ObservationPort, Reading, SkillSample};
 use crate::screen::{ElementMatch, OcrRegionResult};
 
@@ -138,7 +138,7 @@ fn rotation_runner(target: Option<u32>) -> Runner {
     offline(config)
 }
 
-fn bound_quest() -> crate::commands::automation::cn_bond_workflow::BondRoute {
+fn bound_quest() -> crate::runner::maintenance::BondRoute {
     serde_json::from_value(serde_json::json!({
         "questId": 94150841, "ap": 40, "title": "原关", "ember": false,
         "serial": "sim", "enteredAt": 1, "token": "bound"

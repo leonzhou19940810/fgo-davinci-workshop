@@ -118,11 +118,11 @@ fn update_profile_debug_settings(
 #[tauri::command]
 pub(crate) fn get_debug_settings(
     state: crate::ProfileState<Mutex<DebugSettings>>,
-) -> DebugSettings {
-    debug_settings_for_runtime(
+) -> Result<DebugSettings, String> {
+    Ok(debug_settings_for_runtime(
         *state.lock_or_recover(),
         current_build_allows_debug_settings(),
-    )
+    ))
 }
 
 #[tauri::command]

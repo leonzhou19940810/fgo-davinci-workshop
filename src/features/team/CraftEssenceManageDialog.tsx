@@ -3,12 +3,12 @@ import { Cross2Icon } from "@radix-ui/react-icons";
 import type { CraftEssence } from "../../types/craftEssence";
 import { AddRowTrigger } from "../../components/common/AddRowTrigger";
 import { useCeCards } from "./contentGridAssets";
+import { SUPPORT_CE_LIMIT } from "./supportCraftEssenceLimit";
 
 interface CraftEssenceManageDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   craftEssences: CraftEssence[];
-  maxSelections?: number;
   onAdd: () => void;
   onRemove: (craftEssence: CraftEssence) => void;
   onReplace: (craftEssence: CraftEssence) => void;
@@ -18,7 +18,6 @@ export function CraftEssenceManageDialog({
   open,
   onOpenChange,
   craftEssences,
-  maxSelections = 10,
   onAdd,
   onRemove,
   onReplace,
@@ -33,7 +32,7 @@ export function CraftEssenceManageDialog({
             管理礼装
           </Dialog.Title>
           <Text size="2" color="gray">
-            {craftEssences.length}/{maxSelections}
+            {craftEssences.length}/{SUPPORT_CE_LIMIT}
           </Text>
         </Flex>
         <Dialog.Description size="2" color="gray" mt="2">
@@ -72,7 +71,7 @@ export function CraftEssenceManageDialog({
               </div>
             );
           })}
-          {craftEssences.length < maxSelections && (
+          {craftEssences.length < SUPPORT_CE_LIMIT && (
             <AddRowTrigger
               className="ce-manage-add-trigger"
               transparentIconBackground

@@ -1,4 +1,5 @@
 //! Capture a selected servant before farming and restore that same visible instance.
+use crate::screen::look::{watch_page, Look, Patience, Steady, PAGE};
 use crate::sync_util::MutexExt;
 use super::{
     batch::{rect, same_portrait, Menu},
@@ -247,32 +248,28 @@ fn settled_target(
     device: &adb::Adb,
     cancel: &OperationCancellation,
 ) -> Result<TargetReading, String> {
-    settled_reading(
-        || {
-            crate::commands::automation::cn_nav::capture_fresh_frame(cv, device, frame, cancel)?;
-            Ok(read_target(cv, frame))
-        },
-        || cancel.wait(Duration::from_millis(300)),
-    )
+    // Two equal readings are needed, so a slow computer gets a few looks more.
+    let patience = Patience { looks: 11, ..PAGE };
+    let mut steady = Steady::default();
+    watch_page(patience, |_| {
+        cancel.check()?;
+        crate::commands::automation::cn_nav::capture_fresh_frame(cv, device, frame, cancel)?;
+        Ok(settled_reading(&mut steady, read_target(cv, frame)))
+    })
 }
 
-/// The outer error of `read` ends the attempt, the inner one is an unreadable page.
+/// Two equal readings in a row. An unreadable page keeps its own reason.
 fn settled_reading(
-    mut read: impl FnMut() -> Result<Result<TargetReading, String>, String>,
-    mut wait: impl FnMut(),
-) -> Result<TargetReading, String> {
-    let mut last = read()?;
-    for _ in 0..10 {
-        wait();
-        let next = read()?;
-        if let (Ok(a), Ok(b)) = (&last, &next) {
-            if a.same(b) {
-                return next;
-            }
+    steady: &mut Steady<TargetReading>,
+    reading: Result<TargetReading, String>,
+) -> Look<TargetReading> {
+    match reading {
+        Ok(now) => steady.accept(now, TargetReading::same, "从者强化页一直在变化，请稍后重试"),
+        Err(reason) => {
+            steady.forget();
+            Look::NotYet(reason)
         }
-        last = next;
     }
-    Err(last.err().unwrap_or_else(|| "从者强化页一直在变化，请稍后重试".into()))
 }
 
 /// Portraits are matched and recorded on large cards. Reports whether the size changed.
@@ -630,18 +627,17 @@ mod tests {
             attack: 9328,
         };
         // 2026-12-26: the slots were not readable, then the portrait was still black.
-        let mut pages = vec![
+        let mut steady = Steady::default();
+        let pages = [
             Err("请先清空强化素材栏再记录从者".into()),
             Ok(reading(11468, 0)),
             Ok(reading(11468, 120)),
             Ok(reading(11468, 121)),
-        ]
-        .into_iter();
-        let settled = settled_reading(|| Ok(pages.next().unwrap()), || {}).unwrap();
-        assert_eq!((settled.hp, settled.portrait[0]), (11468, 121));
-        let filled = settled_reading(|| Ok(Err("素材栏已有素材".into())), || {});
-        assert_eq!(filled.err().unwrap(), "素材栏已有素材");
-        assert!(settled_reading(|| Err("操作已取消".into()), || {}).is_err());
+        ];
+        let looks: Vec<_> = pages.map(|page| settled_reading(&mut steady, page)).into();
+        assert!(matches!(&looks[0], Look::NotYet(why) if why.contains("清空强化素材栏")));
+        assert!(matches!(&looks[1], Look::NotYet(_)) && matches!(&looks[2], Look::NotYet(_)));
+        assert!(matches!(&looks[3], Look::Seen(r) if (r.hp, r.portrait[0]) == (11468, 121)));
     }
 
     #[test]

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import cv2
 
-from mash_cv.cn_free_quest import _template
+from mash_cv.cn_quest_cost import _template
 from mash_cv.cn_story_quest import _cn_map_next_mask
 from mash_cv.host.io import read_image
 

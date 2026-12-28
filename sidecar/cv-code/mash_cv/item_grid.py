@@ -1,13 +1,10 @@
-"""Item and enhancement-servant grid discovery.
-
-Runtime services are imported inside readers to keep the protocol facade
-responsible for the single template/config/OCR/stream lifecycle.
-"""
+"""Item and enhancement-servant grid discovery."""
 
 from typing import Optional
 import cv2
 import numpy as np
 import os
+from mash_cv import runtime as _runtime
 from mash_cv import recognition_geometry as _recognition_geometry
 from mash_cv import template_matching as _template_matching
 
@@ -32,8 +29,6 @@ def _detect_item_grid_anchors(
     gray_threshold: float,
     template_reference_width: Optional[float] = None,
 ) -> tuple[list[dict], Optional[str]]:
-    from mash_cv import cv as _runtime
-
     tmpl = _runtime._get_template(anchor_template_key)
 
     h, w = img.shape[:2]
@@ -175,8 +170,6 @@ def _find_item_grid(img: np.ndarray, cmd: dict) -> dict:
 
 
 def _find_enhancement_servant_grid(img: np.ndarray, cmd: dict) -> dict:
-    from mash_cv import cv as _runtime
-
     if cmd.get("layout") == "cn_bond":
         from .cn_bond_faces import find_faces
         return find_faces(img, cmd)

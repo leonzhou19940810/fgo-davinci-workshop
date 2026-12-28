@@ -51,36 +51,6 @@ pub(crate) fn change_order_rules() -> &'static [ChangeOrderRule] {
         .as_slice()
 }
 
-#[cfg(test)]
-pub(crate) fn compact_backline(ids: &mut [Option<u32>; 6]) {
-    let backline: Vec<Option<u32>> = ids[3..]
-        .iter()
-        .copied()
-        .filter(|slot| slot.is_some())
-        .collect();
-    for slot in 3..6 {
-        ids[slot] = backline.get(slot - 3).copied().flatten();
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn remove_party_slot(ids: &mut [Option<u32>; 6], index: usize) {
-    if index >= 3 || ids[index].is_none() {
-        return;
-    }
-    let replacement = (3..6).find(|slot| ids[*slot].is_some());
-    ids[index] = replacement.and_then(|slot| ids[slot]);
-    if let Some(slot) = replacement {
-        ids[slot] = None;
-    }
-    compact_backline(ids);
-}
-
-#[cfg(test)]
-pub(crate) fn withdraw_party_slot_to_back(ids: &mut [Option<u32>; 6], index: usize) {
-    withdraw_to_back(ids, index);
-}
-
 fn withdraw_to_back<T>(members: &mut [Option<T>; 6], index: usize) {
     if index >= 3
         || members[index].is_none()
@@ -101,25 +71,6 @@ fn withdraw_to_back<T>(members: &mut [Option<T>; 6], index: usize) {
     let mut backline = backline.chain(std::iter::once(source));
     for slot in &mut members[3..] {
         *slot = backline.next();
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn apply_change_order_effect(
-    ids: &mut [Option<u32>; 6],
-    source_index: usize,
-    effect: &ChangeOrderEffect,
-) {
-    match effect {
-        ChangeOrderEffect::RemoveSelf => remove_party_slot(ids, source_index),
-        ChangeOrderEffect::RemoveFirstAlly => {
-            if let Some(target) =
-                (0..3).find(|index| *index != source_index && ids[*index].is_some())
-            {
-                remove_party_slot(ids, target);
-            }
-        }
-        ChangeOrderEffect::WithdrawSelfToBack => withdraw_party_slot_to_back(ids, source_index),
     }
 }
 
@@ -172,78 +123,6 @@ pub(crate) fn apply_member_change_order_effect(
         }
         ChangeOrderEffect::WithdrawSelfToBack => {
             withdraw_party_member_slot_to_back(members, source_index)
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn apply_party_lineup_change(ids: &mut [Option<u32>; 6], action: &Action) {
-    apply_party_lineup_change_at(ids, action, ChangeOrderTiming::Immediate);
-}
-
-#[cfg(test)]
-pub(crate) fn apply_party_lineup_change_at(
-    ids: &mut [Option<u32>; 6],
-    action: &Action,
-    timing: ChangeOrderTiming,
-) {
-    if timing == ChangeOrderTiming::EndOfTurn && !matches!(action, Action::Servant { .. }) {
-        return;
-    }
-
-    if let Action::Equipment {
-        order_change: Some(order_change),
-        ..
-    } = action
-    {
-        let Some(front) = order_change
-            .front
-            .as_deref()
-            .and_then(|value| parse_index(value, "servant_"))
-        else {
-            return;
-        };
-        let Some(back) = order_change
-            .back
-            .as_deref()
-            .and_then(|value| parse_index(value, "servant_"))
-        else {
-            return;
-        };
-        if front < 3 && back < 6 && ids[front].is_some() && ids[back].is_some() {
-            ids.swap(front, back);
-        }
-        return;
-    }
-
-    let Action::Servant { servant, skill, .. } = action else {
-        return;
-    };
-    let Some(source_index) = servant
-        .as_deref()
-        .and_then(|value| parse_index(value, "servant_"))
-        .filter(|index| *index < 3)
-    else {
-        return;
-    };
-    let (Some(servant_id), Some(skill)) = (ids[source_index], skill.as_deref()) else {
-        return;
-    };
-    for rule in change_order_rules() {
-        if rule.servant_id != servant_id {
-            continue;
-        }
-        if rule.timing != timing {
-            continue;
-        }
-        if let ChangeOrderTrigger::ServantSkill {
-            skill: trigger_skill,
-        } = &rule.trigger
-        {
-            if trigger_skill == skill {
-                apply_change_order_effect(ids, source_index, &rule.effect);
-                return;
-            }
         }
     }
 }
@@ -321,51 +200,6 @@ pub(crate) fn apply_party_member_lineup_change_at(
     }
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn apply_attack_card_lineup_change(
-    ids: &mut [Option<u32>; 6],
-    card: &AttackCard,
-    np_use_counts: &mut HashMap<u32, u32>,
-) {
-    let Some(source_index) = card
-        .card
-        .as_deref()
-        .and_then(|value| value.strip_suffix("_np"))
-        .and_then(|value| parse_index(value, "servant_"))
-        .filter(|index| *index < 3)
-    else {
-        return;
-    };
-    let Some(servant_id) = ids[source_index] else {
-        return;
-    };
-    let next_count = np_use_counts.get(&servant_id).copied().unwrap_or(0) + 1;
-    np_use_counts.insert(servant_id, next_count);
-
-    for rule in change_order_rules() {
-        if rule.servant_id != servant_id {
-            continue;
-        }
-        if rule.timing != ChangeOrderTiming::Immediate {
-            continue;
-        }
-        if let ChangeOrderTrigger::AttackCard {
-            card: trigger_card,
-            activation_use_count,
-        } = &rule.trigger
-        {
-            let count_matches = activation_use_count
-                .map(|count| count == next_count)
-                .unwrap_or(true);
-            if trigger_card == "np" && count_matches {
-                apply_change_order_effect(ids, source_index, &rule.effect);
-                return;
-            }
-        }
-    }
-}
-
 pub(crate) fn apply_attack_card_member_lineup_change(
     members: &mut [Option<PartyMemberRuntime>; 6],
     card: &AttackCard,
@@ -380,6 +214,15 @@ pub(crate) fn apply_attack_card_member_lineup_change(
     else {
         return;
     };
+    apply_np_member_lineup_change(members, source_index, np_use_counts);
+}
+
+/// The member at this front position used their noble phantasm.
+pub(crate) fn apply_np_member_lineup_change(
+    members: &mut [Option<PartyMemberRuntime>; 6],
+    source_index: usize,
+    np_use_counts: &mut HashMap<PartyMemberRuntime, u32>,
+) {
     let Some(member) = members[source_index].clone() else {
         return;
     };
@@ -407,4 +250,38 @@ pub(crate) fn apply_attack_card_member_lineup_change(
             }
         }
     }
+}
+
+/// Tests that only care about who stands where write servant ids.
+#[cfg(test)]
+pub(crate) fn with_party_ids(
+    ids: &mut [Option<u32>; 6],
+    change: impl FnOnce(&mut [Option<PartyMemberRuntime>; 6]),
+) {
+    let mut members = std::array::from_fn(|slot_index| {
+        ids[slot_index].map(|servant_id| PartyMemberRuntime {
+            member_id: None,
+            slot_index,
+            servant_id: Some(servant_id),
+            is_support: false,
+        })
+    });
+    change(&mut members);
+    *ids = party_member_ids(&members);
+}
+
+#[cfg(test)]
+pub(crate) fn apply_party_lineup_change(ids: &mut [Option<u32>; 6], action: &Action) {
+    apply_party_lineup_change_at(ids, action, ChangeOrderTiming::Immediate);
+}
+
+#[cfg(test)]
+pub(crate) fn apply_party_lineup_change_at(
+    ids: &mut [Option<u32>; 6],
+    action: &Action,
+    timing: ChangeOrderTiming,
+) {
+    with_party_ids(ids, |members| {
+        apply_party_member_lineup_change_at(members, action, timing);
+    });
 }

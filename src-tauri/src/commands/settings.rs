@@ -75,8 +75,8 @@ impl AdbDeviceSettings {
 }
 
 #[tauri::command]
-pub(crate) fn get_use_bluestack(_state: crate::ProfileState<Mutex<AdbDeviceSettings>>) -> bool {
-    false
+pub(crate) fn get_use_bluestack(_state: crate::ProfileState<Mutex<AdbDeviceSettings>>) -> Result<bool, String> {
+    Ok(false)
 }
 
 #[tauri::command]
@@ -146,15 +146,15 @@ pub(crate) fn set_welcome_guide_dismissed(
 }
 
 #[tauri::command]
-pub(crate) fn get_server(state: crate::ProfileState<Mutex<Server>>) -> Server {
-    *state.lock_or_recover()
+pub(crate) fn get_server(state: crate::ProfileState<Mutex<Server>>) -> Result<Server, String> {
+    Ok(*state.lock_or_recover())
 }
 
 #[tauri::command]
 pub(crate) fn get_recognition_settings(
     state: crate::ProfileState<Mutex<RecognitionSettings>>,
-) -> RecognitionSettings {
-    *state.lock_or_recover()
+) -> Result<RecognitionSettings, String> {
+    Ok(*state.lock_or_recover())
 }
 
 #[tauri::command]

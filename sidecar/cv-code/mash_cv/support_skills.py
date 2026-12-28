@@ -1,12 +1,9 @@
-"""Support skill-level recognition and detail assembly.
-
-Runtime services are imported inside readers to keep the protocol facade
-responsible for the single template/config/OCR/stream lifecycle.
-"""
+"""Support skill-level recognition and detail assembly."""
 
 from typing import Optional
 import cv2
 import numpy as np
+from mash_cv import runtime as _runtime
 from mash_cv import level_digits as _level_digits
 from mash_cv import support_anchors as _support_anchors
 from mash_cv import support_rows as _support_rows
@@ -45,8 +42,6 @@ def _support_attach_score_anchors(
 
 
 def _support_level_template_refs() -> list[tuple[int, np.ndarray]]:
-    from mash_cv import cv as _runtime
-
     refs: list[tuple[int, np.ndarray]] = []
     for digit in range(1, 10):
         tmpl = _runtime._get_template(_level_digits._digit_template_key(digit, "digit/digit_", ""))
@@ -56,8 +51,6 @@ def _support_level_template_refs() -> list[tuple[int, np.ndarray]]:
 
 
 def _support_dedicated_level_template_refs() -> list[tuple[int, np.ndarray]]:
-    from mash_cv import cv as _runtime
-
     refs: list[tuple[int, np.ndarray]] = []
     for level in range(1, 10):
         tmpl = _runtime._get_template(f"digit-type-3/{level}")
@@ -69,8 +62,6 @@ def _support_dedicated_level_template_refs() -> list[tuple[int, np.ndarray]]:
 
 
 def _support_dedicated_digit_template(digit: int) -> Optional[np.ndarray]:
-    from mash_cv import cv as _runtime
-
     tmpl = _runtime._get_template(f"digit-type-3/{digit}")
     if len(tmpl.shape) == 3:
         tmpl = cv2.cvtColor(tmpl, cv2.COLOR_BGR2GRAY)
@@ -79,8 +70,6 @@ def _support_dedicated_digit_template(digit: int) -> Optional[np.ndarray]:
 
 
 def _support_digit_template_mask(digit: int) -> Optional[np.ndarray]:
-    from mash_cv import cv as _runtime
-
     tmpl = _runtime._get_template(_level_digits._digit_template_key(digit, "digit/digit_", ""))
     _, mask = cv2.threshold(tmpl, 180, 255, cv2.THRESH_BINARY)
     return mask

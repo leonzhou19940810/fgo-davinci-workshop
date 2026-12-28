@@ -6,7 +6,8 @@ import cv2
 import numpy as np
 import pytest
 
-from mash_cv.cn_free_quest import _template
+from mash_cv import runtime
+from mash_cv.cn_quest_cost import _template
 from mash_cv.cn_story_quest import read_cn_story_list
 
 FREE_DATA = Path(__file__).with_name("test_data") / "cn_free_quest"
@@ -335,7 +336,7 @@ def _oc2_cost(text="APO", conf=.9847):
 
 
 def _oc2_ap(*fragments, retry=(), free=False):
-    from mash_cv.cn_story_quest import _parse_ap_observation
+    from mash_cv.cn_quest_cost import _parse_ap_observation
 
     return _parse_ap_observation(
         np.zeros((1080, 1920, 3), np.uint8),
@@ -347,7 +348,7 @@ def _oc2_ap(*fragments, retry=(), free=False):
 @pytest.mark.parametrize("price,score", [(1, .85), (24, .86), (25, .91), (40, .87)])
 @pytest.mark.parametrize("stage", ["row", "pill", "tight", "wide"])
 def test_explicit_paid_story_price_on_dim_card(stage, price, score):
-    from mash_cv.cn_story_quest import _verify_ap
+    from mash_cv.cn_quest_cost import _verify_ap
 
     token = _oc2_cost(f"消耗 AP：{price}", score)
     row = [token] if stage == "row" else [] if stage == "pill" else [_oc2_cost("AP")]
@@ -431,7 +432,7 @@ def test_free_quest_reads_fixed_box_when_low_resolution_detector_misses():
 ])
 def test_direct_letter_o_needs_a_numeric_reread_of_the_entire_mask(file, top, expected):
     from mash_cv import cv as mcv
-    from mash_cv.cn_story_quest import _recognize_ap_digit
+    from mash_cv.cn_quest_cost import _recognize_ap_digit
 
     img = _load(FREE_DATA / file)
     area = dict(x=.632, y=(top + 117)/1080, w=.058, h=66/1080)
@@ -611,7 +612,7 @@ def test_merged_refund_and_paid_retry_veto_a_different_quote(monkeypatch):
 
 @pytest.mark.parametrize("gap", [12, 13])
 def test_real_ocr_broken_white_ten_reads_as_punctuated_zero(monkeypatch, gap):
-    from mash_cv import cn_story_quest as story, cv as mcv
+    from mash_cv import cn_quest_cost, cv as mcv
     from mash_cv.cn_free_quest import read_cn_free_quest
 
     # Simulate AP 10 on a pending card. Use the real 1 from AP 21 and
@@ -625,7 +626,7 @@ def test_real_ocr_broken_white_ten_reads_as_punctuated_zero(monkeypatch, gap):
     frame[318:351, 1242:1262] = pending[318:351, 1224:1244, 2, None]
     frame[329:329 + gap, 1224:1240] = 116
     small = cv2.resize(frame, (540, 304), interpolation=cv2.INTER_AREA)
-    monkeypatch.setattr(mcv, "_current_server", "CN")
+    monkeypatch.setattr(runtime, "_current_server", "CN")
     direct = mcv._get_ocr().text_recognizer
     detections = []
 
@@ -643,7 +644,7 @@ def test_real_ocr_broken_white_ten_reads_as_punctuated_zero(monkeypatch, gap):
     assert free["ap"] is None and free["apConflict"]
     # Even a second OCR pass reading just the final 0 cannot clear the price.
     enlarged = cv2.resize(small, (1920, 1080), interpolation=cv2.INTER_AREA)
-    assert story._partial_price(enlarged, 184, .690)
+    assert cn_quest_cost._partial_price(enlarged, 184, .690)
     row, free = _both_cost_readers(
         monkeypatch, _discount_row(), lambda _: [_frag("0", .642, .29, .016)], image=small,
     )
@@ -689,7 +690,7 @@ def test_punctuated_zero_can_be_confirmed_by_a_clean_single_glyph(monkeypatch):
 @pytest.mark.parametrize("white", [True, False])
 def test_broken_tens_at_540x304_cannot_leave_a_free_trailing_zero(monkeypatch, price, white):
     from mash_cv import cv as mcv
-    from mash_cv.cn_story_quest import _recognize_ap_digit
+    from mash_cv.cn_quest_cost import _recognize_ap_digit
 
     # Preserve the real downsampled AP 2 from AP 21 for the white AP 20 case.
     image = _load(FREE_DATA / "oc2-claimed.png", (540, 304))
@@ -833,8 +834,8 @@ def test_failed_digit_retry_never_uses_discount(monkeypatch, error, file, top):
 
 
 def test_free_quest_skipped_digit_retry_is_not_missing_evidence(monkeypatch):
-    from mash_cv import cn_story_quest as story
-    monkeypatch.setattr(story, "ocr_budget_remaining", lambda: 3.5)
+    from mash_cv import cn_quest_cost
+    monkeypatch.setattr(cn_quest_cost, "ocr_budget_remaining", lambda: 3.5)
     row, free = _both_cost_readers(
         monkeypatch, _discount_row(), lambda _: pytest.fail("retry called after budget expired"),
     )
@@ -1114,7 +1115,7 @@ def test_ooku_refund_without_lantern_reading_stays_blocked(monkeypatch, header, 
     )],
 ])
 def test_ooku_header_needs_chapter_evidence(wide, tight, expected):
-    from mash_cv.cn_story_quest import _classify_ooku_header
+    from mash_cv.cn_quest_cost import _classify_ooku_header
 
     header = [_frag(t, .74 + i * .05, .03) for i, t in enumerate(wide)]
     def recognize(_, area):
@@ -1149,7 +1150,7 @@ def test_repeated_ooku_fragment_never_clears_a_refund(monkeypatch, fragment, has
 @pytest.mark.parametrize("hint", ["大奥", "奥", "主线奥", "德川回天迷宫", "天迷", "川回", "宫大"])
 @pytest.mark.parametrize("tight_hint", [False, True])
 def test_dim_ooku_hint_survives_navigation_and_other_header_text(monkeypatch, hint, tight_hint):
-    from mash_cv.cn_story_quest import _classify_ooku_header
+    from mash_cv.cn_quest_cost import _classify_ooku_header
 
     nav = [_frag("主线", .62, .03), _frag("物语", .68, .03)]
     dim = [_frag(hint, .88, .03, conf=.70)]
@@ -1306,7 +1307,7 @@ def test_real_ppocrv6_reads_all_zero_ap_rows_on_restricted_list_screenshot():
     from mash_cv import cv as mcv
 
     img = _load(INTERLUDE_CN_DATA / "restricted-list.jpg", (1920, 1080))
-    mcv._current_server = "CN"
+    runtime._current_server = "CN"
     ocr = mcv._get_ocr()
     text_rec = getattr(ocr, "text_recognizer", None) if ocr is not None else None
     view = read_cn_story_list(img, mcv._ocr_region, text_recognizer=text_rec)
@@ -1315,7 +1316,7 @@ def test_real_ppocrv6_reads_all_zero_ap_rows_on_restricted_list_screenshot():
 
 
 def test_white_pure_story_zero_ap_and_low_conf_detector_and_wei_zero_banner():
-    from mash_cv.cn_story_quest import _recognize_ap_digit
+    from mash_cv.cn_quest_cost import _recognize_ap_digit
 
     # 1) Real white AP digits on oc2-claimed.png (AP 21, AP 22) and returned.jpg (AP 3)
     #    must be isolated by the white fallback mask inside _recognize_ap_digit.
@@ -1384,7 +1385,7 @@ def test_white_pure_story_zero_ap_and_low_conf_detector_and_wei_zero_banner():
 
 
 def test_ap_fallback_never_overrides_conflicting_low_conf_nonzero_evidence():
-    from mash_cv.cn_story_quest import _parse_ap_result
+    from mash_cv.cn_quest_cost import _parse_ap_result
 
     img = _load(INTERLUDE_CN_DATA / "mixed-list.jpg", (1920, 1080))
     y0, x0 = round(0.335 * 1080), round(0.640 * 1920)
@@ -1751,18 +1752,18 @@ def test_named_item_is_independent_of_ap_box_order(monkeypatch, parts, ap, item_
 
 
 def test_item_count_must_be_local_to_the_item_name():
-    from mash_cv import cn_story_quest as story
+    from mash_cv import cn_quest_cost
 
     parts = [_frag("AP 0", .55, .28), _frag("入场券", .63, .28)]
     for x, y in ((.83, .28), (.71, .21)):
-        assert not story._has_item_cost(None, parts + [_frag("2", x, y)], 150, None)
-    assert story._has_item_cost(None, [_frag("2", .71, .28), *parts], 150, None)
+        assert not cn_quest_cost._has_item_cost(None, parts + [_frag("2", x, y)], 150, None)
+    assert cn_quest_cost._has_item_cost(None, [_frag("2", .71, .28), *parts], 150, None)
 
 
 def test_mixed_list_progress_above_ticket_does_not_split_price(monkeypatch):
     from mash_cv import cv as mcv
 
-    monkeypatch.setattr(mcv, "_current_server", "CN")
+    monkeypatch.setattr(runtime, "_current_server", "CN")
     img = _load(INTERLUDE_CN_DATA / "mixed-list.jpg")
     text_rec = getattr(mcv._get_ocr(), "text_recognizer", None)
 
@@ -1959,9 +1960,9 @@ def test_gap_after_six_arrows_does_not_invent_a_clear_or_count_neighbour(later_a
 @pytest.mark.parametrize("actual", [10, 20, 40])
 @pytest.mark.parametrize("source", ["row", "pill"])
 def test_broken_tens_cannot_authorize_weak_leading_digit(monkeypatch, actual, source):
-    from mash_cv import cn_story_quest as story
+    from mash_cv import cn_quest_cost
 
-    monkeypatch.setattr(story, "_partial_price", lambda *_: True)
+    monkeypatch.setattr(cn_quest_cost, "_partial_price", lambda *_: True)
     price = _oc2_cost(f"AP{actual // 10}", .86)
     row, _ = _both_cost_readers(
         monkeypatch, [price] if source == "row" else [_oc2_cost("AP?", .7)],

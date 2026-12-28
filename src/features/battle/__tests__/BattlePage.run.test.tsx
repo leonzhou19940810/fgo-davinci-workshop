@@ -43,97 +43,17 @@ describe("BattlePage", () => {
   });
 
 
-  it("passes support score, skill, and NP requirements to automation", async () => {
+  it("sends only the team and leaves its settings to the backend", async () => {
     const user = userEvent.setup();
     mockProjectCommands();
     renderBattlePage({
-      ...PROJECT,
-      supportStarMapScoreMin: 62,
-      supportGrandStarMapScoreMin: 16,
-      supportNoblePhantasmLevelMin: 2,
-      supportSkillLevelMins: [10, null, 9],
-      supportAppendSkillLevelMins: [null, 10, null, null, 6],
+      ...PROJECT, supportServantId: 444, supportServantVariantKey: "444:1",
+      preferHigherCriticalChance: true, supportSkillLevelMins: [10, null, 9],
     });
-
     await user.click(await screen.findByRole("button", { name: "开始任务" }));
-
-    await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith("start_automation", {
-        config: expect.objectContaining({
-          supportStarMapScoreMin: 62,
-          supportGrandStarMapScoreMin: 16,
-          supportNoblePhantasmLevelMin: 2,
-          supportSkillLevelMins: [10, null, 9],
-          supportAppendSkillLevelMins: [null, 10, null, null, 6],
-        }),
-      });
-    });
-  });
-
-
-  it("passes the command-card critical chance preference to automation", async () => {
-    const user = userEvent.setup();
-    mockProjectCommands();
-    renderBattlePage({
-      ...PROJECT,
-      preferHigherCriticalChance: true,
-    });
-
-    await user.click(await screen.findByRole("button", { name: "开始任务" }));
-
-    await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith("start_automation", {
-        config: expect.objectContaining({
-          preferHigherCriticalChance: true,
-        }),
-      });
-    });
-  });
-
-
-  it("passes the selected support servant variant to automation", async () => {
-    const user = userEvent.setup();
-    mockProjectCommands();
-    renderBattlePage({
-      ...PROJECT,
-      supportServantId: 444,
-      supportServantVariantKey: "444:1",
-    });
-
-    await user.click(await screen.findByRole("button", { name: "开始任务" }));
-
-    await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith("start_automation", {
-        config: expect.objectContaining({
-          supportServantId: 444,
-          supportServantVariantKey: "444:1",
-        }),
-      });
-    });
-  });
-
-
-  it("passes grand support craft essence requirements to automation", async () => {
-    const user = userEvent.setup();
-    mockProjectCommands();
-    renderBattlePage({
-      ...PROJECT,
-      supportGrandMode: true,
-      supportGrandCraftEssenceIds: [1001, null, 1003],
-      supportGrandCraftEssenceIdLists: [[1001, 1002], [], [1003]],
-    });
-
-    await user.click(await screen.findByRole("button", { name: "开始任务" }));
-
-    await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith("start_automation", {
-        config: expect.objectContaining({
-          supportGrandMode: true,
-          supportGrandCraftEssenceIds: [1001, null, 1003],
-          supportGrandCraftEssenceIdLists: [[1001, 1002], [], [1003]],
-        }),
-      });
-    });
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_automation", {
+      request: { projectId: PROJECT.id, quartzConfirmed: false },
+    }));
   });
 
 
@@ -197,7 +117,7 @@ describe("BattlePage", () => {
       grandServants: [linkedMain],
     });
     await user.click(await screen.findByRole("button", { name: "开始任务" }));
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_automation", { config: expect.objectContaining({ grandClass: "caster", grandServants: [linkedMain] }) }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_automation", { request: { projectId: PROJECT.id, quartzConfirmed: false } }));
     expect(callbacks.onAutomationStart).toHaveBeenCalledOnce();
     expect(screen.queryByText("无法开始战斗")).not.toBeInTheDocument();
   });
@@ -224,10 +144,7 @@ describe("BattlePage", () => {
 
     await waitFor(() => {
       expect(invoke).toHaveBeenCalledWith("start_automation", {
-        config: expect.objectContaining({
-          grandClass: "saber",
-          grandServants: [{ slotIndex: 0, npCard: "auto", priority: "damage" }],
-        }),
+        request: { projectId: PROJECT.id, quartzConfirmed: false },
       });
     });
   });
@@ -255,10 +172,7 @@ describe("BattlePage", () => {
 
     await waitFor(() => {
       expect(invoke).toHaveBeenCalledWith("start_automation", {
-        config: expect.objectContaining({
-          grandClass: "berserker",
-          grandServants: [{ slotIndex: 0, npCard: "auto", priority: "damage" }],
-        }),
+        request: { projectId: PROJECT.id, quartzConfirmed: false },
       });
     });
   });
@@ -287,10 +201,7 @@ describe("BattlePage", () => {
 
     await waitFor(() => {
       expect(invoke).toHaveBeenCalledWith("start_automation", {
-        config: expect.objectContaining({
-          grandClass: "berserker",
-          grandServants: [{ slotIndex: 0, npCard: "auto", priority: "damage" }],
-        }),
+        request: { projectId: PROJECT.id, quartzConfirmed: false },
       });
     });
   });
@@ -356,64 +267,6 @@ describe("BattlePage", () => {
   });
 
 
-  it.each(["correspondingClass", "allClasses", "both"] as const)(
-    "passes the saved support class filter mode %s to automation",
-    async (supportClassFilterMode) => {
-      const user = userEvent.setup();
-      mockProjectCommands();
-      renderBattlePage({ ...PROJECT, recognitionSettings: { supportClassFilterMode } });
-      await user.click(await screen.findByRole("button", { name: "开始任务" }));
-      await waitFor(() => {
-        expect(invoke).toHaveBeenCalledWith("start_automation", {
-          config: expect.objectContaining({ supportClassFilterMode }),
-        });
-      });
-    },
-  );
-
-
-  it("passes enabled five-star CE drop stop settings to automation", async () => {
-    const user = userEvent.setup();
-    mockProjectCommands();
-    renderBattlePage({
-      ...PROJECT,
-      recognitionSettings: {
-        stopOnFiveStarCeDrop: true,
-        fiveStarCeDropTargetCount: 3,
-      },
-    });
-
-    await user.click(await screen.findByRole("button", { name: "开始任务" }));
-
-    await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith("start_automation", {
-        config: expect.objectContaining({
-          stopOnFiveStarCeDrop: true,
-          fiveStarCeDropTargetCount: 3,
-        }),
-      });
-    });
-  });
-
-
-  it("passes disabled five-star CE drop stop settings to automation by default", async () => {
-    const user = userEvent.setup();
-    mockProjectCommands();
-    renderBattlePage(PROJECT);
-
-    await user.click(await screen.findByRole("button", { name: "开始任务" }));
-
-    await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith("start_automation", {
-        config: expect.objectContaining({
-          stopOnFiveStarCeDrop: false,
-          fiveStarCeDropTargetCount: 1,
-        }),
-      });
-    });
-  });
-
-
   it("saves saint quartz on switch toggle and warns before start", async () => {
     const user = userEvent.setup();
     mockProjectCommands();
@@ -439,9 +292,7 @@ describe("BattlePage", () => {
 
     await waitFor(() => {
       expect(invoke).toHaveBeenCalledWith("start_automation", {
-        config: expect.objectContaining({
-          apRecoveryItems: ["rainbow"],
-        }),
+        request: { projectId: PROJECT.id, quartzConfirmed: true },
       });
     });
   });
@@ -461,8 +312,9 @@ describe("BattlePage", () => {
     expect(invoke).not.toHaveBeenCalledWith("start_automation", expect.anything());
     await act(async () => { accept({ ...initial, repeatCount: 4 }); });
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_automation", {
-      config: expect.objectContaining({ maxMissionRuns: 4 }),
+      request: { projectId: PROJECT.id, quartzConfirmed: false },
     }));
+    expect(callbacks.onAutomationStart).toHaveBeenCalledWith(4);
   });
 
   it("rechecks the acknowledged rainbow authorization after a delayed save", async () => {

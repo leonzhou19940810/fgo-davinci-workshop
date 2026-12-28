@@ -1,13 +1,10 @@
-"""Craft essence enhancement target, material and level recognition.
-
-Runtime services are imported inside readers to keep the protocol facade
-responsible for the single template/config/OCR/stream lifecycle.
-"""
+"""Craft essence enhancement target, material and level recognition."""
 
 from typing import Optional
 import cv2
 import numpy as np
 import re
+from mash_cv import runtime as _runtime
 from mash_cv import item_grid as _item_grid
 from mash_cv import recognition_geometry as _recognition_geometry
 from mash_cv import template_matching as _template_matching
@@ -144,8 +141,6 @@ def _parse_ce_main_cap_only_text(text: str) -> Optional[int]:
 
 
 def _read_craft_essence_main_target(img: np.ndarray) -> dict:
-    from mash_cv import cv as _runtime
-
     region = {"x": 0.34, "y": 0.61, "w": 0.12, "h": 0.07}
     default_text = ""
     cap_only_evidence: dict[int, str] = {}
@@ -279,8 +274,6 @@ def _recognize_ce_cell_levels(img: np.ndarray, cells: list[dict]) -> dict:
     label, so recognize these crops in one batch before detector fallbacks.
     Require a complete slash-separated read and a known cap at >=0.80.
     """
-    from mash_cv import cv as _runtime
-
     if not cells or not img.size:
         return {}
     recognizer = getattr(_runtime._get_ocr(), "text_recognizer", None)
@@ -482,8 +475,6 @@ def _ce_scrollbar_thumb_y(img: np.ndarray) -> Optional[float]:
 
 def _read_craft_essence_grid(img: np.ndarray, cmd: dict) -> dict:
     """Read safety-critical metadata for each visible CE inventory cell."""
-    from mash_cv import cv as _runtime
-
 
     grid = _item_grid._find_item_grid(img, cmd)
     anchors = list(grid.get("anchors", []))

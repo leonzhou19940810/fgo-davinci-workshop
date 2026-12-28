@@ -1,8 +1,4 @@
-"""Rank-up quest and interlude list row recognition.
-
-Runtime services are imported inside readers to keep the protocol facade
-responsible for the single template/config/OCR/stream lifecycle.
-"""
+"""Rank-up quest and interlude list row recognition."""
 
 from functools import partial
 from mash_cv.interlude import INTERLUDE_REFERENCE_WIDTH
@@ -10,6 +6,7 @@ from mash_cv.interlude import find_interlude_rows
 from typing import Optional
 import cv2
 import numpy as np
+from mash_cv import runtime as _runtime
 from mash_cv import screen_detection as _screen_detection
 
 RANK_UP_QUEST_ROW_TEMPLATE = "rank-up-quest/text_rank_up_quest_anchor"
@@ -52,8 +49,6 @@ def _rank_up_quest_row_color_stats(img: np.ndarray, row: dict) -> tuple[float, f
 
 
 def _find_rank_up_quest_rows(img: np.ndarray) -> dict:
-    from mash_cv import cv as _runtime
-
     row_config = _runtime.config.get("screens", {}).get("RankUpQuest", {}).get("rowDetection", {})
     width_scales = tuple(row_config.get("anchorWidthScales", (1.0,)))
     pair_by_left_edge = row_config.get("anchorPairAlignment", "center") == "left"

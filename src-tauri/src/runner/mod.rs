@@ -157,7 +157,7 @@ const DEFAULT_FRAME_H: u32 = 1080;
 pub struct Runner {
     attempt: Option<checkpoint::AttemptSession>,
     clock: Arc<dyn clock::Clock>,
-    bond_route: Option<crate::commands::automation::cn_bond_workflow::BondRoute>,
+    bond_route: Option<maintenance::BondRoute>,
     io: io::RunnerIo,
     sidecar_cache: Option<Arc<Mutex<Option<SidecarClient>>>>,
     config: RunConfig,
@@ -227,7 +227,7 @@ pub struct Runner {
     servants_placed: Vec<u32>,
     maintenance_team_checked: bool,
     pub(crate) chapter_rotation:
-        Option<crate::commands::automation::cn_chapter_clear::ChapterRotationOwner>,
+        Option<maintenance::ChapterRotationOwner>,
     maintenance_rotation_due: bool,
     maintenance_require_start_page: bool,
     maintenance_refill_dialog: bool,
@@ -269,7 +269,7 @@ pub struct Runner {
 impl Runner {
     pub(crate) fn set_bond_route(
         &mut self,
-        route: Option<crate::commands::automation::cn_bond_workflow::BondRoute>,
+        route: Option<maintenance::BondRoute>,
     ) {
         self.bond_route = route;
     }

@@ -120,7 +120,7 @@ pub(crate) fn follow_rotation(
 /// Only a seat that still holds what the task swapped out, and only what the swap
 /// changed. A seat edited since the task began, or a servant already placed
 /// elsewhere, is the player's choice.
-fn follow_seats(saved: &mut Project, before: &Project, after: &Project) -> bool {
+pub(crate) fn follow_seats(saved: &mut Project, before: &Project, after: &Project) -> bool {
     let mut changed = false;
     for new in &after.slots {
         let Some(old) = before

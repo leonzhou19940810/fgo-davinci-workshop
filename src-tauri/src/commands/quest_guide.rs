@@ -240,7 +240,7 @@ pub(crate) struct ActivityQuestRollover {
 fn has_activity_identity(q: &Row) -> bool {
     q.kind == "grand"
         || (q.kind == "raid"
-            && !crate::commands::automation::cn_nav::canonical_alnum(&q.name).is_empty())
+            && !crate::screen::ocr_text::canonical_alnum(&q.name).is_empty())
 }
 
 fn activity_projection(q: &Row) -> Option<ActivityQuest> {

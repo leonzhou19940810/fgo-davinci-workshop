@@ -229,7 +229,7 @@ fn stop_during_detection_publishes_idle_state() {
 
 #[test]
 fn cancellation_racing_with_bond_stop_publishes_finished_once() {
-    use crate::commands::automation::cn_battle_maintenance::BondHandling;
+    use crate::runner::maintenance::BondHandling;
     let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Running, Some(1));
     let project = crate::commands::projects::new_project("test".into(), false, Default::default());
     let mut config = RunConfig::from_project(&project);
@@ -283,8 +283,8 @@ fn run_loop_routes_story_and_free_quest_returns_to_their_own_finished_status() {
         .unwrap();
         // Even an accidental maintenance decision cannot divert a first clear.
         for handling in [
-            crate::commands::automation::cn_battle_maintenance::BondHandling::Ordinary,
-            crate::commands::automation::cn_battle_maintenance::BondHandling::Dreamfire(16),
+            crate::runner::maintenance::BondHandling::Ordinary,
+            crate::runner::maintenance::BondHandling::Dreamfire(16),
         ] {
             assert!(!runner.apply_bond_result(Some(&read), Ok(handling)));
         }

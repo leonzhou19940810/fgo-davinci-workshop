@@ -7,13 +7,13 @@ import cv2
 import numpy as np
 import pytest
 
-from mash_cv import cv
+from mash_cv import cv, runtime
 
 
 @pytest.fixture(autouse=True)
 def isolated_ocr(monkeypatch):
     cv._release_ocr()
-    monkeypatch.setattr(cv, "_current_server", "CN")
+    monkeypatch.setattr(runtime, "_current_server", "CN")
     yield
     cv._release_ocr()
 
@@ -59,12 +59,12 @@ def test_main_target_fallback_requires_confident_consistent_level(
     monkeypatch, text, confidence, detected, expected_level
 ):
     monkeypatch.setattr(
-        cv,
+        runtime,
         "_ocr_region",
         lambda *_args, **_kwargs: {"fullText": detected, "fragments": []},
     )
     monkeypatch.setattr(
-        cv,
+        runtime,
         "_get_ocr",
         lambda: SimpleNamespace(
             text_recognizer=lambda _images: ([(text, confidence)], 0.0)
@@ -82,7 +82,7 @@ def test_main_target_fallback_requires_confident_consistent_level(
 
 def test_main_target_keeps_cap_evidence_if_recognition_fails(monkeypatch):
     monkeypatch.setattr(
-        cv,
+        runtime,
         "_ocr_region",
         lambda *_args, **_kwargs: {"fullText": "150", "fragments": []},
     )
@@ -91,7 +91,7 @@ def test_main_target_keeps_cap_evidence_if_recognition_fails(monkeypatch):
         raise RuntimeError("OCR worker unavailable")
 
     monkeypatch.setattr(
-        cv,
+        runtime,
         "_get_ocr",
         lambda: SimpleNamespace(text_recognizer=fail_recognition),
     )

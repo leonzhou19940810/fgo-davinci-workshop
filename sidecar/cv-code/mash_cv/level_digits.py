@@ -1,12 +1,9 @@
-"""Template-based integer and current/max level recognition.
-
-Runtime services are imported inside readers to keep the protocol facade
-responsible for the single template/config/OCR/stream lifecycle.
-"""
+"""Template-based integer and current/max level recognition."""
 
 from typing import Optional
 import cv2
 import numpy as np
+from mash_cv import runtime as _runtime
 LEVEL_DIGIT_TEMPLATE_PREFIX = "digit_v2/digit_"
 LEVEL_DIGIT_TEMPLATE_SUFFIX = "_v2"
 LEVEL_DIGIT_BRIGHT_THRESHOLD = 220
@@ -20,8 +17,6 @@ def _digit_template_key(digit: int, prefix: str, suffix: str) -> str:
 
 
 def _load_digit_template_masks(prefix: str, suffix: str) -> tuple[list[tuple[int, np.ndarray]], list[int]]:
-    from mash_cv import cv as _runtime
-
     loaded: list[tuple[int, np.ndarray]] = []
     missing: list[int] = []
     for digit in range(10):

@@ -1,13 +1,10 @@
-"""Servant face templates, artwork caches and card suit recognition.
-
-Runtime services are imported inside readers to keep the protocol facade
-responsible for the single template/config/OCR/stream lifecycle.
-"""
+"""Servant face templates, artwork caches and card suit recognition."""
 
 from typing import Optional
 import cv2
 import numpy as np
 import os
+from mash_cv import runtime as _runtime
 from mash_cv import recognition_geometry as _recognition_geometry
 from mash_cv.cache_utils import BoundedLruCache
 from mash_cv.battle_layout import (
@@ -36,24 +33,15 @@ _face_cache: BoundedLruCache[
     tuple[str, int, float, float], tuple[np.ndarray, Optional[np.ndarray]]
 ] = BoundedLruCache(maxsize=128)
 
-# Per-suit BGR signature: mean color of the opaque template pixels.
-# Populated by ``_ensure_icon_color_sigs`` from the RGBA icon PNGs and
-# consumed by ``_classify_suit_in_slot``. Cosine similarity against the
-# slot's saturation-weighted mean BGR picks the suit.
-_icon_color_sig: dict[str, np.ndarray] = {}
-
-
 def _ensure_icon_color_sigs(templates_dir_hint: Optional[str] = None) -> None:
-    """Populate :data:`_icon_color_sig` from the RGBA suit-icon templates.
+    """Populate :data:`_runtime._icon_color_sig` from the RGBA suit-icon templates.
 
     ``_load_templates`` stores grayscale versions and discards alpha + color,
     both of which are needed here. We re-read the original PNGs with
     ``IMREAD_UNCHANGED`` once and remember the mean BGR of every opaque
     pixel for each suit.
     """
-    from mash_cv import cv as _runtime
-
-    if all(suit in _icon_color_sig for suit in COMMAND_CARD_SUITS):
+    if all(suit in _runtime._icon_color_sig for suit in COMMAND_CARD_SUITS):
         return
 
     candidate_dirs: list[str] = []
@@ -71,7 +59,7 @@ def _ensure_icon_color_sigs(templates_dir_hint: Optional[str] = None) -> None:
     )
 
     for suit in COMMAND_CARD_SUITS:
-        if suit in _icon_color_sig:
+        if suit in _runtime._icon_color_sig:
             continue
         path = None
         for d in candidate_dirs:
@@ -93,7 +81,7 @@ def _ensure_icon_color_sigs(templates_dir_hint: Optional[str] = None) -> None:
             continue
         if not opaque.any():
             continue
-        _icon_color_sig[suit] = bgr[opaque].mean(axis=0).astype(np.float32)
+        _runtime._icon_color_sig[suit] = bgr[opaque].mean(axis=0).astype(np.float32)
 
 
 def _list_servant_face_files(assets_dir: str, servant_id: int) -> list[str]:
@@ -124,8 +112,6 @@ def _load_face_template_pair(
     of being composited into black corners, which otherwise suppresses
     scores for portraits with large transparent areas.
     """
-    from mash_cv import cv as _runtime
-
     crop_y0_rel = max(0.0, min(crop_y0_rel, 0.99))
     crop_y1_rel = max(crop_y0_rel + 0.01, min(crop_y1_rel, 1.0))
     key = (path, target_w, crop_y0_rel, crop_y1_rel)
@@ -211,7 +197,7 @@ def _classify_suit_in_slot(
     Returns ``(suit, score, sample_bbox)`` or ``None`` if no signatures
     were loaded or the sample area is empty / colorless.
     """
-    if not _icon_color_sig:
+    if not _runtime._icon_color_sig:
         return None
 
     sample_bbox = _suit_sample_bbox(
@@ -242,7 +228,7 @@ def _classify_suit_in_slot(
 
     best: Optional[tuple[str, float]] = None
     for suit in COMMAND_CARD_SUITS:
-        sig = _icon_color_sig.get(suit)
+        sig = _runtime._icon_color_sig.get(suit)
         if sig is None:
             continue
         denom = norm_w * float(np.linalg.norm(sig)) + 1e-9

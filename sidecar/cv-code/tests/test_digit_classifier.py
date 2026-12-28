@@ -3,6 +3,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from mash_cv import runtime
 from mash_cv import cv as mash_cv
 from mash_cv.digit_classifier import (
     DEFAULT_METADATA_PATH,
@@ -43,9 +44,9 @@ def test_bundled_digit_classifier_loads_with_expected_contract():
 
 
 def test_digit_recognition_mode_validates_model_before_enabling(monkeypatch):
-    monkeypatch.setattr(mash_cv, "_digit_recognition_mode", "disabled")
+    monkeypatch.setattr(runtime, "_digit_recognition_mode", "disabled")
     monkeypatch.setattr(
-        mash_cv,
+        runtime,
         "get_digit_classifier",
         lambda: (_ for _ in ()).throw(RuntimeError("model missing")),
     )
@@ -54,7 +55,7 @@ def test_digit_recognition_mode_validates_model_before_enabling(monkeypatch):
 
     assert result["ok"] is False
     assert "model missing" in result["error"]
-    assert mash_cv._digit_recognition_mode == "disabled"
+    assert runtime._digit_recognition_mode == "disabled"
 
 
 def test_bundled_model_reads_real_np_hundreds_digit():

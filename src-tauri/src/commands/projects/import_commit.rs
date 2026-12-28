@@ -115,7 +115,7 @@ mod tests {
             let profile_id = uuid::Uuid::new_v4();
             let window = windows::claim(root, profile_id).unwrap().unwrap();
             let work = Arc::new(ProfileWork::default());
-            let store = ProjectStoreLock::new(work.clone());
+            let store = ProjectStoreLock::new(root.into(), work.clone());
             let existing = new_project("已有队伍".into(), false, GrandClass::Saber);
             let projects_path = root.join("projects.json");
             write_projects_to_path(&projects_path, std::slice::from_ref(&existing)).unwrap();
@@ -155,7 +155,7 @@ mod tests {
             window.unlock().unwrap();
             drop(window);
             let _reopened_window = windows::claim(root, profile_id).unwrap().unwrap();
-            let reopened = ProjectStoreLock::new(Default::default());
+            let reopened = ProjectStoreLock::new(root.into(), Default::default());
             let _transaction = reopened.lock().unwrap();
             let mut projects = read_projects_from_path(&projects_path).unwrap();
             assert_eq!(projects.len(), if fail_publication { 1 } else { 2 });

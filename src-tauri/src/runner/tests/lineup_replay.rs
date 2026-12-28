@@ -432,3 +432,207 @@ fn action_frontline_available_rejects_missing_frontline_target() {
 
     assert!(!action_frontline_available(&ids, &action));
 }
+
+#[test]
+fn an_np_is_pressed_where_its_member_stands_after_an_order_change() {
+    // Written as A, B, C with D joining for A. The first two seats were swapped
+    // afterwards, so D now joins in the second.
+    let members: [Option<PartyMemberRuntime>; 6] =
+        [("b", 2), ("a", 1), ("c", 3), ("d", 4), ("e", 5), ("support", 1)]
+            .map(|(id, servant)| (id, servant, id == "support"))
+            .map(|(id, servant, is_support)| {
+                Some(PartyMemberRuntime {
+                    member_id: Some(id.into()),
+                    slot_index: 0,
+                    servant_id: Some(servant),
+                    is_support,
+                })
+            });
+    let scenes: Vec<BattleScene> = serde_json::from_value(serde_json::json!([{
+        "id": "wave", "turns": [{"id": "swap", "preparationActions": [{
+            "type": "equipment", "id": "swap", "skill": "skill_3", "orderChange": {
+                "front": "servant_2", "frontMemberId": "a", "back": "servant_4", "backMemberId": "d"}
+        }]}]
+    }]))
+    .unwrap();
+    let now = normal_current_party_members_from(members, &scenes, 0, 0, Some((0, 0)), &FoughtTurns::default());
+    let pressed = |card: Option<&str>, member: Option<&str>| {
+        let card: AttackCard =
+            serde_json::from_value(serde_json::json!({"id": "x", "card": card, "memberId": member}))
+                .unwrap();
+        attack_card_for_members(&card, &now).card
+    };
+    assert_eq!(pressed(Some("servant_1_np"), Some("d")).as_deref(), Some("servant_2_np"));
+    assert_eq!(pressed(Some("servant_1_buster"), Some("b")).as_deref(), Some("servant_1_buster"));
+    // Off the field, or written before members had ids: the position decides.
+    assert_eq!(pressed(Some("servant_2_np"), Some("a")).as_deref(), Some("servant_2_np"));
+    assert_eq!(pressed(Some("servant_3_np"), None).as_deref(), Some("servant_3_np"));
+    assert_eq!(pressed(None, Some("d")), None);
+}
+
+fn replay_member(id: &str, servant: u32, slot_index: usize) -> Option<PartyMemberRuntime> {
+    Some(PartyMemberRuntime {
+        member_id: Some(id.into()),
+        slot_index,
+        servant_id: Some(servant),
+        is_support: false,
+    })
+}
+
+/// Who stands where before every turn, for teams and commands made at random. The
+/// command editor shows the same (`partyLineupSamples.test.ts` reads this file).
+/// After a wanted change: `WRITE_LINEUP_SAMPLES=1 cargo test lineup_samples`.
+#[test]
+fn lineup_samples_match_what_the_editor_shows() {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Member {
+        member_id: String,
+        servant_id: Option<u32>,
+        is_support: bool,
+    }
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/runner/tests/lineup_samples.json");
+    let mut cases: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut wrong = Vec::new();
+    for (number, case) in cases.iter_mut().enumerate() {
+        let members: Vec<Option<Member>> =
+            serde_json::from_value(case["members"].clone()).unwrap();
+        let members: [Option<PartyMemberRuntime>; 6] = std::array::from_fn(|slot_index| {
+            members[slot_index].as_ref().map(|m| PartyMemberRuntime {
+                member_id: Some(m.member_id.clone()),
+                slot_index,
+                servant_id: m.servant_id,
+                is_support: m.is_support,
+            })
+        });
+        let scenes: Vec<BattleScene> = serde_json::from_value(case["scenes"].clone()).unwrap();
+        let mut lineups = Vec::new();
+        for (scene, turns) in scenes.iter().map(|s| s.turns.len()).enumerate() {
+            for turn in 0..turns {
+                let now = normal_current_party_members_from(
+                    members.clone(),
+                    &scenes,
+                    scene,
+                    turn,
+                    None,
+                    &FoughtTurns::default(),
+                );
+                lineups.push(now.map(|m| m.and_then(|m| m.member_id).unwrap_or_default()).join(","));
+            }
+        }
+        let lineups = serde_json::json!(lineups);
+        if case["lineups"] != lineups {
+            wrong.push(number);
+            case["lineups"] = lineups;
+        }
+    }
+    if std::env::var_os("WRITE_LINEUP_SAMPLES").is_some() {
+        let lines: Vec<_> = cases.iter().map(ToString::to_string).collect();
+        std::fs::write(path, format!("[\n{}\n]\n", lines.join(",\n"))).unwrap();
+    } else {
+        assert!(wrong.is_empty(), "samples {wrong:?} no longer match");
+    }
+}
+
+/// Arash leaves after his noble phantasm. The settings say turn 1, but only what was
+/// really pressed decides who stands there next.
+#[test]
+fn only_a_noble_phantasm_that_was_pressed_sends_its_servant_away() {
+    let members = [
+        replay_member("arash", 16, 0),
+        replay_member("b", 1, 1),
+        replay_member("c", 2, 2),
+        replay_member("d", 434, 3),
+        None,
+        None,
+    ];
+    let scenes: Vec<BattleScene> = serde_json::from_value(serde_json::json!([{
+        "id": "wave", "turns": [
+            {"id": "one", "attackPriority": [{"id": "np", "card": "servant_1_np", "memberId": "arash"}]},
+            {"id": "two"}, {"id": "three", "attackMode": "advanced"}
+        ]
+    }]))
+    .unwrap();
+    let first = |turn: usize, pressed: &[(usize, &[usize])]| {
+        let mut fought = FoughtTurns::default();
+        pressed.iter().for_each(|(turn, np)| fought.press((0, *turn), np.to_vec()));
+        let now =
+            normal_current_party_members_from(members.clone(), &scenes, 0, turn, None, &fought);
+        now[0].as_ref().and_then(|m| m.member_id.clone()).unwrap()
+    };
+    // Nothing recorded, as after taking over a battle: the settings are all there is.
+    assert_eq!(first(1, &[]), "d");
+    // It was not ready on turn 1, was filled in later, and went off then.
+    assert_eq!(first(1, &[(0, &[])]), "arash");
+    assert_eq!(first(2, &[(0, &[]), (1, &[0])]), "d");
+    // Pressed by another card strategy, or in a turn beyond the configured ones.
+    assert_eq!(first(4, &[(0, &[]), (1, &[]), (2, &[0])]), "d");
+    assert_eq!(first(4, &[(0, &[]), (1, &[]), (2, &[]), (3, &[0])]), "d");
+    assert_eq!(first(3, &[(0, &[]), (1, &[]), (2, &[]), (3, &[0])]), "arash");
+}
+
+/// Chen Gong sacrifices the first ally. The ally's own card, pressed on the same
+/// screen, must not count for whoever takes the place.
+#[test]
+fn pressed_positions_follow_the_member_within_one_turn() {
+    let members = [
+        replay_member("ally", 16, 0),
+        replay_member("chen", 258, 1),
+        replay_member("c", 2, 2),
+        replay_member("arash2", 16, 3),
+        replay_member("e", 434, 4),
+        None,
+    ];
+    let scenes: Vec<BattleScene> =
+        serde_json::from_value(serde_json::json!([{"id": "wave", "turns": [{"id": "one"}]}]))
+            .unwrap();
+    let mut pressed = FoughtTurns::default();
+    pressed.press((0, 0), vec![1, 0]);
+    let now = normal_current_party_members_from(members, &scenes, 0, 1, None, &pressed);
+    let ids = now.map(|m| m.and_then(|m| m.member_id).unwrap_or_default());
+    assert_eq!(ids, ["arash2", "chen", "c", "e", "", ""]);
+}
+
+/// Turn 1 clears the wave, so the order change and the sacrifice of turn 2 never
+/// happen. Taking the battle over in wave 2 still has to go by the settings.
+#[test]
+fn turns_of_a_wave_that_ended_early_are_not_replayed() {
+    let members = [
+        replay_member("a", 1, 0),
+        replay_member("chen", 258, 1),
+        replay_member("c", 2, 2),
+        replay_member("d", 434, 3),
+        replay_member("e", 284, 4),
+        None,
+    ];
+    let np = serde_json::json!([{"id": "np", "card": "servant_2_np", "memberId": "chen"}]);
+    let scenes: Vec<BattleScene> = serde_json::from_value(serde_json::json!([
+        {"id": "w1", "turns": [
+            {"id": "one", "attackMode": "advanced", "attackPriority": []},
+            {"id": "two", "attackPriority": np, "preparationActions": [{
+                "type": "equipment", "id": "swap", "skill": "skill_3", "orderChange": {
+                    "front": "servant_3", "frontMemberId": "c",
+                    "back": "servant_5", "backMemberId": "e"}
+            }]}
+        ]},
+        {"id": "w2", "turns": [{"id": "three"}]}
+    ]))
+    .unwrap();
+    let ids = |fought: &FoughtTurns| {
+        normal_current_party_members_from(members.clone(), &scenes, 1, 0, None, fought)
+            .map(|m| m.and_then(|m| m.member_id).unwrap_or_default())
+    };
+    let mut fought = FoughtTurns::default();
+    fought.begin((0, 0));
+    fought.press((0, 0), vec![1]);
+    assert_eq!(ids(&fought), ["d", "chen", "c", "e", "", ""]);
+    // Skills of turn 2 were used here, its cards were picked by hand.
+    fought.begin((0, 1));
+    assert_eq!(ids(&fought), ["c", "chen", "e", "", "", ""]);
+
+    let mut taken_over = FoughtTurns::default();
+    assert_eq!(ids(&taken_over), ["d", "chen", "e", "c", "", ""]);
+    taken_over.begin((1, 0));
+    assert_eq!(ids(&taken_over), ["d", "chen", "e", "c", "", ""]);
+}

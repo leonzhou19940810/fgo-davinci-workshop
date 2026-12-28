@@ -479,7 +479,7 @@ mod tests {
             ..Default::default()
         });
         write_projects_to_path(&root.join("projects.json"), &[project.clone()]).unwrap();
-        let store = ProjectStoreLock::new(Default::default());
+        let store = ProjectStoreLock::new(dir.path().into(), Default::default());
         for strategy in [Strategy::Closest, Strategy::FastestSq, Strategy::Efficiency] {
             let rank = |p: &Project| {
                 Calculator {
@@ -518,7 +518,7 @@ mod tests {
     fn locked_slot_only_allows_removing_existing_candidates_and_clears_the_last_entry() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("projects.json");
-        let store = ProjectStoreLock::new(Default::default());
+        let store = ProjectStoreLock::new(dir.path().into(), Default::default());
         let mut project = new_project("已锁定".into(), false, Default::default());
         project.slots[0].servant_id = Some(2);
         project.slots[0].owned_grand_mode = true;
@@ -572,7 +572,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let path = root.join("projects.json");
-        let store = ProjectStoreLock::new(Default::default());
+        let store = ProjectStoreLock::new(dir.path().into(), Default::default());
         let mut p = new_project("队伍".into(), false, Default::default());
         p.slots[0].servant_id = Some(2);
         let id = p.slots[0].id.clone();

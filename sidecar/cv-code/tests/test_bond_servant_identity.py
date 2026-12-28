@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import numpy as np
 import pytest
-from mash_cv import cv
+from mash_cv import cv, runtime
 
 
 @pytest.fixture
@@ -26,7 +26,7 @@ def servant_catalog(monkeypatch):
         },
         {"id": 503300, "collectionNo": 192, "nameCN": "喀耳刻", "nameJP": "キルケー"},
     ]
-    monkeypatch.setattr(cv, "_load_servant_catalog", lambda: catalog)
+    monkeypatch.setattr(runtime, "_load_servant_catalog", lambda: catalog)
     return catalog
 
 
@@ -146,8 +146,8 @@ def test_bond_shared_alias_reads_all_names_without_crossing_identity(
         "schemaVersion": 1,
         "entries": [{"collectionNo": 385, "atlasId": 505300, "cnNames": ["梣", "术阶别名"]}],
     }), encoding="utf-8")
-    monkeypatch.setattr(cv, "__file__", str(tmp_path / "cv.py"))
-    cv._load_bond_identity_aliases.cache_clear()
+    monkeypatch.setattr(runtime, "__file__", str(tmp_path / "runtime.py"))
+    runtime._load_bond_identity_aliases.cache_clear()
     try:
         for name in ("梣", "术阶别名"):
             result = cv._best_servant_match(name, "nameCN")
@@ -156,21 +156,21 @@ def test_bond_shared_alias_reads_all_names_without_crossing_identity(
         assert "梣" not in cv._bond_servant_names(servant_catalog[0], "nameCN")
         assert "术阶别名" not in cv._bond_servant_names(servant_catalog[0], "nameCN")
     finally:
-        cv._load_bond_identity_aliases.cache_clear()
+        runtime._load_bond_identity_aliases.cache_clear()
 
 
 def test_nine_bond_before_coin_row_matches_runner_input(monkeypatch):
     monkeypatch.setattr(_bond_reading, "_bond_level_read_config", lambda: {
         "servantCoinKeywords": ["从者币"], "servantNameField": "nameCN",
     })
-    monkeypatch.setattr(cv, "_get_template", lambda _: np.zeros((1, 1)))
+    monkeypatch.setattr(runtime, "_get_template", lambda _: np.zeros((1, 1)))
     monkeypatch.setattr(_template_matching, "_match_template_region_multiscale", lambda *args: {
         "found": True, "x": 0.54, "y": 0.58, "score": 0.90,
     })
     monkeypatch.setattr(_bond_reading, "_read_bond_level_after", lambda *args: {
         "found": True, "value": 9, "score": 0.96,
     })
-    monkeypatch.setattr(cv, "_ocr_region", lambda *args: {"fragments": []})
+    monkeypatch.setattr(runtime, "_ocr_region", lambda *args: {"fragments": []})
     result = cv._read_bond_level_up(np.zeros((1, 1, 3), dtype=np.uint8))
     fixture = Path(__file__).with_name("test_data") / "cn_bond_level_9_before_coins.json"
     assert result == json.loads(fixture.read_text(encoding="utf-8"))
@@ -185,14 +185,14 @@ def test_bond10_reader_preserves_level_and_uses_correct_coin_identity(
     monkeypatch.setattr(_bond_reading, "_bond_level_read_config", lambda: {
         "servantCoinKeywords": ["从者币"], "servantNameField": "nameCN",
     })
-    monkeypatch.setattr(cv, "_get_template", lambda _: np.zeros((1, 1)))
+    monkeypatch.setattr(runtime, "_get_template", lambda _: np.zeros((1, 1)))
     monkeypatch.setattr(_template_matching, "_match_template_region_multiscale", lambda *args: {
         "found": True, "x": 0.54, "y": 0.58, "score": 0.90,
     })
     monkeypatch.setattr(_bond_reading, "_read_bond_level_after", lambda *args: {
         "found": True, "value": 10, "score": 0.96,
     })
-    monkeypatch.setattr(cv, "_ocr_region", lambda *args: {"fragments": [
+    monkeypatch.setattr(runtime, "_ocr_region", lambda *args: {"fragments": [
         {
             "text": "从者币（水妃摩根）×40获得",
             "region": {"x": 0.55, "y": 0.70, "w": 0.30, "h": 0.05},
@@ -227,14 +227,14 @@ def test_bond10_hands_on_a_name_that_two_servants_share(monkeypatch, servant_cat
     monkeypatch.setattr(_bond_reading, "_bond_level_read_config", lambda: {
         "servantCoinKeywords": ["从者币"], "servantNameField": "nameCN",
     })
-    monkeypatch.setattr(cv, "_get_template", lambda _: np.zeros((1, 1)))
+    monkeypatch.setattr(runtime, "_get_template", lambda _: np.zeros((1, 1)))
     monkeypatch.setattr(_template_matching, "_match_template_region_multiscale", lambda *args: {
         "found": True, "x": 0.54, "y": 0.58, "score": 0.90,
     })
     monkeypatch.setattr(_bond_reading, "_read_bond_level_after", lambda *args: {
         "found": True, "value": 10, "score": 0.96,
     })
-    monkeypatch.setattr(cv, "_ocr_region", lambda *args: {"fragments": [{
+    monkeypatch.setattr(runtime, "_ocr_region", lambda *args: {"fragments": [{
         "text": "从者币（莫德雷德）×40获得36(+6,152)",
         "region": {"x": 0.55, "y": 0.70, "w": 0.30, "h": 0.05},
         "ocrConfidence": 0.97,

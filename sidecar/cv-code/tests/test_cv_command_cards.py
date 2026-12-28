@@ -1,5 +1,6 @@
 """CV regression tests: command cards; exercised through the public facade."""
 
+from mash_cv import runtime
 from mash_cv import battle_cards as _battle_cards
 from mash_cv import servant_faces as _servant_faces
 import json
@@ -107,7 +108,7 @@ def test_command_cards_fail_when_required_status_templates_are_unavailable():
     mash_cv._ensure_icon_color_sigs()
     for key in cv_module.COMMAND_CARD_STUN_TEMPLATE_KEYS:
         mash_cv.templates.pop(key, None)
-    cv_module.template_dirs.clear()
+    runtime.template_dirs.clear()
     with pytest.raises(TemplateLoadError, match="shared/battle"):
         mash_cv._find_command_cards(
             _make_bgr_image(2560, 1440), list(mash_cv.DEFAULT_COMMAND_CARD_SLOTS), [], None

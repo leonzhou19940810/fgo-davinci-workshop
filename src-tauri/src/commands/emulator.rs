@@ -142,8 +142,8 @@ fn options(
 }
 
 #[tauri::command]
-pub(crate) fn supports_emulator_selection() -> bool {
-    platform::supports_emulator_selection()
+pub(crate) fn supports_emulator_selection() -> Result<bool, String> {
+    Ok(platform::supports_emulator_selection())
 }
 
 #[tauri::command]

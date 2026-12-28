@@ -1,7 +1,7 @@
 //! The chosen support no longer exists, for example after the daily reset. The
 //! game then refuses the start and offers only 退出, which leads to the terminal.
 use super::*;
-use crate::commands::automation::cn_nav::normalize_cjk_ocr_variants;
+use crate::screen::ocr_text::normalize_cjk_ocr_variants;
 use crate::screen::OcrFragment;
 
 /// The dialog is translucent, so the loading tip behind it is read as well. Its
@@ -86,18 +86,9 @@ impl Runner {
             );
             return;
         }
-        if let Some(app) = self.io.app() {
-            if let Err(error) =
-                crate::commands::automation::cn_battle_maintenance::request_reentry(
-                    app,
-                    &self.config,
-                    self.completed_mission_runs,
-                    &self.ap_recovery_usage,
-                )
-            {
-                self.fail_action("SupportSelect", "重新进入关卡", format!("{GONE}；{error}"));
-                return;
-            }
+        if let Err(error) = self.hand_over(crate::runner::maintenance::Handover::Reentry) {
+            self.fail_action("SupportSelect", "重新进入关卡", format!("{GONE}；{error}"));
+            return;
         }
         self.emit(
             "BattleMaintenance",

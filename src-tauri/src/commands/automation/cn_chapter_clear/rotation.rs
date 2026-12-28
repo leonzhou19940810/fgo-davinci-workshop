@@ -5,6 +5,7 @@ use crate::commands::automation::cn_bond_rotation::{
     game::{RotationCheck, RotationScope},
     RotationPhase, RotationRecord,
 };
+use crate::commands::projects::{follow_rotation, follow_seats};
 use crate::models::{BondRotationSettings, Project, ProjectSlot};
 use crate::runner::BondLevelUpObservation;
 use std::collections::BTreeSet;
@@ -57,6 +58,10 @@ pub(super) struct ChapterRotationState {
     rotation_advice: BTreeMap<String, String>,
     blocked: Option<Block>,
     pub(super) completion_note: Option<String>,
+    /// Swaps (before, after) the saved team may not hold yet. Until they are
+    /// settled, a saved team with or without them is not an edit by the player.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unfollowed: Vec<(Project, Project)>,
 }
 
 impl ChapterRotationState {
@@ -88,6 +93,7 @@ impl ChapterRotationState {
             rotation_advice: Default::default(),
             blocked: None,
             completion_note: None,
+            unfollowed: Vec::new(),
         })
     }
 
@@ -133,9 +139,49 @@ impl ChapterRotationState {
 
     fn same_base(&self, project: &Project) -> bool {
         self.runtime_project.id == project.id
-            && self.base_slots.len() == project.slots.len()
-            && self
-                .base_slots
+            && (0..=self.unfollowed.len())
+                .any(|settled| Self::same_seats(&self.base_after(settled), project))
+    }
+
+    /// The seats this workflow expects once the first swaps reached the team.
+    fn base_after(&self, settled: usize) -> Vec<ProjectSlot> {
+        let mut base = self.runtime_project.clone();
+        base.slots.clone_from(&self.base_slots);
+        for (before, after) in &self.unfollowed[..settled] {
+            follow_seats(&mut base, before, after);
+        }
+        base.slots
+    }
+
+    /// The saved team was given every swap it accepts.
+    pub(super) fn followed(&mut self) {
+        self.base_slots = self.base_after(self.unfollowed.len());
+        self.unfollowed.clear();
+    }
+
+    fn follow(&mut self, app: &crate::ProfileApp) -> Result<(), String> {
+        for (before, after) in &self.unfollowed {
+            follow_rotation(app, before, after)?;
+        }
+        self.followed();
+        Ok(())
+    }
+
+    /// Whether anything was waiting and has reached the saved team now.
+    pub(super) fn settle(&mut self, app: &crate::ProfileApp) -> bool {
+        if self.unfollowed.is_empty() {
+            return false;
+        }
+        self.follow(app)
+            .inspect_err(|error| {
+                eprintln!("[rotation] 推图换人结果未写回保存的编队，稍后再试：{error}");
+            })
+            .is_ok()
+    }
+
+    fn same_seats(base: &[ProjectSlot], project: &Project) -> bool {
+        base.len() == project.slots.len()
+            && base
                 .iter()
                 .zip(&project.slots)
                 .all(|(base, saved)| {
@@ -417,7 +463,8 @@ impl ChapterRotationState {
             }
             self.due_slots.remove(id);
             self.rotations = self.rotations.saturating_add(count);
-            self.runtime_project = project;
+            let before = std::mem::replace(&mut self.runtime_project, project);
+            self.unfollowed.push((before, self.runtime_project.clone()));
             self.record = None;
         }
         self.return_from_team = false;
@@ -436,6 +483,9 @@ impl Saved {
             ChapterClearMode::Free | ChapterClearMode::FreeQueue
         ) {
             return Ok(());
+        }
+        if let Some(state) = &mut self.bond_rotation {
+            state.settle(app);
         }
         let project = read_projects(app)?
             .into_iter()
@@ -629,7 +679,29 @@ impl ChapterRotationOwner {
         project: Project,
         count: u32,
     ) -> Result<(), String> {
-        self.update(app, |s| s.commit(project, count))
+        self.update(app, |s| s.commit(project, count))?;
+        // The workflow goes on with its own copy. What did not reach the saved
+        // team stays on record and is tried again when the workflow resumes.
+        if let Err(error) = self.follow(app) {
+            eprintln!("[rotation] 推图换人结果未写回保存的编队，稍后再试：{error}");
+        }
+        Ok(())
+    }
+
+    fn follow(&self, app: &crate::ProfileApp) -> Result<(), String> {
+        let unsettled = {
+            let store = app.state::<ChapterClearWorkflowStore>();
+            let state = store.0.lock_or_recover();
+            self.current(&state)?.bond_rotation.clone()
+        };
+        let Some(mut state) = unsettled.filter(|s| !s.unfollowed.is_empty()) else {
+            return Ok(());
+        };
+        state.follow(app)?;
+        self.update(app, |s| {
+            s.followed();
+            Ok(())
+        })
     }
 
     pub(crate) fn block(

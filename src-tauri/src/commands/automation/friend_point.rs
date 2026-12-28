@@ -159,8 +159,8 @@ pub(crate) fn stop_friend_point_summon_automation(
 #[tauri::command]
 pub(crate) fn get_friend_point_summon_automation_status(
     handle_state: crate::ProfileState<Mutex<FriendPointSummonRunnerHandle>>,
-) -> FriendPointSummonRunnerState {
+) -> Result<FriendPointSummonRunnerState, String> {
     let handle = handle_state.lock_or_recover();
     let state = handle.state.lock_or_recover().clone();
-    state
+    Ok(state)
 }

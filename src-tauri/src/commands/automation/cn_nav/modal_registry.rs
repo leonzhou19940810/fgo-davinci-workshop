@@ -11,7 +11,8 @@
 //!   re-scan in `cn_nav::probe_cn_modal_with_fragments`) ALWAYS vetoes safe
 //!   dismissal so no safe rule can ever tap through a dangerous prompt.
 
-use super::{canonical_alnum, fragments_in_rect, STORY_OPTIONAL_LEFT_BUTTON_AREA};
+use crate::screen::ocr_text::canonical_alnum;
+use super::{fragments_in_rect, STORY_OPTIONAL_LEFT_BUTTON_AREA};
 use crate::runner::STORY_INFO_MODAL_BUTTON_AREA;
 use crate::screen::{NormRect, OcrFragment, Point};
 

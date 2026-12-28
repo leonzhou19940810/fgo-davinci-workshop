@@ -15,6 +15,7 @@ pub(crate) use battle_maintenance::*;
 /// Root-based helpers deliberately do not acquire it, so a transaction can
 /// compose them without nested locking.
 pub(crate) struct ProjectStoreLock {
+    root: PathBuf,
     mutex: Mutex<()>,
     work: Arc<ProfileWork>,
     autofill: Mutex<HashMap<String, autofill::Pending>>,
@@ -26,8 +27,14 @@ struct ProjectStoreGuard<'a> {
 }
 
 impl ProjectStoreLock {
-    pub(crate) fn new(work: Arc<ProfileWork>) -> Self {
+    pub(crate) fn new(root: PathBuf, work: Arc<ProfileWork>) -> Self {
+        // Also here, for readers that take no lock. A failure is reported by the
+        // first locked access.
+        if let Err(error) = file_commit::recover(&root) {
+            eprintln!("[projects] {error}");
+        }
         Self {
+            root,
             mutex: Mutex::new(()),
             autofill: Mutex::new(HashMap::new()),
             work,
@@ -38,6 +45,8 @@ impl ProjectStoreLock {
     fn lock(&self) -> Result<ProjectStoreGuard<'_>, String> {
         let work = self.work.reserve_io()?;
         let lock = self.mutex.lock().map_err(|error| error.to_string())?;
+        // Nobody may read or build on a change that stopped halfway.
+        file_commit::recover(&self.root)?;
         Ok(ProjectStoreGuard {
             _lock: lock,
             _work: work,
@@ -52,7 +61,8 @@ mod store_lock_tests {
 
     #[test]
     fn returned_guard_protects_the_operation_and_releases_on_error() {
-        let store = ProjectStoreLock::new(Default::default());
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProjectStoreLock::new(dir.path().into(), Default::default());
         let operation = || -> Result<(), String> {
             let _guard = store.lock()?;
             assert!(matches!(
@@ -67,7 +77,8 @@ mod store_lock_tests {
 
     #[test]
     fn poisoned_store_returns_an_error_instead_of_panicking() {
-        let store = ProjectStoreLock::new(Default::default());
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProjectStoreLock::new(dir.path().into(), Default::default());
         let result = std::panic::catch_unwind(|| {
             let _guard = store.lock().unwrap();
             panic!("interrupted storage operation");
@@ -101,8 +112,8 @@ pub(crate) fn list_projects(app: crate::ProfileApp) -> Result<Vec<Project>, Stri
 }
 
 #[tauri::command]
-pub(crate) fn get_grand_class_definitions() -> Vec<GrandClassDefinition> {
-    grand_class_definitions()
+pub(crate) fn get_grand_class_definitions() -> Result<Vec<GrandClassDefinition>, String> {
+    Ok(grand_class_definitions())
 }
 
 #[tauri::command]
@@ -246,7 +257,7 @@ pub(crate) fn update_project(app: crate::ProfileApp, project: Project) -> Result
     let Some(index) = projects.iter().position(|item| item.id == project.id) else {
         return Err(format!("project not found: {}", project.id));
     };
-    projects[index] = update_preserving_slot_equipment(&projects[index], project);
+    projects[index] = merge_project_edit(&projects[index], project);
     let project = &mut projects[index];
     if project.support_servant_id.is_some()
         && project.support_grand_craft_essence_ids[1].is_some()
@@ -264,6 +275,13 @@ pub(crate) fn update_project(app: crate::ProfileApp, project: Project) -> Result
     Ok(projects[index].clone())
 }
 
+/// Seats change only through their own commands. The rest of a project may come
+/// from a copy read before a running task swapped somebody.
+fn merge_project_edit(previous: &Project, mut project: Project) -> Project {
+    project.slots.clone_from(&previous.slots);
+    update_preserving_slot_equipment(previous, project)
+}
+
 fn update_preserving_slot_equipment(previous: &Project, project: Project) -> Project {
     let mut next = normalize_project(project);
     for slot in &mut next.slots {
@@ -275,8 +293,7 @@ fn update_preserving_slot_equipment(previous: &Project, project: Project) -> Pro
                     && old.craft_essence_id == slot.craft_essence_id
             })
             .and_then(|old| old.owned_craft_essence_mlb);
-        // The per-slot command owns these fields. Whole-project writes can carry
-        // an older snapshot, for example when changing the order of the team.
+        // They belong to the servant and leave the seat together with it.
         if let Some(old) = previous_slot.filter(|old| {
             slot.kind == "servant" && old.kind == "servant"
                 && old.servant_id == slot.servant_id && slot.servant_id.is_some()
@@ -382,17 +399,6 @@ pub(crate) fn delete_project(app: crate::ProfileApp, id: String) -> Result<(), S
     Ok(())
 }
 
-#[tauri::command]
-pub(crate) fn save_battle_scenes(
-    app: crate::ProfileApp,
-    project_id: String,
-    scenes: Vec<BattleScene>,
-) -> Result<(), String> {
-    let _guard = app.state::<ProjectStoreLock>().inner().lock()?;
-    write_battle_scenes_to_root(&profile_data_dir(&app), &project_id, &scenes)
-}
-
-#[tauri::command]
 pub(crate) fn load_battle_scenes(
     app: crate::ProfileApp,
     project_id: String,
@@ -401,17 +407,6 @@ pub(crate) fn load_battle_scenes(
     load_battle_scenes_from_root(&profile_data_dir(&app), &project_id)
 }
 
-#[tauri::command]
-pub(crate) fn save_advanced_battle_scenes(
-    app: crate::ProfileApp,
-    project_id: String,
-    scenes: Vec<AdvancedBattleScene>,
-) -> Result<(), String> {
-    let _guard = app.state::<ProjectStoreLock>().inner().lock()?;
-    write_advanced_battle_scenes_to_root(&profile_data_dir(&app), &project_id, &scenes)
-}
-
-#[tauri::command]
 pub(crate) fn load_advanced_battle_scenes(
     app: crate::ProfileApp,
     project_id: String,
@@ -445,8 +440,12 @@ pub(crate) use startup::*;
 mod config_transfer;
 pub(crate) use config_transfer::*;
 
+mod file_commit;
+mod formation;
+pub(crate) use formation::*;
 mod formation_share;
 mod import_commit;
+mod member_relocation;
 mod owned_grand;
 mod snapshots;
 pub(crate) use owned_grand::*;
