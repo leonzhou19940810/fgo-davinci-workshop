@@ -4,7 +4,7 @@ import json
 import cv2
 import numpy as np
 import pytest
-from mash_cv.cn_free_quest import read_cn_free_quest
+from mash_cv.cn_free_quest import _progress, read_cn_free_quest
 from mash_cv.cn_quest_cost import _template
 
 DATA = Path(__file__).with_name("test_data") / "cn_free_quest"
@@ -43,6 +43,22 @@ def test_simulated_blue_progress_is_read_from_pixels_not_catalog(count,size):
         img[y:y+h,x:x+w][mask]=(220,175,65)
     result=read_cn_free_quest(cv2.resize(img,size,interpolation=cv2.INTER_AREA),TITLE,recognize("首次报酬"))
     assert (result["progress"],result["total"]) == (count,3)
+
+
+@pytest.mark.parametrize("size", [(1920,1080),(1280,720),(2560,1440)])
+@pytest.mark.parametrize("name", ["interlude-cn/cleared-map.jpg", "interlude/map.jpg", "interlude/other-map.jpg"])
+def test_blue_marks_on_a_real_beige_card_are_read(size, name):
+    """Played cards are beige. Reports of stopping after two of three phases."""
+    img=cv2.resize(cv2.imread(str(DATA.parent / "screenshots" / name)),(1920,1080),interpolation=cv2.INTER_AREA)
+    top={"interlude-cn/cleared-map.jpg":175,"interlude/map.jpg":458,"interlude/other-map.jpg":456}[name]
+    assert _progress(cv2.resize(cv2.resize(img,size,interpolation=cv2.INTER_AREA),(1920,1080),interpolation=cv2.INTER_AREA),top)==(3,3)
+    # The same card before its last phase: the third mark is still grey.
+    template=_template("infinity");h,w=template.shape[:2]
+    grey=cv2.cvtColor(template,cv2.COLOR_BGR2GRAY)
+    y,x=top+121,1447
+    paper=img[y+h//2,1560].astype(np.uint8)
+    img[y:y+h,x:x+w]=np.where((grey<200)[...,None],template,paper)
+    assert _progress(cv2.resize(cv2.resize(img,size,interpolation=cv2.INTER_AREA),(1920,1080),interpolation=cv2.INTER_AREA),top)==(2,3)
 
 
 def test_no_reward_text_never_implies_claimed_and_new_is_not_evidence():

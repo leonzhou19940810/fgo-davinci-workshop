@@ -6,6 +6,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -882,7 +883,6 @@ def test_confirmation_uses_live_head_after_probes_not_pinned_ocr(monkeypatch, ch
     assert cv._verify_confirmation(cmd) == {"ok": True, "frameId": 1}
     source._publish_frame(gold)
     calls = []
-    settled = Mock(return_value={"screen": "Unknown"})
 
     def detect(image, _):
         calls.append(True)
@@ -890,19 +890,16 @@ def test_confirmation_uses_live_head_after_probes_not_pinned_ocr(monkeypatch, ch
             monkeypatch.setattr(source, "is_decoder_alive", lambda: False)
         elif change == "churn" or len(calls) == 1:
             source._publish_frame(quartz if change == "quartz" else gold)
-            if change == "churn" and len(calls) == 3:
-                # The three publishing calls end before the veto-only check.
-                monkeypatch.setattr(cv, "_detect_screen", settled)
         return {"screen": "Battle" if change == "screen" else "Unknown"}
 
     monkeypatch.setattr(cv, "_detect_screen", detect)
     result = cv._verify_confirmation(cmd)
-    assert result["ok"] == (change == "same")
-    if change == "same":
+    # A frame that arrives during the check is read too. The same dialog on it
+    # is still the same dialog; quartz on it is not.
+    assert result["ok"] == (change in ("same", "churn"))
+    if result["ok"]:
         assert result["frameId"] == 3
-    assert len(calls) == {"churn": 3, "same": 2}.get(change, 1)
-    if change == "churn":
-        settled.assert_called_once()
+    assert len(calls) == 1
     assert cv._read_region_luma(cv._load_frame({})[0], region)["meanLuma"] == value
     if change == "dead":
         assert not cv._verify_confirmation(dict(cmd, afterFrameId=2))["ok"]
@@ -978,16 +975,55 @@ def test_real_cn_confirmation_conflicts_never_allow_retry(monkeypatch, width):
         }, (width, before, after)
 
 
+@pytest.mark.parametrize("fps", [30, 60])
+@pytest.mark.parametrize("name", ["gold", "bronze"])
+def test_apple_dialog_is_confirmed_while_the_map_behind_it_keeps_moving(monkeypatch, name, fps):
+    """The marker on a chapter map never rests, so frames never stop coming."""
+    read = _cn_confirmation_reader(monkeypatch, 1920)
+    dialog = read(name)
+    source = ScrcpyStream("unused", serial="offline")
+    monkeypatch.setattr(cv, "stream", source)
+    monkeypatch.setattr(source, "is_decoder_alive", lambda: True)
+    frames = []
+    for shade in (0, 60, 120):
+        frame = dialog.copy()
+        frame[:40] = shade
+        frames.append(frame)
+    detected = cv._detect_screen(dialog)
+    regions = ([dict(x=.39, y=.278, w=.22, h=.05), dict(x=.493, y=.278, w=.112, h=.05)]
+               if name == "gold" else
+               [dict(x=.26, y=.17, w=.065, h=.12), dict(x=.386, y=.495, w=.23, h=.04)])
+    cmd = dict(afterFrameId=1, screen=detected["screen"],
+               apSliderTemplate=detected.get("apSliderTemplate"), regions=regions,
+               baseline=[cv._read_region_luma(dialog, r)["meanLuma"] for r in regions])
+    source._publish_frame(frames[0])
+    source._publish_frame(frames[1])
+    stop = threading.Event()
+
+    def play():
+        shown = 0
+        while not stop.wait(1 / fps):
+            source._publish_frame(frames[shown % 3])
+            shown += 1
+
+    with ThreadPoolExecutor(max_workers=1) as player:
+        playing = player.submit(play)
+        try:
+            results = [cv._verify_confirmation(cmd) for _ in range(5)]
+        finally:
+            stop.set()
+        playing.result(timeout=2)
+    assert all(result["ok"] for result in results), results
+    assert source.live_frame_id() > 3
+
+
 @pytest.mark.parametrize("width", [1920, 1280])
-@pytest.mark.parametrize("before,after,keep_publishing,reason", [
-    ("gold", "saint_quartz", False, "item_mismatch"),
-    ("silver", "bronze", False, "item_mismatch"),
-    ("silver", "battle", False, "screen_changed"),
-    ("silver", "silver", True, "churn_unverified"),
-    ("silver", "silver", False, "frame_unstable"),
+@pytest.mark.parametrize("before,after,reason", [
+    ("gold", "saint_quartz", "item_mismatch"),
+    ("silver", "bronze", "item_mismatch"),
+    ("silver", "battle", "screen_changed"),
 ])
-def test_cn_confirmation_switch_during_third_detection(
-        monkeypatch, width, before, after, keep_publishing, reason):
+def test_cn_confirmation_switch_during_detection(monkeypatch, width, before, after, reason):
     read = _cn_confirmation_reader(monkeypatch, width)
     original, latest = read(before), read(after)
     source = ScrcpyStream("unused", serial="offline")
@@ -1006,9 +1042,8 @@ def test_cn_confirmation_switch_during_third_detection(
 
     def detect_while_publishing(image, names):
         heads.append(source.live_frame_id())
-        if len(heads) <= 3 or keep_publishing:
-            frame = original if len(heads) < 3 else latest
-            publisher.submit(source._publish_frame, frame).result(timeout=2)
+        if len(heads) == 1:
+            publisher.submit(source._publish_frame, latest).result(timeout=2)
         return detect(image, names)
 
     monkeypatch.setattr(cv, "_detect_screen", detect_while_publishing)
@@ -1016,8 +1051,7 @@ def test_cn_confirmation_switch_during_third_detection(
         result = cv._verify_confirmation(cmd)
     assert result == {"ok": False, "error": "stale confirmation", "reason": reason}
     # Gold -> quartz is rejected by the fixed-name luma probe before detection.
-    assert heads == ([2, 3, 4] if before == "gold" else [2, 3, 4, 5])
-    assert source.live_frame_id() == (6 if keep_publishing else 5)
+    assert heads == ([2] if before == "gold" else [2, 3])
 
 
 @pytest.mark.parametrize("fault,reason", [
@@ -1054,7 +1088,7 @@ def test_confirmation_post_loop_fault_never_allows_retry(monkeypatch, fault, rea
 
     monkeypatch.setattr(cv, "_detect_screen", detect)
     cmd = dict(afterFrameId=1, screen="APRecovery",
-               regions=[dict(x=0, y=0, w=1, h=1)], baseline=[110])
+               regions=[dict(x=0, y=0, w=1, h=1)], baseline=[109.5])
     assert cv._verify_confirmation(cmd) == {
         "ok": False, "error": "stale confirmation", "reason": reason,
     }
@@ -1074,7 +1108,13 @@ def test_confirmation_only_retries_same_dialog_instability(monkeypatch, change, 
     source._publish_frame(image)
     source._publish_frame(image)
     calls = []
-    settled = Mock(return_value={"screen": "APRecovery", "apSliderTemplate": "silver"})
+
+    def settle(frame, names):
+        # Even the last look has company when the page behind keeps moving.
+        source._publish_frame(image)
+        return {"screen": "APRecovery", "apSliderTemplate": "silver"}
+
+    settled = Mock(side_effect=settle)
 
     def detect(frame, names):
         calls.append(True)
@@ -1094,7 +1134,7 @@ def test_confirmation_only_retries_same_dialog_instability(monkeypatch, change, 
         cmd["baseline"] = [float("nan")]
     elif change == "missing":
         del cmd["afterFrameId"]
-    elif change != "churn":
+    else:
         cmd["baseline"] = [110.251]
     assert cv._verify_confirmation(cmd) == {
         "ok": False, "error": "stale confirmation", "reason": reason,

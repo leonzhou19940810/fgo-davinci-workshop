@@ -1398,6 +1398,7 @@ mod story_mode_tests {
         inject_defeat: bool,
         inject_ap_recovery: bool,
         repeat_recovery: bool,
+        list_after_refill: bool,
         pre_tap_rows: Option<Vec<StoryQuestRow>>,
         post_tap_error: Option<String>,
         recovery_error: Option<crate::runner::StoryApRecoveryOutcome>,
@@ -1455,6 +1456,7 @@ mod story_mode_tests {
                 inject_defeat: false,
                 inject_ap_recovery: false,
                 repeat_recovery: false,
+                list_after_refill: false,
                 pre_tap_rows: None,
                 post_tap_error: None,
                 recovery_error: None,
@@ -1600,6 +1602,7 @@ mod story_mode_tests {
                     Ok(_) => {}
                 }
                 self.taps += 1;
+                route.begin_entry();
                 if let Some(reason) = self.post_tap_error.take() {
                     return Err(reason);
                 }
@@ -1646,6 +1649,26 @@ mod story_mode_tests {
                     }
                     other => panic!("unsafe APRecovery decision: {other:?}"),
                 }
+            }
+
+            if row_to_tap.is_none() && std::mem::take(&mut self.list_after_refill) {
+                let list = StoryPhaseObservation {
+                    screen: Screen::Unknown,
+                    defeat_prompt: false,
+                    start_confirm: None,
+                    story_skip: None,
+                    story_skip_yes: None,
+                    completion_tap: None,
+                    safe_modal_dismiss: None,
+                    reward_continue_only: None,
+                    list_visible: true,
+                };
+                // The list also shows for a moment while the quest opens.
+                for _ in 0..7 {
+                    assert!(matches!(route.next(&list), StoryPhaseAction::Wait(_)));
+                }
+                assert_eq!(route.next(&list), StoryPhaseAction::EnterAgain);
+                return Ok(PhaseSegmentOutcome::EnterAgain);
             }
 
             if row_to_tap.is_some() {
@@ -2471,6 +2494,7 @@ mod story_mode_tests {
         pages: std::collections::VecDeque<Vec<StoryQuestRow>>,
         phase_battles: std::collections::VecDeque<bool>,
         empty_after_first_phase: bool,
+        lose_card_after_phase: bool,
         after_phase_override: Option<Vec<StoryQuestRow>>,
         located_ids: Vec<u32>,
         battle_calls: u32,
@@ -2585,6 +2609,7 @@ mod story_mode_tests {
                 pages: Default::default(),
                 phase_battles: phase_battles.into(),
                 empty_after_first_phase: false,
+                lose_card_after_phase: false,
                 after_phase_override: None,
                 located_ids: Vec::new(),
                 battle_calls: 0,
@@ -2748,6 +2773,11 @@ mod story_mode_tests {
                             }
                         }
                     }
+                }
+            }
+            if self.lose_card_after_phase {
+                for rows in self.spot_rows.values_mut() {
+                    rows.clear();
                 }
             }
             if let Some(rows) = self.after_phase_override.take() {
@@ -4082,12 +4112,36 @@ mod story_mode_tests {
                 let mut sim = apple_sim(1, None);
                 sim.inject_ap_recovery = entry;
                 sim.recovery_error = Some(outcome.clone());
+                // Still the same dialog after a confirmation nobody saw land.
+                sim.repeat_recovery = entry;
                 drive_story_list(&mut sim).await.unwrap();
                 assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
                 assert_eq!(sim.saved.workflow.message, outcome.pause_reason().unwrap());
                 assert!(sim.saved.workflow.waiting_ap.is_none());
                 assert_eq!(sim.saved.ap_recovery_usage.gold, u32::from(outcome == UncertainOutcome));
                 assert_eq!(sim.saved.story_apple_count(sim.saved.story_phase_apple_key.unwrap()), u8::from(outcome == UncertainOutcome));
+            }
+        }
+    }
+
+    /// The quest list of a chapter has no name in the runner, so it cannot tell
+    /// that the apple dialog closed. The story looks for itself and goes on.
+    #[tokio::test]
+    async fn one_apple_carries_on_into_the_quest_or_from_the_list() {
+        use crate::runner::StoryApRecoveryOutcome::UncertainOutcome;
+        for back_on_list in [false, true] {
+            for seen_closed in [false, true] {
+                let mut sim = apple_sim(1, None);
+                sim.battles_per_phase = vec![false];
+                sim.inject_ap_recovery = true;
+                sim.list_after_refill = back_on_list;
+                sim.recovery_error = (!seen_closed).then_some(UncertainOutcome);
+                drive_story_list(&mut sim).await.unwrap();
+                let case = format!("list {back_on_list}, closed {seen_closed}");
+                assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed, "{case}");
+                assert_eq!((sim.apples, sim.quartz), (9, 50), "{case}");
+                assert_eq!(sim.saved.ap_recovery_usage.gold, 1, "{case}");
+                assert_eq!(sim.taps, 1 + u32::from(back_on_list), "{case}");
             }
         }
     }
@@ -5199,6 +5253,39 @@ mod story_mode_tests {
         assert_eq!(quest.quest_id, 94071004);
         assert_ne!(quest.status, super::super::ChapterClearQuestStatus::Completed);
         assert_ne!(quest.observed_remaining, Some(0));
+    }
+
+    /// One arrow missed on a long card once hid the whole card.
+    #[tokio::test]
+    async fn a_card_that_vanishes_before_its_last_phase_is_not_finished() {
+        let title = "第3节 追求永恒者";
+        let running = || make_row(title, Some(0), 3, 9, false, false);
+        let neighbour = || make_row("第4节 另一关", Some(0), 0, 1, false, true);
+        for after in [vec![], vec![neighbour()]] {
+            // Read again after going back in: play on to the real end.
+            let mut seen = StoryChapterSim::new(
+                [(94071004, vec![running()])].into(), vec![true; 6], Some(94071004),
+            );
+            seen.after_phase_override = Some(after.clone());
+            super::super::story_phase::drive_story_chapter(&mut seen).await.unwrap();
+            assert_eq!((seen.taps, seen.saved.workflow.stage), (6, ChapterClearStage::Completed));
+            // Never read again: stop and say so.
+            let mut list = StorySim::new(vec![running()], vec![false]);
+            list.after_phase_override = Some(after.clone());
+            drive_story_list(&mut list).await.unwrap();
+            let mut chapter = StoryChapterSim::new(
+                [(94071004, vec![running()])].into(), vec![true], Some(94071004),
+            );
+            chapter.after_phase_override = Some(after);
+            chapter.lose_card_after_phase = true;
+            super::super::story_phase::drive_story_chapter(&mut chapter).await.unwrap();
+            for saved in [&list.saved, &chapter.saved] {
+                assert_eq!(saved.workflow.stage, ChapterClearStage::Paused);
+                let quest = saved.workflow.quests.iter().find(|q| q.title == title).unwrap();
+                assert_ne!(quest.status, super::super::ChapterClearQuestStatus::Completed);
+                assert_ne!(quest.observed_remaining, Some(0));
+            }
+        }
     }
 
     #[tokio::test]

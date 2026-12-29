@@ -1040,7 +1040,6 @@ mod confirmation_tests {
             (GOLD, "item_mismatch"),    // Gold to Saint Quartz
             (GOLD, "detect_error"),
             (GOLD, "stream_error"),
-            (SILVER, "churn_unverified"),
             (GOLD, "decoder"),
             (GOLD, "legacy"),
             (GOLD, "unknown_reason"),

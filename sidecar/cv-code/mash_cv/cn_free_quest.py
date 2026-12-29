@@ -11,6 +11,11 @@ import numpy as np
 from .cn_quest_cost import _FIRST_ARROW_X, _template, _verify_ap
 
 
+# A played card is beige, not white. Its blue arrows with their white outline
+# then match the grey glyph at 0.79-0.82. Other shapes stay below 0.61.
+_GLYPH_THRESHOLD = .70
+
+
 def _glyph_state(image, name, x, y):
     """Return filled/unfilled only if the glyph itself was matched."""
     template = _template(name)
@@ -22,7 +27,7 @@ def _glyph_state(image, name, x, y):
     gray = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
     score = cv2.matchTemplate(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), gray, cv2.TM_CCOEFF_NORMED)
     _, confidence, _, (dx, dy) = cv2.minMaxLoc(score)
-    if confidence < .80:
+    if confidence < _GLYPH_THRESHOLD:
         return None
     sample = roi[dy:dy+h, dx:dx+w].astype(np.int16)
     mask = (gray > 65) & (gray < 170) & (np.ptp(template.astype(np.int16), axis=2) < 28)

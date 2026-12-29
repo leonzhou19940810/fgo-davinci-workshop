@@ -1,8 +1,8 @@
 """Read visible CN story / Main Interlude quest rows from the current quest list.
 
 Every row observation is grounded purely in live screen pixels and OCR:
-- Progress arrows (1..6) are read by matching arrow.png left-to-right and
-  classifying filled (blue) vs unfilled (gray) pixels.
+- Progress arrows are read by matching arrow.png left-to-right and classifying
+  filled (blue) vs unfilled (gray) pixels. Eight or more phases use smaller arrows.
 - Free Quests (infinity.png or Free/自由关卡 markers) are flagged so Story Mode
   never taps a Free Quest row by mistake.
 - Formation-restricted badges (编制需符合要求) are flagged so linear story runs
@@ -43,6 +43,12 @@ _ARROW_SCAN_Y1 = 980
 _ARROW_DETECT_THRESHOLD = 0.76
 _ARROW_STRIDE_PX = 39.3
 _INFINITY_THRESHOLD = 0.80
+# The strip holds seven arrows at the normal stride. From the eighth phase on the
+# game draws smaller, overlapping arrows that share the same width.
+_SQUEEZED_MIN_PHASES = 8
+_SQUEEZED_SCALE = 0.9
+_STRIP_START_X = 1354
+_STRIP_END_X = 1641
 _ROW_MIN_TOP = 110
 _ROW_MAX_TOP = 815
 
@@ -67,10 +73,15 @@ def _arrow_state(image: np.ndarray, x: int, y: int) -> tuple[bool, bool | None]:
     _, confidence, _, (dx, dy) = cv2.minMaxLoc(score)
     if confidence < _ARROW_DETECT_THRESHOLD:
         return False, None
-    sample = roi[dy : dy + h, dx : dx + w].astype(np.int16)
+    return True, _arrow_filled(roi[dy : dy + h, dx : dx + w], template)
+
+
+def _arrow_filled(glyph: np.ndarray, template: np.ndarray) -> bool | None:
+    gray = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
+    sample = glyph.astype(np.int16)
     mask = (gray > 65) & (gray < 170) & (np.ptp(template.astype(np.int16), axis=2) < 28)
     if mask.sum() < 40:
-        return True, None
+        return None
     colors = sample[mask]
     is_blue = (colors[:, 0] - colors[:, 2] > 32) & (colors[:, 1] - colors[:, 2] > 20)
     blue = float(np.mean(is_blue))
@@ -81,10 +92,82 @@ def _arrow_state(image: np.ndarray, x: int, y: int) -> tuple[bool, bool | None]:
         np.mean((~is_blue) & (np.ptp(colors, axis=1) < 60) & (colors.mean(axis=1) < 200))
     )
     if blue > 0.72:
-        return True, True
+        return True
     if muted_unfilled > 0.72:
-        return True, False
-    return True, None
+        return False
+    return None
+
+
+@lru_cache(maxsize=1)
+def _squeezed_arrow() -> np.ndarray:
+    return cv2.resize(
+        _template("arrow"), None, fx=_SQUEEZED_SCALE, fy=_SQUEEZED_SCALE,
+        interpolation=cv2.INTER_AREA,
+    )
+
+
+def _arrow_peaks(image: np.ndarray, template: np.ndarray, x0: int, x1: int, y0: int, y1: int):
+    """Return (x, y) of separate arrow matches inside the box, best match first."""
+    roi = cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    gray = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
+    if roi.shape[0] < gray.shape[0] or roi.shape[1] < gray.shape[1]:
+        return []
+    res = cv2.matchTemplate(roi, gray, cv2.TM_CCOEFF_NORMED)
+    ys, xs = np.where(res >= _ARROW_DETECT_THRESHOLD)
+    kept: list[tuple[int, int]] = []
+    for _, x, y in sorted(zip(res[ys, xs], xs + x0, ys + y0), reverse=True):
+        if all(abs(int(x) - kx) > 18 or abs(int(y) - ky) > 18 for kx, ky in kept):
+            kept.append((int(x), int(y)))
+    return kept
+
+
+def _squeezed_strips(image: np.ndarray) -> list[tuple[int, int, int | None, int | None]]:
+    """Read cards with eight or more phases as (base_x, arrow_y, progress, total).
+
+    Only an evenly spaced strip that fills the whole width is counted, so one
+    missed arrow can never turn a running quest into a shorter, cleared one. The
+    card itself is still reported: a card that vanishes looks like a finished one.
+    """
+    template = _squeezed_arrow()
+    height = template.shape[0]
+    clusters: list[list[tuple[int, int]]] = []
+    for x, y in sorted(
+        _arrow_peaks(image, template, _ARROW_SCAN_X0, 1660, _ARROW_SCAN_Y0, _ARROW_SCAN_Y1),
+        key=lambda pt: pt[1],
+    ):
+        if clusters and abs(y - clusters[-1][0][1]) <= 10:
+            clusters[-1].append((x, y))
+        else:
+            clusters.append([(x, y)])
+
+    strips = []
+    for cluster in clusters:
+        cluster.sort()
+        if len(cluster) < 3:
+            continue
+        gaps = np.diff([x for x, _ in cluster])
+        stride = float(gaps.mean())
+        whole = (
+            len(cluster) >= _SQUEEZED_MIN_PHASES
+            and np.abs(gaps - stride).max() <= 3
+            and abs(cluster[0][0] - _STRIP_START_X) <= 8
+            and abs(cluster[-1][0] + stride - _STRIP_END_X) <= 10
+        )
+        # Same card origin as the full-size arrow: both share the centre line.
+        centre = sum(y for _, y in cluster) / len(cluster) + height / 2
+        arrow_y = round(centre - _template("arrow").shape[0] / 2)
+        if not _ROW_MIN_TOP <= arrow_y - 120 <= _ROW_MAX_TOP:
+            continue
+        states = [
+            _arrow_filled(image[y : y + height, x : x + template.shape[1]], template)
+            for x, y in cluster
+        ]
+        ordered = whole and None not in states and states == sorted(states, reverse=True)
+        strips.append((
+            cluster[0][0] if whole else _STRIP_START_X, arrow_y,
+            sum(states) if ordered else None, len(states) if ordered else None,
+        ))
+    return strips
 
 
 def _has_infinity(image: np.ndarray, last_arrow_x: int, arrow_y: int) -> bool:
@@ -107,25 +190,10 @@ def _has_infinity(image: np.ndarray, last_arrow_x: int, arrow_y: int) -> bool:
 
 def _discover_arrow_rows(image: np.ndarray) -> list[tuple[int, int]]:
     """Return sorted (base_x, arrow_y) anchors for each visible quest card."""
-    arrow = _template("arrow")
-    arrow_gray = cv2.cvtColor(arrow, cv2.COLOR_BGR2GRAY)
-    roi = cv2.cvtColor(
-        image[_ARROW_SCAN_Y0:_ARROW_SCAN_Y1, _ARROW_SCAN_X0:_ARROW_SCAN_X1],
-        cv2.COLOR_BGR2GRAY,
+    kept = _arrow_peaks(
+        image, _template("arrow"),
+        _ARROW_SCAN_X0, _ARROW_SCAN_X1, _ARROW_SCAN_Y0, _ARROW_SCAN_Y1,
     )
-    if roi.shape[0] < arrow_gray.shape[0] or roi.shape[1] < arrow_gray.shape[1]:
-        return []
-    res = cv2.matchTemplate(roi, arrow_gray, cv2.TM_CCOEFF_NORMED)
-    ys, xs = np.where(res >= _ARROW_DETECT_THRESHOLD)
-    if len(xs) == 0:
-        return []
-    candidates = sorted(
-        zip(res[ys, xs], xs + _ARROW_SCAN_X0, ys + _ARROW_SCAN_Y0), reverse=True
-    )
-    kept: list[tuple[int, int]] = []
-    for _, x, y in candidates:
-        if all(abs(int(x) - kx) > 18 or abs(int(y) - ky) > 18 for kx, ky in kept):
-            kept.append((int(x), int(y)))
     kept.sort(key=lambda pt: pt[1])
 
     clusters: list[list[tuple[int, int]]] = []
@@ -164,6 +232,13 @@ def _read_progress_strip(
             following = round(base_x + (idx + 1) * _ARROW_STRIDE_PX)
             if _arrow_state(image, following, arrow_y)[0]:
                 return None, None, _has_infinity(image, last_x, arrow_y)
+            # Smaller arrows drift off the normal slots after a few phases. The
+            # ones already counted are then not the whole strip.
+            if _arrow_peaks(
+                image, _squeezed_arrow(),
+                last_x + 22, min(_REF_WIDTH, last_x + 110), max(0, arrow_y - 8), arrow_y + 74,
+            ):
+                return None, None, False
             break
         states.append(filled)
         last_x = x
@@ -344,7 +419,19 @@ def read_cn_story_list(
     text_recognizer: Callable[[list[np.ndarray]], tuple] | None = None,
 ) -> dict:
     img = cv2.resize(image, (_REF_WIDTH, _REF_HEIGHT), interpolation=cv2.INTER_AREA)
-    anchors = _discover_arrow_rows(img)
+    normal = _discover_arrow_rows(img)
+    # Normal arrows also resemble the small ones. A partial small strip counts
+    # only where no normal strip was found.
+    squeezed = {
+        (x, y): (progress, total)
+        for x, y, progress, total in _squeezed_strips(img)
+        if total is not None or all(abs(a[1] - y) > 18 for a in normal)
+    }
+    anchors = sorted(
+        [a for a in normal if all(abs(a[1] - y) > 18 for _, y in squeezed)]
+        + list(squeezed),
+        key=lambda pt: pt[1],
+    )
     rows: list[dict] = []
 
     row_only = False
@@ -384,7 +471,10 @@ def read_cn_story_list(
     header_kind = None
     for base_x, arrow_y in anchors:
         row_top = arrow_y - 120
-        progress, total, has_infinity = _read_progress_strip(img, base_x, arrow_y)
+        if (base_x, arrow_y) in squeezed:
+            (progress, total), has_infinity = squeezed[base_x, arrow_y], False
+        else:
+            progress, total, has_infinity = _read_progress_strip(img, base_x, arrow_y)
         raw_fragments = [
             f for f in all_fragments
             if row_top <= (f["region"]["y"] + f["region"]["h"] / 2) * _REF_HEIGHT

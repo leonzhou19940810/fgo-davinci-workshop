@@ -48,6 +48,7 @@ pnpm module test 05        # 只跑这个方框的测试
 | 主线暂停后不能继续 | 07 主线推图 | `src-tauri/src/commands/automation/cn_chapter_clear.rs` | chapter-clear-workflow.json 里的 message | `cargo test --manifest-path src-tauri/Cargo.toml unread_ap_confirmation_is_bound` |
 | 费用读不清，或读对了还停 | 07 主线推图 | `src-tauri/src/commands/automation/cn_chapter_clear/story_phase.rs` | 提示里「读到 X，上限 Y」 | `cargo test --manifest-path src-tauri/Cargo.toml a_price_in_passing_light_is_read_again` |
 | 体力不够时没等或没吃苹果 | 07 主线推图 | `src-tauri/src/commands/automation/cn_chapter_clear/runtime/story_port.rs` | chapter-clear-workflow.json 里的 apPolicy | `cargo test --manifest-path src-tauri/Cargo.toml natural_ap_pauses_on_recovery` |
+| 苹果点上了，不点决定 | 07 主线推图 | `sidecar/cv-code/mash_cv/cv.py` | 提示「确认弹窗画面在点击前发生变化」 | `(cd sidecar/cv-runtime && poetry run pytest ../cv-code/tests/test_stream.py)` |
 | 自由关首通不吃苹果，或 0 AP 活动结束后全被跳过 | 07 主线推图 | `src-tauri/src/commands/automation/cn_chapter_clear/workflow/refill.rs` | chapter-clear-workflow.json 里的 allowNaturalAp 和 allowAppleRecovery | `cargo test --manifest-path src-tauri/Cargo.toml free_apples` |
 | 满绊没停 | 08 满绊与续刷 | `src-tauri/src/runner/results/bond.rs` | 来源为 BattleResultBond 的日志 | `cargo test --manifest-path src-tauri/Cargo.toml a_full_bond_without_a_bound_quest` |
 | 满绊没换候补 | 08 满绊与续刷 | `src-tauri/src/commands/automation/cn_bond_rotation.rs` | battle-maintenance.json 里的 rotationRecord | `cargo test --manifest-path src-tauri/Cargo.toml only_current_cap_triggers_rotation` |

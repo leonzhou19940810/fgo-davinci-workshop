@@ -476,6 +476,9 @@ impl StoryPort for DevicePort {
         // Do not copy the one-shot confirmation into any later segment.
         let confirmed = route.confirmed_unread_ap.take();
         let mut route_state = route.clone();
+        if target.is_some() {
+            route_state.begin_entry();
+        }
         let app_for_loop = self.app.clone();
         let chapter = cancel.clone();
         let (outcome, updated_route, repriced) = with_cn_menu_linked(
@@ -579,6 +582,9 @@ impl StoryPort for DevicePort {
                                 route_state,
                                 repriced,
                             ));
+                        }
+                        StoryPhaseAction::EnterAgain => {
+                            return Ok((PhaseSegmentOutcome::EnterAgain, route_state, repriced));
                         }
                         StoryPhaseAction::HandOffBattle { direct_battle } => {
                             // Check the actual navigation lease before releasing it.

@@ -723,6 +723,17 @@ pub(super) fn find_matching_story_row<'a>(
     }
 }
 
+fn unseen_quest_message(title: &str) -> String {
+    format!("「{title}」还有阶段没打，但列表里没有读到这一关，请核对游戏画面后继续")
+}
+
+/// The quest still has phases after the one just played.
+fn phases_left_after(row: &StoryQuestRow) -> bool {
+    row.progress
+        .zip(row.total)
+        .is_some_and(|(progress, total)| progress + 1 < total)
+}
+
 pub(super) fn verify_story_progress_advanced(
     before: &StoryQuestRow,
     after: &StoryQuestListView,
@@ -745,8 +756,9 @@ pub(super) fn verify_story_progress_advanced(
             ));
         }
         StoryRowMatch::Absent => {
-            // Completed story quests typically vanish or are replaced by the next unlocked section.
-            return Ok(true);
+            // Completed story quests typically vanish or are replaced by the next unlocked
+            // section. A quest with more phases to go does not: its card was not read.
+            return Ok(!phases_left_after(before));
         }
     };
     if row.cleared == Some(true) {
@@ -818,10 +830,20 @@ pub(super) enum StoryPhaseAction {
     Tap { point: Point, message: &'static str },
     ApRecovery,
     RecoverApWithApples,
+    /// An apple was used and the game went back to the list. Tap the card again.
+    EnterAgain,
     HandOffBattle { direct_battle: bool },
     Wait(&'static str),
     Settled,
     Pause(String),
+}
+
+/// What the runner saw after confirming an apple. It knows no name for a chapter
+/// quest list, so a dialog that closed onto one stays unproven until seen here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoryRefill {
+    Closed,
+    Unproven,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -829,6 +851,7 @@ pub(super) struct StoryPhaseRoute {
     pub(super) confirmed_unread_ap: Option<UnreadApPause>,
     apple_phase: Option<super::StoryApplePhase>,
     apples_used: u8,
+    refill: Option<StoryRefill>,
     usage_before_run: crate::runner::BattleRunApRecoveryUsage,
     start_confirm_taps: u8,
     story_seen: bool,
@@ -855,6 +878,13 @@ impl StoryPhaseRoute {
         }
     }
 
+    /// The card is about to be tapped, so an earlier refill explains nothing after it.
+    pub(super) fn begin_entry(&mut self) {
+        self.refill = None;
+        self.list_settle_waits = 0;
+        self.unknown_waits = 0;
+    }
+
     pub(super) fn activity_seen(&self) -> bool {
         self.story_seen || self.battle_completed || self.completion_seen
     }
@@ -875,6 +905,7 @@ impl StoryPhaseRoute {
         decision: crate::runner::PrebattleSupportModalDecision,
     ) -> StoryPhaseAction {
         const MAX_SUPPORT_MODAL_TAPS: u32 = 4;
+        self.list_settle_waits = 0;
         self.start_confirm_taps = 0;
         let decision = decision.bounded(&mut self.support_modal_waits);
         if let crate::runner::PrebattleSupportModalDecision::Pause(reason) = decision {
@@ -927,6 +958,13 @@ impl StoryPhaseRoute {
             );
         }
         if obs.screen == Screen::APRecovery {
+            // The dialog is still open, so the last confirmation may not have
+            // landed. Confirming another apple here could spend two.
+            if self.refill == Some(StoryRefill::Unproven) {
+                return StoryPhaseAction::Pause(
+                    StoryApRecoveryOutcome::UncertainOutcome.pause_reason().unwrap_or_default().into(),
+                );
+            }
             if self.apple_phase.is_some()
                 && !self.battle_completed
                 && !self.completion_seen
@@ -1021,6 +1059,9 @@ impl StoryPhaseRoute {
             }
             self.list_settle_waits += 1;
             if self.list_settle_waits >= 8 {
+                if self.refill.is_some() {
+                    return StoryPhaseAction::EnterAgain;
+                }
                 return StoryPhaseAction::Pause(
                     "点选剧情关卡后未进入剧情或助战，请核对游戏画面与 AP 后重试".into(),
                 );
@@ -1047,6 +1088,10 @@ impl StoryPhaseRoute {
             }
         }
 
+        if self.refill.is_some() {
+            // Only a list that stays is one the game went back to.
+            self.list_settle_waits = 0;
+        }
         self.unknown_waits += 1;
         if self.unknown_waits >= 44 {
             return StoryPhaseAction::Pause(
@@ -1061,6 +1106,7 @@ impl StoryPhaseRoute {
 pub(super) enum PhaseSegmentOutcome {
     ApRecovery,
     RecoverApWithApples,
+    EnterAgain,
     HandOffBattle { direct_battle: bool },
     Settled(StoryQuestListView),
     UnreadableAp(UnreadApPause, String),
@@ -1391,6 +1437,18 @@ impl Saved {
         route: &mut StoryPhaseRoute,
         outcome: &BattleOutcome,
     ) -> bool {
+        // The runner only recognises pages it has a name for. A slow page or a
+        // chapter quest list has none, so look at the game before pausing.
+        if outcome.story_ap_recovery == Some(StoryApRecoveryOutcome::UncertainOutcome)
+            && outcome.ap_recovery_usage.apples() == 1
+            && !outcome.manually_stopped()
+        {
+            self.journal_story_apples(route, outcome);
+            route.refill = Some(StoryRefill::Unproven);
+            route.list_settle_waits = 0;
+            self.workflow.message = "已使用 1 个苹果，正在核对游戏画面".into();
+            return true;
+        }
         if !self.account_story_recovery(route, outcome) {
             return false;
         }
@@ -1408,15 +1466,13 @@ impl Saved {
             );
             return false;
         }
+        route.refill = Some(StoryRefill::Closed);
+        route.list_settle_waits = 0;
         self.workflow.message = "已使用 1 个苹果，继续推进当前剧情阶段".into();
         true
     }
 
-    pub(super) fn account_story_recovery(
-        &mut self,
-        route: &mut StoryPhaseRoute,
-        outcome: &BattleOutcome,
-    ) -> bool {
+    fn journal_story_apples(&mut self, route: &mut StoryPhaseRoute, outcome: &BattleOutcome) {
         // The live device also journals each confirmation. Reconcile from
         // the original run balance so a late callback never double-charges.
         let mut total = route.usage_before_run.clone();
@@ -1428,6 +1484,14 @@ impl Saved {
         if let Some(key) = route.apple_phase {
             route.apples_used = self.record_story_apples(key, route.apples_used);
         }
+    }
+
+    pub(super) fn account_story_recovery(
+        &mut self,
+        route: &mut StoryPhaseRoute,
+        outcome: &BattleOutcome,
+    ) -> bool {
+        self.journal_story_apples(route, outcome);
         if self.workflow.waits_for_ap() {
             if let Some(reason) = outcome.error_message.as_deref().or_else(|| {
                 outcome.story_ap_recovery.as_ref().and_then(StoryApRecoveryOutcome::pause_reason)
@@ -1512,6 +1576,8 @@ pub(super) async fn drive_story_list_with_confirmation(
     let mut relocated_cross_chapter = false;
     let mut prefetched_view: Option<StoryQuestListView> = None;
     let mut explored = Vec::<Point>::new();
+    // A quest with phases left whose card was not on the list after a phase.
+    let mut unseen: Option<String> = None;
 
     // Inspect the startup/resume screen through the unified safety classifier.
     // Generic Battle/Attack screens carry no quest-ID proof, so StoryList MUST
@@ -1762,6 +1828,10 @@ pub(super) async fn drive_story_list_with_confirmation(
                         Err(reason) => return Err(reason),
                     }
                 }
+                if let Some(title) = &unseen {
+                    pause(&mut saved, unseen_quest_message(title));
+                    return port.save(saved);
+                }
                 saved.workflow.stage = ChapterClearStage::Completed;
                 saved.workflow.current_quest_id = None;
                 saved.workflow.message = if push {
@@ -1830,6 +1900,9 @@ pub(super) async fn drive_story_list_with_confirmation(
                     return port.save(saved);
                 }
                 active_title = Some(row.title.clone());
+                if unseen.as_deref().is_some_and(|title| story_titles_fuzzy_same(title, &row.title)) {
+                    unseen = None;
+                }
                 let idx = upsert_story_quest_progress(
                     &mut saved,
                     &row,
@@ -1881,6 +1954,7 @@ pub(super) async fn drive_story_list_with_confirmation(
                             saved.observed_ap_recovery(route.apples_used >= crate::runner::STORY_APPLE_ATTEMPT_LIMIT);
                             return port.save(saved);
                         }
+                        PhaseSegmentOutcome::EnterAgain => pending_tap = Some(&row),
                         PhaseSegmentOutcome::RecoverApWithApples => {
                             let mut saved = port.read()?;
                             let Some(config) = saved.story_recovery_step(&mut route) else {
@@ -1978,7 +2052,12 @@ pub(super) async fn drive_story_list_with_confirmation(
                     None,
                 ) {
                     Ok(quest_completed) => {
-                        saved.retire_verified_story_phase(&route);
+                        // Keep the apple count until the card itself shows the progress.
+                        if quest_completed || find_matching_story_row(&after.rows, &row).is_some() {
+                            saved.retire_verified_story_phase(&route);
+                        } else {
+                            unseen = Some(row.title.clone());
+                        }
                         explored.clear();
                         relocations_since_progress = 0;
                         if quest_completed {
@@ -2429,6 +2508,7 @@ pub(super) async fn drive_story_chapter_with_confirmation(
                         saved.observed_ap_recovery(route.apples_used >= crate::runner::STORY_APPLE_ATTEMPT_LIMIT);
                         return port.save(saved);
                     }
+                    PhaseSegmentOutcome::EnterAgain => pending_tap = Some(&active_row),
                     PhaseSegmentOutcome::RecoverApWithApples => {
                         let mut saved = port.read()?;
                         let Some(config) = saved.story_recovery_step(&mut route) else {
@@ -2532,13 +2612,10 @@ pub(super) async fn drive_story_chapter_with_confirmation(
             saved.workflow.message = format!("正在核对「{target_title}」的阶段进度");
             port.save(saved)?;
 
-            // If a multi-phase quest returned to the chapter map (empty list) before its final phase,
-            // re-open the spot once to read the ground-truth remaining arrows instead of assuming completion.
-            if after.rows.is_empty()
-                && active_row
-                    .progress
-                    .zip(active_row.total)
-                    .is_some_and(|(p, t)| p + 1 < t)
+            // If a multi-phase quest returned to the chapter map or its card was not read before
+            // its final phase, re-open the spot once to read the remaining arrows.
+            if phases_left_after(&active_row)
+                && matches!(match_story_row(&after.rows, &active_row), StoryRowMatch::Absent)
             {
                 after = match port.locate_quest_list(quest_id, &all_titles, false).await? {
                     StoryChapterLocateOutcome::List(view) => view,
@@ -2554,8 +2631,8 @@ pub(super) async fn drive_story_chapter_with_confirmation(
             let mut saved = port.read()?;
             match verify_story_progress_advanced(&active_row, &after, policy, catalog_ap) {
                 Ok(quest_completed) => {
-                    saved.retire_verified_story_phase(&route);
                     if quest_completed {
+                        saved.retire_verified_story_phase(&route);
                         saved.workflow.quests[idx].status = ChapterClearQuestStatus::Completed;
                         saved.workflow.quests[idx].observed_remaining = Some(0);
                         saved.workflow.quests[idx].message = if quest_battles > 0 {
@@ -2573,12 +2650,17 @@ pub(super) async fn drive_story_chapter_with_confirmation(
                         })
                         .cloned();
                     let Some(next_row) = next_row else {
-                        saved.workflow.quests[idx].status = ChapterClearQuestStatus::Completed;
-                        saved.workflow.quests[idx].observed_remaining = Some(0);
-                        saved.workflow.quests[idx].message = "本节已完成".into();
-                        port.save(saved)?;
-                        break;
+                        pause(&mut saved, unseen_quest_message(&target_title));
+                        return port.save(saved);
                     };
+                    if next_row.cleared == Some(true)
+                        || active_row
+                            .progress
+                            .zip(next_row.progress)
+                            .is_some_and(|(before, now)| now > before)
+                    {
+                        saved.retire_verified_story_phase(&route);
+                    }
                     let updated_rem = next_row
                         .progress
                         .zip(next_row.total)

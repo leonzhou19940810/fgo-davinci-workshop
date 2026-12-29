@@ -243,6 +243,9 @@ def test_real_feedback_case_end_to_end(case: dict, real_cn_cv_env):
             assert all(r["ap"] == 0 for r in rows), rows
         for idx in exp.get("restrictedIndices", []):
             assert rows[idx].get("restricted") is True, rows[idx]
+        if "progress" in exp:
+            assert [[r["progress"], r["total"]] for r in rows] == exp["progress"], rows
+            assert not any(r["cleared"] for r in rows), rows
 
     elif kind == "cn_map_badges":
         badges = cn_story_quest.find_cn_map_spot_badges(img)

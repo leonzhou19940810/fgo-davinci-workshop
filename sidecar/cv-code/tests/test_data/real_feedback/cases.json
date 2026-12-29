@@ -425,6 +425,34 @@
         "total": 3,
         "freeQuestAp": 0
       }
+    },
+    {
+      "usesRealOcr": true,
+      "id": "cn_lb6_nine_phase_story_card_real",
+      "issue": "v0.41.1 反馈：2.6「威尔士（Ⅱ）」有 9 段，进度箭头被挤窄，整张主线卡片没被认出，提示未读清地点列表",
+      "image": "images/cn_lb6_nine_phase_story_card_real.jpg",
+      "kind": "cn_story_list_rows",
+      "sanitizedMasks": [
+        [
+          0.0,
+          0.6796,
+          0.4802,
+          1.0
+        ]
+      ],
+      "expected": {
+        "rowCount": 1,
+        "allZeroAp": true,
+        "restrictedIndices": [
+          0
+        ],
+        "progress": [
+          [
+            3,
+            9
+          ]
+        ]
+      }
     }
   ]
 }

@@ -177,6 +177,25 @@ def test_five_phase_and_six_phase_story_rows_and_main_quest_label(size):
     assert (second["progress"], second["total"]) == (0, 1)
 
 
+NINE_PHASES = Path(__file__).with_name("test_data") / "real_feedback" / "images" / "cn_lb6_nine_phase_story_card_real.jpg"
+
+
+@pytest.mark.parametrize("size", [(1920, 1080), (1280, 720), (2560, 1440)])
+def test_nine_squeezed_arrows_are_one_running_card(size):
+    view = read_cn_story_list(_load(NINE_PHASES, size), lambda *_: {"fragments": []})
+    assert [(r["progress"], r["total"], r["cleared"]) for r in view["rows"]] == [(3, 9, False)]
+
+
+@pytest.mark.parametrize("hidden", range(9))
+def test_a_hidden_squeezed_arrow_never_shortens_the_quest(hidden):
+    img = _load(NINE_PHASES)
+    x = round(1354 + hidden * 31.9)
+    img[290:362, x : x + 34] = (225, 225, 225)
+    rows = read_cn_story_list(img, lambda *_: {"fragments": []})["rows"]
+    # A card that vanished would be taken for a finished quest.
+    assert [(r["progress"], r["total"], r["cleared"]) for r in rows] == [(None, None, None)]
+
+
 def test_ambiguous_apo_without_confirmed_zero_digit_never_guesses_zero():
     img = _load(INTERLUDE_CN_DATA / "restricted-list.jpg")
     rec = _row_mock_recognizer(

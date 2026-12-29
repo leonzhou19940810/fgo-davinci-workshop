@@ -763,6 +763,10 @@ def _read_quest_items(cmd: dict) -> dict:
 _FIXED_COST_NAME = dict(x=0.493, y=0.278, w=0.112, h=0.05)
 
 
+# Reading the quoted regions takes about 2 ms, so even a 60 fps page leaves a gap.
+_MOVING_PAGE_LOOKS = 8
+
+
 def _verify_confirmation(cmd: dict) -> dict:
     # A pinned OCR image is not evidence that the decoder is still alive.
     # Never block publication while running template matching or luma probes.
@@ -800,6 +804,26 @@ def _verify_confirmation(cmd: dict) -> dict:
         return {"ok": True, "frameId": head}
     unstable = False
 
+    def unchanged_since(frame_id: int) -> Optional[int]:
+        """Follow the frames published during the identity check. The page
+        behind the dialog may keep moving (map markers do), so a new frame is
+        no conflict while every quoted region still reads the same. Returns the
+        checked head, or None when a full inspection has to decide."""
+        for _ in range(_MOVING_PAGE_LOOKS):
+            image, meta = source.get_latest_snapshot()
+            newer = meta.get("frameId") if isinstance(meta, dict) else None
+            if stream is not source or image is None or type(newer) is not int or newer < frame_id:
+                return None
+            for region, original in zip(regions, baseline):
+                reading = _read_region_luma(image, region)
+                if (not reading.get("ok") or not valid_luma(reading.get("meanLuma"))
+                        or abs(reading["meanLuma"] - original) > 0.25):
+                    return None
+            if source.live_frame_id() == newer:
+                return newer
+            frame_id = newer
+        return None
+
     def inspect_latest(*, allow_click: bool) -> Optional[dict]:
         nonlocal head, unstable
         image, meta = source.get_latest_snapshot()
@@ -830,9 +854,16 @@ def _verify_confirmation(cmd: dict) -> dict:
         head = source.live_frame_id()
         if stream is not source or type(head) is not int or head < frame_id:
             return veto("stream_error")
+        if not allow_click:
+            # Nothing is tapped here. The page and the item were just read, and
+            # the caller reads the whole dialog again before another attempt.
+            return veto("frame_unstable")
         if head > frame_id:
-            return None
-        if unstable or not allow_click:
+            settled = None if unstable else unchanged_since(frame_id)
+            if settled is None:
+                return None
+            head = settled
+        if unstable:
             return veto("frame_unstable")
         return {"ok": True, "frameId": head}
 
@@ -842,7 +873,7 @@ def _verify_confirmation(cmd: dict) -> dict:
             return result
     # The click is vetoed. Inspect one last publication only to decide
     # whether a retry is safe on a verified, unchanged foreground.
-    return inspect_latest(allow_click=False) or veto("churn_unverified")
+    return inspect_latest(allow_click=False)
 
 
 def _load_frame(cmd: dict) -> tuple[Optional[np.ndarray], Optional[str]]:
