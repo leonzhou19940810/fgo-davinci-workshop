@@ -758,6 +758,62 @@ mod tests {
         }
     }
 
+    /// Read by the real OCR from a player's screenshot of 29 December.
+    fn loss_allowed_notice() -> Vec<OcrFragment> {
+        vec![
+            fragment("该关卡即便在战斗中败北，", 0.332, 0.307, 0.999),
+            fragment("关卡剧情依然会推进。", 0.359, 0.358, 0.973),
+            fragment("※撤退是无法推进剧情的。", 0.335, 0.452, 0.999),
+            fragment("无论胜负都没有战利品。", 0.335, 0.504, 1.0),
+            fragment("取消", 0.309, 0.748, 1.0),
+            fragment("开始", 0.622, 0.749, 0.999),
+        ]
+    }
+
+    fn observe(rows: Vec<OcrFragment>) -> StoryPhaseObservation {
+        use serde_json::json;
+        let mut cv = SidecarClient::scripted(move |req| {
+            Ok(match req["cmd"].as_str().unwrap() {
+                "detect" => json!({"screen": "Unknown"}),
+                "ocr_region" => json!({ "fragments": rows }),
+                "find_element_by_name" if req["element"] == "start_button" => {
+                    json!({"found": true, "x": 0.656, "y": 0.779})
+                }
+                "find_element_by_name" => json!({"found": false}),
+                cmd => panic!("unexpected {cmd}"),
+            })
+        });
+        observe_story_frame(&mut cv, Path::new("frame.png"), false, false, Default::default())
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn a_notice_that_the_story_goes_on_after_a_loss_is_started_not_taken_for_one() {
+        let obs = observe(loss_allowed_notice());
+        assert!(!obs.defeat_prompt);
+        let StoryPhaseAction::Tap { point, .. } = StoryPhaseRoute::default().next(&obs) else {
+            panic!("the quest was not started")
+        };
+        assert!((point.x - 0.656).abs() < 1e-6 && (point.y - 0.779).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_loss_notice_never_covers_for_a_real_defeat_or_a_price() {
+        for extra in ["败北", "撤退", "是否续关", "使用3划令咒", "消耗圣晶石", "行动力回复", "消耗AP40"] {
+            let mut rows = loss_allowed_notice();
+            rows.push(fragment(extra, 0.40, 0.60, 0.95));
+            let action = StoryPhaseRoute::default().next(&observe(rows));
+            assert!(!matches!(action, StoryPhaseAction::Tap { .. }), "{extra}: {action:?}");
+        }
+        for missing in 0..4 {
+            let mut rows = loss_allowed_notice();
+            rows.remove(missing);
+            let action = StoryPhaseRoute::default().next(&observe(rows));
+            assert!(!matches!(action, StoryPhaseAction::Tap { .. }), "{missing}: {action:?}");
+        }
+    }
+
     #[test]
     fn support_only_badge_on_a_regular_quest_row_does_not_hide_the_list() {
         let rows = [

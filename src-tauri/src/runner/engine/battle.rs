@@ -460,6 +460,10 @@ impl Runner {
             }
         };
         let now = self.clock.now();
+        let Some(screen_scene) = self.battle.settle_wave_jump(screen_scene, now) else {
+            self.emit("Battle", "等待读取 Battle HUD…");
+            return Ok(());
+        };
         let requires_initial_scene = !self.advanced_mode
             && !self.scenes.is_empty()
             && !self.config.story_auto_battle()
@@ -957,6 +961,28 @@ mod skill_recovery_tests {
     }
 
     #[test]
+    fn a_jump_over_a_wave_waits_for_the_same_number_even_through_an_unreadable_hud() {
+        for advanced in [false, true] {
+            let (mut r, taps) = runner_with_hud(
+                false,
+                vec![HUD; 11],
+                [Some((3, 3)), None, None, Some((3, 3))].into(),
+            );
+            r.advanced_mode = advanced;
+            r.scenes = crate::commands::projects::load_test_editor_waves();
+            r.battle.last_screen_scene = Some(1);
+            r.battle.executed_scene_index = Some(0);
+            for _ in 0..3 {
+                r.handle_battle().unwrap();
+                assert!(taps.lock_or_recover().is_empty(), "advanced: {advanced}");
+                assert_eq!(r.battle.current_scene_index, 0);
+            }
+            r.handle_battle().unwrap();
+            assert_eq!(r.battle.current_scene_index, 2, "advanced: {advanced}");
+        }
+    }
+
+    #[test]
     fn story_command_in_later_wave_requires_hud_and_preserves_the_scripted_turns() {
         let (mut r, taps) =
             runner_with_hud(false, vec![], [None, Some((3, 3)), Some((3, 3))].into());
@@ -1057,6 +1083,8 @@ mod skill_recovery_tests {
         r.recover_stuck_attack_selection().unwrap();
         assert_eq!(*r.state.lock_or_recover(), RunnerState::Running);
         assert!(r.battle.awaiting_attack_resolution());
+        // The retry was seen to leave the cards, so a stray frame starts anew.
+        assert_eq!(r.battle.submitted_cards_stuck_since(), None);
         let taps = taps.lock_or_recover();
         assert_eq!(taps.len(), 8);
         assert!(near(taps[3], ATTACK_SCREEN_RETURN));

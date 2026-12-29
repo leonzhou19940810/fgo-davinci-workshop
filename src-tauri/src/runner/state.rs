@@ -31,6 +31,9 @@ pub(crate) struct BattleState {
     /// Submission/last skip time while waiting for attack animations. Cleared
     /// as soon as Battle becomes actionable or another page is recognized.
     attack_animation_skip_at: Option<Instant>,
+    /// Since when the card screen has been there without a break after the cards
+    /// were submitted. Any other page proves that the attack started.
+    cards_stuck_since: Option<Instant>,
     /// Shared by loading, direct support entry and the opening banner.
     pub(crate) raid_intro_skip_at: Option<Instant>,
     /// This battle may proceed although TeamConfirm was bypassed.
@@ -51,6 +54,8 @@ pub(crate) struct BattleState {
     /// execution when the strip reappears.
     pub(crate) last_screen_scene: Option<u32>,
     initial_hud_wait_started_at: Option<Instant>,
+    /// A wave reading that skips one, and since when it waits for a second one.
+    jumped_to: Option<((u32, u32), Instant)>,
     /// `current_scene_index` value we last executed skills for. We
     /// re-run the configured skills exactly once per index value, so
     /// transient failed reads (`scene_m == None`) never cause duplicate
@@ -119,6 +124,7 @@ impl BattleState {
             actionable_turn: None,
             flow: BattleFlowState::PreBattle,
             attack_animation_skip_at: None,
+            cards_stuck_since: None,
             raid_intro_skip_at: None,
             team_check_waived: false,
             expect_direct_battle_after_support: false,
@@ -126,6 +132,7 @@ impl BattleState {
             current_turn_index: 0,
             last_screen_scene: None,
             initial_hud_wait_started_at: None,
+            jumped_to: None,
             executed_scene_index: None,
             executed_turn_key: None,
             fought: FoughtTurns::default(),
@@ -185,6 +192,7 @@ impl BattleState {
             }
             if let BattleFlowEvent::AttackCardsSubmitted { at } = event {
                 self.attack_animation_skip_at = Some(at);
+                self.cards_stuck_since = Some(at);
             } else if !matches!(self.flow, BattleFlowState::AwaitingAttackResolution { .. }) {
                 self.attack_animation_skip_at = None;
             }
@@ -277,9 +285,19 @@ impl BattleState {
         )
     }
 
-    pub(crate) fn attack_submission_started_at(&self) -> Option<Instant> {
+    /// A single frame of the next wave can look like the card screen long after
+    /// the attack. It starts a new count instead of using up the old one.
+    pub(crate) fn observe_submitted_cards(&mut self, screen: Screen, at: Instant) {
+        if screen == Screen::Attack {
+            self.cards_stuck_since.get_or_insert(at);
+        } else {
+            self.cards_stuck_since = None;
+        }
+    }
+
+    pub(crate) fn submitted_cards_stuck_since(&self) -> Option<Instant> {
         match self.flow {
-            BattleFlowState::AwaitingAttackResolution { started_at } => Some(started_at),
+            BattleFlowState::AwaitingAttackResolution { .. } => self.cards_stuck_since,
             _ => None,
         }
     }
@@ -296,6 +314,34 @@ impl BattleState {
             BattleFlowState::AwaitingPostAttackHud { started_at } => Some(started_at),
             _ => None,
         }
+    }
+
+    /// A jump over a whole wave decides which commands run, so one misread number
+    /// is not enough for it. `None` asks for another reading: until the jump is
+    /// settled, an unreadable HUD must not release the commands of the old wave.
+    pub(crate) fn settle_wave_jump(
+        &mut self,
+        scene: Option<(u32, u32)>,
+        now: Instant,
+    ) -> Option<Option<(u32, u32)>> {
+        let jumps = |(curr, _): (u32, u32)| {
+            self.last_screen_scene.is_some_and(|prev| curr > prev + 1)
+        };
+        let pending = self.jumped_to.take();
+        let candidate = match (scene, pending) {
+            (Some(read), _) if jumps(read) => read,
+            (None, Some((read, _))) => read,
+            _ => return Some(scene),
+        };
+        if pending.is_some_and(|(seen, _)| scene == Some(seen)) {
+            return Some(scene);
+        }
+        let since = pending.map_or(now, |(_, since)| since);
+        if now.saturating_duration_since(since) >= BATTLE_HUD_READ_TIMEOUT {
+            return Some(Some(candidate));
+        }
+        self.jumped_to = Some((candidate, since));
+        None
     }
 
     pub(crate) fn initial_hud_read_gate(
@@ -601,7 +647,7 @@ pub(crate) struct SceneTick {
     /// New value for `BattleState::last_screen_scene`. Preserves the
     /// prior `Some(prev)` across transient `None` reads.
     pub(crate) last_screen_scene: Option<u32>,
-    /// New value for `BattleState::current_scene_index`. Increments
+    /// New value for `BattleState::current_scene_index`. Advances
     /// only on an actual `Some(prev) → Some(curr != prev)` transition.
     pub(crate) current_scene_index: usize,
     /// True iff the configured skills for `current_scene_index` should
@@ -628,13 +674,16 @@ pub(crate) fn tick_scene_state(
     //    config block 0 for the actual scene 2 and only advance on the
     //    *next* observed transition.
     // 2. Subsequent transition (`prev → curr` with both Some and
-    //    different): increment the index by 1, mirroring the on-screen
-    //    advance.
+    //    different): move by as many waves as the screen did. A wave can
+    //    end before its HUD was read, and its commands must not be used on
+    //    the next one. A smaller number still counts as one step.
     // 3. Anything else (failed read, same `m` re-read, no read yet):
     //    leave the index alone.
     let next_index = match (last_screen_scene, scene_m) {
         (None, Some(curr)) => curr.saturating_sub(1) as usize,
-        (Some(prev), Some(curr)) if prev != curr => current_scene_index + 1,
+        (Some(prev), Some(curr)) if prev != curr => {
+            current_scene_index + curr.saturating_sub(prev).max(1) as usize
+        }
         _ => current_scene_index,
     };
     let next_last = if scene_m.is_some() {

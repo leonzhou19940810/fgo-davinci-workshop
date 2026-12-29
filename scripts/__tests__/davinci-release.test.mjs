@@ -57,7 +57,14 @@ test("public mirror tests run parallel verify gates, warm caches, and single-pas
   assert.match(build, /needs: \[preflight\]/);
   assert.match(build, /Swatinem\/rust-cache@v2[\s\S]*workspaces: src-tauri -> target[\s\S]*shared-key:/);
   assert.ok(build.includes("--config src-tauri/tauri.ci-build.conf.json"));
-  assert.match(build, /bundles: app\n/);
+  const platforms = [...build.matchAll(/'(\[\{.*\}\])'/g)].map(([, json]) =>
+    JSON.parse(json).map(({ platform, os, bundles }) => `${platform} ${os} ${bundles}`));
+  const windows = "windows-x86_64 windows-2022 nsis";
+  // With the Mac bundle built on a Mac, nothing waits for a hosted Mac or publishes twice.
+  assert.deepEqual(platforms, [[windows], ["darwin-aarch64 macos-15 app", windows]]);
+  assert.match(build, /inputs\.mac_built_locally\s+&& '\[\{"platform": "windows/);
+  assert.match(publish, /if: \$\{\{ !inputs\.mac_built_locally \}\}/);
+  assert.doesNotMatch(workflow.split("\njobs:")[0], /^  push:/m);
   assert.match(build, /ln -s \/Applications .*[\s\S]*hdiutil create .* -format UDZO .*DaVinci_\x24\{VERSION\}_aarch64\.dmg/);
   assert.doesNotMatch(build, /osascript|bundle_dmg\.sh/);
 

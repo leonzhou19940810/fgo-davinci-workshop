@@ -569,6 +569,7 @@ impl Runner {
             if screen != Screen::Battle {
                 self.battle.battle_not_actionable_polls = 0;
             }
+            self.battle.observe_submitted_cards(screen, self.clock.now());
             if !matches!(screen, Screen::Battle | Screen::Unknown) {
                 // Only Battle and Unknown can send skips. Other screens
                 // update or disarm the timer without issuing any input.
@@ -713,7 +714,7 @@ impl Runner {
                             .begin(self.completed_mission_runs.saturating_add(1), "resumed");
                         if self.battle.awaiting_attack_resolution() {
                             match attack_submission_wait_gate(
-                                self.battle.attack_submission_started_at(),
+                                self.battle.submitted_cards_stuck_since(),
                                 self.clock.now(),
                                 ATTACK_SUBMISSION_STUCK_TIMEOUT,
                             ) {
@@ -1648,6 +1649,58 @@ mod continue_tests {
         assert!(taps.0.lock_or_recover().is_empty());
         assert_eq!(*r.state.lock_or_recover(), RunnerState::Running);
         assert_eq!(r.ap_recovery_usage.gold, 0);
+    }
+
+    /// From a report of 29 December: 18 seconds after the cards were submitted, one
+    /// frame of the next wave looked like the card screen.
+    #[test]
+    fn a_stray_card_frame_after_the_attack_never_replays_the_old_cards() {
+        let project = crate::commands::projects::new_project("JP".into(), false, Default::default());
+        let config = RunConfig::from_project(&project);
+        let run = BattleRunHandle::new(uuid::Uuid::nil(), RunnerState::Starting, Some(1));
+        let mut r = Runner::cancel_on_detection(config, &run);
+        let taps = Taps::default();
+        r.touch = click_firewall::ClickFirewall::new(
+            Box::new(taps.clone()),
+            (1920, 1080),
+            Server::Jp,
+            &r.config,
+        );
+        r.transition_battle_flow(BattleFlowEvent::AttackScreenDetected);
+        r.transition_battle_flow(BattleFlowEvent::AttackCardsSubmitted { at: r.clock.now() });
+        r.last_attack_plan = Some(AttackRetryPlan {
+            picks: vec![],
+            cards: vec![],
+            party_ids: [None; 3],
+        });
+        let cancel = run.cancel.clone();
+        let mut reads = 0;
+        let cv = SidecarClient::scripted_stream(move |req| {
+            match req["cmd"].as_str().unwrap() {
+                "detect" => {
+                    reads += 1;
+                    if reads == 42 {
+                        cancel.store(true, Ordering::Release);
+                    }
+                    let screen = if matches!(reads, 1 | 2 | 40) { Attack } else { Screen::Unknown };
+                    Ok(json!({"screen":screen.to_string()}))
+                }
+                "ocr_region" => Ok(json!({"fragments":[]})),
+                "find_element" | "find_element_by_name" => Ok(json!({"found":false})),
+                "stop_stream" => Ok(json!({"ok":true})),
+                cmd => panic!("unexpected {cmd}"),
+            }
+        });
+        r.io = io::RunnerIo::Scripted(Box::new(cv));
+        r.run_loop(&mut SupportSearchTrace::default()).unwrap();
+        let (x, y) = ATTACK_SCREEN_RETURN.to_physical(1920, 1080);
+        let taps = taps.0.lock_or_recover();
+        assert!(!taps.is_empty(), "the animation was never skipped");
+        assert!(
+            taps.iter().all(|t| t.0.abs_diff(x) > 40 || t.1.abs_diff(y) > 40),
+            "went back from the card screen: {taps:?}"
+        );
+        assert!(r.battle.awaiting_attack_resolution());
     }
 
     #[test]

@@ -1193,3 +1193,23 @@ fn imaginary_support_skip_is_free_but_start_buttons_require_a_receipt() {
         ));
     }
 }
+
+#[test]
+fn a_battle_that_cannot_be_continued_is_not_an_offer_to_continue() {
+    let frag = |text: &str, x: f64, y: f64| crate::screen::OcrFragment {
+        text: text.into(),
+        region: crate::screen::NormRect { x, y, w: 0.08, h: 0.04 },
+        ocr_confidence: 0.95,
+    };
+    let hud = || frag("令咒", 0.79, 0.165);
+    for line in ["该关卡禁止续关", "本关卡无法续关", "不可续关"] {
+        let rows = [hud(), frag(line, 0.36, 0.80)];
+        assert!(!contains_explicit_revive_prompt(&rows), "{line}");
+        assert!(!contains_defeat_revive_prompt(&rows), "{line}");
+        for danger in ["是否续关", "撤退", "战斗败北", "使用圣晶石", "使用3划令咒"] {
+            let rows = [hud(), frag(line, 0.36, 0.80), frag(danger, 0.40, 0.50)];
+            assert!(contains_defeat_revive_prompt(&rows), "{line} {danger}");
+        }
+    }
+    assert!(contains_explicit_revive_prompt(&[hud(), frag("续关", 0.40, 0.50)]));
+}

@@ -1,19 +1,21 @@
 name: DaVinci Release (GitHub Releases + Signed Updater)
 
-# Prefer triggering via workflow_dispatch on `main`:
+# Trigger on `main`, so every release shares warm Rust/pnpm/Poetry caches:
 #   gh workflow run davinci-release.yml --ref main -f tag=vX.Y.Z
-# Running on `refs/heads/main` shares warm Rust/pnpm/Poetry caches across releases,
-# whereas tag-push runs are cache-isolated per tag by GitHub Actions.
+# Add `-f mac_built_locally=true` when the Mac bundle is built, signed and
+# published from a Mac. There is no tag trigger: publishing creates the tag, and
+# that started a second, useless run of the same version.
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
         description: Release tag (must match v<tauri.conf.json version>; leave empty to auto-use current version)
         type: string
         required: false
+      mac_built_locally:
+        description: Only test and build Windows; the Mac bundle and the release come from a Mac
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -134,17 +136,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-15
-            platform: darwin-aarch64
-            target: aarch64-apple-darwin
-            bundles: app
-            config: src-tauri/tauri.macos.conf.json
-          - os: windows-2022
-            platform: windows-x86_64
-            target: x86_64-pc-windows-msvc
-            bundles: nsis
-            config: src-tauri/tauri.windows.conf.json
+        include: >-
+          ${{ fromJSON(inputs.mac_built_locally
+          && '[{"platform": "windows-x86_64", "os": "windows-2022", "target": "x86_64-pc-windows-msvc", "bundles": "nsis", "config": "src-tauri/tauri.windows.conf.json"}]'
+          || '[{"platform": "darwin-aarch64", "os": "macos-15", "target": "aarch64-apple-darwin", "bundles": "app", "config": "src-tauri/tauri.macos.conf.json"}, {"platform": "windows-x86_64", "os": "windows-2022", "target": "x86_64-pc-windows-msvc", "bundles": "nsis", "config": "src-tauri/tauri.windows.conf.json"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -224,6 +219,7 @@ jobs:
 
   publish:
     needs: [preflight, test-rust, test-cv, test-frontend, build]
+    if: ${{ !inputs.mac_built_locally }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

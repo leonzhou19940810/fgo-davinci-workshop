@@ -17,7 +17,7 @@ CV 识别代码随 App 内置；只有 Python 解释器、原生依赖和 OCR �
 达·芬奇工房正式发版统一使用 [DaVinci Release](../.github/workflows/davinci-release.yml)（上游 `app-release.yml` 已移除）：
 
 1. 保持 `src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`versions.toml` 版本号同步，推送公开镜像分支 `main`。
-2. 优先在 `main` 分支通过 `gh workflow run davinci-release.yml --ref main -f tag=v<version>` 触发发版，使 Rust、pnpm 与 Poetry `.venv` 缓存能在 `refs/heads/main` 之间持续命中与刷新（直接打 `v*` tag 仍保留为回退入口，但 GitHub Actions 会对 tag 缓存互相隔离）。
+2. 优先在 `main` 分支通过 `gh workflow run davinci-release.yml --ref main -f tag=v<version>` 触发发版，使 Rust、pnpm 与 Poetry `.venv` 缓存能在 `refs/heads/main` 之间持续命中与刷新。推送 tag 不再触发，否则发布时创建的 tag 会让同一版本再跑一遍。Mac 包在本机构建、签名并发布时加 `-f mac_built_locally=true`，云端只跑测试和 Windows 包，不等 Mac 机器，也不发布。
 3. `preflight` 校验版本/公钥/防降级后，并行执行 `test-rust`、`test-cv`、`test-frontend` 与双端 `build`；全部绿灯后 `publish` 执行 minisign 验签、不可变 Release 发布与滚动更新 `app-latest/latest.json`。
 4. **发版节奏**：P0 阻断问题立刻热修发版；常规修复与体验优化按天合并发版。
 

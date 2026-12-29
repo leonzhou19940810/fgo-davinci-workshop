@@ -751,6 +751,8 @@ pub(crate) fn arbitrate_cn_modal_from_unified(
     screen: Option<Screen>,
     unified_fragments: &[OcrFragment],
 ) -> CnModalDecision {
+    let beside_notice = crate::runner::beside_loss_allowed_notice(unified_fragments);
+    let unified_fragments = beside_notice.as_deref().unwrap_or(unified_fragments);
     let body_rows = fragments_in_rect(unified_fragments, STORY_MODAL_BODY_AREA);
     let title_rows = fragments_in_rect(unified_fragments, STORY_INFO_MODAL_TITLE_AREA);
     let center_btn = fragments_in_rect(unified_fragments, STORY_INFO_MODAL_BUTTON_AREA);

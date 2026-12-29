@@ -246,6 +246,15 @@ fn is_command_spell_hud_label(fragment: &crate::screen::OcrFragment) -> bool {
         && (0.15..=0.22).contains(&y)
 }
 
+/// Some quests say on the battle page that they cannot be continued. Together with
+/// the HUD's own label that line used to look like an offer.
+fn offers_continue(text: &str) -> bool {
+    ["禁止", "无法", "不可", "不能"]
+        .iter()
+        .fold(text.to_owned(), |text, no| text.replace(&format!("{no}续关"), ""))
+        .contains("续关")
+}
+
 pub(crate) fn contains_explicit_revive_prompt(fragments: &[crate::screen::OcrFragment]) -> bool {
     let joined: String = fragments
         .iter()
@@ -274,7 +283,8 @@ pub(crate) fn contains_explicit_revive_prompt(fragments: &[crate::screen::OcrFra
         || joined.contains("消耗令咒")
         || (names_cost
             && (joined.contains("继续") || joined.contains("复活") || joined.contains("撤退")))
-        || ((names_cost || joined.contains("令咒")) && joined.contains("续关"));
+        || (names_cost && joined.contains("续关"))
+        || (joined.contains("令咒") && offers_continue(&joined));
     let has_continue_retreat = joined.contains("是否续关")
         || joined.contains("是否继续战斗")
         || ((joined.contains("继续战斗") || joined.contains("续关")) && joined.contains("撤退"))
@@ -301,6 +311,41 @@ pub(crate) fn contains_defeat_revive_prompt(fragments: &[crate::screen::OcrFragm
         return false;
     }
     has_defeat_word(&joined) || contains_explicit_revive_prompt(fragments)
+}
+
+/// Some story battles go on after a loss, and the game says so before they start.
+/// That notice names 败北 and 撤退, but nothing was lost and nothing is spent.
+const LOSS_ALLOWED_NOTICE: [&str; 4] = [
+    "该关卡即便在战斗中败北",
+    "关卡剧情依然会推进",
+    "撤退是无法推进剧情的",
+    "无论胜负都没有战利品",
+];
+
+/// The rows beside that notice, or `None` when it is not fully readable. Only its
+/// own complete lines are left out, so every other word keeps its veto.
+pub(crate) fn beside_loss_allowed_notice(
+    fragments: &[crate::screen::OcrFragment],
+) -> Option<Vec<crate::screen::OcrFragment>> {
+    let line_of = |f: &crate::screen::OcrFragment| {
+        let text: String = f.text.chars().filter(|c| c.is_alphanumeric()).collect();
+        LOSS_ALLOWED_NOTICE
+            .iter()
+            .position(|line| f.ocr_confidence >= 0.85 && *line == text)
+    };
+    let mut seen = [false; LOSS_ALLOWED_NOTICE.len()];
+    let rest = fragments
+        .iter()
+        .filter(|f| match line_of(f) {
+            Some(line) => {
+                seen[line] = true;
+                false
+            }
+            None => true,
+        })
+        .cloned()
+        .collect();
+    seen.iter().all(|line| *line).then_some(rest)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -50,7 +50,7 @@ fn battle_flow_runs_full_attack_cycle_through_explicit_states() {
         BattleFlowState::AwaitingAttackResolution { started_at }
     );
     assert!(battle.awaiting_attack_resolution());
-    assert_eq!(battle.attack_submission_started_at(), Some(started_at));
+    assert_eq!(battle.submitted_cards_stuck_since(), Some(started_at));
 
     let hud_wait_started_at = started_at + Duration::from_secs(1);
     let hud_wait = battle.transition(BattleFlowEvent::PostAttackHudWaitStarted {
@@ -168,7 +168,7 @@ fn attack_animation_skip_preserves_lingering_card_screen_recovery() {
     battle.transition(BattleFlowEvent::AttackScreenDetected);
     battle.transition(BattleFlowEvent::AttackCardsSubmitted { at });
     assert!(!battle.attack_animation_skip_due(Screen::Attack, false, at + Duration::from_secs(1)));
-    assert_eq!(battle.attack_submission_started_at(), Some(at));
+    assert_eq!(battle.submitted_cards_stuck_since(), Some(at));
     assert!(battle.attack_animation_skip_due(Screen::Battle, false, at + Duration::from_secs(2)));
     battle.transition(BattleFlowEvent::BattleActionable);
     assert!(!battle.attack_animation_skip_due(Screen::Unknown, false, at + Duration::from_secs(3)));
@@ -368,6 +368,68 @@ fn tick_scene_state_real_transition_advances_and_triggers_exec() {
             needs_exec: true,
         }
     );
+}
+
+#[test]
+fn a_wave_that_ended_unseen_does_not_lend_its_commands_to_the_next_one() {
+    let tick = tick_scene_state(Some(1), 0, Some(0), Some(3));
+    assert_eq!(
+        tick,
+        SceneTick {
+            last_screen_scene: Some(3),
+            current_scene_index: 2,
+            needs_exec: true,
+        }
+    );
+    // A smaller number is one step, as before.
+    let tick = tick_scene_state(Some(2), 1, Some(1), Some(1));
+    assert_eq!(tick.current_scene_index, 2);
+}
+
+#[test]
+fn a_jump_over_a_wave_is_dropped_when_the_next_reading_disagrees() {
+    let mut battle = BattleState::new();
+    let at = Instant::now();
+    let (one, two, three) = (Some((1, 3)), Some((2, 3)), Some((3, 3)));
+    assert_eq!(battle.settle_wave_jump(three, at), Some(three)); // Taken over in wave 3.
+    battle.last_screen_scene = Some(1);
+    assert_eq!(battle.settle_wave_jump(two, at), Some(two));
+    assert_eq!(battle.settle_wave_jump(None, at), Some(None));
+    assert_eq!(battle.settle_wave_jump(three, at), None);
+    assert_eq!(battle.settle_wave_jump(one, at), Some(one));
+    assert_eq!(battle.settle_wave_jump(three, at), None);
+    assert_eq!(battle.settle_wave_jump(three, at), Some(three));
+    // An unreadable HUD keeps the jump, but not for ever.
+    assert_eq!(battle.settle_wave_jump(three, at), None);
+    assert_eq!(battle.settle_wave_jump(None, at), None);
+    let late = at + BATTLE_HUD_READ_TIMEOUT;
+    assert_eq!(battle.settle_wave_jump(None, late), Some(three));
+    assert_eq!(battle.settle_wave_jump(None, late), Some(None));
+}
+
+#[test]
+fn only_an_unbroken_card_screen_counts_as_a_failed_submission() {
+    let at = Instant::now();
+    let after = |s: u64| at + Duration::from_secs(s);
+    let gate = |battle: &BattleState, now| {
+        attack_submission_wait_gate(
+            battle.submitted_cards_stuck_since(),
+            now,
+            ATTACK_SUBMISSION_STUCK_TIMEOUT,
+        )
+    };
+    let mut battle = BattleState::new();
+    battle.transition(BattleFlowEvent::AttackScreenDetected);
+    battle.transition(BattleFlowEvent::AttackCardsSubmitted { at });
+    battle.observe_submitted_cards(Screen::Attack, after(5));
+    assert_eq!(gate(&battle, after(5)), AttackSubmissionWaitGate::TimedOut);
+
+    battle.observe_submitted_cards(Screen::Battle, after(6));
+    battle.observe_submitted_cards(Screen::Attack, after(19));
+    assert_eq!(gate(&battle, after(19)), AttackSubmissionWaitGate::Waiting);
+    // Cards that really stay open are still recovered.
+    battle.observe_submitted_cards(Screen::Attack, after(24));
+    assert_eq!(gate(&battle, after(24)), AttackSubmissionWaitGate::TimedOut);
 }
 
 #[test]

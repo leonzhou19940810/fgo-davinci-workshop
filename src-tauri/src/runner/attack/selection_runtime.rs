@@ -531,7 +531,11 @@ impl Runner {
             if self.is_cancelled() {
                 return Ok(false);
             }
-            match self.detect_run_screen().recoverable()? {
+            let screen = self.detect_run_screen().recoverable()?;
+            if let Ok(screen) = screen {
+                self.battle.observe_submitted_cards(screen, self.clock.now());
+            }
+            match screen {
                 Ok(Screen::Attack) => consecutive_non_attack_polls = 0,
                 Ok(_) => {
                     consecutive_non_attack_polls += 1;

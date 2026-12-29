@@ -41,9 +41,9 @@ pub(crate) enum Pick {
 
 #[derive(Debug, Clone)]
 pub(crate) struct AttackRetryPlan {
-    picks: Vec<Pick>,
-    cards: Vec<CommandCardMatch>,
-    party_ids: [Option<u32>; 3],
+    pub(in crate::runner) picks: Vec<Pick>,
+    pub(in crate::runner) cards: Vec<CommandCardMatch>,
+    pub(in crate::runner) party_ids: [Option<u32>; 3],
 }
 
 /// Map ``"quick"|"arts"|"buster"`` to the suit code returned by the sidecar.

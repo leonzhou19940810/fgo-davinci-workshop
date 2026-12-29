@@ -377,6 +377,8 @@ pub(crate) fn story_auto_formation_apply_button(
 }
 
 pub(crate) fn has_cn_story_start_blocker(fragments: &[crate::screen::OcrFragment]) -> bool {
+    let beside_notice = beside_loss_allowed_notice(fragments);
+    let fragments = beside_notice.as_deref().unwrap_or(fragments);
     // Never discard weak matches for danger words, including split OCR boxes.
     let text: String = reading_order_joined(fragments, 0.0)
         .chars()
@@ -428,7 +430,8 @@ pub(crate) fn is_cn_story_start_confirm_body(fragments: &[crate::screen::OcrFrag
     if has_cn_story_start_blocker(fragments) {
         return false;
     }
-    joined.contains("该任务没有战斗")
+    beside_loss_allowed_notice(fragments).is_some()
+        || joined.contains("该任务没有战斗")
         || joined.contains("是否开始任务")
         || joined.contains("是否开始关卡")
         || joined.contains("将在战斗前进行编队")
