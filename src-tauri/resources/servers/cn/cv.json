@@ -515,6 +515,15 @@
               "templateReferenceWidth": 1920,
               "masked": true
             },
+            "start_confirm_no_battle": {
+              "textPattern": "该任务没有战斗[。．.]?",
+              "region": {
+                "x": 0.3,
+                "y": 0.38,
+                "w": 0.4,
+                "h": 0.12
+              }
+            },
             "start_button": {
               "template": "interlude/start-button",
               "region": {
@@ -556,6 +565,15 @@
               "threshold": 0.8,
               "templateReferenceWidth": 1920,
               "masked": true
+            },
+            "start_confirm_no_battle": {
+              "textPattern": "该任务没有战斗[。．.]?",
+              "region": {
+                "x": 0.3,
+                "y": 0.38,
+                "w": 0.4,
+                "h": 0.12
+              }
             },
             "start_button": {
               "template": "interlude/start-button",

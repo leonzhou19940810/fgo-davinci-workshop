@@ -44,6 +44,7 @@ pub use config::*;
 pub(crate) use coords::*;
 pub(crate) use grand::*;
 use interlude::InterludeRuntime;
+pub(crate) use interlude::interlude_start_dialog_open;
 pub(crate) use party::*;
 #[cfg(test)]
 pub(crate) use prebattle::has_cn_special_story_formation_evidence;

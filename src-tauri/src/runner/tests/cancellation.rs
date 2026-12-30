@@ -1179,6 +1179,33 @@ fn the_page_of_a_new_bond_essence_is_closed_between_results() {
 }
 
 #[test]
+fn an_interlude_closes_the_page_of_a_new_essence_only_after_its_battle() {
+    let row = |text: &str, x, y, w| crate::screen::OcrFragment {
+        text: text.into(),
+        region: NormRect { x, y, w, h: 0.036 },
+        ocr_confidence: 0.99,
+    };
+    for over in [true, false] {
+        let rows = vec![
+            row("关闭", 0.018, 0.040, 0.034),
+            row("概念礼装", 0.909, 0.088, 0.066),
+            row("持有技能", 0.400, 0.650, 0.070),
+        ];
+        let (mut runner, run, taps) = raid_runner(vec![], rows, 3);
+        runner.set_bond_route(None);
+        runner.interlude = Some(InterludeRuntime::after_battle(over));
+        assert!(!runner.battle.settlement_pending, "interludes never set it");
+        // The page never leaves here, so the main loop must still end by itself.
+        runner.run();
+        assert!(matches!(*run.state.lock_or_recover(), RunnerState::Error { .. }));
+        let sent = taps.lock_or_recover().clone();
+        assert_eq!(!sent.is_empty(), over);
+        let button = Point::new(0.035, 0.058).to_physical(1920, 1080);
+        assert!(sent.iter().all(|tap| *tap == button));
+    }
+}
+
+#[test]
 fn a_reward_prompt_under_a_dangerous_dialog_is_never_tapped() {
     for danger in ["是否使用圣晶石复活", "使用令咒续关", "行动力回复"] {
         let mut rows = bond_reward_rows();

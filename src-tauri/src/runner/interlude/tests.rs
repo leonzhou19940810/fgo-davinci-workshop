@@ -1,5 +1,18 @@
 use super::*;
 
+impl InterludeRuntime {
+    /// A battle was entered. `over` is set once its result page was accepted.
+    pub(in crate::runner) fn after_battle(over: bool) -> Self {
+        let mut runtime = Self::new(InterludeWorkflowConfig::All);
+        let mut attempt = Attempt::new(0);
+        attempt.battle_seen = true;
+        attempt.result_seen = over;
+        runtime.phase = InterludePhase::Quest;
+        runtime.attempt = Some(attempt);
+        runtime
+    }
+}
+
 #[test]
 fn one_matching_unlock_label_is_enough_to_keep_a_candidate_frame() {
     assert_eq!(
@@ -325,6 +338,28 @@ fn starting_a_selected_quest_from_the_map_keeps_its_identity() {
     assert!(matches!(runtime.phase, InterludePhase::Map));
     assert_eq!(runtime.active, Some(identity));
     assert!(runtime.attempt.is_none());
+}
+
+#[test]
+fn rewards_are_expected_only_once_the_quest_itself_is_over() {
+    let mut runtime = InterludeRuntime::new(InterludeWorkflowConfig::All);
+    assert!(!runtime.settling());
+    let mut settling = |set: fn(&mut Attempt)| {
+        let mut attempt = Attempt::new(0);
+        set(&mut attempt);
+        runtime.attempt = Some(attempt);
+        runtime.settling()
+    };
+    assert!(!settling(|_| {}));
+    assert!(!settling(|a| a.start_confirmed = true));
+    assert!(!settling(|a| {
+        a.story_seen = true;
+        a.battle_seen = true;
+    }));
+    // A quest without a battle ends with its story.
+    assert!(settling(|a| a.story_seen = true));
+    assert!(settling(|a| a.result_seen = true));
+    assert!(settling(|a| a.quest_cleared = true));
 }
 
 #[test]

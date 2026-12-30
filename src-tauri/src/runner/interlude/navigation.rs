@@ -50,11 +50,7 @@ impl Runner {
             runtime.scanned_from_top = false;
         }
 
-        if self
-            .sidecar()
-            .find_element_by_name(Some(&path), &label, "start_confirm")?
-            .found
-        {
+        if self.interlude_start_dialog(&path, &label)? {
             if starting {
                 self.fail_action(
                     &label,
@@ -122,12 +118,7 @@ impl Runner {
     ) -> AutomationResult<()> {
         let label = screen.to_string();
         let attempt = runtime.attempt.as_mut().unwrap();
-        if !attempt.start_confirmed
-            && self
-                .sidecar()
-                .find_element_by_name(Some(frame), &label, "start_confirm")?
-                .found
-        {
+        if !attempt.start_confirmed && self.interlude_start_dialog(frame, &label)? {
             attempt.entry_retry = None;
             if self.tap_interlude_element(frame, &label, "start_button")? {
                 attempt.start_confirmed = true;

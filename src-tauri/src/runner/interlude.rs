@@ -309,6 +309,7 @@ mod tests;
 mod state;
 use state::*;
 mod device;
+pub(crate) use device::interlude_start_dialog_open;
 mod navigation;
 mod settlement;
 pub(crate) use settlement::InterludeSettlementStep;

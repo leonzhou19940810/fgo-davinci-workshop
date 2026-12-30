@@ -2,7 +2,33 @@
 
 use super::*;
 
+/// The dialog asked before an interlude starts. A CN quest without a battle has
+/// its own wording and a `任务开始` button, so the template of the usual text
+/// never matches it. Its sentence is read only when the button is there.
+pub(crate) fn interlude_start_dialog_open(
+    cv: &mut SidecarClient,
+    server: Server,
+    frame: &Path,
+    screen: &str,
+) -> Result<bool, crate::screen::CvError> {
+    let mut found = |name: &str| {
+        cv.find_element_by_name(Some(frame), screen, name)
+            .map(|element| element.found)
+    };
+    Ok(found("start_confirm")?
+        || (server == Server::Cn && found("start_button")? && found("start_confirm_no_battle")?))
+}
+
 impl Runner {
+    pub(super) fn interlude_start_dialog(
+        &mut self,
+        frame: &Path,
+        screen: &str,
+    ) -> AutomationResult<bool> {
+        let server = self.server;
+        Ok(interlude_start_dialog_open(self.sidecar(), server, frame, screen)?)
+    }
+
     // Temporary dev-only captures for diagnosing CN unlock recognition.
     // Remove the sample collection once recognition is verified.
     pub(super) fn collect_interlude_unlock_samples(&self) -> bool {

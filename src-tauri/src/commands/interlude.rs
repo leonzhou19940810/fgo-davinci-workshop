@@ -5,7 +5,10 @@ use crate::commands::settings::AdbDeviceSettings;
 use crate::device_operation::DeviceOperationCoordinator;
 use crate::paths::profile_data_dir;
 use crate::profiles::shared_resources::ProfileWork;
-use crate::runner::{InterludeWorkflowConfig, RankUpQuestMode, RankUpQuestStartRequest, RunConfig};
+use crate::runner::{
+    interlude_start_dialog_open, InterludeWorkflowConfig, RankUpQuestMode, RankUpQuestStartRequest,
+    RunConfig,
+};
 use crate::screen::{InterludeRow, Screen};
 use crate::server::Server;
 use std::fs;
@@ -52,10 +55,7 @@ pub(crate) fn capture_interlude_page(
         if !matches!(screen, Screen::InterludeList | Screen::InterludeMap) {
             return Err("请在幕间物语总列表或幕间关卡所在地图截图".into());
         }
-        if sidecar
-            .find_element_by_name(Some(&temporary), &screen.to_string(), "start_confirm")?
-            .found
-        {
+        if interlude_start_dialog_open(sidecar, server, &temporary, &screen.to_string())? {
             return Err("请先关闭任务确认框，再截取画面".into());
         }
         let rows = sidecar.find_interlude_rows(Some(&temporary), screen)?.rows;

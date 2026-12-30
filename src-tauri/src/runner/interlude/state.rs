@@ -163,6 +163,12 @@ impl InterludeRuntime {
         }
     }
 
+    /// The quest itself is over and only its rewards may still be on screen.
+    pub(in crate::runner) fn settling(&self) -> bool {
+        self.attempt
+            .is_some_and(|attempt| attempt.quest_cleared || attempt.can_verify_progress())
+    }
+
     pub(in crate::runner) fn pending_start_guidance(&self) -> Option<&'static str> {
         matches!(self.phase, InterludePhase::Starting).then(|| self.start_guidance())
     }

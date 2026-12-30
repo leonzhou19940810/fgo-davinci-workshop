@@ -367,6 +367,23 @@ def test_cn_skips_formation_restrictions_and_identifies_the_start_dialog(size):
 
 @pytest.mark.parametrize("interlude_assets", ["cn"], indirect=True)
 @pytest.mark.parametrize("size", [(1920, 1080), (1280, 720), (2560, 1440)])
+def test_cn_start_dialog_of_a_quest_without_a_battle(cn_return_ocr, size):
+    """A player's run timed out here on 2026-12-30: other wording, other button."""
+    dialog = screenshot("start-confirm-no-battle", size, CN_DATA)
+    assert cv._detect_screen(dialog)["screen"] == "InterludeList"
+    for screen in ("InterludeList", "InterludeMap"):
+        assert not cv._find_element_by_name(dialog, screen, "start_confirm")["found"]
+        assert cv._find_element_by_name(dialog, screen, "start_confirm_no_battle")["found"]
+        button = cv._find_element_by_name(dialog, screen, "start_button")
+        assert button["found"]
+        assert 0.56 < button["x"] < 0.75 and 0.75 < button["y"] < 0.82
+        for name in ("start-confirm", "list", "map", "profile-update", "rank-up-unlock"):
+            other = screenshot(name, size, CN_DATA)
+            assert not cv._find_element_by_name(other, screen, "start_confirm_no_battle")["found"]
+
+
+@pytest.mark.parametrize("interlude_assets", ["cn"], indirect=True)
+@pytest.mark.parametrize("size", [(1920, 1080), (1280, 720), (2560, 1440)])
 def test_cn_reward_and_return_after_completing_the_last_phase(size):
     reward = screenshot("quest-reward", size, CN_DATA)
     screen = "InterludeCompletion"
