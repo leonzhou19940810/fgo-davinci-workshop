@@ -334,7 +334,8 @@ impl StoryPort for DevicePort {
         self.checked()?;
         let cancel = self.cancel_handle();
         if scan == StoryListScan::SettleRewards {
-            close_clear_reward(self.app.clone(), cancel.clone()).await?;
+            let after_battle = std::mem::take(&mut self.settled_battle);
+            close_clear_reward(self.app.clone(), cancel.clone(), after_battle).await?;
         }
         self.checked()?;
         let app_for_read = self.app.clone();
@@ -549,6 +550,7 @@ impl StoryPort for DevicePort {
                                         cv,
                                         frame,
                                         route_state.activity_seen(),
+                                        route_state.battle_completed(),
                                         route_state.allow_prebattle_support_modal(),
                                         route_state.support_modal_context(),
                                     )?,
@@ -739,7 +741,12 @@ impl StoryChapterPort for DevicePort {
         self.checked()?;
         let cancel = self.cancel_handle();
         if settle_rewards
-            && close_clear_reward_checked(self.app.clone(), cancel.clone()).await?
+            && close_clear_reward_checked(
+                self.app.clone(),
+                cancel.clone(),
+                std::mem::take(&mut self.settled_battle),
+            )
+            .await?
                 == ClearRewardOutcome::ApRecovery
         {
             return Ok(StoryChapterLocateOutcome::ApRecovery);

@@ -48,7 +48,7 @@ impl ObservationPort for TestDevice {
                 if rows.iter().any(|r| r.text == "持有技能")) => false,
             ("Enhancement", "terminalMenu")
             | (BATTLE_SCREEN, ATTACK_BUTTON_ELEMENT | BATTLE_ACTION_MENU_ELEMENT) => true,
-            ("InterludeStory", "dialogue") | ("InterludeCompletion", "reward_continue") => false,
+            ("InterludeStory", "dialogue") | ("InterludeCompletion", _) => false,
             _ => panic!("unexpected probe {screen}/{element}"),
         };
         Ok(ElementMatch {
@@ -1202,6 +1202,83 @@ fn an_interlude_closes_the_page_of_a_new_essence_only_after_its_battle() {
         assert_eq!(!sent.is_empty(), over);
         let button = Point::new(0.035, 0.058).to_physical(1920, 1080);
         assert!(sent.iter().all(|tap| *tap == button));
+    }
+}
+
+/// The parts of the page that were read on 2026-12-27.
+fn new_essence_rows() -> Vec<crate::screen::OcrFragment> {
+    [
+        ("关闭", 0.018, 0.040, 0.034),
+        ("持有技能", 0.400, 0.650, 0.070),
+        ("概念礼装", 0.909, 0.088, 0.066),
+    ]
+    .map(|(text, x, y, w)| crate::screen::OcrFragment {
+        text: text.into(),
+        region: NormRect { x, y, w, h: 0.036 },
+        ocr_confidence: 0.99,
+    })
+    .into()
+}
+
+#[test]
+fn a_strengthening_quest_closes_a_new_essence_within_its_tap_limit() {
+    let button = Point::new(0.035, 0.058).to_physical(1920, 1080);
+    let attempt = |rows, settled: bool, polls: usize| {
+        let (mut runner, run, taps) = raid_runner(vec![], rows, 3);
+        runner.set_bond_route(None);
+        let mut quest = RankUpQuestRuntime::new(RankUpQuestWorkflowConfig::all());
+        quest.phase = RankUpQuestPhase::InQuest;
+        quest.post_result_settlement_seen = settled;
+        runner.rank_up_quest = Some(quest);
+        for _ in 0..polls {
+            runner
+                .try_continue_rank_up_quest_completion(
+                    Screen::Unknown,
+                    2,
+                    Screen::BattleResultBond,
+                    true,
+                )
+                .unwrap();
+        }
+        let failed = matches!(*run.state.lock_or_recover(), RunnerState::Error { .. });
+        let sent = taps.lock_or_recover().clone();
+        (sent, failed)
+    };
+    assert_eq!(attempt(new_essence_rows(), true, 1), (vec![button], false));
+    // A page that never leaves ends the run instead of being tapped forever.
+    assert_eq!(attempt(new_essence_rows(), true, 21), (vec![button; 20], true));
+    assert_eq!(attempt(new_essence_rows(), false, 1), (vec![], false));
+    // Another page with a close button is not this one.
+    let other_page = new_essence_rows()[..2].to_vec();
+    assert!(!attempt(other_page, true, 1).0.contains(&button));
+}
+
+#[test]
+fn a_first_clear_closes_a_new_essence_only_behind_its_results() {
+    let button = Point::new(0.035, 0.058).to_physical(1920, 1080);
+    for (chapter, story) in [(true, false), (false, true), (true, true)] {
+        for after_results in [true, false] {
+            if story && !after_results {
+                // Before its battle a story reads other dialogs from the device.
+                continue;
+            }
+            let screens = if after_results {
+                vec![Screen::BattleResultExp]
+            } else {
+                vec![]
+            };
+            let (mut runner, run, taps) = raid_runner(screens, new_essence_rows(), 1);
+            runner.set_bond_route(None);
+            runner.config.chapter_clear = chapter;
+            runner.config.story_clear = story;
+            runner.run();
+            assert!(!matches!(*run.state.lock_or_recover(), RunnerState::Running));
+            assert_eq!(
+                taps.lock_or_recover().contains(&button),
+                after_results,
+                "chapter {chapter}, story {story}"
+            );
+        }
     }
 }
 

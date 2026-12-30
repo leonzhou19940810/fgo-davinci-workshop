@@ -342,6 +342,12 @@ impl Runner {
                 }
             }
         }
+        // A new essence opens its own page between two result pages.
+        if tap_target.is_none() && self.server == Server::Cn && screen == Screen::Unknown {
+            if let Ok(Some(close)) = read_new_essence_page(self.observations()).recoverable()? {
+                tap_target = Some((close, "关闭新获得的礼装详情页", true));
+            }
+        }
         if tap_target.is_none()
             && self.server == Server::Cn
             && unknown_count >= 1
@@ -1100,6 +1106,10 @@ use crate::sync_util::MutexExt;
             }
             fn ocr(&mut self, region: NormRect) -> Reading<OcrRegionResult> {
                 self.ocr_regions_read.lock().unwrap().push(region);
+                if region.x == ESSENCE_PAGE_KIND_AREA.x && region.y == ESSENCE_PAGE_KIND_AREA.y {
+                    // None of these frames is the page of a new essence.
+                    return Self::pop_ocr(&mut VecDeque::new());
+                }
                 if (region.y - CN_REWARD_CONTINUE_OCR_AREA.y).abs() < 0.01 {
                     Self::pop_ocr(&mut self.reward_ocr_queue)
                 } else {

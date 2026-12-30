@@ -889,6 +889,10 @@ impl StoryPhaseRoute {
         self.story_seen || self.battle_completed || self.completion_seen
     }
 
+    pub(super) fn battle_completed(&self) -> bool {
+        self.battle_completed
+    }
+
     pub(super) fn allow_prebattle_support_modal(&self) -> bool {
         !self.battle_completed && !self.completion_seen
     }

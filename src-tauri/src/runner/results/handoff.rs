@@ -298,13 +298,44 @@ use crate::commands::automation::cn_activity::{
 /// Nothing is tapped meanwhile, so a long wait costs only time.
 const RAID_RETURN_TIMEOUT: Duration = Duration::from_secs(60);
 const RAID_REWARD_SETTLE: Duration = Duration::from_millis(1500);
-const ESSENCE_PAGE_CLOSE_AREA: crate::screen::NormRect = crate::screen::NormRect {
+/// The close button on the page of a new Craft Essence. `kind` and `corner` are
+/// read from [`ESSENCE_PAGE_KIND_AREA`] and [`ESSENCE_PAGE_CLOSE_AREA`]; rows
+/// from outside those areas never count.
+pub(crate) fn new_essence_close_button(
+    kind: &[crate::screen::OcrFragment],
+    corner: &[crate::screen::OcrFragment],
+) -> Option<Point> {
+    let find = |rows: &[crate::screen::OcrFragment], word: &str, area: crate::screen::NormRect| {
+        rows.iter()
+            .filter(|f| f.ocr_confidence >= 0.85 && f.text.trim() == word)
+            .map(|f| Point::new(f.region.x + f.region.w / 2.0, f.region.y + f.region.h / 2.0))
+            .find(|p| {
+                (area.x..=area.x + area.w).contains(&p.x)
+                    && (area.y..=area.y + area.h).contains(&p.y)
+            })
+    };
+    find(kind, "概念礼装", ESSENCE_PAGE_KIND_AREA)?;
+    find(corner, "关闭", ESSENCE_PAGE_CLOSE_AREA)
+}
+
+pub(in crate::runner) fn read_new_essence_page(
+    port: &mut dyn io::ObservationPort,
+) -> io::Reading<Option<Point>> {
+    let kind = port.ocr(ESSENCE_PAGE_KIND_AREA)?.fragments;
+    if !kind.iter().any(|f| f.text.trim() == "概念礼装") {
+        return Ok(None);
+    }
+    let corner = port.ocr(ESSENCE_PAGE_CLOSE_AREA)?.fragments;
+    Ok(new_essence_close_button(&kind, &corner))
+}
+
+pub(crate) const ESSENCE_PAGE_CLOSE_AREA: crate::screen::NormRect = crate::screen::NormRect {
     x: 0.0,
     y: 0.0,
     w: 0.07,
     h: 0.12,
 };
-const ESSENCE_PAGE_KIND_AREA: crate::screen::NormRect = crate::screen::NormRect {
+pub(crate) const ESSENCE_PAGE_KIND_AREA: crate::screen::NormRect = crate::screen::NormRect {
     x: 0.88,
     y: 0.07,
     w: 0.12,
@@ -690,29 +721,22 @@ impl Runner {
     /// pages until the run stopped. It has `关闭` in one corner and `概念礼装`
     /// under the name in the other. Both are read again before the tap.
     pub(in crate::runner) fn close_new_essence_page(&mut self) -> AutomationResult<bool> {
-        fn close(port: &mut dyn io::ObservationPort) -> io::Reading<Option<Point>> {
-            let mut find = |word: &str, area| -> io::Reading<Option<Point>> {
-                let rows = port.ocr(area)?.fragments;
-                Ok(rows
-                    .iter()
-                    .find(|f| f.ocr_confidence >= 0.85 && f.text.trim() == word)
-                    .map(|f| {
-                        Point::new(f.region.x + f.region.w / 2.0, f.region.y + f.region.h / 2.0)
-                    }))
-            };
-            if find("概念礼装", ESSENCE_PAGE_KIND_AREA)?.is_none() {
-                return Ok(None);
-            }
-            find("关闭", ESSENCE_PAGE_CLOSE_AREA)
-        }
-        let Some(point) = close(self.observations()).recoverable()?.unwrap_or(None) else {
+        let Some(point) = read_new_essence_page(self.observations())
+            .recoverable()?
+            .unwrap_or(None)
+        else {
             return Ok(false);
         };
         let sent = self.touch.dispatch_if(
             self.io.port(),
             &self.cancel,
             Gesture::Tap(point),
-            |port| Ok(close(port).recoverable()?.unwrap_or(None).is_some()),
+            |port| {
+                Ok(read_new_essence_page(port)
+                    .recoverable()?
+                    .unwrap_or(None)
+                    .is_some())
+            },
         )?;
         if sent {
             self.emit("BattleResult", "关闭新获得的羁绊礼装详情页");

@@ -154,6 +154,45 @@ pub(super) fn detect_servant_detail_close_button(
     detect_servant_detail_close_button_with_top_left(cv, frame, &top_left, terminal_menu_visible)
 }
 
+/// The page of a new Craft Essence. Its `关闭` sits where a quest list has one,
+/// so without this the page would be taken for the list.
+fn detect_new_essence_close_button_with_top_left(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    top_left: &[OcrFragment],
+) -> Result<Option<Point>, String> {
+    if !top_left.iter().any(|f| f.text.trim() == "关闭") {
+        return Ok(None);
+    }
+    let kind = cv
+        .ocr_region(Some(frame), crate::runner::ESSENCE_PAGE_KIND_AREA)
+        .map_err(|e| e.to_string())?
+        .fragments;
+    Ok(crate::runner::new_essence_close_button(&kind, top_left))
+}
+
+pub(super) fn detect_new_essence_close_button(
+    cv: &mut SidecarClient,
+    frame: &Path,
+) -> Result<Option<Point>, String> {
+    let top_left = cv
+        .ocr_region(Some(frame), crate::runner::ESSENCE_PAGE_CLOSE_AREA)
+        .map_err(|e| e.to_string())?
+        .fragments;
+    detect_new_essence_close_button_with_top_left(cv, frame, &top_left)
+}
+
+/// Result pages left over when a reward card in between already ended the
+/// battle runner's part. Only their own `下一步` is tapped. The bond page is not
+/// one of them: it comes first, and a level up on it has to be recorded.
+pub(super) fn remaining_result_tap(screen: Screen) -> Option<Point> {
+    match screen {
+        Screen::BattleResultExp => Some(crate::runner::BATTLE_RESULT_EXP_NEXT),
+        Screen::BattleResultLoot => Some(crate::runner::BATTLE_RESULT_LOOT_NEXT),
+        _ => None,
+    }
+}
+
 fn has_quest_list_chrome_with_top_left(
     top_left: &[OcrFragment],
     terminal_menu_visible: bool,
@@ -225,6 +264,7 @@ pub(super) fn observe_story_frame(
     cv: &mut SidecarClient,
     frame: &Path,
     activity_seen: bool,
+    battle_completed: bool,
     allow_prebattle_support_modal: bool,
     support_modal_ctx: crate::runner::PrebattleSupportModalContext,
 ) -> Result<(StoryPhaseObservation, Option<crate::runner::PrebattleSupportModalDecision>), String> {
@@ -402,6 +442,9 @@ pub(super) fn observe_story_frame(
     if screen == Screen::BattleResultFriendRequest {
         completion_tap = Some((crate::runner::BATTLE_RESULT_FRIEND_SKIP, "跳过好友申请"));
     }
+    if let Some(point) = remaining_result_tap(screen).filter(|_| battle_completed) {
+        completion_tap = Some((point, "继续剩下的战斗结算"));
+    }
     if completion_tap.is_none() && matches!(screen, Screen::InterludeCompletion | Screen::Unknown) {
         if find_point(cv, frame, "InterludeCompletion", "rank_up_unlock_title")?.is_some()
             && find_point(cv, frame, "InterludeCompletion", "rank_up_unlock_open")?.is_some()
@@ -519,6 +562,12 @@ pub(super) fn observe_story_frame(
                     terminal_menu_visible,
                 )? {
                     completion_tap = Some((pt, "关闭新加入从者详情页"));
+                } else if activity_seen {
+                    if let Some(pt) =
+                        detect_new_essence_close_button_with_top_left(cv, frame, top_left)?
+                    {
+                        completion_tap = Some((pt, "关闭新获得的礼装详情页"));
+                    }
                 }
             }
         }
@@ -771,10 +820,18 @@ mod tests {
     }
 
     fn observe(rows: Vec<OcrFragment>) -> StoryPhaseObservation {
+        observe_on("Unknown", rows, false)
+    }
+
+    fn observe_on(
+        screen: &'static str,
+        rows: Vec<OcrFragment>,
+        after_battle: bool,
+    ) -> StoryPhaseObservation {
         use serde_json::json;
         let mut cv = SidecarClient::scripted(move |req| {
             Ok(match req["cmd"].as_str().unwrap() {
-                "detect" => json!({"screen": "Unknown"}),
+                "detect" => json!({"screen": screen}),
                 "ocr_region" => json!({ "fragments": rows }),
                 "find_element_by_name" if req["element"] == "start_button" => {
                     json!({"found": true, "x": 0.656, "y": 0.779})
@@ -783,9 +840,58 @@ mod tests {
                 cmd => panic!("unexpected {cmd}"),
             })
         });
-        observe_story_frame(&mut cv, Path::new("frame.png"), false, false, Default::default())
+        let frame = Path::new("frame.png");
+        observe_story_frame(&mut cv, frame, after_battle, after_battle, false, Default::default())
             .unwrap()
             .0
+    }
+
+    /// The frame a run stopped on at 2026-12-27 17:37.
+    fn new_essence_page() -> Vec<OcrFragment> {
+        let row = |text: &str, x, y, w| OcrFragment {
+            text: text.into(),
+            ocr_confidence: 0.99,
+            region: NormRect { x, y, w, h: 0.035 },
+        };
+        vec![
+            row("关闭", 0.018, 0.040, 0.034),
+            row("概念礼装", 0.909, 0.088, 0.066),
+            row("持有技能", 0.400, 0.650, 0.070),
+        ]
+    }
+
+    #[test]
+    fn the_page_of_a_new_essence_is_closed_not_taken_for_the_quest_list() {
+        let obs = observe_on("Unknown", new_essence_page(), true);
+        assert!(!obs.list_visible);
+        let mut route = StoryPhaseRoute::default();
+        route.mark_battle_completed();
+        let StoryPhaseAction::Tap { point, .. } = route.next(&obs) else {
+            panic!("the page was left open")
+        };
+        assert!((point.x - 0.035).abs() < 1e-3 && (point.y - 0.0575).abs() < 1e-3);
+        // The same corner button without the essence label is a list, as before.
+        let mut list = new_essence_page();
+        list.remove(1);
+        let obs = observe_on("Unknown", list, true);
+        assert!(obs.list_visible && obs.completion_tap.is_none());
+        // Before this run has done anything the page is not its own.
+        assert!(observe(new_essence_page()).completion_tap.is_none());
+    }
+
+    #[test]
+    fn result_pages_behind_an_essence_are_finished_unless_the_battle_was_lost() {
+        assert!(observe_on("BattleResultBond", vec![], true).completion_tap.is_none());
+        for screen in ["BattleResultExp", "BattleResultLoot"] {
+            assert!(observe_on(screen, vec![], false).completion_tap.is_none());
+            let mut route = StoryPhaseRoute::default();
+            route.mark_battle_completed();
+            let action = route.next(&observe_on(screen, vec![], true));
+            assert!(matches!(action, StoryPhaseAction::Tap { .. }), "{screen}: {action:?}");
+            let lost = vec![fragment("是否续关", 0.40, 0.45, 0.95), fragment("使用3划令咒", 0.40, 0.55, 0.95)];
+            let action = route.next(&observe_on(screen, lost, true));
+            assert!(!matches!(action, StoryPhaseAction::Tap { .. }), "{screen}: {action:?}");
+        }
     }
 
     #[test]

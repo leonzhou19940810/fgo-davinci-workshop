@@ -833,14 +833,18 @@ impl Runner {
                     // A raid looks for this page on its own way back. Whatever follows
                     // it is a new page, so nothing else may be tapped in this poll.
                     // Only repeated farming sets `settlement_pending`. An interlude knows
-                    // by itself when its quest is over and rewards may follow.
+                    // by itself when its quest is over and rewards may follow. A first
+                    // clear goes by its last result page. Strengthening quests close
+                    // the page under their own tap limit further down.
                     if screen == Screen::Unknown
                         && self.server == Server::Cn
                         && (self.battle.settlement_pending
                             || self
                                 .interlude
                                 .as_ref()
-                                .is_some_and(InterludeRuntime::settling))
+                                .is_some_and(InterludeRuntime::settling)
+                            || ((self.config.chapter_clear || self.config.story_clear)
+                                && is_battle_result_screen(effective_post_result)))
                         && !self.bound_cn_raid()
                         && self.close_new_essence_page()?
                     {

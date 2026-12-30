@@ -71,6 +71,9 @@ struct DevicePort {
     session: Option<CnMenuSession>,
     card: Option<LocatedCard>,
     returned_to_map: bool,
+    /// The last battle this run fought reached its results. Only then may a
+    /// result page still on screen be finished here.
+    settled_battle: bool,
     failed_attempt: Option<FailedAttempt>,
     attempt_session: Option<AttemptSession>,
     pending_retreat: Option<RetreatAuthorization>,
@@ -134,6 +137,7 @@ impl DevicePort {
         attempt: String,
         route_token: Option<String>,
     ) -> Result<BattleOutcome, String> {
+        self.settled_battle = false;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let done: BattleCompletion = Box::new(move |_, run| {
             let _ = tx.send(run);
@@ -186,6 +190,7 @@ impl DevicePort {
         drop(binding);
         let outcome = BattleOutcome::from_run(&finished, attempt);
         self.paused_by_manual_stop = outcome.manually_stopped();
+        self.settled_battle = outcome.reached_settlement;
         Ok(outcome)
     }
 }
@@ -428,6 +433,7 @@ impl Port for DevicePort {
                 self.app.clone(),
                 cancel.clone(),
                 map_confirmed,
+                std::mem::take(&mut self.settled_battle),
             )
             .await?;
         }
@@ -704,6 +710,7 @@ pub(super) fn launch_manual(
             session: None,
             card: None,
             returned_to_map: false,
+            settled_battle: false,
             failed_attempt: None,
             attempt_session: None,
             pending_retreat: None,
