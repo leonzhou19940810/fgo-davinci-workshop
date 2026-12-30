@@ -140,6 +140,7 @@ impl Runner {
         party_ids: &[Option<u32>; 3],
         party_supports: &[bool; 3],
         attack_priority_override: Option<&[AttackCard]>,
+        combo: Option<CardCombo>,
     ) -> AutomationResult<()> {
         #[cfg(dev)]
         let decision = battle_span!(self, "battle.card_decision").entered();
@@ -160,7 +161,7 @@ impl Runner {
         if priority.is_none() {
             self.emit("Attack", "场景未变更，按默认顺序补位");
         }
-        let picks = attack_picks(
+        let mut picks = attack_picks(
             priority.unwrap_or_default(),
             cards,
             nps,
@@ -168,6 +169,26 @@ impl Runner {
             party_supports,
             self.config.prefer_higher_critical_chance,
         );
+
+        if let Some(combo) = combo {
+            match choose_combo_picks(
+                combo,
+                priority.unwrap_or_default(),
+                &picks,
+                cards,
+                party_ids,
+                party_supports,
+            ) {
+                Ok(chosen) => {
+                    self.emit("Attack", &format!("出卡打法：{}", combo.label()));
+                    picks = chosen;
+                }
+                Err(reason) => self.emit(
+                    "Attack",
+                    &format!("{}：{reason}，本回合按配置的顺序出卡", combo.label()),
+                ),
+            }
+        }
 
         if picks.is_empty() {
             self.emit("Attack", "未能选出任何卡，跳过");
@@ -419,7 +440,14 @@ impl Runner {
                 // Recovery reopens the same turn, including any order changes.
                 let supports = members
                     .map(|member| member.is_some_and(|m| m.is_support));
-                return attack_picks(priority, cards, nps, party_ids, &supports, prefer_crit);
+                let picks = attack_picks(priority, cards, nps, party_ids, &supports, prefer_crit);
+                return self
+                    .active_card_combo()
+                    .and_then(|combo| {
+                        choose_combo_picks(combo, priority, &picks, cards, party_ids, &supports)
+                            .ok()
+                    })
+                    .unwrap_or(picks);
             }
         }
         refresh_retry_picks_for_np_state(picks, cards, nps, prefer_crit)

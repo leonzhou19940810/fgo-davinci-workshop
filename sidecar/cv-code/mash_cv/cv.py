@@ -342,6 +342,7 @@ from mash_cv.screen_detection import (
     AP_RECOVERY_DISABLED_DARK_FRACTION,
     _ap_recovery_row_enabled,
     _read_region_luma,
+    _read_skill_icon_edges,
     _probe_order_change_selection,
     _probe_skill_use_dialog,
     _find_element,
@@ -1586,6 +1587,9 @@ def _dispatch_command_inner(action: Optional[str], cmd: dict) -> dict:
             c,
             lambda img: _read_region_luma(img, c.get("region", _runtime.DEFAULT_REGION)),
             {"ok": False, "meanLuma": 0.0, "meanSaturation": 0.0, "meanValue": 0.0},
+        ),
+        "read_skill_icon_edges": lambda c: _with_frame(
+            c, lambda img: _read_skill_icon_edges(img, c["points"]), {"ok": False, "edges": []}
         ),
         "find_ember_materials": lambda c: _with_frame(
             c, lambda img: find_ember_materials(img, c["area"])

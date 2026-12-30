@@ -146,13 +146,19 @@ fn receipt_path(app: &crate::ProfileApp) -> std::path::PathBuf {
 
 pub(crate) fn pending_scheduled_quest(app: &crate::ProfileApp) -> Result<Option<u32>, String> {
     use crate::sync_util::MutexExt;
-    let prior: Option<Receipt> = read_json_or_default(&receipt_path(app), "活动入场回执")?;
     let settings = app.state::<std::sync::Mutex<crate::commands::settings::AdbDeviceSettings>>();
-    let settings = settings.lock_or_recover();
-    Ok(pending_quest_for_device(
-        prior.as_ref(),
-        settings.selected_adb_serial.as_deref(),
-    ))
+    let serial = settings.lock_or_recover().selected_adb_serial.clone();
+    pending_quest_on(app, serial.as_deref())
+}
+
+/// The selection may be empty while a run connects to the only device by itself.
+/// Once connected, ask for that device.
+pub(super) fn pending_quest_on(
+    app: &crate::ProfileApp,
+    serial: Option<&str>,
+) -> Result<Option<u32>, String> {
+    let prior: Option<Receipt> = read_json_or_default(&receipt_path(app), "活动入场回执")?;
+    Ok(pending_quest_for_device(prior.as_ref(), serial))
 }
 
 fn check_scheduled_entry_mode(

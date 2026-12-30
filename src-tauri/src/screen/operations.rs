@@ -479,6 +479,33 @@ impl SidecarClient {
     }
 
     /// Return the mean grayscale luma for a normalized region.
+    /// How complete the icon frame around each servant skill slot is, 0 to 1.
+    pub fn read_skill_icon_edges(&mut self, points: &[Point]) -> Result<Vec<f64>, CvError> {
+        let req = request(
+            SidecarCommand::ReadSkillIconEdges,
+            serde_json::json!({
+                "points": points
+                    .iter()
+                    .map(|p| serde_json::json!({"x": p.x, "y": p.y}))
+                    .collect::<Vec<_>>(),
+            }),
+        )?;
+        let resp = self.send_recv(&req)?;
+        if let Some(err) = resp.get("error").and_then(|value| value.as_str()) {
+            return Err(CvError::Other(err.to_string()));
+        }
+        let edges: Vec<f64> = resp["edges"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|value| value.as_f64())
+            .collect();
+        if edges.len() != points.len() {
+            return Err("read_skill_icon_edges response is incomplete".into());
+        }
+        Ok(edges)
+    }
+
     pub fn read_region_luma(
         &mut self,
         image_path: Option<&Path>,

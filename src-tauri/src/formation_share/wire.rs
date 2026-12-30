@@ -104,6 +104,7 @@ const FIELDS: &[(&str, &str)] = &[
     ("controlActions", "ca"),
     ("startupActions", "start"),
     ("rules", "r"),
+    ("cardCombo", "cb"),
 ];
 
 const PROJECT_FIELDS: &[&str] = &[
@@ -230,6 +231,7 @@ pub(super) fn required_features(entry: &Value) -> Vec<u8> {
                     .get("attackMode")
                     .and_then(Value::as_str)
                     .is_some_and(|v| v != "normal");
+                flags[3] |= object.get("cardCombo").is_some_and(|v| !v.is_null());
                 flags[3] |= object
                     .get("advancedCardStrategy")
                     .is_some_and(|v| v["customRules"].as_array().is_some_and(|a| !a.is_empty()));

@@ -158,6 +158,7 @@ fn normal_turn(preparation_actions: Vec<Action>, attack_priority: Vec<AttackCard
         attack_mode: AttackMode::Normal,
         critical_strategy: CriticalAttackStrategy::default(),
         advanced_card_strategy: AdvancedCardStrategy::default(),
+        card_combo: None,
     }
 }
 

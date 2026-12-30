@@ -216,6 +216,8 @@ pub fn run() {
             profiles::debug_preferences::save_debug_page_preferences,
             commands::quest_guide::search_cn_quests,
             commands::quest_guide::get_cn_activity_quests,
+            commands::quest_guide::get_cn_free_quest,
+            commands::quest_guide::search_cn_free_quests,
             commands::quest_guide::resolve_cn_activity_quest_rollover,
             commands::quest_guide::get_cn_chapter_map,
             commands::quest_guide::list_cn_free_chapters,

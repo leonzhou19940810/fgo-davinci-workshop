@@ -83,6 +83,8 @@ export interface AttackCard {
 }
 
 export type AttackMode = "normal" | "critical" | "advanced";
+/** What a normal turn builds around its configured noble phantasms. */
+export type CardCombo = "sameServant" | "sameColor" | "critical";
 export type CriticalChainType = "mighty" | "buster" | "arts" | "quick";
 
 export interface AttackMemberPriorityItem {
@@ -113,6 +115,8 @@ export interface BattleTurn {
   attackMode?: AttackMode;
   criticalStrategy?: CriticalAttackStrategy;
   advancedCardStrategy?: AdvancedCardStrategy;
+  /** Only used while attackMode is normal. */
+  cardCombo?: CardCombo | null;
 }
 
 export interface BattleScene {

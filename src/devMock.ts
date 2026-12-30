@@ -257,6 +257,8 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "get_account_resource_counts":
     case "get_cn_activity_quests":
     case "resolve_cn_activity_quest_rollover":
+    case "search_cn_free_quests":
+    case "get_cn_free_quest":
     case "search_cn_quests":
     case "get_cn_quest_battle_intel":
     case "get_craft_essence_picker_data":

@@ -342,6 +342,51 @@ fn activity_by_id(guide: &Guide, id: u32, now: i64) -> Result<ActivityQuest, Str
     activity_projection(q).ok_or_else(|| "该活动使用未支持的入场资源".into())
 }
 
+const FREE_QUEST_PAGE: usize = 40;
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FreeQuestPage {
+    total: usize,
+    /// Matches left out because every run also takes a storm pod.
+    pod_quests: usize,
+    quests: Vec<ActivityQuest>,
+}
+
+/// A saved free quest, checked again when a run starts.
+pub(crate) async fn free_quest_for(
+    app: &crate::ProfileApp,
+    cache: &QuestGuideCache,
+    id: u32,
+) -> Result<ActivityQuest, String> {
+    pack::ensure_loaded_guide(app, cache, false, FORCE_FALSE_FILTERED_GUIDE_VERSION).await?;
+    let memory = cache.inner.lock().await;
+    let guide = memory.as_ref().ok_or("关卡目录未加载")?;
+    guide.free_quest(id, chrono::Utc::now().timestamp())
+}
+
+#[tauri::command]
+pub(crate) async fn get_cn_free_quest(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    quest_id: u32,
+) -> Result<ActivityQuest, String> {
+    free_quest_for(&app, &cache, quest_id).await
+}
+
+/// Only quests a run can really be started for, so that every row may be picked.
+#[tauri::command]
+pub(crate) async fn search_cn_free_quests(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+    query: String,
+) -> Result<FreeQuestPage, String> {
+    pack::ensure_loaded_guide(&app, &cache, false, FORCE_FALSE_FILTERED_GUIDE_VERSION).await?;
+    let memory = cache.inner.lock().await;
+    let guide = memory.as_ref().ok_or("关卡目录未加载")?;
+    Ok(guide.search_free(&query, chrono::Utc::now().timestamp()))
+}
+
 /// Check whether a saved expired Grand Duel target has an active open successor
 /// with the same class & difficulty so Run Settings can surface the updated cost
 /// and let the user explicitly switch.

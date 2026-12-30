@@ -6229,3 +6229,51 @@ fn interlude_search_finds_five_ap_stories_but_not_forty_ap_raids() {
         assert_eq!(result.unwrap().is_some(), found, "{ap} AP, ceiling {max_ap}");
     }
 }
+
+#[test]
+fn a_quest_to_repeat_is_entered_only_after_two_equal_prices_on_a_card_at_rest() {
+    use super::free_card::settled_price;
+    use crate::commands::automation::cn_daily::ApReading::{Conflict, Missing, Unconfirmed, Unique};
+    use crate::runner::clock::VirtualClock;
+    let at = |y| Point::new(0.7, y);
+    let run = |frames: Vec<Result<Result<(Point, _), String>, String>>| {
+        let mut frames = frames.into_iter();
+        let mut looks = 0;
+        let result = settled_price(&VirtualClock::default(), "幻想巡游", || {
+            looks += 1;
+            frames.next().unwrap_or_else(|| Ok(Err("未能核对自由关标题，未进入关卡".into())))
+        });
+        (result.map(|(point, ap)| (point.y, ap)), looks)
+    };
+    assert_eq!(run(vec![Ok(Ok((at(0.4), Unique(21)))), Ok(Ok((at(0.4), Unique(21))))]), (Ok((0.4, 21)), 2));
+    // The drawer still slides, a digit is read wrong once, or a frame is unreadable in between.
+    let (result, looks) = run(vec![
+        Ok(Ok((at(0.6), Unique(21)))),
+        Ok(Ok((at(0.4), Unique(21)))),
+        Ok(Ok((at(0.4), Unique(2)))),
+        Ok(Ok((at(0.4), Unique(21)))),
+        Ok(Ok((at(0.4), Missing))),
+        Ok(Ok((at(0.4), Unique(21)))),
+        Ok(Err("模糊".into())),
+        Ok(Ok((at(0.4), Unique(21)))),
+        Ok(Ok((at(0.4), Unique(21)))),
+    ]);
+    assert_eq!((result, looks), (Ok((0.4, 21)), 9));
+    // Without a confirmed price there is no entry, however long it is looked at.
+    for unclear in [|| Missing, || Conflict, || Unconfirmed(vec![21])] {
+        let (result, _) = run((0..40).map(|_| Ok(Ok((at(0.4), unclear())))).collect());
+        assert!(result.unwrap_err().contains("未读清"));
+    }
+    // A stop or a resource dialog ends the check at once.
+    assert_eq!(run(vec![Ok(Ok((at(0.4), Unique(21)))), Err("已停止".into())]), (Err("已停止".into()), 2));
+}
+
+#[test]
+fn a_quest_to_repeat_may_become_cheaper_but_never_dearer_than_picked() {
+    use super::free_card::check_run_price;
+    for ap in [0, 10, 21] {
+        assert!(check_run_price("幻想巡游", ap, 21).is_ok());
+    }
+    let error = check_run_price("幻想巡游", 22, 21).unwrap_err();
+    assert!(error.contains("22 AP") && error.contains("21 AP"));
+}

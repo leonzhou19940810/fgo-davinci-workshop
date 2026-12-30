@@ -46,18 +46,7 @@ impl Guide {
             .filter(|q| {
                 (kind.is_empty() || q.kind == kind || (kind == "ember" && q.is_ember()))
                     && item.is_none_or(|id| q.rates.contains_key(&id))
-                    && (query.is_empty()
-                        || q.name.to_lowercase().contains(&query)
-                        || q.war.to_lowercase().contains(&query)
-                        || display_war(q).to_lowercase().contains(&query)
-                        || self
-                            .chapter_aliases
-                            .get(&q.chapter_id)
-                            .is_some_and(|aliases| {
-                                aliases.iter().any(|a| a.to_lowercase().contains(&query))
-                            })
-                        || q.spot.to_lowercase().contains(&query)
-                        || q.id.to_string() == query)
+                    && self.matches_query(q, &display_war(q), &query)
             })
             .collect();
         if let Some(id) = item {
@@ -102,6 +91,98 @@ impl Guide {
             items: self.items.clone(),
             updated: self.updated,
         }
+    }
+}
+
+impl Guide {
+    /// `query` is trimmed and in lower case.
+    fn matches_query(&self, q: &Row, display_war: &str, query: &str) -> bool {
+        query.is_empty()
+            || q.name.to_lowercase().contains(query)
+            || q.war.to_lowercase().contains(query)
+            || display_war.to_lowercase().contains(query)
+            || self
+                .chapter_aliases
+                .get(&q.chapter_id)
+                .is_some_and(|aliases| aliases.iter().any(|a| a.to_lowercase().contains(query)))
+            || q.spot.to_lowercase().contains(query)
+            || q.id.to_string() == query
+    }
+
+    fn free_projection(
+        &self,
+        q: &Row,
+        long_names: &HashMap<u32, String>,
+        now: i64,
+    ) -> Result<ActivityQuest, String> {
+        if q.kind != "free" || q.no_battle {
+            return Err("所选关卡不是可以反复刷的自由本，请重新选择".into());
+        }
+        if (q.closed_at > 0 && q.closed_at <= now) || q.opened_at > now {
+            return Err(format!("自由本「{}」当前未开放，请重新选择", q.name));
+        }
+        let ap = q
+            .ap
+            .ok_or_else(|| format!("自由本「{}」不是用体力入场，暂不能自动前往", q.name))?;
+        // The card only proves the AP. Nobody has agreed to spend a pod here.
+        if q.storm_pods > 0 {
+            return Err(format!(
+                "自由本「{}」每场还要消耗 {} 个风暴罐，暂不能在这里反复刷，请用自动排程",
+                q.name, q.storm_pods
+            ));
+        }
+        if q.name.trim().is_empty() || q.spot.trim().is_empty() || self.map_for_quest(q.id).is_none() {
+            return Err(format!("自由本「{}」缺少章节地图资料，暂不能自动前往", q.name));
+        }
+        Ok(ActivityQuest {
+            quest_id: q.id,
+            title: q.name.clone(),
+            war: chapter_display_name(
+                q.chapter_id,
+                &q.war,
+                long_names.get(&q.chapter_id).map(String::as_str),
+            ),
+            spot: q.spot.clone(),
+            recommend_lv: q.recommend_lv.map(|lv| lv.to_string()),
+            kind: q.kind.clone(),
+            ap,
+            storm_pods: 0,
+        })
+    }
+
+    pub(super) fn free_quest(&self, id: u32, now: i64) -> Result<ActivityQuest, String> {
+        let q = self
+            .quests
+            .iter()
+            .find(|q| q.id == id)
+            .ok_or("国服目录中没有这个自由本，请重新选择")?;
+        self.free_projection(q, &self.chapter_long_names(), now)
+    }
+
+    pub(super) fn search_free(&self, query: &str, now: i64) -> FreeQuestPage {
+        let query = query.trim().to_lowercase();
+        let long_names = self.chapter_long_names();
+        let mut pod_quests = 0;
+        let mut quests: Vec<_> = self
+            .quests
+            .iter()
+            .filter(|q| q.kind == "free")
+            .filter_map(|q| {
+                let without_pods = Row { storm_pods: 0, ..q.clone() };
+                let quest = self.free_projection(&without_pods, &long_names, now).ok()?;
+                if !self.matches_query(q, &quest.war, &query) {
+                    return None;
+                }
+                if q.storm_pods > 0 {
+                    pod_quests += 1;
+                    return None;
+                }
+                Some(quest)
+            })
+            .collect();
+        let total = quests.len();
+        quests.truncate(FREE_QUEST_PAGE);
+        FreeQuestPage { total, pod_quests, quests }
     }
 }
 

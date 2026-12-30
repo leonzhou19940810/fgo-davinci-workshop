@@ -183,6 +183,16 @@ describe("CommandEditor pagination", () => {
   });
 
 
+  it("asks before deleting a turn or wave whose only setting is a card combo", async () => {
+    const scene = makeScene("scene", "skill_1");
+    scene.turns = ["first", "second"].map(id => ({ ...scene.turns[0], id, preparationActions: [], attackPriority: [], cardCombo: "sameColor" as const }));
+    mockInvoke(async command => command === "load_battle_scenes" ? [scene, { ...scene, id: "other" }] : []);
+    renderWithTheme(<CommandEditor projectId="project_1" partyLineup={[]} />);
+    await userEvent.click(await screen.findByRole("button", { name: "删除当前 Turn" }));
+    expect(screen.getByRole("button", { name: "确认删除" })).toBeInTheDocument();
+    expect(vi.mocked(invoke)).not.toHaveBeenCalledWith("save_battle_scenes", expect.anything());
+  });
+
   it("confirms deleting a configured turn without offering undo", async () => {
     const scene=makeScene("scene","skill_1");scene.turns.push({...scene.turns[0],id:"second",preparationActions:[]});
     mockInvoke(async command => command === "load_battle_scenes" ? [scene] : []);

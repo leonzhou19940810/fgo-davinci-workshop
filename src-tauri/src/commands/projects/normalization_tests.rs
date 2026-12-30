@@ -228,7 +228,7 @@ fn explicit_owned_deputy_is_not_rebound_or_duplicated_into_main() {
 fn activity_target_persists_through_existing_project_storage_without_changing_commands() {
     let tmp=tempfile::tempdir().unwrap(); let file=tmp.path().join("projects.json");
     let mut project=caster_project();
-    project.activity_quest=Some(crate::models::ActivityQuestTarget {quest_id:700,ap:40,storm_pods:1});
+    project.activity_quest=Some(crate::models::ActivityQuestTarget {quest_id:700,ap:40,storm_pods:1,free_quest:true});
     write_projects_to_path(&file,&[project.clone()]).unwrap();
     let reopened=read_projects_from_path(&file).unwrap();
     assert_eq!(reopened[0].activity_quest, project.activity_quest);

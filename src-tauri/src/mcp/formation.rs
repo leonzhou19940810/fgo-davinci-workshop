@@ -330,6 +330,7 @@ impl Compiler<'_> {
             attack_mode: Default::default(),
             critical_strategy: Default::default(),
             advanced_card_strategy: Default::default(),
+            card_combo: None,
         };
         self.party.finish_turn(&turn);
         Ok(turn)

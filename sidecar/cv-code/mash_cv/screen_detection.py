@@ -92,6 +92,40 @@ def _read_region_luma(img: np.ndarray, region: dict) -> dict:
     }
 
 
+SKILL_ICON_HALF_WIDTH = 33
+SKILL_ICON_EDGE_SEARCH = 5
+SKILL_ICON_EDGE_STEP = 20
+
+
+def _read_skill_icon_edges(img: np.ndarray, points: list[dict]) -> dict:
+    """How complete the icon frame around each servant skill slot is, 0 to 1.
+
+    An icon, cooling down or not, has a straight edge along both sides. A skill
+    the servant has not unlocked shows no icon at all, only the portrait behind.
+    """
+    view = cv2.resize(img, (1280, 720), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(view, cv2.COLOR_BGR2GRAY).astype(np.int16)
+    step = gray[:, 2:] - gray[:, :-2]
+
+    def side(column: int, row: int) -> float:
+        first = max(0, column - SKILL_ICON_EDGE_SEARCH - 1)
+        band = step[max(0, row - 27) : row + 9, first : column + SKILL_ICON_EDGE_SEARCH]
+        if band.size == 0:
+            return 0.0
+        return float(
+            max(
+                (band >= SKILL_ICON_EDGE_STEP).mean(axis=0).max(),
+                (band <= -SKILL_ICON_EDGE_STEP).mean(axis=0).max(),
+            )
+        )
+
+    edges = []
+    for point in points:
+        x, y = round(float(point["x"]) * 1280), round(float(point["y"]) * 720)
+        edges.append(min(side(x - SKILL_ICON_HALF_WIDTH, y), side(x + SKILL_ICON_HALF_WIDTH, y)))
+    return {"ok": True, "edges": edges}
+
+
 def _probe_order_change_selection(
     img: np.ndarray,
     slot_x: float,

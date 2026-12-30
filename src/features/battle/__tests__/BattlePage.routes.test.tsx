@@ -213,12 +213,12 @@ describe("saved activity start", () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: PROJECT.name }));
     await user.click(await screen.findByRole("button", { name: "普通 second team" }));
-    await waitFor(() => expect(screen.getAllByLabelText("戴冠战选关")).toHaveLength(1));
-    expect(screen.getByLabelText("戴冠战选关")).toHaveTextContent(quests[1].title);
+    await waitFor(() => expect(screen.getAllByLabelText("选择关卡")).toHaveLength(1));
+    expect(screen.getByLabelText("选择关卡")).toHaveTextContent(quests[1].title);
     await user.click(screen.getByRole("button", { name: "second team" }));
     await user.click(await screen.findByRole("button", { name: "普通 project 1" }));
-    await waitFor(() => expect(screen.getAllByLabelText("戴冠战选关")).toHaveLength(1));
-    expect(screen.getByLabelText("戴冠战选关")).toHaveTextContent(quests[0].title);
+    await waitFor(() => expect(screen.getAllByLabelText("选择关卡")).toHaveLength(1));
+    expect(screen.getByLabelText("选择关卡")).toHaveTextContent(quests[0].title);
   });
 
   it("clear selection returns to original pending-route handoff", async () => {
@@ -244,5 +244,23 @@ describe("saved activity start", () => {
     await userEvent.click(start);
     expect(await screen.findByText("关卡费用发生变化", { exact: false })).toBeInTheDocument();
     expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "start_automation")).toHaveLength(1);
+  });
+
+  it("starts a saved free quest while the Grand catalog cannot be read", async () => {
+    const free = { questId: 93000101, title: "完全幽密教室", war: "第一章", spot: "那达特山", kind: "free", ap: 9, stormPods: 0 };
+    commands();
+    const implementation = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "get_cn_activity_quests") throw new Error("目录离线");
+      if (cmd === "get_cn_free_quest") return free;
+      return implementation(cmd, args);
+    });
+    renderBattlePage({ ...PROJECT, activityQuest: { questId: free.questId, ap: 9, stormPods: 0, freeQuest: true } }, undefined, null, "CN");
+    expect(await screen.findByText(free.title)).toBeInTheDocument();
+    const start = screen.getByRole("button", { name: "开始任务" });
+    await waitFor(() => expect(start).toBeEnabled());
+    await userEvent.click(start);
+    expect(invoke).toHaveBeenCalledWith("start_automation", { request: { projectId: PROJECT.id, quartzConfirmed: false } });
+    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "resolve_cn_activity_quest_rollover")).toHaveLength(0);
   });
 });

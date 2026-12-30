@@ -94,7 +94,7 @@ export function CommandEditor({
   const activeScene = scenes[activeIndex];
   const activeTurn = activeScene.turns[activeTurnIndex];
   const activePartyMembers = deriveTurnPartyMembers(initialPartyMembers, scenes, activeIndex, activeTurnIndex);
-  const configured = (turn: BattleTurn) => Boolean(turn.preparationActions?.length || turn.enemyTarget || turn.attackPriority.some(card => card.card) || (turn.attackMode ?? "normal") !== "normal");
+  const configured = (turn: BattleTurn) => Boolean(turn.preparationActions?.length || turn.enemyTarget || turn.attackPriority.some(card => card.card) || turn.cardCombo || (turn.attackMode ?? "normal") !== "normal");
   return <CommandWorkspace
     quickMode={quickMode} onQuickModeChange={setQuickMode}
     timeline={commandTimeline(scenes, initialPartyMembers)}

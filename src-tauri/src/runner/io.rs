@@ -112,6 +112,10 @@ pub(crate) trait ObservationPort: Send {
         self.ocr(area)
     }
     fn slot_luma(&mut self, point: Point) -> Reading<f64>;
+    /// Icon frames of these skill slots, 0 to 1, all read from one frame.
+    fn skill_icon_edges(&mut self, points: &[Point]) -> Reading<Vec<f64>> {
+        Ok(vec![1.0; points.len()])
+    }
     fn skill_sample(
         &mut self,
         slot: Option<Point>,
@@ -279,6 +283,9 @@ impl ObservationPort for SidecarClient {
     }
     fn slot_luma(&mut self, point: Point) -> Reading<f64> {
         self.read_region_luma(None, skill_slot_luma_region(point))
+    }
+    fn skill_icon_edges(&mut self, points: &[Point]) -> Reading<Vec<f64>> {
+        self.read_skill_icon_edges(points)
     }
 
     fn skill_sample(

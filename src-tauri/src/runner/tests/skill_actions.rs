@@ -291,6 +291,7 @@ fn turn_preparation_actions_preserves_configured_row_order() {
         attack_mode: AttackMode::Normal,
         critical_strategy: CriticalAttackStrategy::default(),
         advanced_card_strategy: AdvancedCardStrategy::default(),
+        card_combo: None,
     };
 
     let kinds: Vec<&str> = turn_preparation_actions(&turn)

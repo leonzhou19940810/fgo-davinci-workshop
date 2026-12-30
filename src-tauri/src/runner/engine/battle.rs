@@ -759,8 +759,15 @@ mod skill_recovery_tests {
         scene_reads: VecDeque<Option<(u32, u32)>>,
         clock: Arc<dyn clock::Clock>,
         sample_id: u64,
+        locked: Vec<Point>,
     }
     impl ObservationPort for Camera {
+        fn skill_icon_edges(&mut self, points: &[Point]) -> Reading<Vec<f64>> {
+            Ok(points
+                .iter()
+                .map(|p| if self.locked.contains(p) { 0.4 } else { 1.0 })
+                .collect())
+        }
         fn screen(&mut self) -> Reading<Screen> {
             Ok(Screen::Battle)
         }
@@ -913,6 +920,19 @@ mod skill_recovery_tests {
         frames: Vec<&'static str>,
         scene_reads: VecDeque<Option<(u32, u32)>>,
     ) -> (Runner, Taps) {
+        build_runner(story, frames, scene_reads, Vec::new())
+    }
+
+    fn runner_with_locked(frames: Vec<&'static str>, locked: Vec<Point>) -> (Runner, Taps) {
+        build_runner(true, frames, VecDeque::new(), locked)
+    }
+
+    fn build_runner(
+        story: bool,
+        frames: Vec<&'static str>,
+        scene_reads: VecDeque<Option<(u32, u32)>>,
+        locked: Vec<Point>,
+    ) -> (Runner, Taps) {
         let project =
             crate::commands::projects::new_project("test".into(), false, Default::default());
         let mut config = RunConfig::from_project(&project);
@@ -933,6 +953,7 @@ mod skill_recovery_tests {
                 scene_reads,
                 clock,
                 sample_id: 0,
+                locked,
             }),
             Box::new(Recorder(taps.clone())),
         );
@@ -1152,6 +1173,55 @@ mod skill_recovery_tests {
             equipment_skill_position(Some("skill_2")).unwrap()
         ));
         assert_eq!(taps.iter().filter(|&&p| near(p, CLOSE)).count(), 2);
+    }
+
+    #[test]
+    fn story_never_taps_a_skill_the_servant_has_not_unlocked() {
+        let locked = SERVANT_SKILLS[1][2];
+        let (mut r, taps) = runner_with_locked(vec![HUD; 10], vec![locked]);
+        r.auto_cast_story_support_only_skills().unwrap();
+        let tapped = |point| taps.lock_or_recover().iter().any(|&tap| near(tap, point));
+        assert!(!tapped(locked));
+        for row in SERVANT_SKILLS {
+            for skill in row.into_iter().filter(|&skill| skill != locked) {
+                assert!(tapped(skill));
+            }
+        }
+
+        // A first skill that cannot be read says nothing about the others.
+        let row = SERVANT_SKILLS[1];
+        let (mut r, taps) = runner_with_locked(vec![HUD; 11], row.to_vec());
+        r.auto_cast_story_support_only_skills().unwrap();
+        let tapped = |point| taps.lock_or_recover().iter().any(|&tap| near(tap, point));
+        assert!(row.into_iter().all(tapped));
+    }
+
+    #[test]
+    fn a_configured_story_skill_that_is_not_unlocked_is_skipped() {
+        let turn: crate::BattleTurn = serde_json::from_value(serde_json::json!({
+            "id": "t", "preparationActions": [
+                {"id": "a", "type": "servant", "servant": "servant_1", "skill": "skill_3",
+                    "target": "servant_2"},
+                {"id": "b", "type": "servant", "servant": "servant_1", "skill": "skill_1"}
+            ]
+        }))
+        .unwrap();
+        let locked = SERVANT_SKILLS[0][2];
+        let (mut r, taps) = runner_with_locked(vec![], vec![locked]);
+        r.execute_turn_skills(&turn).unwrap();
+        let taps = taps.lock_or_recover();
+        assert!(near(taps[0], SERVANT_SKILLS[0][0]), "{taps:?}");
+        assert!(!taps.iter().any(|&tap| near(tap, locked) || near(tap, SKILL_TARGETS[1])));
+    }
+
+    #[test]
+    fn a_dead_recognition_process_does_not_count_a_skill_as_unlocked() {
+        let (mut r, taps) = runner(true, vec![]);
+        let cv = SidecarClient::scripted(|_| Err("broken pipe".into()));
+        r.io = io::RunnerIo::Scripted(Box::new(cv));
+        let error = r.servant_skill_locked(SERVANT_SKILLS[0][2]).unwrap_err();
+        assert!(error.to_string().contains("broken pipe"));
+        assert!(taps.lock_or_recover().is_empty());
     }
 
     #[test]

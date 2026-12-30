@@ -1071,6 +1071,7 @@ pub(crate) fn story_support_only_scenes() -> Vec<crate::BattleScene> {
                 attack_mode: crate::AttackMode::Normal,
                 critical_strategy: crate::CriticalAttackStrategy::default(),
                 advanced_card_strategy: crate::AdvancedCardStrategy::default(),
+                card_combo: None,
             }],
             preparation_actions: Vec::new(),
             servant_actions: Vec::new(),

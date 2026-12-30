@@ -14,6 +14,18 @@ const devActivityQuests = [
   { questId: 701, title: "冠位钻研战Ⅱ", war: "冠位戴冠战\n骑兵", kind: "grand", ap: 40, stormPods: 1 },
 ];
 
+const devFreeQuests = [
+  { questId: 93000007, title: "熊熊燃烧的森林", war: "特异点F", spot: "未确认坐标Ｘ－Ｇ", kind: "free", ap: 15, stormPods: 0 },
+  { questId: 93000108, title: "艺术之都", war: "第一特异点", spot: "巴黎", kind: "free", ap: 13, stormPods: 0 },
+  { questId: 93000514, title: "风之城", war: "第五特异点", spot: "芝加哥", kind: "free", ap: 21, stormPods: 0 },
+];
+
+function searchDevFreeQuests(query: string) {
+  const term = query.trim().toLowerCase();
+  const matches = devFreeQuests.filter((q) => [q.title, q.war, q.spot, String(q.questId)].some((text) => text.toLowerCase().includes(term)));
+  return { total: matches.length, podQuests: term.includes("白纸化") ? 19 : 0, quests: clone(matches.slice(0, 40)) };
+}
+
 const devNow = Math.floor(Date.now() / 1000);
 const devSchedulerDefaults: SchedulerState = {
   stateRevision: 0,
@@ -601,6 +613,13 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
       return clone(devActivityQuests) as T;
     case "resolve_cn_activity_quest_rollover":
       return null as T;
+    case "search_cn_free_quests":
+      return searchDevFreeQuests(String(args.query ?? "")) as T;
+    case "get_cn_free_quest": {
+      const quest = devFreeQuests.find((q) => q.questId === args.questId);
+      if (!quest) throw new Error("该自由本当前未开放");
+      return clone(quest) as T;
+    }
     case "search_cn_quests":
       throw new Error("国服关卡资料由桌面版读取");
     case "get_cn_quest_battle_intel":

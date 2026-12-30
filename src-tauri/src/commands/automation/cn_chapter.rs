@@ -16,7 +16,10 @@ mod tests;
 use free_card::{chapter_quest, chapter_quest_typed};
 use interlude_list::open_main_interlude_story_list;
 use story_map::locate_story_chapter_quest;
-pub(super) use free_card::{enter_probed_card, entry_after_refill, CardEntry, LocatedCard};
+pub(super) use free_card::{
+    enter_free_quest_in_battle_session, enter_probed_card, entry_after_refill, CardEntry,
+    LocatedCard,
+};
 pub(super) use map_view::wait_for_map_after_battle;
 pub(crate) use terminal_return::return_to_terminal;
 

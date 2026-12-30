@@ -229,7 +229,7 @@ export function BattlePage({
       const latest = await waitForProject(selectedProject.id);
       if (startEpoch.current !== epoch || !validateGrandServants(latest)) return;
       if (server === "CN" && JSON.stringify(latest.activityQuest ?? null) !== JSON.stringify(selectedProject.activityQuest ?? null)) {
-        setStartError({ message: "活动选择已经更新，请核对关卡后再开始。" });
+        setStartError({ message: "选关已经更新，请核对关卡后再开始。" });
         return;
       }
       const latestDraft = projectDraftFromProject(latest);

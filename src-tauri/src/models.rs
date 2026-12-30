@@ -114,6 +114,25 @@ pub enum AttackMode {
     Advanced,
 }
 
+/// What a normal turn tries to build around its configured noble phantasms.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum CardCombo {
+    SameServant,
+    SameColor,
+    Critical,
+}
+
+impl CardCombo {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::SameServant => "同从者三连",
+            Self::SameColor => "同色连携",
+            Self::Critical => "暴击优先",
+        }
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum CriticalChainType {
@@ -198,6 +217,9 @@ pub struct BattleTurn {
     pub critical_strategy: CriticalAttackStrategy,
     #[serde(rename = "advancedCardStrategy", default)]
     pub advanced_card_strategy: AdvancedCardStrategy,
+    /// Only used while `attack_mode` is normal.
+    #[serde(rename = "cardCombo", default, skip_serializing_if = "Option::is_none")]
+    pub card_combo: Option<CardCombo>,
 }
 
 impl BattleTurn {
@@ -255,6 +277,7 @@ impl BattleScene {
                     attack_mode: AttackMode::Normal,
                     critical_strategy: CriticalAttackStrategy::default(),
                     advanced_card_strategy: AdvancedCardStrategy::default(),
+                    card_combo: None,
                 }
                 .normalize_preparation_actions(),
             );

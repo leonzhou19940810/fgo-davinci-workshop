@@ -10,6 +10,7 @@ impl Runner {
                 self.battle.current_turn_index,
             )
             .is_some_and(|turn| turn.attack_mode == AttackMode::Critical)
+            || self.active_card_combo() == Some(CardCombo::Critical)
     }
 
     fn capture_unrecognized_critical_chance_screenshot(&mut self) -> AutomationResult<PathBuf> {
@@ -84,6 +85,7 @@ impl Runner {
         );
         let include_critical_chance = recognize_critical_chance
             || self.advanced_mode
+            || self.active_card_combo().is_some()
             || normal_turn_for_current_scene(
                 &self.scenes,
                 self.battle.current_scene_index,

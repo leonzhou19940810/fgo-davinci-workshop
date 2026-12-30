@@ -182,6 +182,10 @@ pub(super) fn start_battle_transaction(
     let server = *app.state::<Mutex<Server>>().lock_or_recover();
     let mut selected_activity =
         cn_activity_start::selected(&config, route_token.as_deref(), server)?;
+    // Before a maintenance task exists, so that a refusal leaves nothing behind.
+    cn_activity_start::check_unsettled_entry(selected_activity.as_ref(), || {
+        cn_activity::pending_scheduled_quest(app)
+    })?;
     let mut bond_route = if attempt.as_ref().is_some_and(|a| a.is_resume()) {
         // Never consume a pending route or run a new entry during a takeover.
         if route_token.is_some()
@@ -451,7 +455,17 @@ pub(super) fn start_battle_transaction(
                             allow_ap_dismiss, zero_spend,
                         )?;
                     }
-                    let entry = cn_activity_start::enter(
+                    let free_quest = quest.kind == "free";
+                    let entry = if free_quest {
+                        cn_activity_start::enter_free(
+                            &app,
+                            quest,
+                            &mut sidecar,
+                            &adb_dev,
+                            &cancel,
+                            !config.scheduler_zero_spend,
+                        )?
+                    } else { cn_activity_start::enter(
                         &app,
                         quest,
                         config.storm_pod_restock.as_ref().is_some_and(|s| s.enabled),
@@ -464,8 +478,8 @@ pub(super) fn start_battle_transaction(
                                 && !config.scheduler_zero_spend,
                         },
                         &cancel,
-                    )?;
-                    let route = cn_activity_start::consume_route(&app, &entry)?;
+                    )? };
+                    let route = cn_activity_start::consume_route(&app, &entry, free_quest)?;
                     if route.is_raid() {
                         config.use_storm_pod = false;
                     }

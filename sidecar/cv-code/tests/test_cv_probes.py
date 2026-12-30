@@ -48,6 +48,34 @@ class TestReadRegionLuma:
         assert used_result["meanLuma"] < 210.0
 
 
+SKILL_XS = (0.058, 0.127, 0.196, 0.305, 0.374, 0.443, 0.553, 0.622, 0.691)
+
+
+@pytest.mark.parametrize("width", (960, 1280, 1920, 2560))
+@pytest.mark.parametrize(
+    ("capture", "locked"),
+    (
+        # Caesar has only his first skill in these three.
+        ("battle.png", {4, 5}),
+        ("battle_equipment.png", {4, 5}),
+        ("turn_six.png", {4, 5}),
+        ("battle_action_menu_cn_real_capture.png", set()),
+        # Every skill is cooling down.
+        ("battle_attack_button_cn_alt_layout.png", set()),
+        ("battle_attack_button_cn_six_enemies.png", set()),
+        ("battle_scene_cn.png", set()),
+    ),
+)
+def test_locked_skills_have_no_icon_frame(capture, locked, width):
+    img = cv2.imread(str(Path(__file__).parent / "test_data" / "screenshots" / capture))
+    img = cv2.resize(img, (width, round(img.shape[0] * width / img.shape[1])))
+    points = [{"x": x, "y": 0.807} for x in SKILL_XS]
+    edges = mash_cv.cv._read_skill_icon_edges(img, points)["edges"]
+    for slot, edge in enumerate(edges):
+        # The runner skips below 0.6 and wants 0.9 for the first skill.
+        assert edge < 0.55 if slot in locked else edge >= 0.95, (slot, edge)
+
+
 @pytest.mark.parametrize("width", (1280, 1920, 2560))
 def test_order_change_selection_probe_uses_glow_points_without_templates(width):
     fixture = (

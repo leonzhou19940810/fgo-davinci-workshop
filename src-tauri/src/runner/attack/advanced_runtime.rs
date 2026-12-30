@@ -48,7 +48,7 @@ impl Runner {
                 return Ok(());
             }
             self.emit("Attack", "无高级指令配置，按默认顺序补位");
-            self.pick_and_tap_attack_cards(&cards, &nps, &party_ids, &party_supports, None)?;
+            self.pick_and_tap_attack_cards(&cards, &nps, &party_ids, &party_supports, None, None)?;
             return Ok(());
         };
 
@@ -213,6 +213,7 @@ impl Runner {
                             attack_mode: AttackMode::Normal,
                             critical_strategy: CriticalAttackStrategy::default(),
                             advanced_card_strategy: AdvancedCardStrategy::default(),
+                            card_combo: None,
                         };
                         if !self.execute_turn_skills(&prep_turn)? {
                             return Ok(());
@@ -297,6 +298,7 @@ impl Runner {
                             attack_mode: AttackMode::Normal,
                             critical_strategy: CriticalAttackStrategy::default(),
                             advanced_card_strategy: AdvancedCardStrategy::default(),
+                            card_combo: None,
                         };
                         if !self.execute_turn_skills(&control_turn)? {
                             return Ok(());
@@ -421,6 +423,7 @@ impl Runner {
                         attack_mode: AttackMode::Normal,
                         critical_strategy: CriticalAttackStrategy::default(),
                         advanced_card_strategy: AdvancedCardStrategy::default(),
+                        card_combo: None,
                     };
                     if !self.execute_turn_skills(&prep_turn)? {
                         return Ok(());
@@ -543,6 +546,7 @@ impl Runner {
                         attack_mode: AttackMode::Normal,
                         critical_strategy: CriticalAttackStrategy::default(),
                         advanced_card_strategy: AdvancedCardStrategy::default(),
+                        card_combo: None,
                     };
                     if !self.execute_turn_skills(&control_turn)? {
                         return Ok(());
@@ -682,6 +686,7 @@ impl Runner {
                     attack_mode: AttackMode::Normal,
                     critical_strategy: CriticalAttackStrategy::default(),
                     advanced_card_strategy: AdvancedCardStrategy::default(),
+                    card_combo: None,
                 };
                 if !self.execute_turn_skills(&prep_turn)? {
                     return Ok(());
@@ -710,6 +715,7 @@ impl Runner {
                         &party_ids,
                         &party_supports,
                         Some(&attack_priority),
+                        None,
                     )?;
                     return Ok(());
                 }
@@ -728,6 +734,7 @@ impl Runner {
                     &party_ids,
                     &party_supports,
                     Some(&attack_priority),
+                    None,
                 )?;
                 return Ok(());
             }
@@ -736,7 +743,7 @@ impl Runner {
         }
 
         self.emit("Attack", "无高级规则命中攻击，按默认顺序补位");
-        self.pick_and_tap_attack_cards(&cards, &nps, &party_ids, &party_supports, None)?;
+        self.pick_and_tap_attack_cards(&cards, &nps, &party_ids, &party_supports, None, None)?;
         Ok(())
     }
 }

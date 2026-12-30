@@ -10,6 +10,7 @@ import {
   resolvePreparationAction,
   type PartyMember,
 } from "../team/partyServants";
+import { CARD_COMBO_LABELS } from "./cardComboLabels";
 import type { CommandTimelineScene } from "./CommandWorkspace";
 
 // Presentation only; every edit continues to use the backend-owned document.
@@ -26,6 +27,7 @@ function turnSummary(turn: BattleTurn, initialMembers: PartyMember[]): string[] 
   const cards = turn.attackPriority ?? [];
   const labels: Record<string, string> = { np: "宝具", buster: "红卡", arts: "蓝卡", quick: "绿卡", all: "任意卡" };
   if ((turn.attackMode ?? "normal") === "normal") {
+    if (turn.cardCombo) summary.push(`出卡打法 · ${CARD_COMBO_LABELS[turn.cardCombo]}`);
     cards.forEach((card, index) => {
       if (!card.card) return;
       const match = card.card.match(/^(servant_[1-3])_(np|buster|arts|quick|all)$/);

@@ -161,6 +161,7 @@ fn battle_scene_round_trips_preparation_actions_under_camel_case_key() {
             attack_mode: AttackMode::Normal,
             critical_strategy: CriticalAttackStrategy::default(),
             advanced_card_strategy: AdvancedCardStrategy::default(),
+            card_combo: None,
         }],
         preparation_actions: vec![],
         servant_actions: vec![],
@@ -406,4 +407,16 @@ fn advanced_battle_scene_defaults_missing_enemy_target_to_none() {
 
     assert!(scene.enemy_target.is_none());
     assert!(scene.turns.is_empty());
+}
+
+#[test]
+fn a_card_combo_round_trips_and_is_absent_from_turns_without_one() {
+    let turn: BattleTurn = serde_json::from_value(serde_json::json!({"id": "old"})).unwrap();
+    assert_eq!(turn.card_combo, None);
+    assert!(serde_json::to_value(&turn).unwrap().get("cardCombo").is_none());
+    for combo in ["sameServant", "sameColor", "critical"] {
+        let json = serde_json::json!({"id": "turn", "cardCombo": combo});
+        let turn: BattleTurn = serde_json::from_value(json).unwrap();
+        assert_eq!(serde_json::to_value(&turn).unwrap()["cardCombo"], combo);
+    }
 }

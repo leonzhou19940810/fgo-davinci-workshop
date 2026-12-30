@@ -960,7 +960,7 @@ impl Runner {
                             stopped.push('。');
                             stopped.push_str(hint);
                         } else if single_quest_start {
-                            stopped.push_str("。若当前在终端主页，单本连刷需先进入助战页或编队界面。自动寻路请使用「推图」或选定戴冠关卡。");
+                            stopped.push_str("。若当前在终端主页，单本连刷需先进入助战页或编队界面。自动寻路请使用「推图」，或在运行设置里选好关卡。");
                         }
                         let message = if single_quest_start || hint.is_some() {
                             stopped.clone()
@@ -2356,6 +2356,7 @@ mod continuous_hold_tests {
                     "menuFound":step == "ready"}),
                 )
             }
+            "read_skill_icon_edges" => Ok(json!({"ok":true,"edges":[1.0, 1.0]})),
             cmd => panic!("unexpected hold request {cmd}"),
         });
         let mut r = Runner::offline(

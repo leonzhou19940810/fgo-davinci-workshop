@@ -37,6 +37,11 @@ impl Runner {
                     let expectation =
                         skill_post_tap_expectation(skill_selection.as_ref(), target_pos, false);
 
+                    if self.config.story_clear && self.servant_skill_locked(pos)? {
+                        self.emit_warn("Battle", &format!("{action_label} 未开放，已跳过"));
+                        continue;
+                    }
+
                     self.emit_action(
                         "从者技能",
                         ActionLogMeta::ServantSkill {

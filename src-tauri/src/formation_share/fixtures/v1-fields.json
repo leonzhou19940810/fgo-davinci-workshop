@@ -91,5 +91,6 @@
   "commandConditions": "ccs",
   "controlActions": "ca",
   "startupActions": "start",
-  "rules": "r"
+  "rules": "r",
+  "cardCombo": "cb"
 }

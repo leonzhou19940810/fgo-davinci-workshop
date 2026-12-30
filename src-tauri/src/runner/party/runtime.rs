@@ -150,6 +150,7 @@ impl Runner {
             attack_mode: turn.attack_mode,
             critical_strategy: turn.critical_strategy.clone(),
             advanced_card_strategy: turn.advanced_card_strategy.clone(),
+            card_combo: turn.card_combo,
         }
     }
 

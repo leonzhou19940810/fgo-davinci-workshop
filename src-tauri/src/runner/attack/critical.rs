@@ -18,11 +18,11 @@ pub(crate) enum CriticalBonusType {
     QuickFirst,
 }
 
-fn critical_chain(cards: [&CommandCardMatch; 3]) -> Option<CriticalChainType> {
-    let counts = cards
-        .iter()
-        .fold((0usize, 0usize, 0usize), |mut counts, card| {
-            match card.suit.as_deref() {
+pub(super) fn critical_chain(suits: [Option<&str>; 3]) -> Option<CriticalChainType> {
+    let counts = suits
+        .into_iter()
+        .fold((0usize, 0usize, 0usize), |mut counts, suit| {
+            match suit {
                 Some("b") => counts.0 += 1,
                 Some("a") => counts.1 += 1,
                 Some("q") => counts.2 += 1,
@@ -39,14 +39,14 @@ fn critical_chain(cards: [&CommandCardMatch; 3]) -> Option<CriticalChainType> {
     }
 }
 
-fn critical_bonus(
-    cards: [&CommandCardMatch; 3],
+pub(super) fn critical_bonus(
+    suits: [Option<&str>; 3],
     chain: Option<CriticalChainType>,
 ) -> Option<CriticalBonusType> {
     match chain {
         Some(CriticalChainType::Mighty) => Some(CriticalBonusType::MightyChain),
         Some(CriticalChainType::Quick) => Some(CriticalBonusType::QuickChain),
-        _ if cards[0].suit.as_deref() == Some("q") => Some(CriticalBonusType::QuickFirst),
+        _ if suits[0] == Some("q") => Some(CriticalBonusType::QuickFirst),
         _ => None,
     }
 }
@@ -185,8 +185,9 @@ pub(crate) fn choose_critical_picks(
                 }
                 let ordered = [actionable[first], actionable[second], actionable[third]];
                 let owners = ordered.map(|card| command_card_owner_key(card, members));
-                let chain = critical_chain(ordered);
-                let bonus = critical_bonus(ordered, chain);
+                let suits = ordered.map(|card| card.suit.as_deref());
+                let chain = critical_chain(suits);
+                let bonus = critical_bonus(suits, chain);
                 let bonus_value = if bonus.is_some() { 20 } else { 0 };
                 let effective_crit = ordered.map(|card| {
                     card.crit_chance

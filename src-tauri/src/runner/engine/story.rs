@@ -110,6 +110,7 @@ pub(super) fn has_story_command(turn: &crate::BattleTurn) -> bool {
         || turn.enemy_target.is_some()
         || turn.attack_priority.iter().any(|slot| slot.card.is_some())
         || turn.attack_mode != crate::AttackMode::Normal
+        || turn.card_combo.is_some()
         || !turn.critical_strategy.member_priority.is_empty()
         || turn.critical_strategy.chain_priority != crate::models::default_critical_chain_priority()
         || turn.advanced_card_strategy.avoid_adjacent_same_servant
@@ -403,6 +404,10 @@ impl Runner {
                 let Some(pos) = skill_position(Some(&servant_key), Some(&skill_key)) else {
                     continue;
                 };
+                if self.servant_skill_locked(pos)? {
+                    self.emit_debug("Battle", &format!("{servant_key} {skill_key} 未开放，跳过"));
+                    continue;
+                }
                 if !self.tap_at("Battle", pos) {
                     return Ok(());
                 }

@@ -34,6 +34,7 @@ import { useServantSkillIcons, type SkillIcons } from "../team/useServantSkillIc
 import { AttackCommandDraft } from "./AttackCommandDraft";
 import { ActionClearButton, ActionDeleteButton, AttackActionFace, PreparationActionSummary, ServantFaceButton } from "./BattleActionSummary";
 import type { CommandStep } from "./CommandWorkspace";
+import { CardComboPicker } from "./CardComboPicker";
 import { CriticalStrategyEditor } from "./CriticalStrategyEditor";
 import { EnemyTargetButtons, EnemyTargetSelector } from "./EnemyTargetSelector";
 import { QuickNpPalette } from "./QuickNpPalette";
@@ -595,6 +596,11 @@ export function BattleSceneBlock({
           orders={quickNpOrders}
           toggle
           onSelect={toggleQuickNp}
+        />}
+        {attackMode === "normal" && <CardComboPicker
+          value={scene.cardCombo ?? null}
+          disabled={hasDraft}
+          onChange={cardCombo => onChange(emptyLegacyFields({ ...scene, cardCombo }))}
         />}
         {attackMode === "normal" ? (
           <div className="battle-action-list">

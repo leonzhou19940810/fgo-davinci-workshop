@@ -1,7 +1,9 @@
 //! Selected activity quest ingress and battle use one owned/cancellable session.
 use super::cn_activity::{self, ActivityPreview};
 use super::*;
-use crate::commands::quest_guide::{activity_quest_for, ActivityQuest, QuestGuideCache};
+use crate::commands::quest_guide::{
+    activity_quest_for, free_quest_for, ActivityQuest, QuestGuideCache,
+};
 use crate::device_operation::OperationCancellation;
 use crate::models::ActivityQuestTarget;
 use crate::screen::SidecarClient;
@@ -23,13 +25,13 @@ pub(super) fn selected(
         return Ok(None);
     };
     if server != Server::Cn {
-        return Err("已选活动关卡使用国服页面，请切回国服或清除目标关卡".into());
+        return Err("已选关卡使用国服页面，请切回国服或清除选关".into());
     }
     if route_token.is_some() {
         return Err("本次已选择目标关卡，请清除旧关卡绑定后重试".into());
     }
     if target.quest_id == 0 {
-        return Err("请选择有效的活动关卡".into());
+        return Err("请选择有效的关卡".into());
     }
     Ok(Some(target))
 }
@@ -48,6 +50,7 @@ pub(super) fn select_raid_preview(
         quest_id: route.quest_id,
         ap: route.ap,
         storm_pods: 0,
+        free_quest: false,
     });
     config.use_storm_pod = false;
     selected(config, None, server)?.ok_or_else(|| "当前任务无法使用柱子战预览".into())
@@ -74,6 +77,10 @@ pub(super) fn resolve(
     target: &ActivityQuestTarget,
 ) -> Result<ActivityQuest, String> {
     let cache = tauri::Manager::state::<QuestGuideCache>(app.global());
+    if target.free_quest {
+        return tauri::async_runtime::block_on(free_quest_for(app, &cache, target.quest_id))?
+            .with_entry_cost(target.ap, 0);
+    }
     tauri::async_runtime::block_on(activity_quest_for(app, &cache, target.quest_id))?
         .with_entry_cost(target.ap, target.storm_pods)
 }
@@ -271,23 +278,88 @@ pub(super) fn enter(
     )
 }
 
+/// An activity whose entry was sent but never confirmed would later take the support
+/// list of the free quest for its own. It has to be settled first, as between two activities.
+pub(super) fn check_unsettled_entry(
+    target: Option<&ActivityQuestTarget>,
+    pending: impl FnOnce() -> Result<Option<u32>, String>,
+) -> Result<(), String> {
+    if target.is_some_and(|t| t.free_quest) {
+        refuse_unsettled(pending()?)?;
+    }
+    Ok(())
+}
+
+fn refuse_unsettled(pending: Option<u32>) -> Result<(), String> {
+    if pending.is_some() {
+        return Err("上次进入戴冠战或柱子战的结果还没核对，未前往自由本。请先选回原来那一关开始一次，核对后再刷自由本".into());
+    }
+    Ok(())
+}
+
+/// A free quest has no cost dialog and no receipt: the game charges its AP when the
+/// party departs. Its price is read from the card before the only tap.
+pub(super) fn enter_free(
+    app: &crate::ProfileApp,
+    quest: ActivityQuest,
+    cv: &mut SidecarClient,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    refill_follows: bool,
+) -> Result<EntryResult, String> {
+    // Again on the device really connected, which need not have been selected before.
+    refuse_unsettled(cn_activity::pending_quest_on(app, device.serial())?)?;
+    let arrival = cn_chapter::enter_free_quest_in_battle_session(
+        app, quest.quest_id, quest.ap, cv, device, cancel, refill_follows,
+    )?;
+    let message = match arrival.entry {
+        cn_chapter::CardEntry::Arrived => format!("已到达「{}」的助战列表", arrival.title),
+        cn_chapter::CardEntry::OutOfAp => format!(
+            "已点选「{}」，检测到 AP 回复弹窗，交由战斗流程按设置处理",
+            arrival.title
+        ),
+    };
+    Ok(EntryResult::Arrived(ActivityPreview {
+        quest_id: quest.quest_id,
+        title: arrival.title,
+        war: quest.war,
+        ap: arrival.ap,
+        storm_pods: 0,
+        confirmation_required: false,
+        message,
+        servant_box_full: false,
+        held_storm_pods: None,
+        confirm_point: None,
+    }))
+}
+
+/// Only the route written by this very entry may own the runs that follow.
+fn route_matches(
+    route: &cn_bond_workflow::BondRoute,
+    quote: &ActivityPreview,
+    free_quest: bool,
+    awaiting_entry: bool,
+) -> bool {
+    route.quest_id == quote.quest_id
+        && route.title == quote.title
+        && route.ap == quote.ap
+        && route.awaiting_entry == awaiting_entry
+        && match &route.activity {
+            Some(activity) => !free_quest && activity.storm_pods == quote.storm_pods,
+            None => free_quest && !route.ember,
+        }
+}
+
 pub(super) fn consume_route(
     app: &crate::ProfileApp,
     result: &EntryResult,
+    free_quest: bool,
 ) -> Result<cn_bond_workflow::BondRoute, String> {
-    let q = result.quote();
+    let awaiting = result.needs_restock() || result.inventory_full();
     let route = cn_bond_workflow::get_pending_bond_route(app.clone())?
-        .filter(|r| {
-            r.quest_id == q.quest_id
-                && r.title == q.title
-                && r.ap == q.ap
-                && r.activity
-                    .as_ref()
-                    .is_some_and(|a| a.storm_pods == q.storm_pods)
-                && r.awaiting_entry == (result.needs_restock() || result.inventory_full())
-        })
-        .ok_or("活动导航返回位置未能绑定，已停止")?;
-    cn_bond_workflow::take_route(app, Some(&route.token))?.ok_or("活动导航返回位置已变化".into())
+        .filter(|r| route_matches(r, result.quote(), free_quest, awaiting))
+        .ok_or("选关导航返回位置未能绑定，已停止")?;
+    cn_bond_workflow::take_route(app, Some(&route.token))?.ok_or("选关导航返回位置已变化".into())
 }
 
 #[cfg(test)]
@@ -622,6 +694,7 @@ mod tests {
             quest_id: 700,
             ap: 40,
             storm_pods: 1,
+            free_quest: false,
         });
         assert!(selected(&config, Some("old"), Server::Cn).is_err());
         assert!(selected(&config, None, Server::Jp).is_err());
@@ -632,6 +705,49 @@ mod tests {
         config.maintenance_id = None;
         config.chapter_clear = true;
         assert!(selected(&config, None, Server::Cn).unwrap().is_none());
+    }
+    #[test]
+    fn a_free_target_is_kept_apart_from_activities_on_disk_and_on_the_way() {
+        let old: ActivityQuestTarget =
+            serde_json::from_value(serde_json::json!({"questId":700,"ap":40,"stormPods":1})).unwrap();
+        assert!(!old.free_quest);
+        assert!(serde_json::to_value(&old).unwrap().get("freeQuest").is_none());
+        let free: ActivityQuestTarget = serde_json::from_value(
+            serde_json::json!({"questId":93000101,"ap":9,"stormPods":0,"freeQuest":true}),
+        )
+        .unwrap();
+        assert_eq!(serde_json::to_value(&free).unwrap()["freeQuest"], true);
+
+        assert!(check_unsettled_entry(Some(&free), || Ok(Some(700))).is_err());
+        assert!(check_unsettled_entry(Some(&free), || Err("回执读取失败".into())).is_err());
+        assert!(check_unsettled_entry(Some(&free), || Ok(None)).is_ok());
+        assert!(refuse_unsettled(Some(700)).is_err() && refuse_unsettled(None).is_ok());
+        // The activity itself resumes from its own receipt.
+        assert!(check_unsettled_entry(Some(&old), || Ok(Some(700))).is_ok());
+        assert!(check_unsettled_entry(None, || Ok(Some(700))).is_ok());
+
+        let mut config = RunConfig::from_project(
+            &serde_json::from_value(serde_json::json!({"id":"sim","name":"sim","activityQuest":free})).unwrap(),
+        );
+        assert_eq!(selected(&config, None, Server::Cn).unwrap(), Some(free.clone()));
+        assert!(selected(&config, None, Server::Jp).is_err());
+        config.maintenance_id = Some("resume".into());
+        assert!(selected(&config, None, Server::Cn).unwrap().is_none());
+
+        let route = |activity: Option<u32>| -> cn_bond_workflow::BondRoute {
+            serde_json::from_value(serde_json::json!({
+                "questId":700, "title":quest().title, "ap":40, "ember":false, "token":"t", "serial":"s",
+                "enteredAt":1, "activity":activity.map(|pods| serde_json::json!({"kind":"grand","stormPods":pods})),
+            }))
+            .unwrap()
+        };
+        assert!(route_matches(&route(None), &quote(40, 0, false), true, false));
+        assert!(route_matches(&route(Some(1)), &quote(40, 1, false), false, false));
+        // Neither may take the place of the other, nor a route with another price.
+        assert!(!route_matches(&route(None), &quote(40, 0, false), false, false));
+        assert!(!route_matches(&route(Some(0)), &quote(40, 0, false), true, false));
+        assert!(!route_matches(&route(None), &quote(20, 0, false), true, false));
+        assert!(!route_matches(&route(None), &quote(40, 0, false), true, true));
     }
     #[test]
     fn battle_lease_prevents_duplicate_start_and_menu_interleaving_through_ingress() {

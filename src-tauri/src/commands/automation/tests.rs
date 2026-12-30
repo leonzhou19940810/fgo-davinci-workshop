@@ -177,6 +177,7 @@ fn requested_team() -> crate::models::Project {
         quest_id: 9001,
         ap: 40,
         storm_pods: 1,
+        free_quest: false,
     });
     project.bond_rotation = Some(crate::BondRotationSettings {
         enabled: true,

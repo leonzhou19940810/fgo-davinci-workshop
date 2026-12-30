@@ -514,8 +514,12 @@ impl InventoryEnhanceSettings {
 #[serde(rename_all = "camelCase")]
 pub struct ActivityQuestTarget {
     pub quest_id: u32,
+    /// The most a run may cost. A discount passes, a higher price stops.
     pub ap: u32,
     pub storm_pods: u32,
+    /// A free quest on a chapter map. Grand duels and raids have their own entrance.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub free_quest: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]

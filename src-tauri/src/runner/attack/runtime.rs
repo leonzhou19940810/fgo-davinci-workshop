@@ -95,6 +95,7 @@ impl Runner {
                 attack_mode: AttackMode::Normal,
                 critical_strategy: CriticalAttackStrategy::default(),
                 advanced_card_strategy: AdvancedCardStrategy::default(),
+                card_combo: None,
             };
             if !self.execute_turn_skills(&turn)? {
                 return Ok(false);
@@ -172,6 +173,7 @@ impl Runner {
             attack_mode: AttackMode::Normal,
             critical_strategy: CriticalAttackStrategy::default(),
             advanced_card_strategy: AdvancedCardStrategy::default(),
+            card_combo: None,
         };
         if !self.execute_turn_skills(&prep_turn)? {
             return Ok(false);
@@ -261,11 +263,14 @@ impl Runner {
             self.battle.current_turn_index,
         )
         .cloned();
+        let combo = self.active_card_combo();
         let recognize_command_cards = normal_scenes_need_command_card_recognition(&self.scenes)
+            || combo.is_some()
             || self.config.prefer_higher_critical_chance;
         let tolerate_missing_owners = current_turn
             .as_ref()
             .is_some_and(|turn| turn.attack_mode == AttackMode::Critical)
+            || combo.is_some()
             || self.config.prefer_higher_critical_chance;
         let Some((cards, nps)) =
             self.read_attack_state(&party_ids, recognize_command_cards, tolerate_missing_owners)?
@@ -281,6 +286,7 @@ impl Runner {
                 &party_ids,
                 &party_supports,
                 Some(&fallback),
+                None,
             )?;
             return Ok(());
         }
@@ -292,13 +298,16 @@ impl Runner {
                 .unwrap_or_default()
             {
                 AttackMode::Normal => {
-                    self.emit("Attack", "普通模式：按配置的攻击优先级选卡");
+                    if combo.is_none() {
+                        self.emit("Attack", "普通模式：按配置的攻击优先级选卡");
+                    }
                     self.pick_and_tap_attack_cards(
                         &cards,
                         &nps,
                         &party_ids,
                         &party_supports,
                         None,
+                        combo,
                     )?;
                 }
                 AttackMode::Critical => {

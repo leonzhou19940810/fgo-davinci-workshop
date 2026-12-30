@@ -262,6 +262,7 @@ export function CriticalStrategyEditor({
         </DndContext>
       </div>
       <p className="command-priority-hint">从左到右为优先顺序，可拖动调整。</p>
+      <p className="command-priority-hint">暴击模式不放宝具，相邻的卡尽量换从者。想放宝具又多暴击，用普通模式的「暴击优先」。</p>
     </div>
   );
 }

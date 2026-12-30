@@ -1440,7 +1440,7 @@ fn firewall_single_quest_start_timeout_explains_terminal_without_tapping() {
         "助战",
         "编队",
         "推图",
-        "戴冠关卡",
+        "运行设置",
     ] {
         assert!(message.contains(hint), "{message}");
     }

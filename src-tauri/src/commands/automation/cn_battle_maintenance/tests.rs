@@ -11,6 +11,7 @@ fn failed_initial_navigation_can_retry_but_uncertain_consumption_keeps_journal()
         quest_id: 700,
         ap: 40,
         storm_pods: 1,
+        free_quest: false,
     });
     assert!(!discard_unentered_activity(&mut task, true));
     assert_ne!(task.summary.phase, MaintenancePhase::Cancelled);

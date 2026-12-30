@@ -285,6 +285,19 @@ impl SkillActivationProbe {
 }
 
 impl Runner {
+    /// A skill that is not unlocked has no icon. A tap there opens the servant's
+    /// details instead. Every servant has the first skill, so its icon must be
+    /// readable in the same frame. Otherwise nothing is known and the slot counts
+    /// as present.
+    pub(super) fn servant_skill_locked(&mut self, pos: Point) -> AutomationResult<bool> {
+        let Some(row) = SERVANT_SKILLS.iter().find(|row| row[1..].contains(&pos)) else {
+            return Ok(false);
+        };
+        let reading = self.observations().skill_icon_edges(&[row[0], pos]);
+        let edges = self.recoverable_probe(reading)?;
+        Ok(matches!(edges.as_deref(), Ok([first, slot]) if *first >= 0.9 && *slot < 0.6))
+    }
+
     fn skill_slot_luma(&mut self, pos: Point) -> Option<f64> {
         self.observations().slot_luma(pos).ok()
     }

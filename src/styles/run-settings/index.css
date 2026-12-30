@@ -485,3 +485,41 @@
 .battle-page .battle-maintenance-panel { min-height: 0; padding-bottom: 16px; }
 .battle-page .battle-recovery-card > .battle-recovery-balance { font-size: 12px; line-height: 18px; font-weight: 400; color: var(--gray-11); }
 .battle-resource-toolbar { padding: 0 var(--run-content-inset); flex: 0 0 auto; min-height: 38px; }
+
+.battle-page .battle-activity-panel .activity-quest-mode { align-self: flex-start; max-width: 100%; }
+.free-quest-results {
+  display: flex;
+  flex-direction: column;
+  max-height: 232px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  border: 1px solid var(--gray-a5);
+  border-radius: var(--radius-2);
+  background: var(--color-panel-translucent);
+}
+.free-quest-result {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--gray-a3);
+  background: transparent;
+  color: var(--gray-12);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.free-quest-result:last-child { border-bottom: 0; }
+.free-quest-result:hover:not(:disabled) { background: var(--accent-a3); }
+.free-quest-result:focus-visible { outline: 2px solid var(--accent-8); outline-offset: -2px; }
+.free-quest-result:disabled { cursor: default; opacity: .5; }
+.free-quest-result-copy { display: flex; flex-direction: column; min-width: 0; }
+.free-quest-result-title,
+.free-quest-result-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.free-quest-result-title { font-size: var(--font-size-2); line-height: var(--line-height-2); font-weight: 500; }
+.free-quest-result-meta { font-size: var(--font-size-1); line-height: var(--line-height-1); color: var(--gray-11); }
+.free-quest-result-ap { font-size: var(--font-size-1); color: var(--accent-11); font-variant-numeric: tabular-nums; white-space: nowrap; }

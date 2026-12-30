@@ -10,6 +10,7 @@ include!("tests/noble_phantasm.rs");
 include!("tests/attack_observation.rs");
 include!("tests/result_screens.rs");
 include!("tests/critical_attack.rs");
+include!("tests/normal_card_combo.rs");
 include!("tests/skill_actions.rs");
 include!("tests/support_search.rs");
 include!("tests/support_equipment.rs");

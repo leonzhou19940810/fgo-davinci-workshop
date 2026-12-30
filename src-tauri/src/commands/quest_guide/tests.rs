@@ -992,3 +992,59 @@ fn raid_entry_cost_rejects_stale_targets_and_preserves_grand_discounts() {
     };
     assert_eq!(grand.with_entry_cost(20, 0).unwrap().ap, 20);
 }
+
+#[test]
+fn every_listed_free_quest_can_be_started_and_is_found_by_chapter_place_title_and_id() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/data-pack");
+    let (mut guide, manifest) = pack::verify_and_decode_pack(&dir).unwrap();
+    let now = manifest.built_at;
+    let all = guide.search_free("", now);
+    assert!(all.total > 200, "only {} free quests", all.total);
+    assert_eq!(all.quests.len(), FREE_QUEST_PAGE);
+    let picked = all.quests[0].clone();
+    assert_eq!((picked.kind.as_str(), picked.storm_pods), ("free", 0));
+    for query in [
+        picked.title.clone(),
+        picked.spot.clone(),
+        picked.war.clone(),
+        format!("  {} ", picked.quest_id),
+    ] {
+        let found = guide.search_free(&query, now);
+        assert!(found.quests.contains(&picked), "{query} does not find {picked:?}");
+        for quest in &found.quests {
+            // What can be picked can be looked up again by the run.
+            assert_eq!(&guide.free_quest(quest.quest_id, now).unwrap(), quest);
+            assert!(guide.navigation_map(quest.quest_id).is_some());
+        }
+    }
+    let nothing = guide.search_free("没有这样的关卡", now);
+    assert_eq!((nothing.total, nothing.pod_quests), (0, 0));
+    // 冻土的试炼 takes 40 AP and a storm pod. Its AP alone must never stand for the price.
+    let pods = guide.quests.iter().filter(|q| q.kind == "free" && q.storm_pods > 0).count();
+    assert!(pods > 0 && all.pod_quests == pods);
+    assert!(guide.free_quest(93040101, now).unwrap_err().contains("风暴罐"));
+    let found = guide.search_free("93040101", now);
+    assert_eq!((found.total, found.pod_quests), (0, 1));
+    let other = guide.quests.iter().find(|q| q.kind == "grand").unwrap().id;
+    assert!(guide.free_quest(other, now).is_err());
+    assert!(guide.free_quest(1, now).is_err());
+
+    let index = guide.quests.iter().position(|q| q.id == picked.quest_id).unwrap();
+    let original = guide.quests[index].clone();
+    for change in [
+        |q: &mut Row| q.ap = None,
+        |q: &mut Row| q.no_battle = true,
+        |q: &mut Row| q.closed_at = 1,
+        |q: &mut Row| q.opened_at = i64::MAX,
+        |q: &mut Row| q.spot.clear(),
+        |q: &mut Row| q.storm_pods = 1,
+    ] {
+        guide.quests[index] = original.clone();
+        change(&mut guide.quests[index]);
+        assert!(guide.free_quest(picked.quest_id, now).is_err());
+        assert_eq!(guide.search_free(&picked.quest_id.to_string(), now).total, 0);
+    }
+    guide.quests[index] = original;
+    guide.maps = None;
+    assert!(guide.free_quest(picked.quest_id, now).unwrap_err().contains("地图"));
+}

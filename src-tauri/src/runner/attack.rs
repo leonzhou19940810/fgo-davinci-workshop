@@ -780,11 +780,13 @@ pub(crate) fn rect_center(r: &NormRect) -> Point {
 
 mod advanced_runtime;
 mod conditions;
+mod combo;
 mod critical;
 mod noble_phantasm;
 mod recognition;
 mod runtime;
 mod selection_runtime;
+pub(crate) use combo::choose_combo_picks;
 pub(crate) use conditions::*;
 pub(crate) use critical::*;
 pub(crate) use noble_phantasm::*;

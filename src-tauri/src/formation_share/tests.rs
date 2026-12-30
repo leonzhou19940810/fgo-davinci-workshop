@@ -310,3 +310,15 @@ fn local_recognition_fields_and_removed_capabilities_are_rejected() {
         .unwrap_err()
         .contains("升级"));
 }
+
+#[test]
+fn a_card_combo_travels_with_the_code_and_requires_the_strategy_capability() {
+    let mut value = entry();
+    assert!(!envelope(&encode(&value).unwrap()).to_string().contains("\"cb\""));
+    value["battleScenes"][0]["turns"][0]["cardCombo"] = json!("sameServant");
+    assert!(super::wire::required_features(&value).contains(&4));
+    let decoded = decode(&encode(&value).unwrap()).unwrap();
+    let turn = &decoded["battleScenes"][0]["turns"][0];
+    assert_eq!(turn["cardCombo"], "sameServant");
+    assert_eq!(turn["attackPriority"][0]["card"], "servant_1_np");
+}

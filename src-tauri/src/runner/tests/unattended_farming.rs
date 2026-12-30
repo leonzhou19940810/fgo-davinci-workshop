@@ -518,6 +518,8 @@ fn a_real_ap_prompt_over_a_level_up_page_is_still_an_ap_prompt() {
         "好友上限 107 108 行动力恢复",
         // From level 170 on the page also names a gift. Two reports of 2026-12-27.
         "御主等级 169 170 行动力已全部回复 圣晶石 1个",
+        // Read from a player's screenshot of 2026-12-30.
+        "等级提升 御主等级 等级15 LV.14 行动力上限 35 经验 △ 消耗上限 62 好友上限 迦勒底 56 行动力已全部回复",
     ] {
         assert!(!ap(notice), "{notice}");
         for dialog in [
@@ -526,6 +528,7 @@ fn a_real_ap_prompt_over_a_level_up_page_is_still_an_ap_prompt() {
             "圣晶石 1,400个持有",
             "青铜树苗",
             "是否执行",
+            "消耗数：4个",
             "取消",
             "关闭",
         ] {

@@ -160,8 +160,10 @@ pub(crate) fn is_cn_summon_dialogue_overlay(
 
 /// The master level-up notice says AP was refilled, but it is not a dialog and
 /// spends nothing. From level 170 on it also names 圣晶石 as a gift. Any item, cost
-/// or button of a real prompt keeps the veto.
+/// or button of a real prompt keeps the veto. Lower levels also raise the party
+/// cost, and that row (`消耗上限 62 63`) is not a price.
 fn is_master_level_up_notice(text: &str) -> bool {
+    let text = text.replace("消耗上限", "");
     ["御主等级", "好友上限", "LEVELUP"]
         .iter()
         .any(|word| text.contains(word))
