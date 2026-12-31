@@ -6618,6 +6618,21 @@ fn a_list_that_still_slides_is_not_tapped() {
     assert!(matches!(slide.look(&resting), SlideLook::AtRest));
     // From then on the route scrolls by itself, and a list that never rests ends it.
     assert!(matches!(slide.look(&sliding), SlideLook::AtRest));
+    // The old page stood still, then the new one slides in.
+    for blank in [true, false] {
+        let mut slide = Slide::default();
+        assert!(matches!(slide.look(&advert), SlideLook::Again));
+        assert!(matches!(slide.look(&advert), SlideLook::AtRest));
+        slide.expect_page();
+        assert!(matches!(slide.look(&advert), SlideLook::AtRest));
+        slide.expect_page();
+        if blank {
+            assert!(matches!(slide.look(&[]), SlideLook::AtRest));
+        }
+        assert!(matches!(slide.look(&sliding), SlideLook::Again));
+        assert!(matches!(slide.look(&resting), SlideLook::Again));
+        assert!(matches!(slide.look(&resting), SlideLook::AtRest));
+    }
     let mut slide = Slide::default();
     let end = (0..40).find(|i| {
         let moved = [at("主线记录", 0.2 + f64::from(i % 5) * 0.1)];

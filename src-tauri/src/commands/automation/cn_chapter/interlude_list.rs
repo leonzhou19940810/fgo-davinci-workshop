@@ -195,6 +195,7 @@ pub(super) async fn open_main_interlude_story_list(
             let mut back_steps: usize = 0;
             let mut missing_menu: usize = 0;
             for _ in 0..48 {
+                let just_before = std::mem::take(&mut terminal_before);
                 if in_archive { break; }
                 cancel.check()?;
                 abort_if_dangerous_resource_screen(cv, frame)?;
@@ -403,22 +404,17 @@ pub(super) async fn open_main_interlude_story_list(
                     }
                 }
 
-                if !terminal {
-                    terminal_before.clear();
-                }
                 if terminal {
                     if let Some(point) = archive_entry(&banners, ARCHIVE_MAIN_INTERLUDE) {
                         // The list still slides after 关闭. Tap what stays in place.
-                        if !banners_at_rest(&terminal_before, &banners) {
+                        if !banners_at_rest(&just_before, &banners) {
                             terminal_before = banners;
                             capture_fresh_frame(cv, device, frame, cancel)?;
                             continue;
                         }
-                        terminal_before.clear();
                         tap_and_refresh(cv, device, frame, cancel, size, point, 750)?;
                         continue;
                     }
-                    terminal_before.clear();
                     let state: Vec<_> = banners
                         .iter()
                         .filter(|r| {

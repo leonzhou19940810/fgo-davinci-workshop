@@ -311,9 +311,9 @@ export function checkImplementation(root) {
   const chapterTests = rust("commands/automation/cn_chapter/tests");
   requireCheck(/let has_top_left_control =[\s\S]*if has_top_left_control[\s\S]*RouteAction::Arrived[\s\S]*self\.unsettled_ui_frames < 8/.test(chapterRouting) &&
     /self\.button_waits \+= 1;\s*if self\.button_waits < 6 \{\s*return Ok\(ListingAction::Wait\);/.test(chapterRouting) &&
-    /RouteAction::Wait => \{\s*need_fresh = true;\s*\}/.test(chapterRuntime) &&
+    /RouteAction::Wait => \{\s*need_fresh = true;\s*slide\.expect_page\(\);\s*\}/.test(chapterRuntime) &&
     chapterTests.includes("fn chapter_entry_waits_for_top_left_control_slide_in_before_arriving_or_failing"),
-    "Chapter entry routing must wait for top-left control slide-in, require a fresh frame after RouteAction::Wait, and keep ListingRoute bounded.");
+    "Chapter entry routing must wait for top-left control slide-in, require a fresh frame and a list at rest after RouteAction::Wait, and keep ListingRoute bounded.");
   requireCheck(/resolve_free_card_title\(&mut scratch, title\)/.test(chapterRouting) &&
     /const FREE_LISTING_AREA:\s*\[f64;\s*4\]\s*=\s*\[0\.596,\s*0\.13,\s*0\.285,\s*0\.70\];/.test(freeRuntime) &&
     (freeRuntime.match(/resolve_free_card_title\(&mut rows,/g) || []).length >= 4 &&

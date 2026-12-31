@@ -213,6 +213,7 @@ impl ChapterNavigation<'_> {
                 }
                 RouteAction::Wait => {
                     need_fresh = true;
+                    slide.expect_page();
                 }
                 RouteAction::Tap(point) => {
                     eprintln!("[chapter route] tap {:.3},{:.3}", point.x, point.y);

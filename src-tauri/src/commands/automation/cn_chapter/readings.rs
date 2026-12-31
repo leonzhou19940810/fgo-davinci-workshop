@@ -775,7 +775,13 @@ pub(super) struct Slide {
 }
 
 impl Slide {
+    /// The route waits for another page, which may slide in again.
+    pub(super) fn expect_page(&mut self) {
+        self.rested = false;
+    }
+
     pub(super) fn look(&mut self, banners: &[OcrFragment]) -> SlideLook {
+        let before = std::mem::replace(&mut self.before, banners.to_vec());
         if self.rested {
             return SlideLook::AtRest;
         }
@@ -783,11 +789,11 @@ impl Slide {
             self.before.clear();
             return SlideLook::AtRest;
         }
-        self.rested = banners_at_rest(&self.before, banners);
+        self.rested = banners_at_rest(&before, banners);
         if self.rested {
+            self.looks = 0;
             return SlideLook::AtRest;
         }
-        self.before = banners.to_vec();
         self.looks += 1;
         if self.looks >= 12 {
             return SlideLook::NeverRests;
