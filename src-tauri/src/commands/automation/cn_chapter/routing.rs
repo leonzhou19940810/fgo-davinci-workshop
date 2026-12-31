@@ -471,7 +471,6 @@ impl ChapterRoute {
                 }
             }
             if view.terminal {
-                // Counted anew on the way back up, where every banner passes once more.
                 self.saw_unread_archive |= has_unread_archive(&view.banners);
                 let wanted_archive = primary_archive.or(self.seeking_fallback_archive);
                 if let Some(arch) = wanted_archive {
@@ -582,7 +581,8 @@ impl ChapterRoute {
                     )));
                 }
                 self.saw_readable_down_end = true;
-                self.saw_unread_archive = false;
+                // Every banner passes once more on the way up, except those already here.
+                self.saw_unread_archive = has_unread_archive(&view.banners);
                 self.upward = true;
                 self.search_states.clear();
                 self.scrolls = 0;
@@ -652,6 +652,9 @@ const SERPENTINE_SWEEP: &[(f64, f64)] = &[
     (0.0, 0.26),
 ];
 
+/// Catalog units per screen. The zoom is the same on every chapter map.
+pub(super) const MAP_SCALE: (f64, f64) = (960.0, 540.0);
+
 /// Pure map-panning state machine covering:
 /// - Adaptive pixel-per-screen calibration from consecutive frames,
 /// - Strict total drag budget scaled to map dimensions (e.g. OC4 2048×3440 -> 30 drags),
@@ -696,7 +699,7 @@ impl PanPlanner {
         };
         Self {
             geometry_trusted,
-            scale: (960.0, 540.0),
+            scale: MAP_SCALE,
             gain: (1.0, 1.0),
             lb7_mode,
             max_pans,
@@ -975,11 +978,24 @@ impl ListingScroll {
             .filter(|r| r.ocr_confidence >= 0.90)
             .collect();
         // On a list that stands still the class icons pulse, 新！ shines, notices of
-        // campaigns take turns and the map shows through. Only titles count, and they
-        // all start at the left edge of the card's text.
+        // campaigns take turns and the map shows through. Only titles count. They start
+        // at the left edge of the card's text, and no title is right below a price.
+        let prices: Vec<f64> = readable_rows
+            .iter()
+            .filter(|r| r.region.x < TITLE_LEFT_LIMIT)
+            .filter(|r| {
+                let text = canonical(&r.text);
+                text.strip_prefix("AP").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+            })
+            .map(|r| r.region.y + r.region.h * 0.5)
+            .collect();
+        let is_notice = |r: &OcrFragment| {
+            let y = r.region.y + r.region.h * 0.5;
+            prices.iter().any(|price| (0.02..=0.08).contains(&(y - price)))
+        };
         let sig: Vec<(String, i32)> = readable_rows
             .into_iter()
-            .filter(|r| r.region.x < TITLE_LEFT_LIMIT)
+            .filter(|r| r.region.x < TITLE_LEFT_LIMIT && !is_notice(r))
             .filter(|r| is_readable_quest_title_fragment(&r.text) && canonical(&r.text) != "新")
             .map(|r| (canonical(&r.text), (r.region.y * 30.).round() as i32))
             .collect();

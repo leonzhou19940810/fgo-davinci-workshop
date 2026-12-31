@@ -21,7 +21,7 @@ use super::readings::{
 };
 use super::routing::{
     ChapterRoute, ListingAction, ListingRoute, MenuObservation, PanAction, PanPlanner,
-    RouteAction,
+    RouteAction, MAP_SCALE,
 };
 
 pub(super) struct Arrival {
@@ -354,6 +354,7 @@ pub(super) fn open_chapter_spot_listing(
 
     {
         let (w, h) = size;
+        let names: Vec<_> = spot_names.iter().map(|s| spot_label(s)).collect();
         let scan_spots = |cv: &mut SidecarClient, fresh| {
             observe_map_frame(
                 app,
@@ -366,26 +367,33 @@ pub(super) fn open_chapter_spot_listing(
                     if current != size {
                         return Err("地图尺寸已变化，请重新定位".into());
                     }
-                    scan_map_spots(map, catalog, retry, |area| {
+                    let mut rows = scan_map_spots(map, catalog, retry, |area| {
                         read_map(cv, frame, cancel, area)
-                    })
+                    })?;
+                    // On the same frame, or the name could belong to a map moved since.
+                    if let Some(area) = missed_label_area(&rows, map, spot_names, target, MAP_SCALE) {
+                        let is_target = |r: &OcrFragment| names.contains(&spot_label(&r.text));
+                        let mut closer = read_map(cv, frame, cancel, area)?;
+                        closer.retain(is_target);
+                        if !closer.is_empty() {
+                            rows.retain(|r| !is_target(r));
+                            rows.append(&mut closer);
+                        }
+                    }
+                    Ok(rows)
                 },
             )
         };
         let mut planner = PanPlanner::new(map);
         let point = loop {
-            let mut rows = match prefetched_rows.take() {
+            let rows = match prefetched_rows.take() {
+                // Read before the target was known to be missing. Look again, closer.
+                Some(rows) if missed_label_area(&rows, map, spot_names, target, MAP_SCALE).is_some() => {
+                    scan_spots(cv, false)?
+                }
                 Some(rows) => rows,
                 None => scan_spots(cv, false)?,
             };
-            if let Some(area) = missed_label_area(&rows, map, spot_names, target, planner.scale) {
-                let names: Vec<_> = spot_names.iter().map(|s| spot_label(s)).collect();
-                rows.extend(
-                    read_map(cv, frame, cancel, area)?
-                        .into_iter()
-                        .filter(|r| names.contains(&spot_label(&r.text))),
-                );
-            }
             let retry_wait = match planner.next_safe(
                 &rows,
                 map,

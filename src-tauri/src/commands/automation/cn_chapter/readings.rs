@@ -1406,15 +1406,14 @@ pub(super) fn missed_label_area(
     if is_lb7_map(map) || !map_geometry_trust(map) || !is_valid_spot_coord(target.0, target.1, map) {
         return None;
     }
-    let targets: HashSet<_> = names.iter().map(|s| spot_label(s)).collect();
+    if spot_point_disambiguated(rows, names, target, map, scale).is_some() {
+        return None;
+    }
     let labels: Vec<_> = rows
         .iter()
         .filter(|r| r.ocr_confidence >= 0.92)
         .map(|r| (spot_label(&r.text), r.region))
         .collect();
-    if labels.iter().any(|(label, _)| targets.contains(label)) {
-        return None;
-    }
     let (x, y) = labels
         .iter()
         .filter(|(label, _)| labels.iter().filter(|(other, _)| other == label).count() == 1)

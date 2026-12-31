@@ -2166,10 +2166,10 @@ fn listing_scroll_finds_deep_free_quest_and_detects_locked_spot() {
             at("AP12", 0.62, 0.28, 1.0),
             at("码头", 0.75, 0.53, if look % 3 == 0 { 0.99 } else { 0.80 }),
         ];
-        rows.push(if look % 4 < 2 {
-            at("友情点获得量2倍！举办其", 0.68, 0.33, 0.94)
-        } else {
-            at("亚种AP消耗永久减半举办期间", 0.66, 0.33, 1.0)
+        rows.push(match look % 3 {
+            0 => at("友情点获得量2倍！举办其", 0.68, 0.33, 0.94),
+            1 => at("亚种AP消耗永久减半举办期间", 0.66, 0.33, 1.0),
+            _ => at("可使用续关道具！", 0.617, 0.33, 1.0),
         });
         match notices.next(&rows, &[], "公众集会堂", "审判房间") {
             ListingScrollAction::Scroll { .. } => {}
@@ -6484,6 +6484,15 @@ fn a_chapter_behind_an_unread_archive_is_never_called_closed() {
         route.next_typed(&view, &map, &[]).err()
     });
     assert!(matches!(result, Some(NavError::ChapterNotFound(_))));
+    // But one that is still not read at the bottom has not passed since.
+    let mut route = ChapterRoute::default();
+    let result = (0..14).find_map(|i| {
+        let mut banners = terminal_archives(Some(("l", 0.55)));
+        banners.retain(|r| i < 3 || !(r.text == "主线记录" || r.text == "l"));
+        let view = MenuObservation { banners, ..observation("终端", "通知", &[], true) };
+        route.next_typed(&view, &map, &[]).err()
+    });
+    assert!(matches!(result, Some(NavError::Uncertain(_))));
     // A new account has no archive at all, and its later chapters really are closed.
     let mut fresh = terminal_archives(None);
     fresh.retain(|r| !r.text.contains("主线记录"));
@@ -6562,6 +6571,9 @@ fn a_small_name_missed_on_the_whole_map_is_looked_for_in_a_close_up() {
     assert!(area(&seen, "荒川之原", (382., 662.)).is_none());
     assert!(area(&[seen[0].clone(), row("后山", 0.51, 0.41)], "后山", (1035., 258.)).is_none());
     assert!(area(&[], "后山", (1035., 258.)).is_none());
+    // Two characters read with 0.85 are enough to be tapped, so nothing is missing.
+    let faint = OcrFragment { ocr_confidence: 0.85, ..row("后山", 0.51, 0.41) };
+    assert!(area(&[seen[0].clone(), faint], "后山", (1035., 258.)).is_none());
 }
 
 #[test]
