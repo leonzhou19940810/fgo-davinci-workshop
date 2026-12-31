@@ -241,25 +241,38 @@ pub(super) fn listing_plaque(
 ) -> ListingPlaque {
     let targets: HashSet<_> = target_names.iter().map(|s| spot_label(s)).collect();
     let known = catalog_labels(map);
-    let mut hit: Option<(String, bool)> = None;
     let Some(hits) = spot_hits(rows, |s| targets.contains(s) || known.contains(s)) else {
         return ListingPlaque::Ambiguous;
     };
-    for (label, _) in hits {
-        // A dim copy of the foreground plaque can remain visible on the map.
-        if let Some((previous, _)) = &hit {
-            if previous != &label {
-                return ListingPlaque::Ambiguous;
-            }
-        } else {
-            let target = targets.contains(&label);
-            hit = Some((label, target));
-        }
+    // A dim copy of the foreground plaque can remain visible on the map.
+    let only = |hits: &[&(String, Point)]| {
+        let label = &hits.first()?.0;
+        hits.iter()
+            .all(|(other, _)| other == label)
+            .then(|| ListingPlaque::Unique(targets.contains(label)))
+    };
+    let all: Vec<_> = hits.iter().collect();
+    if all.is_empty() {
+        return ListingPlaque::Missing;
     }
-    hit.map_or(ListingPlaque::Missing, |(_, target)| {
-        ListingPlaque::Unique(target)
-    })
+    // A neighbour like 丹佛 next to 卡尼 shines through. The plaque of the open place
+    // is always drawn at the same point, in every chapter.
+    only(&all)
+        .or_else(|| {
+            let drawn: Vec<_> = hits
+                .iter()
+                .filter(|(_, p)| {
+                    (p.x - OPEN_PLAQUE.0).abs() <= 0.012 && (p.y - OPEN_PLAQUE.1).abs() <= 0.012
+                })
+                .collect();
+            only(&drawn)
+        })
+        .unwrap_or(ListingPlaque::Ambiguous)
 }
+
+/// Centre of the plaque of an open place. Within 0.002 on 35 frames of parts 1, 1.5
+/// and 2 and of the Ordeal Calls.
+const OPEN_PLAQUE: (f64, f64) = (0.275, 0.675);
 
 /// On CN chapter maps every spot's clickable icon sits directly above its dark
 /// name plaque (~0.075 screen height up). Closely stacked spots (e.g. OC3
@@ -713,12 +726,13 @@ pub(super) fn archive_number(rows: &[OcrFragment]) -> Option<&'static str> {
 }
 /// The archive banners of the terminal. The lone 1 of 主线记录 1 is so thin that it is
 /// often not read at all, while 1.5 and 2 always are. A banner without anything beside
-/// its label is therefore the first one.
+/// its label is therefore the first one, unless it is cut off or behind 菜单.
 pub(super) fn terminal_archive_entry(banners: &[OcrFragment], number: &str) -> Option<Point> {
     archive_entry(banners, number).or_else(|| {
         let bare = banners
             .iter()
             .filter(|_| number == "1")
+            .filter(|r| in_full_view(r))
             .filter(|r| r.ocr_confidence >= 0.9 && r.text.replace(' ', "") == "主线记录")
             .find(|r| !has_number_beside(banners, r))?;
         Some(Point::new(
@@ -726,6 +740,10 @@ pub(super) fn terminal_archive_entry(banners: &[OcrFragment], number: &str) -> O
             bare.region.y + bare.region.h / 2.,
         ))
     })
+}
+
+fn in_full_view(banner: &OcrFragment) -> bool {
+    (0.18..=0.82).contains(&(banner.region.y + banner.region.h / 2.))
 }
 
 fn has_number_beside(rows: &[OcrFragment], label: &OcrFragment) -> bool {
@@ -739,7 +757,7 @@ fn has_number_beside(rows: &[OcrFragment], label: &OcrFragment) -> bool {
 /// A 主线记录 banner whose number is there but could not be read.
 pub(super) fn has_unread_archive(banners: &[OcrFragment]) -> bool {
     const NUMBERS: [&str; 3] = ["2", "1.5", "1"];
-    banners.iter().any(|r| {
+    banners.iter().filter(|r| in_full_view(r)).any(|r| {
         let label = r.text.replace(' ', "");
         let Some(number) = label.strip_prefix("主线记录") else {
             return false;
@@ -1376,6 +1394,45 @@ pub(super) fn map_pan_swipe_endpoints(dx: f64, dy: f64) -> (Point, Point) {
     (Point::new(from_x, from_y), Point::new(to_x, to_y))
 }
 
+/// Where the name of the target has to be on this frame, although it was not read
+/// there. Small names like 后山 get lost on the whole map but not in a close-up.
+pub(super) fn missed_label_area(
+    rows: &[OcrFragment],
+    map: &ChapterMap,
+    names: &[String],
+    target: (f64, f64),
+    scale: (f64, f64),
+) -> Option<[f64; 4]> {
+    if is_lb7_map(map) || !map_geometry_trust(map) || !is_valid_spot_coord(target.0, target.1, map) {
+        return None;
+    }
+    let targets: HashSet<_> = names.iter().map(|s| spot_label(s)).collect();
+    let labels: Vec<_> = rows
+        .iter()
+        .filter(|r| r.ocr_confidence >= 0.92)
+        .map(|r| (spot_label(&r.text), r.region))
+        .collect();
+    if labels.iter().any(|(label, _)| targets.contains(label)) {
+        return None;
+    }
+    let (x, y) = labels
+        .iter()
+        .filter(|(label, _)| labels.iter().filter(|(other, _)| other == label).count() == 1)
+        .filter_map(|(label, at)| {
+            let anchor = resolve_unique_anchor(&map.spots, label)?;
+            let (dx, dy) = ((target.0 - anchor.0) / scale.0, (target.1 - anchor.1) / scale.1);
+            Some((dx.hypot(dy), at.x + at.w * 0.5 + dx, at.y + at.h * 0.5 + dy))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, x, y)| (x, y))?;
+    let point = Point::new(x, y);
+    ((0.08..=0.92).contains(&x) && (0.14..=0.90).contains(&y) && !is_map_hud_zone(point)).then(|| {
+        let left = (x - 0.14).clamp(0.0, 0.72);
+        let top = (y - 0.09).clamp(0.08, 0.80);
+        [left, top, 0.28, 0.18]
+    })
+}
+
 // Use catalog geometry only to pan. A tap still requires an exact on-screen label.
 pub(super) fn map_drag_scaled(
     rows: &[OcrFragment],
@@ -1453,7 +1510,9 @@ fn is_cjk_ideograph(c: char) -> bool {
 }
 
 fn free_card_title_min_confidence(canonical_title: &str) -> f64 {
-    if canonical_title.chars().count() >= 6 && canonical_title.chars().all(is_cjk_ideograph) {
+    // Four matching characters in a row are no accident, and small thin ones like
+    // 千手千眼 are read right with 0.88.
+    if canonical_title.chars().count() >= 4 && canonical_title.chars().all(is_cjk_ideograph) {
         0.84
     } else {
         0.90
@@ -1502,6 +1561,8 @@ pub(super) fn resolve_free_card_title(
     rows: &mut Vec<OcrFragment>,
     title: &str,
 ) -> Result<Option<usize>, String> {
+    // 千 and 干 differ by a stroke. No place has two quests that differ only in it.
+    let canonical = |text: &str| canonical(text).replace('干', "千");
     let target = canonical(title);
     if target.is_empty() {
         return Ok(None);

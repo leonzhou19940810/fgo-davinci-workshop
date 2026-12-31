@@ -317,10 +317,10 @@ export function checkImplementation(root) {
   requireCheck(/resolve_free_card_title\(&mut scratch, title\)/.test(chapterRouting) &&
     /const FREE_LISTING_AREA:\s*\[f64;\s*4\]\s*=\s*\[0\.596,\s*0\.13,\s*0\.285,\s*0\.70\];/.test(freeRuntime) &&
     (freeRuntime.match(/resolve_free_card_title\(&mut rows,/g) || []).length >= 4 &&
-    /canonical_title\.chars\(\)\.count\(\) >= 6 && canonical_title\.chars\(\)\.all\(is_cjk_ideograph\)/.test(chapterReadings) &&
+    /canonical_title\.chars\(\)\.count\(\) >= 4 && canonical_title\.chars\(\)\.all\(is_cjk_ideograph\)/.test(chapterReadings) &&
     /let window = &line\[start\.\.start \+ win_len\];/.test(chapterReadings) &&
     chapterTests.includes("fn free_card_title_merges_same_line_splits_and_aligns_with_listing_scroll"),
-    "Free-quest title matching must unify resolve_free_card_title across probe/settle/entry/ListingScroll, restrict 0.84 to pure >=6 CJK titles, and merge only contiguous same-line windows.");
+    "Free-quest title matching must unify resolve_free_card_title across probe/settle/entry/ListingScroll, restrict 0.84 to pure >=4 CJK titles, and merge only contiguous same-line windows.");
   return errors;
 }
 

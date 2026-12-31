@@ -1,4 +1,5 @@
 use super::readings::{
+    listing_plaque, missed_label_area, resolve_free_card_title, ListingPlaque,
     archive_entry, archive_for, has_unread_archive, terminal_archive_entry, archive_number, banner_match, banner_point, canonical,
     chapter_matches, chapter_suffix, evaluate_banner_clear_status, is_bottom_right_map_hud,
     is_main_interlude_archive, is_map_hud_zone, map_geometry_trust, map_pan_swipe_endpoints,
@@ -2155,10 +2156,34 @@ fn listing_scroll_finds_deep_free_quest_and_detects_locked_spot() {
         ocr_confidence: conf,
         region: NormRect { x, y, w: 0.02, h: 0.03 },
     };
+    // Read at 公众集会堂: two notices take turns below the card and 新！ comes and goes.
+    let mut notices = ListingScroll::default();
+    let mut end = None;
+    for look in 0..20 {
+        let mut rows = vec![
+            at("西游记「独角兕大王之战」", 0.61, 0.175, 1.0),
+            at("新！", 0.614, 0.14, if look % 2 == 0 { 0.94 } else { 0.88 }),
+            at("AP12", 0.62, 0.28, 1.0),
+            at("码头", 0.75, 0.53, if look % 3 == 0 { 0.99 } else { 0.80 }),
+        ];
+        rows.push(if look % 4 < 2 {
+            at("友情点获得量2倍！举办其", 0.68, 0.33, 0.94)
+        } else {
+            at("亚种AP消耗永久减半举办期间", 0.66, 0.33, 1.0)
+        });
+        match notices.next(&rows, &[], "公众集会堂", "审判房间") {
+            ListingScrollAction::Scroll { .. } => {}
+            other => {
+                end = Some(other);
+                break;
+            }
+        }
+    }
+    assert!(matches!(end, Some(ListingScrollAction::Locked(_))), "{end:?}");
     let mut end = None;
     for look in 0..20 {
         let rows = [
-            at("熊熊燃烧的森林", 0.66, 0.174 + 0.004 * f64::from(look % 3), 1.0),
+            at("熊熊燃烧的森林", 0.61, 0.174 + 0.004 * f64::from(look % 3), 1.0),
             at("AP15", 0.63, 0.28, 1.0),
             at("友情点获得量2倍！举办期间6日", 0.80, 0.34, 1.0),
             at("X", 0.93, 0.17, if look % 2 == 0 { 0.97 } else { 0.89 }),
@@ -4512,8 +4537,8 @@ fn free_card_title_merges_same_line_splits_and_aligns_with_listing_scroll() {
         ListingScrollAction::Found(_, Some(0))
     ));
 
-    // 2. Long 6+ CJK exact canonical match accepts >= 0.84 (and CJK variant `毀 -> 毁`),
-    //    while short titles (< 6 CJK chars) still strictly enforce >= 0.90.
+    // 2. Exact match of 4+ CJK characters accepts >= 0.84 (and CJK variant `毀 -> 毁`),
+    //    while titles of up to 3 still strictly enforce >= 0.90.
     let mut variant_rows = vec![
         frag("埋入雪中的烧毀废墟", 0.606, 0.220, 0.14, 0.86),
         frag("AP0", 0.612, 0.285, 0.042, 0.99),
@@ -4528,9 +4553,9 @@ fn free_card_title_merges_same_line_splits_and_aligns_with_listing_scroll() {
         ListingScrollAction::Found(_, Some(0))
     ));
 
-    let mut short_low = vec![frag("雏芥子之园", 0.606, 0.220, 0.08, 0.88)];
+    let mut short_low = vec![frag("大桥头", 0.606, 0.220, 0.08, 0.88)];
     assert_eq!(
-        resolve_free_card_title(&mut short_low, "雏芥子之园").unwrap(),
+        resolve_free_card_title(&mut short_low, "大桥头").unwrap(),
         None
     );
 
@@ -6423,6 +6448,11 @@ fn the_first_archive_is_found_although_its_thin_number_is_not_read() {
         assert!(terminal_archive_entry(&rows, "2").is_none());
         assert!(!has_unread_archive(&rows));
     }
+    // Cut off at the bottom, where 菜单 hides the 1.5 as well, it proves nothing.
+    let mut cut = terminal_archives(None);
+    cut.retain(|r| r.text == "主线记录" || r.text == "菜单");
+    cut[0].region.y = 0.90;
+    assert!(terminal_archive_entry(&cut, "1").is_none() && !has_unread_archive(&cut));
     // Something stands there but is not a number: neither taken for the first one nor ignored.
     let rows = terminal_archives(Some(("l", 0.55)));
     assert!(terminal_archive_entry(&rows, "1").is_none() && has_unread_archive(&rows));
@@ -6444,8 +6474,104 @@ fn a_chapter_behind_an_unread_archive_is_never_called_closed() {
         (0..12).find_map(|_| route.next_typed(&view, &map, &[]).err())
     };
     assert!(matches!(end(terminal_archives(Some(("l", 0.55)))), Some(NavError::Uncertain(_))));
+    // One bad look on the way down is made good on the way up.
+    let mut route = ChapterRoute::default();
+    let looks = [Some(("l", 0.55)), None];
+    let result = (0..14).find_map(|i| {
+        let mut banners = terminal_archives(looks[usize::from(i > 0)]);
+        banners.retain(|r| i == 0 || r.text != "主线记录");
+        let view = MenuObservation { banners, ..observation("终端", "通知", &[], true) };
+        route.next_typed(&view, &map, &[]).err()
+    });
+    assert!(matches!(result, Some(NavError::ChapterNotFound(_))));
     // A new account has no archive at all, and its later chapters really are closed.
     let mut fresh = terminal_archives(None);
     fresh.retain(|r| !r.text.contains("主线记录"));
     assert!(matches!(end(fresh), Some(NavError::ChapterNotFound(_))));
+}
+
+/// Read from the game on 2026-12-31 with 卡尼 of 第五特异点 open.
+#[test]
+fn a_neighbour_shining_through_does_not_hide_which_place_is_open() {
+    let spot = |id, name: &str| MapSpot {
+        id,
+        name: name.into(),
+        aliases: vec![],
+        x: 100.0 * id as f64,
+        y: 100.0,
+        quests: vec![],
+    };
+    let map = ChapterMap {
+        war: "第五特异点".into(),
+        long_name: "第五特异点\n北美神话大战 合众为一".into(),
+        image: None,
+        width: 2048,
+        height: 2048,
+        spots: vec![spot(1, "卡尼"), spot(2, "丹佛"), spot(3, "里弗顿")],
+    };
+    let row = |text: &str, x: f64, y: f64| OcrFragment {
+        text: text.into(),
+        ocr_confidence: 1.0,
+        region: NormRect { x: x - 0.02, y: y - 0.02, w: 0.04, h: 0.04 },
+    };
+    let read = |rows: &[OcrFragment], target: &str| listing_plaque(rows, &map, &[target.into()]);
+    let open = [row("丹佛", 0.405, 0.656), row("卡尼", 0.276, 0.675)];
+    assert_eq!(read(&open, "卡尼"), ListingPlaque::Unique(true));
+    assert_eq!(read(&open, "丹佛"), ListingPlaque::Unique(false));
+    // Without the plaque in its place two names still prove nothing.
+    let map_only = [row("丹佛", 0.405, 0.656), row("里弗顿", 0.30, 0.61)];
+    assert_eq!(read(&map_only, "丹佛"), ListingPlaque::Ambiguous);
+    assert_eq!(read(&[], "丹佛"), ListingPlaque::Missing);
+}
+
+/// 下总国 as read from the game on 2026-12-31, with 后山 in plain sight above 草庵.
+#[test]
+fn a_small_name_missed_on_the_whole_map_is_looked_for_in_a_close_up() {
+    let spot = |id, name: &str, x, y| MapSpot {
+        id,
+        name: name.into(),
+        aliases: vec![],
+        x,
+        y,
+        quests: vec![MapQuest { id: id * 10, name: "free".into(), kind: "free".into() }],
+    };
+    let map = ChapterMap {
+        war: "亚种平行世界".into(),
+        long_name: "亚种平行世界\n尸山血河舞台 下总国".into(),
+        image: None,
+        width: 2048,
+        height: 1434,
+        spots: vec![
+            spot(20306, "草庵", 1156., 421.),
+            spot(20314, "后山", 1035., 258.),
+            spot(20316, "荒川之原", 382., 662.),
+        ],
+    };
+    let row = |text: &str, x: f64, y: f64| OcrFragment {
+        text: text.into(),
+        ocr_confidence: 1.0,
+        region: NormRect { x: x - 0.02, y: y - 0.02, w: 0.04, h: 0.04 },
+    };
+    let area = |rows: &[OcrFragment], name: &str, at| {
+        missed_label_area(rows, &map, &[name.into()], at, (960., 540.))
+    };
+    let seen = [row("草庵", 0.63, 0.692)];
+    let [x, y, w, h] = area(&seen, "后山", (1035., 258.)).unwrap();
+    assert!(x < 0.48 && x + w > 0.54 && y < 0.38 && y + h > 0.44, "{x} {y}");
+    // Off the screen, or already read: nothing to look for.
+    assert!(area(&seen, "荒川之原", (382., 662.)).is_none());
+    assert!(area(&[seen[0].clone(), row("后山", 0.51, 0.41)], "后山", (1035., 258.)).is_none());
+    assert!(area(&[], "后山", (1035., 258.)).is_none());
+}
+
+#[test]
+fn a_short_title_read_right_but_faintly_is_not_called_closed() {
+    let card = |text: &str, conf| OcrFragment { ocr_confidence: conf, ..fragment(text) };
+    let find = |text: &str, conf, title: &str| {
+        resolve_free_card_title(&mut vec![card(text, conf), card("自由关卡", 1.0)], title).unwrap()
+    };
+    assert_eq!(find("千手千眼", 0.884, "千手千眼"), Some(0));
+    assert_eq!(find("千手干眼", 0.864, "千手千眼"), Some(0));
+    assert_eq!(find("千手千眼", 0.80, "千手千眼"), None);
+    assert_eq!(find("无名灵峰", 0.99, "千手千眼"), None);
 }

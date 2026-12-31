@@ -471,6 +471,7 @@ impl ChapterRoute {
                 }
             }
             if view.terminal {
+                // Counted anew on the way back up, where every banner passes once more.
                 self.saw_unread_archive |= has_unread_archive(&view.banners);
                 let wanted_archive = primary_archive.or(self.seeking_fallback_archive);
                 if let Some(arch) = wanted_archive {
@@ -581,6 +582,7 @@ impl ChapterRoute {
                     )));
                 }
                 self.saw_readable_down_end = true;
+                self.saw_unread_archive = false;
                 self.upward = true;
                 self.search_states.clear();
                 self.scrolls = 0;
@@ -927,8 +929,8 @@ pub(super) struct ListingScroll {
     confirmed_down_end: bool,
 }
 
-/// Level, class icons and the first-clear reward of a quest card start here.
-const CARD_ICONS_LEFT: f64 = 0.86;
+/// Titles start at 0.61, everything else that is readable on a card further right.
+const TITLE_LEFT_LIMIT: f64 = 0.65;
 
 /// The same titles in the same places, give or take the last movement of a swipe.
 fn same_listing(a: &[(String, i32)], b: &[(String, i32)]) -> bool {
@@ -972,12 +974,13 @@ impl ListingScroll {
             .iter()
             .filter(|r| r.ocr_confidence >= 0.90)
             .collect();
-        // The class icons on the right edge of a card pulse, so what is read there
-        // changes on a list that stands still.
+        // On a list that stands still the class icons pulse, 新！ shines, notices of
+        // campaigns take turns and the map shows through. Only titles count, and they
+        // all start at the left edge of the card's text.
         let sig: Vec<(String, i32)> = readable_rows
             .into_iter()
-            .filter(|r| r.region.x + r.region.w * 0.5 < CARD_ICONS_LEFT)
-            .filter(|r| is_readable_quest_title_fragment(&r.text))
+            .filter(|r| r.region.x < TITLE_LEFT_LIMIT)
+            .filter(|r| is_readable_quest_title_fragment(&r.text) && canonical(&r.text) != "新")
             .map(|r| (canonical(&r.text), (r.region.y * 30.).round() as i32))
             .collect();
         if sig.is_empty() {

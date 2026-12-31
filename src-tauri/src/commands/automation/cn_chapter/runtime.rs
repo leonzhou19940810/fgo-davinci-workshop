@@ -16,7 +16,7 @@ use std::time::Duration;
 use super::NavError;
 use super::readings::{
     ChapterCatalog, MapIdentity, archive_number, banner_match, canonical, chapter_matches,
-    header_is_empty, map_identity, map_pan_swipe_endpoints, spot_label,
+    header_is_empty, map_identity, map_pan_swipe_endpoints, missed_label_area, spot_label,
     spot_name_has_distinct_coords, spot_point, unique_label, world_header,
 };
 use super::routing::{
@@ -374,10 +374,18 @@ pub(super) fn open_chapter_spot_listing(
         };
         let mut planner = PanPlanner::new(map);
         let point = loop {
-            let rows = match prefetched_rows.take() {
+            let mut rows = match prefetched_rows.take() {
                 Some(rows) => rows,
                 None => scan_spots(cv, false)?,
             };
+            if let Some(area) = missed_label_area(&rows, map, spot_names, target, planner.scale) {
+                let names: Vec<_> = spot_names.iter().map(|s| spot_label(s)).collect();
+                rows.extend(
+                    read_map(cv, frame, cancel, area)?
+                        .into_iter()
+                        .filter(|r| names.contains(&spot_label(&r.text))),
+                );
+            }
             let retry_wait = match planner.next_safe(
                 &rows,
                 map,
