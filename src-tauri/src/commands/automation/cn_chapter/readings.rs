@@ -742,6 +742,23 @@ pub(super) fn terminal_archive_entry(banners: &[OcrFragment], number: &str) -> O
     })
 }
 
+/// Whether two looks show the list at the same place. Advertisements change by
+/// themselves, so what both have in common decides.
+pub(super) fn banners_at_rest(before: &[OcrFragment], now: &[OcrFragment]) -> bool {
+    let mut shared = 0;
+    for row in now {
+        let same: Vec<_> = before.iter().filter(|r| canonical(&r.text) == canonical(&row.text)).collect();
+        if same.is_empty() || canonical(&row.text) == "菜单" {
+            continue;
+        }
+        if !same.iter().any(|r| (r.region.y - row.region.y).abs() < 0.012) {
+            return false;
+        }
+        shared += 1;
+    }
+    shared > 0
+}
+
 fn in_full_view(banner: &OcrFragment) -> bool {
     (0.18..=0.82).contains(&(banner.region.y + banner.region.h / 2.))
 }

@@ -15,7 +15,7 @@ use std::path::Path;
 use std::time::Duration;
 use super::NavError;
 use super::readings::{
-    ChapterCatalog, MapIdentity, archive_number, banner_match, canonical, chapter_matches,
+    ChapterCatalog, MapIdentity, archive_number, banner_match, banners_at_rest, canonical, chapter_matches,
     header_is_empty, map_identity, map_pan_swipe_endpoints, missed_label_area, spot_label,
     spot_name_has_distinct_coords, spot_point, unique_label, world_header,
 };
@@ -65,6 +65,9 @@ impl ChapterNavigation<'_> {
         let mut shared_reads = 0;
         let mut route = ChapterRoute::with_skip_cleared_banner(skip_cleared_banner);
         let mut need_fresh = false;
+        // A list still slides after its page opened. A tap would hit what comes next.
+        let mut sliding = Some(Vec::new());
+        let mut slides = 0;
         eprintln!(
             "[chapter route] target={} title={} skip_cleared_banner={}",
             map.war, map.long_name, skip_cleared_banner
@@ -187,6 +190,15 @@ impl ChapterNavigation<'_> {
                     .map(|r| (&r.text, r.ocr_confidence))
                     .collect::<Vec<_>>()
             );
+            if let Some(before) = sliding.take().filter(|_| !view.banners.is_empty()) {
+                if slides < 6 && !banners_at_rest(&before, &view.banners) {
+                    slides += 1;
+                    sliding = Some(view.banners);
+                    self.cancel.wait(Duration::from_millis(200));
+                    need_fresh = true;
+                    continue;
+                }
+            }
             match route.next_typed(&view, map, headers)? {
                 RouteAction::Arrived => {
                     return Ok(Arrival {
@@ -205,6 +217,8 @@ impl ChapterNavigation<'_> {
                     self.cancel.check()?;
                     crate::touch::tap_humanized_with_cv(self.device, self.cv, self.size, point)?;
                     need_fresh = true;
+                    sliding = Some(Vec::new());
+                    slides = 0;
                 }
                 RouteAction::Scroll { upward } => {
                     eprintln!("[chapter route] scroll upward={upward}");

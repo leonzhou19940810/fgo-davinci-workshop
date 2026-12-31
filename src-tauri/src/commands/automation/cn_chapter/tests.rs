@@ -1,4 +1,5 @@
 use super::readings::{
+    banners_at_rest,
     listing_plaque, missed_label_area, resolve_free_card_title, ListingPlaque,
     archive_entry, archive_for, has_unread_archive, terminal_archive_entry, archive_number, banner_match, banner_point, canonical,
     chapter_matches, chapter_suffix, evaluate_banner_clear_status, is_bottom_right_map_hud,
@@ -6586,4 +6587,27 @@ fn a_short_title_read_right_but_faintly_is_not_called_closed() {
     assert_eq!(find("千手干眼", 0.864, "千手千眼"), Some(0));
     assert_eq!(find("千手千眼", 0.80, "千手千眼"), None);
     assert_eq!(find("无名灵峰", 0.99, "千手千眼"), None);
+}
+
+#[test]
+fn a_list_that_still_slides_is_not_tapped() {
+    let at = |text: &str, y: f64| OcrFragment {
+        text: text.into(),
+        ocr_confidence: 1.0,
+        region: NormRect { x: 0.6, y, w: 0.1, h: 0.05 },
+    };
+    // After 关闭 the terminal showed 主线记录1.5 at 0.309, a moment later 主线记录 1.
+    let sliding = [at("主线记录1.5", 0.309), at("主线记录", 0.54), at("菜单", 0.88)];
+    let resting = [at("主线记录", 0.309), at("主线物语", 0.54), at("菜单", 0.88)];
+    assert!(!banners_at_rest(&[], &sliding));
+    assert!(!banners_at_rest(&sliding, &resting));
+    assert!(banners_at_rest(&resting, &resting));
+    // An advertisement above it may change, a barely moving list may not.
+    let mut advert = resting.to_vec();
+    advert.push(at("圣晶石召唤", 0.2));
+    assert!(banners_at_rest(&resting, &advert));
+    let creeping = [at("主线记录", 0.33), at("主线物语", 0.56), at("菜单", 0.88)];
+    assert!(!banners_at_rest(&creeping, &resting));
+    // Nothing but 菜单 in common says nothing.
+    assert!(!banners_at_rest(&[at("菜单", 0.88)], &[at("菜单", 0.88)]));
 }

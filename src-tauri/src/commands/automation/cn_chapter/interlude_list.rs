@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use super::readings::{
-    ARCHIVE_MAIN_INTERLUDE, archive_entry, archive_number, canonical, header_is_empty,
+    ARCHIVE_MAIN_INTERLUDE, archive_entry, archive_number, banners_at_rest, canonical, header_is_empty,
     is_main_interlude_archive, pick_uncompleted_main_interlude_banner, unique_label,
 };
 use super::routing::without_menu;
@@ -189,6 +189,7 @@ pub(super) async fn open_main_interlude_story_list(
 
             // Phase 1: Reach the 主线物语 archive from any menu/map/list page.
             let mut terminal_states: Vec<Vec<(String, i32)>> = Vec::new();
+            let mut terminal_before: Vec<OcrFragment> = Vec::new();
             let mut upward = false;
             let mut scrolls: usize = 0;
             let mut back_steps: usize = 0;
@@ -404,6 +405,14 @@ pub(super) async fn open_main_interlude_story_list(
 
                 if terminal {
                     if let Some(point) = archive_entry(&banners, ARCHIVE_MAIN_INTERLUDE) {
+                        // The list still slides after 关闭. Tap what stays in place.
+                        if !banners_at_rest(&terminal_before, &banners) {
+                            terminal_before = banners;
+                            cancel.wait(Duration::from_millis(200));
+                            capture_frame(cv, device, frame, cancel)?;
+                            continue;
+                        }
+                        terminal_before.clear();
                         tap_and_refresh(cv, device, frame, cancel, size, point, 750)?;
                         continue;
                     }
