@@ -398,7 +398,14 @@ pub(super) fn chapter_matches(rows: &[OcrFragment], war: &str, full: &str) -> bo
     matches(&suffix)
         || matches(&place)
         || distinctive_segments(subtitle).any(|label| contains_whole_token(&header, &label))
-        || distinctive_war_key(war).is_some_and(|w| matches_key(&w))
+        || distinctive_war_key(war).is_some_and(|w| {
+            // A spot name behind the title can spoil its first line, and the year right
+            // after 亚种特异点Ⅳ hides where the number ends once all rows are joined.
+            matches_key(&w)
+                || rows
+                    .iter()
+                    .any(|r| r.ocr_confidence >= 0.90 && canonical(&r.text) == w)
+        })
         || chapter_aliases(war, full)
             .iter()
             .any(|alias| matches_key(&canonical(alias)))

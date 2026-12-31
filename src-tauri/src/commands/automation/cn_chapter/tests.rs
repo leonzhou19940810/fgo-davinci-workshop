@@ -6374,3 +6374,23 @@ fn far_spots_are_reached_when_the_map_follows_only_part_of_a_drag() {
         }
     }
 }
+
+/// Read from the game on 2026-12-31 with 公众集会堂 right behind the chapter title.
+#[test]
+fn a_spot_name_behind_the_title_does_not_hide_the_chapter() {
+    let row = |text: &str, conf| OcrFragment { ocr_confidence: conf, ..fragment(text) };
+    let header = [
+        row("禁忌降临庭园", 0.705),
+        row("塞勒姆", 0.999),
+        row("公众集会堂", 1.0),
+        row("亚种特异点IV", 0.941),
+        row("A.D.1692", 1.0),
+    ];
+    let is = |war: &str, title: &str| chapter_matches(&header, war, &format!("{war}\n{title}"));
+    assert!(is("亚种特异点Ⅳ", "禁忌降临庭园 塞勒姆"));
+    assert!(!is("亚种特异点Ⅰ", "恶性隔绝魔境 新宿"));
+    assert!(!is("亚种特异点Ⅱ", "传承地底世界 雅戈泰"));
+    assert!(!is("第四特异点", "死界魔雾都市 伦敦"));
+    let doubtful = header.map(|r| OcrFragment { ocr_confidence: r.ocr_confidence.min(0.85), ..r });
+    assert!(!chapter_matches(&doubtful, "亚种特异点Ⅳ", "亚种特异点Ⅳ\n禁忌降临庭园 塞勒姆"));
+}
