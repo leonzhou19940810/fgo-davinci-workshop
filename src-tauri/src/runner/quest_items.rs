@@ -17,6 +17,9 @@ const MAX_REPEAT_FRAME_GAP: Duration = Duration::from_millis(600);
 const FRESH_WINDOW: Duration = Duration::from_millis(1200);
 const POLL: Duration = Duration::from_millis(140);
 const DIALOG_APPEAR_GRACE: Duration = Duration::from_secs(2);
+/// The switches in the settings page answer a tap at once.
+const DIALOG_SWITCH_SETTLE: Duration = Duration::from_secs(3);
+const TEAPOT_LEFT_OUT: &str = "茶壶没有打开，这一场不使用茶壶";
 const DIALOG_TIMEOUT: Duration = Duration::from_secs(12);
 const DIALOG_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const STORY_MODAL_UNKNOWN_SETTLE: Duration = Duration::from_millis(1200);
@@ -549,7 +552,7 @@ impl Runner {
     fn sync_cn_quest_items_dialog(
         &mut self,
         close_point: Point,
-        wanted: [bool; 2],
+        mut wanted: [bool; 2],
         prior: &[ItemCheck; 2],
     ) -> AutomationResult<bool> {
         let names = ["茶壶", "风暴罐"];
@@ -564,6 +567,16 @@ impl Runner {
             self.record_item_icons(&controls, &mut checks);
             let last = ItemSnapshot::from_controls(&controls);
             let now = self.clock.now();
+            if wanted[0]
+                && self.teapot_if_any()
+                && checks[0].tapped
+                && matches!(controls.teapot, TeapotState::Off { .. })
+                && now.duration_since(last_tap) >= DIALOG_SWITCH_SETTLE
+            {
+                self.emit("TeamConfirm", TEAPOT_LEFT_OUT);
+                wanted[0] = false;
+                checks[0] = checks[0].after_modal();
+            }
             let mut change = None;
             let mut ready = [false; 2];
             for (i, state) in [controls.teapot, controls.storm_pod]
@@ -577,6 +590,10 @@ impl Runner {
                 }
                 let stable = now.duration_since(last_tap) >= Duration::from_secs(1);
                 ready[i] = !unknown && checks[i].ready(wanted[i], absent && stable);
+                ready[i] |= i == 0
+                    && self.teapot_if_any()
+                    && !unknown
+                    && checks[i].ready(false, absent && stable);
             }
             if let Some((i, point)) = change {
                 if self.is_cancelled() || !self.tap_at("TeamConfirm", point) {
@@ -647,6 +664,12 @@ impl Runner {
         Ok(false)
     }
 
+    /// First clears go through many quests in a row. A missing teapot must not stop
+    /// them, while farming one quest with a teapot does stop when none is left.
+    fn teapot_if_any(&self) -> bool {
+        self.config.chapter_clear && self.config.use_teapot
+    }
+
     pub(super) fn sync_cn_quest_items(&mut self, repeat: bool) -> AutomationResult<bool> {
         self.sync_cn_quest_items_with(
             repeat,
@@ -671,7 +694,7 @@ impl Runner {
         } else {
             "TeamConfirm"
         };
-        let wanted = [self.config.use_teapot, self.config.use_storm_pod];
+        let mut wanted = [self.config.use_teapot, self.config.use_storm_pod];
         let names = ["茶壶", "风暴罐"];
         let mut checks: [ItemCheck; 2] = Default::default();
         let mut start = self.clock.now();
@@ -815,6 +838,20 @@ impl Runner {
                     checks[0].observe_rotating_absence(now, confirmed(&controls.storm_pod));
                 }
             }
+            if wanted[0]
+                && self.teapot_if_any()
+                && checks[0].tapped
+                && matches!(controls.teapot, TeapotState::Off { .. })
+                && now.duration_since(last_tap) >= ROTATION
+            {
+                // The game kept it off. From here on this is a battle without one, and
+                // both switches are proven again under the rules for that.
+                self.emit(tag, TEAPOT_LEFT_OUT);
+                wanted[0] = false;
+                checks[0] = checks[0].after_modal();
+                tea = SingleTeapot::default();
+                start = now;
+            }
             let mut change = None;
             let mut ready = [false; 2];
             for (i, state) in [controls.teapot, controls.storm_pod]
@@ -835,6 +872,11 @@ impl Runner {
                     now.duration_since(last_tap) >= if repeat { FIXED_ABSENCE } else { ROTATION };
                 let allow_absence = absent && stable && (i != 1 || pod_absent);
                 ready[i] = !unknown && checks[i].ready(wanted[i], allow_absence);
+                // Without a teapot left the button never shows up in a full rotation.
+                ready[i] |= i == 0
+                    && self.teapot_if_any()
+                    && !unknown
+                    && checks[i].ready(false, allow_absence);
             }
             ready[1] |= can_omit_pod(&checks[1], wanted[1], ready[0], locked_absent);
             if !ready[1] && can_omit_pod(&checks[1], wanted[1], ready[0], non_rotating) {
@@ -1363,6 +1405,49 @@ mod tests {
     }
 
     #[test]
+    fn first_clears_go_on_without_a_teapot_but_farming_does_not() {
+        for (tea, chapter_clear, locked) in [
+            ("absent", true, true),
+            ("absent", true, false),
+            ("absent", false, true),
+            ("unknown", true, true),
+        ] {
+            let mut r = item_runner(false, tea, "absent", false);
+            r.config.use_teapot = true;
+            r.config.chapter_clear = chapter_clear;
+            let start = r.clock.now();
+            let ready = r
+                .sync_cn_quest_items_with(false, |_| locked, Runner::read_special_story_items)
+                .unwrap();
+            assert_eq!(ready, tea == "absent" && chapter_clear, "{tea} {chapter_clear}");
+            // One full rotation has to pass before the button counts as missing.
+            assert!(r.clock.elapsed(start) >= ROTATION);
+        }
+    }
+
+    #[test]
+    fn a_teapot_the_game_keeps_off_is_tapped_once_and_left_out() {
+        for locked in [true, false] {
+        let mut r = item_runner(false, "off", "absent", false);
+        r.config.use_teapot = true;
+        r.config.chapter_clear = true;
+        let tapped = Arc::new(AtomicBool::new(false));
+        // A second tap on the switch would panic here.
+        r.touch = click_firewall::ClickFirewall::new(
+            Box::new(ExpectedTap(Point::new(0.69, 0.94), tapped.clone())),
+            (1920, 1080),
+            Server::Cn,
+            &r.config,
+        );
+        r.touch.observe(Screen::TeamConfirm);
+        assert!(r
+            .sync_cn_quest_items_with(false, |_| locked, Runner::read_special_story_items)
+            .unwrap());
+        assert!(tapped.load(Ordering::SeqCst));
+        }
+    }
+
+    #[test]
     fn verified_lock_never_skips_a_requested_or_dimmed_pod_or_unresolved_tea() {
         for repeat in [false, true] {
             for (tea, dimmed, wanted) in [
@@ -1593,6 +1678,68 @@ mod tests {
         r.io = io::RunnerIo::Scripted(Box::new(cv));
         assert!(r.sync_cn_quest_items(false).unwrap());
         assert!(closed.load(Ordering::SeqCst));
+    }
+
+    struct RecordedTaps(Arc<Mutex<Vec<(u32, u32)>>>);
+    impl TouchBackend for RecordedTaps {
+        fn name(&self) -> &'static str {
+            "recorded taps"
+        }
+        fn tap(&mut self, x: u32, y: u32) -> Result<(), String> {
+            self.0.lock_or_recover().push((x, y));
+            Ok(())
+        }
+        fn swipe(&mut self, _: (u32, u32), _: (u32, u32), _: u32) -> Result<(), String> {
+            unreachable!()
+        }
+        fn swipe_with_settle(
+            &mut self,
+            _: (u32, u32),
+            _: (u32, u32),
+            _: u32,
+            _: u32,
+        ) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn the_settings_page_is_closed_when_the_teapot_stays_off_unless_farming() {
+        use serde_json::json;
+        for chapter_clear in [true, false] {
+            let mut r = item_runner(false, "off", "off", false);
+            r.config.use_teapot = true;
+            r.config.chapter_clear = chapter_clear;
+            let taps = Arc::new(Mutex::new(Vec::new()));
+            r.touch = click_firewall::ClickFirewall::new(
+                Box::new(RecordedTaps(taps.clone())),
+                (1920, 1080),
+                Server::Cn,
+                &r.config,
+            );
+            r.touch.observe(Screen::TeamConfirm);
+            r.io = io::RunnerIo::Scripted(Box::new(SidecarClient::scripted(move |req| {
+                match req["cmd"].as_str().unwrap() {
+                    "detect" => Ok(json!({"screen":"TeamConfirm"})),
+                    "read_quest_items" => Ok(json!({
+                        "teapot":{"state":"off","point":{"x":0.61,"y":0.65}},
+                        "stormPod":{"state":"off","point":{"x":0.39,"y":0.65}}
+                    })),
+                    "ocr_region" => Ok(json!({"fragments":[]})),
+                    "release_ocr" => Ok(json!({"ok":true})),
+                    cmd => panic!("unexpected command {cmd}"),
+                }
+            })));
+            let close = Point::new(0.5, 0.78);
+            let done = r
+                .sync_cn_quest_items_dialog(close, [true, false], &Default::default())
+                .unwrap();
+            assert_eq!(done, chapter_clear);
+            let tea = Point::new(0.61, 0.65).to_physical(1920, 1080);
+            let mut expected = vec![tea];
+            expected.extend(chapter_clear.then(|| close.to_physical(1920, 1080)));
+            assert_eq!(*taps.lock_or_recover(), expected);
+        }
     }
 
     #[test]

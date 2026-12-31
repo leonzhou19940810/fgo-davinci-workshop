@@ -40,7 +40,6 @@ impl Runner {
             || self.config.max_mission_runs != Some(1)
             || !self.config.verify_skill_activation
             || self.config.repeat_mission
-            || self.config.use_teapot
             || self.config.use_storm_pod
             || !self.config.ap_recovery_items.is_empty()
         {

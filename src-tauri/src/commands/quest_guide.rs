@@ -813,30 +813,38 @@ pub(crate) async fn load_cn_chapter_clear_queue_plans(
     Ok(plan)
 }
 
+/// Quests whose first-clear quartz this device is known to have taken.
+fn claimed_quests(app: &crate::ProfileApp) -> std::collections::HashSet<u32> {
+    use crate::sync_util::MutexExt;
+    let serial = app
+        .state::<std::sync::Mutex<crate::commands::settings::AdbDeviceSettings>>()
+        .lock_or_recover()
+        .selected_adb_serial
+        .clone();
+    crate::commands::automation::cn_chapter_clear::load_claimed_for_app(app, serial.as_deref())
+}
+
 #[tauri::command]
 pub(crate) async fn get_cn_zero_ap_queue_preset(
     app: crate::ProfileApp,
     cache: tauri::State<'_, QuestGuideCache>,
 ) -> Result<ZeroApQueuePreset, String> {
     ensure_clear_catalog(&app, &cache, false).await?;
-    let serial = {
-        use crate::sync_util::MutexExt;
-        app.state::<std::sync::Mutex<crate::commands::settings::AdbDeviceSettings>>()
-            .lock_or_recover()
-            .selected_adb_serial
-            .clone()
-    };
-    let claimed = crate::commands::automation::cn_chapter_clear::load_claimed_for_app(
-        &app,
-        serial.as_deref(),
-    );
-    Ok(cache
-        .inner
-        .lock()
-        .await
-        .as_ref()
-        .ok_or("关卡目录未加载")?
-        .zero_ap_queue_preset(&claimed))
+    let claimed = claimed_quests(&app);
+    let guard = cache.inner.lock().await;
+    Ok(guard.as_ref().ok_or("关卡目录未加载")?.zero_ap_queue_preset(&claimed))
+}
+
+/// The parts of the main story whose free quests can be ticked with one button.
+#[tauri::command]
+pub(crate) async fn list_cn_free_queue_presets(
+    app: crate::ProfileApp,
+    cache: tauri::State<'_, QuestGuideCache>,
+) -> Result<Vec<ZeroApQueuePreset>, String> {
+    ensure_clear_catalog(&app, &cache, false).await?;
+    let claimed = claimed_quests(&app);
+    let guard = cache.inner.lock().await;
+    Ok(guard.as_ref().ok_or("关卡目录未加载")?.free_queue_presets(&claimed))
 }
 
 #[tauri::command]

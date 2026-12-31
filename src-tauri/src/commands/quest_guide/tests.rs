@@ -853,6 +853,21 @@ fn part2_to_oc4_queue_preset_and_queue_plans_cover_all_14_chapters_from_bundled_
         4
     );
 
+    let presets = guide.free_queue_presets(&claimed);
+    let shape: Vec<_> = presets
+        .iter()
+        .map(|p| (p.preset_id.as_str(), p.chapter_ids.clone(), p.total_quests))
+        .collect();
+    assert_eq!(shape[0], ("part1", (100..=107).collect(), 94));
+    assert_eq!(shape[1], ("part15", (201..=204).collect(), 42));
+    assert_eq!(shape[2].0, "part2_to_oc4");
+    assert!(presets[0].chapters.iter().all(|c| c.group == "part1"));
+    assert!(presets[1].chapters.iter().all(|c| c.group == "part15"));
+    assert!(presets[0].label.starts_with("第1部 特异点F → 第七特异点（8 章"));
+    // Ticking everything makes one queue in story order.
+    let ids: Vec<u32> = presets.iter().flat_map(|p| p.chapter_ids.clone()).collect();
+    assert_eq!(guide.clear_queue_plans(&ids).unwrap().len(), 26);
+
     let plans = guide
         .clear_queue_plans(&[301, 301, 307, 405, 999999])
         .unwrap();

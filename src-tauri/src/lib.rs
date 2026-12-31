@@ -223,6 +223,7 @@ pub fn run() {
             commands::quest_guide::list_cn_free_chapters,
             commands::quest_guide::get_cn_chapter_clear_plan,
             commands::quest_guide::get_cn_zero_ap_queue_preset,
+            commands::quest_guide::list_cn_free_queue_presets,
             commands::quest_guide::list_cn_main_story_chapters,
             commands::quest_guide::get_cn_main_story_plan,
             commands::automation::start_cn_main_story_push_workflow,

@@ -168,6 +168,54 @@ const devServantFeed: ServantFeed = {
   policy: { enabled: true, targets: [], preserveFiveStar: false, maxBatches: 5, maxTriggers: 10, minQpReserve: 5_000_000 },
 };
 
+const devQueuePreset = (presetId: string, label: string, group: (id: number) => string,
+  rows: { id: number; name: string; questCount: number }[]) => {
+  const totalQuests = rows.reduce((sum, ch) => sum + ch.questCount, 0);
+  return {
+    presetId,
+    label: `${label}（${rows.length} 章 · ${totalQuests} 关）`,
+    chapterIds: rows.map(ch => ch.id),
+    totalQuests,
+    claimedQuests: 0,
+    chapters: rows.map(ch => ({ ...ch, claimedCount: 0, group: group(ch.id) })),
+  };
+};
+
+const devQueuePresets = [
+  devQueuePreset("part1", "第1部 特异点F → 第七特异点", () => "part1", [
+    { id: 100, name: "特异点F 燃烧污染都市 冬木", questCount: 9 },
+    { id: 101, name: "第一特异点 邪龙百年战争 奥尔良", questCount: 10 },
+    { id: 102, name: "第二特异点 永续疯狂帝国 七丘之城", questCount: 11 },
+    { id: 103, name: "第三特异点 封锁终局四海 俄刻阿诺斯", questCount: 12 },
+    { id: 104, name: "第四特异点 死界魔雾都市 伦敦", questCount: 9 },
+    { id: 105, name: "第五特异点 北美神话大战 合众为一", questCount: 14 },
+    { id: 106, name: "第六特异点 神圣圆桌领域 卡美洛", questCount: 14 },
+    { id: 107, name: "第七特异点 绝对魔兽战线 巴比伦尼亚", questCount: 15 },
+  ]),
+  devQueuePreset("part15", "1.5部 亚种特异点Ⅰ → Ⅳ", () => "part15", [
+    { id: 201, name: "亚种特异点Ⅰ 恶性隔绝魔境 新宿", questCount: 10 },
+    { id: 202, name: "亚种特异点Ⅱ 传承地底世界 雅戈泰", questCount: 12 },
+    { id: 203, name: "亚种平行世界 尸山血河舞台 下总国", questCount: 9 },
+    { id: 204, name: "亚种特异点Ⅳ 禁忌降临庭园 塞勒姆", questCount: 11 },
+  ]),
+  devQueuePreset("part2_to_oc4", "第2部 第1章 → 奏章Ⅳ", id => id >= 400 ? "ordealCall" : "part2", [
+    { id: 301, name: "Lostbelt No.1 永久冻土帝国 阿纳斯塔西娅", questCount: 14 },
+    { id: 302, name: "Lostbelt No.2 无间冰焰世纪 诸神黄昏", questCount: 11 },
+    { id: 303, name: "Lostbelt No.3 人智统合真国 SIN", questCount: 11 },
+    { id: 304, name: "Lostbelt No.4 创世灭亡轮回 由伽·刹多罗", questCount: 10 },
+    { id: 305, name: "Lostbelt No.5 神代巨神海洋 亚特兰蒂斯", questCount: 9 },
+    { id: 306, name: "Lostbelt No.5 星间都市山脉 奥林波斯", questCount: 11 },
+    { id: 307, name: "第2部 第5.5章 地狱界曼荼罗 平安京", questCount: 13 },
+    { id: 308, name: "Lostbelt No.6 妖精圆桌领域 阿瓦隆·勒·菲", questCount: 16 },
+    { id: 310, name: "第2部 第6.5章 死想显现界域 Traum", questCount: 16 },
+    { id: 311, name: "Lostbelt No.7 黄金树海纪行 纳维·米克特兰", questCount: 16 },
+    { id: 402, name: "奏章Ⅰ 虚数罗针内界 平面之月", questCount: 11 },
+    { id: 403, name: "奏章Ⅱ 不可逆废弃孔 伊底", questCount: 12 },
+    { id: 404, name: "奏章Ⅲ 新灵长后继战 原型肇始", questCount: 15 },
+    { id: 405, name: "奏章Ⅳ 人类裁决法庭 三位一体·梅塔特洛尼俄斯", questCount: 13 },
+  ]),
+];
+
 export function createMockWorkflowDock() {
   const dismissed = new Map<DismissWorkflowDockItem["kind"], string>();
   return (live: CnActiveWorkflows, items: readonly DismissWorkflowDockItem[] = [], includeDismissed = false) => {
@@ -391,33 +439,10 @@ export async function invokeWorkflowsMock<T>(cmd: string, args: InvokeArgs): Pro
         ],
       } as T;
     }
-    case "get_cn_zero_ap_queue_preset": {
-      const chapters = [
-        { id: 301, name: "Lostbelt No.1 永久冻土帝国 阿纳斯塔西娅", questCount: 14, claimedCount: 0, group: "part2" as const },
-        { id: 302, name: "Lostbelt No.2 无间冰焰世纪 诸神黄昏", questCount: 11, claimedCount: 0, group: "part2" as const },
-        { id: 303, name: "Lostbelt No.3 人智统合真国 SIN", questCount: 11, claimedCount: 0, group: "part2" as const },
-        { id: 304, name: "Lostbelt No.4 创世灭亡轮回 由伽·刹多罗", questCount: 10, claimedCount: 0, group: "part2" as const },
-        { id: 305, name: "Lostbelt No.5 神代巨神海洋 亚特兰蒂斯", questCount: 9, claimedCount: 0, group: "part2" as const },
-        { id: 306, name: "Lostbelt No.5 星间都市山脉 奥林波斯", questCount: 11, claimedCount: 0, group: "part2" as const },
-        { id: 307, name: "第2部 第5.5章 地狱界曼荼罗 平安京", questCount: 13, claimedCount: 0, group: "part2" as const },
-        { id: 308, name: "Lostbelt No.6 妖精圆桌领域 阿瓦隆·勒·菲", questCount: 16, claimedCount: 0, group: "part2" as const },
-        { id: 310, name: "第2部 第6.5章 死想显现界域 Traum", questCount: 16, claimedCount: 0, group: "part2" as const },
-        { id: 311, name: "Lostbelt No.7 黄金树海纪行 纳维·米克特兰", questCount: 16, claimedCount: 0, group: "part2" as const },
-        { id: 402, name: "奏章Ⅰ 虚数罗针内界 平面之月", questCount: 11, claimedCount: 0, group: "ordealCall" as const },
-        { id: 403, name: "奏章Ⅱ 不可逆废弃孔 伊底", questCount: 12, claimedCount: 0, group: "ordealCall" as const },
-        { id: 404, name: "奏章Ⅲ 新灵长后继战 原型肇始", questCount: 15, claimedCount: 0, group: "ordealCall" as const },
-        { id: 405, name: "奏章Ⅳ 人类裁决法庭 三位一体·梅塔特洛尼俄斯", questCount: 13, claimedCount: 0, group: "ordealCall" as const },
-      ];
-      const totalQuests = chapters.reduce((sum, ch) => sum + ch.questCount, 0);
-      return {
-        presetId: "part2_to_oc4",
-        label: `第2部 第1章 → 奏章Ⅳ（${chapters.length} 章 · ${totalQuests} 关）`,
-        chapterIds: chapters.map(ch => ch.id),
-        totalQuests,
-        claimedQuests: 0,
-        chapters,
-      } as T;
-    }
+    case "get_cn_zero_ap_queue_preset":
+      return devQueuePresets[2] as T;
+    case "list_cn_free_queue_presets":
+      return devQueuePresets as T;
     case "start_cn_chapter_clear_workflow":
     case "start_cn_chapter_clear_queue_workflow":
     case "retry_skipped_cn_chapter_clear_workflow":

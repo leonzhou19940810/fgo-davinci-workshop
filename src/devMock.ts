@@ -198,6 +198,7 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
     case "list_cn_free_chapters":
     case "get_cn_chapter_clear_plan":
     case "get_cn_zero_ap_queue_preset":
+    case "list_cn_free_queue_presets":
     case "list_cn_main_interludes":
     case "get_cn_main_interlude_plan":
     case "list_cn_main_story_chapters":

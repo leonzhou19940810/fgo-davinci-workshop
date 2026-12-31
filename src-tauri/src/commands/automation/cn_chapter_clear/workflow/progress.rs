@@ -224,6 +224,8 @@ pub(in crate::commands::automation::cn_chapter_clear) fn prepare_auto_resume(
     if saved.pending_special_quest_id.is_some() || saved.pending_special_title.is_some() {
         return Err("当前章节流程正等待人工确认特殊/高难关卡，自动调度不会代为确认".into());
     }
+    // A retry by hand may have allowed teapots. The scheduler never inherits that.
+    saved.workflow.use_teapot = false;
     saved.workflow.waiting_ap = None;
     let was_activity_end_pause = saved.workflow.paused_by_activity_end;
     reset_not_zero_ap_streak(saved);

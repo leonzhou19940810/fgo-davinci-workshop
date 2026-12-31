@@ -338,7 +338,7 @@ impl Port for Simulation {
         self.coordinator.require_idle().expect("battle cannot start under a navigation lease");
         assert_eq!(config.max_mission_runs, Some(1));
         assert!(!config.repeat_mission);
-        assert!(!config.use_teapot);
+        assert_eq!(config.use_teapot, self.saved.workflow.use_teapot);
         assert!(!config.use_storm_pod);
         assert!(config.ap_recovery_items.is_empty());
         assert!(config.chapter_clear);

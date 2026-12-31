@@ -190,7 +190,8 @@ fn a_retry_follows_the_visible_switches_and_never_adds_apples() {
     ] {
         let mut saved = paid(20).saved;
         saved.workflow.allow_apple_recovery = old;
-        saved.choose_retry_spending(natural, apples);
+        saved.choose_retry_spending(natural, apples, apples);
+        assert_eq!(saved.workflow.use_teapot, apples);
         assert_eq!(saved.workflow.allow_natural_ap, natural);
         assert_eq!(saved.allows_apples(), expected);
     }
@@ -246,4 +247,32 @@ fn a_device_selected_during_the_last_look_takes_the_apple_back() {
     state
         .reserve_story_apple_on_device(&file, &settings, &run.cancel, Gold, || Ok(()))
         .unwrap();
+}
+
+#[tokio::test]
+async fn teapots_are_only_used_when_this_run_asked_for_them() {
+    // The team itself is set to use teapots in every one of these runs.
+    for (asked, scheduled) in [(false, false), (true, false), (true, true)] {
+        let mut sim = paid(5);
+        sim.ap = 100;
+        sim.saved.workflow.use_teapot = asked && !scheduled;
+        sim.saved.config.use_teapot = true;
+        sim.execute().await;
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+    }
+    // Retried by hand with a teapot, then picked up again by the scheduler.
+    let mut sim = paid(5);
+    sim.ap = 100;
+    sim.saved.config.use_teapot = true;
+    sim.saved.choose_retry_spending(true, false, true);
+    assert!(sim.saved.workflow.use_teapot);
+    sim.saved.workflow.stage = ChapterClearStage::Paused;
+    prepare_auto_resume(&mut sim.saved).unwrap();
+    assert!(!sim.saved.workflow.use_teapot);
+    sim.execute().await;
+    assert!(sim.battle_calls > 0);
+    // Older saved runs know nothing of the switch.
+    let mut old = serde_json::to_value(&paid(5).saved.workflow).unwrap();
+    old.as_object_mut().unwrap().remove("useTeapot");
+    assert!(!serde_json::from_value::<super::super::ChapterClearWorkflow>(old).unwrap().use_teapot);
 }

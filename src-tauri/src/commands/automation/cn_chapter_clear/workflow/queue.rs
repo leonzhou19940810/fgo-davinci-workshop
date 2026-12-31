@@ -593,6 +593,7 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
 // accounting, cancellation, error and post-battle verification path.
 async fn run_attempt(port: &mut impl Port, saved: Saved) -> Result<bool, String> {
     let mut config = single_battle_config(&saved.config);
+    config.use_teapot = saved.workflow.use_teapot && !config.scheduler_zero_spend;
     config.skip_team_verification = saved.skip_team_verification;
     let attempt = saved.attempt_id.clone().ok_or("本场战斗身份缺失")?;
     port.save(saved)?;

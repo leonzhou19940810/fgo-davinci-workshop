@@ -653,13 +653,14 @@ function App({
                   teamName: activeProject.name,
                   supportPinned: activeProject.supportServantId != null,
                   bondRotationSummary: activeProject.bondRotation,
-                  start: async (chapterId, { allowNaturalAp, allowAppleRecovery }) => invoke<ChapterClearWorkflow>("start_cn_chapter_clear_workflow", { projectId: await savedTeamId(), chapterId, allowNaturalAp, allowAppleRecovery }),
+                  start: async (chapterId, options) => invoke<ChapterClearWorkflow>("start_cn_chapter_clear_workflow", { projectId: await savedTeamId(), chapterId, ...options }),
                   startQueue: async (options) => invoke<ChapterClearWorkflow>("start_cn_chapter_clear_queue_workflow", {
                     projectId: await savedTeamId(),
                     chapterIds: options.chapterIds,
                     ignoreLedger: options.ignoreLedger ?? false,
                     allowNaturalAp: options.allowNaturalAp,
                     allowAppleRecovery: options.allowAppleRecovery,
+                    useTeapot: options.useTeapot,
                   }),
                   startStoryPush: async (options) => invoke<ChapterClearWorkflow>("start_cn_main_story_push_workflow", {
                     projectId: await savedTeamId(),

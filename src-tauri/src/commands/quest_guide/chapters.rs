@@ -2,9 +2,30 @@
 
 use super::*;
 
-pub(crate) const PART2_TO_OC4_CHAPTER_IDS: &[u32] = &[
-    301, 302, 303, 304, 305, 306, 307, 308, 310, 311, 402, 403, 404, 405,
-];
+/// Chapters that can be ticked for free quests with one button.
+struct FreeQueue {
+    id: &'static str,
+    label: &'static str,
+    chapter_ids: &'static [u32],
+}
+
+const PART1: FreeQueue = FreeQueue {
+    id: "part1",
+    label: "第1部 特异点F → 第七特异点",
+    chapter_ids: &[100, 101, 102, 103, 104, 105, 106, 107],
+};
+const PART15: FreeQueue = FreeQueue {
+    id: "part15",
+    label: "1.5部 亚种特异点Ⅰ → Ⅳ",
+    chapter_ids: &[201, 202, 203, 204],
+};
+const PART2_TO_OC4: FreeQueue = FreeQueue {
+    id: "part2_to_oc4",
+    label: "第2部 第1章 → 奏章Ⅳ",
+    chapter_ids: &[
+        301, 302, 303, 304, 305, 306, 307, 308, 310, 311, 402, 403, 404, 405,
+    ],
+};
 
 pub(super) fn clean_chapter_label(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -332,11 +353,30 @@ impl Guide {
         &self,
         claimed_quest_ids: &std::collections::HashSet<u32>,
     ) -> ZeroApQueuePreset {
+        self.queue_preset(&PART2_TO_OC4, claimed_quest_ids)
+    }
+
+    pub(super) fn free_queue_presets(
+        &self,
+        claimed_quest_ids: &std::collections::HashSet<u32>,
+    ) -> Vec<ZeroApQueuePreset> {
+        [&PART1, &PART15, &PART2_TO_OC4]
+            .into_iter()
+            .map(|queue| self.queue_preset(queue, claimed_quest_ids))
+            .filter(|preset| !preset.chapters.is_empty())
+            .collect()
+    }
+
+    fn queue_preset(
+        &self,
+        queue: &FreeQueue,
+        claimed_quest_ids: &std::collections::HashSet<u32>,
+    ) -> ZeroApQueuePreset {
         let mut chapters = Vec::new();
         let mut chapter_ids = Vec::new();
         let mut total_quests = 0usize;
         let mut claimed_quests = 0usize;
-        for &id in PART2_TO_OC4_CHAPTER_IDS {
+        for &id in queue.chapter_ids {
             let Ok(plan) = self.clear_plan(id) else {
                 continue;
             };
@@ -357,17 +397,20 @@ impl Guide {
                 name: plan.chapter_name,
                 quest_count,
                 claimed_count,
-                group: if id >= 400 {
-                    "ordealCall".into()
-                } else {
-                    "part2".into()
-                },
+                group: match id {
+                    ..=199 => "part1",
+                    200..=299 => "part15",
+                    300..=399 => "part2",
+                    _ => "ordealCall",
+                }
+                .into(),
             });
         }
         ZeroApQueuePreset {
-            preset_id: "part2_to_oc4".into(),
+            preset_id: queue.id.into(),
             label: format!(
-                "第2部 第1章 → 奏章Ⅳ（{} 章 · {} 关）",
+                "{}（{} 章 · {} 关）",
+                queue.label,
                 chapters.len(),
                 total_quests
             ),

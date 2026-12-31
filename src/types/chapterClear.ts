@@ -75,7 +75,7 @@ export interface ZeroApQueuePresetChapter {
   name: string;
   questCount: number;
   claimedCount: number;
-  group: "part2" | "ordealCall" | string;
+  group: "part1" | "part15" | "part2" | "ordealCall" | string;
 }
 
 export interface ZeroApQueuePreset {
@@ -170,6 +170,7 @@ export interface ChapterClearChapterSummary {
 export interface ChapterClearWorkflow {
   dockRevision?: number;
   allowAppleRecovery?: boolean;
+  useTeapot?: boolean;
   readonly bondRotation?: {
     readonly enabled: boolean;
     readonly mode: "autofill" | "listed";
@@ -283,10 +284,11 @@ export interface ChapterClearStart {
   teamName: string;
   supportPinned?: boolean;
   bondRotationSummary?: Readonly<Pick<import("./project").BondRotationSettings, "enabled" | "autoFill">> | null;
-  start: (chapterId: number, options: { allowNaturalAp: boolean; allowAppleRecovery: boolean }) => Promise<ChapterClearWorkflow>;
+  start: (chapterId: number, options: { allowNaturalAp: boolean; allowAppleRecovery: boolean; useTeapot: boolean }) => Promise<ChapterClearWorkflow>;
   startQueue?: (options: {
     allowNaturalAp: boolean;
     allowAppleRecovery: boolean;
+    useTeapot: boolean;
     chapterIds: number[];
     ignoreLedger?: boolean;
   }) => Promise<ChapterClearWorkflow>;

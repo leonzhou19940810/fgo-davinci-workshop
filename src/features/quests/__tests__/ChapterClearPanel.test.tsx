@@ -206,7 +206,7 @@ it("spends AP by default and follows the team's apples until the player opts out
   expect(screen.getByText("消耗体力 · 不吃苹果")).toBeVisible();
   await user.click(apples);
   await user.click(screen.getByRole("button", { name: "用「预配置队伍」开始首通清理" }));
-  expect(start.start).toHaveBeenCalledExactlyOnceWith(404, { allowNaturalAp: true, allowAppleRecovery: true });
+  expect(start.start).toHaveBeenCalledExactlyOnceWith(404, { allowNaturalAp: true, allowAppleRecovery: true, useTeapot: false });
 });
 
 it("cannot promise apples that the team has not configured, and never eats them in 0 AP mode", async () => {
@@ -229,7 +229,7 @@ it("cannot promise apples that the team has not configured, and never eats them 
   expect(screen.queryByRole("checkbox", { name: "体力不足时自动吃苹果" })).toBeNull();
   expect(screen.getByText("只打 0 AP")).toBeVisible();
   await user.click(screen.getByRole("button", { name: "用「预配置队伍」开始 0 AP 首通清理" }));
-  expect(start.start).toHaveBeenCalledExactlyOnceWith(404, { allowNaturalAp: false, allowAppleRecovery: false });
+  expect(start.start).toHaveBeenCalledExactlyOnceWith(404, { allowNaturalAp: false, allowAppleRecovery: false, useTeapot: false });
 });
 
 it("prioritizes Ordeal Call III and starts only after an explicit click with the configured team", async () => {
@@ -242,7 +242,7 @@ it("prioritizes Ordeal Call III and starts only after an explicit click with the
   expect(screen.queryByText("首通完成")).not.toBeInTheDocument();
   expect(start.start).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: "用「预配置队伍」开始首通清理" }));
-  expect(start.start).toHaveBeenCalledExactlyOnceWith(404, { allowNaturalAp: true, allowAppleRecovery: false });
+  expect(start.start).toHaveBeenCalledExactlyOnceWith(404, { allowNaturalAp: true, allowAppleRecovery: false, useTeapot: false });
   expect(await screen.findByText("正在核对关卡")).toBeVisible();
   expect(screen.getByRole("button", { name: "停止清理" })).toBeEnabled();
   expect(screen.getByRole("combobox", { name: "首通章节" })).toBeDisabled();
@@ -791,7 +791,7 @@ it("supports one-click Part 2 to OC4 multi-chapter queue selection, grouped prog
     if (command === "get_cn_chapter_clear_workflow") return activeWf;
     if (command === "list_cn_free_chapters") return catalog;
     if (command === "get_cn_chapter_clear_plan") return plan;
-    if (command === "get_cn_zero_ap_queue_preset") return preset;
+    if (command === "list_cn_free_queue_presets") return [preset];
     if (command === "list_projects") return [];
     if (command === "retry_skipped_cn_chapter_clear_workflow") {
       activeWf = { ...queueWorkflow, stage: "scanning", message: "重新核对 1 个此前跳过的自由关" };
@@ -820,6 +820,7 @@ it("supports one-click Part 2 to OC4 multi-chapter queue selection, grouped prog
     ignoreLedger: true,
     allowNaturalAp: true,
     allowAppleRecovery: false,
+    useTeapot: false,
   });
 
   expect(await screen.findByText(/第 2\/2 章 · 第2部 第5.5章 地狱界曼荼罗 平安京/)).toBeVisible();
@@ -827,7 +828,7 @@ it("supports one-click Part 2 to OC4 multi-chapter queue selection, grouped prog
   expect(screen.getByText("非 0 AP 跳过")).toBeVisible();
 
   await user.click(screen.getByRole("button", { name: "仅重试跳过关卡（1）" }));
-  expect(invoke).toHaveBeenCalledWith("retry_skipped_cn_chapter_clear_workflow", { workflowId: "queue-1", allowNaturalAp: true, allowAppleRecovery: false });
+  expect(invoke).toHaveBeenCalledWith("retry_skipped_cn_chapter_clear_workflow", { workflowId: "queue-1", allowNaturalAp: true, allowAppleRecovery: false, useTeapot: false });
 });
 
 it("uses startQueue even when only 1 chapter is checked in the custom multi-chapter picker", async () => {
@@ -846,7 +847,7 @@ it("uses startQueue even when only 1 chapter is checked in the custom multi-chap
     if (command === "get_cn_chapter_clear_workflow") return null;
     if (command === "list_cn_free_chapters") return catalog;
     if (command === "get_cn_chapter_clear_plan") return plan;
-    if (command === "get_cn_zero_ap_queue_preset") return preset;
+    if (command === "list_cn_free_queue_presets") return [preset];
     if (command === "list_projects") return [];
     return null;
   });
@@ -864,8 +865,49 @@ it("uses startQueue even when only 1 chapter is checked in the custom multi-chap
   await user.click(screen.getByRole("checkbox", { name: /Lostbelt No\.1 永久冻土帝国/ }));
   await user.click(screen.getByRole("button", { name: /开始多章连清（1 章 · 14 关）/ }));
 
-  expect(startQueue).toHaveBeenCalledWith({ chapterIds: [301], ignoreLedger: false, allowNaturalAp: true, allowAppleRecovery: false });
+  expect(startQueue).toHaveBeenCalledWith({ chapterIds: [301], ignoreLedger: false, allowNaturalAp: true, allowAppleRecovery: false, useTeapot: false });
   expect(startSingle).not.toHaveBeenCalled();
+});
+
+it("ticks parts 1 and 1.5 together and starts them in story order with a teapot per battle", async () => {
+  const preset = (presetId: string, label: string, group: string, ids: number[]) => ({
+    presetId, label, chapterIds: ids, totalQuests: ids.length * 10, claimedQuests: 0,
+    chapters: ids.map(id => ({ id, name: `章节${id}`, questCount: 10, claimedCount: 0, group })),
+  });
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command === "get_cn_chapter_clear_workflow") return null;
+    if (command === "list_cn_free_chapters") return catalog;
+    if (command === "get_cn_chapter_clear_plan") return plan;
+    if (command === "list_cn_free_queue_presets") return [
+      preset("part1", "第1部 特异点F → 第七特异点", "part1", [100, 101]),
+      preset("part15", "1.5部 亚种特异点Ⅰ → Ⅳ", "part15", [201]),
+      preset("part2_to_oc4", "第2部 第1章 → 奏章Ⅳ", "part2", [301]),
+    ];
+    return null;
+  });
+  const startQueue = vi.fn(async () => initial);
+  const user = userEvent.setup();
+  renderWithTheme(<ChapterClearPanel start={{ teamName: "所长通刷队", start: vi.fn(), startQueue }} />);
+  await openFreeQuests();
+
+  // Later part first: the queue still follows the story.
+  await user.click(await screen.findByRole("button", { name: /一键勾选 1\.5部/ }));
+  await user.click(screen.getByRole("button", { name: /一键勾选 第1部/ }));
+  expect(screen.getByText("第 1 部（特异点F～第七特异点）")).toBeVisible();
+  expect(screen.getByRole("checkbox", { name: /章节301/ })).not.toBeChecked();
+  await user.click(screen.getByRole("button", { name: /取消勾选 第1部/ }));
+  expect(screen.getByText(/已选 1 章 · 10 关/)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: /一键勾选 第1部/ }));
+
+  const teapot = screen.getByRole("checkbox", { name: "每场使用茶壶" });
+  expect(teapot).not.toBeChecked();
+  expect(screen.getByText("禁石 · 禁令咒 · 禁茶壶/风暴罐")).toBeVisible();
+  await user.click(teapot);
+  expect(screen.getByText("有茶壶就用 · 禁石 · 禁令咒 · 禁风暴罐")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: /开始多章连清（3 章 · 30 关）/ }));
+  expect(startQueue).toHaveBeenCalledExactlyOnceWith({
+    chapterIds: [100, 101, 201], ignoreLedger: false, allowNaturalAp: true, allowAppleRecovery: false, useTeapot: true,
+  });
 });
 
 it("retries only eligible single-chapter skips, excluding previously claimed rewards", async () => {
@@ -876,8 +918,10 @@ it("retries only eligible single-chapter skips, excluding previously claimed rew
   ] };
   renderWithTheme(<ChapterClearPanel />);
   await openFreeQuests();
+  // The switch on the page decides, not what the finished run used.
+  await userEvent.setup().click(screen.getByRole("checkbox", { name: "每场使用茶壶" }));
   await userEvent.setup().click(await screen.findByRole("button", { name: "仅重试跳过关卡（1）" }));
-  expect(invoke).toHaveBeenCalledWith("retry_skipped_cn_chapter_clear_workflow", { workflowId: "clear-1", allowNaturalAp: true, allowAppleRecovery: false });
+  expect(invoke).toHaveBeenCalledWith("retry_skipped_cn_chapter_clear_workflow", { workflowId: "clear-1", allowNaturalAp: true, allowAppleRecovery: false, useTeapot: true });
   expect(await screen.findByText("仅核对锁定关卡")).toBeVisible();
   expect(screen.queryByRole("button", { name: /仅重试跳过关卡/ })).toBeNull();
 });

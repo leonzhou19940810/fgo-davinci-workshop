@@ -278,9 +278,9 @@ describe("App active project restore", () => {
       name, id: i + 1, group: "part2", questCount: 8, claimedCount: 0,
     }));
     vi.mocked(invoke).mockImplementation(async (cmd, args) => {
-      if (cmd === "get_cn_zero_ap_queue_preset") return {
-        chapterIds: [1, 2, 3], chapters, totalQuests: 24, claimedQuests: 0,
-      };
+      if (cmd === "list_cn_free_queue_presets") return [{
+        presetId: "part2_to_oc4", label: "第2部", chapterIds: [1, 2, 3], chapters, totalQuests: 24, claimedQuests: 0,
+      }];
       return original(cmd, args);
     });
     const user = userEvent.setup();
@@ -311,7 +311,7 @@ describe("App active project restore", () => {
     expectSelection();
     await user.click(screen.getByRole("button", { name: /开始多章连清/ }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_cn_chapter_clear_queue_workflow", {
-      projectId: "project-1", chapterIds: [1, 3], ignoreLedger: true, allowNaturalAp: true, allowAppleRecovery: false,
+      projectId: "project-1", chapterIds: [1, 3], ignoreLedger: true, allowNaturalAp: true, allowAppleRecovery: false, useTeapot: false,
     }));
   });
 

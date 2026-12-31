@@ -23,7 +23,7 @@ import type { SchedulerState } from "../../types/scheduler";
 import type { Project } from "../../types/project";
 import { formatInvokeError } from "../../utils/formatInvokeError";
 import { MainStoryFields } from "./MainStoryFields";
-import { FreeQuestApFields, FreeQuestSafety } from "./FreeQuestApFields";
+import { FreeQuestApFields, FreeQuestSafety, TeapotField } from "./FreeQuestApFields";
 import { teamApples } from "./freeQuestAp";
 import { StoryPushSafety, StoryPushStatus } from "./StoryPushStatus";
 import { useMainStory } from "./useMainStory";
@@ -85,6 +85,13 @@ export interface StoryPushDraftProps {
   onStoryPushDraftChange?: Dispatch<SetStateAction<MainStoryPushOptions | undefined>>;
 }
 
+const queueGroupLabels = {
+  part1: "第 1 部（特异点F～第七特异点）",
+  part15: "1.5 部（亚种特异点Ⅰ～Ⅳ）",
+  part2: "第 2 部（第1章～第7章 · 5.5/6.5）",
+  ordealCall: "奏章（Ordeal Call Ⅰ～Ⅳ）",
+};
+
 export function ChapterClearPanel({
   start,
   onEditTeam,
@@ -118,7 +125,8 @@ export function ChapterClearPanel({
   }, [reloadCatalog]);
   const [catalog, setCatalog] = useState<FreeChapterCatalog | null>(null);
   const [chapterId, setChapterId] = useState<number>();
-  const [queuePreset, setQueuePreset] = useState<ZeroApQueuePreset | null>(null);
+  const [useTeapot, setUseTeapot] = useState(false);
+  const [queuePresets, setQueuePresets] = useState<ZeroApQueuePreset[]>([]);
   const [selectedQueueIds, setSelectedQueueIds] = useState<number[]>([]);
   const [queuePickerOpen, setQueuePickerOpen] = useState(false);
   const [allowNaturalAp, setAllowNaturalAp] = useState(true);
@@ -211,12 +219,8 @@ export function ChapterClearPanel({
       setChapterId(current => current ?? value.chapters.find(chapter => /奏章\s*(Ⅲ|III|3)/i.test(chapter.name))?.id ?? value.chapters[0]?.id);
     }).catch(error => { if (live) setCatalogError(formatInvokeError(error)); })
       .finally(() => { if (live) setCatalogBusy(false); });
-    void invoke<ZeroApQueuePreset | null>("get_cn_zero_ap_queue_preset")
-      .then(preset => {
-        if (live && preset && Array.isArray(preset.chapterIds) && preset.chapterIds.length > 0) {
-          setQueuePreset(preset);
-        }
-      })
+    void invoke<ZeroApQueuePreset[] | null>("list_cn_free_queue_presets")
+      .then(presets => { if (live && Array.isArray(presets)) setQueuePresets(presets); })
       .catch(() => { /* Keep single-chapter UI working even when preset command is unavailable. */ });
     return () => { live = false; };
   }, [reloadCatalog]);
@@ -306,11 +310,14 @@ export function ChapterClearPanel({
   const eatApples = natural && (locked ? selectedWorkflow?.allowAppleRecovery === true
     : teamApples(start).length > 0 && appleChoice !== false);
   const freeAp = { allowNaturalAp, allowAppleRecovery: eatApples };
+  const teapot = tab === "free" && (locked ? selectedWorkflow?.useTeapot === true : useTeapot);
   const zeroAp = natural ? "" : " 0 AP ";
   const selectedWorkflowMode = workflowMode(selectedWorkflow);
-  const presetChapters = queuePreset?.chapters ?? [];
-  const allPresetSelected = presetChapters.length > 0
-    && presetChapters.every(ch => selectedQueueIds.includes(ch.id));
+  const presetChapters = queuePresets.flatMap(preset => preset.chapters);
+  const selectQueueChapters = (ids: number[], want: boolean) => setSelectedQueueIds(prev => {
+    const next = new Set(want ? [...prev, ...ids] : prev.filter(id => !ids.includes(id)));
+    return presetChapters.map(ch => ch.id).filter(id => next.has(id));
+  });
   const selectedQueueQuestCount = selectedQueueIds.reduce((sum, id) => {
     const ch = presetChapters.find(item => item.id === id)
       ?? catalog?.chapters.find(item => item.id === id);
@@ -466,26 +473,26 @@ export function ChapterClearPanel({
 
           {!locked && start?.startQueue && presetChapters.length > 0 && (
             <>
-              <Button
-                type="button"
-                size="2"
-                variant={allPresetSelected ? "solid" : "soft"}
-                color="purple"
-                disabled={busy}
-                onClick={() => {
-                  if (allPresetSelected) {
-                    setSelectedQueueIds([]);
-                  } else {
-                    setSelectedQueueIds(presetChapters.map(ch => ch.id));
-                    setQueuePickerOpen(true);
-                  }
-                  setActionError("");
-                }}
-              >
-                {allPresetSelected
-                  ? `取消勾选（已选 ${selectedQueueIds.length} 章）`
-                  : `一键勾选 ${queuePreset?.label ?? "第2部 第1章 → 奏章Ⅳ"}`}
-              </Button>
+              {queuePresets.map(preset => {
+                const selected = preset.chapterIds.every(id => selectedQueueIds.includes(id));
+                return (
+                  <Button
+                    key={preset.presetId}
+                    type="button"
+                    size="2"
+                    variant={selected ? "solid" : "soft"}
+                    color="purple"
+                    disabled={busy}
+                    onClick={() => {
+                      selectQueueChapters(preset.chapterIds, !selected);
+                      if (!selected) setQueuePickerOpen(true);
+                      setActionError("");
+                    }}
+                  >
+                    {selected ? "取消勾选" : "一键勾选"} {preset.label}
+                  </Button>
+                );
+              })}
               <Button
                 type="button"
                 size="1"
@@ -524,13 +531,13 @@ export function ChapterClearPanel({
                   忽略已领台账，全部重新核对
                 </Text>
               </Flex>
-              {(["part2", "ordealCall"] as const).map(groupKey => {
+              {(["part1", "part15", "part2", "ordealCall"] as const).map(groupKey => {
                 const items = presetChapters.filter(ch => ch.group === groupKey);
                 if (items.length === 0) return null;
                 return (
                   <Box key={groupKey}>
                     <Text as="div" size="1" weight="medium" color="gray" mb="1">
-                      {groupKey === "part2" ? "第 2 部（第1章～第7章 · 5.5/6.5）" : "奏章（Ordeal Call Ⅰ～Ⅳ）"}
+                      {queueGroupLabels[groupKey]}
                     </Text>
                     <Flex gap="2" wrap="wrap">
                       {items.map(ch => {
@@ -555,16 +562,7 @@ export function ChapterClearPanel({
                               size="1"
                               checked={checked}
                               disabled={busy}
-                              onCheckedChange={next => {
-                                setSelectedQueueIds(prev => {
-                                  const want = next === true;
-                                  const ordered = presetChapters.map(c => c.id);
-                                  const nextSet = new Set(prev);
-                                  if (want) nextSet.add(ch.id);
-                                  else nextSet.delete(ch.id);
-                                  return ordered.filter(id => nextSet.has(id));
-                                });
-                              }}
+                              onCheckedChange={next => selectQueueChapters([ch.id], next === true)}
                             />
                             <span>
                               {ch.name} · {ch.questCount} 关
@@ -583,6 +581,7 @@ export function ChapterClearPanel({
 
         <FreeQuestApFields team={start} spendAp={natural} eatApples={eatApples} locked={locked} disabled={locked || busy}
           onSpendApChange={setAllowNaturalAp} onEatApplesChange={setAppleChoice} />
+        <TeapotField checked={teapot} disabled={locked || busy} onChange={setUseTeapot} />
         {catalogError && <InlineError message={`章节读取失败：${catalogError}`} />}
         {planError && <InlineError message={`清单读取失败：${planError}`} />}
       </>
@@ -670,7 +669,7 @@ export function ChapterClearPanel({
     )}
 
     <Flex gap="2" align="center" wrap="wrap" aria-label="安全护栏">
-      {tab === "storyPush" ? <StoryPushSafety allowAppleRecovery={locked ? selectedWorkflow?.allowAppleRecovery : push.allowAppleRecovery === true} /> : <FreeQuestSafety spendAp={natural} eatApples={eatApples} />}
+      {tab === "storyPush" ? <StoryPushSafety allowAppleRecovery={locked ? selectedWorkflow?.allowAppleRecovery : push.allowAppleRecovery === true} /> : <FreeQuestSafety spendAp={natural} eatApples={eatApples} useTeapot={teapot} />}
     </Flex>
 
     {!locked && start?.supportPinned === false && (
@@ -724,7 +723,7 @@ export function ChapterClearPanel({
         <Button
           size="2"
           disabled={busy || !workflowLoaded || selectedQueueIds.length === 0}
-          onClick={() => void act(() => start.startQueue!({ chapterIds: selectedQueueIds, ignoreLedger, ...freeAp }))}
+          onClick={() => void act(() => start.startQueue!({ chapterIds: selectedQueueIds, ignoreLedger, ...freeAp, useTeapot }))}
         >
           用「{start.teamName}」开始多章{zeroAp}连清（{selectedQueueIds.length} 章 · {selectedQueueQuestCount} 关）
         </Button>
@@ -732,7 +731,7 @@ export function ChapterClearPanel({
 
       {!locked && start && tab === "free" && !hasQueueSelection && (
         <Button size="2" disabled={busy || !workflowLoaded || planBusy || !!planError || !plan?.quests.length}
-          onClick={() => { if (chapterId != null) void act(() => start.start(chapterId, freeAp)); }}>
+          onClick={() => { if (chapterId != null) void act(() => start.start(chapterId, { ...freeAp, useTeapot })); }}>
           用「{start.teamName}」开始{zeroAp}首通清理
         </Button>
       )}
@@ -870,7 +869,7 @@ export function ChapterClearPanel({
           color="purple"
           disabled={busy}
           onClick={() => void act(() => invoke<ChapterClearWorkflow>("retry_skipped_cn_chapter_clear_workflow", {
-            workflowId: selectedWorkflow.id, allowNaturalAp: natural, allowAppleRecovery: eatApples,
+            workflowId: selectedWorkflow.id, allowNaturalAp: natural, allowAppleRecovery: eatApples, useTeapot: teapot,
           }))}
         >
           仅重试跳过关卡（{retryableSkippedCount}）

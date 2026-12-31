@@ -1,6 +1,6 @@
 import { Badge, Checkbox, Flex, Text } from "@radix-ui/themes";
 import type { ChapterClearStart } from "../../types/chapterClear";
-import { freeQuestApLabel, teamApples } from "./freeQuestAp";
+import { freeQuestApLabel, resourceLimits, teamApples } from "./freeQuestAp";
 
 export function FreeQuestApFields({
   story = false, team, spendAp, eatApples, locked, disabled, onSpendApChange, onEatApplesChange,
@@ -48,9 +48,29 @@ export function FreeQuestApFields({
   </Flex>;
 }
 
-export function FreeQuestSafety({ spendAp, eatApples }: { spendAp: boolean; eatApples: boolean }) {
+export function TeapotField({ checked, disabled, onChange }: {
+  checked: boolean;
+  disabled: boolean;
+  onChange: (enabled: boolean) => void;
+}) {
+  return <Flex direction="column" gap="2">
+    <Text as="label" size="2">
+      <Flex as="span" gap="2" align="center">
+        <Checkbox checked={checked} disabled={disabled} onCheckedChange={value => onChange(value === true)} />
+        每场使用茶壶
+      </Flex>
+    </Text>
+    {checked && <Text size="1" color="amber" role="status">每场战斗用 1 个，用完后照常继续打。</Text>}
+  </Flex>;
+}
+
+export function FreeQuestSafety({ spendAp, eatApples, useTeapot }: {
+  spendAp: boolean;
+  eatApples: boolean;
+  useTeapot: boolean;
+}) {
   return <>
     <Badge size="1" color={spendAp ? "amber" : "teal"} variant="soft">{freeQuestApLabel(spendAp, eatApples)}</Badge>
-    <Badge size="1" color="teal" variant="soft">禁石 · 禁令咒 · 禁茶壶/风暴罐</Badge>
+    <Badge size="1" color="teal" variant="soft">{resourceLimits(useTeapot)}</Badge>
   </>;
 }

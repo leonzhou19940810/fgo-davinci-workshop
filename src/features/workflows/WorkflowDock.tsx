@@ -5,7 +5,7 @@ import { invoke, listen } from "../../tauri";
 import { dismissibleItems, schedulerToken, type CnActiveWorkflows as ActiveWorkflows } from "../../types/activeWorkflows";
 import type { DreamfireReceipt } from "../../types/battleMaintenance";
 import { chapterCanDiscard, chapterCanResume, chapterPauseActions, type ChapterClearStage } from "../../types/chapterClear";
-import { freeQuestApLabel } from "../quests/freeQuestAp";
+import { freeQuestApLabel, resourceLimits } from "../quests/freeQuestAp";
 import { StoryPushSafety, StoryPushStatus } from "../quests/StoryPushStatus";
 import { formatInvokeError } from "../../utils/formatInvokeError";
 
@@ -580,7 +580,7 @@ export function WorkflowDock({ onOpenChapterClear, onOpenScheduler, hideSchedule
                 </Text>
                 {storyPush ? <StoryPushSafety allowAppleRecovery={chapterClear.allowAppleRecovery} /> : (
                   <Badge size="1" color="teal" variant="soft">
-                    {`${freeQuestApLabel(chapterClear.allowNaturalAp === true, chapterClear.allowAppleRecovery === true)} · 禁石 · 禁令咒 · 禁茶壶/风暴罐`}
+                    {`${freeQuestApLabel(chapterClear.allowNaturalAp === true, chapterClear.allowAppleRecovery === true)} · ${resourceLimits(chapterClear.useTeapot)}`}
                   </Badge>
                 )}
               </Flex>

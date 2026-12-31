@@ -215,6 +215,9 @@ pub(crate) struct ChapterClearWorkflow {
     pub(crate) allow_natural_ap: bool,
     #[serde(default)]
     pub(crate) allow_apple_recovery: bool,
+    /// Free quests only: use a teapot in every battle while there are any.
+    #[serde(default)]
+    pub(crate) use_teapot: bool,
     #[serde(default)]
     pub(crate) ap_policy: StoryApPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -394,9 +397,10 @@ fn apple_phase_key((quest, progress, total): StoryApplePhase) -> String {
 impl Saved {
     /// The switches shown next to the retry button decide. Apples can only be
     /// withdrawn here, because the run keeps the team it was authorized with.
-    fn choose_retry_spending(&mut self, natural_ap: bool, apples: bool) {
+    fn choose_retry_spending(&mut self, natural_ap: bool, apples: bool, teapot: bool) {
         self.workflow.allow_natural_ap = natural_ap;
         self.workflow.allow_apple_recovery &= natural_ap && apples;
+        self.workflow.use_teapot = teapot;
     }
 
     /// Main Interlude stories cost 5 AP each outside a campaign. The same maps also
@@ -1420,8 +1424,10 @@ pub(crate) async fn start_cn_chapter_clear_workflow(
     chapter_id: u32,
     allow_natural_ap: Option<bool>,
     allow_apple_recovery: Option<bool>,
+    use_teapot: Option<bool>,
 ) -> Result<ChapterClearWorkflow, String> {
     let mut config = RunConfig::from_project(&saved_project(&app, &project_id)?);
+    config.use_teapot = use_teapot == Some(true);
     config.story_push_allow_apple_recovery =
         allow_natural_ap == Some(true) && allow_apple_recovery == Some(true);
     begin_chapter_clear(app, cache, config, chapter_id, allow_natural_ap, None).await
@@ -1462,6 +1468,8 @@ pub(crate) async fn begin_chapter_clear(
     saved.bond_rotation = Some(rotation);
     sync_workflow_flags(&mut saved);
     saved.workflow.allow_natural_ap = allow_natural_ap.unwrap_or_default();
+    // A scheduled run never spends teapots, whatever its team is set to.
+    saved.workflow.use_teapot = dispatch.is_none() && saved.config.use_teapot;
     saved.workflow.allow_apple_recovery = saved.config.story_push_allow_apple_recovery;
     preflight_free_queue(&app, &cache, &mut saved).await;
     let workflow = saved.workflow.clone();
@@ -1488,8 +1496,10 @@ pub(crate) async fn start_cn_chapter_clear_queue_workflow(
     ignore_ledger: Option<bool>,
     allow_natural_ap: Option<bool>,
     allow_apple_recovery: Option<bool>,
+    use_teapot: Option<bool>,
 ) -> Result<ChapterClearWorkflow, String> {
     let mut config = RunConfig::from_project(&saved_project(&app, &project_id)?);
+    config.use_teapot = use_teapot == Some(true);
     config.story_push_allow_apple_recovery =
         allow_natural_ap == Some(true) && allow_apple_recovery == Some(true);
     begin_chapter_clear_queue(
@@ -1546,6 +1556,8 @@ pub(crate) async fn begin_chapter_clear_queue(
     saved.bond_rotation = Some(rotation);
     sync_workflow_flags(&mut saved);
     saved.workflow.allow_natural_ap = allow_natural_ap.unwrap_or_default();
+    // A scheduled run never spends teapots, whatever its team is set to.
+    saved.workflow.use_teapot = dispatch.is_none() && saved.config.use_teapot;
     saved.workflow.allow_apple_recovery = saved.config.story_push_allow_apple_recovery;
     preflight_free_queue(&app, &cache, &mut saved).await;
     let workflow = saved.workflow.clone();
@@ -1569,6 +1581,7 @@ pub(crate) fn retry_skipped_cn_chapter_clear_workflow(
     workflow_id: String,
     allow_natural_ap: bool,
     allow_apple_recovery: bool,
+    use_teapot: bool,
 ) -> Result<ChapterClearWorkflow, String> {
     app.state::<DeviceOperationCoordinator>().require_idle()?;
     let (workflow, generation) = {
@@ -1602,7 +1615,7 @@ pub(crate) fn retry_skipped_cn_chapter_clear_workflow(
         if saved.rotation_blocked().is_some() || saved.needs_rotation_verification() {
             return Err("请先处理满绊换人提示，再重试跳过关卡".into());
         }
-        saved.choose_retry_spending(allow_natural_ap, allow_apple_recovery);
+        saved.choose_retry_spending(allow_natural_ap, allow_apple_recovery, use_teapot);
         saved.begin_skipped_retry()?;
         saved.sync_project_config(&app, true)?;
         refresh_counts(&mut saved.workflow);
