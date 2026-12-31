@@ -711,6 +711,51 @@ pub(super) fn archive_number(rows: &[OcrFragment]) -> Option<&'static str> {
         .into_iter()
         .find(|number| archive_entry(rows, number).is_some())
 }
+/// The archive banners of the terminal. The lone 1 of 主线记录 1 is so thin that it is
+/// often not read at all, while 1.5 and 2 always are. A banner without anything beside
+/// its label is therefore the first one.
+pub(super) fn terminal_archive_entry(banners: &[OcrFragment], number: &str) -> Option<Point> {
+    archive_entry(banners, number).or_else(|| {
+        let bare = banners
+            .iter()
+            .filter(|_| number == "1")
+            .filter(|r| r.ocr_confidence >= 0.9 && r.text.replace(' ', "") == "主线记录")
+            .find(|r| !has_number_beside(banners, r))?;
+        Some(Point::new(
+            bare.region.x + bare.region.w / 2.,
+            bare.region.y + bare.region.h / 2.,
+        ))
+    })
+}
+
+fn has_number_beside(rows: &[OcrFragment], label: &OcrFragment) -> bool {
+    let end = label.region.x + label.region.w;
+    rows.iter().any(|r| {
+        (end - 0.01..=end + 0.12).contains(&r.region.x)
+            && (r.region.y - label.region.y).abs() < 0.035
+    })
+}
+
+/// A 主线记录 banner whose number is there but could not be read.
+pub(super) fn has_unread_archive(banners: &[OcrFragment]) -> bool {
+    const NUMBERS: [&str; 3] = ["2", "1.5", "1"];
+    banners.iter().any(|r| {
+        let label = r.text.replace(' ', "");
+        let Some(number) = label.strip_prefix("主线记录") else {
+            return false;
+        };
+        if !number.is_empty() {
+            return !NUMBERS.contains(&number);
+        }
+        has_number_beside(banners, r)
+            && !banners.iter().any(|n| {
+                n.ocr_confidence >= 0.9
+                    && NUMBERS.contains(&n.text.trim())
+                    && (n.region.y - r.region.y).abs() < 0.035
+            })
+    })
+}
+
 pub(super) fn archive_entry(rows: &[OcrFragment], number: &str) -> Option<Point> {
     if number == ARCHIVE_MAIN_INTERLUDE {
         return rows.iter().filter(|r| r.ocr_confidence >= 0.90).find_map(|r| {

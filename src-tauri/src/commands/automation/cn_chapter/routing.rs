@@ -1,6 +1,6 @@
 //! Pure chapter-menu, map-panning, and spot quest-list transitions, independent of device input.
 use super::readings::{
-    archive_entry, archive_for, archive_number, banner_match, canonical, chapter_matches,
+    archive_for, archive_number, banner_match, has_unread_archive, terminal_archive_entry, canonical, chapter_matches,
     evaluate_banner_clear_status, fallback_archive_for, is_bottom_left_map_hud,
     is_bottom_right_map_hud, is_lb7_map, is_main_interlude_archive, is_map_hud_zone,
     lb7_layer_tab_point, lb7_preferred_layer, map_drag_scaled, map_geometry_trust,
@@ -131,6 +131,7 @@ pub(super) struct ChapterRoute {
     saw_readable_up_end: bool,
     skip_cleared_banner: bool,
     recentered_banner: bool,
+    saw_unread_archive: bool,
 }
 
 pub(super) enum RouteAction {
@@ -470,10 +471,11 @@ impl ChapterRoute {
                 }
             }
             if view.terminal {
+                self.saw_unread_archive |= has_unread_archive(&view.banners);
                 let wanted_archive = primary_archive.or(self.seeking_fallback_archive);
                 if let Some(arch) = wanted_archive {
                     if !self.tried_archives.contains(&arch) {
-                        if let Some(point) = archive_entry(&view.banners, arch) {
+                        if let Some(point) = terminal_archive_entry(&view.banners, arch) {
                             self.previous_click = Some(page);
                             return Ok(RouteAction::Tap(point));
                         }
@@ -550,7 +552,7 @@ impl ChapterRoute {
                                 self.scrolls = 0;
                                 self.saw_readable_down_end = false;
                                 self.saw_readable_up_end = false;
-                                if let Some(point) = archive_entry(&view.banners, fallback) {
+                                if let Some(point) = terminal_archive_entry(&view.banners, fallback) {
                                     self.previous_click = Some(page);
                                     return Ok(RouteAction::Tap(point));
                                 }
@@ -565,7 +567,11 @@ impl ChapterRoute {
                     } else {
                         map.war.clone()
                     };
-                    if self.saw_readable_down_end && self.saw_readable_up_end {
+                    // The chapter may be behind an entry that was seen but not read.
+                    // Calling it closed would skip all of its quests without a word.
+                    let hidden = (primary_archive.is_some() || fallback_archive.is_some())
+                        && self.saw_unread_archive;
+                    if self.saw_readable_down_end && self.saw_readable_up_end && !hidden {
                         return Err(NavError::ChapterNotFound(format!(
                             "终端中未找到「{label}」，请核对章节开放进度"
                         )));

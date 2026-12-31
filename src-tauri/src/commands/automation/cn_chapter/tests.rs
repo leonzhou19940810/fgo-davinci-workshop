@@ -1,5 +1,5 @@
 use super::readings::{
-    archive_entry, archive_for, archive_number, banner_match, banner_point, canonical,
+    archive_entry, archive_for, has_unread_archive, terminal_archive_entry, archive_number, banner_match, banner_point, canonical,
     chapter_matches, chapter_suffix, evaluate_banner_clear_status, is_bottom_right_map_hud,
     is_main_interlude_archive, is_map_hud_zone, map_geometry_trust, map_pan_swipe_endpoints,
     map_spots_confirm_chapter, pick_uncompleted_main_interlude_banner, resolve_unique_anchor,
@@ -6393,4 +6393,59 @@ fn a_spot_name_behind_the_title_does_not_hide_the_chapter() {
     assert!(!is("第四特异点", "死界魔雾都市 伦敦"));
     let doubtful = header.map(|r| OcrFragment { ocr_confidence: r.ocr_confidence.min(0.85), ..r });
     assert!(!chapter_matches(&doubtful, "亚种特异点Ⅳ", "亚种特异点Ⅳ\n禁忌降临庭园 塞勒姆"));
+}
+
+/// Terminal rows as read from the game on 2026-12-31. The lone 1 is missing.
+fn terminal_archives(first: Option<(&str, f64)>) -> Vec<OcrFragment> {
+    let row = |text: &str, conf, x, w, y| OcrFragment {
+        text: text.into(),
+        ocr_confidence: conf,
+        region: NormRect { x, y, w, h: 0.05 },
+    };
+    let mut rows = vec![
+        row("Ordeal Call", 0.99, 0.61, 0.21, 0.28),
+        row("主线记录 1.5", 0.94, 0.646, 0.21, 0.523),
+        row("主线记录", 1.0, 0.646, 0.13, 0.756),
+        row("完成", 1.0, 0.85, 0.05, 0.60),
+        row("菜单", 1.0, 0.895, 0.055, 0.88),
+    ];
+    rows.extend(first.map(|(text, conf)| row(text, conf, 0.835, 0.012, 0.757)));
+    rows
+}
+
+#[test]
+fn the_first_archive_is_found_although_its_thin_number_is_not_read() {
+    for first in [None, Some(("1", 0.97))] {
+        let rows = terminal_archives(first);
+        let tap = terminal_archive_entry(&rows, "1").unwrap();
+        assert!((tap.y - 0.781).abs() < 1e-6 && (tap.x - 0.711).abs() < 1e-6);
+        assert!((terminal_archive_entry(&rows, "1.5").unwrap().y - 0.548).abs() < 1e-6);
+        assert!(terminal_archive_entry(&rows, "2").is_none());
+        assert!(!has_unread_archive(&rows));
+    }
+    // Something stands there but is not a number: neither taken for the first one nor ignored.
+    let rows = terminal_archives(Some(("l", 0.55)));
+    assert!(terminal_archive_entry(&rows, "1").is_none() && has_unread_archive(&rows));
+}
+
+#[test]
+fn a_chapter_behind_an_unread_archive_is_never_called_closed() {
+    let map = ChapterMap {
+        war: "特异点F".into(),
+        long_name: "特异点F\n燃烧污染都市 冬木".into(),
+        image: None,
+        width: 2048,
+        height: 2048,
+        spots: vec![],
+    };
+    let end = |rows: Vec<OcrFragment>| {
+        let mut route = ChapterRoute::default();
+        let view = MenuObservation { banners: rows, ..observation("终端", "通知", &[], true) };
+        (0..12).find_map(|_| route.next_typed(&view, &map, &[]).err())
+    };
+    assert!(matches!(end(terminal_archives(Some(("l", 0.55)))), Some(NavError::Uncertain(_))));
+    // A new account has no archive at all, and its later chapters really are closed.
+    let mut fresh = terminal_archives(None);
+    fresh.retain(|r| !r.text.contains("主线记录"));
+    assert!(matches!(end(fresh), Some(NavError::ChapterNotFound(_))));
 }
