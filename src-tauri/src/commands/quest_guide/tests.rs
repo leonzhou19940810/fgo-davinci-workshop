@@ -864,6 +864,17 @@ fn part2_to_oc4_queue_preset_and_queue_plans_cover_all_14_chapters_from_bundled_
     assert!(presets[0].chapters.iter().all(|c| c.group == "part1"));
     assert!(presets[1].chapters.iter().all(|c| c.group == "part15"));
     assert!(presets[0].label.starts_with("第1部 特异点F → 第七特异点（8 章"));
+    // Quests that vanish once cleared are the ones with a single phase.
+    let ids: Vec<u32> = guide.free_chapters().chapters.iter().map(|c| c.id).collect();
+    let plans = guide.clear_queue_plans(&ids).unwrap();
+    let mut once: Vec<u32> = plans
+        .iter()
+        .flat_map(|p| &p.quests)
+        .filter(|q| q.phase_count == Some(1))
+        .map(|q| q.quest_id)
+        .collect();
+    once.sort_unstable();
+    assert_eq!(once, crate::commands::automation::cn_chapter_clear::ONE_TIME_QUESTS);
     // Ticking everything makes one queue in story order.
     let ids: Vec<u32> = presets.iter().flat_map(|p| p.chapter_ids.clone()).collect();
     assert_eq!(guide.clear_queue_plans(&ids).unwrap().len(), 26);

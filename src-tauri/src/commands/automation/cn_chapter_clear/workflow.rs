@@ -19,6 +19,8 @@ mod refill;
 pub(super) use plans::*;
 pub(super) use progress::*;
 pub(super) use queue::drive;
+#[cfg(test)]
+pub(crate) use queue::ONE_TIME_QUESTS;
 
 pub(super) fn single_battle_config(config: &RunConfig) -> RunConfig {
     let mut config = config.clone();

@@ -996,7 +996,6 @@ fn skip_current_chapter_advances_multi_chapter_queue_and_enforces_safety_guards(
             observed_remaining: None,
             message: "当前消耗 21 AP".into(),
             special_quest: false,
-            one_time: false,
             assigned_team_name: None,
         },
         ChapterClearQuestProgress {
@@ -1014,7 +1013,6 @@ fn skip_current_chapter_advances_multi_chapter_queue_and_enforces_safety_guards(
             observed_remaining: None,
             message: "待读取".into(),
             special_quest: false,
-            one_time: false,
             assigned_team_name: None,
         },
         ChapterClearQuestProgress {
@@ -1032,7 +1030,6 @@ fn skip_current_chapter_advances_multi_chapter_queue_and_enforces_safety_guards(
             observed_remaining: None,
             message: "待读取".into(),
             special_quest: false,
-            one_time: false,
             assigned_team_name: None,
         },
         ChapterClearQuestProgress {
@@ -1050,7 +1047,6 @@ fn skip_current_chapter_advances_multi_chapter_queue_and_enforces_safety_guards(
             observed_remaining: None,
             message: "待读取".into(),
             special_quest: false,
-            one_time: false,
             assigned_team_name: None,
         },
     ];

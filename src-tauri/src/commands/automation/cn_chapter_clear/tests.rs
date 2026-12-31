@@ -5840,13 +5840,14 @@ mod free_queue_tests {
     /// 熊熊燃烧的森林 in the same place depends on it.
     #[tokio::test]
     async fn a_quest_that_vanishes_once_cleared_never_holds_up_the_next_one() {
+        const GONE: u32 = 93000009;
+        const NEXT: u32 = 93000007;
         for cleared_before in [true, false] {
-            let mut plan = mk_plan(100, "特异点F", &[(1, "危险地带", "Ｘ－Ｇ"), (2, "熊熊燃烧的森林", "Ｘ－Ｇ")]);
-            plan.quests[0].phase_count = Some(1);
-            plan.quests[1].clear_dependencies = vec![1];
-            let mut sim = QueueSim::new(vec![plan], [(1, QuestBehavior::OneTime)].into(), &HashSet::new(), false);
+            let mut plan = mk_plan(100, "特异点F", &[(GONE, "危险地带", "Ｘ－Ｇ"), (NEXT, "熊熊燃烧的森林", "Ｘ－Ｇ")]);
+            plan.quests[1].clear_dependencies = vec![GONE];
+            let mut sim = QueueSim::new(vec![plan], [(GONE, QuestBehavior::OneTime)].into(), &HashSet::new(), false);
             if cleared_before {
-                sim.progress.insert(1, 1);
+                sim.progress.insert(GONE, 1);
             }
             drive(&mut sim).await.unwrap();
             let w = &sim.saved.workflow;
@@ -5854,15 +5855,35 @@ mod free_queue_tests {
             assert_eq!(w.quests[1].status, ChapterClearQuestStatus::Completed);
             let gone = &w.quests[0];
             if cleared_before {
-                assert_eq!(sim.entered_ids, [2]);
+                assert_eq!(sim.entered_ids, [NEXT]);
                 assert_eq!(gone.skip_reason, Some(ChapterClearSkipReason::AlreadyClaimed));
             } else {
-                assert_eq!(sim.entered_ids, [1, 2]);
+                assert_eq!(sim.entered_ids, [GONE, NEXT]);
                 assert_eq!((gone.status, gone.completed_runs), (ChapterClearQuestStatus::Completed, 1));
             }
             // Only a reward that was read as claimed goes into the ledger.
-            assert!(!sim.recorded_claimed.contains(&1));
+            assert!(!sim.recorded_claimed.contains(&GONE));
         }
+    }
+
+    /// 大江山盗贼团 opens after 颤抖的灵峰. While that one is skipped it is missing
+    /// because it is closed, and a retry must find it again later.
+    #[tokio::test]
+    async fn a_one_time_quest_behind_a_skipped_one_stays_locked() {
+        const PEAK: u32 = 93000713;
+        const BAND: u32 = 93000715;
+        let mut plan = mk_plan(107, "第七特异点", &[(PEAK, "颤抖的灵峰", "艾比夫山"), (BAND, "大江山盗贼团", "艾比夫山")]);
+        plan.quests[1].clear_dependencies = vec![PEAK];
+        let mut sim = QueueSim::new(vec![plan], [(BAND, QuestBehavior::Locked)].into(), &HashSet::new(), false);
+        sim.saved.workflow.quests[0].status = ChapterClearQuestStatus::Skipped;
+        sim.saved.workflow.quests[0].skip_reason = Some(ChapterClearSkipReason::UserSkipped);
+        drive(&mut sim).await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(sim.saved.workflow.quests[1].skip_reason, Some(ChapterClearSkipReason::Locked));
+            assert_eq!(prepare_retry_skipped(&mut sim.saved).unwrap(), 1);
+            drive(&mut sim).await.unwrap();
+        }
+        assert!(sim.probed_ids.contains(&BAND) && sim.entered_ids.is_empty());
     }
 
     #[tokio::test]

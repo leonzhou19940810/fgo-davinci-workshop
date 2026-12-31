@@ -74,6 +74,16 @@ pub(in crate::commands::automation::cn_chapter_clear) async fn drive(
 const QUEUE_LOCKED: &str = "本章节连续多处自由关未开放，可能主线剧情尚未通关，已跳过本章剩余自由关";
 const SINGLE_LOCKED: &str = "本章节连续多处自由关未开放，可能主线剧情尚未通关，请先在「主线物语 0 AP 剧情」推进主线后再重试";
 
+/// 危险地带 and 大江山盗贼团: free quests of a single phase, gone from the list for good
+/// once they are cleared. All others stay there to be repeated.
+pub(crate) const ONE_TIME_QUESTS: [u32; 2] = [93000009, 93000715];
+
+/// A one-time quest that is missing although nothing known still blocks it.
+fn has_left_the_list(saved: &Saved, index: usize) -> bool {
+    ONE_TIME_QUESTS.contains(&saved.workflow.quests[index].quest_id)
+        && (saved.awaiting_verification || unmet_dependency(&saved.workflow, index).is_none())
+}
+
 /// Closes a quest whose first clear is over, by this run or an earlier one.
 fn settle_cleared(saved: &mut Saved, index: usize, message: &str) {
     count_verified_attempt(saved);
@@ -384,7 +394,7 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
             }
             // Its list was read to both ends without it. A later free quest may need
             // this one, and finds out by itself whether it is open.
-            Err(NavError::SpotLocked(_)) if saved.workflow.quests[index].one_time => {
+            Err(NavError::SpotLocked(_)) if has_left_the_list(&saved, index) => {
                 saved = port.read()?;
                 settle_cleared(&mut saved, index, "一次性关卡，列表里已经没有，按打过处理");
                 if saved.after_verified_progress() {

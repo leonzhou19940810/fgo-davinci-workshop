@@ -77,6 +77,8 @@ mod workflow;
 
 pub(crate) use ledger::load_claimed_for_app;
 use runtime::launch;
+#[cfg(test)]
+pub(crate) use workflow::ONE_TIME_QUESTS;
 use workflow::{
     new_free_queue_saved, new_saved, new_story_chapter_saved, new_story_list_saved,
     prepare_auto_resume, prepare_retry_skipped, refresh_counts, sync_workflow_flags,
@@ -185,9 +187,6 @@ pub(crate) struct ChapterClearQuestProgress {
     skip_reason: Option<ChapterClearSkipReason>,
     #[serde(default)]
     special_quest: bool,
-    /// Leaves the list for good once it is cleared, like 危险地带.
-    #[serde(default)]
-    one_time: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     catalog_ap: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
