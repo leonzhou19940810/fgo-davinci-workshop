@@ -2164,6 +2164,13 @@ fn listing_scroll_finds_deep_free_quest_and_detects_locked_spot() {
         let mut rows = vec![
             at("西游记「独角兕大王之战」", 0.61, 0.175, 1.0),
             at("新！", 0.614, 0.14, if look % 2 == 0 { 0.94 } else { 0.88 }),
+            at("MainQuest", 0.61, 0.21, 1.0),
+            at(
+                ["消耗失败时无消耗", "失败时无消耗", "消耗失败时无消"][(look % 3) as usize],
+                0.61,
+                0.238,
+                if look % 5 == 0 { 0.88 } else { 0.98 },
+            ),
             at("AP12", 0.62, 0.28, 1.0),
             at("码头", 0.75, 0.53, if look % 3 == 0 { 0.99 } else { 0.80 }),
         ];

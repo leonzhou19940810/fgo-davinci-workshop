@@ -1,6 +1,6 @@
 //! Pure chapter-menu, map-panning, and spot quest-list transitions, independent of device input.
 use super::readings::{
-    archive_for, archive_number, banner_match, has_unread_archive, terminal_archive_entry, canonical, chapter_matches,
+    archive_for, archive_number, banner_match, fold_look_alikes, has_unread_archive, terminal_archive_entry, canonical, chapter_matches,
     evaluate_banner_clear_status, fallback_archive_for, is_bottom_left_map_hud,
     is_bottom_right_map_hud, is_lb7_map, is_main_interlude_archive, is_map_hud_zone,
     lb7_layer_tab_point, lb7_preferred_layer, map_drag_scaled, map_geometry_trust,
@@ -977,9 +977,10 @@ impl ListingScroll {
             .iter()
             .filter(|r| r.ocr_confidence >= 0.90)
             .collect();
-        // On a list that stands still the class icons pulse, 新！ shines, notices of
-        // campaigns take turns and the map shows through. Only titles count. They start
-        // at the left edge of the card's text, and no title is right below a price.
+        // On a list that stands still the class icons pulse, 新！ and 失败时无消耗 shine,
+        // notices take turns and the map shows through. Only the titles count, each at a
+        // fixed height above the price of its card.
+        let mid = |r: &OcrFragment| r.region.y + r.region.h * 0.5;
         let prices: Vec<f64> = readable_rows
             .iter()
             .filter(|r| r.region.x < TITLE_LEFT_LIMIT)
@@ -987,17 +988,21 @@ impl ListingScroll {
                 let text = canonical(&r.text);
                 text.strip_prefix("AP").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
             })
-            .map(|r| r.region.y + r.region.h * 0.5)
+            .map(|r| mid(r))
             .collect();
-        let is_notice = |r: &OcrFragment| {
-            let y = r.region.y + r.region.h * 0.5;
-            prices.iter().any(|price| (0.02..=0.08).contains(&(y - price)))
-        };
-        let sig: Vec<(String, i32)> = readable_rows
+        let above_price = |r: &OcrFragment| prices.iter().any(|p| (0.08..=0.12).contains(&(p - mid(r))));
+        let below_price = |r: &OcrFragment| prices.iter().any(|p| (0.02..=0.08).contains(&(mid(r) - p)));
+        let mut titles: Vec<&OcrFragment> = readable_rows
             .into_iter()
-            .filter(|r| r.region.x < TITLE_LEFT_LIMIT && !is_notice(r))
+            .filter(|r| r.region.x < TITLE_LEFT_LIMIT && !below_price(r))
             .filter(|r| is_readable_quest_title_fragment(&r.text) && canonical(&r.text) != "新")
-            .map(|r| (canonical(&r.text), (r.region.y * 30.).round() as i32))
+            .collect();
+        if titles.iter().any(|r| above_price(r)) {
+            titles.retain(|r| above_price(r));
+        }
+        let sig: Vec<(String, i32)> = titles
+            .into_iter()
+            .map(|r| (fold_look_alikes(&canonical(&r.text)), (r.region.y * 30.).round() as i32))
             .collect();
         if sig.is_empty() {
             self.empty_frames += 1;
