@@ -483,9 +483,10 @@ function useWorkshopProgress(cn: boolean) {
     let live = true;
     let timer: number;
     async function poll() {
-      const next = await invoke<AdbStatus>("check_adb").catch(() => null);
+      const next = await invoke<AdbStatus | null>("check_adb").catch(() => ({ connected: false, deviceName: null }));
       if (!live) return;
-      setDevice(next);
+      // Null means the poll was skipped, not that the device is gone.
+      if (next) setDevice(next);
       timer = window.setTimeout(poll, POLL_INTERVAL_MS);
     }
     void poll();

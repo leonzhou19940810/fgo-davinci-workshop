@@ -176,7 +176,7 @@ pub(crate) async fn check_adb(
     state: crate::ProfileState<Mutex<AdbDeviceSettings>>,
     debug_state: crate::ProfileState<DebugSidecar>,
 ) -> Result<Option<AdbStatus>, String> {
-    let Ok(work) = app.state::<ProfileWork>().reserve_io() else {
+    let Ok(work) = app.state::<ProfileWork>().reserve_poll() else {
         // A paused poll cannot say whether the device is still connected.
         return Ok(None);
     };

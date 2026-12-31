@@ -393,6 +393,18 @@ describe("application update reminders", () => {
     expect(invoke).not.toHaveBeenCalledWith("begin_application_update", expect.anything());
   });
 
+  it("waits for a running device poll instead of failing the update", async () => {
+    const begin = vi.fn().mockResolvedValue(true).mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+    installAppMock("project-1", { beginApplicationUpdate: begin });
+    const update = release("2.0.0", true);
+    check.mockResolvedValueOnce(update);
+    renderApp();
+    fireEvent.click(await screen.findByRole("button", { name: "立即更新" }));
+    await waitFor(() => expect(update.install).toHaveBeenCalledOnce());
+    expect(begin).toHaveBeenCalledTimes(3);
+    expect(screen.queryByText(/更新失败/)).toBeNull();
+  });
+
   it("does not start the installer or unlock a rejected reservation when the backend finds a newer installation", async () => {
     const message = "该版本或更高版本已安装，重启软件后生效";
     installAppMock("project-1", { beginApplicationUpdate: vi.fn().mockRejectedValue(new Error(message)) });

@@ -6,6 +6,7 @@ use crate::storage::{open_lock_file, write_bytes_atomic};
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::Emitter;
 
 #[derive(Clone, Copy)]
@@ -66,7 +67,13 @@ struct PendingWork {
     closing: bool,
     count: usize,
     exclusive_update: bool,
+    /// An update was refused because of running work and will ask again soon.
+    /// Expires by itself, so a page reload leaves nothing behind.
+    polls_held_until: Option<Instant>,
 }
+
+const WORK_RUNNING: &str = "当前账号仍有后台操作，请等待完成后重试安装更新";
+const POLL_HOLD: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub(crate) struct ProfileWork {
@@ -111,6 +118,16 @@ impl ProfileWork {
         self.track(false, || Ok(None))
     }
 
+    /// For work that repeats by itself. It would otherwise start again and
+    /// again just as an update looks for a moment without work.
+    pub(crate) fn reserve_poll(&self) -> Result<ProfileWorkLease, String> {
+        let held = self.pending.lock_or_recover().polls_held_until;
+        if held.is_some_and(|until| Instant::now() < until) {
+            return Err(Resource::Application.busy().into());
+        }
+        self.reserve_io()
+    }
+
     fn track(
         &self,
         exclusive_update: bool,
@@ -124,7 +141,8 @@ impl ProfileWork {
             return Err(Resource::Application.busy().into());
         }
         if exclusive_update && pending.count != 0 {
-            return Err("当前账号仍有后台操作，请等待完成后重试安装更新".into());
+            pending.polls_held_until = Some(Instant::now() + POLL_HOLD);
+            return Err(WORK_RUNNING.into());
         }
         let lock = reserve_lock()?;
         pending.count += 1;
@@ -194,15 +212,17 @@ fn validate_update_version(
     Ok(())
 }
 
+/// False while short work still runs. The page asks again for a while, because
+/// with no emulator connected the device poll is nearly always busy.
 #[tauri::command]
 pub(crate) fn begin_application_update(
     app: crate::ProfileApp,
     store: tauri::State<'_, UpdatePreferencesStore>,
     version: Option<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let work = app.state::<ProfileWork>();
     let exclusive = crate::platform::app_update_needs_closed_windows();
-    work.begin_application_update(&crate::paths::app_data_dir(&app), exclusive, || {
+    let begun = work.begin_application_update(&crate::paths::app_data_dir(&app), exclusive, || {
         // The application lease is held here, including on macOS. Returning
         // early drops it without publishing an active installation.
         validate_update_version(&store, &app.package_info().version, version.as_deref())?;
@@ -221,7 +241,16 @@ pub(crate) fn begin_application_update(
             ));
         }
         Ok(Some(devices))
-    })
+    });
+    may_retry(begun)
+}
+
+fn may_retry(begun: Result<(), String>) -> Result<bool, String> {
+    match begun {
+        Ok(()) => Ok(true),
+        Err(error) if error == WORK_RUNNING => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn reserve_update_devices(
@@ -381,6 +410,30 @@ mod tests {
         assert!(result.unwrap_err().contains("请先停止"));
         assert!(!work.is_busy());
         assert!(work.reserve_io().is_ok());
+    }
+
+    /// Reported on 2026-12-31: with no emulator running the device poll is
+    /// nearly always busy, so an update was refused even after a restart.
+    #[test]
+    fn an_update_refused_by_a_poll_holds_back_the_next_one_for_a_moment() {
+        let root = tempfile::tempdir().unwrap();
+        let work = ProfileWork::default();
+        let begin = || may_retry(work.begin_application_update(root.path(), true, || Ok(None)));
+        let poll = work.reserve_poll().unwrap();
+        assert_eq!(begin(), Ok(false));
+        drop(poll);
+        assert!(work.reserve_poll().is_err());
+        // The user may still act, and an abandoned update blocks nothing.
+        drop(work.reserve_io().unwrap());
+        assert!(!work.is_busy());
+        assert_eq!(begin(), Ok(true));
+        work.finish_application_update();
+        work.pending.lock_or_recover().polls_held_until = Some(Instant::now());
+        assert!(work.reserve_poll().is_ok());
+
+        let refused = work.begin_application_update(root.path(), true, || Err("请先停止".into()));
+        assert_eq!(may_retry(refused), Err("请先停止".into()));
+        assert!(work.reserve_poll().is_ok());
     }
 
     #[test]

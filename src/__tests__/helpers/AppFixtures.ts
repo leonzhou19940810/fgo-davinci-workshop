@@ -64,7 +64,7 @@ export function installAppMock(
     projectList?: Project[];
     server?: "JP" | "CN";
     serverChangeError?: string;
-    beginApplicationUpdate?: () => Promise<void>;
+    beginApplicationUpdate?: () => Promise<boolean | void>;
     isApplicationUpdateSuperseded?: (version: string) => boolean | Promise<boolean>;
     autoCheckOnStartup?: boolean;
     dismissedVersion?: string;

@@ -24,6 +24,9 @@ function updateCheckError(error: unknown) {
   return `检查更新失败: ${detail}`;
 }
 
+const UPDATE_WAIT_MS = 30_000;
+const UPDATE_RETRY_MS = 100;
+
 export function useAppTools({
   appendOperationLog,
   handleOperationLogOpenChange,
@@ -247,7 +250,13 @@ export function useAppTools({
         downloadedUpdate.current = availableUpdate;
       }
       setUpdateProgressText("准备安装");
-      await invoke("begin_application_update", { version: availableUpdate.version });
+      // False while a short task such as the device poll still runs.
+      const deadline = Date.now() + UPDATE_WAIT_MS;
+      while (await invoke<boolean>("begin_application_update", { version: availableUpdate.version }) === false) {
+        if (activeResource.current !== availableUpdate) return;
+        if (Date.now() >= deadline) throw "当前账号仍有后台操作，请等待完成后重试安装更新";
+        await new Promise((resolve) => window.setTimeout(resolve, UPDATE_RETRY_MS));
+      }
       updating = true;
       if (activeResource.current !== availableUpdate) return;
       setUpdateProgressText("正在安装");

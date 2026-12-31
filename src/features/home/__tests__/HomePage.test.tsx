@@ -50,6 +50,27 @@ describe("HomePage", () => {
     vi.mocked(invoke).mockImplementation(original);
   });
 
+  it("keeps showing the device while an update holds back the poll", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const replies = [{ connected: false, deviceName: null }, { connected: true, deviceName: "device" }, null];
+      let polls = 0;
+      vi.mocked(invoke).mockImplementation(async (command, args) => command === "check_adb"
+        ? replies[Math.min(polls++, 2)]
+        : original(command, args));
+      renderHome();
+      const missing = /先在下方连接模拟器/;
+      expect(await screen.findByText(missing)).toBeVisible();
+      await act(async () => { await vi.advanceTimersByTimeAsync(3100); });
+      expect(screen.queryByText(missing)).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(3100); });
+      expect(polls).toBeGreaterThan(2);
+      expect(screen.queryByText(missing)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("opens the servant enhancement dialog without touching the game", async () => {
     const navigate = vi.fn();
     const startCe = vi.fn();
