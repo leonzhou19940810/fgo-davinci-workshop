@@ -2147,6 +2147,33 @@ fn listing_scroll_finds_deep_free_quest_and_detects_locked_spot() {
     }
     assert!(saw_upward && locked);
 
+    // Read from the game on 2026-12-31: the class icon pulses and is taken for an X now
+    // and then, while the only card of 未确认坐标Ｘ－Ｇ stands still.
+    let mut pulsing = ListingScroll::default();
+    let at = |text: &str, x, y, conf| OcrFragment {
+        text: text.into(),
+        ocr_confidence: conf,
+        region: NormRect { x, y, w: 0.02, h: 0.03 },
+    };
+    let mut end = None;
+    for look in 0..20 {
+        let rows = [
+            at("熊熊燃烧的森林", 0.66, 0.174 + 0.004 * f64::from(look % 3), 1.0),
+            at("AP15", 0.63, 0.28, 1.0),
+            at("友情点获得量2倍！举办期间6日", 0.80, 0.34, 1.0),
+            at("X", 0.93, 0.17, if look % 2 == 0 { 0.97 } else { 0.89 }),
+            at("倾向", 0.92, 0.18, if look % 3 == 0 { 0.91 } else { 0.75 }),
+        ];
+        match pulsing.next(&rows, &[], "未确认坐标Ｘ－Ｇ", "危险地带") {
+            ListingScrollAction::Scroll { .. } => {}
+            other => {
+                end = Some(other);
+                break;
+            }
+        }
+    }
+    assert!(matches!(end, Some(ListingScrollAction::Locked(_))), "{end:?}");
+
     // Blocking #3: Empty OCR rows (without 没有相关任务) MUST return Wait then Uncertain, NEVER Locked!
     let mut empty_scroller = ListingScroll::default();
     for _ in 0..3 {

@@ -1219,6 +1219,7 @@ fn upsert_story_quest_progress(
         message,
         skip_reason: None,
         special_quest,
+        one_time: false,
         assigned_team_name: None,
     });
     saved.workflow.quests.len() - 1

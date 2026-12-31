@@ -5577,6 +5577,7 @@ mod free_queue_tests {
 
     #[derive(Clone, Debug)]
     enum QuestBehavior {
+        OneTime,
         ZeroAp { phases: u32 },
         AlreadyClaimed,
         NonZeroAp(u32),
@@ -5662,6 +5663,21 @@ mod free_queue_tests {
                     "终端核对本章已「完成」且无未通角标，整章自由关已清完，自动跳过".into(),
                 )),
                 QuestBehavior::Locked => Err(NavError::SpotLocked("前置未解锁".into())),
+                // Shown until it is cleared once, then gone from the list.
+                QuestBehavior::OneTime if self.progress.contains_key(&id) => {
+                    Err(NavError::SpotLocked("已完整扫描列表，未显示".into()))
+                }
+                QuestBehavior::OneTime => Ok(ChapterQuestObservation {
+                    quest_id: id,
+                    title: row.title.clone(),
+                    spot: row.spot.clone(),
+                    ap: Some(0),
+                    progress: Some(0),
+                    total: Some(1),
+                    reward_claimed: Some(false),
+                    first_clear_crystal: Some(true),
+                    evidence: "0 AP 0/1".into(),
+                }),
                 QuestBehavior::AlreadyClaimed => Ok(ChapterQuestObservation {
                     quest_id: id,
                     title: row.title.clone(),
@@ -5782,7 +5798,7 @@ mod free_queue_tests {
                     quest_id: id,
                     name: title.into(),
                     spot: spot.into(),
-                    phase_count: Some(1),
+                    phase_count: Some(3),
                     reward_count: Some(1),
                     recommend_lv: None,
                     no_battle: false,
@@ -5818,6 +5834,35 @@ mod free_queue_tests {
         assert_eq!(sim.entered_ids, [1]);
         assert_eq!(sim.saved.workflow.completed_quests, 1);
         assert_eq!(sim.saved.workflow.quests[1].skip_reason, Some(ChapterClearSkipReason::ClaimedLedger));
+    }
+
+    /// 危险地带 of 特异点F leaves the list for good when it is cleared, and
+    /// 熊熊燃烧的森林 in the same place depends on it.
+    #[tokio::test]
+    async fn a_quest_that_vanishes_once_cleared_never_holds_up_the_next_one() {
+        for cleared_before in [true, false] {
+            let mut plan = mk_plan(100, "特异点F", &[(1, "危险地带", "Ｘ－Ｇ"), (2, "熊熊燃烧的森林", "Ｘ－Ｇ")]);
+            plan.quests[0].phase_count = Some(1);
+            plan.quests[1].clear_dependencies = vec![1];
+            let mut sim = QueueSim::new(vec![plan], [(1, QuestBehavior::OneTime)].into(), &HashSet::new(), false);
+            if cleared_before {
+                sim.progress.insert(1, 1);
+            }
+            drive(&mut sim).await.unwrap();
+            let w = &sim.saved.workflow;
+            assert_eq!(w.stage, ChapterClearStage::Completed, "{}", w.message);
+            assert_eq!(w.quests[1].status, ChapterClearQuestStatus::Completed);
+            let gone = &w.quests[0];
+            if cleared_before {
+                assert_eq!(sim.entered_ids, [2]);
+                assert_eq!(gone.skip_reason, Some(ChapterClearSkipReason::AlreadyClaimed));
+            } else {
+                assert_eq!(sim.entered_ids, [1, 2]);
+                assert_eq!((gone.status, gone.completed_runs), (ChapterClearQuestStatus::Completed, 1));
+            }
+            // Only a reward that was read as claimed goes into the ledger.
+            assert!(!sim.recorded_claimed.contains(&1));
+        }
     }
 
     #[tokio::test]
@@ -6778,7 +6823,7 @@ mod free_queue_tests {
                         quest_id: id,
                         name: title,
                         spot,
-                        phase_count: Some(1),
+                        phase_count: Some(3),
                         reward_count: Some(1),
                         recommend_lv: None,
                         no_battle: false,

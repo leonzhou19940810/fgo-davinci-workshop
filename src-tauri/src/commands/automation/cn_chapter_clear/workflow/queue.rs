@@ -74,6 +74,27 @@ pub(in crate::commands::automation::cn_chapter_clear) async fn drive(
 const QUEUE_LOCKED: &str = "本章节连续多处自由关未开放，可能主线剧情尚未通关，已跳过本章剩余自由关";
 const SINGLE_LOCKED: &str = "本章节连续多处自由关未开放，可能主线剧情尚未通关，请先在「主线物语 0 AP 剧情」推进主线后再重试";
 
+/// Closes a quest whose first clear is over, by this run or an earlier one.
+fn settle_cleared(saved: &mut Saved, index: usize, message: &str) {
+    count_verified_attempt(saved);
+    let quest = &mut saved.workflow.quests[index];
+    let was_completed = saved.awaiting_verification || quest.completed_runs > 0;
+    quest.status = if was_completed {
+        ChapterClearQuestStatus::Completed
+    } else {
+        ChapterClearQuestStatus::Skipped
+    };
+    quest.skip_reason = (!was_completed).then_some(ChapterClearSkipReason::AlreadyClaimed);
+    quest.observed_remaining = Some(0);
+    quest.message = message.into();
+    saved.awaiting_verification = false;
+    saved.prior = None;
+    saved.attempt_id = None;
+    reset_not_zero_ap_streak(saved);
+    saved.workflow.paused_by_activity_end = false;
+    refresh_counts(&mut saved.workflow);
+}
+
 fn skip_locked_spot(
     saved: &mut Saved,
     index: usize,
@@ -361,6 +382,17 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
                 port.save(saved)?;
                 continue;
             }
+            // Its list was read to both ends without it. A later free quest may need
+            // this one, and finds out by itself whether it is open.
+            Err(NavError::SpotLocked(_)) if saved.workflow.quests[index].one_time => {
+                saved = port.read()?;
+                settle_cleared(&mut saved, index, "一次性关卡，列表里已经没有，按打过处理");
+                if saved.after_verified_progress() {
+                    return port.save(saved);
+                }
+                port.save(saved)?;
+                continue;
+            }
             Err(NavError::SpotLocked(msg)) => {
                 saved = port.read()?;
                 if saved.awaiting_verification || !saved.pending_bond_observations.is_empty() {
@@ -421,26 +453,9 @@ async fn drive_queue(port: &mut impl Port) -> Result<(), String> {
         saved.workflow.quests[index].observed_remaining = remaining(&observation);
         saved.workflow.quests[index].message = observation.evidence.clone();
         if observation.reward_claimed == Some(true) {
-            count_verified_attempt(&mut saved);
-            let was_completed =
-                saved.awaiting_verification || saved.workflow.quests[index].completed_runs > 0;
-            saved.workflow.quests[index].status = if was_completed {
-                ChapterClearQuestStatus::Completed
-            } else {
-                ChapterClearQuestStatus::Skipped
-            };
-            saved.workflow.quests[index].skip_reason =
-                (!was_completed).then_some(ChapterClearSkipReason::AlreadyClaimed);
-            saved.workflow.quests[index].observed_remaining = Some(0);
-            saved.workflow.quests[index].message = "已确认首通奖励领取状态".into();
-            saved.awaiting_verification = false;
-            saved.prior = None;
-            saved.attempt_id = None;
-            reset_not_zero_ap_streak(&mut saved);
-            saved.workflow.paused_by_activity_end = false;
+            settle_cleared(&mut saved, index, "已确认首通奖励领取状态");
             port.record_claimed(quest_id);
             looks_left = EXTRA_CARD_LOOKS;
-            refresh_counts(&mut saved.workflow);
             if saved.after_verified_progress() {
                 return port.save(saved);
             }

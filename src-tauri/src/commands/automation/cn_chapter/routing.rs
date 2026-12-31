@@ -916,6 +916,17 @@ pub(super) struct ListingScroll {
     confirmed_down_end: bool,
 }
 
+/// Level, class icons and the first-clear reward of a quest card start here.
+const CARD_ICONS_LEFT: f64 = 0.86;
+
+/// The same titles in the same places, give or take the last movement of a swipe.
+fn same_listing(a: &[(String, i32)], b: &[(String, i32)]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((a, ay), (b, by))| a == b && (ay - by).abs() <= 1)
+}
+
 impl ListingScroll {
     const MAX_SWIPES: usize = 24;
     const MAX_EMPTY_FRAMES: usize = 4;
@@ -950,14 +961,15 @@ impl ListingScroll {
             .iter()
             .filter(|r| r.ocr_confidence >= 0.90)
             .collect();
-        let has_readable_title = readable_rows
-            .iter()
-            .any(|r| is_readable_quest_title_fragment(&r.text));
+        // The class icons on the right edge of a card pulse, so what is read there
+        // changes on a list that stands still.
         let sig: Vec<(String, i32)> = readable_rows
             .into_iter()
+            .filter(|r| r.region.x + r.region.w * 0.5 < CARD_ICONS_LEFT)
+            .filter(|r| is_readable_quest_title_fragment(&r.text))
             .map(|r| (canonical(&r.text), (r.region.y * 30.).round() as i32))
             .collect();
-        if sig.is_empty() || !has_readable_title {
+        if sig.is_empty() {
             self.empty_frames += 1;
             if self.empty_frames >= Self::MAX_EMPTY_FRAMES {
                 return ListingScrollAction::Uncertain(format!(
@@ -967,7 +979,7 @@ impl ListingScroll {
             return ListingScrollAction::Wait;
         }
         self.empty_frames = 0;
-        if self.last_sig.as_ref() == Some(&sig) {
+        if self.last_sig.as_ref().is_some_and(|last| same_listing(last, &sig)) {
             self.repeat_count += 1;
             if self.repeat_count >= 2 {
                 if !self.upward {

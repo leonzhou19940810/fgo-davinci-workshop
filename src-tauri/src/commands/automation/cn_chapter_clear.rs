@@ -185,6 +185,9 @@ pub(crate) struct ChapterClearQuestProgress {
     skip_reason: Option<ChapterClearSkipReason>,
     #[serde(default)]
     special_quest: bool,
+    /// Leaves the list for good once it is cleared, like 危险地带.
+    #[serde(default)]
+    one_time: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     catalog_ap: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

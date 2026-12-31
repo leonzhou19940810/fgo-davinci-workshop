@@ -39,6 +39,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_saved(
                 .map(|q| ChapterClearQuestProgress {
                     catalog_ap: None,
                     special_reason: None,
+                    one_time: q.phase_count == Some(1),
                     clear_dependencies: q.clear_dependencies,
                     quest_id: q.quest_id,
                     chapter_id,
@@ -115,6 +116,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_free_queue_saved(
             quests.push(ChapterClearQuestProgress {
                 catalog_ap: None,
                 special_reason: None,
+                one_time: q.phase_count == Some(1),
                 clear_dependencies: q.clear_dependencies,
                 quest_id: q.quest_id,
                 chapter_id: cid,
@@ -382,6 +384,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_queue(
                         }
                         reasons.join("、")
                     }),
+                    one_time: false,
                     clear_dependencies: q.clear_dependencies,
                     quest_id: q.quest_id,
                     chapter_id,
