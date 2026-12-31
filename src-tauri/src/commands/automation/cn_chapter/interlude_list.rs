@@ -8,7 +8,7 @@ use super::story_map::{
     map_hud, read_settled_map_buttons, scan_open_spot, try_open_next_map_spot,
 };
 use crate::commands::automation::cn_enhancement_entry::with_cn_menu_linked;
-use crate::commands::automation::cn_nav::{capture_frame, input_size_for_frame, tap_and_refresh};
+use crate::commands::automation::cn_nav::{capture_frame, capture_fresh_frame, input_size_for_frame, tap_and_refresh};
 use crate::screen::{OcrFragment, Point, StoryQuestListView};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -403,19 +403,22 @@ pub(super) async fn open_main_interlude_story_list(
                     }
                 }
 
+                if !terminal {
+                    terminal_before.clear();
+                }
                 if terminal {
                     if let Some(point) = archive_entry(&banners, ARCHIVE_MAIN_INTERLUDE) {
                         // The list still slides after 关闭. Tap what stays in place.
                         if !banners_at_rest(&terminal_before, &banners) {
                             terminal_before = banners;
-                            cancel.wait(Duration::from_millis(200));
-                            capture_frame(cv, device, frame, cancel)?;
+                            capture_fresh_frame(cv, device, frame, cancel)?;
                             continue;
                         }
                         terminal_before.clear();
                         tap_and_refresh(cv, device, frame, cancel, size, point, 750)?;
                         continue;
                     }
+                    terminal_before.clear();
                     let state: Vec<_> = banners
                         .iter()
                         .filter(|r| {

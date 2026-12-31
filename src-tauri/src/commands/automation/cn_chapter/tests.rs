@@ -1,5 +1,5 @@
 use super::readings::{
-    banners_at_rest,
+    banners_at_rest, Slide, SlideLook,
     listing_plaque, missed_label_area, resolve_free_card_title, ListingPlaque,
     archive_entry, archive_for, has_unread_archive, terminal_archive_entry, archive_number, banner_match, banner_point, canonical,
     chapter_matches, chapter_suffix, evaluate_banner_clear_status, is_bottom_right_map_hud,
@@ -6608,6 +6608,22 @@ fn a_list_that_still_slides_is_not_tapped() {
     assert!(banners_at_rest(&resting, &advert));
     let creeping = [at("主线记录", 0.33), at("主线物语", 0.56), at("菜单", 0.88)];
     assert!(!banners_at_rest(&creeping, &resting));
+    // A blank page in between does not make a sliding list safe.
+    let mut slide = Slide::default();
+    assert!(matches!(slide.look(&[]), SlideLook::AtRest));
+    assert!(matches!(slide.look(&sliding), SlideLook::Again));
+    assert!(matches!(slide.look(&[]), SlideLook::AtRest));
+    assert!(matches!(slide.look(&sliding), SlideLook::Again));
+    assert!(matches!(slide.look(&resting), SlideLook::Again));
+    assert!(matches!(slide.look(&resting), SlideLook::AtRest));
+    // From then on the route scrolls by itself, and a list that never rests ends it.
+    assert!(matches!(slide.look(&sliding), SlideLook::AtRest));
+    let mut slide = Slide::default();
+    let end = (0..40).find(|i| {
+        let moved = [at("主线记录", 0.2 + f64::from(i % 5) * 0.1)];
+        matches!(slide.look(&moved), SlideLook::NeverRests)
+    });
+    assert_eq!(end, Some(11));
     // Nothing but 菜单 in common says nothing.
     assert!(!banners_at_rest(&[at("菜单", 0.88)], &[at("菜单", 0.88)]));
 }

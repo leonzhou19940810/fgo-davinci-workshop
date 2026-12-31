@@ -759,6 +759,43 @@ pub(super) fn banners_at_rest(before: &[OcrFragment], now: &[OcrFragment]) -> bo
     shared > 0
 }
 
+pub(super) enum SlideLook {
+    AtRest,
+    Again,
+    NeverRests,
+}
+
+/// Waits after a tap until two looks in a row show the same list. Looks without any
+/// banner, as between two pages, pass but do not count as rest.
+#[derive(Default)]
+pub(super) struct Slide {
+    before: Vec<OcrFragment>,
+    looks: usize,
+    rested: bool,
+}
+
+impl Slide {
+    pub(super) fn look(&mut self, banners: &[OcrFragment]) -> SlideLook {
+        if self.rested {
+            return SlideLook::AtRest;
+        }
+        if !banners.iter().any(|r| r.ocr_confidence >= 0.9 && canonical(&r.text) != "菜单") {
+            self.before.clear();
+            return SlideLook::AtRest;
+        }
+        self.rested = banners_at_rest(&self.before, banners);
+        if self.rested {
+            return SlideLook::AtRest;
+        }
+        self.before = banners.to_vec();
+        self.looks += 1;
+        if self.looks >= 12 {
+            return SlideLook::NeverRests;
+        }
+        SlideLook::Again
+    }
+}
+
 fn in_full_view(banner: &OcrFragment) -> bool {
     (0.18..=0.82).contains(&(banner.region.y + banner.region.h / 2.))
 }
