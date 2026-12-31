@@ -77,8 +77,26 @@ fn chapter_exclusions(war: &str, full: &str) -> &'static [&'static str] {
     }
 }
 
+/// Characters that differ by a stroke, which the reader mixes up. No place of the
+/// catalog has two quests, and no map two places, that differ only in these.
+pub(super) fn fold_look_alikes(text: &str) -> String {
+    const LOOK_ALIKES: [&str; 14] = [
+        "入人", "千干", "己已巳", "日曰", "未末", "土士", "冶治", "折拆", "兔免", "天夭",
+        "晴睛", "候侯", "壁璧", "鸟乌",
+    ];
+    text.chars()
+        .map(|c| {
+            LOOK_ALIKES
+                .iter()
+                .find(|group| group.contains(c))
+                .and_then(|group| group.chars().next())
+                .unwrap_or(c)
+        })
+        .collect()
+}
+
 pub(super) fn spot_label(text: &str) -> String {
-    let value = canonical(text);
+    let value = fold_look_alikes(&canonical(text));
     if value.is_empty() && text.chars().any(|c| matches!(c, '?' | '？')) {
         text.chars()
             .filter(|c| matches!(c, '?' | '？'))
@@ -567,7 +585,7 @@ impl ChapterCatalog {
                 labels.extend(
                     std::iter::once(&spot.name)
                         .chain(&spot.aliases)
-                        .map(|s| canonical(s)),
+                        .map(|s| spot_label(s)),
                 );
             }
         }
@@ -610,8 +628,9 @@ pub(super) fn map_identity(
         .filter(|(_, spot)| !is_sentinel_spot(spot))
     {
         for name in std::iter::once(&spot.name).chain(&spot.aliases) {
-            let label = canonical(name);
-            if label.chars().count() >= 2 {
+            // Read rows go through spot_label as well.
+            let label = spot_label(name);
+            if label.chars().count() >= 2 && label.chars().any(char::is_alphanumeric) {
                 catalog.entry(label).or_default().push(idx);
             }
         }
@@ -1620,8 +1639,7 @@ pub(super) fn resolve_free_card_title(
     rows: &mut Vec<OcrFragment>,
     title: &str,
 ) -> Result<Option<usize>, String> {
-    // 千 and 干 differ by a stroke. No place has two quests that differ only in it.
-    let canonical = |text: &str| canonical(text).replace('干', "千");
+    let canonical = |text: &str| fold_look_alikes(&canonical(text));
     let target = canonical(title);
     if target.is_empty() {
         return Ok(None);

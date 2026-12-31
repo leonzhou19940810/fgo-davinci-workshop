@@ -1,5 +1,5 @@
 use super::readings::{
-    banners_at_rest, Slide, SlideLook,
+    banners_at_rest, fold_look_alikes, spot_label, Slide, SlideLook,
     listing_plaque, missed_label_area, resolve_free_card_title, ListingPlaque,
     archive_entry, archive_for, has_unread_archive, terminal_archive_entry, archive_number, banner_match, banner_point, canonical,
     chapter_matches, chapter_suffix, evaluate_banner_clear_status, is_bottom_right_map_hud,
@@ -6641,4 +6641,47 @@ fn a_list_that_still_slides_is_not_tapped() {
     assert_eq!(end, Some(11));
     // Nothing but 菜单 in common says nothing.
     assert!(!banners_at_rest(&[at("菜单", 0.88)], &[at("菜单", 0.88)]));
+}
+
+#[test]
+fn look_alike_characters_find_the_quest_and_never_mix_up_two() {
+    // Read on the terminal of a real account: 入 came back as 人 with 0.949.
+    let mut rows = vec![OcrFragment {
+        text: "寂静的人海口".into(),
+        ocr_confidence: 0.949,
+        region: NormRect { x: 0.607, y: 0.19, w: 0.1, h: 0.03 },
+    }];
+    assert_eq!(resolve_free_card_title(&mut rows, "寂静的入海口"), Ok(Some(0)));
+    assert_eq!(spot_label("入海口"), spot_label("人海口"));
+
+    let packed = include_bytes!("../../../../resources/data-pack/cn-v1.json.gz");
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&packed[..]), &mut text).unwrap();
+    let data: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let mut quests = std::collections::HashMap::new();
+    let mut spots = std::collections::HashMap::new();
+    let mut open = vec![&data];
+    let mut seen = 0;
+    while let Some(value) = open.pop() {
+        if let Some(list) = value.as_array() {
+            open.extend(list);
+        }
+        let Some(fields) = value.as_object() else { continue };
+        open.extend(fields.values());
+        let text = |key: &str| fields.get(key).and_then(|v| v.as_str());
+        let (Some(title), Some(spot)) = (text("title").or(text("name")), text("spot")) else {
+            continue;
+        };
+        let chapter = fields.get("chapterId").and_then(|v| v.as_i64());
+        seen += 1;
+        let place = canonical(spot);
+        let other = spots.entry((chapter, fold_look_alikes(&place))).or_insert(place.clone());
+        assert_eq!(*other, place, "two places of chapter {chapter:?}");
+        let title = canonical(title);
+        let other = quests
+            .entry((chapter, place, fold_look_alikes(&title)))
+            .or_insert(title.clone());
+        assert_eq!(*other, title, "two quests of {spot} in chapter {chapter:?}");
+    }
+    assert!(seen > 10_000, "{seen}");
 }
