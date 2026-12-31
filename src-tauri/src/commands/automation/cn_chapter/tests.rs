@@ -6304,3 +6304,73 @@ fn a_quest_to_repeat_may_become_cheaper_but_never_dearer_than_picked() {
     let error = check_run_price("幻想巡游", 22, 21).unwrap_err();
     assert!(error.contains("22 AP") && error.contains("21 AP"));
 }
+
+/// 新宿 as the game shows it: one screen is 584 of the map, and the emulator of
+/// 2026-12-31 moved it by half of a drag. 塔顶楼 was given up one drag too early.
+#[test]
+fn far_spots_are_reached_when_the_map_follows_only_part_of_a_drag() {
+    let spots: Vec<MapSpot> = [
+        ("代代木二丁目", 408., 1122.), ("国道20号", 620., 890.), ("居所", 806., 1116.),
+        ("新宿站", 1078., 867.), ("新宿四丁目", 1651., 1008.), ("歌舞伎町", 1494., 655.),
+        ("枪身塔", 570., 678.), ("舞会会场", 317., 846.), ("塔顶楼", 490., 198.),
+        ("新宿御苑", 1792., 1183.), ("新宿二丁目", 1831., 899.), ("塔下层", 546., 538.),
+    ]
+    .iter()
+    .zip(20101..)
+    .map(|(&(name, x, y), id)| MapSpot {
+        id,
+        name: name.into(),
+        aliases: vec![],
+        x,
+        y,
+        quests: vec![MapQuest { id: id * 10, name: "free".into(), kind: "free".into() }],
+    })
+    .collect();
+    let map = ChapterMap {
+        war: "亚种特异点Ⅰ".into(),
+        long_name: "亚种特异点Ⅰ 恶性隔绝魔境 新宿".into(),
+        image: None,
+        width: 2048,
+        height: 1434,
+        spots,
+    };
+    // The game hides the name of a passed story spot.
+    let shown = |s: &&MapSpot| s.name != "塔下层";
+    for gain in [0.4, 0.5, 0.7, 1.0, 1.2] {
+        for from in map.spots.iter().filter(shown) {
+            for to in map.spots.iter().filter(shown) {
+                let mut cam = (from.x.clamp(520., 1528.), from.y.clamp(260., 1160.));
+                let mut planner = PanPlanner::new(&map);
+                let mut found = false;
+                for _ in 0..24 {
+                    let rows: Vec<OcrFragment> = map
+                        .spots
+                        .iter()
+                        .filter(shown)
+                        .filter_map(|s| {
+                            let x = 0.5 + (s.x - cam.0) / 1040.;
+                            let y = 0.45 + (s.y - cam.1) / 584.;
+                            ((0.06..=0.94).contains(&x) && (0.115..=0.93).contains(&y)).then(|| OcrFragment {
+                                text: s.name.clone(),
+                                ocr_confidence: 0.99,
+                                region: NormRect { x: x - 0.04, y: y - 0.02, w: 0.08, h: 0.04 },
+                            })
+                        })
+                        .collect();
+                    match planner.next(&rows, &map, &to.name, &[to.name.clone()], (to.x, to.y), "到不了") {
+                        Ok(PanAction::Found(_)) => {
+                            found = true;
+                            break;
+                        }
+                        Ok(PanAction::Drag(dx, dy)) => {
+                            cam.0 = (cam.0 - dx * gain * 1040.).clamp(520., 1528.);
+                            cam.1 = (cam.1 - dy * gain * 584.).clamp(260., 1160.);
+                        }
+                        other => panic!("{gain} {} -> {}: {other:?}", from.name, to.name),
+                    }
+                }
+                assert!(found, "{gain} {} -> {}", from.name, to.name);
+            }
+        }
+    }
+}

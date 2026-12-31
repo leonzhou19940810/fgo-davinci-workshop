@@ -1330,6 +1330,7 @@ pub(super) fn map_drag_scaled(
     spots: &[MapSpot],
     target: (f64, f64),
     scale: (f64, f64),
+    gain: (f64, f64),
 ) -> Option<((f64, f64), String, Point)> {
     let mut label_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -1363,7 +1364,10 @@ pub(super) fn map_drag_scaled(
             continue;
         }
         return Some((
-            (-offset_x.clamp(-0.30, 0.30), -offset_y.clamp(-0.34, 0.34)),
+            (
+                -(offset_x / gain.0).clamp(-0.30, 0.30),
+                -(offset_y / gain.1).clamp(-0.34, 0.34),
+            ),
             lbl,
             screen_pt,
         ));

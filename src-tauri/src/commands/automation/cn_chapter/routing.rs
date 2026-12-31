@@ -656,6 +656,8 @@ const SERPENTINE_SWEEP: &[(f64, f64)] = &[
 pub(super) struct PanPlanner {
     pub(super) geometry_trusted: bool,
     pub(super) scale: (f64, f64),
+    /// How far the map moves for a drag of one, per axis.
+    gain: (f64, f64),
     lb7_mode: bool,
     max_pans: usize,
     drags_issued: usize,
@@ -687,6 +689,7 @@ impl PanPlanner {
         Self {
             geometry_trusted,
             scale: (960.0, 540.0),
+            gain: (1.0, 1.0),
             lb7_mode,
             max_pans,
             drags_issued: 0,
@@ -721,18 +724,20 @@ impl PanPlanner {
         );
         let obs_dx = curr_pt.x - prev_pt.x;
         let obs_dy = curr_pt.y - prev_pt.y;
-        // Adjust scale gently if the actual screen movement matches the expected
-        // drag sign and is large enough to be above OCR box jitter.
-        if prev_drag.0.abs() >= 0.08 && obs_dx.abs() >= 0.04 && obs_dx.signum() == prev_drag.0.signum()
-        {
-            let ratio = (prev_drag.0 / obs_dx).clamp(0.6, 1.8);
-            self.scale.0 = (self.scale.0 * ratio).clamp(450.0, 2200.0);
-        }
-        if prev_drag.1.abs() >= 0.08 && obs_dy.abs() >= 0.04 && obs_dy.signum() == prev_drag.1.signum()
-        {
-            let ratio = (prev_drag.1 / obs_dy).clamp(0.6, 1.8);
-            self.scale.1 = (self.scale.1 * ratio).clamp(250.0, 1400.0);
-        }
+        // The zoom of a map does not change, so a difference is the drag's own: an
+        // emulator may take only half of it over. Taking that for another zoom made
+        // every further drag shorter until the spot was given up.
+        let follow = |drag: f64, moved: f64, before: f64| {
+            if drag.abs() >= 0.08 && moved.abs() >= 0.04 && moved.signum() == drag.signum() {
+                (moved / drag).clamp(0.4, 1.25)
+            } else {
+                before
+            }
+        };
+        self.gain = (
+            follow(prev_drag.0, obs_dx, self.gain.0),
+            follow(prev_drag.1, obs_dy, self.gain.1),
+        );
     }
 
     pub(super) fn next(
@@ -846,7 +851,7 @@ impl PanPlanner {
             return Err(NavError::Uncertain(unreachable_spot_error.into()));
         }
 
-        let drag_opt = map_drag_scaled(map_rows, &map.spots, target, self.scale);
+        let drag_opt = map_drag_scaled(map_rows, &map.spots, target, self.scale, self.gain);
         if !state.is_empty() && self.visited.contains(&state) {
             if let Some((drag, anchor_lbl, anchor_pt)) = drag_opt {
                 if self.stall_retries == 0 {
