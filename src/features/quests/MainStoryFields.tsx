@@ -54,7 +54,7 @@ export function MainStoryFields({
           }}>
           <Select.Trigger aria-label="主线章节" placeholder="选择主线章节" />
           <Select.Content container={dialogContainer} position="popper" className={menuClass}>
-            {!scheduled && <Select.Item value="0">当前地图快速续推（原地按「下一个」与当前列表推进）</Select.Item>}
+            {!scheduled && <Select.Item value="0">当前地图快速续推（停在终端或章节地图，按「下一个」推进）</Select.Item>}
             {!!draft.chapterId && !chapter && (
               <Select.Item disabled value={String(draft.chapterId)}>{draft.chapterLabel || `章节 #${draft.chapterId}`}（已选）</Select.Item>
             )}

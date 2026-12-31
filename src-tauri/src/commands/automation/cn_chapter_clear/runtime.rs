@@ -74,6 +74,9 @@ struct DevicePort {
     /// The last battle this run fought reached its results. Only then may a
     /// result page still on screen be finished here.
     settled_battle: bool,
+    /// This run has entered a quest. The terminal then means a finished chapter,
+    /// and the next one waits for the player.
+    entered_quest: bool,
     failed_attempt: Option<FailedAttempt>,
     attempt_session: Option<AttemptSession>,
     pending_retreat: Option<RetreatAuthorization>,
@@ -138,6 +141,7 @@ impl DevicePort {
         route_token: Option<String>,
     ) -> Result<BattleOutcome, String> {
         self.settled_battle = false;
+        self.entered_quest = true;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let done: BattleCompletion = Box::new(move |_, run| {
             let _ = tx.send(run);
@@ -711,6 +715,7 @@ pub(super) fn launch_manual(
             card: None,
             returned_to_map: false,
             settled_battle: false,
+            entered_quest: false,
             failed_attempt: None,
             attempt_session: None,
             pending_retreat: None,

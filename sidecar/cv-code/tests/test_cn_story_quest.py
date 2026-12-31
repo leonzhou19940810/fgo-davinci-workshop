@@ -261,6 +261,20 @@ def test_find_cn_map_next_marker_detects_gold_silhouette_across_resolutions():
     assert find_cn_map_next_marker(blank)["found"] is False
 
 
+def test_the_terminal_marks_the_next_chapter_with_the_same_sign():
+    from mash_cv.cn_story_quest import find_cn_map_next_marker
+
+    img = _load(INTERLUDE_CN_DATA / "terminal-next-chapter.jpg", (1920, 1080))
+    for size in [(1280, 720), (1920, 1080), (2560, 1440)]:
+        result = find_cn_map_next_marker(cv2.resize(img, size, interpolation=cv2.INTER_AREA))
+        assert result["found"] is True and result["score"] >= 0.8, f"{size}: {result}"
+        assert abs(result["markerX"] - 0.599) < 0.01 and abs(result["markerY"] - 0.391) < 0.01
+
+    # Without the sign the rest of the terminal is not taken for it.
+    img[350:480, 1050:1250] = 128
+    assert find_cn_map_next_marker(img)["found"] is False
+
+
 @pytest.mark.parametrize("size", [(1920, 1080), (1280, 720), (2560, 1440)])
 def test_tinted_event_story_arrows_and_support_only_badge(size):
     img = _load(INTERLUDE_CN_DATA / "mixed-list.jpg", (1920, 1080))

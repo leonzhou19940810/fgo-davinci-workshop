@@ -5,6 +5,7 @@ use std::sync::{atomic::AtomicBool, Arc};
 mod free_card;
 mod interlude_list;
 mod map_view;
+mod next_chapter;
 mod readings;
 mod routing;
 mod runtime;
@@ -218,9 +219,10 @@ pub(crate) async fn locate_cn_story_chapter_quest(
 
 pub(crate) async fn open_current_story_map(
     app: crate::ProfileApp,
+    from_terminal: bool,
     cancel: Arc<AtomicBool>,
 ) -> Result<Option<crate::screen::StoryQuestListView>, String> {
-    interlude_list::open_main_interlude_story_list(app, Some(cancel), true, 0).await
+    open_main_interlude_story_list(app, Some(cancel), true, from_terminal, 0).await
 }
 
 pub(crate) async fn open_cn_main_interlude_story_list(
@@ -228,5 +230,5 @@ pub(crate) async fn open_cn_main_interlude_story_list(
     max_ap: u32,
     cancel: Arc<AtomicBool>,
 ) -> Result<Option<crate::screen::StoryQuestListView>, String> {
-    open_main_interlude_story_list(app, Some(cancel), false, max_ap).await
+    open_main_interlude_story_list(app, Some(cancel), false, false, max_ap).await
 }

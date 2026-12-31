@@ -418,6 +418,7 @@ impl StoryPort for DevicePort {
         if workflow.mode == ChapterClearMode::StoryPush {
             return crate::commands::automation::cn_chapter::open_current_story_map(
                 self.app.clone(),
+                !self.entered_quest,
                 cancel,
             )
             .await;
@@ -464,6 +465,7 @@ impl StoryPort for DevicePort {
         _label: &str,
     ) -> Result<PhaseSegmentOutcome, String> {
         self.checked()?;
+        self.entered_quest |= row_to_tap.is_some();
         let cancel = self.cancel_handle();
         let mut saved = self.checked()?;
         let policy = saved.workflow.story_policy();

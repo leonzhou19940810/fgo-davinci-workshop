@@ -1,4 +1,5 @@
 //! Reach the story list of a Main Interlude chapter from the archive.
+use super::next_chapter::{enter_next_chapter, on_terminal, CHAPTER_FINISHED};
 use super::map_view::{BANNER_AREA, BUTTON_AREA, abort_if_dangerous_resource_screen, read};
 use super::runtime::{is_cn_terminal};
 use super::story_map::{
@@ -28,7 +29,7 @@ pub(super) enum InterludePage {
 
 /// Shown after eight looks without 返回, 管理室 or 关闭: the game is elsewhere, so
 /// waiting longer cannot help.
-pub(super) const NOT_ON_A_MAP: &str = "没有看到主线地图。主线推进只推当前打开的那张地图，请先在游戏里进入要推的章节地图，再点「重新核对并继续」。如果已经在地图上，请截图并导出诊断包反馈";
+pub(super) const NOT_ON_A_MAP: &str = "没有看到主线地图。请先在游戏里回到终端，或进入要推的章节地图，再点「重新核对并继续」。如果已经在地图上，请截图并导出诊断包反馈";
 
 // The archive and ordinary spots share the top-left close button. Identify
 // banners before attempting to read rows, including after pre-battle Back.
@@ -65,10 +66,14 @@ pub(super) fn interlude_page(
 /// 2. Otherwise step back via the fixed top-left 关闭 / 返回 / 管理室 button to
 ///    Terminal, open the gold 主线物语 archive, enter the first uncompleted
 ///    chapter, and if it opens a map, tap its `下一个` spot automatically.
+///
+/// With `current_map_only` nothing is left by itself. A game on the terminal is
+/// taken into the chapter it marks as next, unless `from_terminal` is false.
 pub(super) async fn open_main_interlude_story_list(
     app: crate::ProfileApp,
     external_cancel: Option<Arc<AtomicBool>>,
     current_map_only: bool,
+    from_terminal: bool,
     max_ap: u32,
 ) -> Result<Option<crate::screen::StoryQuestListView>, String> {
     with_cn_menu_linked(
@@ -85,8 +90,21 @@ pub(super) async fn open_main_interlude_story_list(
             {
                 cancel.check()?;
                 let buttons = if current_map_only {
-                    let buttons = read_settled_map_buttons(cv, frame, device, cancel, 8)?;
-                    if map_hud(&buttons) == MapHud::Transition && unique_label(&buttons, "关闭").is_none() {
+                    let on_map = |buttons: &[OcrFragment]| {
+                        map_hud(buttons) != MapHud::Transition || unique_label(buttons, "关闭").is_some()
+                    };
+                    let mut buttons = Vec::new();
+                    if !on_terminal(cv, frame)? {
+                        buttons = read_settled_map_buttons(cv, frame, device, cancel, 8)?;
+                    }
+                    if !on_map(&buttons) && on_terminal(cv, frame)? {
+                        if !from_terminal {
+                            return Err(CHAPTER_FINISHED.into());
+                        }
+                        enter_next_chapter(cv, frame, device, cancel, size)?;
+                        buttons = read_settled_map_buttons(cv, frame, device, cancel, 12)?;
+                    }
+                    if !on_map(&buttons) {
                         return Err(NOT_ON_A_MAP.into());
                     }
                     buttons

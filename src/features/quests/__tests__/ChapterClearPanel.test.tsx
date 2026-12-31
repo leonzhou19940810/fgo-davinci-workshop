@@ -1051,7 +1051,7 @@ it("separates the three modes and only permits manual progression for LB7", asyn
   expect(screen.getByText("禁苹果 · 禁石 · 禁令咒")).toBeVisible();
   expect(screen.queryByText(/^0 AP/)).toBeNull();
   const chapter = screen.getByRole("combobox", { name: "主线章节" });
-  expect(chapter).toHaveTextContent("当前地图快速续推（原地按「下一个」与当前列表推进）");
+  expect(chapter).toHaveTextContent("当前地图快速续推（停在终端或章节地图，按「下一个」推进）");
   await user.click(chapter);
   for (const era of ["第 1 部", "1.5 部", "第 2 部", "奏章"]) expect(screen.getByText(era)).toBeVisible();
   expect(screen.getAllByRole("option")[0]).toHaveTextContent("当前地图快速续推");
