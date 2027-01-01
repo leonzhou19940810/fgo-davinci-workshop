@@ -2,8 +2,8 @@
 use crate::sync_util::MutexExt;
 use super::*;
 use crate::commands::quest_guide::{
-    load_cn_chapter_clear_plan, load_cn_chapter_clear_queue_plans, load_cn_main_interlude_plan,
-    QuestGuideCache,
+    list_cn_main_interludes, load_cn_chapter_clear_plan, load_cn_chapter_clear_queue_plans,
+    load_cn_main_interlude_plan, QuestGuideCache,
 };
 use crate::screen::ConfirmFailure;
 use crate::storage::{read_json_or_default, write_json_atomic};
@@ -65,6 +65,7 @@ pub(crate) fn is_special_story_quest_entry(
 }
 
 mod ledger;
+mod recheck;
 mod rotation;
 pub(crate) use rotation::ChapterRotationOwner;
 use rotation::ChapterRotationState;
@@ -242,6 +243,9 @@ pub(crate) struct ChapterClearWorkflow {
     pub(crate) current_chapter_index: usize,
     #[serde(default)]
     pub(crate) queued_chapter_ids: Vec<u32>,
+    // StoryChapter keeps only the remaining IDs. FreeQueue indexes its full list instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    story_chapter_count: Option<usize>,
     #[serde(default)]
     pub(crate) paused_by_activity_end: bool,
     #[serde(default)]
@@ -292,6 +296,12 @@ struct Saved {
     suspended: Option<Box<Saved>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     start_from_quest_id: Option<u32>,
+    // Freeze the preflighted rows. Only the active chapter participates in title matching.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    queued_story_quests: BTreeMap<u32, Vec<ChapterClearQuestProgress>>,
+    /// Quests passed over without proof that they were played, named when the run ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unconfirmed_story: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     story_ap_balance: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -344,6 +354,9 @@ struct Saved {
     retry_only_quest_ids: Vec<u32>,
     #[serde(default)]
     retry_resume_snapshot: Option<RetryResumeSnapshot>,
+    /// The reason of the last pause, if the run had only failed to read the screen.
+    #[serde(skip)]
+    read_failure: Option<String>,
 }
 // Never serialize or clone the capability. Moving it into the retreat worker
 // consumes it even when connecting or reading the first frame fails.
@@ -387,6 +400,7 @@ struct Control {
     battle: Option<Arc<BattleRunHandle>>,
     working: bool,
     generation: u64,
+    recheck: Option<recheck::Recheck>,
 }
 
 const INTERLUDE_AP: u32 = 5;
@@ -1006,6 +1020,10 @@ impl Control {
         let mut workflow = saved.workflow.clone();
         workflow.can_safe_retreat_zero_ap = self.retreat_authorization.is_some();
         workflow.can_skip_current_chapter = workflow::can_skip_current_chapter(saved);
+        let waiting = self.recheck.as_ref().filter(|_| workflow.stage == ChapterClearStage::Paused);
+        if let Some(notice) = waiting.and_then(recheck::Recheck::notice) {
+            workflow.message += &notice;
+        }
         Some(workflow)
     }
 
@@ -1741,6 +1759,8 @@ pub(crate) async fn start_cn_story_chapter_workflow(
     chapter_id: u32,
     start_from_quest_id: Option<u32>,
     quest_team_overrides: Option<BTreeMap<u32, String>>,
+    queued_chapter_ids: Option<Vec<u32>>,
+    pause_on_special_quests: Option<bool>,
     allow_natural_ap: Option<bool>,
     allow_apple_recovery: Option<bool>,
 ) -> Result<ChapterClearWorkflow, String> {
@@ -1753,11 +1773,36 @@ pub(crate) async fn start_cn_story_chapter_workflow(
         config,
         chapter_id,
         start_from_quest_id,
-        quest_team_overrides,
+        Some(StoryChapterOptions {
+            overrides: quest_team_overrides.unwrap_or_default(),
+            queued_chapter_ids: queued_chapter_ids.unwrap_or_default(),
+            pause_on_special_quests: pause_on_special_quests.unwrap_or(false),
+        }),
         allow_natural_ap == Some(true),
         None,
     )
     .await
+}
+
+#[derive(Default)]
+pub(crate) struct StoryChapterOptions {
+    overrides: BTreeMap<u32, String>,
+    queued_chapter_ids: Vec<u32>,
+    pause_on_special_quests: bool,
+}
+
+fn ordered_story_chapters(
+    first: u32,
+    requested: Vec<u32>,
+    catalog: impl Iterator<Item = u32>,
+) -> Result<Vec<u32>, String> {
+    let mut pending: std::collections::BTreeSet<_> = requested.into_iter().collect();
+    pending.remove(&first);
+    let ordered = catalog.filter(|id| pending.remove(id)).collect();
+    if let Some(id) = pending.first() {
+        return Err(format!("未找到主线物语章节 {id}，请刷新目录"));
+    }
+    Ok(ordered)
 }
 
 pub(crate) async fn begin_story_chapter(
@@ -1766,7 +1811,7 @@ pub(crate) async fn begin_story_chapter(
     config: RunConfig,
     chapter_id: u32,
     start_from_quest_id: Option<u32>,
-    quest_team_overrides: Option<BTreeMap<u32, String>>,
+    options: Option<StoryChapterOptions>,
     spend_ap: bool,
     dispatch: Option<&ChapterDispatch>,
 ) -> Result<ChapterClearWorkflow, String> {
@@ -1775,11 +1820,38 @@ pub(crate) async fn begin_story_chapter(
     if *app.state::<Mutex<Server>>().lock_or_recover() != Server::Cn {
         return Err("主线物语全自动章节推进仅支持国服".into());
     }
-    let overrides = quest_team_overrides.unwrap_or_default();
+    let StoryChapterOptions {
+        overrides,
+        queued_chapter_ids,
+        pause_on_special_quests,
+    } = options.unwrap_or_default();
     let team_names = validate_story_teams(&app, &config, &overrides)?;
     app.state::<DeviceOperationCoordinator>().require_idle()?;
     let plan = load_cn_main_interlude_plan(&app, &cache, chapter_id).await?;
-    let serial = Some(
+    let mut queued = Vec::new();
+    if !queued_chapter_ids.is_empty() {
+        let catalog = list_cn_main_interludes(app.clone(), cache.clone(), None).await?;
+        let ids = ordered_story_chapters(
+            chapter_id,
+            queued_chapter_ids,
+            catalog.chapters.iter().map(|chapter| chapter.id),
+        )?;
+        for id in ids {
+            queued.push(load_cn_main_interlude_plan(&app, &cache, id).await?);
+        }
+    }
+    let mut saved = new_story_chapter_saved(
+        config,
+        plan,
+        start_from_quest_id,
+        None,
+        overrides,
+        &team_names,
+    )?;
+    saved.queue_story_chapters(queued, &team_names)?;
+    saved.pause_on_special_quests = pause_on_special_quests;
+    saved.choose_interlude_spending(spend_ap);
+    saved.serial = Some(
         crate::commands::adb::resolve_effective_adb_serial(&app)
             .await
             .ok_or("未确定目标 ADB 设备（可能未连接或存在多台未选定设备），请先在右上角选择设备后再开始")?,
@@ -1788,15 +1860,6 @@ pub(crate) async fn begin_story_chapter(
         .state::<Mutex<AdbDeviceSettings>>()
         .lock_or_recover()
         .selection_revision;
-    let mut saved = new_story_chapter_saved(
-        config,
-        plan,
-        start_from_quest_id,
-        serial,
-        overrides,
-        &team_names,
-    )?;
-    saved.choose_interlude_spending(spend_ap);
     let workflow = saved.workflow.clone();
     let generation = begin_story_worker(&app, saved, dispatch, revision)?;
     let _ = app.emit("cn-chapter-clear-workflow", &workflow);
@@ -1968,7 +2031,7 @@ pub(crate) fn skip_current_cn_chapter_clear_quest(
     app: crate::ProfileApp,
     workflow_id: String,
 ) -> Result<ChapterClearWorkflow, String> {
-    resume_manual(app, workflow_id, None, ManualAction::Skip)
+    resume_by_hand(app, workflow_id, None, ManualAction::Skip)
 }
 
 #[tauri::command(async)]
@@ -1976,7 +2039,7 @@ pub(crate) fn skip_current_cn_chapter_clear_chapter(
     app: crate::ProfileApp,
     workflow_id: String,
 ) -> Result<ChapterClearWorkflow, String> {
-    resume_manual(app, workflow_id, None, ManualAction::SkipChapter)
+    resume_by_hand(app, workflow_id, None, ManualAction::SkipChapter)
 }
 
 #[tauri::command(async)]
@@ -1984,7 +2047,7 @@ pub(crate) fn retreat_and_retry_cn_chapter_clear_quest(
     app: crate::ProfileApp,
     workflow_id: String,
 ) -> Result<ChapterClearWorkflow, String> {
-    resume_manual(app, workflow_id, None, ManualAction::Retreat)
+    resume_by_hand(app, workflow_id, None, ManualAction::Retreat)
 }
 
 #[tauri::command(async)]
@@ -1993,7 +2056,7 @@ pub(crate) fn continue_cn_chapter_clear_without_rotation(
     workflow_id: String,
     override_project_id: Option<String>,
 ) -> Result<ChapterClearWorkflow, String> {
-    resume_manual(
+    resume_by_hand(
         app,
         workflow_id,
         override_project_id,
@@ -2008,7 +2071,7 @@ pub(crate) fn confirm_unread_ap_once(
     pause_id: String,
     override_project_id: Option<String>,
 ) -> Result<ChapterClearWorkflow, String> {
-    resume_manual(
+    resume_by_hand(
         app,
         workflow_id,
         override_project_id,
@@ -2031,7 +2094,7 @@ pub(crate) fn resume_cn_chapter_clear_workflow(
     workflow_id: String,
     override_project_id: Option<String>,
 ) -> Result<ChapterClearWorkflow, String> {
-    resume_manual(
+    resume_by_hand(
         app,
         workflow_id,
         override_project_id,
@@ -2039,11 +2102,23 @@ pub(crate) fn resume_cn_chapter_clear_workflow(
     )
 }
 
+/// A click takes over from a pending automatic look and allows three new ones.
+fn resume_by_hand(
+    app: crate::ProfileApp,
+    workflow_id: String,
+    override_project_id: Option<String>,
+    action: ManualAction,
+) -> Result<ChapterClearWorkflow, String> {
+    app.state::<ChapterClearWorkflowStore>().0.lock_or_recover().recheck = None;
+    resume_manual(app, workflow_id, override_project_id, action, None)
+}
+
 fn resume_manual(
     app: crate::ProfileApp,
     workflow_id: String,
     override_project_id: Option<String>,
     action: ManualAction,
+    automatic: Option<recheck::Ticket>,
 ) -> Result<ChapterClearWorkflow, String> {
     app.state::<DeviceOperationCoordinator>().require_idle()?;
     // HUD acquisition takes a device lease. Never hold the journal across it.
@@ -2111,6 +2186,14 @@ fn resume_manual(
             .ok_or("章节清理已变化")?;
         if saved.workflow.stage != stage_before_read {
             return Err("章节清理已变化".into());
+        }
+        if let Some(ticket) = automatic {
+            let device = app
+                .state::<Mutex<AdbDeviceSettings>>()
+                .lock_or_recover()
+                .selection_revision;
+            let game = app.state::<DeviceOperationCoordinator>().game_generation();
+            ticket.check(&state, &saved, device, game)?;
         }
         // Consume the saved offer in the same journal write that starts this run.
         // The worker alone gets the confirmation. A crash cannot replay it.

@@ -1322,7 +1322,7 @@ async fn run_task_once(
     }
 }
 
-pub(super) fn exit_alert(state: &SchedulerState, cancelled: bool) -> Option<(String, String)> {
+pub(super) fn exit_alert(state: &SchedulerState, cancelled: bool) -> Option<String> {
     if cancelled
         || !matches!(
             state.phase,
@@ -1331,7 +1331,6 @@ pub(super) fn exit_alert(state: &SchedulerState, cancelled: bool) -> Option<(Str
     {
         return None;
     }
-    let url = state.policy.webhook_url.clone()?;
     let reason = if state
         .message
         .contains(crate::runner::inventory_full::PAUSED)
@@ -1340,7 +1339,7 @@ pub(super) fn exit_alert(state: &SchedulerState, cancelled: bool) -> Option<(Str
     } else {
         crate::webhook::error_summary(&state.message).to_string()
     };
-    Some((url, format!("自动调度已暂停，{reason}")))
+    Some(format!("自动调度已暂停，{reason}"))
 }
 
 pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<AtomicBool>) {
@@ -1561,13 +1560,8 @@ pub(super) fn launch_loop(app: crate::ProfileApp, generation: u64, cancel: Arc<A
             ctrl.working = false;
             exit_alert(&ctrl.state, cancel.load(Ordering::Acquire))
         };
-        if let Some((url, message)) = alert {
-            if let Err(error) =
-                crate::webhook::send_webhook(&url, "scheduler_paused", "FGO 自动调度提醒", &message)
-                    .await
-            {
-                eprintln!("[webhook] 自动调度：{error}");
-            }
+        if let Some(message) = alert {
+            crate::webhook::notify_async(&app, "scheduler_paused", "FGO 自动调度提醒", message);
         }
     });
 }

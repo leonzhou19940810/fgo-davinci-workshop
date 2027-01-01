@@ -300,6 +300,9 @@ pub(crate) struct AppUiSettings {
     pub(crate) color_theme: AppColorTheme,
     #[serde(default = "default_true")]
     pub(crate) show_workshop_companion: bool,
+    /// Notification and sound on this computer when a run stops or finishes.
+    #[serde(default = "default_true")]
+    pub(crate) notify_on_stop: bool,
     #[serde(default)]
     pub(crate) home_onboarding_dismissed: bool,
     #[serde(default)]
@@ -328,6 +331,7 @@ impl Default for AppUiSettings {
             theme: None,
             color_theme: AppColorTheme::default(),
             show_workshop_companion: default_true(),
+            notify_on_stop: default_true(),
             home_onboarding_dismissed: false,
             welcome_guide_dismissed: false,
             battle_start_panel: BattleStartPanel::default(),

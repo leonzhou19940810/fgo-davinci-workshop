@@ -13,7 +13,9 @@ use crate::commands::automation::cn_nav::{
 use crate::commands::quest_guide::{QuestGuideCache, chapter_map_for};
 use crate::commands::quest_map::ChapterMap;
 use crate::device_operation::OperationCancellation;
+use crate::screen::look::{watch_page, Look, PAGE};
 use crate::screen::{OcrFragment, Point, SidecarClient, StoryQuestListView};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -68,6 +70,37 @@ fn verified_next_story_spot(
     )
 }
 
+/// For a quest the catalogue gives no place. None is an answer about the game: this is
+/// the map of the chapter, it stood still, and a full sweep met no 「下一个」. Whatever
+/// could not be read is an error instead.
+fn marked_story_spot(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    map: &ChapterMap,
+    chapter_quest_titles: &[String],
+) -> Result<Option<StoryQuestListView>, String> {
+    let other = format!("没能核实当前是不是「{}」的地图，未移动地图", map.war);
+    watch_page(PAGE, |_| {
+        super::super::cn_nav::capture_fresh_frame(cv, device, frame, cancel)?;
+        abort_if_dangerous_resource_screen(cv, frame)?;
+        let header = read_chapter_header(map, |area| read(cv, frame, area))?;
+        let here = chapter_matches(&header, &map.war, &map.long_name);
+        Ok(Look::when(here, (), &other))
+    })?;
+    let size = input_size_for_frame(device, frame)?;
+    let search = SpotSearch::Catalog(chapter_quest_titles);
+    match sweep_map(cv, frame, device, cancel, size, 6, search)? {
+        (Some(view), _) if view_matches_any_chapter_title(&view, chapter_quest_titles) => {
+            Ok(Some(view))
+        }
+        (Some(_), _) => Err("打开的地点不是本章的剧情，未点击关卡".into()),
+        (None, true) => Ok(None),
+        (None, false) => Err("看到了「下一个」或地图没停稳，但没读清对应的关卡".into()),
+    }
+}
+
 // A blocked recapture must not start a second search that can dismiss the
 // overlay or drag the map. Keep the existing fallback for ordinary misses.
 pub(super) fn story_spot_fallback(
@@ -82,6 +115,36 @@ pub(super) fn story_spot_fallback(
     find_next()?.ok_or_else(|| format!("{message}，未能核实本章「下一个」地点"))
 }
 
+/// 「序幕」 opens more than one chapter. An open list proves which chapter it belongs to
+/// only by a title that no other chapter has.
+pub(super) fn titles_of_this_chapter_only(maps: &[ChapterMap], map: &ChapterMap, titles: &[String]) -> Vec<String> {
+    let others: HashSet<String> = maps
+        .iter()
+        // Reruns repeat the titles of the same story under the same name.
+        .filter(|m| m.long_name != map.long_name && m.war != map.war)
+        .flat_map(|m| m.spots.iter().flat_map(|s| s.quests.iter()))
+        .map(|q| canonical(&q.name))
+        .collect();
+    titles.iter().filter(|t| !others.contains(&canonical(t))).cloned().collect()
+}
+
+pub(crate) enum StoryQuestPlace {
+    List(StoryQuestListView),
+    /// The map of this chapter is open and has nothing marked 「下一个」. Only for quests
+    /// that the catalogue gives no place on the map.
+    NothingNext,
+    /// The game itself marks the whole chapter 「完成」, with no number left on it.
+    ChapterCleared(String),
+}
+
+/// What an error of the way there means: a finished chapter is not one.
+fn cleared_or(error: NavError) -> Result<StoryQuestPlace, String> {
+    match error {
+        NavError::ChapterAlreadyCleared(message) => Ok(StoryQuestPlace::ChapterCleared(message)),
+        error => Err(error.into_message()),
+    }
+}
+
 pub(super) async fn locate_story_chapter_quest(
     app: crate::ProfileApp,
     cache: tauri::State<'_, QuestGuideCache>,
@@ -89,10 +152,15 @@ pub(super) async fn locate_story_chapter_quest(
     chapter_quest_titles: Vec<String>,
     story_push: bool,
     external_cancel: Option<Arc<AtomicBool>>,
-) -> Result<crate::screen::StoryQuestListView, String> {
+) -> Result<StoryQuestPlace, String> {
     let map = chapter_map_for(app.clone(), cache.clone(), quest_id, true).await?;
-    let catalog = cache
-        .with_chapter_maps(|maps| ChapterCatalog::new(maps, &map))
+    let (catalog, own_titles) = cache
+        .with_chapter_maps(|maps| {
+            (
+                ChapterCatalog::new(maps, &map),
+                titles_of_this_chapter_only(maps, &map, &chapter_quest_titles),
+            )
+        })
         .await?;
     let (spot, spot_names, title, target) = map
         .spots
@@ -134,19 +202,29 @@ pub(super) async fn locate_story_chapter_quest(
             };
             if is_gate_list || is_offmap_sentinel {
                 let current_view = read_list(cv, frame)?;
-                if !current_view.rows.is_empty()
-                    && view_matches_any_chapter_title(&current_view, &chapter_quest_titles)
-                {
-                    return Ok(current_view);
+                let known = if story_push { &chapter_quest_titles } else { &own_titles };
+                if !current_view.rows.is_empty() && view_matches_any_chapter_title(&current_view, known) {
+                    return Ok(StoryQuestPlace::List(current_view));
+                }
+                if is_offmap_sentinel && !story_push {
+                    // The last list may belong to another chapter. Stand on the right
+                    // map first, then follow the marker the game puts there.
+                    let size = input_size_for_frame(device, frame)?;
+                    let way = ChapterNavigation { app: &nav_app, cv: &mut *cv, frame, device, cancel, size }
+                        .reach(&map, &catalog, &[], true);
+                    if let Err(error) = way {
+                        return cleared_or(error);
+                    }
+                    let marked =
+                        marked_story_spot(cv, frame, device, cancel, &map, &chapter_quest_titles)?;
+                    return Ok(marked.map_or(StoryQuestPlace::NothingNext, StoryQuestPlace::List));
                 }
                 if story_push && is_offmap_sentinel {
                     if let Some(view) = verified_next_story_spot(
                         cv, frame, device, cancel, &map, &chapter_quest_titles,
                     )? {
-                        return Ok(view);
+                        return Ok(StoryQuestPlace::List(view));
                     }
-                }
-                if is_offmap_sentinel {
                     return Err(format!(
                         "「{title}」无固定地图地点，请先在游戏内打开该节列表后点「重新核对并继续」，或在清单中选择其他起始节次"
                     ));
@@ -160,14 +238,16 @@ pub(super) async fn locate_story_chapter_quest(
                     cancel,
                     size,
                 }
-                .reach(&map, &catalog, &[], false)
-                .is_ok();
-                if reached {
+                .reach(&map, &catalog, &[], !story_push);
+                if let Err(NavError::ChapterAlreadyCleared(message)) = reached {
+                    return Ok(StoryQuestPlace::ChapterCleared(message));
+                }
+                if reached.is_ok() {
                     let view = observe_with_recovery(&nav_app, cv, device, cancel, frame, false, |cv, frame, _| {
                         read_list(cv, frame)
                     })?;
                     if !view.rows.is_empty() {
-                        return Ok(view);
+                        return Ok(StoryQuestPlace::List(view));
                     }
                 }
                 return Err(format!(
@@ -190,16 +270,21 @@ pub(super) async fn locate_story_chapter_quest(
                 format!(
                     "当前地图未找到地点「{spot}」；若「{title}」已通关，请在清单中选择当前实际进度节次重新启动，否则请核对前置解锁进度"
                 ),
-                false,
+                !story_push,
             );
             if let Err(err) = opened {
+                if matches!(err, NavError::ChapterAlreadyCleared(_)) {
+                    return cleared_or(err);
+                }
                 return story_spot_fallback(err, story_push, || {
                     verified_next_story_spot(cv, frame, device, cancel, &map, &chapter_quest_titles)
-                });
+                })
+                .map(StoryQuestPlace::List);
             }
             observe_with_recovery(&nav_app, cv, device, cancel, frame, false, |cv, frame, _| {
                 read_list(cv, frame)
             })
+            .map(StoryQuestPlace::List)
         },
     )
     .await
@@ -652,14 +737,33 @@ pub(super) fn try_open_next_map_spot(
     settle_polls: usize,
     search: SpotSearch<'_>,
 ) -> Result<Option<crate::screen::StoryQuestListView>, String> {
-    search_map_layers(|child| {
+    sweep_map(cv, frame, device, cancel, size, settle_polls, search).map(|(view, _)| view)
+}
+
+/// Without a list, the second value says whether the map really has no 「下一个」: it
+/// stood still, was swept in full, and no marker showed up anywhere.
+fn sweep_map(
+    cv: &mut SidecarClient,
+    frame: &Path,
+    device: &adb::Adb,
+    cancel: &OperationCancellation,
+    size: (u32, u32),
+    settle_polls: usize,
+    search: SpotSearch<'_>,
+) -> Result<(Option<StoryQuestListView>, bool), String> {
+    let (mut settled, mut marked) = (true, false);
+    let view = search_map_layers(|child| {
         if child {
             // The Back label can appear before the zoom animation finishes.
             cancel.wait(Duration::from_millis(450));
             super::super::cn_nav::capture_fresh_frame(cv, device, frame, cancel)?;
         }
-        search_map_layer(cv, frame, device, cancel, size, settle_polls, search, child)
-    })
+        let pass =
+            search_map_layer(cv, frame, device, cancel, size, settle_polls, search, child, &mut marked)?;
+        settled &= !matches!(pass, MapPass::Unsettled);
+        Ok(pass)
+    })?;
+    Ok((view, settled && !marked))
 }
 
 // Only the interlude route handles tutorial overlays here. During
@@ -689,6 +793,7 @@ fn search_map_layer(
     settle_polls: usize,
     search: SpotSearch<'_>,
     child: bool,
+    marked: &mut bool,
 ) -> Result<MapPass, String> {
     let mut map_buttons = None;
     for attempt in 0..settle_polls.max(1) {
@@ -813,6 +918,7 @@ fn search_map_layer(
             let marker = cv
                 .find_cn_map_next_marker(Some(frame))
                 .map_err(|e| e.to_string())?;
+            *marked |= marker.found;
             if probe_idx == 0 {
                 eprintln!(
                     "[story auto] pan={pan_idx} next={}({:.3}) badges={}",

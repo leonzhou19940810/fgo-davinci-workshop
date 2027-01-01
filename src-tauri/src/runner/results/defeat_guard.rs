@@ -210,6 +210,12 @@ fn is_bond_level_up_notice(text: &str) -> bool {
         .any(|word| text.contains(word))
 }
 
+/// The same page, read from the whole screen.
+pub(crate) fn shows_bond_level_up(fragments: &[crate::screen::OcrFragment]) -> bool {
+    let text: String = fragments.iter().map(|f| f.text.replace(' ', "")).collect();
+    is_bond_level_up_notice(&text)
+}
+
 pub(crate) fn contains_ap_recovery_prompt(fragments: &[crate::screen::OcrFragment]) -> bool {
     let joined: String = fragments
         .iter()

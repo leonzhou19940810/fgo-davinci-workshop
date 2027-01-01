@@ -4,6 +4,7 @@
 //! module owns Sidecar probes, list navigation, taps, and refresh lifecycle.
 
 use super::*;
+use crate::screen::look::{watch, Look, Patience};
 
 impl Runner {
     fn mixed_grand_list(&self) -> bool {
@@ -258,11 +259,9 @@ impl Runner {
         }
         let grand_section_exhausted =
             self.config.support_grand_mode && self.support_grand_page_exhausted(&grand_page);
-        let scroll_limit = grand_page
-            .mixed_scroll_limit(self.support_scroll_count, self.config.max_support_scrolls);
         // Grand exhaustion must not skip the scrollbar diagnostic probe.
         Ok(
-            if !support_list_exhausted(grand_section_exhausted || scroll_limit, || {
+            if !support_list_exhausted(grand_section_exhausted, || {
                 self.support_scroll_bar_at_end()
             })? {
                 self.emit(
@@ -296,8 +295,6 @@ impl Runner {
                     tracing::info_span!(target: "mash::support", "support.refresh").entered();
                 let reason = if grand_section_exhausted {
                     "当前页已出现普通助战，冠位区域已扫完"
-                } else if scroll_limit {
-                    "已达到混排助战滚动上限"
                 } else {
                     "已到底部"
                 };
@@ -340,13 +337,97 @@ impl Runner {
         )
     }
 
+    fn tap_support_class_tab(&mut self, tab: Point) -> AutomationResult<()> {
+        if !self.tap_at("SupportSelect", tab) {
+            return Ok(());
+        }
+        self.support_class_search.wanted_tab = Some(tab);
+        if tab == SUPPORT_TAB_ALL && self.cn_fixed_support_enabled() {
+            self.begin_all_tab_wait(AllTabPurpose::MatchPin)?;
+        } else {
+            self.support_class_search.all_tab = AllTabState::Inactive;
+        }
+        self.support_class_search.tab_done = true;
+        support_phase!(
+            "support.class_filter_wait",
+            self.clock.sleep(SUPPORT_CLASS_TAB_SETTLE)
+        );
+        Ok(())
+    }
+
+    /// The same tab again, and not what the search would choose by now: ALL is tapped for
+    /// one pass only.
+    fn retap_lost_support_tab(&mut self) -> AutomationResult<bool> {
+        match self.lost_support_tab()? {
+            Some(tab) => self.tap_support_class_tab(tab).map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// The tab to tap again, if the page stands on another class than the one tapped.
+    /// Asked before every look at the list, because searching the wrong class finds
+    /// nobody, however long. A page that cannot be read does not count.
+    fn lost_support_tab(&mut self) -> AutomationResult<Option<Point>> {
+        let Some(tab) = self.support_class_search.wanted_tab else {
+            return Ok(None);
+        };
+        let Some(wanted) = support_tab_name(tab) else {
+            return Ok(None);
+        };
+        // Tapping the same tab again does no harm, so a picture that stands still may
+        // cost a tap, never a wrong choice.
+        const SHOWN: Patience = Patience {
+            time: Duration::from_millis(700),
+            looks: 3,
+            pause: SUPPORT_CLASS_TAB_SETTLE,
+        };
+        let clock = self.clock.clone();
+        let mut lost = None;
+        let seen = watch(clock.as_ref(), SHOWN, |_| {
+            Ok(match self.sidecar().read_support_class_tab().recoverable() {
+                Ok(Ok(Some(tab))) if tab != wanted => Look::NotYet(tab),
+                Ok(_) => Look::Seen(()),
+                Err(error) => {
+                    lost = Some(error);
+                    Look::Seen(())
+                }
+            })
+        });
+        if let Some(error) = lost {
+            return Err(error);
+        }
+        let Err(shown) = seen else {
+            self.support_class_search.lost_taps = 0;
+            return Ok(None);
+        };
+        self.support_class_search.lost_taps += 1;
+        let tries = self.support_class_search.lost_taps;
+        let (wanted, shown) = (support_class_tab_label(wanted), support_class_tab_label(&shown));
+        if tries > SUPPORT_TAB_RETRIES {
+            self.support_class_search.wanted_tab = None;
+            self.emit_warn(
+                "SupportSelect",
+                &format!("点了多次「{wanted}」，游戏仍停在「{shown}」，先在当前列表里找；请核对助战页"),
+            );
+            return Ok(None);
+        }
+        self.support_scroll_count = 0;
+        self.support_scroll_end_progress = SupportScrollEndProgress::default();
+        self.support_level_progress = SupportLevelPanelProgress::default();
+        self.emit_warn(
+            "SupportSelect",
+            &format!("游戏停在「{shown}」，重新点「{wanted}」（第 {tries} 次）"),
+        );
+        Ok(Some(tab))
+    }
+
     pub(super) fn apply_support_class_filter(
         &mut self,
         class_name: &str,
         mode: crate::SupportClassFilterMode,
     ) -> AutomationResult<bool> {
         if self.support_class_search.tab_done {
-            return Ok(false);
+            return self.retap_lost_support_tab();
         }
         match self.support_class_search.filter_action(
             self.server,
@@ -377,19 +458,7 @@ impl Runner {
                     self.support_class_search.tab_done = true;
                     return Ok(false);
                 }
-                if !self.tap_at("SupportSelect", tab) {
-                    return Ok(true);
-                }
-                if wait_all {
-                    self.begin_all_tab_wait(AllTabPurpose::MatchPin)?;
-                } else {
-                    self.support_class_search.all_tab = AllTabState::Inactive;
-                }
-                self.support_class_search.tab_done = true;
-                support_phase!(
-                    "support.class_filter_wait",
-                    self.clock.sleep(SUPPORT_CLASS_TAB_SETTLE)
-                );
+                self.tap_support_class_tab(tab)?;
                 Ok(true)
             }
             Some(SupportClassFilterAction::CnExtra(extra)) => {
@@ -405,6 +474,7 @@ impl Runner {
                     return Ok(true);
                 }
                 self.support_extra_class_filter_configured = true;
+                self.support_class_search.wanted_tab = Some(SUPPORT_TAB_EXTRA);
                 self.support_class_search.all_tab = AllTabState::Inactive;
                 self.support_class_search.tab_done = true;
                 support_phase!(
@@ -455,6 +525,9 @@ impl Runner {
             if self.apply_support_class_filter(class_name, filter_mode)? {
                 return Ok(());
             }
+        } else if self.retap_lost_support_tab()? {
+            // Without a class of its own this search still taps ALL for its last pass.
+            return Ok(());
         } else if self.cn_fixed_support_enabled() {
             self.support_class_search.tab_done = true;
         }
@@ -566,11 +639,9 @@ impl Runner {
         }
         let grand_section_exhausted =
             self.config.support_grand_mode && self.support_grand_page_exhausted(&grand_page);
-        let scroll_limit = grand_page
-            .mixed_scroll_limit(self.support_scroll_count, self.config.max_support_scrolls);
         // Grand exhaustion must not skip the scrollbar diagnostic probe.
         Ok(
-            if !support_list_exhausted(grand_section_exhausted || scroll_limit, || {
+            if !support_list_exhausted(grand_section_exhausted, || {
                 self.support_scroll_bar_at_end()
             })? {
                 self.emit(
@@ -607,8 +678,6 @@ impl Runner {
                     tracing::info_span!(target: "mash::support", "support.refresh").entered();
                 let reason = if grand_section_exhausted {
                     "当前页已出现普通助战，冠位区域已扫完"
-                } else if scroll_limit {
-                    "已达到混排助战滚动上限"
                 } else {
                     "已到底部"
                 };
@@ -781,6 +850,7 @@ mod fixed_support_runtime_tests {
             "find_element_by_name" => json!({"found":false}),
             "ocr_region" => json!({"fragments":[]}),
             "find_supports" => support_list(false),
+            "read_support_class_tab" => json!({"tab": null}),
             _ => panic!("unexpected request {req}"),
         }
     }
@@ -1230,6 +1300,96 @@ mod fixed_support_runtime_tests {
                     .iter()
                     .all(|&(a, b)| a.abs_diff(x) <= 12 && b.abs_diff(y) <= 12));
             }
+        }
+    }
+
+    /// Report of 2027-01-01, v0.43.3: 杀阶 was tapped while the page loaded, the game went
+    /// to 骑阶 by itself, and the search never left it.
+    #[test]
+    fn a_class_tab_that_did_not_take_is_tapped_until_the_page_shows_it() {
+        for (taken_after, story) in [(1, false), (3, false), (3, true)] {
+            let (mut r, taps) = filtered_search(false);
+            r.config.story_clear = story;
+            let observed = taps.clone();
+            let searched = Arc::new(Mutex::new(Vec::new()));
+            let lists = searched.clone();
+            r.io = io::RunnerIo::Scripted(Box::new(SidecarClient::scripted_stream(move |req| {
+                let sent = observed.0.lock().unwrap().len();
+                let shown = if sent >= taken_after { "berserker" } else { "rider" };
+                if req["cmd"] == "find_supports" {
+                    lists.lock().unwrap().push(shown);
+                }
+                Ok(match req["cmd"].as_str().unwrap() {
+                    "read_support_class_tab" => json!({"tab": shown}),
+                    _ => support_response(req),
+                })
+            })));
+            while r.support_scroll_count == 0 {
+                r.handle_support_select().unwrap();
+            }
+            assert_eq!(taps.0.lock().unwrap().len(), taken_after);
+            // The guest check may look at the list before any tab is chosen.
+            let searched = searched.lock().unwrap();
+            assert_eq!(searched.last(), Some(&"berserker"));
+            assert!(story || searched.iter().all(|shown| *shown == "berserker"), "{searched:?}");
+        }
+    }
+
+    /// An essence search that starts on whatever tab is open still taps ALL at the end,
+    /// and that tap can be lost like any other.
+    #[test]
+    fn the_last_pass_without_a_class_of_its_own_checks_all_too() {
+        let (mut r, taps) = search(false, true, false);
+        r.config.support_class_filter = Some("keep".into());
+        r.config.support_craft_essence_id = Some(CHALDEA_TEATIME_CE_ID);
+        r.support_ce_templates = Some(vec!["ce.png".into()]);
+        let observed = taps.clone();
+        let searched = Arc::new(Mutex::new(Vec::new()));
+        let lists = searched.clone();
+        r.io = io::RunnerIo::Scripted(Box::new(SidecarClient::scripted_stream(move |req| {
+            // The first tap on ALL is lost.
+            let shown = if observed.0.lock().unwrap().len() >= 2 { "all" } else { "rider" };
+            if req["cmd"] == "find_supports" {
+                lists.lock().unwrap().push(shown);
+            }
+            Ok(match req["cmd"].as_str().unwrap() {
+                "read_support_class_tab" => json!({"tab": shown}),
+                _ => support_response(req),
+            })
+        })));
+        for _ in 0..12 {
+            r.handle_support_select().unwrap();
+            if searched.lock().unwrap().contains(&"all") {
+                break;
+            }
+        }
+        let taps = taps.0.lock().unwrap().clone();
+        let (x, y) = SUPPORT_TAB_ALL.to_physical(1920, 1080);
+        assert_eq!(taps.len(), 2, "{taps:?}");
+        assert!(taps.iter().all(|&(a, b)| a.abs_diff(x) <= 12 && b.abs_diff(y) <= 12));
+        assert_eq!(searched.lock().unwrap().last(), Some(&"all"));
+    }
+
+    #[test]
+    fn a_tab_that_never_takes_or_cannot_be_read_does_not_hold_up_the_search() {
+        for (tab, taps_sent) in [(json!("rider"), 1 + SUPPORT_TAB_RETRIES as usize), (json!(null), 1)] {
+            let (mut r, taps) = filtered_search(false);
+            r.config.story_clear = false;
+            r.io = io::RunnerIo::Scripted(Box::new(SidecarClient::scripted_stream(move |req| {
+                Ok(match req["cmd"].as_str().unwrap() {
+                    "read_support_class_tab" => json!({"tab": tab}),
+                    _ => support_response(req),
+                })
+            })));
+            for _ in 0..40 {
+                if r.support_scroll_count > 0 {
+                    break;
+                }
+                r.handle_support_select().unwrap();
+            }
+            assert_eq!(r.support_scroll_count, 1);
+            assert_eq!(taps.0.lock().unwrap().len(), taps_sent);
+            assert_eq!(*r.state.lock().unwrap(), RunnerState::Running);
         }
     }
 

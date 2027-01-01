@@ -1795,12 +1795,12 @@ fn manual_chapter_stop_preserves_progress_without_breaker_retry_or_alert() {
 
 #[test]
 fn scheduler_pause_uses_safe_summaries_and_skips_cancelled_sessions() {
+    // Without a webhook the computer itself still tells.
     let mut state = SchedulerState::default();
-    state.policy.webhook_url = Some("https://example.org/hook".into());
     state.message = "识别失败：['adb', '-s', 'USB_XY7'] /Volumes/My Disk/log".into();
     for phase in [SchedulerPhase::CircuitBroken, SchedulerPhase::Paused] {
         state.phase = phase;
-        let (_, text) = super::runtime::exit_alert(&state, false).unwrap();
+        let text = super::runtime::exit_alert(&state, false).unwrap();
         assert!(text.contains("自动调度已暂停"));
         assert!(!text.contains("USB_XY7") && !text.contains("Volumes"));
         assert!(super::runtime::exit_alert(&state, true).is_none());
@@ -1901,7 +1901,7 @@ fn inventory_full_defers_scheduled_farming_and_pauses_without_charging_failures(
     assert_eq!(state.consecutive_global_failures, 0);
     assert!(state.tasks[0].enabled);
     assert!(state.hud.is_none());
-    let (_, message) = super::runtime::exit_alert(&state, false).unwrap();
+    let message = super::runtime::exit_alert(&state, false).unwrap();
     assert!(message.contains("仓库已满") && message.contains("未自动强化"));
     assert!(super::runtime::exit_alert(&state, true).is_none());
 }

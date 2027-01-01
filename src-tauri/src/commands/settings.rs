@@ -108,6 +108,29 @@ pub(crate) fn set_show_workshop_companion(
 }
 
 #[tauri::command]
+pub(crate) fn get_notify_on_stop(
+    state: crate::ProfileState<Mutex<AppUiSettings>>,
+) -> Result<bool, String> {
+    Ok(state.lock_or_recover().notify_on_stop)
+}
+
+/// Switching it on sends one, so the user hears it and the system can ask for permission.
+#[tauri::command]
+pub(crate) fn set_notify_on_stop(
+    app: crate::ProfileApp,
+    state: crate::ProfileState<Mutex<AppUiSettings>>,
+    value: bool,
+) -> Result<bool, String> {
+    let saved = crate::commands::projects::update_app_ui_settings(&app, state.inner(), |settings| {
+        settings.notify_on_stop = value;
+    })?;
+    if saved.notify_on_stop {
+        crate::webhook::notify_desktop(&app, "提醒已开启", "停下或刷完时会这样提醒你");
+    }
+    Ok(saved.notify_on_stop)
+}
+
+#[tauri::command]
 pub(crate) fn get_home_onboarding_dismissed(
     state: crate::ProfileState<Mutex<AppUiSettings>>,
 ) -> Result<bool, String> {

@@ -44,6 +44,7 @@ pub(super) enum SidecarCommand {
     ReadCnStoryList,
     FindCnMapNextMarker,
     FindCnTerminalBannerBadges,
+    ReadSupportClassTab,
     ReadCnTerminalHud,
     ReadCraftEssenceGrid,
     ReadCraftEssenceMainTarget,

@@ -80,6 +80,9 @@ pub(super) enum AllTabState {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SupportClassSearchProgress {
     pub(crate) tab_done: bool,
+    /// The tab that was tapped last, and how often it did not take.
+    pub(super) wanted_tab: Option<Point>,
+    pub(super) lost_taps: u32,
     pub(super) all_tab: AllTabState,
     searching_all_classes: bool,
 }
@@ -138,6 +141,26 @@ pub(crate) fn should_retry_support_extra_filter_dialog(wait: SupportExtraFilterD
 /// kick off the OCR pass.
 pub(crate) const SUPPORT_CLASS_TAB_SETTLE: Duration = Duration::from_millis(350);
 
+/// A page that still loads loses the tap, and then opens on the class the game likes
+/// best against the enemy. Loading can take long on a slow computer.
+pub(super) const SUPPORT_TAB_RETRIES: u32 = 12;
+
+/// The name that `read_support_class_tab` uses for a tab position.
+pub(crate) fn support_tab_name(tab: Point) -> Option<&'static str> {
+    const TABS: [(Point, &str); 9] = [
+        (SUPPORT_TAB_ALL, "all"),
+        (SUPPORT_TAB_SABER, "saber"),
+        (SUPPORT_TAB_ARCHER, "archer"),
+        (SUPPORT_TAB_LANCER, "lancer"),
+        (SUPPORT_TAB_RIDER, "rider"),
+        (SUPPORT_TAB_CASTER, "caster"),
+        (SUPPORT_TAB_ASSASSIN, "assassin"),
+        (SUPPORT_TAB_BERSERKER, "berserker"),
+        (SUPPORT_TAB_EXTRA, "extra"),
+    ];
+    TABS.iter().find(|(point, _)| *point == tab).map(|(_, name)| *name)
+}
+
 /// Map a support class key (Atlas Academy `className` or user-selected class
 /// filter) to the support-select class-filter tab.
 /// Returns `None` for unknown / boss-only class variants so the
@@ -173,6 +196,7 @@ pub(crate) fn support_class_tab_label(class_name: &str) -> &str {
         "assassin" => "杀阶",
         "berserker" => "狂阶",
         "extra" => "EXTRA",
+        "mix" => "全部助战",
         _ => class_name,
     }
 }

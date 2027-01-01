@@ -1078,14 +1078,17 @@ mod skill_recovery_tests {
         r.config.noble_phantasm_detection_mode = GaugeBeforeAttack;
         r.scenes = crate::commands::projects::load_test_editor_waves();
         r.battle.current_scene_index = 2; // Intentional plain attack before the skill on turn 2.
-        let mut screens = ["Attack", "Attack", "Battle", "Battle"].into_iter();
+        let sent = taps.clone();
         r.io = io::RunnerIo::Scripted(Box::new(SidecarClient::scripted(move |req| {
             match req["cmd"].as_str().unwrap() {
                 "ocr_region" => Ok(json!({"fragments": []})),
                 "probe_battle_ready" => {
                     Ok(json!({"ok": true, "attackFound": true, "menuFound": true}))
                 }
-                "detect" => Ok(json!({"screen": screens.next().unwrap()})),
+                // The second set of cards is the one the game takes.
+                "detect" if sent.lock_or_recover().len() < 8 => Ok(json!({"screen": "Attack"})),
+                "detect" => Ok(json!({"screen": "Battle"})),
+                "read_region_luma" => Ok(json!({"ok": true, "meanLuma": 120.0})),
                 cmd => panic!("unexpected request {cmd}"),
             }
         })));
@@ -1127,6 +1130,7 @@ mod skill_recovery_tests {
                 match req["cmd"].as_str().unwrap() {
                     "ocr_region" => Ok(json!({"fragments": []})),
                     "detect" => Ok(json!({"screen": "Attack"})),
+                    "read_region_luma" => Ok(json!({"ok": true, "meanLuma": 120.0})),
                     _ => Ok(json!({"ok": true, "found": refused.next().unwrap(), "x": 0.5, "y": 0.5,
                         "score": 1.0, "region": {"x": 0.4, "y": 0.4, "w": 0.2, "h": 0.2}})),
                 }

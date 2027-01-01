@@ -13,7 +13,7 @@ use crate::commands::automation::{
     battle::start_battle_with_attempt,
     cn_bond_workflow,
     cn_chapter::{
-        enter_cn_chapter_clear_quest, enter_probed_card, entry_after_refill, locate_cn_story_chapter_quest,
+        enter_cn_chapter_clear_quest, enter_probed_card, entry_after_refill, locate_cn_story_chapter_quest, StoryQuestPlace,
         open_cn_main_interlude_story_list, probe_cn_chapter_quest_typed, ChapterQuestObservation,
         CardEntry, LocatedCard, NavError,
     },
@@ -671,7 +671,8 @@ pub(super) fn standalone_notification(
     {
         return None;
     }
-    let workflow = &state.current.as_ref()?.workflow;
+    let saved = state.current.as_ref()?;
+    let workflow = &saved.workflow;
     let chapter = &workflow.chapter_name;
     match workflow.stage {
         super::ChapterClearStage::Paused => Some((
@@ -690,10 +691,19 @@ pub(super) fn standalone_notification(
         super::ChapterClearStage::Completed => Some((
             "chapter_clear_completed",
             "推图已完成",
-            format!(
-                "{chapter} 已完成 {} 关，累计战斗 {} 场",
-                workflow.completed_quests, workflow.battle_runs
-            ),
+            match workflow.story_chapter_count {
+                Some(count) => format!(
+                    "主线物语连推 {count} 章完成，累计战斗 {} 场{}",
+                    workflow.battle_runs,
+                    saved.unconfirmed_note()
+                ),
+                None => format!(
+                    "{chapter} 已完成 {} 关，累计战斗 {} 场{}",
+                    workflow.completed_quests,
+                    workflow.battle_runs,
+                    saved.unconfirmed_note()
+                ),
+            },
         )),
         _ => None,
     }
@@ -773,6 +783,18 @@ pub(super) fn launch_manual(
             return;
         }
         let notification = finish_launch(&mut state, paused_by_manual_stop);
+        let device = app
+            .state::<Mutex<crate::AdbDeviceSettings>>()
+            .lock_or_recover()
+            .selection_revision;
+        let game = app.state::<DeviceOperationCoordinator>().game_generation();
+        if let Some(ticket) = super::recheck::plan(&mut state, paused_by_manual_stop, device, game) {
+            let view = state.live_view(&app);
+            drop(state);
+            let _ = app.emit("cn-chapter-clear-workflow", view);
+            super::recheck::later(app.clone(), id, ticket);
+            return;
+        }
         drop(state);
         if let Some((event, title, message)) = notification {
             crate::webhook::notify_async(&app, event, title, message);

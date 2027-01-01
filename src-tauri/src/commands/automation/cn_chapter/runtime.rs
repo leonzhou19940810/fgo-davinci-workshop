@@ -15,6 +15,7 @@ use std::path::Path;
 use std::time::Duration;
 use super::NavError;
 use super::readings::{
+    is_main_interlude_archive,
     ChapterCatalog, MapIdentity, archive_number, banner_match, Slide, SlideLook, canonical, chapter_matches,
     header_is_empty, map_identity, map_pan_swipe_endpoints, missed_label_area, spot_label,
     spot_name_has_distinct_coords, spot_point, unique_label, world_header,
@@ -100,12 +101,13 @@ impl ChapterNavigation<'_> {
                         && unique_label(&buttons, "关闭").is_none();
                     let target_chapter = chapter_matches(&header, &map.war, &map.long_name);
                     let other_chapter = other_chapter_visible(&header, map, catalog);
+                    let archive = route.archive_here(&header, &buttons);
                     let map_spots = if !terminal
                         && menu
                         && on_map_buttons
                         && !target_chapter
                         && !other_chapter
-                        && archive_number(&header).is_none()
+                        && archive.is_none()
                     {
                         Some(read_map_body(map, |area| {
                             read_map(cv, frame, self.cancel, area)
@@ -120,7 +122,7 @@ impl ChapterNavigation<'_> {
                     let banners = if !map_spots_confirmed
                         && (terminal
                             || (!target_chapter && !other_chapter && world_header(&header))
-                            || archive_number(&header).is_some()
+                            || archive.is_some()
                             || (menu
                                 && unique_label(&buttons, "关闭").is_some()
                                 && header_is_empty(&header)))
@@ -129,8 +131,10 @@ impl ChapterNavigation<'_> {
                     } else {
                         vec![]
                     };
+                    // The header of 主线物语 is empty. Only its banners tell what it is.
+                    let marked = terminal || is_main_interlude_archive(&header, &buttons, &banners, terminal);
                     let terminal_badges = if skip_cleared_banner
-                        && terminal
+                        && marked
                         && banner_match(&banners, &map.war, &map.long_name).is_some()
                     {
                         cv.find_cn_terminal_banner_badges(frame)

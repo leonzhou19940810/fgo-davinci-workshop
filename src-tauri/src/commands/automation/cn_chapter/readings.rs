@@ -355,10 +355,12 @@ fn chapter_aliases(war: &str, full: &str) -> &'static [&'static str] {
     }
     if war.contains("圣诞节2018") || full.contains("圣诞节2018") || full.contains("冥界的圣诞快乐")
     {
-        &["冥界的圣诞快乐", "圣诞节2018"]
+        // The banner breaks the title into 「冥界」「的」「圣诞快乐」.
+        &["冥界的圣诞快乐", "圣诞快乐", "圣诞节2018"]
     } else if war.contains("迪拜") || full.contains("迪拜") || full.contains("幸福累计都市")
     {
-        &["名流夏日体验", "夏日体验", "幸福累计都市"]
+        // The banner says 「名流 夏日体验！」 and never 迪拜. 夏 is often read as 复.
+        &["名流夏日体验", "夏日体验", "复日体验", "幸福累计都市"]
     } else if war.contains("通古斯卡") || full.contains("通古斯卡") || full.contains("非灵长生存圈")
     {
         &["通古斯卡", "通古斯卡圣域", "非灵长生存圈"]
@@ -1131,6 +1133,19 @@ pub(super) fn banner_point(rows: &[OcrFragment], war: &str, full: &str) -> Optio
     banner_match(rows, war, full).map(|hit| hit.tap)
 }
 
+/// Every banner of the 主线物语 archive has that label above it, at the height where the
+/// terminal prints the chapter's own line. Recorded 2027-01-01, badges included.
+pub(super) fn under_interlude_label(hit: &BannerHit, banners: &[OcrFragment]) -> Option<BannerHit> {
+    let body = hit.top_body_y?;
+    let label = banners
+        .iter()
+        .filter(|r| r.ocr_confidence >= 0.90 && canonical(&r.text) == "主线物语")
+        .map(|r| r.region.y + r.region.h / 2.)
+        .filter(|y| (0.03..=0.15).contains(&(body - y)))
+        .reduce(f64::max)?;
+    Some(BannerHit { header_y: Some(label), ..hit.clone() })
+}
+
 /// Evaluate whether a matched CN Terminal chapter banner is proven 100% cleared
 /// (`-完成-` ribbon strictly below THIS banner + unobstructed top-right badge zone +
 /// zero unread orange circle in BOTH OpenCV badge detection and OCR).
@@ -1219,7 +1234,8 @@ pub(super) fn evaluate_banner_clear_status(
         cy >= complete_min
             && cy <= complete_max
             && matches!(
-                canonical(&r.text).to_ascii_uppercase().as_str(),
+                // The dash before it can be read as 一.
+                canonical(&r.text).to_ascii_uppercase().trim_start_matches('一'),
                 "完成" | "CLEAR"
             )
     });

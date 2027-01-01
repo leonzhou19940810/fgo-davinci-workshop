@@ -434,6 +434,18 @@ fn bundled_data_pack_verifies_offline_and_tampered_user_pack_falls_back() {
     let ids: Vec<u32> = catalog.chapters.iter().map(|c| c.id).collect();
     assert_eq!(ids, vec![8354, 9135, 9189, 9088, 9145, 9136]);
 
+    // Story runs prove a quest cleared by what the game opened after it.
+    for (chapter, quest, before) in
+        [(8354, 94046902, 94046901), (9135, 94071014, 94071013), (9189, 94141201, 94141200)]
+    {
+        let plan = guide.main_interlude_plan(chapter).unwrap();
+        let ids: Vec<u32> = plan.quests.iter().map(|q| q.quest_id).collect();
+        let row = plan.quests.iter().find(|q| q.quest_id == quest).unwrap();
+        assert!(row.clear_dependencies.contains(&before), "{chapter}");
+        // Prerequisites outside the chapter would never be met inside it.
+        assert!(plan.quests.iter().flat_map(|q| &q.clear_dependencies).all(|id| ids.contains(id)));
+    }
+
     // Verify alias search on real bundled data pack.
     assert!(guide.search("冥界圣诞", "", None, 0).total > 0);
     assert!(guide.search("虚数大海战", "", None, 0).total > 0);

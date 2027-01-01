@@ -211,6 +211,7 @@ export interface ChapterClearWorkflow {
   chapters?: ChapterClearChapterSummary[];
   currentChapterIndex?: number;
   queuedChapterIds?: number[];
+  storyChapterCount?: number;
   pausedByActivityEnd?: boolean;
   ignoreLedger?: boolean;
   awaitingManualConfirmation?: boolean;
@@ -303,6 +304,8 @@ export interface ChapterClearStart {
   }) => Promise<ChapterClearWorkflow>;
   startStoryChapter?: (options: {
     chapterId: number;
+    queuedChapterIds?: number[];
+    pauseOnSpecialQuests?: boolean;
     startFromQuestId?: number | null;
     questTeamOverrides?: Record<number, string>;
     allowNaturalAp?: boolean;

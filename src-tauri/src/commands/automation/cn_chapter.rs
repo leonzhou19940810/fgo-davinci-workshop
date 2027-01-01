@@ -17,6 +17,7 @@ mod tests;
 use free_card::{chapter_quest, chapter_quest_typed};
 use interlude_list::open_main_interlude_story_list;
 use story_map::locate_story_chapter_quest;
+pub(crate) use story_map::StoryQuestPlace;
 pub(super) use free_card::{
     enter_free_quest_in_battle_session, enter_probed_card, entry_after_refill, CardEntry,
     LocatedCard,
@@ -203,7 +204,7 @@ pub(crate) async fn locate_cn_story_chapter_quest(
     chapter_quest_titles: Vec<String>,
     story_push: bool,
     cancel: Arc<AtomicBool>,
-) -> Result<crate::screen::StoryQuestListView, String> {
+) -> Result<StoryQuestPlace, String> {
     let global = app.global().clone();
     let cache = tauri::Manager::state::<QuestGuideCache>(&global);
     locate_story_chapter_quest(

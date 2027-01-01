@@ -46,6 +46,39 @@ const podSources = {
 };
 const podStates = { unknown: "尚未确认", locked: "未解锁", unlocked: "已解锁" };
 
+function StopNoticeSetting() {
+  const [enabled, setEnabled] = useState<boolean>();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    void invoke<boolean>("get_notify_on_stop")
+      .then(value => { if (active) setEnabled(value); })
+      .catch(err => { if (active) setError(formatInvokeError(err)); });
+    return () => { active = false; };
+  }, []);
+
+  async function save(value: boolean) {
+    setSaving(true);
+    setError("");
+    try {
+      setEnabled(await invoke<boolean>("set_notify_on_stop", { value }));
+    } catch (err) {
+      setError(formatInvokeError(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <SettingsRow label="电脑通知和提示音" description="推图、编队连战和自动排程停下或刷完时，弹出系统通知并响一声。新版 macOS 可能不放行通知，那时只响声音、跳图标"
+      help={error && <Text size="1" color="red" role="alert">{error}</Text>}>
+      <DiamondSwitch aria-label="电脑通知和提示音" checked={enabled === true}
+        disabled={saving || enabled === undefined} onCheckedChange={value => void save(value)} />
+    </SettingsRow>
+  );
+}
+
 function WebhookSetting() {
   const [savedUrl, setSavedUrl] = useState<string>();
   const [draft, setDraft] = useState<string>();
@@ -112,6 +145,7 @@ function WebhookSetting() {
   return (
     <section className="settings-basic-group" aria-label="运行状态通知">
       <Heading as="h3" size="3" className="settings-basic-group-title">运行状态通知</Heading>
+      <StopNoticeSetting />
       <SettingsRow label="Webhook 地址" description="接收自动调度、推图和编队连战的异常暂停与完成通知。支持飞书、钉钉、企业微信和通用 JSON。"
         help={<>
           <TextField.Root aria-label="Webhook 地址" value={url} placeholder="留空并保存即可关闭通知"

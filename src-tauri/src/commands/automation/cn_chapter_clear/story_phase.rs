@@ -2187,19 +2187,75 @@ pub(super) fn find_story_row_for_catalog_title<'a>(
     Some(first)
 }
 
-fn view_shows_later_quest(
+/// Whether the game opens `from` only after `target` has been cleared.
+fn quest_needs(quests: &[ChapterClearQuestProgress], from: u32, target: u32) -> bool {
+    let (mut left, mut seen) = (vec![from], std::collections::HashSet::new());
+    while let Some(id) = left.pop() {
+        for &before in quests.iter().filter(|q| q.quest_id == id).flat_map(|q| &q.clear_dependencies) {
+            if before == target {
+                return true;
+            }
+            if seen.insert(before) {
+                left.push(before);
+            }
+        }
+    }
+    false
+}
+
+/// An open quest proves that everything it depends on has been cleared. One that merely
+/// stands later in the list proves nothing: side stories open on their own.
+fn open_quest_needs(
     rows: &[StoryQuestRow],
-    later_titles: &[String],
-    non_later_titles: &[String],
+    quests: &[ChapterClearQuestProgress],
+    target: u32,
 ) -> bool {
-    later_titles
+    quests
         .iter()
-        .any(|later| find_story_row_for_catalog_title(rows, later, non_later_titles).is_some())
+        .filter(|q| q.quest_id != target && quest_needs(quests, q.quest_id, target))
+        .any(|q| {
+            let others: Vec<String> = quests
+                .iter()
+                .filter(|other| other.quest_id != q.quest_id)
+                .map(|other| other.title.clone())
+                .collect();
+            find_story_row_for_catalog_title(rows, &q.title, &others).is_some_and(|row| !row.locked)
+        })
+}
+
+impl Saved {
+    fn skip_story_quest(&mut self, id: u32, message: &str) {
+        if let Some(q) = self.workflow.quests.iter_mut().find(|q| q.quest_id == id) {
+            q.status = ChapterClearQuestStatus::Skipped;
+            q.observed_remaining = Some(0);
+            q.message = message.into();
+        }
+    }
+
+    /// Nothing proves that it was played, and nothing in this run depends on it. Go on,
+    /// and name it at the end.
+    fn leave_unconfirmed(&mut self, id: u32) {
+        self.skip_story_quest(id, "没找到入口，不能确认打过没有，请到游戏里看一眼");
+        if let Some(q) = self.workflow.quests.iter().find(|q| q.quest_id == id) {
+            self.unconfirmed_story.push(format!("{} {}", self.workflow.chapter_name, q.title));
+        }
+    }
+
+    pub(super) fn unconfirmed_note(&self) -> String {
+        match self.unconfirmed_story.as_slice() {
+            [] => String::new(),
+            titles => format!("；没能确认打过没有，请到游戏里看一眼：{}", titles.join("、")),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(super) enum StoryChapterLocateOutcome {
     List(StoryQuestListView),
+    /// The quest has no place on the map, and nothing there is marked 「下一个」.
+    NothingNext,
+    /// Seen on the way there: the game marks the whole chapter finished.
+    ChapterCleared(String),
     ApRecovery,
 }
 
@@ -2231,6 +2287,33 @@ pub(super) trait StoryChapterPort {
         config: RunConfig,
         attempt: String,
     ) -> Result<BattleOutcome, String>;
+}
+
+impl Saved {
+    // Called only after all rows of the active chapter have been verified or skipped.
+    fn advance_interlude(&mut self) -> Result<bool, String> {
+        let workflow = &mut self.workflow;
+        let Some(&next) = workflow.queued_chapter_ids.first() else {
+            return Ok(false);
+        };
+        let quests = self.queued_story_quests.remove(&next)
+            .filter(|rows| !rows.is_empty())
+            .ok_or("下一章清单缺失，请刷新目录后重新开始")?;
+        // Replace only chapter-local progress. The device, team and apple budget
+        // belong to this run, including after a restart.
+        workflow.chapter_id = next;
+        workflow.chapter_name = quests[0].chapter_name.clone();
+        workflow.quests = quests;
+        workflow.queued_chapter_ids.remove(0);
+        workflow.current_quest_id = None;
+        workflow.stage = ChapterClearStage::Scanning;
+        workflow.message = format!("正在核对「{}」", workflow.chapter_name);
+        self.start_from_quest_id = None;
+        self.story_phase_ap = None;
+        self.story_phase_apple_key = None;
+        self.confirmed_special_quests.clear();
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -2287,17 +2370,32 @@ pub(super) async fn drive_story_chapter_with_confirmation(
         }
     }
 
+    // Without a place and without a marker. The quests that need them will tell.
+    let mut deferred: Vec<u32> = Vec::new();
     loop {
         let mut saved = port.read()?;
-        let Some(idx) = saved.workflow.quests.iter().position(|q| !q.status.done()) else {
+        let next = |q: &ChapterClearQuestProgress| !q.status.done() && !deferred.contains(&q.quest_id);
+        let Some(idx) = saved.workflow.quests.iter().position(next) else {
+            for id in deferred.drain(..) {
+                saved.leave_unconfirmed(id);
+            }
+            if saved.workflow.mode == ChapterClearMode::StoryChapter && saved.advance_interlude()? {
+                // The checked journal write must succeed before the next navigation.
+                port.save(saved)?;
+                settle_first = true;
+                continue;
+            }
             saved.workflow.stage = ChapterClearStage::Completed;
             saved.workflow.current_quest_id = None;
             saved.workflow.message = if saved.workflow.mode == ChapterClearMode::StoryPush {
                 "本章主线剧情队列已完成"
+            } else if saved.workflow.story_chapter_count.is_some() {
+                "主线物语连推完成"
             } else {
                 "本章主线物语队列已完成（已通关或跳过的节次已略过）"
             }
-            .into();
+            .to_owned()
+                + &saved.unconfirmed_note();
             return port.save(saved);
         };
 
@@ -2355,6 +2453,34 @@ pub(super) async fn drive_story_chapter_with_confirmation(
         };
         let mut view = match located {
             StoryChapterLocateOutcome::List(view) => view,
+            StoryChapterLocateOutcome::ChapterCleared(message) => {
+                let mut saved = port.read()?;
+                let left: Vec<u32> =
+                    saved.workflow.quests.iter().filter(|q| !q.status.done()).map(|q| q.quest_id).collect();
+                for id in left {
+                    saved.skip_story_quest(id, &message);
+                }
+                deferred.clear();
+                port.save(saved)?;
+                continue;
+            }
+            StoryChapterLocateOutcome::NothingNext => {
+                let mut saved = port.read()?;
+                // A quest finished just now moves the marker on, so it has to be there.
+                if saved.workflow.quests.iter().any(|q| q.status == ChapterClearQuestStatus::Completed) {
+                    pause(&mut saved, format!("「{target_title}」没有固定地点，地图上也没看到「下一个」。请在游戏里打开这一节的列表，再点「重新核对并继续」"));
+                    return port.save(saved);
+                }
+                let quests = &saved.workflow.quests;
+                if quests.iter().any(|q| !q.status.done() && quest_needs(quests, q.quest_id, quest_id)) {
+                    deferred.push(quest_id);
+                    saved.workflow.quests[idx].status = ChapterClearQuestStatus::Pending;
+                } else {
+                    saved.leave_unconfirmed(quest_id);
+                }
+                port.save(saved)?;
+                continue;
+            }
             StoryChapterLocateOutcome::ApRecovery => {
                 let mut saved = port.read()?;
                 saved.attempt_id = None;
@@ -2395,7 +2521,7 @@ pub(super) async fn drive_story_chapter_with_confirmation(
                             .is_some_and(|r| !r.locked && r.cleared == Some(false))
                 })
             } else {
-                view_shows_later_quest(&view.rows, &later_titles, &non_later_titles)
+                open_quest_needs(&view.rows, &port.read()?.workflow.quests, quest_id)
             };
             match view.can_scroll_story(&visited_scrolls) {
                 Ok(true) => {}
@@ -2437,6 +2563,18 @@ pub(super) async fn drive_story_chapter_with_confirmation(
             return port.save(saved);
         };
 
+        if !active_row.locked && !deferred.is_empty() {
+            let mut saved = port.read()?;
+            deferred.retain(|&id| {
+                let proven = quest_needs(&saved.workflow.quests, quest_id, id);
+                if proven {
+                    saved.skip_story_quest(id, "后面的关已经开放，按已通关处理");
+                }
+                !proven
+            });
+            port.save(saved)?;
+        }
+
         if active_row.cleared == Some(true) {
             let mut saved = port.read()?;
             saved.workflow.quests[idx].status = ChapterClearQuestStatus::Skipped;
@@ -2450,8 +2588,7 @@ pub(super) async fn drive_story_chapter_with_confirmation(
         {
             let mut saved = port.read()?;
             let assignment = saved.quest_team_overrides.get(&quest_id);
-            let special =
-                push && saved.pause_on_special_quests && saved.workflow.quests[idx].special_quest;
+            let special = saved.pause_on_special_quests && saved.workflow.quests[idx].special_quest;
             if (assignment.is_some_and(|v| v == SPECIAL_QUEST_PAUSE_TOKEN)
                 || (special && assignment.is_none()))
                 && !saved.confirmed_special_quests.contains(&quest_id)
@@ -2645,6 +2782,8 @@ pub(super) async fn drive_story_chapter_with_confirmation(
             {
                 after = match port.locate_quest_list(quest_id, &all_titles, false).await? {
                     StoryChapterLocateOutcome::List(view) => view,
+                    StoryChapterLocateOutcome::NothingNext
+                    | StoryChapterLocateOutcome::ChapterCleared(_) => after,
                     StoryChapterLocateOutcome::ApRecovery => {
                         let mut saved = port.read()?;
                         saved.attempt_id = None;

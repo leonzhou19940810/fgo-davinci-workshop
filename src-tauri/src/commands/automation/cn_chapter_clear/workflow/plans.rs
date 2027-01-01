@@ -11,6 +11,8 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_saved(
     Saved {
         suspended: None,
         start_from_quest_id: None,
+        queued_story_quests: BTreeMap::new(),
+        unconfirmed_story: Vec::new(),
         story_ap_balance: None,
         story_phase_ap: None,
         story_phase_apple_key: None,
@@ -58,6 +60,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_saved(
             chapters: Vec::new(),
             current_chapter_index: 0,
             queued_chapter_ids: vec![chapter_id],
+            story_chapter_count: None,
             paused_by_activity_end: false,
             ignore_ledger: false,
             awaiting_manual_confirmation: false,
@@ -91,6 +94,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_saved(
         consecutive_not_zero_ap_spots: Vec::new(),
         retry_only_quest_ids: Vec::new(),
         retry_resume_snapshot: None,
+        read_failure: None,
     }
 }
 
@@ -162,6 +166,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_free_queue_saved(
         chapters: Vec::new(),
         current_chapter_index: 0,
         queued_chapter_ids,
+        story_chapter_count: None,
         paused_by_activity_end: false,
         ignore_ledger,
         awaiting_manual_confirmation: false,
@@ -181,6 +186,8 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_free_queue_saved(
     Ok(Saved {
         suspended: None,
         start_from_quest_id: None,
+        queued_story_quests: BTreeMap::new(),
+        unconfirmed_story: Vec::new(),
         story_ap_balance: None,
         story_phase_ap: None,
         story_phase_apple_key: None,
@@ -208,6 +215,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_free_queue_saved(
         consecutive_not_zero_ap_spots: Vec::new(),
         retry_only_quest_ids: Vec::new(),
         retry_resume_snapshot: None,
+        read_failure: None,
     })
 }
 
@@ -220,6 +228,8 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_list_saved(
     Saved {
         suspended: None,
         start_from_quest_id: None,
+        queued_story_quests: BTreeMap::new(),
+        unconfirmed_story: Vec::new(),
         story_ap_balance: None,
         story_phase_ap: None,
         story_phase_apple_key: None,
@@ -246,6 +256,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_list_saved(
             chapters: Vec::new(),
             current_chapter_index: 0,
             queued_chapter_ids: Vec::new(),
+            story_chapter_count: None,
             paused_by_activity_end: false,
             ignore_ledger: false,
             awaiting_manual_confirmation: false,
@@ -279,6 +290,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_list_saved(
         consecutive_not_zero_ap_spots: Vec::new(),
         retry_only_quest_ids: Vec::new(),
         retry_resume_snapshot: None,
+        read_failure: None,
     }
 }
 
@@ -290,6 +302,18 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_chapter_saved
     quest_team_overrides: BTreeMap<u32, String>,
     team_names: &BTreeMap<String, String>,
 ) -> Result<Saved, String> {
+    new_story_queue(
+        config,
+        interlude_plan(plan)?,
+        start_from_quest_id,
+        serial,
+        quest_team_overrides,
+        team_names,
+        None,
+    )
+}
+
+fn interlude_plan(plan: MainInterludePlan) -> Result<ChapterClearPlan, String> {
     if plan.auto_route_mode == MainInterludeRouteMode::ListOnly {
         return Err(
             "该主线物语含多层地图或迷宫机关，不支持全自动跨地点寻路，请先在游戏内打开目标列表后使用「仅推当前列表」"
@@ -299,19 +323,31 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_chapter_saved
     if plan.quests.is_empty() {
         return Err("该主线物语清单为空，请刷新目录".into());
     }
-    new_story_queue(
-        config,
-        ChapterClearPlan {
-            chapter_id: plan.chapter_id,
-            chapter_name: plan.chapter_name,
-            quests: plan.quests,
-        },
-        start_from_quest_id,
-        serial,
-        quest_team_overrides,
-        team_names,
-        None,
-    )
+    Ok(ChapterClearPlan {
+        chapter_id: plan.chapter_id,
+        chapter_name: plan.chapter_name,
+        quests: plan.quests,
+    })
+}
+
+impl Saved {
+    pub(in crate::commands::automation::cn_chapter_clear) fn queue_story_chapters(
+        &mut self,
+        plans: Vec<MainInterludePlan>,
+        team_names: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let plans = plans.into_iter().map(interlude_plan).collect::<Result<Vec<_>, _>>()?;
+        for plan in plans {
+            let id = plan.chapter_id;
+            let quests = story_quests(plan, 0, &self.quest_team_overrides, team_names, None);
+            self.queued_story_quests.insert(id, quests);
+            self.workflow.queued_chapter_ids.push(id);
+        }
+        if !self.workflow.queued_chapter_ids.is_empty() {
+            self.workflow.story_chapter_count = Some(1 + self.workflow.queued_chapter_ids.len());
+        }
+        Ok(())
+    }
 }
 
 pub(in crate::commands::automation::cn_chapter_clear) fn new_story_queue(
@@ -335,8 +371,6 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_queue(
             })?,
         None => 0,
     };
-    let chapter_id = plan.chapter_id;
-    let chapter_name = plan.chapter_name.clone();
     let mut workflow = ChapterClearWorkflow {
         ap_policy: Default::default(),
         waiting_ap: None,
@@ -347,75 +381,15 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_queue(
         id: uuid::Uuid::new_v4().to_string(),
         dock_revision: 0,
         mode: ChapterClearMode::StoryChapter,
-        chapter_id,
-        chapter_name: chapter_name.clone(),
+        chapter_id: plan.chapter_id,
+        chapter_name: plan.chapter_name.clone(),
         project_id: config.project_id.clone(),
         stage: ChapterClearStage::Scanning,
-        quests: plan
-            .quests
-            .into_iter()
-            .enumerate()
-            .map(|(i, q)| {
-                let skipped = i < start_idx;
-                let special = is_special_story_quest_entry(&q);
-                let assigned_team_name = quest_team_overrides.get(&q.quest_id).map(|pid| {
-                    if pid == SPECIAL_QUEST_PAUSE_TOKEN {
-                        "到本关暂停选队".into()
-                    } else {
-                        team_names.get(pid).cloned().unwrap_or_else(|| pid.clone())
-                    }
-                });
-                ChapterClearQuestProgress {
-                    catalog_ap: costs.and_then(|m| m.get(&q.quest_id).copied().flatten()),
-                    catalog_phases: q.phase_count,
-                    special_reason: (costs.is_some() && special).then(|| {
-                        let mut reasons = q
-                            .battle_intel
-                            .as_ref()
-                            .map(|i| i.special_reasons.clone())
-                            .unwrap_or_default();
-                        if q.no_continue {
-                            reasons.push("禁续关".into());
-                        }
-                        if let Some(lv) = q.recommend_lv.filter(|lv| *lv >= 90) {
-                            reasons.push(format!("推荐等级 {lv}"));
-                        }
-                        if reasons.is_empty() {
-                            reasons.push("关卡名称含高难战关键词".into());
-                        }
-                        reasons.join("、")
-                    }),
-                    clear_dependencies: q.clear_dependencies,
-                    quest_id: q.quest_id,
-                    chapter_id,
-                    chapter_name: chapter_name.clone(),
-                    title: q.name,
-                    spot: if q.spot.trim().is_empty() || q.spot.trim() == "0" {
-                        "章节入口".into()
-                    } else {
-                        q.spot
-                    },
-                    status: if skipped {
-                        ChapterClearQuestStatus::Skipped
-                    } else {
-                        ChapterClearQuestStatus::Pending
-                    },
-                    completed_runs: 0,
-                    observed_remaining: if skipped { Some(0) } else { q.phase_count },
-                    message: if skipped {
-                        "已按所选起始节次跳过".into()
-                    } else {
-                        "待自动寻路核对".into()
-                    },
-                    skip_reason: skipped.then_some(ChapterClearSkipReason::UserStart),
-                    special_quest: special,
-                    assigned_team_name,
-                }
-            })
-            .collect(),
+        quests: story_quests(plan, start_idx, &quest_team_overrides, team_names, costs),
         chapters: Vec::new(),
         current_chapter_index: 0,
         queued_chapter_ids: Vec::new(),
+        story_chapter_count: None,
         paused_by_activity_end: false,
         ignore_ledger: false,
         awaiting_manual_confirmation: false,
@@ -435,6 +409,8 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_queue(
     Ok(Saved {
         suspended: None,
         start_from_quest_id,
+        queued_story_quests: BTreeMap::new(),
+        unconfirmed_story: Vec::new(),
         story_ap_balance: None,
         story_phase_ap: None,
         story_phase_apple_key: None,
@@ -462,5 +438,78 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_queue(
         consecutive_not_zero_ap_spots: Vec::new(),
         retry_only_quest_ids: Vec::new(),
         retry_resume_snapshot: None,
+        read_failure: None,
     })
+}
+
+fn story_quests(
+    plan: ChapterClearPlan,
+    start_idx: usize,
+    quest_team_overrides: &BTreeMap<u32, String>,
+    team_names: &BTreeMap<String, String>,
+    costs: Option<&BTreeMap<u32, Option<u32>>>,
+) -> Vec<ChapterClearQuestProgress> {
+    let chapter_id = plan.chapter_id;
+    let chapter_name = plan.chapter_name;
+    plan.quests
+        .into_iter()
+        .enumerate()
+        .map(|(i, q)| {
+            let skipped = i < start_idx;
+            let special = is_special_story_quest_entry(&q);
+            let assigned_team_name = quest_team_overrides.get(&q.quest_id).map(|pid| {
+                if pid == SPECIAL_QUEST_PAUSE_TOKEN {
+                    "到本关暂停选队".into()
+                } else {
+                    team_names.get(pid).cloned().unwrap_or_else(|| pid.clone())
+                }
+            });
+            ChapterClearQuestProgress {
+                catalog_ap: costs.and_then(|m| m.get(&q.quest_id).copied().flatten()),
+                catalog_phases: q.phase_count,
+                special_reason: (costs.is_some() && special).then(|| {
+                    let mut reasons = q
+                        .battle_intel
+                        .as_ref()
+                        .map(|i| i.special_reasons.clone())
+                        .unwrap_or_default();
+                    if q.no_continue {
+                        reasons.push("禁续关".into());
+                    }
+                    if let Some(lv) = q.recommend_lv.filter(|lv| *lv >= 90) {
+                        reasons.push(format!("推荐等级 {lv}"));
+                    }
+                    if reasons.is_empty() {
+                        reasons.push("关卡名称含高难战关键词".into());
+                    }
+                    reasons.join("、")
+                }),
+                clear_dependencies: q.clear_dependencies,
+                quest_id: q.quest_id,
+                chapter_id,
+                chapter_name: chapter_name.clone(),
+                title: q.name,
+                spot: if q.spot.trim().is_empty() || q.spot.trim() == "0" {
+                    "章节入口".into()
+                } else {
+                    q.spot
+                },
+                status: if skipped {
+                    ChapterClearQuestStatus::Skipped
+                } else {
+                    ChapterClearQuestStatus::Pending
+                },
+                completed_runs: 0,
+                observed_remaining: if skipped { Some(0) } else { q.phase_count },
+                message: if skipped {
+                    "已按所选起始节次跳过".into()
+                } else {
+                    "待自动寻路核对".into()
+                },
+                skip_reason: skipped.then_some(ChapterClearSkipReason::UserStart),
+                special_quest: special,
+                assigned_team_name,
+            }
+        })
+        .collect()
 }

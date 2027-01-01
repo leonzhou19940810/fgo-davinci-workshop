@@ -62,6 +62,7 @@ import {
   type OperationLogEntry
 } from "./operationLog";
 import { invoke, listen } from "./tauri";
+import { useRunNoticeSound } from "./features/status/useRunNoticeSound";
 import {
   DEFAULT_BATTLE_START_PANEL,
   type BattleStartPanel,
@@ -122,6 +123,7 @@ function App({
   const [emberQuery, setEmberQuery] = useState<string>();
   const [chapterClearRequest, setChapterClearRequest] = useState(0);
   const [storyPushDrafts, setStoryPushDrafts] = useState(() => new Map<string, MainStoryPushOptions>());
+  useRunNoticeSound();
   // The editor unmounts the chapter panel, so profile changes must be
   // observed here even if the new profile reuses the same project ids.
   useEffect(() => {
@@ -682,6 +684,8 @@ function App({
                   startStoryChapter: async (options) => invoke<ChapterClearWorkflow>("start_cn_story_chapter_workflow", {
                     projectId: await savedTeamId(),
                     chapterId: options.chapterId,
+                    queuedChapterIds: options.queuedChapterIds,
+                    pauseOnSpecialQuests: options.pauseOnSpecialQuests,
                     startFromQuestId: options.startFromQuestId ?? null,
                     questTeamOverrides: options.questTeamOverrides ?? null,
                     allowNaturalAp: options.allowNaturalAp === true,

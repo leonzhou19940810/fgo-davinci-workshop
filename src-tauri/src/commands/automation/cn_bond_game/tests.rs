@@ -619,6 +619,35 @@ fn a_gauge_behind_the_prompt_does_not_hold_up_a_bond_level_up() {
 }
 
 #[test]
+fn a_golden_apple_given_for_a_bond_level_does_not_stop_the_settlement() {
+    use super::{settlement_action, SettlementAction};
+    // Read from `battle_result_bond_level_up_cn.jpg`: another servant of the same
+    // battle reaches level 5 after the one that waits for a 梦火.
+    let page = [
+        label("牵绊等级提升", 0.679, 0.215),
+        label("与从者的牵绊加深了", 0.639, 0.478),
+        label("牵绊等级", 0.556, 0.577),
+        label("黄金果实1个", 0.612, 0.65),
+        label("从者币（伊阿宋）×5获得", 0.679, 0.726),
+        label("请点击游戏界面", 0.4996, 0.8958),
+    ];
+    let action = settlement_action(Screen::BattleResultBond, &page, true);
+    assert_eq!(action.unwrap().0, SettlementAction::Upgrade);
+    let frame = json!({"screen":"BattleResultBond", "rows": page});
+    let mut taps = Vec::new();
+    let step = run_settlement(vec![frame.clone(), frame], &mut taps, Duration::from_secs(35));
+    assert!(step.is_ok(), "{step:?}");
+    assert_eq!(taps, [Point::new(0.4996, 0.8958)]);
+    // An offer to eat one still stops it, in front of that page or alone.
+    for text in ["行动力回复", "消耗1个黄金果实", "使用黄金果实", "决定", "取消"] {
+        let mut offer = page.to_vec();
+        offer.push(label(text, 0.5, 0.4));
+        assert!(settlement_action(Screen::BattleResultBond, &offer, true).is_none(), "{text}");
+    }
+    assert!(settlement_action(Screen::BattleResultBond, &page[3..], true).is_none());
+}
+
+#[test]
 fn a_partly_read_result_page_is_not_taken_for_the_animation() {
     use std::cell::Cell;
     let frame = std::path::Path::new("frame.png");

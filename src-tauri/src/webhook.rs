@@ -197,12 +197,32 @@ fn check_webhook_status(status: reqwest::StatusCode) -> Result<(), String> {
     Ok(())
 }
 
+/// Tells the person at this computer: a system notification, a sound the page plays and
+/// the icon asking for attention. Each works where the others are switched off.
+pub(crate) fn notify_desktop(app: &crate::ProfileApp, title: &str, message: &str) {
+    let (title, message) = (sanitize_webhook_text(title), sanitize_webhook_text(message));
+    if let Err(error) = app.emit("run-notice", &title) {
+        eprintln!("[notice] 提示音未发出：{error}");
+    }
+    app.request_attention();
+    crate::platform::show_notification(app.global(), title, message);
+}
+
+/// A run stopped or finished. Goes to this computer and to the webhook, each if switched on.
 pub(crate) fn notify_async(
     app: &crate::ProfileApp,
     event: &'static str,
     title: &'static str,
     message: String,
 ) {
+    use crate::sync_util::MutexExt;
+    let desktop = app
+        .state::<std::sync::Mutex<crate::paths::AppUiSettings>>()
+        .lock_or_recover()
+        .notify_on_stop;
+    if desktop {
+        notify_desktop(app, title, &message);
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let url = match crate::scheduler::get_webhook_url(app).await {

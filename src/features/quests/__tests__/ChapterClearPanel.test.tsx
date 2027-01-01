@@ -503,6 +503,70 @@ it("switches to Main Interlude 0 AP story mode, previews whitelisted chapters, s
   expect(screen.getByRole("button", { name: "停止清理" })).toBeEnabled();
 });
 
+it.each(["light", "dark"] as const)("queues only auto-routable interludes in catalog order in %s mode", async appearance => {
+  const original = vi.mocked(invoke).getMockImplementation()!;
+  const chapters: MainInterludeCatalog["chapters"] = [
+    ...mainInterludes.chapters,
+    { ...mainInterludes.chapters[0], id: 9189, name: "迪拜", autoRouteMode: "singleMap" },
+    { ...mainInterludes.chapters[0], id: 9135, name: "通古斯卡", autoRouteMode: "singleMap" },
+  ];
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "list_cn_main_interludes") return { ...mainInterludes, chapters };
+    if (command === "get_cn_main_interlude_plan" && args?.chapterId !== 8354) {
+      const chapter = chapters.find(ch => ch.id === args?.chapterId)!;
+      return { ...christmasPlan, chapterId: chapter.id, chapterName: chapter.name, quests: [] };
+    }
+    return original(command, args);
+  });
+  const user = userEvent.setup();
+  const start = { ...starter(), apRecoveryItems: ["gold"] as BattleApRecoveryItem[] };
+  renderWithTheme(<ChapterClearPanel start={start} />, {
+    wrapper: ({ children }) => <Theme appearance={appearance}>{children}</Theme>,
+  });
+  await user.click(screen.getByRole("radio", { name: "主线物语" }));
+  await user.click(await screen.findByRole("button", { name: "多章勾选" }));
+  const chapter = (name: RegExp) => screen.getByRole("checkbox", { name });
+  expect(screen.queryByRole("checkbox", { name: /大奥/ })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "全部勾选" }));
+  for (const name of [/圣诞节2018/, /迪拜/, /通古斯卡/]) expect(chapter(name)).toBeChecked();
+  await user.click(screen.getByRole("button", { name: "取消全部" }));
+  expect(screen.queryByRole("button", { name: /连推/ })).toBeNull();
+  expect(screen.getByRole("button", { name: /全自动章节推进/ })).toBeEnabled();
+  for (const name of [/通古斯卡/, /迪拜/, /圣诞节2018/]) {
+    expect(chapter(name)).not.toBeChecked();
+    await user.click(chapter(name));
+  }
+  await user.click(await screen.findByRole("button", { name: "从此节开始" }));
+  await user.click(chapter(/特殊关先暂停选队/));
+  await user.click(screen.getByRole("button", { name: "收起多章勾选" }));
+  await user.click(screen.getByRole("button", { name: /连推 3 章/ }));
+  expect(start.startStoryChapter).toHaveBeenCalledExactlyOnceWith({
+    chapterId: 8354, queuedChapterIds: [9189, 9135], startFromQuestId: 94046908,
+    pauseOnSpecialQuests: true, allowNaturalAp: true, allowAppleRecovery: true,
+  });
+  expect(start.startStoryList).not.toHaveBeenCalled();
+});
+
+it("shows the saved interlude position after restart and through the last chapter", async () => {
+  state = {
+    ...initial, mode: "storyChapter", stage: "interrupted", chapterId: 9135, chapterName: "通古斯卡",
+    storyChapterCount: 3, queuedChapterIds: [9189], battleRuns: 9,
+  };
+  const user = userEvent.setup();
+  renderWithTheme(<ChapterClearPanel start={starter()} />);
+  expect(await screen.findByText("第 2/3 章 · 通古斯卡")).toBeVisible();
+  expect(screen.getByText("累计完成 9 场战斗")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "多章勾选" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "重新核对并继续" }));
+  expect(invoke).toHaveBeenCalledWith("resume_cn_chapter_clear_workflow", { workflowId: initial.id });
+  state = { ...state, chapterId: 9189, chapterName: "迪拜", queuedChapterIds: [], stage: "battling", battleRuns: 12 };
+  await act(async () => listeners.get("cn-chapter-clear-workflow")?.());
+  expect(await screen.findByText("第 3/3 章 · 迪拜")).toBeVisible();
+  expect(screen.getByText("累计完成 12 场战斗")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "停止清理" }));
+  expect(invoke).toHaveBeenCalledWith("stop_cn_chapter_clear_workflow", { workflowId: initial.id });
+});
+
 it("labels special story quests, lets players assign per-quest teams or pause before special quests, and supports switching teams on resume", async () => {
   const original = vi.mocked(invoke).getMockImplementation()!;
   vi.mocked(invoke).mockImplementation(async (command, args) => {

@@ -10,6 +10,7 @@ import { invokeWorkflowsMock } from "./devMock/workflows";
 
 devState.appColorTheme = "blue";
 let showWorkshopCompanion = true;
+let notifyOnStop = true;
 let homeOnboardingDismissed = false;
 let welcomeGuideDismissed = true;
 
@@ -61,6 +62,11 @@ async function invokeLegacyDevMock<T>(cmd: string, args: InvokeArgs = {}): Promi
       if (typeof args.value !== "boolean") throw new Error("无效的工坊伴侣设置");
       showWorkshopCompanion = args.value;
       return showWorkshopCompanion as T;
+    case "get_notify_on_stop":
+      return notifyOnStop as T;
+    case "set_notify_on_stop":
+      notifyOnStop = args.value === true;
+      return notifyOnStop as T;
     case "get_home_onboarding_dismissed":
       return homeOnboardingDismissed as T;
     case "get_welcome_guide_dismissed":

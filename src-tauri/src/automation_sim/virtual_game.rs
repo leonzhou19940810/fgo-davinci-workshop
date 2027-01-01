@@ -534,6 +534,9 @@ impl ObservationPort for VirtualCamera {
     fn slot_luma(&mut self, point: Point) -> Reading<f64> {
         let mut rig = self.0.lock_or_recover();
         let now = rig.frame();
+        if point == crate::runner::ATTACK_SCREEN_RETURN {
+            return Ok(if rig.game.dialog { 60. } else { 120. });
+        }
         Ok(rig.game.luma(rig.game.slot(point), now))
     }
     fn skill_sample(

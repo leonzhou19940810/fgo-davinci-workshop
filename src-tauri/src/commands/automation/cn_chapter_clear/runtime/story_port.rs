@@ -762,7 +762,11 @@ impl StoryChapterPort for DevicePort {
             cancel,
         )
         .await
-        .map(StoryChapterLocateOutcome::List)
+        .map(|place| match place {
+            StoryQuestPlace::List(view) => StoryChapterLocateOutcome::List(view),
+            StoryQuestPlace::NothingNext => StoryChapterLocateOutcome::NothingNext,
+            StoryQuestPlace::ChapterCleared(message) => StoryChapterLocateOutcome::ChapterCleared(message),
+        })
     }
     async fn scan_current_list(&mut self, scan: StoryListScan) -> Result<StoryQuestListView, String> {
         <Self as StoryPort>::scan_list(self, scan).await

@@ -3,7 +3,7 @@ use super::readings::{
     archive_for, archive_number, banner_match, fold_look_alikes, has_unread_archive, terminal_archive_entry, canonical, chapter_matches,
     evaluate_banner_clear_status, fallback_archive_for, is_bottom_left_map_hud,
     is_bottom_right_map_hud, is_lb7_map, is_main_interlude_archive, is_map_hud_zone,
-    lb7_layer_tab_point, lb7_preferred_layer, map_drag_scaled, map_geometry_trust,
+    under_interlude_label, lb7_layer_tab_point, lb7_preferred_layer, map_drag_scaled, map_geometry_trust,
     listing_spot_matches, map_spots_confirm_chapter, resolve_free_card_title, spot_label,
     spot_name_has_distinct_coords, spot_point_disambiguated, unique_label, world_header,
     BannerClearVerdict, ARCHIVE_MAIN_INTERLUDE,
@@ -132,8 +132,18 @@ pub(super) struct ChapterRoute {
     skip_cleared_banner: bool,
     recentered_banner: bool,
     saw_unread_archive: bool,
+    /// The archive whose banner was tapped last, until the terminal shows again.
+    opened_archive: Option<&'static str>,
+    /// Looks at the opened page that did not tell which page it is.
+    unclear_looks: usize,
+    archive_taps: usize,
 }
 
+/// A page slides in piece by piece: 关闭 can stand there before the title does.
+const UNCLEAR_LOOKS: usize = 5;
+const MAX_ARCHIVE_TAPS: usize = 3;
+
+#[derive(Debug)]
 pub(super) enum RouteAction {
     Arrived,
     Tap(Point),
@@ -270,6 +280,48 @@ impl ChapterRoute {
         }
     }
 
+    /// The archive this page belongs to. Its number stands at the very edge of the
+    /// screen and is the first thing to go unread, so 主线记录 alone counts as the
+    /// archive whose banner was just tapped. A number that was read always wins.
+    pub(super) fn archive_here(
+        &self,
+        header: &[OcrFragment],
+        buttons: &[OcrFragment],
+    ) -> Option<&'static str> {
+        archive_number(header).or_else(|| {
+            let opened = self.opened_archive.filter(|&a| a != ARCHIVE_MAIN_INTERLUDE)?;
+            unique_label(buttons, "关闭")?;
+            header
+                .iter()
+                .any(|r| r.ocr_confidence >= 0.9 && r.text.replace(' ', "").starts_with("主线记录"))
+                .then_some(opened)
+        })
+    }
+
+    /// Opens an archive, but not over and over when its page is never recognised.
+    fn open_archive(
+        &mut self,
+        number: &'static str,
+        point: Point,
+        page: String,
+    ) -> Result<RouteAction, NavError> {
+        if self.archive_taps >= MAX_ARCHIVE_TAPS {
+            return Err(NavError::Uncertain(format!(
+                "打开「{}」{MAX_ARCHIVE_TAPS} 次都没认出里面的页面。请先在游戏里手动打开目标章节的地图，再重新开始",
+                if number == ARCHIVE_MAIN_INTERLUDE {
+                    "主线物语".into()
+                } else {
+                    format!("主线记录 {number}")
+                }
+            )));
+        }
+        self.archive_taps += 1;
+        self.opened_archive = Some(number);
+        self.unclear_looks = 0;
+        self.previous_click = Some(page);
+        Ok(RouteAction::Tap(point))
+    }
+
     #[cfg(test)]
     pub(super) fn next(
         &mut self,
@@ -296,7 +348,7 @@ impl ChapterRoute {
                 .any(|(war, full)| chapter_matches(&view.header, war, full));
         let world =
             !view.terminal && !in_target_chapter && !in_other_chapter && world_header(&view.header);
-        let archive = archive_number(&view.header).or_else(|| {
+        let archive = self.archive_here(&view.header, &view.buttons).or_else(|| {
             is_main_interlude_archive(&view.header, &view.buttons, &view.banners, view.terminal)
                 .then_some(ARCHIVE_MAIN_INTERLUDE)
         });
@@ -353,6 +405,19 @@ impl ChapterRoute {
             }
             return Ok(RouteAction::Wait);
         }
+        // Going back at the first unclear look would close the archive just opened,
+        // find it on the terminal and open it again without end. What was tapped stays
+        // known meanwhile, or the archive showing once more would be tapped again.
+        let unclear = view.menu
+            && !view.terminal
+            && !in_target_chapter
+            && !in_other_chapter
+            && !world
+            && archive.is_none();
+        if unclear && self.opened_archive.is_some() && self.unclear_looks < UNCLEAR_LOOKS {
+            self.unclear_looks += 1;
+            return Ok(RouteAction::Wait);
+        }
         self.previous_click = None;
         self.unchanged = 0;
         if !view.menu {
@@ -403,6 +468,10 @@ impl ChapterRoute {
         let fallback_archive = fallback_archive_for(&map.war, &map.long_name);
 
         if view.terminal || world || archive.is_some() {
+            if view.terminal {
+                self.opened_archive = None;
+            }
+            self.unclear_looks = 0;
             self.back_steps = 0;
             self.unsettled_ui_frames = 0;
             self.saw_known_page = true;
@@ -421,9 +490,28 @@ impl ChapterRoute {
                     })
             });
             if let Some(hit) = hit {
-                if self.skip_cleared_banner && view.terminal {
+                let interlude = archive == Some(ARCHIVE_MAIN_INTERLUDE);
+                let judged = if view.terminal {
+                    Some(hit.clone())
+                } else if interlude {
+                    under_interlude_label(&hit, &view.banners)
+                } else {
+                    None
+                };
+                // The list opens a little scrolled, which hides the label of its first
+                // banner. Unjudged, a finished one would be tapped, and that does nothing.
+                if interlude
+                    && self.skip_cleared_banner
+                    && judged.is_none()
+                    && hit.top_body_y.is_some_and(|y| y < 0.30)
+                    && !self.recentered_banner
+                {
+                    self.recentered_banner = true;
+                    return Ok(RouteAction::Scroll { upward: true });
+                }
+                if let Some(judged) = judged.filter(|_| self.skip_cleared_banner) {
                     match evaluate_banner_clear_status(
-                        &hit,
+                        &judged,
                         &view.banners,
                         view.terminal_badges.as_deref(),
                     ) {
@@ -437,7 +525,7 @@ impl ChapterRoute {
                                 map.war.clone()
                             };
                             return Err(NavError::ChapterAlreadyCleared(format!(
-                                "终端核对「{label}」已「完成」且无未通角标，整章自由关已清完，自动跳过"
+                                "终端核对「{label}」已「完成」且无未通角标，整章已清完，自动跳过"
                             )));
                         }
                         BannerClearVerdict::NeedsRecenter { upward } if !self.recentered_banner => {
@@ -476,8 +564,7 @@ impl ChapterRoute {
                 if let Some(arch) = wanted_archive {
                     if !self.tried_archives.contains(&arch) {
                         if let Some(point) = terminal_archive_entry(&view.banners, arch) {
-                            self.previous_click = Some(page);
-                            return Ok(RouteAction::Tap(point));
+                            return self.open_archive(arch, point, page);
                         }
                     }
                 }
@@ -553,8 +640,7 @@ impl ChapterRoute {
                                 self.saw_readable_down_end = false;
                                 self.saw_readable_up_end = false;
                                 if let Some(point) = terminal_archive_entry(&view.banners, fallback) {
-                                    self.previous_click = Some(page);
-                                    return Ok(RouteAction::Tap(point));
+                                    return self.open_archive(fallback, point, page);
                                 }
                                 self.search_states.push(state);
                                 self.scrolls += 1;

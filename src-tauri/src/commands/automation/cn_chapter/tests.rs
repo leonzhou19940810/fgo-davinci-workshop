@@ -6507,6 +6507,120 @@ fn a_chapter_behind_an_unread_archive_is_never_called_closed() {
     assert!(matches!(end(fresh), Some(NavError::ChapterNotFound(_))));
 }
 
+/// 新宿 from the terminal, as reported for v0.43.1: 1.5 opened and closed without end.
+fn shinjuku() -> ChapterMap {
+    ChapterMap {
+        war: "亚种特异点Ⅰ".into(),
+        long_name: "亚种特异点Ⅰ\n恶性隔绝魔境 新宿".into(),
+        ..target_map()
+    }
+}
+
+fn archive_terminal() -> MenuObservation {
+    MenuObservation { banners: terminal_archives(None), ..observation("终端", "通知", &[], true) }
+}
+
+fn opened_archive(header: &[(&str, f64)], banners: &[&str]) -> MenuObservation {
+    MenuObservation {
+        header: header
+            .iter()
+            .map(|&(text, ocr_confidence)| OcrFragment { ocr_confidence, ..fragment(text) })
+            .collect(),
+        ..observation("", "关闭", banners, false)
+    }
+}
+
+#[test]
+fn an_archive_stays_open_while_its_title_is_still_coming() {
+    let map = shinjuku();
+    let mut route = ChapterRoute::default();
+    assert!(matches!(route.next(&archive_terminal(), &map, &[]), Ok(RouteAction::Tap(_))));
+    for header in [&[][..], &[("Main", 0.99)][..], &[("主线记", 0.6)][..]] {
+        let view = opened_archive(header, &[]);
+        assert!(matches!(route.next(&view, &map, &[]), Ok(RouteAction::Wait)));
+    }
+    let view = opened_archive(&[("主线记录 1.5", 0.95)], &["恶性隔绝魔境 新宿"]);
+    assert!(matches!(route.next(&view, &map, &[]), Ok(RouteAction::Tap(_))));
+}
+
+#[test]
+fn an_archive_without_a_readable_number_is_the_one_just_opened() {
+    let map = shinjuku();
+    let number_lost = opened_archive(&[("主线记录", 1.0), ("1.", 0.7)], &["恶性隔绝魔境 新宿"]);
+    let mut route = ChapterRoute::default();
+    // Without a tap before, nothing tells which archive it is.
+    assert_eq!(route.archive_here(&number_lost.header, &number_lost.buttons), None);
+    assert!(matches!(route.next(&archive_terminal(), &map, &[]), Ok(RouteAction::Tap(_))));
+    assert_eq!(route.archive_here(&number_lost.header, &number_lost.buttons), Some("1.5"));
+    // A number that is read counts more than the tap.
+    let other = [fragment("主线记录 2")];
+    assert_eq!(route.archive_here(&other, &number_lost.buttons), Some("2"));
+    let RouteAction::Tap(tap) = route.next(&number_lost, &map, &[]).unwrap() else {
+        panic!("the chapter is on this page");
+    };
+    let chapter = banner_match(&number_lost.banners, &map.war, &map.long_name).unwrap().tap;
+    assert_eq!((tap.x, tap.y), (chapter.x, chapter.y));
+}
+
+#[test]
+fn a_chapter_is_not_tapped_again_while_its_archive_fades() {
+    let map = shinjuku();
+    let mut route = ChapterRoute::default();
+    assert!(matches!(route.next(&archive_terminal(), &map, &[]), Ok(RouteAction::Tap(_))));
+    let archive = opened_archive(&[("主线记录 1.5", 0.95)], &["恶性隔绝魔境 新宿"]);
+    assert!(matches!(route.next(&archive, &map, &[]), Ok(RouteAction::Tap(_))));
+    let fading = opened_archive(&[("Main", 0.99)], &[]);
+    for view in [&fading, &archive, &fading, &archive] {
+        assert!(matches!(route.next(view, &map, &[]), Ok(RouteAction::Wait)));
+    }
+}
+
+#[test]
+fn the_fallback_archive_is_also_known_without_its_number() {
+    let map = ChapterMap {
+        war: "Lostbelt No.1".into(),
+        long_name: "Lostbelt No.1\n永久冻土帝国 阿纳斯塔西娅".into(),
+        ..target_map()
+    };
+    let mut terminal = archive_terminal();
+    terminal.banners.retain(|r| !r.text.contains("主线记录"));
+    terminal.banners.push(OcrFragment {
+        region: NormRect { x: 0.646, y: 0.523, w: 0.21, h: 0.05 },
+        ..fragment("主线记录 2")
+    });
+    let mut route = ChapterRoute::default();
+    let tapped = (0..12).any(|_| matches!(route.next(&terminal, &map, &[]), Ok(RouteAction::Tap(_))));
+    assert!(tapped);
+    let opened = opened_archive(&[("主线记录", 1.0)], &["永久冻土帝国 阿纳斯塔西娅"]);
+    assert_eq!(route.archive_here(&opened.header, &opened.buttons), Some("2"));
+    assert!(matches!(route.next(&opened, &map, &[]), Ok(RouteAction::Tap(_))));
+}
+
+#[test]
+fn an_archive_that_is_never_recognised_ends_with_a_clear_message() {
+    let map = shinjuku();
+    for header in [&[][..], &[("主线记录 1", 0.99)][..]] {
+        let mut route = ChapterRoute::default();
+        let (mut terminal, mut opened, mut error) = (true, 0, None);
+        for _ in 0..96 {
+            let view = if terminal { archive_terminal() } else { opened_archive(header, &["A"]) };
+            match route.next(&view, &map, &[]) {
+                Ok(RouteAction::Tap(_)) => {
+                    opened += usize::from(terminal);
+                    terminal = !terminal;
+                }
+                Ok(_) => {}
+                Err(message) => {
+                    error = Some(message);
+                    break;
+                }
+            }
+        }
+        assert_eq!(opened, 3);
+        assert!(error.unwrap().contains("主线记录 1.5"));
+    }
+}
+
 /// Read from the game on 2026-12-31 with 卡尼 of 第五特异点 open.
 #[test]
 fn a_neighbour_shining_through_does_not_hide_which_place_is_open() {
@@ -6691,4 +6805,142 @@ fn look_alike_characters_find_the_quest_and_never_mix_up_two() {
         assert_eq!(*other, title, "two quests of {spot} in chapter {chapter:?}");
     }
     assert!(seen > 10_000, "{seen}");
+}
+
+#[test]
+fn a_title_that_two_chapters_share_does_not_prove_which_list_is_open() {
+    use super::story_map::titles_of_this_chapter_only;
+    let maps = bundled_chapter_maps();
+    for (name, quest, shared) in [("迪拜", 94141200, vec!["序幕"]), ("通古斯卡", 94071014, vec![])] {
+        let map = maps
+            .iter()
+            .find(|m| m.spots.iter().any(|s| s.quests.iter().any(|q| q.id == quest)))
+            .unwrap();
+        assert!(map.long_name.contains(name));
+        let titles: Vec<String> = map
+            .spots
+            .iter()
+            .flat_map(|s| s.quests.iter())
+            .filter(|q| q.kind == "main")
+            .map(|q| q.name.clone())
+            .collect();
+        let own = titles_of_this_chapter_only(&maps, map, &titles);
+        let missing: Vec<&str> =
+            titles.iter().filter(|t| !own.contains(t)).map(String::as_str).collect();
+        assert_eq!(missing, shared, "{name}");
+    }
+}
+
+/// The 主线物语 archive of 2027-01-01: text, height of its middle and confidence.
+fn archive_page(rows: &[(&str, f64, f64)], badges: &[f64]) -> MenuObservation {
+    let banners = rows
+        .iter()
+        .map(|&(text, y, confidence)| OcrFragment {
+            text: text.into(),
+            region: crate::screen::NormRect {
+                x: if text.chars().all(|c| c.is_ascii_digit()) { 0.93 } else { 0.62 },
+                y: y - 0.02,
+                w: 0.03,
+                h: 0.04,
+            },
+            ocr_confidence: confidence,
+        })
+        .collect();
+    let badges = badges
+        .iter()
+        .map(|&y| TerminalBannerBadge { x: 0.942, y, w: 0.031, h: 0.054, circularity: 0.88, suspect: false })
+        .collect();
+    MenuObservation {
+        header: vec![],
+        buttons: vec![fragment("关闭")],
+        banners,
+        menu: true,
+        menu_score: 1.,
+        terminal: false,
+        map_spots_confirmed: false,
+        terminal_badges: Some(badges),
+    }
+}
+
+#[test]
+fn a_finished_main_interlude_is_recognised_in_the_archive_by_what_its_banner_says() {
+    let top = [
+        ("主线物语", 0.19, 0.999), ("名流", 0.262, 0.826), ("复日体验！", 0.312, 0.978),
+        ("-完成-", 0.358, 0.976), ("主线物语", 0.437, 1.0), ("15", 0.47, 1.0),
+        ("死想显现界域", 0.534, 0.999), ("Traum", 0.534, 1.0), ("-完成-", 0.619, 0.972),
+        ("主线物语", 0.712, 1.0), ("通古斯卡", 0.789, 1.0), ("圣域", 0.848, 0.999),
+    ];
+    let middle = [
+        ("-完成-", 0.175, 0.966), ("主线物语", 0.269, 1.0), ("通古斯卡", 0.346, 1.0),
+        ("-完成-", 0.437, 0.97), ("主线物语", 0.519, 1.0), ("13", 0.549, 1.0),
+        ("平安京", 0.613, 1.0), ("地狱界曼茶罗", 0.612, 0.935), ("-完成-", 0.696, 0.957),
+        ("主线物语", 0.79, 1.0), ("幻想", 0.856, 0.964),
+    ];
+    let bottom = [
+        ("主线物语", 0.362, 0.999), ("2", 0.382, 1.0), ("深海电脑乐土", 0.421, 0.923),
+        ("SE.RA.PH", 0.471, 0.974), ("主线物语", 0.624, 0.998), ("冥界", 0.662, 0.998),
+        ("圣诞快乐", 0.733, 1.0), ("一完成-", 0.791, 0.86),
+    ];
+    let maps = bundled_chapter_maps();
+    for (quest, rows, badges, finished) in [
+        (94141201, &top[..], vec![0.47], true),
+        (94071002, &middle[..], vec![0.548], true),
+        (94046901, &bottom[..], vec![0.3815], true),
+        // The ribbon stands there too, but free quests are still waiting.
+        (93001001, &middle[..], vec![0.548], false),
+        // Every story is done once a number is missing, never before.
+        (94071002, &middle[..], vec![0.30, 0.548], false),
+    ] {
+        let named = if quest == 93001001 {
+            maps.iter().find(|m| m.long_name.contains("平安京"))
+        } else {
+            maps.iter().find(|m| m.spots.iter().any(|s| s.quests.iter().any(|q| q.id == quest)))
+        };
+        let map = named.unwrap();
+        let page = archive_page(rows, &badges);
+        let mut route = ChapterRoute::with_skip_cleared_banner(true);
+        let action = route.next_typed(&page, map, &[]);
+        if finished {
+            assert!(matches!(&action, Err(NavError::ChapterAlreadyCleared(_))), "{} {action:?}", map.war);
+        } else {
+            assert!(matches!(&action, Ok(RouteAction::Tap(_))), "{} {action:?}", map.war);
+        }
+        // Story pushing has not asked, so it opens the chapter as before.
+        let mut route = ChapterRoute::with_skip_cleared_banner(false);
+        assert!(matches!(route.next_typed(&page, map, &[]), Ok(RouteAction::Tap(_))), "{}", map.war);
+    }
+}
+
+/// Recorded on 2027-01-01 at 23:16: the list opens a little scrolled, and the label of
+/// its first banner is above the page. A tap on a finished banner does nothing.
+#[test]
+fn a_first_banner_whose_label_is_hidden_is_scrolled_back_before_it_is_judged() {
+    let hidden = [
+        ("名流", 0.19, 0.94), ("夏日体验！", 0.238, 0.92), ("-完成-", 0.285, 0.94),
+        ("主线物语", 0.363, 1.0), ("15", 0.397, 1.0), ("死想显现界域", 0.46, 1.0),
+        ("Traum", 0.461, 1.0), ("-完成-", 0.546, 0.95), ("主线物语", 0.638, 0.93),
+        ("通古斯卡", 0.716, 1.0), ("圣域", 0.771, 1.0), ("-完成-", 0.806, 0.93),
+    ];
+    let shown = [
+        ("主线物语", 0.19, 0.999), ("名流", 0.262, 0.826), ("复日体验！", 0.312, 0.978),
+        ("-完成-", 0.358, 0.976), ("主线物语", 0.437, 1.0), ("15", 0.47, 1.0),
+        ("死想显现界域", 0.534, 0.999), ("Traum", 0.534, 1.0), ("-完成-", 0.619, 0.972),
+    ];
+    let maps = bundled_chapter_maps();
+    let dubai = maps
+        .iter()
+        .find(|m| m.spots.iter().any(|s| s.quests.iter().any(|q| q.id == 94141201)))
+        .unwrap();
+    let hidden = archive_page(&hidden, &[0.397]);
+    let mut route = ChapterRoute::with_skip_cleared_banner(true);
+    let action = route.next_typed(&hidden, dubai, &[]);
+    assert!(matches!(action, Ok(RouteAction::Scroll { upward: true })), "{action:?}");
+    let action = route.next_typed(&archive_page(&shown, &[0.47]), dubai, &[]);
+    assert!(matches!(action, Err(NavError::ChapterAlreadyCleared(_))), "{action:?}");
+    // Only once, and never for a caller that does not ask whether it is finished.
+    let mut route = ChapterRoute::with_skip_cleared_banner(true);
+    route.next_typed(&hidden, dubai, &[]).unwrap();
+    assert!(matches!(route.next_typed(&hidden, dubai, &[]), Ok(RouteAction::Tap(_))));
+    let mut route = ChapterRoute::with_skip_cleared_banner(false);
+    assert!(matches!(route.next_typed(&hidden, dubai, &[]), Ok(RouteAction::Tap(_))));
 }

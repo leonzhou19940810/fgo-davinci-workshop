@@ -71,7 +71,7 @@ pub fn run() {
     #[cfg(dev)]
     let mut telemetry = telemetry::init();
 
-    tauri::Builder::default()
+    platform::with_notifications(tauri::Builder::default())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -395,6 +395,8 @@ pub fn run() {
             commands::projects::set_app_theme,
             commands::settings::get_show_workshop_companion,
             commands::settings::set_show_workshop_companion,
+            commands::settings::get_notify_on_stop,
+            commands::settings::set_notify_on_stop,
             commands::settings::get_home_onboarding_dismissed,
             commands::settings::set_home_onboarding_dismissed,
             commands::settings::get_welcome_guide_dismissed,

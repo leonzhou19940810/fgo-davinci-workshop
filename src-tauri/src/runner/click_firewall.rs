@@ -46,7 +46,15 @@ pub(super) struct ClickFirewall {
     allow_story_apple_recovery: bool,
     recovery_items: Vec<ApRecoveryItem>,
     cn: bool,
+    /// Brightness of 返回 when the card page was last read in full, and how many
+    /// more cards that reading may cover.
+    card_page: Option<(f64, u8)>,
 }
+
+/// A page-wide dialog darkens 返回 to about half. The button itself never changes.
+const CARD_PAGE_CHANGED: f64 = 0.15;
+/// Three cards make a turn, and the first one is always read in full.
+const CARDS_PER_READING: u8 = 2;
 
 pub(super) const BARE_DEFEAT: &str = "检测到战败画面，已暂停点击";
 pub(super) const REVIVE_VETO: &str = "检测到续关或资源消耗确认，已阻止误触";
@@ -147,15 +155,44 @@ impl ClickFirewall {
                 config.ap_recovery_items.clone()
             },
             cn: server == Server::Cn,
+            card_page: None,
         }
+    }
+
+    fn card_page_luma(&self, port: &mut dyn io::ObservationPort) -> Option<f64> {
+        if self.last_screen != Some(Screen::Attack) || !matches!(port.screen(), Ok(Screen::Attack)) {
+            return None;
+        }
+        port.slot_luma(ATTACK_SCREEN_RETURN).ok().filter(|luma| *luma > 0.)
+    }
+
+    /// Reading the whole dialog area before every card costs half a second and more.
+    /// The page that was read for the first card answers for the next two, as long as
+    /// it is still there and nothing lies over it. Spending never takes this way.
+    fn same_card_page(&mut self, port: &mut dyn io::ObservationPort) -> bool {
+        let Some((before, left)) = self.card_page.take() else {
+            return false;
+        };
+        if left == 0 || self.ap_rechecks != 0 {
+            return false;
+        }
+        let same = self
+            .card_page_luma(port)
+            .is_some_and(|luma| (luma - before).abs() <= before * CARD_PAGE_CHANGED);
+        if same {
+            self.card_page = Some((before, left - 1));
+        }
+        same
     }
 
     pub(super) fn observe(&mut self, screen: Screen) {
         self.last_screen = Some(screen);
+        self.card_page = None;
     }
 
     pub(super) fn clear_observation(&mut self) {
         self.last_screen = None;
+        self.card_page = None;
     }
 
     pub(super) fn timing(&self) -> TouchTiming {
@@ -487,13 +524,22 @@ impl ClickFirewall {
                 return Ok(Some(spend));
             }
         }
-        let spend = self.check(port, intent, &gesture, None).map_err(|error| {
-            if error == UNREADABLE_QUOTE {
-                ConfirmFailure::QuoteUnreadable(error)
-            } else {
-                error.into()
+        let card_tap = self.cn && intent == Intent::Ordinary && matches!(gesture, Gesture::Tap(_));
+        let spend = if card_tap && self.same_card_page(port) {
+            None
+        } else {
+            let spend = self.check(port, intent, &gesture, None).map_err(|error| {
+                if error == UNREADABLE_QUOTE {
+                    ConfirmFailure::QuoteUnreadable(error)
+                } else {
+                    error.into()
+                }
+            })?;
+            if card_tap {
+                self.card_page = self.card_page_luma(port).map(|luma| (luma, CARDS_PER_READING));
             }
-        })?;
+            spend
+        };
         // The cached screen authorizes the intent, not the live destination.
         // The list may have closed during the previous page's settle or OCR.
         if intent == Intent::Recovery(None) && !matches!(port.screen(), Ok(Screen::APRecovery)) {

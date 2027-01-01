@@ -143,6 +143,8 @@ export function ChapterClearPanel({
 
   const [storyCatalog, setStoryCatalog] = useState<MainInterludeCatalog | null>(null);
   const [storyChapterId, setStoryChapterId] = useState<number>(0);
+  const [storyQueueIds, setStoryQueueIds] = useState<number[]>([]);
+  const [storyPickerOpen, setStoryPickerOpen] = useState(false);
   const [storyPlan, setStoryPlan] = useState<MainInterludePlan | null>(null);
   const [startFromQuestId, setStartFromQuestId] = useState<number | null>(null);
   const [questTeamOverrides, setQuestTeamOverrides] = useState<Record<number, string>>({});
@@ -170,7 +172,11 @@ export function ChapterClearPanel({
     const nextTab = modeToTab(workflowMode(value));
     setTab(nextTab);
     if (nextTab === "free") setChapterId(value.chapterId);
-    if (nextTab === "story") setStoryChapterId(value.chapterId);
+    if (nextTab === "story") {
+      setStoryChapterId(value.chapterId);
+      setStoryQueueIds([]);
+      setStoryPickerOpen(false);
+    }
     // The locked view reads its chapter directly from the workflow. A
     // profile-wide workflow must never seed or edit a team's story draft.
   }, []);
@@ -198,6 +204,7 @@ export function ChapterClearPanel({
       workflowRequest.current++;
       setWorkflow(null); setWorkflowLoaded(false); setActionError("");
       setQuestTeamOverrides({}); setResumeTeamOverride(""); setPush(undefined); setPushDefaults({});
+      setStoryQueueIds([]); setStoryPickerOpen(false);
       setReloadCatalog(n => n + 1);
       void refreshWorkflow();
     });
@@ -342,6 +349,15 @@ export function ChapterClearPanel({
     : tab === "story" ? storyStageLabels : freeStageLabels;
   const rowStatusLabels = tab === "free" ? questLabels : storyQuestLabels;
   const selectedMainInterlude = storyCatalog?.chapters.find(chapter => chapter.id === storyChapterId) ?? null;
+  const autoStories = storyCatalog?.chapters.filter(chapter =>
+    chapter.autoRouteMode === "gateList" || chapter.autoRouteMode === "singleMap") ?? [];
+  const multiStory = storyQueueIds.length > 1;
+  const selectStories = (ids: number[]) => {
+    const ordered = autoStories.map(chapter => chapter.id).filter(id => ids.includes(id));
+    setStoryQueueIds(ordered);
+    if (ordered.length) setStoryChapterId(ordered[0]);
+    setActionError("");
+  };
   const autoRouteMode = storyPlan?.autoRouteMode ?? selectedMainInterlude?.autoRouteMode ?? "listOnly";
   const canAutoRoute = storyChapterId > 0 && (autoRouteMode === "gateList" || autoRouteMode === "singleMap");
   const effectiveStartQuestId = startFromQuestId ?? storyPlan?.quests[0]?.questId ?? null;
@@ -591,7 +607,7 @@ export function ChapterClearPanel({
           <Select.Root
             value={String(storyChapterId)}
             disabled={storyCatalogBusy || busy || locked}
-            onValueChange={value => { setStoryChapterId(Number(value)); setActionError(""); }}
+            onValueChange={value => { setStoryQueueIds([]); setStoryChapterId(Number(value)); setActionError(""); }}
           >
             <Select.Trigger aria-label="主线物语参考章节" placeholder="选择主线物语" style={{ maxWidth: "100%" }} />
             <Select.Content>
@@ -608,7 +624,13 @@ export function ChapterClearPanel({
               {canAutoRoute ? "支持全自动寻路" : "仅推当前列表"}
             </Badge>
           )}
-          {!locked && canAutoRoute && specialQuestIds.length > 0 && (
+          {!locked && start?.startStoryChapter && autoStories.length > 0 && (
+            <Button type="button" size="1" variant="ghost" color="gray" disabled={busy}
+              aria-expanded={storyPickerOpen} onClick={() => setStoryPickerOpen(open => !open)}>
+              {storyPickerOpen ? "收起多章勾选" : "多章勾选"}
+            </Button>
+          )}
+          {!locked && !multiStory && canAutoRoute && specialQuestIds.length > 0 && (
             <Button
               size="1"
               variant={allSpecialPaused ? "solid" : "soft"}
@@ -633,7 +655,7 @@ export function ChapterClearPanel({
               {allSpecialPaused ? "取消全部特殊关暂停" : `全部特殊关暂停选队（${specialQuestIds.length}）`}
             </Button>
           )}
-          {!locked && start?.startStoryList && (
+          {!locked && (multiStory || start?.startStoryList) && (
             <Text as="label" size="1" color="gray" style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
               <Checkbox
                 size="1"
@@ -641,10 +663,36 @@ export function ChapterClearPanel({
                 disabled={busy}
                 onCheckedChange={checked => setPauseOnSpecialQuests(checked === true)}
               />
-              当前列表遇特殊/高难关先暂停选队
+              {multiStory ? "特殊关先暂停选队" : "当前列表遇特殊/高难关先暂停选队"}
             </Text>
           )}
         </Flex>
+        {!locked && storyPickerOpen && autoStories.length > 0 && (
+          <Box p="3" style={{ border: "1px solid var(--gray-a5)", borderRadius: "var(--radius-3)", background: "var(--gray-a2)" }}>
+            <Flex gap="2" align="center" wrap="wrap">
+              <Button type="button" size="1" color="purple" variant="soft" disabled={busy}
+                onClick={() => selectStories(storyQueueIds.length === autoStories.length ? [] : autoStories.map(ch => ch.id))}>
+                {storyQueueIds.length === autoStories.length ? "取消全部" : "全部勾选"}
+              </Button>
+              {autoStories.map(ch => {
+                const checked = storyQueueIds.includes(ch.id);
+                return (
+                  <Text key={ch.id} as="label" size="1" style={{
+                    display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer",
+                    padding: "4px 8px", borderRadius: "var(--radius-2)",
+                    border: `1px solid ${checked ? "var(--purple-8)" : "var(--gray-a5)"}`,
+                    background: checked ? "var(--purple-a3)" : "var(--color-surface)",
+                  }}>
+                    <Checkbox size="1" checked={checked} disabled={busy}
+                      onCheckedChange={next => selectStories(next === true
+                        ? [...storyQueueIds, ch.id] : storyQueueIds.filter(id => id !== ch.id))} />
+                    <span>{ch.name} · {ch.questCount} 关</span>
+                  </Text>
+                );
+              })}
+            </Flex>
+          </Box>
+        )}
         <Text size="1" color="gray">
           {canAutoRoute
             ? "支持自动切图与跨地点寻路；若已推到中途，可在下方列表点「从此节开始」指定起点。每阶段进入前核对体力，遇到特殊限制编队（如固定助战/自动编成/仅限先发）自动切通用宝具优先打法；遇到 AP 未知、普通关编队不符或战败续关自动暂停，不用茶壶、风暴罐和令咒。"
@@ -685,6 +733,11 @@ export function ChapterClearPanel({
           : <Badge color={resumable ? "amber" : "gray"}>{stageLabels[selectedWorkflow.stage]}</Badge>}
         {selectedWorkflowMode === "storyChapter" || (selectedWorkflowMode === "storyPush" && selectedWorkflow.chapterId > 0) ? (
           <>
+            {selectedWorkflowMode === "storyChapter" && selectedWorkflow.storyChapterCount != null && (
+              <Badge size="1" color="purple" variant="soft">
+                第 {selectedWorkflow.storyChapterCount - (selectedWorkflow.queuedChapterIds?.length ?? 0)}/{selectedWorkflow.storyChapterCount} 章 · {selectedWorkflow.chapterName}
+              </Badge>
+            )}
             <Text size="2">已完成 {selectedWorkflow.completedQuests} 节 · 已跳过 {selectedWorkflow.skippedQuests} 节 · 共 {selectedWorkflow.totalQuests} 节</Text>
             <Text size="1" color="gray">累计完成 {selectedWorkflow.battleRuns} 场战斗</Text>
           </>
@@ -744,13 +797,14 @@ export function ChapterClearPanel({
             const hasOverrides = Object.keys(questTeamOverrides).length > 0;
             void act(() => start.startStoryChapter!({
               chapterId: storyChapterId,
+              ...(multiStory ? { queuedChapterIds: storyQueueIds.slice(1), pauseOnSpecialQuests } : {}),
               startFromQuestId,
               ...freeAp,
               ...(hasOverrides ? { questTeamOverrides } : {}),
             }));
           }}
         >
-          用「{start.teamName}」全自动章节推进（自动寻路）
+          用「{start.teamName}」{multiStory ? `连推 ${storyQueueIds.length} 章` : "全自动章节推进（自动寻路）"}
         </Button>
       )}
 
@@ -1077,6 +1131,7 @@ export function ChapterClearPanel({
               <Flex align="center" gap="2" wrap="wrap" justify="end">
                 {canAutoRoute && special && (
                   <StoryTeamOverride quest={quest} teams={savedNormalTeams} busy={busy}
+                    defaultLabel={multiStory && pauseOnSpecialQuests ? "默认暂停" : "默认队伍"}
                     overrides={questTeamOverrides} onChange={setQuestTeamOverrides} />
                 )}
                 {canAutoRoute ? (

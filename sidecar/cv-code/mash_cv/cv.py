@@ -1680,6 +1680,13 @@ def _dispatch_command_inner(action: Optional[str], cmd: dict) -> dict:
             ).find_cn_terminal_banner_badges(img),
             {"badges": []},
         ),
+        "read_support_class_tab": lambda c: _with_frame(
+            c,
+            lambda img: __import__(
+                "mash_cv.support_class_tab", fromlist=["read_support_class_tab"]
+            ).read_support_class_tab(img),
+            {"tab": None, "scores": []},
+        ),
         "ocr_region": _handle_ocr_region,
         "read_bond_level_up": lambda c: _with_frame(
             c,

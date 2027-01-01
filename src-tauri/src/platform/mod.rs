@@ -7,6 +7,7 @@ pub(crate) mod ldplayer;
 #[cfg(desktop)]
 mod menu;
 mod mumu;
+mod notification;
 #[cfg(any(windows, test))]
 mod publisher;
 mod process;
@@ -32,6 +33,7 @@ pub(crate) use mumu::{
     resolve_mumu_display, running_mumu_endpoints, supports_emulator_selection,
     validate_mumu_installation, MuMuLookupState,
 };
+pub(crate) use notification::{show_notification, with_notifications};
 pub(crate) use process::{external_command, output_with_timeout};
 #[cfg(test)]
 pub(crate) use updater::updater_endpoints_enabled_from_json;

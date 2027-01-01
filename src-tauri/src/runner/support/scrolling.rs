@@ -216,10 +216,6 @@ impl SupportGrandPageProbe {
         self
     }
 
-    pub(crate) fn mixed_scroll_limit(&self, count: u32, max: u32) -> bool {
-        self.mixed_sort && count >= max
-    }
-
     pub(crate) fn exhausted(&self) -> bool {
         // Only a Grand-first list has a reliable ordinary-row boundary.
         !self.mixed_sort
@@ -277,7 +273,14 @@ pub(crate) enum SupportScrollEndDecision {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SupportScrollEndProgress {
     absent_at_scroll: Option<u32>,
+    /// Where the slider came to rest, and the last scroll that left it there.
+    rest: Option<(u32, f64)>,
+    unmoved_scrolls: u32,
 }
+
+/// Three pixels at 1080p. Two scrolls move the slider of a 200-row list further.
+const SUPPORT_SLIDER_STILL: f64 = 0.003;
+const SUPPORT_SLIDER_STILL_SCROLLS: u32 = 2;
 
 impl SupportScrollEndProgress {
     pub(crate) fn observe(
@@ -289,15 +292,24 @@ impl SupportScrollEndProgress {
     ) -> SupportScrollEndDecision {
         if thumb_start.found || thumb_end.found {
             self.absent_at_scroll = None;
-            // A partial or geometrically inconsistent match is uncertain,
+            // One partial or geometrically inconsistent match is uncertain,
             // never evidence of an exhausted or non-scrollable list.
             if !(thumb_start.found
                 && thumb_end.found
                 && (thumb_start.x - thumb_end.x).abs() <= 0.015
                 && thumb_start.y < thumb_end.y)
             {
-                return SupportScrollEndDecision::Unconfirmed;
+                // A long list has a slider too short for the template of its lower
+                // end. One that stays put, scroll after scroll, has arrived.
+                let tip = if thumb_start.found { thumb_start } else { thumb_end };
+                return if self.stays(tip.y, scroll_count) {
+                    SupportScrollEndDecision::AtEnd
+                } else {
+                    SupportScrollEndDecision::Unconfirmed
+                };
             }
+            self.rest = None;
+            self.unmoved_scrolls = 0;
             return if bottom_marker_found && thumb_end.y >= 0.90 {
                 SupportScrollEndDecision::AtEnd
             } else {
@@ -317,6 +329,23 @@ impl SupportScrollEndProgress {
             self.absent_at_scroll = Some(scroll_count);
             SupportScrollEndDecision::Unconfirmed
         }
+    }
+
+    /// Measured from where it first came to rest, so a slow slider still counts as moving.
+    fn stays(&mut self, y: f64, scroll_count: u32) -> bool {
+        match self.rest {
+            Some((seen, at)) if (y - at).abs() <= SUPPORT_SLIDER_STILL => {
+                if scroll_count > seen {
+                    self.unmoved_scrolls += 1;
+                    self.rest = Some((scroll_count, at));
+                }
+            }
+            _ => {
+                self.unmoved_scrolls = 0;
+                self.rest = Some((scroll_count, y));
+            }
+        }
+        self.unmoved_scrolls >= SUPPORT_SLIDER_STILL_SCROLLS
     }
 }
 

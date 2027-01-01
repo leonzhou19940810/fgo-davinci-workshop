@@ -102,8 +102,6 @@ fn mixed_grand_raid_or_explicit_tab_scans_past_ordinary_rows_but_only_accepts_gr
         assert!(!first.allows_candidate(true, &row));
         assert!(!support_list_exhausted(first.exhausted(), || Ok(false)).unwrap());
         assert!(support_list_exhausted(first.exhausted(), || Ok(true)).unwrap());
-        assert!(!first.mixed_scroll_limit(2, 3));
-        assert!(first.mixed_scroll_limit(3, 3));
         assert!(support_grand_section_probe_message(&first).contains("混排列表"));
         let second =
             grand_page_probe(&[0.33, 0.61], &[Some(0.95), Some(0.2)]).with_mixed_sort(mixed);
@@ -116,7 +114,6 @@ fn mixed_grand_raid_or_explicit_tab_scans_past_ordinary_rows_but_only_accepts_gr
         assert!(!mixed);
         let single = grand_page_probe(&[0.33], &[Some(0.2)]).with_mixed_sort(mixed);
         assert!(single.exhausted());
-        assert!(!single.mixed_scroll_limit(3, 3));
     }
     config.support_grand_mode = false;
     assert!(!mixed_grand_support(&config, true));

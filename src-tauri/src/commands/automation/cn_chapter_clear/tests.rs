@@ -24,6 +24,11 @@ struct SimQuest {
 mod bond_rotation;
 mod free_apples;
 
+/// Two free quests, neither started.
+pub(super) fn queue_saved_for_recheck() -> Saved {
+    Simulation::new(2).saved
+}
+
 struct Simulation {
     /// AP from one apple, in the order they are eaten. The last one repeats.
     apple_ap: Vec<u32>,
@@ -2488,6 +2493,10 @@ mod story_mode_tests {
 
     struct StoryChapterSim {
         confirmation_scans: usize,
+        completed_chapters: Vec<u32>,
+        interrupt_on_switch: bool,
+        stop_after_battle: bool,
+        gold_limits: Vec<Option<u32>>,
         saved: Saved,
         spot_rows: std::collections::BTreeMap<u32, Vec<StoryQuestRow>>,
         active_spot_quest: Option<u32>,
@@ -2533,7 +2542,7 @@ mod story_mode_tests {
                         battle_intel: None,
                     },
                     crate::commands::quest_guide::ChapterClearQuest {
-                        clear_dependencies: Vec::new(),
+                        clear_dependencies: vec![94071002],
                         quest_id: 94071003,
                         name: "第2节 大碰撞".into(),
                         spot: "Storm Border".into(),
@@ -2545,7 +2554,7 @@ mod story_mode_tests {
                         battle_intel: None,
                     },
                     crate::commands::quest_guide::ChapterClearQuest {
-                        clear_dependencies: Vec::new(),
+                        clear_dependencies: vec![94071003],
                         quest_id: 94071004,
                         name: "第3节 追求永恒者".into(),
                         spot: "深邃的森林".into(),
@@ -2603,6 +2612,10 @@ mod story_mode_tests {
             .unwrap();
             Self {
                 confirmation_scans: 0,
+                completed_chapters: Vec::new(),
+                interrupt_on_switch: false,
+                stop_after_battle: false,
+                gold_limits: Vec::new(),
                 saved,
                 spot_rows,
                 active_spot_quest: None,
@@ -2650,7 +2663,15 @@ mod story_mode_tests {
         }
         fn save(&mut self, mut saved: Saved) -> Result<(), String> {
             refresh_counts(&mut saved.workflow);
+            super::super::sync_workflow_flags(&mut saved);
+            if saved.workflow.stage == ChapterClearStage::Completed {
+                self.completed_chapters.push(saved.workflow.chapter_id);
+            }
+            let switched = self.saved.workflow.chapter_id != saved.workflow.chapter_id;
             self.saved = saved;
+            if switched && std::mem::take(&mut self.interrupt_on_switch) {
+                return Err("模拟换章落盘后退出".into());
+            }
             Ok(())
         }
         fn resolve_project_config(&self, project_id: &str) -> Result<RunConfig, String> {
@@ -2808,7 +2829,16 @@ mod story_mode_tests {
             assert!(!config.repeat_mission);
             assert!(!config.use_teapot);
             assert!(!config.use_storm_pod);
-            assert!(config.ap_recovery_items.is_empty());
+            let mut usage = crate::runner::BattleRunApRecoveryUsage::default();
+            if config.story_push_allow_apple_recovery {
+                self.gold_limits.push(config.ap_recovery_limits.gold);
+                if config.ap_recovery_items.contains(&crate::runner::ApRecoveryItem::Gold) {
+                    usage.gold = 1;
+                    self.apples -= 1;
+                }
+            } else {
+                assert!(config.ap_recovery_items.is_empty());
+            }
             assert!(config.chapter_clear);
             assert!(config.story_clear);
             assert!(config.auto_dreamfire.is_none() && config.bond_rotation.is_none());
@@ -2820,7 +2850,7 @@ mod story_mode_tests {
             ));
             self.battle_calls += 1;
             Ok(BattleOutcome {
-                ap_recovery_usage: Default::default(),
+                ap_recovery_usage: usage,
                 story_ap_recovery: None,
                 bond_observations: vec![crate::runner::BondLevelUpObservation {
                     servant_name: Some("阿拉什".into()),
@@ -2834,7 +2864,7 @@ mod story_mode_tests {
                 finished: true,
                 completed: 1,
                 cancelled: false,
-                stop_after: false,
+                stop_after: self.stop_after_battle,
                 error_message: None,
             })
         }
@@ -4558,6 +4588,193 @@ mod story_mode_tests {
         assert_eq!(store.view().unwrap().next_story_ap(), Some(18));
     }
 
+    fn queued_interlude(id: u32) -> crate::commands::quest_guide::MainInterludePlan {
+        use crate::commands::quest_guide::MainInterludeRouteMode;
+        let mut plan = StoryChapterSim::sample_plan(MainInterludeRouteMode::SingleMap);
+        plan.chapter_id = id;
+        plan.chapter_name = format!("物语 {id}");
+        plan.quests.truncate(1);
+        plan.quests[0].quest_id = id * 100 + 1;
+        plan.quests[0].name = "第1节 新的旅程".into();
+        plan.quests[0].no_battle = false;
+        plan.quests[0].recommend_lv = Some(90);
+        plan
+    }
+
+    fn interlude_queue(later: &[u32]) -> StoryChapterSim {
+        use crate::commands::quest_guide::MainInterludeRouteMode;
+        let mut first = queued_interlude(8354);
+        first.auto_route_mode = MainInterludeRouteMode::GateList;
+        let plans: Vec<_> = later.iter().copied().map(queued_interlude).collect();
+        let spots = std::iter::once(&first).chain(&plans).map(|plan| {
+            let q = &plan.quests[0];
+            (q.quest_id, vec![make_row(&q.name, Some(5), 0, 1, false, false)])
+        }).collect();
+        let mut sim = StoryChapterSim::new(spots, vec![true; 1 + later.len()], None);
+        sim.saved = super::super::new_story_chapter_saved(
+            sim.saved.config,
+            first,
+            Some(835401),
+            sim.saved.serial,
+            Default::default(),
+            &Default::default(),
+        ).unwrap();
+        sim.saved.queue_story_chapters(plans, &Default::default()).unwrap();
+        sim.saved.config.ap_recovery_limits.gold = Some(1);
+        sim.saved.config.story_push_allow_apple_recovery = true;
+        super::super::prepare_story_apples(&mut sim.saved.config, false).unwrap();
+        sim.saved.choose_interlude_spending(true);
+        sim
+    }
+
+    #[tokio::test]
+    async fn interlude_queue_completes_only_at_the_end_with_one_team_and_apple_budget() {
+        use super::super::{runtime::finish_launch, story_phase::drive_story_chapter, Control};
+        let mut sim = interlude_queue(&[9189]);
+        let id = sim.saved.workflow.id.clone();
+        let team = sim.saved.config.project_id.clone();
+        drive_story_chapter(&mut sim).await.unwrap();
+        assert_eq!(sim.located_ids, [835401, 918901]);
+        assert_eq!(sim.completed_chapters, [9189]);
+        assert_eq!(sim.saved.workflow.id, id);
+        assert_eq!(sim.saved.serial.as_deref(), Some("sim-device"));
+        assert_eq!(sim.battle_project_ids, [team.clone(), team]);
+        assert_eq!(sim.saved.workflow.battle_runs, 2);
+        assert_eq!(sim.saved.workflow.interlude_ap_ceiling(), 5);
+        assert!(sim.saved.workflow.queued_chapter_ids.is_empty());
+        assert_eq!(sim.saved.workflow.story_chapter_count, Some(2));
+        assert_eq!(sim.gold_limits, [Some(1), Some(0)]);
+        assert_eq!(sim.saved.ap_recovery_usage.gold, 1);
+        assert_eq!(sim.apples, 9);
+        let mut state = Control { current: Some(sim.saved), ..Default::default() };
+        let (event, _, message) = finish_launch(&mut state, false).unwrap();
+        assert_eq!(event, "chapter_clear_completed");
+        assert!(message.contains("2 章") && message.contains("2 场"));
+    }
+
+    #[tokio::test]
+    async fn interlude_queue_pauses_or_stops_in_the_first_chapter_without_advancing() {
+        use super::super::story_phase::drive_story_chapter;
+        for reason in ["unread", "special", "locked", "missing", "stop"] {
+            let mut sim = interlude_queue(&[9189]);
+            let rows = sim.spot_rows.get_mut(&835401).unwrap();
+            match reason {
+                "unread" => rows[0].ap = None,
+                "special" => sim.saved.pause_on_special_quests = true,
+                "locked" => rows[0].locked = true,
+                "missing" => rows.clear(),
+                "stop" => sim.stop_after_battle = true,
+                _ => unreachable!(),
+            }
+            drive_story_chapter(&mut sim).await.unwrap();
+            assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused, "{reason}");
+            assert_eq!(sim.saved.workflow.chapter_id, 8354);
+            assert_eq!(sim.saved.workflow.queued_chapter_ids, [9189]);
+            assert_eq!(sim.located_ids, [835401]);
+            assert_eq!(sim.taps, u32::from(reason == "stop"));
+            assert_eq!(sim.saved.workflow.awaiting_manual_confirmation, reason == "special");
+            assert!(sim.completed_chapters.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn interlude_queue_checks_special_quests_and_ap_again_in_the_next_chapter() {
+        use super::super::story_phase::drive_story_chapter;
+        for special in [true, false] {
+            let mut sim = interlude_queue(&[9135, 9189]);
+            sim.saved.pause_on_special_quests = special;
+            if special {
+                let config = sim.saved.config.clone();
+                let team = config.project_id.clone();
+                sim.override_configs.insert(team.clone(), config);
+                sim.saved.quest_team_overrides.insert(835401, team);
+            } else {
+                sim.spot_rows.get_mut(&913501).unwrap()[0].ap = Some(40);
+            }
+            drive_story_chapter(&mut sim).await.unwrap();
+            assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+            assert_eq!(sim.saved.workflow.chapter_id, 9135);
+            assert_eq!(sim.saved.workflow.queued_chapter_ids, [9189]);
+            assert_eq!(sim.saved.workflow.current_quest_id, Some(913501));
+            assert_eq!(sim.saved.pending_special_quest_id, special.then_some(913501));
+            assert_eq!(sim.taps, 1);
+            assert_eq!(sim.saved.workflow.battle_runs, 1);
+            assert!(sim.completed_chapters.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn interlude_queue_restarts_from_saved_chapter_before_navigation_with_remaining_plans() {
+        use super::super::{load_at, story_phase::drive_story_chapter, Control};
+        let mut sim = interlude_queue(&[9135, 9189]);
+        let id = sim.saved.workflow.id.clone();
+        sim.interrupt_on_switch = true;
+        assert!(drive_story_chapter(&mut sim).await.unwrap_err().contains("落盘"));
+        assert_eq!(sim.located_ids, [835401]);
+        assert!(sim.completed_chapters.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("chapter-clear-workflow.json");
+        super::write_json_atomic(&file, &Some(&sim.saved), "物语连推").unwrap();
+        let mut state = Control::default();
+        load_at(&file, &mut state).unwrap();
+        sim.saved = state.current.unwrap();
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Interrupted);
+        assert_eq!(sim.saved.workflow.chapter_id, 9135);
+        assert_eq!(sim.saved.workflow.current_quest_id, None);
+        assert_eq!(sim.saved.workflow.queued_chapter_ids, [9189]);
+        assert_eq!(sim.saved.workflow.battle_runs, 1);
+        assert!(sim.saved.allows_apples());
+        sim.saved.workflow.restart_scanning();
+        drive_story_chapter(&mut sim).await.unwrap();
+        assert_eq!(sim.located_ids, [835401, 913501, 918901]);
+        assert_eq!(sim.completed_chapters, [9189]);
+        assert_eq!(sim.saved.workflow.id, id);
+        assert_eq!(sim.saved.workflow.battle_runs, 3);
+        assert_eq!(sim.gold_limits, [Some(1), Some(0), Some(0)]);
+        assert_eq!(sim.saved.ap_recovery_usage.gold, 1);
+    }
+
+    #[test]
+    fn interlude_queue_preflights_the_whole_selection_in_catalog_order() {
+        use super::super::ordered_story_chapters;
+        use crate::commands::quest_guide::MainInterludeRouteMode;
+        let catalog = [8354, 9189, 9135, 9136];
+        let ids = ordered_story_chapters(8354, vec![9135, 8354, 9189, 9135], catalog.into_iter());
+        assert_eq!(ids.unwrap(), [9189, 9135]);
+        assert!(ordered_story_chapters(8354, vec![9999], catalog.into_iter()).is_err());
+        let mut sim = StoryChapterSim::new(Default::default(), vec![], None);
+        let mut invalid = queued_interlude(9136);
+        invalid.auto_route_mode = MainInterludeRouteMode::ListOnly;
+        let err = sim.saved
+            .queue_story_chapters(vec![queued_interlude(9189), invalid], &Default::default())
+            .unwrap_err();
+        assert!(err.contains("不支持全自动"));
+        assert!(sim.saved.workflow.queued_chapter_ids.is_empty());
+        let mut empty = queued_interlude(9189);
+        empty.quests.clear();
+        assert!(sim.saved.queue_story_chapters(vec![empty], &Default::default()).is_err());
+    }
+
+    #[tokio::test]
+    async fn interlude_without_options_keeps_legacy_single_chapter_behavior() {
+        let mut sim = StoryChapterSim::new(
+            [(94071004, vec![make_row("第3节 追求永恒者", Some(0), 0, 1, false, false)])].into(),
+            vec![true],
+            Some(94071004),
+        );
+        let mut old = serde_json::to_value(&sim.saved).unwrap();
+        old.as_object_mut().unwrap().remove("pauseOnSpecialQuests");
+        old["workflow"].as_object_mut().unwrap().remove("queuedChapterIds");
+        sim.saved = serde_json::from_value(old).unwrap();
+        assert_eq!(sim.saved.workflow.story_chapter_count, None);
+        assert!(sim.saved.workflow.queued_chapter_ids.is_empty());
+        assert_eq!(sim.saved.workflow.interlude_ap_ceiling(), 0);
+        super::super::story_phase::drive_story_chapter(&mut sim).await.unwrap();
+        assert_eq!(sim.completed_chapters, [9135]);
+        assert_eq!(sim.battle_calls, 1);
+        assert_eq!(sim.apples, 10);
+    }
+
     #[tokio::test]
     async fn story_chapter_routes_across_spots_and_clears_all_quests_with_zero_spending() {
         let mut spots = std::collections::BTreeMap::new();
@@ -4620,6 +4837,104 @@ mod story_mode_tests {
         assert_eq!(sim_pause.saved.workflow.stage, ChapterClearStage::Paused);
         assert!(sim_pause.saved.workflow.message.contains("未找到"));
         assert_eq!(sim_pause.saved.workflow.skipped_quests, 0);
+    }
+
+    #[tokio::test]
+    async fn a_missing_side_story_is_not_skipped_because_an_unrelated_quest_is_open() {
+        let second = make_row("第2节 大碰撞", Some(0), 0, 1, false, false);
+        // 第3节 stands for a side story: it opens without 第1节.
+        for (dependencies, locked, skipped) in
+            [(vec![94071002], false, 1), (vec![94071002], true, 0), (vec![], false, 0)]
+        {
+            let mut row = second.clone();
+            row.locked = locked;
+            let spots = [(94071002, vec![row.clone()]), (94071003, vec![row])].into();
+            let mut sim = StoryChapterSim::new(spots, vec![false], None);
+            sim.saved.workflow.quests.truncate(2);
+            sim.saved.workflow.quests[1].clear_dependencies = dependencies.clone();
+            super::super::story_phase::drive_story_chapter(&mut sim).await.unwrap();
+            assert_eq!(sim.saved.workflow.skipped_quests, skipped, "{dependencies:?} {locked}");
+            let stage = sim.saved.workflow.stage;
+            let expected = if skipped == 1 { ChapterClearStage::Completed } else { ChapterClearStage::Paused };
+            assert_eq!(stage, expected, "{dependencies:?} {locked}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_quest_without_a_place_or_proof_is_named_at_the_end() {
+        use super::super::{runtime::standalone_notification, story_phase::*, Control};
+        // The only quest of 8354 has neither. 9189 still gets its turn.
+        let mut sim = interlude_queue(&[9189]);
+        sim.locate_override = Some(Ok(StoryChapterLocateOutcome::NothingNext));
+        drive_story_chapter(&mut sim).await.unwrap();
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+        assert_eq!(sim.located_ids, [918901]);
+        assert_eq!(sim.saved.workflow.battle_runs, 1);
+        let named = |text: &str| text.contains("没能确认打过没有") && text.contains("新的旅程");
+        assert!(named(&sim.saved.workflow.message), "{}", sim.saved.workflow.message);
+        let state = Control { current: Some(sim.saved), ..Default::default() };
+        assert!(named(&standalone_notification(&state, false).unwrap().2));
+
+        // The quest before it was won in this run: the marker has to be there.
+        let mut sim = interlude_queue(&[9189]);
+        let mut played = sim.saved.workflow.quests[0].clone();
+        played.quest_id = 1;
+        played.status = super::super::ChapterClearQuestStatus::Completed;
+        sim.saved.workflow.quests.insert(0, played);
+        sim.locate_override = Some(Ok(StoryChapterLocateOutcome::NothingNext));
+        drive_story_chapter(&mut sim).await.unwrap();
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Paused);
+        assert_eq!(sim.saved.workflow.chapter_id, 8354);
+        assert_eq!(sim.taps, 0);
+
+        // A map that could not be read is no answer at all.
+        let mut sim = interlude_queue(&[9189]);
+        sim.locate_override = Some(Err("没能核实当前是不是这一章的地图".into()));
+        assert!(drive_story_chapter(&mut sim).await.is_err());
+        assert!(!sim.saved.workflow.quests[0].status.done());
+    }
+
+    #[tokio::test]
+    async fn a_chapter_the_game_marks_finished_is_passed_over_as_a_whole() {
+        use super::super::story_phase::{drive_story_chapter, StoryChapterLocateOutcome};
+        let mut sim = interlude_queue(&[9189]);
+        sim.locate_override = Some(Ok(StoryChapterLocateOutcome::ChapterCleared("整章已清完".into())));
+        drive_story_chapter(&mut sim).await.unwrap();
+        assert_eq!(sim.located_ids, [918901]);
+        assert_eq!(sim.saved.workflow.battle_runs, 1);
+        assert_eq!(sim.saved.workflow.stage, ChapterClearStage::Completed);
+        assert!(!sim.saved.workflow.message.contains("没能确认"));
+
+        let mut sim = StoryChapterSim::new(Default::default(), vec![], None);
+        sim.locate_override = Some(Ok(StoryChapterLocateOutcome::ChapterCleared("整章已清完".into())));
+        drive_story_chapter(&mut sim).await.unwrap();
+        let workflow = &sim.saved.workflow;
+        assert_eq!((workflow.stage, workflow.skipped_quests), (ChapterClearStage::Completed, 3));
+        assert!(workflow.quests.iter().all(|q| q.message == "整章已清完"));
+        assert_eq!(sim.taps, 0);
+    }
+
+    #[tokio::test]
+    async fn a_prologue_without_a_marker_waits_for_the_quest_that_needs_it() {
+        use super::super::story_phase::{drive_story_chapter, StoryChapterLocateOutcome};
+        for open in [true, false] {
+            let mut second = make_row("第2节 大碰撞", Some(0), 0, 1, false, false);
+            second.locked = !open;
+            let mut sim =
+                StoryChapterSim::new([(94071003, vec![second])].into(), vec![false], None);
+            sim.saved.workflow.quests.truncate(2);
+            sim.locate_override = Some(Ok(StoryChapterLocateOutcome::NothingNext));
+            drive_story_chapter(&mut sim).await.unwrap();
+            let workflow = &sim.saved.workflow;
+            if open {
+                assert_eq!(workflow.stage, ChapterClearStage::Completed);
+                assert!(workflow.quests[0].message.contains("后面的关已经开放"));
+                assert!(!workflow.message.contains("没能确认"));
+            } else {
+                assert_eq!(workflow.stage, ChapterClearStage::Paused);
+                assert!(!workflow.quests[0].status.done());
+            }
+        }
     }
 
     #[tokio::test]

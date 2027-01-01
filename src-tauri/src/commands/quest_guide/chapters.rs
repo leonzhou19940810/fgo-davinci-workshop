@@ -252,11 +252,17 @@ impl Guide {
         if rows.is_empty() {
             return Err("目录中未找到此主线物语的开放剧情关卡，请刷新目录".into());
         }
+        let ids: std::collections::HashSet<u32> = rows.iter().map(|q| q.id).collect();
         let quests: Vec<_> = rows
             .iter()
             .map(|q| ChapterClearQuest {
                 quest_id: q.id,
-                clear_dependencies: Vec::new(),
+                clear_dependencies: q
+                    .clear_dependencies
+                    .iter()
+                    .copied()
+                    .filter(|id| ids.contains(id))
+                    .collect(),
                 name: q.name.clone(),
                 spot: q.spot.clone(),
                 phase_count: q.phase_count,

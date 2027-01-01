@@ -1738,3 +1738,128 @@ fn only_ordinary_dispatch_uses_compact_ocr_and_every_input_changes_the_epoch() {
     assert_eq!(*seen.lock().unwrap(), [Some(0), Some(1), None, Some(3)]);
     assert_eq!(calls.load(Ordering::Relaxed), 4);
 }
+
+/// The card page of CN: what each tap has to look at before it goes out.
+struct CardPage {
+    screen: Screen,
+    luma: f64,
+    text: &'static str,
+    readings: u32,
+}
+
+impl io::ObservationPort for CardPage {
+    fn ocr(&mut self, area: NormRect) -> Reading<OcrRegionResult> {
+        self.readings += 1;
+        Words(self.text).ocr(area)
+    }
+    fn screen(&mut self) -> Reading<Screen> {
+        Ok(self.screen)
+    }
+    fn slot_luma(&mut self, point: Point) -> Reading<f64> {
+        assert_eq!(point, ATTACK_SCREEN_RETURN);
+        Ok(self.luma)
+    }
+    fn battle_frame(&mut self, _: &[Point]) -> Reading<checkpoint::BattleFrame> {
+        unreachable!()
+    }
+    fn label(&mut self) -> Reading<(String, f64)> {
+        unreachable!()
+    }
+    fn element(&mut self, _: &str, _: &str) -> Reading<ElementMatch> {
+        unreachable!()
+    }
+    fn scene(&mut self) -> Reading<Option<(u32, u32)>> {
+        unreachable!()
+    }
+    fn skill_sample(
+        &mut self,
+        _: Option<Point>,
+        _: &mut Option<tempfile::TempDir>,
+    ) -> AutomationResult<SkillSample> {
+        unreachable!()
+    }
+    fn skill_dialog(&mut self, _: Option<&Path>) -> Reading<SkillUseDialogProbe> {
+        unreachable!()
+    }
+    fn cards(
+        &mut self,
+        _: &[u32],
+        _: Option<&Path>,
+        _: bool,
+        _: bool,
+    ) -> Reading<Vec<CommandCardMatch>> {
+        unreachable!()
+    }
+}
+
+fn open_card_page() -> (ClickFirewall, CardPage) {
+    let (mut firewall, _) = guard(false);
+    firewall.observe(Screen::Attack);
+    let page = CardPage { screen: Screen::Attack, luma: 120., text: "技击", readings: 0 };
+    (firewall, page)
+}
+
+fn tap_card(firewall: &mut ClickFirewall, page: &mut CardPage) -> Result<(), String> {
+    let card = Gesture::Tap(Point::new(0.5, 0.7));
+    firewall
+        .dispatch(page, &AtomicBool::new(false), card, Intent::Ordinary)
+        .map(|_| ())
+}
+
+#[test]
+fn one_full_reading_of_the_card_page_covers_the_three_cards_of_a_turn() {
+    let (mut firewall, mut page) = open_card_page();
+    for card in 0..3 {
+        tap_card(&mut firewall, &mut page).unwrap();
+        assert_eq!(page.readings, 1, "card {card}");
+    }
+    // The next turn, or a fourth tap, is read again.
+    tap_card(&mut firewall, &mut page).unwrap();
+    assert_eq!(page.readings, 2);
+    firewall.observe(Screen::Attack);
+    tap_card(&mut firewall, &mut page).unwrap();
+    assert_eq!(page.readings, 3);
+}
+
+#[test]
+fn a_dialog_over_the_card_page_is_read_before_the_next_card() {
+    type Change = fn(&mut CardPage);
+    let changes: [Change; 3] = [
+        |page| page.luma = 60.,
+        |page| page.luma = 139.,
+        |page| page.screen = Screen::Unknown,
+    ];
+    for change in changes {
+        let (mut firewall, mut page) = open_card_page();
+        tap_card(&mut firewall, &mut page).unwrap();
+        change(&mut page);
+        page.text = "行动力回复|黄金果实";
+        assert_eq!(tap_card(&mut firewall, &mut page).unwrap_err(), crate::runner::click_firewall::AP_VETO);
+        assert_eq!(page.readings, 2);
+        // A refused tap leaves nothing behind for the next one.
+        assert!(tap_card(&mut firewall, &mut page).is_err());
+        assert_eq!(page.readings, 3);
+    }
+}
+
+#[test]
+fn spending_and_other_pages_never_reuse_the_card_reading() {
+    let (mut firewall, mut page) = open_card_page();
+    tap_card(&mut firewall, &mut page).unwrap();
+    let spell = firewall.dispatch(
+        &mut page,
+        &AtomicBool::new(false),
+        Gesture::Tap(Point::new(0.5, 0.7)),
+        Intent::Spell,
+    );
+    assert!(spell.is_err());
+    for screen in [Screen::Battle, Screen::Unknown, Screen::SupportSelect] {
+        firewall.observe(screen);
+        page.screen = screen;
+        page.readings = 0;
+        for _ in 0..3 {
+            tap_card(&mut firewall, &mut page).unwrap();
+        }
+        assert_eq!(page.readings, 3, "{screen}");
+    }
+}

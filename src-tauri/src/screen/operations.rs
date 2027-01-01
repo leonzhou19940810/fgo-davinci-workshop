@@ -140,6 +140,17 @@ impl SidecarClient {
         serde_json::from_value(response).map_err(|e| format!("终端横幅角标读数无效：{e}").into())
     }
 
+    /// The class tab that the support page shows as selected. None when none stands out,
+    /// as under a dialog or while the page fades in.
+    pub(crate) fn read_support_class_tab(&mut self) -> Result<Option<String>, CvError> {
+        let req = request(SidecarCommand::ReadSupportClassTab, serde_json::json!({}))?;
+        let response = self.send_recv(&req)?;
+        if let Some(error) = response["error"].as_str() {
+            return Err(error.into());
+        }
+        Ok(response["tab"].as_str().map(str::to_owned))
+    }
+
     pub fn find_ember_materials(
         &mut self,
         image: &Path,

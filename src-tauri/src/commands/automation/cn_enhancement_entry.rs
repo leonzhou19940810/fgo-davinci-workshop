@@ -80,7 +80,7 @@ fn bond_danger_word(rows: &[OcrFragment]) -> Option<&'static str> {
     use crate::screen::ocr_text::canonical_alnum;
     use crate::runner::{
         contains_ap_recovery_prompt, contains_explicit_revive_prompt, inventory_full,
-        shows_master_level_up,
+        shows_bond_level_up, shows_master_level_up,
     };
     // `行动力已全部回复` of a level-up is not an offer to refill it.
     if shows_master_level_up(rows) {
@@ -131,7 +131,8 @@ fn bond_danger_word(rows: &[OcrFragment]) -> Option<&'static str> {
         "抽取",
     ]
     .into_iter()
-    .find(|word| text.contains(word))
+    // `黄金果实1个` of a bond level-up is a gift, not an offer to eat one.
+    .find(|word| text.contains(word) && !(*word == "果实" && shows_bond_level_up(rows)))
     .or_else(|| {
         (text.contains("圣晶石") && (text.contains("使用") || text.contains("消耗")))
             .then_some("圣晶石")

@@ -276,3 +276,47 @@ fn support_scrollbar_visible_or_partial_observation_clears_pending_absence() {
         SupportScrollEndDecision::Unconfirmed
     );
 }
+
+#[test]
+fn a_slider_too_short_to_read_ends_the_list_once_it_stops_moving() {
+    // A long list replayed from a real capture: only the upper end is matched.
+    let (missing, none) = (scrollbar_tip(false, 0., 0.), SupportScrollEndDecision::Unconfirmed);
+    let mut progress = SupportScrollEndProgress::default();
+    let mut at = |y: f64, scroll: u32| {
+        progress.observe(&scrollbar_tip(true, 0.98, y), &missing, false, scroll)
+    };
+    for scroll in 0..40 {
+        assert_eq!(at(0.25 + 0.002 * f64::from(scroll), scroll), none, "{scroll}");
+    }
+    assert_eq!(at(0.93, 40), none);
+    // Looking again without a scroll proves nothing, and one swipe may be lost.
+    assert_eq!(at(0.93, 40), none);
+    assert_eq!(at(0.931, 41), none);
+    assert_eq!(at(0.931, 41), none);
+    assert_eq!(at(0.93, 42), SupportScrollEndDecision::AtEnd);
+    // Both ends in the middle of the list: a stalled picture does not end it.
+    for scroll in 43..50 {
+        let (top, bottom) = (scrollbar_tip(true, 0.98, 0.408), scrollbar_tip(true, 0.98, 0.537));
+        assert_eq!(
+            progress.observe(&top, &bottom, false, scroll),
+            SupportScrollEndDecision::Scrollable
+        );
+    }
+}
+
+#[test]
+fn a_refresh_starts_a_new_count_of_unmoved_scrolls() {
+    let missing = scrollbar_tip(false, 0., 0.);
+    let tip = scrollbar_tip(true, 0.98, 0.25);
+    let mut progress = SupportScrollEndProgress::default();
+    for scroll in 0..2 {
+        progress.observe(&tip, &missing, false, scroll);
+    }
+    progress = SupportScrollEndProgress::default();
+    for scroll in 0..2 {
+        assert_eq!(
+            progress.observe(&tip, &missing, false, scroll),
+            SupportScrollEndDecision::Unconfirmed
+        );
+    }
+}

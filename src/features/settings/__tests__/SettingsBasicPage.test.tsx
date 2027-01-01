@@ -33,6 +33,30 @@ const SETTINGS: RecognitionSettings = {
 };
 
 describe("SettingsBasicPage", () => {
+  it("shows the saved desktop notice switch and keeps it when saving fails", async () => {
+    const user = userEvent.setup();
+    let fails = false;
+    vi.mocked(invoke).mockClear().mockImplementation(async (cmd, args) => {
+      if (cmd === "get_recognition_settings") return SETTINGS;
+      if (cmd === "get_notify_on_stop") return true;
+      if (cmd === "set_notify_on_stop") {
+        if (fails) throw new Error("磁盘已满");
+        return (args as { value: boolean }).value;
+      }
+      return null;
+    });
+    renderWithTheme(<SettingsBasicPage active />);
+    const toggle = await screen.findByRole("switch", { name: "电脑通知和提示音" });
+    await waitFor(() => expect(toggle).toBeChecked());
+    await user.click(toggle);
+    expect(invoke).toHaveBeenCalledWith("set_notify_on_stop", { value: false });
+    await waitFor(() => expect(toggle).not.toBeChecked());
+    fails = true;
+    await user.click(toggle);
+    expect(await screen.findByText(/磁盘已满/)).toBeVisible();
+    expect(toggle).not.toBeChecked();
+  });
+
   it("cannot erase a saved URL during initial load or overwrite an edit with a late read", async () => {
     const user = userEvent.setup();
     let resolve!: (url: string) => void;

@@ -218,6 +218,14 @@ impl ProfileApp {
         self.app
             .emit_to(EventTarget::webview_window(&self.label), event, payload)
     }
+
+    /// The taskbar button flashes, or the Dock icon jumps once, unless the window is in front.
+    pub(crate) fn request_attention(&self) {
+        use tauri::{Manager, UserAttentionType};
+        if let Some(window) = self.app.get_webview_window(&self.label) {
+            let _ = window.request_user_attention(Some(UserAttentionType::Informational));
+        }
+    }
 }
 
 impl Deref for ProfileApp {
