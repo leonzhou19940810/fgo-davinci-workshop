@@ -190,6 +190,8 @@ pub(crate) struct ChapterClearQuestProgress {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     catalog_ap: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog_phases: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     special_reason: Option<String>,
     #[serde(default)]
     assigned_team_name: Option<String>,

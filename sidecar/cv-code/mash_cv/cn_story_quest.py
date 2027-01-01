@@ -44,9 +44,13 @@ _ARROW_DETECT_THRESHOLD = 0.76
 _ARROW_STRIDE_PX = 39.3
 _INFINITY_THRESHOLD = 0.80
 # The strip holds seven arrows at the normal stride. From the eighth phase on the
-# game draws smaller, overlapping arrows that share the same width.
+# game draws smaller, overlapping arrows. Eight of them keep the stride of nine, so
+# the strip starts at the same place and ends one arrow short of the full width.
 _SQUEEZED_MIN_PHASES = 8
 _SQUEEZED_SCALE = 0.9
+_SQUEEZED_STRIDE_PX = 31.9
+_SQUEEZED_BLANK_THRESHOLD = 0.3
+_SQUEEZED_BLANK_TOLERANCE = 9
 _STRIP_START_X = 1354
 _STRIP_END_X = 1641
 _ROW_MIN_TOP = 110
@@ -121,12 +125,29 @@ def _arrow_peaks(image: np.ndarray, template: np.ndarray, x0: int, x1: int, y0: 
     return kept
 
 
+def _squeezed_slot_is_blank(image: np.ndarray, x: int, y: int) -> bool:
+    """Prove that no arrow belongs at (x, y): bare card, the same as below the last arrow.
+
+    A weak match alone is no proof. Whatever covers an arrow also hides its shape.
+    """
+    template = cv2.cvtColor(_squeezed_arrow(), cv2.COLOR_BGR2GRAY)
+    h, w = template.shape
+    roi = cv2.cvtColor(image[y - 7 : y + h + 7, x - 7 : x + w + 7], cv2.COLOR_BGR2GRAY)
+    if cv2.matchTemplate(roi, template, cv2.TM_CCOEFF_NORMED).max() >= _SQUEEZED_BLANK_THRESHOLD:
+        return False
+    # The tip of the last arrow reaches into the left part of the place.
+    place = image[y + 4 : y + 54, x + 13 : x + 31].astype(np.int16)
+    card = np.median(image[y + 56 : y + 61, x - 40 : x - 8].reshape(-1, 3), axis=0)
+    return float(np.mean(np.abs(place - card).max(axis=2) <= _SQUEEZED_BLANK_TOLERANCE)) >= 0.95
+
+
 def _squeezed_strips(image: np.ndarray) -> list[tuple[int, int, int | None, int | None]]:
     """Read cards with eight or more phases as (base_x, arrow_y, progress, total).
 
-    Only an evenly spaced strip that fills the whole width is counted, so one
-    missed arrow can never turn a running quest into a shorter, cleared one. The
-    card itself is still reported: a card that vanishes looks like a finished one.
+    Only an evenly spaced strip that fills the whole width is counted, or eight
+    arrows with an empty ninth place. Eight filled arrows stay unread, so one missed
+    arrow can never turn a running quest into a shorter, cleared one. The card
+    itself is still reported: a card that vanishes looks like a finished one.
     """
     template = _squeezed_arrow()
     height = template.shape[0]
@@ -147,12 +168,19 @@ def _squeezed_strips(image: np.ndarray) -> list[tuple[int, int, int | None, int 
             continue
         gaps = np.diff([x for x, _ in cluster])
         stride = float(gaps.mean())
-        whole = (
+        even = (
             len(cluster) >= _SQUEEZED_MIN_PHASES
             and np.abs(gaps - stride).max() <= 3
             and abs(cluster[0][0] - _STRIP_START_X) <= 8
-            and abs(cluster[-1][0] + stride - _STRIP_END_X) <= 10
         )
+        full = even and abs(cluster[-1][0] + stride - _STRIP_END_X) <= 10
+        short = (
+            even and not full
+            and len(cluster) == _SQUEEZED_MIN_PHASES
+            and abs(stride - _SQUEEZED_STRIDE_PX) <= 1
+            and _squeezed_slot_is_blank(image, round(cluster[-1][0] + stride), cluster[-1][1])
+        )
+        whole = full or short
         # Same card origin as the full-size arrow: both share the centre line.
         centre = sum(y for _, y in cluster) / len(cluster) + height / 2
         arrow_y = round(centre - _template("arrow").shape[0] / 2)
@@ -163,6 +191,8 @@ def _squeezed_strips(image: np.ndarray) -> list[tuple[int, int, int | None, int 
             for x, y in cluster
         ]
         ordered = whole and None not in states and states == sorted(states, reverse=True)
+        if short and all(states):
+            ordered = False
         strips.append((
             cluster[0][0] if whole else _STRIP_START_X, arrow_y,
             sum(states) if ordered else None, len(states) if ordered else None,

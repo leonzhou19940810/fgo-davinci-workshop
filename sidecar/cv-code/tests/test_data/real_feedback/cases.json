@@ -453,6 +453,36 @@
           ]
         ]
       }
+    },
+    {
+      "usesRealOcr": true,
+      "id": "cn_final_eight_phase_story_card_real",
+      "issue": "v0.43.2 反馈：终章第 2 节「起源特异点 冬木」有 8 段，小箭头没排满整条，提示未能确认未通关状态",
+      "image": "images/cn_final_eight_phase_story_card_real.jpg",
+      "kind": "cn_story_list_rows",
+      "sanitizedMasks": [
+        [
+          0.0,
+          0.6796,
+          0.4802,
+          1.0
+        ]
+      ],
+      "expected": {
+        "rowCount": 1,
+        "ap": [
+          5
+        ],
+        "restrictedIndices": [
+          0
+        ],
+        "progress": [
+          [
+            0,
+            8
+          ]
+        ]
+      }
     }
   ]
 }

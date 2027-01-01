@@ -241,6 +241,8 @@ def test_real_feedback_case_end_to_end(case: dict, real_cn_cv_env):
         assert len(rows) == exp["rowCount"], rows
         if exp.get("allZeroAp"):
             assert all(r["ap"] == 0 for r in rows), rows
+        if "ap" in exp:
+            assert [r["ap"] for r in rows] == exp["ap"], rows
         for idx in exp.get("restrictedIndices", []):
             assert rows[idx].get("restricted") is True, rows[idx]
         if "progress" in exp:

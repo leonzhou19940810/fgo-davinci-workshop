@@ -734,6 +734,21 @@ fn phases_left_after(row: &StoryQuestRow) -> bool {
         .is_some_and(|(progress, total)| progress + 1 < total)
 }
 
+/// A covered ninth arrow leaves eight, and the quest would end one phase early. The
+/// other lengths are read from the whole strip and need no second source.
+pub(super) fn check_phase_count(
+    row: &StoryQuestRow,
+    catalog_phases: Option<u32>,
+) -> Result<(), String> {
+    match catalog_phases {
+        Some(expected) if row.total == Some(8) && expected > 8 => Err(format!(
+            "「{}」共 {expected} 段，画面只读到 8 段，请核对画面后点「重新核对并继续」",
+            display_title(row)
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn verify_story_progress_advanced(
     before: &StoryQuestRow,
     after: &StoryQuestListView,
@@ -1206,6 +1221,7 @@ fn upsert_story_quest_progress(
     let special_quest = is_special_story_quest(&title, false, false, None);
     saved.workflow.quests.push(ChapterClearQuestProgress {
         catalog_ap: None,
+        catalog_phases: None,
         special_reason: None,
         clear_dependencies: Vec::new(),
         quest_id: key,
@@ -2288,6 +2304,7 @@ pub(super) async fn drive_story_chapter_with_confirmation(
         let push = saved.workflow.mode == ChapterClearMode::StoryPush;
         let policy = saved.workflow.story_policy();
         let catalog_ap = saved.workflow.quests[idx].catalog_ap;
+        let catalog_phases = saved.workflow.quests[idx].catalog_phases;
         saved.story_phase_ap = None;
         let quest_id = saved.workflow.quests[idx].quest_id;
         let target_title = saved.workflow.quests[idx].title.clone();
@@ -2454,6 +2471,11 @@ pub(super) async fn drive_story_chapter_with_confirmation(
             }
         }
         loop {
+            if let Err(reason) = check_phase_count(&active_row, catalog_phases) {
+                let mut saved = port.read()?;
+                pause(&mut saved, reason);
+                return port.save(saved);
+            }
             if let Err(reason) =
                 validate_story_row(&active_row, policy, catalog_ap, confirmed.is_some())
             {

@@ -5288,6 +5288,29 @@ mod story_mode_tests {
         }
     }
 
+    /// A covered ninth arrow leaves eight, and the quest would end one phase early.
+    #[tokio::test]
+    async fn a_quest_read_one_phase_short_is_never_entered_or_finished() {
+        let title = "第3节 追求永恒者";
+        for (catalog, taps, stage) in [
+            (Some(9), 0, ChapterClearStage::Paused),
+            (Some(8), 1, ChapterClearStage::Completed),
+            (None, 1, ChapterClearStage::Completed),
+        ] {
+            let row = make_row(title, Some(0), 7, 8, false, false);
+            let mut sim = StoryChapterSim::new([(94071004, vec![row])].into(), vec![true], Some(94071004));
+            let quest = sim.saved.workflow.quests.iter_mut().find(|q| q.quest_id == 94071004).unwrap();
+            quest.catalog_phases = catalog;
+            super::super::story_phase::drive_story_chapter(&mut sim).await.unwrap();
+            assert_eq!((sim.taps, sim.saved.workflow.stage), (taps, stage), "{catalog:?}");
+            if catalog == Some(9) {
+                assert!(sim.saved.workflow.message.contains("共 9 段"));
+                let quest = sim.saved.workflow.quests.iter().find(|q| q.quest_id == 94071004).unwrap();
+                assert_ne!(quest.status, super::super::ChapterClearQuestStatus::Completed);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn story_list_distinguishes_adjacent_ordinary_same_title_quests_and_pauses_on_5ap() {
         let q1 = make_row("同名普通剧情", Some(0), 0, 1, false, false);

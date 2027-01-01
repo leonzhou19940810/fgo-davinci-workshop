@@ -38,6 +38,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_saved(
                 .into_iter()
                 .map(|q| ChapterClearQuestProgress {
                     catalog_ap: None,
+                    catalog_phases: None,
                     special_reason: None,
                     clear_dependencies: q.clear_dependencies,
                     quest_id: q.quest_id,
@@ -114,6 +115,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_free_queue_saved(
             let pre_skipped = !ignore_ledger && claimed_ledger.contains(&q.quest_id);
             quests.push(ChapterClearQuestProgress {
                 catalog_ap: None,
+                catalog_phases: None,
                 special_reason: None,
                 clear_dependencies: q.clear_dependencies,
                 quest_id: q.quest_id,
@@ -365,6 +367,7 @@ pub(in crate::commands::automation::cn_chapter_clear) fn new_story_queue(
                 });
                 ChapterClearQuestProgress {
                     catalog_ap: costs.and_then(|m| m.get(&q.quest_id).copied().flatten()),
+                    catalog_phases: q.phase_count,
                     special_reason: (costs.is_some() && special).then(|| {
                         let mut reasons = q
                             .battle_intel

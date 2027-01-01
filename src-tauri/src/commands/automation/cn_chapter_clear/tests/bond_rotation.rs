@@ -983,6 +983,7 @@ fn skip_current_chapter_advances_multi_chapter_queue_and_enforces_safety_guards(
     sim.saved.workflow.quests = vec![
         ChapterClearQuestProgress {
             catalog_ap: None,
+            catalog_phases: None,
             special_reason: None,
             clear_dependencies: vec![],
             quest_id: 30701,
@@ -1000,6 +1001,7 @@ fn skip_current_chapter_advances_multi_chapter_queue_and_enforces_safety_guards(
         },
         ChapterClearQuestProgress {
             catalog_ap: None,
+            catalog_phases: None,
             special_reason: None,
             clear_dependencies: vec![],
             quest_id: 30702,
@@ -1017,6 +1019,7 @@ fn skip_current_chapter_advances_multi_chapter_queue_and_enforces_safety_guards(
         },
         ChapterClearQuestProgress {
             catalog_ap: None,
+            catalog_phases: None,
             special_reason: None,
             clear_dependencies: vec![],
             quest_id: 30703,
@@ -1034,6 +1037,7 @@ fn skip_current_chapter_advances_multi_chapter_queue_and_enforces_safety_guards(
         },
         ChapterClearQuestProgress {
             catalog_ap: None,
+            catalog_phases: None,
             special_reason: None,
             clear_dependencies: vec![],
             quest_id: 30801,

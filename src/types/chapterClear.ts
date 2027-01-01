@@ -204,6 +204,7 @@ export interface ChapterClearWorkflow {
     skipReason?: ChapterClearSkipReason | null;
     specialQuest?: boolean;
     catalogAp?: number | null;
+    catalogPhases?: number | null;
     specialReason?: string | null;
     assignedTeamName?: string | null;
   }[];

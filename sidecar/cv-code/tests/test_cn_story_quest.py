@@ -186,6 +186,59 @@ def test_nine_squeezed_arrows_are_one_running_card(size):
     assert [(r["progress"], r["total"], r["cleared"]) for r in view["rows"]] == [(3, 9, False)]
 
 
+EIGHT_PHASES = NINE_PHASES.with_name("cn_final_eight_phase_story_card_real.jpg")
+
+
+@pytest.mark.parametrize("size", [(1920, 1080), (1280, 720), (2560, 1440)])
+def test_eight_squeezed_arrows_end_before_the_full_width(size):
+    view = read_cn_story_list(_load(EIGHT_PHASES, size), lambda *_: {"fragments": []})
+    assert [(r["progress"], r["total"], r["cleared"]) for r in view["rows"]] == [(0, 8, False)]
+
+
+@pytest.mark.parametrize("hidden", range(8))
+def test_a_hidden_arrow_of_eight_stays_unread(hidden):
+    img = _load(EIGHT_PHASES)
+    x = round(1354 + hidden * 31.9)
+    img[290:362, x : x + 34] = (225, 225, 225)
+    rows = read_cn_story_list(img, lambda *_: {"fragments": []})["rows"]
+    assert [(r["progress"], r["total"], r["cleared"]) for r in rows] == [(None, None, None)]
+
+
+def _fill_squeezed(img, count):
+    arrow = cv2.resize(_template("arrow"), None, fx=0.9, fy=0.9, interpolation=cv2.INTER_AREA)
+    h, w = arrow.shape[:2]
+    gray = cv2.cvtColor(arrow, cv2.COLOR_BGR2GRAY)
+    mask = (gray > 65) & (gray < 170)
+    for idx in range(count):
+        x = round(1354 + idx * 31.9)
+        img[298 : 298 + h, x : x + w][mask] = (220, 175, 65)
+    return img
+
+
+@pytest.mark.parametrize("filled, expected", [(3, (3, 8, False)), (7, (7, 8, False)), (8, (None, None, None))])
+def test_eight_filled_arrows_alone_are_no_proof_of_a_clear(filled, expected):
+    # A ninth arrow that was missed would leave the same picture.
+    img = _fill_squeezed(_load(EIGHT_PHASES), filled)
+    rows = read_cn_story_list(img, lambda *_: {"fragments": []})["rows"]
+    assert [(r["progress"], r["total"], r["cleared"]) for r in rows] == [expected]
+
+
+@pytest.mark.parametrize("size", [(1920, 1080), (1280, 720)])
+@pytest.mark.parametrize("cover", [0, 128, 200, 225, 255, "faint"])
+def test_a_covered_ninth_arrow_is_not_an_empty_place(cover, size):
+    # Seven of nine read as seven of eight would end the quest one phase early.
+    img = _fill_squeezed(_load(NINE_PHASES), 7)
+    assert _squeezed_progress(img, size) == [(7, 9, False)]
+    spot = img[290:362, 1609:1643]
+    img[290:362, 1609:1643] = (spot * 0.2 + 225 * 0.8).astype(np.uint8) if cover == "faint" else cover
+    assert _squeezed_progress(img, size) == [(None, None, None)]
+
+
+def _squeezed_progress(img, size):
+    rows = read_cn_story_list(cv2.resize(img, size), lambda *_: {"fragments": []})["rows"]
+    return [(r["progress"], r["total"], r["cleared"]) for r in rows]
+
+
 @pytest.mark.parametrize("hidden", range(9))
 def test_a_hidden_squeezed_arrow_never_shortens_the_quest(hidden):
     img = _load(NINE_PHASES)
